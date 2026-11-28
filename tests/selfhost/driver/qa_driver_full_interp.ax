@@ -109304,7 +109304,8 @@ pub fn oracle_record_async_cancel_drop(
 // =================================================================================================
 
 const ORACLE_AIO_MAX_REACTORS: usize = 32;
-const ORACLE_AIO_MAX_HANDLES: usize = 128;
+const ORACLE_AIO_MAX_HANDLES: usize = 512;
+const ORACLE_AIO_TCP_BACKLOG: usize = 128;
 const ORACLE_AIO_KIND_FILE: u8 = 1u8;
 const ORACLE_AIO_KIND_TCP_LISTENER: u8 = 2u8;
 const ORACLE_AIO_KIND_TCP_STREAM: u8 = 3u8;
@@ -109313,6 +109314,16 @@ const ORACLE_AIO_KIND_UDP_SOCK: u8 = 4u8;
 struct OracleAioEvent {
     op_id: u64,
     result: i64,
+    aux: u64,
+}
+
+struct OracleAioPendingAccept {
+    op_id: u64,
+    reactor_id: i64,
+}
+
+struct OracleAioQueuedConn {
+    server_hid: i64,
     aux: u64,
 }
 
@@ -109345,8 +109356,14 @@ struct OracleAioHandle {
     rx_head: usize,
     rx_len: usize,
     rx_cap: usize,
-    pending_accept_op: u64,
-    pending_accept_reactor: i64,
+    accept_ops: *mut OracleAioPendingAccept,
+    accept_head: usize,
+    accept_len: usize,
+    accept_cap: usize,
+    backlog: *mut OracleAioQueuedConn,
+    backlog_head: usize,
+    backlog_len: usize,
+    backlog_cap: usize,
     pending_recv_op: u64,
     pending_recv_reactor: i64,
     pending_recv_addr: u64,
@@ -109373,6 +109390,16 @@ unsafe fn oracle_aio_handle_at(base: *mut OracleAioHandle, idx: usize) -> *mut O
 unsafe fn oracle_aio_event_at(base: *mut OracleAioEvent, idx: usize) -> *mut OracleAioEvent {
     let off = interp_mul_usize(idx, size_of<OracleAioEvent>());
     ((base as usize) + off) as *mut OracleAioEvent
+}
+
+unsafe fn oracle_aio_pending_accept_at(base: *mut OracleAioPendingAccept, idx: usize) -> *mut OracleAioPendingAccept {
+    let off = interp_mul_usize(idx, size_of<OracleAioPendingAccept>());
+    ((base as usize) + off) as *mut OracleAioPendingAccept
+}
+
+unsafe fn oracle_aio_queued_conn_at(base: *mut OracleAioQueuedConn, idx: usize) -> *mut OracleAioQueuedConn {
+    let off = interp_mul_usize(idx, size_of<OracleAioQueuedConn>());
+    ((base as usize) + off) as *mut OracleAioQueuedConn
 }
 
 fn oracle_aio_get_state(ctx: mut_view<InterpCtx>) -> *mut OracleAioState {
@@ -109472,6 +109499,18 @@ fn oracle_aio_free_handle_resources(h: *mut OracleAioHandle) {
     let rc = unsafe { (*h).rx_cap };
     if (rb as usize) != 0 && rc > 0 {
         unsafe { heap_free(rb, rc, 8); }
+    }
+    let aops = unsafe { (*h).accept_ops };
+    let acap = unsafe { (*h).accept_cap };
+    if (aops as usize) != 0 && acap > 0 {
+        let abytes = interp_mul_usize(acap, size_of<OracleAioPendingAccept>());
+        unsafe { heap_free(aops as *mut u8, abytes, align_of<OracleAioPendingAccept>()); }
+    }
+    let bl = unsafe { (*h).backlog };
+    let bcap = unsafe { (*h).backlog_cap };
+    if (bl as usize) != 0 && bcap > 0 {
+        let bbytes = interp_mul_usize(bcap, size_of<OracleAioQueuedConn>());
+        unsafe { heap_free(bl as *mut u8, bbytes, align_of<OracleAioQueuedConn>()); }
     }
     unsafe { interp_zero_bytes(h as *mut u8, size_of<OracleAioHandle>()); }
 }
@@ -109601,6 +109640,182 @@ fn oracle_aio_push_event(r: *mut OracleAioReactor, op_id: u64, result: i64, aux:
         (*dst).aux = aux;
         (*r).ev_len = (*r).ev_len + 1;
     }
+}
+
+fn oracle_aio_accept_push(h: *mut OracleAioHandle, op_id: u64, rid: i64) -> bool {
+    let len = unsafe { (*h).accept_len };
+    let cap = unsafe { (*h).accept_cap };
+    if len >= cap {
+        let new_cap: usize = if cap == 0 { 8 } else { interp_mul_usize(cap, 2) };
+        let new_bytes = interp_mul_usize(new_cap, size_of<OracleAioPendingAccept>());
+        let new_arr = unsafe { heap_alloc(new_bytes, align_of<OracleAioPendingAccept>()) as *mut OracleAioPendingAccept };
+        if (new_arr as usize) == 0 {
+            return false;
+        }
+        let head = unsafe { (*h).accept_head };
+        let old_arr = unsafe { (*h).accept_ops };
+        let mut i: usize = 0;
+        while i < len {
+            let src = unsafe { oracle_aio_pending_accept_at(old_arr, (head + i) % cap) };
+            let dst = unsafe { oracle_aio_pending_accept_at(new_arr, i) };
+            unsafe {
+                (*dst).op_id = (*src).op_id;
+                (*dst).reactor_id = (*src).reactor_id;
+            }
+            i = i + 1;
+        }
+        if (old_arr as usize) != 0 && cap > 0 {
+            let old_bytes = interp_mul_usize(cap, size_of<OracleAioPendingAccept>());
+            unsafe { heap_free(old_arr as *mut u8, old_bytes, align_of<OracleAioPendingAccept>()); }
+        }
+        unsafe {
+            (*h).accept_ops = new_arr;
+            (*h).accept_head = 0;
+            (*h).accept_cap = new_cap;
+        }
+    }
+    let cur_cap = unsafe { (*h).accept_cap };
+    let idx = (unsafe { (*h).accept_head } + unsafe { (*h).accept_len }) % cur_cap;
+    let dst = unsafe { oracle_aio_pending_accept_at((*h).accept_ops, idx) };
+    unsafe {
+        (*dst).op_id = op_id;
+        (*dst).reactor_id = rid;
+        (*h).accept_len = (*h).accept_len + 1;
+    }
+    true
+}
+
+fn oracle_aio_accept_pop(h: *mut OracleAioHandle) -> OracleAioPendingAccept {
+    let len = unsafe { (*h).accept_len };
+    if len == 0 {
+        return OracleAioPendingAccept { op_id: 0u64, reactor_id: 0i64 };
+    }
+    let head = unsafe { (*h).accept_head };
+    let cap = unsafe { (*h).accept_cap };
+    let src = unsafe { oracle_aio_pending_accept_at((*h).accept_ops, head) };
+    let item = OracleAioPendingAccept {
+        op_id: unsafe { (*src).op_id },
+        reactor_id: unsafe { (*src).reactor_id },
+    };
+    let next_len = len - 1;
+    unsafe {
+        (*h).accept_len = next_len;
+        if next_len == 0 {
+            (*h).accept_head = 0;
+        } else {
+            (*h).accept_head = (head + 1) % cap;
+        }
+    }
+    item
+}
+
+fn oracle_aio_accept_cancel(h: *mut OracleAioHandle, target_op: u64) -> bool {
+    let len = unsafe { (*h).accept_len };
+    if len == 0 {
+        return false;
+    }
+    let head = unsafe { (*h).accept_head };
+    let cap = unsafe { (*h).accept_cap };
+    let arr = unsafe { (*h).accept_ops };
+    let mut i: usize = 0;
+    while i < len {
+        let cur = unsafe { oracle_aio_pending_accept_at(arr, (head + i) % cap) };
+        if (unsafe { (*cur).op_id }) == target_op {
+            let mut k = i;
+            while k + 1 < len {
+                let dst = unsafe { oracle_aio_pending_accept_at(arr, (head + k) % cap) };
+                let nxt = unsafe { oracle_aio_pending_accept_at(arr, (head + k + 1) % cap) };
+                unsafe {
+                    (*dst).op_id = (*nxt).op_id;
+                    (*dst).reactor_id = (*nxt).reactor_id;
+                }
+                k = k + 1;
+            }
+            let next_len = len - 1;
+            unsafe {
+                (*h).accept_len = next_len;
+                if next_len == 0 {
+                    (*h).accept_head = 0;
+                }
+            }
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn oracle_aio_backlog_push(h: *mut OracleAioHandle, server_hid: i64, aux: u64) -> bool {
+    let len = unsafe { (*h).backlog_len };
+    if len >= ORACLE_AIO_TCP_BACKLOG {
+        return false;
+    }
+    let cap = unsafe { (*h).backlog_cap };
+    if len >= cap {
+        let mut new_cap: usize = if cap == 0 { 8 } else { interp_mul_usize(cap, 2) };
+        if new_cap > ORACLE_AIO_TCP_BACKLOG {
+            new_cap = ORACLE_AIO_TCP_BACKLOG;
+        }
+        let new_bytes = interp_mul_usize(new_cap, size_of<OracleAioQueuedConn>());
+        let new_arr = unsafe { heap_alloc(new_bytes, align_of<OracleAioQueuedConn>()) as *mut OracleAioQueuedConn };
+        if (new_arr as usize) == 0 {
+            return false;
+        }
+        let head = unsafe { (*h).backlog_head };
+        let old_arr = unsafe { (*h).backlog };
+        let mut i: usize = 0;
+        while i < len {
+            let src = unsafe { oracle_aio_queued_conn_at(old_arr, (head + i) % cap) };
+            let dst = unsafe { oracle_aio_queued_conn_at(new_arr, i) };
+            unsafe {
+                (*dst).server_hid = (*src).server_hid;
+                (*dst).aux = (*src).aux;
+            }
+            i = i + 1;
+        }
+        if (old_arr as usize) != 0 && cap > 0 {
+            let old_bytes = interp_mul_usize(cap, size_of<OracleAioQueuedConn>());
+            unsafe { heap_free(old_arr as *mut u8, old_bytes, align_of<OracleAioQueuedConn>()); }
+        }
+        unsafe {
+            (*h).backlog = new_arr;
+            (*h).backlog_head = 0;
+            (*h).backlog_cap = new_cap;
+        }
+    }
+    let cur_cap = unsafe { (*h).backlog_cap };
+    let idx = (unsafe { (*h).backlog_head } + unsafe { (*h).backlog_len }) % cur_cap;
+    let dst = unsafe { oracle_aio_queued_conn_at((*h).backlog, idx) };
+    unsafe {
+        (*dst).server_hid = server_hid;
+        (*dst).aux = aux;
+        (*h).backlog_len = (*h).backlog_len + 1;
+    }
+    true
+}
+
+fn oracle_aio_backlog_pop(h: *mut OracleAioHandle) -> OracleAioQueuedConn {
+    let len = unsafe { (*h).backlog_len };
+    if len == 0 {
+        return OracleAioQueuedConn { server_hid: 0i64, aux: 0u64 };
+    }
+    let head = unsafe { (*h).backlog_head };
+    let cap = unsafe { (*h).backlog_cap };
+    let src = unsafe { oracle_aio_queued_conn_at((*h).backlog, head) };
+    let item = OracleAioQueuedConn {
+        server_hid: unsafe { (*src).server_hid },
+        aux: unsafe { (*src).aux },
+    };
+    let next_len = len - 1;
+    unsafe {
+        (*h).backlog_len = next_len;
+        if next_len == 0 {
+            (*h).backlog_head = 0;
+        } else {
+            (*h).backlog_head = (head + 1) % cap;
+        }
+    }
+    item
 }
 
 fn oracle_aio_rx_push(h: *mut OracleAioHandle, src: *const u8, n: usize) -> bool {
@@ -109888,8 +110103,7 @@ fn oracle_eval_aio_intrinsic(
         while hi < ORACLE_AIO_MAX_HANDLES {
             let hh = unsafe { oracle_aio_handle_at((*st).handles, hi) };
             if unsafe { (*hh).in_use } {
-                if (unsafe { (*hh).pending_accept_op }) == target_op {
-                    unsafe { (*hh).pending_accept_op = 0u64; }
+                if (unsafe { (*hh).kind }) == ORACLE_AIO_KIND_TCP_LISTENER && oracle_aio_accept_cancel(hh, target_op) {
                     oracle_aio_push_event(r, target_op, -6i64, 0u64);
                     out_ret.vals[0] = 0u64;
                     return;
@@ -110141,9 +110355,13 @@ fn oracle_eval_aio_intrinsic(
             return;
         }
         let op_id = oracle_aio_next_op(st);
-        unsafe {
-            (*h).pending_accept_op = op_id;
-            (*h).pending_accept_reactor = rid;
+        let queued = oracle_aio_backlog_pop(h);
+        if queued.server_hid > 0i64 {
+            oracle_aio_push_event(r, op_id, queued.server_hid, queued.aux);
+        } else {
+            if !oracle_aio_accept_push(h, op_id, rid) {
+                oracle_aio_push_event(r, op_id, -9i64, 0u64);
+            }
         }
         out_ret.vals[0] = op_id;
         return;
@@ -110174,10 +110392,27 @@ fn oracle_eval_aio_intrinsic(
             out_ret.vals[0] = op_id;
             return;
         }
+        if (unsafe { (*listener).accept_len }) == 0 && (unsafe { (*listener).backlog_len }) >= ORACLE_AIO_TCP_BACKLOG {
+            oracle_aio_push_event(r, op_id, -7i64, 0u64);
+            out_ret.vals[0] = op_id;
+            return;
+        }
         let c_hid = oracle_aio_alloc_handle(st, ORACLE_AIO_KIND_TCP_STREAM, rid);
         let s_rid = unsafe { (*listener).reactor_id };
         let s_hid = oracle_aio_alloc_handle(st, ORACLE_AIO_KIND_TCP_STREAM, s_rid);
         if c_hid < 0i64 || s_hid < 0i64 {
+            if c_hid > 0i64 {
+                let ch_tmp = oracle_aio_get_handle(st, c_hid);
+                if (ch_tmp as usize) != 0 {
+                    oracle_aio_free_handle_resources(ch_tmp);
+                }
+            }
+            if s_hid > 0i64 {
+                let sh_tmp = oracle_aio_get_handle(st, s_hid);
+                if (sh_tmp as usize) != 0 {
+                    oracle_aio_free_handle_resources(sh_tmp);
+                }
+            }
             oracle_aio_push_event(r, op_id, -9i64, 0u64);
             out_ret.vals[0] = op_id;
             return;
@@ -110194,13 +110429,18 @@ fn oracle_eval_aio_intrinsic(
             (*sh).port = port;
             (*sh).peer_handle = c_hid;
         }
+        let client_aux = ((0x7F000001u64) << 16u64) | (c_port as u64);
         oracle_aio_push_event(r, op_id, c_hid, ((0x7F000001u64) << 16u64) | (port as u64));
-        let acc_op = unsafe { (*listener).pending_accept_op };
-        if acc_op != 0u64 {
-            let acc_r = oracle_aio_get_reactor(st, unsafe { (*listener).pending_accept_reactor });
-            unsafe { (*listener).pending_accept_op = 0u64; }
+        let pending_acc = oracle_aio_accept_pop(listener);
+        if pending_acc.op_id != 0u64 {
+            let acc_r = oracle_aio_get_reactor(st, pending_acc.reactor_id);
             if (acc_r as usize) != 0 {
-                oracle_aio_push_event(acc_r, acc_op, s_hid, ((0x7F000001u64) << 16u64) | (c_port as u64));
+                oracle_aio_push_event(acc_r, pending_acc.op_id, s_hid, client_aux);
+            }
+        } else {
+            if !oracle_aio_backlog_push(listener, s_hid, client_aux) {
+                oracle_aio_free_handle_resources(sh);
+                unsafe { (*ch).peer_handle = 0i64; }
             }
         }
         out_ret.vals[0] = op_id;
@@ -110382,12 +110622,35 @@ fn oracle_eval_aio_intrinsic(
             return;
         }
         let peer_id = unsafe { (*h).peer_handle };
-        let pop_acc = unsafe { (*h).pending_accept_op };
         let pop_rec = unsafe { (*h).pending_recv_op };
-        if pop_acc != 0u64 {
-            let rr = oracle_aio_get_reactor(st, unsafe { (*h).pending_accept_reactor });
-            if (rr as usize) != 0 {
-                oracle_aio_push_event(rr, pop_acc, -6i64, 0u64);
+        if (unsafe { (*h).kind }) == ORACLE_AIO_KIND_TCP_LISTENER {
+            loop {
+                let pending_acc = oracle_aio_accept_pop(h);
+                if pending_acc.op_id == 0u64 {
+                    break;
+                }
+                let rr = oracle_aio_get_reactor(st, pending_acc.reactor_id);
+                if (rr as usize) != 0 {
+                    oracle_aio_push_event(rr, pending_acc.op_id, -6i64, 0u64);
+                }
+            }
+            loop {
+                let queued = oracle_aio_backlog_pop(h);
+                if queued.server_hid <= 0i64 {
+                    break;
+                }
+                let sh = oracle_aio_get_handle(st, queued.server_hid);
+                if (sh as usize) != 0 {
+                    let c_id = unsafe { (*sh).peer_handle };
+                    oracle_aio_free_handle_resources(sh);
+                    if c_id > 0i64 {
+                        let ch = oracle_aio_get_handle(st, c_id);
+                        if (ch as usize) != 0 {
+                            unsafe { (*ch).peer_handle = 0i64; }
+                            oracle_aio_deliver_pending_recv(mut_view(*ctx), st, ch);
+                        }
+                    }
+                }
             }
         }
         if pop_rec != 0u64 {

@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 30
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/std/net/oracle_listener_backlog, tests/conformance/p11/e11_6_async_io/tcp_concurrent_connects.ax]
 locks: [compiler/interp/oracle.ax, tests/conformance/p11/e11_6_async_io/tcp_multi_client_echo.ax]
 spec: [spec/SPEC-35-async-io.md, spec/SPEC-33-async.md]
 covers: [REQ-ASY-155, REQ-ASY-151]
+started: 2026-11-29 01:41:16
+finished: 2026-11-29 03:02:59
 ---
 # T428c — Oracle TCP listener backlog and accept queue
 
@@ -53,3 +55,5 @@ EOF/reset as natively).
 
 ## Log
 - 2026-11-25 created by architect (triage after T428 accept, `_workspaces/reports/triage-2026-11-25-T428.md`)
+- 2026-11-29 01:41:16 started (attempt 1) axiom-semantics
+- 2026-11-29 03:02:59 accepted by QA -> done
