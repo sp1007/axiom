@@ -61628,24 +61628,1158 @@ fn mb_places_may_overlap(b: view<MirBuilder>, dest: view<MirPlace>, src: view<Mi
     true
 }
 
+// Extends `mb_places_may_overlap` to include index and sub-slice bound locals read when `src` is
+// evaluated (`a[i]`, `s[lo..hi]`).
+fn mb_place_may_observe_write_to(b: view<MirBuilder>, src: view<MirPlace>, dest: view<MirPlace>) -> bool {
+    if mb_places_may_overlap(b, dest, src) {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < src.proj_count {
+        let ps = unsafe { mir_proj_at(src.projs, i) };
+        let ks = unsafe { (*ps).kind };
+        if ks == MIR_PROJ_INDEX {
+            let il = unsafe { (*ps).index_local.v };
+            if il != 0u32 {
+                let ipl = mir_local_place(il);
+                if mb_places_may_overlap(b, dest, view(ipl)) {
+                    return true;
+                }
+            }
+        } else if ks == MIR_PROJ_SUB_SLICE {
+            if (unsafe { (*ps).has_from }) && (unsafe { (*ps).from_local.v }) != 0u32 {
+                let fpl = mir_local_place(unsafe { (*ps).from_local.v });
+                if mb_places_may_overlap(b, dest, view(fpl)) {
+                    return true;
+                }
+            }
+            if (unsafe { (*ps).has_to }) && (unsafe { (*ps).to_local.v }) != 0u32 {
+                let tpl = mir_local_place(unsafe { (*ps).to_local.v });
+                if mb_places_may_overlap(b, dest, view(tpl)) {
+                    return true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
 fn mb_operand_may_read_dest(b: view<MirBuilder>, dest: view<MirPlace>, op: view<MirOperand>) -> bool {
     if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
         return false;
     }
-    mb_places_may_overlap(b, dest, view(op.place))
+    mb_place_may_observe_write_to(b, view(op.place), dest)
 }
 
 // Evaluates `op` into a fresh temporary and rewrites it to read that temporary; `op` is left
-// unchanged when its type is unknown.
-fn mb_spill_operand(b: mut_view<MirBuilder>, op: mut_view<MirOperand>, sp: view<Span>) {
-    let ty = unsafe { mir_drop_place_type(view(*b.body), view(*b.thir), view(op.place)) };
+// unchanged when its type is unknown. Preserves `op.location` on the emitted statement so
+// ownership/capability diagnostics still point at the operand expression (T498f).
+fn mb_spill_operand_ty(b: mut_view<MirBuilder>, op: mut_view<MirOperand>, hint_ty: TypeId, sp: view<Span>) {
+    if b.is_diverged || (op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE) {
+        return;
+    }
+    let mut ty = if hint_ty.v != 0u32 {
+        mb_resolve_ty(mut_view(*b), (TypeId { v: hint_ty.v }))
+    } else {
+        TypeId { v: 0u32 }
+    };
+    if ty.v == 0u32 {
+        ty = unsafe { mir_drop_place_type(view(*b.body), view(*b.thir), view(op.place)) };
+    }
     if ty.v == 0u32 {
         return;
     }
-    let tmp = mb_new_temp(mut_view(*b), (TypeId { v: ty.v }), sp);
+    let eff_sp = if op.location.file.v != 0u32 {
+        Span { file: FileId { v: op.location.file.v }, start: op.location.start, end: op.location.end }
+    } else {
+        Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end }
+    };
+    let tmp = mb_new_temp(mut_view(*b), (TypeId { v: ty.v }), view(eff_sp));
     let tmp_pl = mir_local_place(tmp.v);
-    mb_emit_assign_use(mut_view(*b), view(tmp_pl), view(*op), sp);
+    mb_emit_assign_use(mut_view(*b), view(tmp_pl), view(*op), view(eff_sp));
+    if !mb_type_is_copy(view(*b), (TypeId { v: ty.v })) {
+        op.kind = MIR_OP_MOVE;
+    }
     mir_copy_place(mut_view(op.place), view(tmp_pl));
+}
+
+fn mb_spill_operand(b: mut_view<MirBuilder>, op: mut_view<MirOperand>, sp: view<Span>) {
+    mb_spill_operand_ty(mut_view(*b), op, (TypeId { v: 0u32 }), sp);
+}
+
+// ---- Sibling operand evaluation-time snapshotting (T428o, SPEC-03 AXS-SEM-040) ----
+//
+// Under AXS-SEM-040, operands in an operand list (call arguments, method receiver + arguments,
+// binary & comparison operands, array / repeat / tuple / struct / enum aggregates, index & range
+// bounds, compound assignment) are evaluated left to right, each completely before the next
+// starts. A direct `copy _p` / `move _p` operand is read when the consuming instruction executes;
+// if a later sibling operand may write memory `_p` observes (assignment, call, `mut_view(..)`,
+// `address_of(..)`, `.await`, mutable/moving closure capture, early exit / destructor), the
+// earlier operand is materialized into a fresh temporary at its own evaluation point.
+
+fn mb_place_has_non_temp_index(b: view<MirBuilder>, place: view<MirPlace>) -> bool {
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        let pr = unsafe { mir_proj_at(place.projs, i) };
+        let pk = unsafe { (*pr).kind };
+        if pk == MIR_PROJ_INDEX {
+            let il = unsafe { (*pr).index_local.v };
+            if il != 0u32 && mb_local_kind_of(b, il) != MIR_LOCAL_TEMP {
+                return true;
+            }
+        } else if pk == MIR_PROJ_SUB_SLICE {
+            if (unsafe { (*pr).has_from }) {
+                let fl = unsafe { (*pr).from_local.v };
+                if fl != 0u32 && mb_local_kind_of(b, fl) != MIR_LOCAL_TEMP {
+                    return true;
+                }
+            }
+            if (unsafe { (*pr).has_to }) {
+                let tl = unsafe { (*pr).to_local.v };
+                if tl != 0u32 && mb_local_kind_of(b, tl) != MIR_LOCAL_TEMP {
+                    return true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn mb_operand_can_observe_write(b: view<MirBuilder>, op: view<MirOperand>) -> bool {
+    if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
+        return false;
+    }
+    let lk = mb_local_kind_of(b, op.place.local.v);
+    if (lk == MIR_LOCAL_TEMP || lk == MIR_LOCAL_CONST) &&
+       !mb_place_has_deref(view(op.place)) &&
+       !mb_place_has_non_temp_index(b, view(op.place)) {
+        return false;
+    }
+    true
+}
+
+fn mb_op_is_immutable_copy_place(b: view<MirBuilder>, op: view<MirOperand>, op_ty: TypeId) -> bool {
+    if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
+        return false;
+    }
+    if op_ty.v == 0u32 || !mb_type_is_copy(b, (TypeId { v: op_ty.v })) {
+        return false;
+    }
+    let lk = mb_local_kind_of(b, op.place.local.v);
+    if lk != MIR_LOCAL_USER && lk != MIR_LOCAL_ARG {
+        return false;
+    }
+    if (b.body as usize) == 0 || (op.place.local.v as usize) >= (unsafe { (*b.body).local_count }) {
+        return false;
+    }
+    let decl = unsafe { mir_local_at((*b.body).locals, op.place.local.v as usize) };
+    if (unsafe { (*decl).mut_flag }) {
+        return false;
+    }
+    if mb_place_has_deref(view(op.place)) || mb_place_has_non_temp_index(b, view(op.place)) {
+        return false;
+    }
+    true
+}
+
+fn mb_expr_list_may_write(b: mut_view<MirBuilder>, head: *mut HirExpr) -> bool {
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_may_write(mut_view(*b), cur) {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn mb_field_list_may_write(b: mut_view<MirBuilder>, head: *mut HirFieldInit) -> bool {
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_may_write(mut_view(*b), unsafe { (*cur).expr }) {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn mb_last_write_in_expr_list(b: mut_view<MirBuilder>, head: *mut HirExpr, start_idx: usize, out_last: mut_view<usize>) -> bool {
+    let mut any = false;
+    let mut idx = start_idx;
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_may_write(mut_view(*b), cur) {
+            any = true;
+            *out_last = idx;
+        }
+        idx = idx + 1;
+        cur = unsafe { (*cur).next };
+    }
+    any
+}
+
+fn mb_last_write_in_field_list(b: mut_view<MirBuilder>, head: *mut HirFieldInit, start_idx: usize, out_last: mut_view<usize>) -> bool {
+    let mut any = false;
+    let mut idx = start_idx;
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_may_write(mut_view(*b), unsafe { (*cur).expr }) {
+            any = true;
+            *out_last = idx;
+        }
+        idx = idx + 1;
+        cur = unsafe { (*cur).next };
+    }
+    any
+}
+
+fn mb_block_may_write(b: mut_view<MirBuilder>, blk: *mut HirBlock) -> bool {
+    if (blk as usize) == 0 {
+        return false;
+    }
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        let sk = unsafe { (*st).kind };
+        if sk == HIR_STMT_ASSIGN {
+            return true;
+        }
+        if sk == HIR_STMT_LET {
+            let init_e: *mut HirExpr = unsafe { (*st).expr };
+            if mb_expr_may_write(mut_view(*b), init_e) {
+                return true;
+            }
+            if mb_block_may_write(mut_view(*b), unsafe { (*st).else_block }) {
+                return true;
+            }
+            let p_ty = mb_pat_ty(mut_view(*b), unsafe { (*st).pat });
+            if p_ty.v != 0u32 && (unsafe { mir_type_needs_drop_in((TypeId { v: p_ty.v }), view(*b.thir), view(*b.hir), b.db, view(*b.str_in)) }) {
+                return true;
+            }
+        } else if sk == HIR_STMT_EXPR {
+            let se: *mut HirExpr = unsafe { (*st).expr };
+            if mb_expr_may_write(mut_view(*b), se) {
+                return true;
+            }
+            if mb_block_may_write(mut_view(*b), unsafe { (*st).else_block }) {
+                return true;
+            }
+            if unsafe { (*st).has_semi } {
+                let sty = mb_expr_ty(mut_view(*b), se);
+                if sty.v != 0u32 && (unsafe { mir_type_needs_drop_in((TypeId { v: sty.v }), view(*b.thir), view(*b.hir), b.db, view(*b.str_in)) }) {
+                    return true;
+                }
+            }
+        }
+        st = unsafe { (*st).next };
+    }
+    false
+}
+
+fn mb_path_names_place(b: view<MirBuilder>, e: *mut HirExpr) -> bool {
+    if (e as usize) == 0 || (unsafe { (*e).kind }) != HIR_EXPR_PATH {
+        return false;
+    }
+    let sym = SymbolId { v: unsafe { (*e).path.symbol.v } };
+    if sym.v == 0u32 {
+        return false;
+    }
+    let mut g_dummy = mir_local_place(0u32);
+    if b.guard_place_count > 0 && mb_lookup_guard_place(b, (SymbolId { v: sym.v }), mut_view(g_dummy)) {
+        return true;
+    }
+    let mut loc = MirLocalId { v: 0u32 };
+    let mut is_sl = false;
+    if mb_lookup_sym(b, (SymbolId { v: sym.v }), mut_view(loc), mut_view(is_sl)) {
+        return true;
+    }
+    if (b.hir as usize) != 0 {
+        let hit = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, (SymbolId { v: sym.v }));
+        if (hit as usize) != 0 && ((unsafe { (*hit).is_tls }) || (unsafe { (*hit).kind }) == HIR_ITEM_STATIC) {
+            return true;
+        }
+    }
+    if b.closure_capture_count > 0 && (b.closure_captures as usize) != 0 {
+        let mut ci: usize = 0;
+        while ci < b.closure_capture_count {
+            let cap = unsafe { capture_at(b.closure_captures as *mut ClosureCapture, ci) };
+            if (unsafe { (*cap).sym.v }) == sym.v {
+                return true;
+            }
+            ci = ci + 1;
+        }
+    }
+    false
+}
+
+fn mb_expr_names_place(b: mut_view<MirBuilder>, e: *mut HirExpr) -> bool {
+    if (e as usize) == 0 {
+        return false;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_PATH {
+        return mb_path_names_place(view(*b), e);
+    }
+    if ek == HIR_EXPR_UNARY {
+        return (unsafe { (*e).op }) == UNOP_DEREF;
+    }
+    if ek == HIR_EXPR_FIELD {
+        let mp = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if (mp as usize) != 0 && (unsafe { *mp as usize }) != 0 {
+            if (unsafe { (**mp).kind }) == HIR_ITEM_CONST {
+                return false;
+            }
+        }
+        let base_e: *mut HirExpr = unsafe { (*e).base };
+        if (base_e as usize) == 0 {
+            return false;
+        }
+        let bty = mb_expr_ty(mut_view(*b), base_e);
+        if bty.v != 0u32 && (unsafe { type_is_int((TypeId { v: bty.v }), view((*b.thir).interner)) }) {
+            return false;
+        }
+        if bty.v != 0u32 {
+            let bt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: bty.v })) };
+            if (bt as usize) != 0 {
+                let btk = unsafe { (*bt).kind };
+                if btk == TY_PTR || btk == TY_VIEW || btk == TY_MUT_VIEW {
+                    return true;
+                }
+            }
+        }
+        return mb_expr_names_place(mut_view(*b), base_e);
+    }
+    if ek == HIR_EXPR_TUPLE_INDEX {
+        let base_e: *mut HirExpr = unsafe { (*e).base };
+        if (base_e as usize) == 0 {
+            return false;
+        }
+        let bty = mb_expr_ty(mut_view(*b), base_e);
+        if bty.v != 0u32 {
+            let bt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: bty.v })) };
+            if (bt as usize) != 0 {
+                let btk = unsafe { (*bt).kind };
+                if btk == TY_PTR || btk == TY_VIEW || btk == TY_MUT_VIEW {
+                    return true;
+                }
+            }
+        }
+        return mb_expr_names_place(mut_view(*b), base_e);
+    }
+    if ek == HIR_EXPR_INDEX {
+        let imp = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if (imp as usize) != 0 && (unsafe { *imp as usize }) != 0 {
+            return false;
+        }
+        let idx_arg: *mut HirExpr = unsafe { (*e).index_arg };
+        if (idx_arg as usize) != 0 && (unsafe { (*idx_arg).kind }) == HIR_EXPR_RANGE {
+            return false;
+        }
+        let base_e: *mut HirExpr = unsafe { (*e).base };
+        if (base_e as usize) == 0 {
+            return false;
+        }
+        let bty = mb_expr_ty(mut_view(*b), base_e);
+        if bty.v != 0u32 {
+            let bt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: bty.v })) };
+            if (bt as usize) != 0 {
+                let btk = unsafe { (*bt).kind };
+                if btk == TY_PTR || btk == TY_VIEW || btk == TY_MUT_VIEW {
+                    return true;
+                }
+            }
+        }
+        return mb_expr_names_place(mut_view(*b), base_e);
+    }
+    false
+}
+
+fn mb_lvalue_may_write(b: mut_view<MirBuilder>, e: *mut HirExpr) -> bool {
+    if (e as usize) == 0 {
+        return false;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_PATH || ek == HIR_EXPR_LITERAL || ek == HIR_EXPR_ERROR {
+        return false;
+    }
+    if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+        return mb_lvalue_may_write(mut_view(*b), unsafe { (*e).base });
+    }
+    if ek == HIR_EXPR_UNARY && (unsafe { (*e).op }) == UNOP_DEREF {
+        let ump = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if (ump as usize) != 0 && (unsafe { *ump as usize }) != 0 {
+            return true;
+        }
+        return mb_lvalue_may_write(mut_view(*b), unsafe { (*e).inner });
+    }
+    if ek == HIR_EXPR_INDEX {
+        let imp = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if (imp as usize) != 0 && (unsafe { *imp as usize }) != 0 {
+            return true;
+        }
+        return mb_lvalue_may_write(mut_view(*b), unsafe { (*e).base }) ||
+               mb_expr_may_write(mut_view(*b), unsafe { (*e).index_arg });
+    }
+    mb_expr_may_write(mut_view(*b), e)
+}
+
+fn mb_expr_may_write(b: mut_view<MirBuilder>, e: *mut HirExpr) -> bool {
+    if (e as usize) == 0 {
+        return false;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_LITERAL || ek == HIR_EXPR_PATH || ek == HIR_EXPR_ERROR {
+        return false;
+    }
+    if ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_FOR || ek == HIR_EXPR_TRY || ek == HIR_EXPR_JUMP {
+        return true;
+    }
+    if ek == HIR_EXPR_VIEW {
+        if unsafe { (*e).is_mut } {
+            return true;
+        }
+        return mb_lvalue_may_write(mut_view(*b), unsafe { (*e).inner });
+    }
+    if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+        return mb_lvalue_may_write(mut_view(*b), unsafe { (*e).base });
+    }
+    if ek == HIR_EXPR_CAST {
+        return mb_expr_may_write(mut_view(*b), unsafe { (*e).inner });
+    }
+    if ek == HIR_EXPR_UNARY {
+        let ump = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if (ump as usize) != 0 && (unsafe { *ump as usize }) != 0 {
+            return true;
+        }
+        if (unsafe { (*e).op }) == UNOP_DEREF {
+            return mb_lvalue_may_write(mut_view(*b), unsafe { (*e).inner });
+        }
+        return mb_expr_may_write(mut_view(*b), unsafe { (*e).inner });
+    }
+    if ek == HIR_EXPR_BINARY {
+        let bmp = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if (bmp as usize) != 0 && (unsafe { *bmp as usize }) != 0 {
+            return true;
+        }
+        return mb_expr_may_write(mut_view(*b), unsafe { (*e).left }) ||
+               mb_expr_may_write(mut_view(*b), unsafe { (*e).right });
+    }
+    if ek == HIR_EXPR_RANGE {
+        return mb_expr_may_write(mut_view(*b), unsafe { (*e).start_expr }) ||
+               mb_expr_may_write(mut_view(*b), unsafe { (*e).end_expr });
+    }
+    if ek == HIR_EXPR_INDEX {
+        let imp = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if (imp as usize) != 0 && (unsafe { *imp as usize }) != 0 {
+            return true;
+        }
+        return mb_lvalue_may_write(mut_view(*b), unsafe { (*e).base }) ||
+               mb_expr_may_write(mut_view(*b), unsafe { (*e).index_arg });
+    }
+    if ek == HIR_EXPR_TUPLE {
+        return mb_expr_list_may_write(mut_view(*b), unsafe { (*e).elems });
+    }
+    if ek == HIR_EXPR_ARRAY {
+        return mb_expr_list_may_write(mut_view(*b), unsafe { (*e).elems }) ||
+               mb_expr_may_write(mut_view(*b), unsafe { (*e).count_expr });
+    }
+    if ek == HIR_EXPR_STRUCT {
+        return mb_field_list_may_write(mut_view(*b), unsafe { (*e).fields });
+    }
+    if ek == HIR_EXPR_CLOSURE {
+        let cty = mb_expr_ty(mut_view(*b), e);
+        if cty.v == 0u32 {
+            return true;
+        }
+        let cax = unsafe { type_get(view((*b.thir).interner), (TypeId { v: cty.v })) };
+        if (cax as usize) == 0 || (unsafe { (*cax).kind }) != TY_CLOSURE {
+            return true;
+        }
+        let ccnt = unsafe { (*cax).capture_count };
+        let caps = unsafe { (*cax).captures };
+        let mut ci: usize = 0;
+        while ci < ccnt {
+            let cap = unsafe { capture_at(caps, ci) };
+            let cm = unsafe { (*cap).mode };
+            if cm == CAP_MUT_VIEW || cm == CAP_MOVE {
+                return true;
+            }
+            ci = ci + 1;
+        }
+        return false;
+    }
+    if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME {
+        return mb_block_may_write(mut_view(*b), unsafe { (*e).block });
+    }
+    if ek == HIR_EXPR_IF {
+        return mb_expr_may_write(mut_view(*b), unsafe { (*e).cond }) ||
+               mb_block_may_write(mut_view(*b), unsafe { (*e).block }) ||
+               mb_expr_may_write(mut_view(*b), unsafe { (*e).else_branch });
+    }
+    if ek == HIR_EXPR_MATCH {
+        if mb_expr_may_write(mut_view(*b), unsafe { (*e).cond }) {
+            return true;
+        }
+        let mut arm: *mut HirMatchArm = unsafe { (*e).arms };
+        while (arm as usize) != 0 {
+            if mb_expr_may_write(mut_view(*b), unsafe { (*arm).guard }) ||
+               mb_expr_may_write(mut_view(*b), unsafe { (*arm).body }) {
+                return true;
+            }
+            arm = unsafe { (*arm).next };
+        }
+        return false;
+    }
+    if ek == HIR_EXPR_LOOP {
+        return mb_block_may_write(mut_view(*b), unsafe { (*e).block });
+    }
+    if ek == HIR_EXPR_WHILE {
+        return mb_expr_may_write(mut_view(*b), unsafe { (*e).cond }) ||
+               mb_block_may_write(mut_view(*b), unsafe { (*e).block });
+    }
+    if ek == HIR_EXPR_CALL {
+        let vp = unsafe { thir_get_expr_variant(view(*b.thir), e as *const HirExpr) };
+        if (vp as usize) != 0 && (unsafe { *vp }) < 256u32 {
+            return mb_expr_list_may_write(mut_view(*b), unsafe { (*e).args });
+        }
+        let callee: *mut HirExpr = unsafe { (*e).callee };
+        if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+            let cvp = unsafe { thir_get_expr_variant(view(*b.thir), callee as *const HirExpr) };
+            if (cvp as usize) != 0 {
+                let iref = intrinsic_decode(unsafe { *cvp });
+                if iref.has_desc && iref.desc.cls == INTR_MIR_OP {
+                    return mb_expr_list_may_write(mut_view(*b), unsafe { (*e).args });
+                }
+            }
+            let c_ty = mb_expr_ty(mut_view(*b), callee);
+            if c_ty.v != 0u32 {
+                let ct = unsafe { type_get(view((*b.thir).interner), (TypeId { v: c_ty.v })) };
+                if (ct as usize) != 0 {
+                    let ck = unsafe { (*ct).kind };
+                    if ck == TY_BUILTIN_SIZE_OF || ck == TY_BUILTIN_ALIGN_OF || ck == TY_BUILTIN_NULL ||
+                       ck == TY_BUILTIN_NULL_MUT || ck == TY_BUILTIN_NEEDS_DROP ||
+                       ck == TY_BUILTIN_FN_ADDR || ck == TY_BUILTIN_STATIC_ADDR {
+                        return false;
+                    }
+                    if ck == TY_BUILTIN_LEN || ck == TY_BUILTIN_IS_NULL {
+                        return mb_expr_list_may_write(mut_view(*b), unsafe { (*e).args });
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if ek == HIR_EXPR_METHOD_CALL {
+        let mvp = unsafe { thir_get_expr_variant(view(*b.thir), e as *const HirExpr) };
+        if (mvp as usize) != 0 && (unsafe { *mvp }) < 256u32 {
+            return mb_expr_list_may_write(mut_view(*b), unsafe { (*e).args });
+        }
+        let mmp = unsafe { thir_get_expr_method(view(*b.thir), e as *const HirExpr) };
+        if ((mmp as usize) == 0 || (unsafe { *mmp as usize }) == 0) &&
+           (mvp as usize) != 0 && (unsafe { *mvp }) >= 256u32 {
+            let miref = intrinsic_decode(unsafe { *mvp });
+            if miref.has_desc && miref.desc.cls == INTR_MIR_OP {
+                return mb_expr_may_write(mut_view(*b), unsafe { (*e).receiver }) ||
+                       mb_expr_list_may_write(mut_view(*b), unsafe { (*e).args });
+            }
+        }
+        return true;
+    }
+    true
+}
+
+fn mb_sym_touches_local(b: view<MirBuilder>, sym: SymbolId, target_local_v: u32) -> bool {
+    if sym.v == 0u32 || target_local_v == 0u32 {
+        return false;
+    }
+    let mut gpl = mir_local_place(0u32);
+    if b.guard_place_count > 0 && mb_lookup_guard_place(b, (SymbolId { v: sym.v }), mut_view(gpl)) {
+        return gpl.local.v == target_local_v || mb_place_has_deref(view(gpl));
+    }
+    let mut loc = MirLocalId { v: 0u32 };
+    let mut is_sl = false;
+    if mb_lookup_sym(b, (SymbolId { v: sym.v }), mut_view(loc), mut_view(is_sl)) {
+        if loc.v == target_local_v {
+            return true;
+        }
+        if (b.body as usize) != 0 && (loc.v as usize) < (unsafe { (*b.body).local_count }) {
+            let decl = unsafe { mir_local_at((*b.body).locals, loc.v as usize) };
+            let lty_v = unsafe { (*decl).ty.v };
+            if lty_v != 0u32 {
+                let lt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: lty_v })) };
+                if (lt as usize) != 0 && ((unsafe { (*lt).kind }) == TY_VIEW || (unsafe { (*lt).kind }) == TY_MUT_VIEW) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if b.closure_capture_count > 0 && (b.closure_captures as usize) != 0 {
+        let mut ci: usize = 0;
+        while ci < b.closure_capture_count {
+            let cap = unsafe { capture_at(b.closure_captures as *mut ClosureCapture, ci) };
+            if (unsafe { (*cap).sym.v }) == sym.v {
+                return true;
+            }
+            ci = ci + 1;
+        }
+    }
+    if (b.hir as usize) != 0 {
+        let hit = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, (SymbolId { v: sym.v }));
+        if (hit as usize) != 0 && (unsafe { (*hit).kind }) == HIR_ITEM_STATIC && (unsafe { (*hit).addr_src } as usize) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn mb_block_touches_local_or_deref(b: mut_view<MirBuilder>, blk: *mut HirBlock, target_local_v: u32) -> bool {
+    if (blk as usize) == 0 || target_local_v == 0u32 {
+        return false;
+    }
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        if mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*st).left }, target_local_v) ||
+           mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*st).right }, target_local_v) ||
+           mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*st).expr }, target_local_v) ||
+           mb_block_touches_local_or_deref(mut_view(*b), unsafe { (*st).else_block }, target_local_v) {
+            return true;
+        }
+        st = unsafe { (*st).next };
+    }
+    false
+}
+
+fn mb_expr_list_touches_local_or_deref(b: mut_view<MirBuilder>, head: *mut HirExpr, target_local_v: u32) -> bool {
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_touches_local_or_deref(mut_view(*b), cur, target_local_v) {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn mb_field_list_touches_local_or_deref(b: mut_view<MirBuilder>, head: *mut HirFieldInit, target_local_v: u32) -> bool {
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*cur).expr }, target_local_v) {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn mb_expr_touches_local_or_deref(b: mut_view<MirBuilder>, e: *mut HirExpr, target_local_v: u32) -> bool {
+    if (e as usize) == 0 || target_local_v == 0u32 {
+        return false;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_LITERAL || ek == HIR_EXPR_ERROR {
+        return false;
+    }
+    if ek == HIR_EXPR_PATH {
+        return mb_sym_touches_local(view(*b), (SymbolId { v: unsafe { (*e).path.symbol.v } }), target_local_v);
+    }
+    if ek == HIR_EXPR_UNARY {
+        if (unsafe { (*e).op }) == UNOP_DEREF {
+            return true;
+        }
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).inner }, target_local_v);
+    }
+    if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+        let base_e: *mut HirExpr = unsafe { (*e).base };
+        if (base_e as usize) != 0 {
+            let bty = mb_expr_ty(mut_view(*b), base_e);
+            if bty.v != 0u32 {
+                let bt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: bty.v })) };
+                if (bt as usize) != 0 {
+                    let btk = unsafe { (*bt).kind };
+                    if btk == TY_PTR || btk == TY_VIEW || btk == TY_MUT_VIEW {
+                        return true;
+                    }
+                }
+            }
+        }
+        return mb_expr_touches_local_or_deref(mut_view(*b), base_e, target_local_v);
+    }
+    if ek == HIR_EXPR_INDEX {
+        let base_e: *mut HirExpr = unsafe { (*e).base };
+        if (base_e as usize) != 0 {
+            let bty = mb_expr_ty(mut_view(*b), base_e);
+            if bty.v != 0u32 {
+                let bt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: bty.v })) };
+                if (bt as usize) != 0 {
+                    let btk = unsafe { (*bt).kind };
+                    if btk == TY_PTR || btk == TY_VIEW || btk == TY_MUT_VIEW {
+                        return true;
+                    }
+                }
+            }
+        }
+        return mb_expr_touches_local_or_deref(mut_view(*b), base_e, target_local_v) ||
+               mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).index_arg }, target_local_v);
+    }
+    if ek == HIR_EXPR_CLOSURE {
+        let cty = mb_expr_ty(mut_view(*b), e);
+        if cty.v == 0u32 {
+            return true;
+        }
+        let cax = unsafe { type_get(view((*b.thir).interner), (TypeId { v: cty.v })) };
+        if (cax as usize) == 0 || (unsafe { (*cax).kind }) != TY_CLOSURE {
+            return true;
+        }
+        let ccnt = unsafe { (*cax).capture_count };
+        let caps = unsafe { (*cax).captures };
+        let mut ci: usize = 0;
+        while ci < ccnt {
+            let cap = unsafe { capture_at(caps, ci) };
+            if mb_sym_touches_local(view(*b), (SymbolId { v: unsafe { (*cap).sym.v } }), target_local_v) {
+                return true;
+            }
+            ci = ci + 1;
+        }
+        return false;
+    }
+    if ek == HIR_EXPR_VIEW || ek == HIR_EXPR_CAST || ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_JUMP {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).inner }, target_local_v);
+    }
+    if ek == HIR_EXPR_BINARY {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).left }, target_local_v) ||
+               mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).right }, target_local_v);
+    }
+    if ek == HIR_EXPR_RANGE {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).start_expr }, target_local_v) ||
+               mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).end_expr }, target_local_v);
+    }
+    if ek == HIR_EXPR_TUPLE {
+        return mb_expr_list_touches_local_or_deref(mut_view(*b), unsafe { (*e).elems }, target_local_v);
+    }
+    if ek == HIR_EXPR_ARRAY {
+        return mb_expr_list_touches_local_or_deref(mut_view(*b), unsafe { (*e).elems }, target_local_v) ||
+               mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).count_expr }, target_local_v);
+    }
+    if ek == HIR_EXPR_STRUCT {
+        return mb_field_list_touches_local_or_deref(mut_view(*b), unsafe { (*e).fields }, target_local_v);
+    }
+    if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME || ek == HIR_EXPR_LOOP {
+        return mb_block_touches_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v);
+    }
+    if ek == HIR_EXPR_IF {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).cond }, target_local_v) ||
+               mb_block_touches_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v) ||
+               mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).else_branch }, target_local_v);
+    }
+    if ek == HIR_EXPR_WHILE {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).cond }, target_local_v) ||
+               mb_block_touches_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v);
+    }
+    if ek == HIR_EXPR_FOR {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).iter }, target_local_v) ||
+               mb_block_touches_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v);
+    }
+    if ek == HIR_EXPR_MATCH {
+        if mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).cond }, target_local_v) {
+            return true;
+        }
+        let mut arm: *mut HirMatchArm = unsafe { (*e).arms };
+        while (arm as usize) != 0 {
+            if mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*arm).guard }, target_local_v) ||
+               mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*arm).body }, target_local_v) {
+                return true;
+            }
+            arm = unsafe { (*arm).next };
+        }
+        return false;
+    }
+    if ek == HIR_EXPR_CALL {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).callee }, target_local_v) ||
+               mb_expr_list_touches_local_or_deref(mut_view(*b), unsafe { (*e).args }, target_local_v);
+    }
+    if ek == HIR_EXPR_METHOD_CALL {
+        return mb_expr_touches_local_or_deref(mut_view(*b), unsafe { (*e).receiver }, target_local_v) ||
+               mb_expr_list_touches_local_or_deref(mut_view(*b), unsafe { (*e).args }, target_local_v);
+    }
+    true
+}
+
+fn mb_block_has_jump_or_await(blk: *mut HirBlock) -> bool {
+    if (blk as usize) == 0 {
+        return false;
+    }
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        if mb_expr_has_jump_or_await(unsafe { (*st).left }) ||
+           mb_expr_has_jump_or_await(unsafe { (*st).right }) ||
+           mb_expr_has_jump_or_await(unsafe { (*st).expr }) ||
+           mb_block_has_jump_or_await(unsafe { (*st).else_block }) {
+            return true;
+        }
+        st = unsafe { (*st).next };
+    }
+    false
+}
+
+fn mb_expr_has_jump_or_await(e: *mut HirExpr) -> bool {
+    if (e as usize) == 0 {
+        return false;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_LITERAL || ek == HIR_EXPR_PATH || ek == HIR_EXPR_ERROR || ek == HIR_EXPR_CLOSURE {
+        return false;
+    }
+    if ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_TRY || ek == HIR_EXPR_JUMP {
+        return true;
+    }
+    if mb_expr_has_jump_or_await(unsafe { (*e).inner }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).left }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).right }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).start_expr }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).end_expr }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).base }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).index_arg }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).count_expr }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).cond }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).else_branch }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).iter }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).callee }) ||
+       mb_expr_has_jump_or_await(unsafe { (*e).receiver }) ||
+       mb_block_has_jump_or_await(unsafe { (*e).block }) {
+        return true;
+    }
+    let mut el: *mut HirExpr = unsafe { (*e).elems };
+    while (el as usize) != 0 {
+        if mb_expr_has_jump_or_await(el) {
+            return true;
+        }
+        el = unsafe { (*el).next };
+    }
+    let mut ar: *mut HirExpr = unsafe { (*e).args };
+    while (ar as usize) != 0 {
+        if mb_expr_has_jump_or_await(ar) {
+            return true;
+        }
+        ar = unsafe { (*ar).next };
+    }
+    let mut fi: *mut HirFieldInit = unsafe { (*e).fields };
+    while (fi as usize) != 0 {
+        if mb_expr_has_jump_or_await(unsafe { (*fi).expr }) {
+            return true;
+        }
+        fi = unsafe { (*fi).next };
+    }
+    let mut arm: *mut HirMatchArm = unsafe { (*e).arms };
+    while (arm as usize) != 0 {
+        if mb_expr_has_jump_or_await(unsafe { (*arm).guard }) ||
+           mb_expr_has_jump_or_await(unsafe { (*arm).body }) {
+            return true;
+        }
+        arm = unsafe { (*arm).next };
+    }
+    false
+}
+
+fn mb_lhs_needs_rhs_first(b: mut_view<MirBuilder>, e: *mut HirExpr) -> bool {
+    let mut cur = e;
+    while (cur as usize) != 0 {
+        let lk = unsafe { (*cur).kind };
+        if lk == HIR_EXPR_FIELD || lk == HIR_EXPR_TUPLE_INDEX {
+            let base_e: *mut HirExpr = unsafe { (*cur).base };
+            if (base_e as usize) == 0 {
+                return false;
+            }
+            let bty = mb_expr_ty(mut_view(*b), base_e);
+            if bty.v != 0u32 {
+                let bt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: bty.v })) };
+                if (bt as usize) != 0 {
+                    let btk = unsafe { (*bt).kind };
+                    if btk == TY_PTR || btk == TY_VIEW || btk == TY_MUT_VIEW {
+                        return true;
+                    }
+                }
+            }
+            cur = base_e;
+        } else if lk == HIR_EXPR_PATH {
+            let sym = SymbolId { v: unsafe { (*cur).path.symbol.v } };
+            if sym.v == 0u32 {
+                return false;
+            }
+            let mut gpl = mir_local_place(0u32);
+            if b.guard_place_count > 0 && mb_lookup_guard_place(view(*b), (SymbolId { v: sym.v }), mut_view(gpl)) {
+                return true;
+            }
+            let mut loc = MirLocalId { v: 0u32 };
+            let mut is_sl = false;
+            if mb_lookup_sym(view(*b), (SymbolId { v: sym.v }), mut_view(loc), mut_view(is_sl)) {
+                if (b.body as usize) != 0 && (loc.v as usize) < (unsafe { (*b.body).local_count }) {
+                    let decl = unsafe { mir_local_at((*b.body).locals, loc.v as usize) };
+                    let loc_ty_v = unsafe { (*decl).ty.v };
+                    if loc_ty_v != 0u32 {
+                        let lt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: loc_ty_v })) };
+                        if (lt as usize) != 0 && ((unsafe { (*lt).kind }) == TY_VIEW || (unsafe { (*lt).kind }) == TY_MUT_VIEW) {
+                            let expr_ty = mb_expr_ty(mut_view(*b), cur);
+                            if expr_ty.v != 0u32 && expr_ty.v != loc_ty_v {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            if b.closure_capture_count > 0 && (b.closure_captures as usize) != 0 {
+                let mut ci: usize = 0;
+                while ci < b.closure_capture_count {
+                    let cap = unsafe { capture_at(b.closure_captures as *mut ClosureCapture, ci) };
+                    if (unsafe { (*cap).sym.v }) == sym.v {
+                        let cmode = unsafe { (*cap).mode };
+                        return cmode == CAP_VIEW || cmode == CAP_MUT_VIEW;
+                    }
+                    ci = ci + 1;
+                }
+            }
+            if (b.hir as usize) != 0 {
+                let hit = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, (SymbolId { v: sym.v }));
+                if (hit as usize) != 0 && (unsafe { (*hit).kind }) == HIR_ITEM_STATIC && (unsafe { (*hit).addr_src } as usize) != 0 {
+                    return true;
+                }
+            }
+            return false;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn mb_block_moves_local_or_deref(b: mut_view<MirBuilder>, blk: *mut HirBlock, target_local_v: u32) -> bool {
+    if (blk as usize) == 0 || target_local_v == 0u32 {
+        return false;
+    }
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        if mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*st).right }, target_local_v) ||
+           mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*st).expr }, target_local_v) ||
+           mb_block_moves_local_or_deref(mut_view(*b), unsafe { (*st).else_block }, target_local_v) {
+            return true;
+        }
+        st = unsafe { (*st).next };
+    }
+    false
+}
+
+fn mb_expr_list_moves_local_or_deref(b: mut_view<MirBuilder>, head: *mut HirExpr, target_local_v: u32) -> bool {
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_moves_local_or_deref(mut_view(*b), cur, target_local_v) {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn mb_field_list_moves_local_or_deref(b: mut_view<MirBuilder>, head: *mut HirFieldInit, target_local_v: u32) -> bool {
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        if mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*cur).expr }, target_local_v) {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn mb_expr_moves_local_or_deref(b: mut_view<MirBuilder>, e: *mut HirExpr, target_local_v: u32) -> bool {
+    if (e as usize) == 0 || target_local_v == 0u32 {
+        return false;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_LITERAL || ek == HIR_EXPR_ERROR || ek == HIR_EXPR_VIEW {
+        return false;
+    }
+    if ek == HIR_EXPR_PATH || ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX ||
+       (ek == HIR_EXPR_UNARY && (unsafe { (*e).op }) == UNOP_DEREF) ||
+       ek == HIR_EXPR_INDEX {
+        if mb_expr_names_place(mut_view(*b), e) {
+            let ety = mb_expr_ty(mut_view(*b), e);
+            if ety.v != 0u32 && !mb_type_is_copy(view(*b), (TypeId { v: ety.v })) {
+                if mb_expr_touches_local_or_deref(mut_view(*b), e, target_local_v) {
+                    return true;
+                }
+            }
+        }
+        if ek == HIR_EXPR_INDEX {
+            return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).index_arg }, target_local_v);
+        }
+        return false;
+    }
+    if ek == HIR_EXPR_CAST || ek == HIR_EXPR_UNARY || ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_JUMP {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).inner }, target_local_v);
+    }
+    if ek == HIR_EXPR_BINARY {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).left }, target_local_v) ||
+               mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).right }, target_local_v);
+    }
+    if ek == HIR_EXPR_RANGE {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).start_expr }, target_local_v) ||
+               mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).end_expr }, target_local_v);
+    }
+    if ek == HIR_EXPR_TUPLE {
+        return mb_expr_list_moves_local_or_deref(mut_view(*b), unsafe { (*e).elems }, target_local_v);
+    }
+    if ek == HIR_EXPR_ARRAY {
+        return mb_expr_list_moves_local_or_deref(mut_view(*b), unsafe { (*e).elems }, target_local_v) ||
+               mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).count_expr }, target_local_v);
+    }
+    if ek == HIR_EXPR_STRUCT {
+        return mb_field_list_moves_local_or_deref(mut_view(*b), unsafe { (*e).fields }, target_local_v);
+    }
+    if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME || ek == HIR_EXPR_LOOP {
+        return mb_block_moves_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v);
+    }
+    if ek == HIR_EXPR_IF {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).cond }, target_local_v) ||
+               mb_block_moves_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v) ||
+               mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).else_branch }, target_local_v);
+    }
+    if ek == HIR_EXPR_WHILE {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).cond }, target_local_v) ||
+               mb_block_moves_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v);
+    }
+    if ek == HIR_EXPR_FOR {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).iter }, target_local_v) ||
+               mb_block_moves_local_or_deref(mut_view(*b), unsafe { (*e).block }, target_local_v);
+    }
+    if ek == HIR_EXPR_MATCH {
+        if mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).cond }, target_local_v) {
+            return true;
+        }
+        let mut arm: *mut HirMatchArm = unsafe { (*e).arms };
+        while (arm as usize) != 0 {
+            if mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*arm).guard }, target_local_v) ||
+               mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*arm).body }, target_local_v) {
+                return true;
+            }
+            arm = unsafe { (*arm).next };
+        }
+        return false;
+    }
+    if ek == HIR_EXPR_CALL {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).callee }, target_local_v) ||
+               mb_expr_list_moves_local_or_deref(mut_view(*b), unsafe { (*e).args }, target_local_v);
+    }
+    if ek == HIR_EXPR_METHOD_CALL {
+        return mb_expr_moves_local_or_deref(mut_view(*b), unsafe { (*e).receiver }, target_local_v) ||
+               mb_expr_list_moves_local_or_deref(mut_view(*b), unsafe { (*e).args }, target_local_v);
+    }
+    false
+}
+
+fn mb_should_snapshot_op_before_expr(
+    b: mut_view<MirBuilder>,
+    op: view<MirOperand>,
+    op_ty: TypeId,
+    later_expr: *mut HirExpr
+) -> bool {
+    if (later_expr as usize) == 0 || !mb_operand_can_observe_write(view(*b), op) {
+        return false;
+    }
+    if !mb_op_is_immutable_copy_place(view(*b), op, (TypeId { v: op_ty.v })) &&
+       mb_expr_may_write(mut_view(*b), later_expr) {
+        return true;
+    }
+    if op_ty.v != 0u32 && !mb_type_is_copy(view(*b), (TypeId { v: op_ty.v })) {
+        if mb_place_has_deref(view(op.place)) ||
+           mb_expr_touches_local_or_deref(mut_view(*b), later_expr, op.place.local.v) {
+            return true;
+        }
+    } else if mb_expr_moves_local_or_deref(mut_view(*b), later_expr, op.place.local.v) {
+        return true;
+    }
+    false
+}
+
+fn mb_should_snapshot_op_in_list(
+    b: mut_view<MirBuilder>,
+    op: view<MirOperand>,
+    op_ty: TypeId,
+    idx: usize,
+    any_w: bool,
+    last_w: usize,
+    later_head: *mut HirExpr
+) -> bool {
+    if (later_head as usize) == 0 || !mb_operand_can_observe_write(view(*b), op) {
+        return false;
+    }
+    if any_w && idx < last_w &&
+       !mb_op_is_immutable_copy_place(view(*b), op, (TypeId { v: op_ty.v })) {
+        return true;
+    }
+    if op_ty.v != 0u32 && !mb_type_is_copy(view(*b), (TypeId { v: op_ty.v })) {
+        if mb_place_has_deref(view(op.place)) ||
+           mb_expr_list_touches_local_or_deref(mut_view(*b), later_head, op.place.local.v) {
+            return true;
+        }
+    } else if mb_expr_list_moves_local_or_deref(mut_view(*b), later_head, op.place.local.v) {
+        return true;
+    }
+    false
+}
+
+fn mb_struct_later_has_smaller_target(
+    b: view<MirBuilder>,
+    later_head: *mut HirFieldInit,
+    def_item: *mut HirItem,
+    is_enum_struct: bool,
+    v_idx: u32,
+    f_count: usize,
+    start_pos: usize,
+    cur_target: usize
+) -> bool {
+    if (def_item as usize) == 0 {
+        return false;
+    }
+    let mut fi = later_head;
+    let mut pos = start_pos;
+    while (fi as usize) != 0 {
+        let fi_sp = Span {
+            file: FileId { v: unsafe { (*fi).span.file.v } },
+            start: unsafe { (*fi).span.start },
+            end: unsafe { (*fi).span.end },
+        };
+        let fi_name = StrId { v: unsafe { (*fi).name.v } };
+        let mut tidx: usize = pos;
+        if is_enum_struct {
+            tidx = mb_find_enum_variant_field_index(b, def_item, v_idx, (StrId { v: fi_name.v }), view(fi_sp)) as usize;
+        } else {
+            tidx = mb_find_struct_field_index(b, def_item, (StrId { v: fi_name.v }), view(fi_sp)) as usize;
+        }
+        if tidx >= f_count {
+            tidx = pos;
+        }
+        if tidx < cur_target {
+            return true;
+        }
+        pos = pos + 1;
+        fi = unsafe { (*fi).next };
+    }
+    false
+}
+
+fn mb_snapshot_op_if_expr_writes(
+    b: mut_view<MirBuilder>,
+    op: mut_view<MirOperand>,
+    op_ty: TypeId,
+    sp: view<Span>,
+    later_expr: *mut HirExpr
+) {
+    if mb_should_snapshot_op_before_expr(mut_view(*b), view(*op), (TypeId { v: op_ty.v }), later_expr) {
+        mb_spill_operand_ty(mut_view(*b), op, (TypeId { v: op_ty.v }), sp);
+    }
 }
 
 fn mb_spill_agg_overlaps(b: mut_view<MirBuilder>, dest: view<MirPlace>, rv: mut_view<MirRvalue>, sp: view<Span>) {
@@ -66049,6 +67183,21 @@ fn mb_build_range_subslice_lvalue(
     let mut end_wide: u32 = 0u32;
     if has_start {
         start_loc = mb_expr_as_usize_local(mut_view(*b), start_expr, sp, mut_view(start_wide));
+        if has_end && start_wide == 0u32 && start_loc.v != 0u32 &&
+           mb_local_kind_of(view(*b), start_loc.v) != MIR_LOCAL_TEMP &&
+           mb_expr_may_write(mut_view(*b), end_expr) {
+            let usize_ty_s = TypeId { v: unsafe { (*b.thir).interner.t_usize.v } };
+            let st_tmp = mb_new_temp(mut_view(*b), usize_ty_s, sp);
+            let st_pl = mir_local_place(st_tmp.v);
+            let st_op = MirOperand {
+                kind: MIR_OP_COPY,
+                location: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+                place: mir_local_place(start_loc.v),
+                constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
+            };
+            mb_emit_assign_use(mut_view(*b), view(st_pl), view(st_op), sp);
+            start_loc = st_tmp;
+        }
     }
     if has_end {
         end_loc = mb_expr_as_usize_local(mut_view(*b), end_expr, sp, mut_view(end_wide));
@@ -66107,6 +67256,30 @@ fn mb_build_range_subslice_lvalue(
 }
 
 pub fn mir_build_lvalue(b: mut_view<MirBuilder>, expr: *mut HirExpr, out_is_slice_len: mut_view<bool>) -> MirPlace {
+    mb_build_lvalue_inner(mut_view(*b), expr, out_is_slice_len, true)
+}
+
+fn mb_local_root_may_mutate(b: view<MirBuilder>, local_v: u32) -> bool {
+    if local_v == 0u32 || (b.body as usize) == 0 || (local_v as usize) >= (unsafe { (*b.body).local_count }) {
+        return false;
+    }
+    let decl = unsafe { mir_local_at((*b.body).locals, local_v as usize) };
+    let lk = unsafe { (*decl).kind };
+    if lk == MIR_LOCAL_TEMP || lk == MIR_LOCAL_CONST {
+        return false;
+    }
+    if lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS {
+        return true;
+    }
+    unsafe { (*decl).mut_flag }
+}
+
+fn mb_build_lvalue_inner(
+    b: mut_view<MirBuilder>,
+    expr: *mut HirExpr,
+    out_is_slice_len: mut_view<bool>,
+    allow_range_base_temp: bool
+) -> MirPlace {
     *out_is_slice_len = false;
     if (expr as usize) == 0 {
         return mir_local_place(0u32);
@@ -66307,18 +67480,12 @@ pub fn mir_build_lvalue(b: mut_view<MirBuilder>, expr: *mut HirExpr, out_is_slic
         });
     } else if ek == HIR_EXPR_INDEX {
         let mut inner_sl: bool = false;
-        let base_pl = mir_build_lvalue(mut_view(*b), unsafe {
+        let mut base_pl = mir_build_lvalue(mut_view(*b), unsafe {
             (*expr).base
         }, mut_view(inner_sl));
         let idx_arg: *mut HirExpr = unsafe {
             (*expr).index_arg
         };
-        if (idx_arg as usize) != 0 && (unsafe { (*idx_arg).kind }) == HIR_EXPR_RANGE {
-            return mb_build_range_subslice_lvalue(mut_view(*b), expr, view(base_pl), idx_arg, view(sp));
-        }
-        let mut idx_wide: u32 = 0u32;
-        let mut idx_loc = mb_expr_as_usize_local(mut_view(*b), idx_arg, view(sp), mut_view(idx_wide));
-
         let base_ty = mb_expr_ty(mut_view(*b), unsafe {
             (*expr).base
         });
@@ -66331,15 +67498,6 @@ pub fn mir_build_lvalue(b: mut_view<MirBuilder>, expr: *mut HirExpr, out_is_slic
         } else {
             0 as *mut AxType
         };
-
-        if !b.is_diverged && (ax as usize) != 0 {
-            mb_emit_index_bounds_check(mut_view(*b), view(base_pl), ax, (MirLocalId { v: idx_loc.v }), idx_wide, view(sp));
-        }
-        // ADR-0044 §1: a 128-bit index is truncated to usize only after its check.
-        if idx_wide != 0u32 {
-            idx_loc = mb_wide_index_to_usize(mut_view(*b), idx_wide, view(sp));
-        }
-
         let mut is_slice_view = false;
         if (ax as usize) != 0 {
             let bk = unsafe {
@@ -66356,6 +67514,150 @@ pub fn mir_build_lvalue(b: mut_view<MirBuilder>, expr: *mut HirExpr, out_is_slic
                 }
             }
         }
+        if (idx_arg as usize) != 0 && mb_expr_may_write(mut_view(*b), idx_arg) {
+            if mb_place_has_non_temp_index(view(*b), view(base_pl)) && base_pl.proj_count > 0 {
+                let pbytes = mir_mul_usize(base_pl.proj_count, size_of<MirProjection>());
+                let new_projs = unsafe {
+                    arena_alloc_raw(mut_view(*b.arena), pbytes, align_of<MirProjection>()) as *mut MirProjection
+                };
+                let usize_ty_i = TypeId { v: unsafe { (*b.thir).interner.t_usize.v } };
+                let mut pi: usize = 0;
+                while pi < base_pl.proj_count {
+                    let src_p = unsafe { mir_proj_at(base_pl.projs, pi) };
+                    let dst_p = unsafe { mir_proj_at(new_projs, pi) };
+                    unsafe {
+                        *dst_p = *src_p;
+                    }
+                    let pk = unsafe { (*dst_p).kind };
+                    if pk == MIR_PROJ_INDEX {
+                        let il = unsafe { (*dst_p).index_local.v };
+                        if il != 0u32 && mb_local_kind_of(view(*b), il) != MIR_LOCAL_TEMP {
+                            let itmp = mb_new_temp(mut_view(*b), (TypeId { v: usize_ty_i.v }), view(sp));
+                            let ipl = mir_local_place(itmp.v);
+                            let iop = MirOperand {
+                                kind: MIR_OP_COPY,
+                                location: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+                                place: mir_local_place(il),
+                                constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
+                            };
+                            mb_emit_assign_use(mut_view(*b), view(ipl), view(iop), view(sp));
+                            unsafe { (*dst_p).index_local.v = itmp.v; }
+                        }
+                    } else if pk == MIR_PROJ_SUB_SLICE {
+                        if unsafe { (*dst_p).has_from } {
+                            let fl = unsafe { (*dst_p).from_local.v };
+                            if fl != 0u32 && mb_local_kind_of(view(*b), fl) != MIR_LOCAL_TEMP {
+                                let ftmp = mb_new_temp(mut_view(*b), (TypeId { v: usize_ty_i.v }), view(sp));
+                                let fpl = mir_local_place(ftmp.v);
+                                let fop = MirOperand {
+                                    kind: MIR_OP_COPY,
+                                    location: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+                                    place: mir_local_place(fl),
+                                    constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
+                                };
+                                mb_emit_assign_use(mut_view(*b), view(fpl), view(fop), view(sp));
+                                unsafe { (*dst_p).from_local.v = ftmp.v; }
+                            }
+                        }
+                        if unsafe { (*dst_p).has_to } {
+                            let tl = unsafe { (*dst_p).to_local.v };
+                            if tl != 0u32 && mb_local_kind_of(view(*b), tl) != MIR_LOCAL_TEMP {
+                                let ttmp = mb_new_temp(mut_view(*b), (TypeId { v: usize_ty_i.v }), view(sp));
+                                let tpl = mir_local_place(ttmp.v);
+                                let top = MirOperand {
+                                    kind: MIR_OP_COPY,
+                                    location: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+                                    place: mir_local_place(tl),
+                                    constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
+                                };
+                                mb_emit_assign_use(mut_view(*b), view(tpl), view(top), view(sp));
+                                unsafe { (*dst_p).to_local.v = ttmp.v; }
+                            }
+                        }
+                    }
+                    pi = pi + 1;
+                }
+                base_pl.projs = new_projs;
+            }
+            let is_range_idx = (unsafe { (*idx_arg).kind }) == HIR_EXPR_RANGE;
+            if is_slice_view && (!is_range_idx || allow_range_base_temp) &&
+               base_ty.v != 0u32 && mb_type_is_copy(view(*b), (TypeId { v: base_ty.v })) &&
+               (base_pl.proj_count > 0 || mb_local_root_may_mutate(view(*b), base_pl.local.v)) {
+                let rtmp = mb_new_temp(mut_view(*b), (TypeId { v: base_ty.v }), view(sp));
+                let rpl = mir_local_place(rtmp.v);
+                let mut rop = mb_zero_operand(MIR_OP_COPY);
+                rop.location.file.v = sp.file.v;
+                rop.location.start = sp.start;
+                rop.location.end = sp.end;
+                mir_copy_place(mut_view(rop.place), view(base_pl));
+                mb_emit_assign_use(mut_view(*b), view(rpl), view(rop), view(sp));
+                base_pl = rpl;
+            } else if !is_range_idx && mb_place_has_deref(view(base_pl)) {
+                let mut last_d: usize = 0;
+                let mut di: usize = 0;
+                while di < base_pl.proj_count {
+                    if (unsafe { (*mir_proj_at(base_pl.projs, di)).kind }) == MIR_PROJ_DEREF {
+                        last_d = di;
+                    }
+                    di = di + 1;
+                }
+                if last_d > 0 || mb_local_root_may_mutate(view(*b), base_pl.local.v) {
+                    let ptr_pl = MirPlace {
+                        local: MirLocalId { v: base_pl.local.v },
+                        region: base_pl.region,
+                        view_kind: base_pl.view_kind,
+                        projs: base_pl.projs,
+                        proj_count: last_d,
+                        drop_flag: MIR_DROP_FLAG_NONE,
+                    };
+                    let ptr_ty = unsafe { mir_drop_place_type(view(*b.body), view(*b.thir), view(ptr_pl)) };
+                    if ptr_ty.v != 0u32 && mb_type_is_copy(view(*b), (TypeId { v: ptr_ty.v })) {
+                        let ptmp = mb_new_temp(mut_view(*b), (TypeId { v: ptr_ty.v }), view(sp));
+                        let ppl = mir_local_place(ptmp.v);
+                        let mut pop = mb_zero_operand(MIR_OP_COPY);
+                        pop.location.file.v = sp.file.v;
+                        pop.location.start = sp.start;
+                        pop.location.end = sp.end;
+                        mir_copy_place(mut_view(pop.place), view(ptr_pl));
+                        mb_emit_assign_use(mut_view(*b), view(ppl), view(pop), view(sp));
+                        let rem_cnt = base_pl.proj_count - last_d;
+                        let rbytes = mir_mul_usize(rem_cnt, size_of<MirProjection>());
+                        let rem_projs = unsafe {
+                            arena_alloc_raw(mut_view(*b.arena), rbytes, align_of<MirProjection>()) as *mut MirProjection
+                        };
+                        let mut rj: usize = 0;
+                        while rj < rem_cnt {
+                            let sp_r = unsafe { mir_proj_at(base_pl.projs, last_d + rj) };
+                            let dp_r = unsafe { mir_proj_at(rem_projs, rj) };
+                            unsafe { *dp_r = *sp_r; }
+                            rj = rj + 1;
+                        }
+                        base_pl = MirPlace {
+                            local: MirLocalId { v: ptmp.v },
+                            region: 0u8,
+                            view_kind: 0u8,
+                            projs: rem_projs,
+                            proj_count: rem_cnt,
+                            drop_flag: MIR_DROP_FLAG_NONE,
+                        };
+                    }
+                }
+            }
+        }
+        if (idx_arg as usize) != 0 && (unsafe { (*idx_arg).kind }) == HIR_EXPR_RANGE {
+            return mb_build_range_subslice_lvalue(mut_view(*b), expr, view(base_pl), idx_arg, view(sp));
+        }
+        let mut idx_wide: u32 = 0u32;
+        let mut idx_loc = mb_expr_as_usize_local(mut_view(*b), idx_arg, view(sp), mut_view(idx_wide));
+
+        if !b.is_diverged && (ax as usize) != 0 {
+            mb_emit_index_bounds_check(mut_view(*b), view(base_pl), ax, (MirLocalId { v: idx_loc.v }), idx_wide, view(sp));
+        }
+        // ADR-0044 §1: a 128-bit index is truncated to usize only after its check.
+        if idx_wide != 0u32 {
+            idx_loc = mb_wide_index_to_usize(mut_view(*b), idx_wide, view(sp));
+        }
+
         if is_slice_view {
             let deref_pl = mb_append_proj_deref(mut_view(*b), view(base_pl));
             return mb_append_proj_index(mut_view(*b), view(deref_pl), (MirLocalId {
@@ -67000,6 +68302,7 @@ fn mb_build_op_trait_binary(
             constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
         };
         mb_build_expr_as_operand(mut_view(*b), left_expr, mut_view(op0));
+        mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(op0), (TypeId { v: left_ty.v }), sp, right_expr);
         unsafe { mir_copy_operand(mut_view(*arg0_dst), view(op0)); }
     }
     let right_ty = mb_expr_ty(mut_view(*b), right_expr);
@@ -67053,6 +68356,9 @@ fn mb_build_op_trait_binary(
     unsafe {
         mb_consume_op(mut_view(*b), view(*arg0_dst));
         mb_consume_op(mut_view(*b), view(*arg1_dst));
+    }
+    if b.is_diverged {
+        return;
     }
     let next_bb = mb_new_bb(mut_view(*b), false);
     let is_post_cmp = op == BINOP_NE || op == BINOP_LT || op == BINOP_LE || op == BINOP_GT || op == BINOP_GE;
@@ -67405,6 +68711,8 @@ fn mb_build_binary_expr(b: mut_view<MirBuilder>, expr: *mut HirExpr, dest: mut_v
         }
     };
     mb_build_expr_as_operand(mut_view(*b), left_expr, mut_view(lhs));
+    let lty0 = mb_expr_ty(mut_view(*b), left_expr);
+    mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(lhs), (TypeId { v: lty0.v }), view(sp), right_expr);
     let mut rhs = MirOperand {
         kind: MIR_OP_COPY, location: Span {
             file: FileId {
@@ -67423,11 +68731,31 @@ fn mb_build_binary_expr(b: mut_view<MirBuilder>, expr: *mut HirExpr, dest: mut_v
         }
     };
     mb_build_expr_as_operand(mut_view(*b), right_expr, mut_view(rhs));
+    let rty0 = mb_expr_ty(mut_view(*b), right_expr);
+    mb_finish_binary_operands(mut_view(*b), expr, op, view(lhs), (TypeId { v: lty0.v }), view(rhs), (TypeId { v: rty0.v }), dest, view(sp));
+}
+
+fn mb_finish_binary_operands(
+    b: mut_view<MirBuilder>,
+    expr: *mut HirExpr,
+    op: u8,
+    lhs_in: view<MirOperand>,
+    lty_in: TypeId,
+    rhs_in: view<MirOperand>,
+    rty_in: TypeId,
+    dest: mut_view<MirPlace>,
+    sp_in: view<Span>
+) {
+    let sp = Span { file: FileId { v: sp_in.file.v }, start: sp_in.start, end: sp_in.end };
+    let mut lhs = mb_zero_operand(MIR_OP_COPY);
+    mir_copy_operand(mut_view(lhs), lhs_in);
+    let mut rhs = mb_zero_operand(MIR_OP_COPY);
+    mir_copy_operand(mut_view(rhs), rhs_in);
 
     let mut is_checked = false;
     let binop = mb_ast_binop_to_mir(op, mut_view(is_checked));
-    let mut lty = mb_expr_ty(mut_view(*b), left_expr);
-    let mut rty = mb_expr_ty(mut_view(*b), right_expr);
+    let mut lty = TypeId { v: lty_in.v };
+    let mut rty = TypeId { v: rty_in.v };
     let lt = unsafe {
         type_get(view((*b.thir).interner), (TypeId {
             v: lty.v
@@ -67469,6 +68797,9 @@ fn mb_build_binary_expr(b: mut_view<MirBuilder>, expr: *mut HirExpr, dest: mut_v
         mb_consume_op(mut_view(*b), view(callee_op));
         mb_consume_op(mut_view(*b), view(lhs));
         mb_consume_op(mut_view(*b), view(rhs));
+        if b.is_diverged {
+            return;
+        }
         let next_bb = mb_new_bb(mut_view(*b), false);
         let bb = unsafe {
             mir_bb_at((*b.body).bbs, b.curr_bb.v as usize)
@@ -68200,6 +69531,7 @@ fn mb_build_index_special_expr(
                 constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
             };
             mb_build_expr_as_operand(mut_view(*b), base_expr, mut_view(op0));
+            mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(op0), (TypeId { v: actual_base_ty.v }), sp, unsafe { (*expr).index_arg });
             unsafe { mir_copy_operand(mut_view(*arg0_dst), view(op0)); }
         }
         let arg1_dst = unsafe { mir_op_at(args_arr, 1) };
@@ -68214,6 +69546,9 @@ fn mb_build_index_special_expr(
         unsafe {
             mb_consume_op(mut_view(*b), view(*arg0_dst));
             mb_consume_op(mut_view(*b), view(*arg1_dst));
+        }
+        if b.is_diverged {
+            return true;
         }
         let next_bb = mb_new_bb(mut_view(*b), false);
         let bb = unsafe { mir_bb_at((*b.body).bbs, b.curr_bb.v as usize) };
@@ -68237,8 +69572,74 @@ fn mb_build_index_special_expr(
     }
     let idx_arg_e: *mut HirExpr = unsafe { (*expr).index_arg };
     if (idx_arg_e as usize) != 0 && (unsafe { (*idx_arg_e).kind }) == HIR_EXPR_RANGE {
+        if has_dest && dest.proj_count == 0 && dest.local.v != 0u32 && mb_expr_may_write(mut_view(*b), idx_arg_e) {
+            let r_base_e: *mut HirExpr = unsafe { (*expr).base };
+            let r_base_ty = mb_expr_ty(mut_view(*b), r_base_e);
+            let mut r_is_sv = false;
+            if r_base_ty.v != 0u32 && r_base_ty.v == e_ty_v && mb_type_is_copy(view(*b), (TypeId { v: r_base_ty.v })) {
+                let r_ax = unsafe { type_get(view((*b.thir).interner), (TypeId { v: r_base_ty.v })) };
+                if (r_ax as usize) != 0 {
+                    let r_bk = unsafe { (*r_ax).kind };
+                    if (r_bk == TY_VIEW || r_bk == TY_MUT_VIEW) && (unsafe { (*r_ax).pointee.v }) != 0u32 {
+                        let r_pt = unsafe { type_get(view((*b.thir).interner), (TypeId { v: (*r_ax).pointee.v })) };
+                        if (r_pt as usize) != 0 && (unsafe { (*r_pt).kind }) == TY_SLICE {
+                            r_is_sv = true;
+                        }
+                    }
+                }
+            }
+            if r_is_sv {
+                let dk = mb_local_kind_of(view(*b), dest.local.v);
+                let can_use_dest = dk == MIR_LOCAL_TEMP ||
+                    ((dk == MIR_LOCAL_USER || dk == MIR_LOCAL_ARG) &&
+                     !mb_expr_touches_local_or_deref(mut_view(*b), idx_arg_e, dest.local.v) &&
+                     !mb_expr_has_jump_or_await(idx_arg_e));
+                if can_use_dest {
+                    let mut dsl_b = false;
+                    let r_base_pl = mir_build_lvalue(mut_view(*b), r_base_e, mut_view(dsl_b));
+                    if (r_base_pl.proj_count > 0 || mb_local_root_may_mutate(view(*b), r_base_pl.local.v)) &&
+                       !(r_base_pl.proj_count == 0 && r_base_pl.local.v == dest.local.v) {
+                        let mut rop = mb_zero_operand(MIR_OP_COPY);
+                        rop.location.file.v = sp.file.v;
+                        rop.location.start = sp.start;
+                        rop.location.end = sp.end;
+                        mir_copy_place(mut_view(rop.place), view(r_base_pl));
+                        mb_emit_assign_use(mut_view(*b), dest, view(rop), sp);
+                        let p_snap = mb_build_range_subslice_lvalue(mut_view(*b), expr, dest, idx_arg_e, sp);
+                        if !b.is_diverged {
+                            let t_s = unsafe { type_get(view((*b.thir).interner), (TypeId { v: e_ty_v })) };
+                            let bk_s = if (t_s as usize) != 0 && (unsafe { (*t_s).kind }) == TY_MUT_VIEW {
+                                MIR_BORROW_MUT
+                            } else {
+                                MIR_BORROW_SHARED
+                            };
+                            let mut ref_rv_s = MirRvalue {
+                                kind: MIR_RVALUE_REF,
+                                use_op: mb_zero_operand(MIR_OP_COPY),
+                                repeat_count: 0u64,
+                                repeat_count_op: 0 as *mut MirOperand,
+                                borrow_kind: bk_s,
+                                place: mir_local_place(0u32),
+                                cast_kind: MIR_CAST_INT_TO_INT,
+                                target_ty: TypeId { v: 0u32 },
+                                bin_op: MIR_BINOP_ADD,
+                                lhs: mb_zero_operand(MIR_OP_COPY),
+                                rhs: mb_zero_operand(MIR_OP_COPY),
+                                un_op: MIR_UNOP_NOT,
+                                variant_idx: 0u32,
+                                operands: 0 as *mut MirOperand,
+                                operand_count: 0,
+                            };
+                            mir_copy_place(mut_view(ref_rv_s.place), view(p_snap));
+                            mb_emit_assign(mut_view(*b), dest, view(ref_rv_s), sp);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
         let mut dsl_r = false;
-        let p = mir_build_lvalue(mut_view(*b), expr, mut_view(dsl_r));
+        let p = mb_build_lvalue_inner(mut_view(*b), expr, mut_view(dsl_r), !has_dest || dest.proj_count > 0);
         if has_dest {
             let t = unsafe { type_get(view((*b.thir).interner), (TypeId { v: e_ty_v })) };
             let bk = if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_MUT_VIEW {
@@ -68318,6 +69719,11 @@ pub fn mir_build_expr(
         }
         let mut ops: *mut MirOperand = 0 as *mut MirOperand;
         if f_count > 0 {
+            let mut last_vw: usize = 0;
+            let mut any_vw = false;
+            if f_count > 1 {
+                any_vw = mb_last_write_in_expr_list(mut_view(*b), unsafe { (*arg_head).next }, 1, mut_view(last_vw));
+            }
             let bytes = mir_mul_usize(f_count, size_of<MirOperand>());
             ops = unsafe {
                 arena_alloc_raw(mut_view(*b.arena), bytes, align_of<MirOperand>()) as *mut MirOperand
@@ -68343,6 +69749,10 @@ pub fn mir_build_expr(
                     }
                 };
                 mb_build_expr_as_operand(mut_view(*b), cur_a, mut_view(op_i));
+                let v_aty = mb_expr_ty(mut_view(*b), cur_a);
+                if mb_should_snapshot_op_in_list(mut_view(*b), view(op_i), (TypeId { v: v_aty.v }), idx, any_vw, last_vw, unsafe { (*cur_a).next }) {
+                    mb_spill_operand_ty(mut_view(*b), mut_view(op_i), (TypeId { v: v_aty.v }), view(sp));
+                }
                 let dst_op = unsafe {
                     mir_op_at(ops, idx)
                 };
@@ -68855,6 +70265,13 @@ pub fn mir_build_expr(
         }
         let mut ops: *mut MirOperand = 0 as *mut MirOperand;
         if cnt > 0 {
+            let mut last_tw: usize = 0;
+            let mut any_tw = false;
+            if cnt > 1 {
+                let tw_head: *mut HirExpr = unsafe { (*expr).elems };
+                let tw_next: *mut HirExpr = unsafe { (*tw_head).next };
+                any_tw = mb_last_write_in_expr_list(mut_view(*b), tw_next, 1, mut_view(last_tw));
+            }
             let bytes = mir_mul_usize(cnt, size_of<MirOperand>());
             ops = unsafe {
                 arena_alloc_raw(mut_view(*b.arena), bytes, align_of<MirOperand>()) as *mut MirOperand
@@ -68882,6 +70299,10 @@ pub fn mir_build_expr(
                     }
                 };
                 mb_build_expr_as_operand(mut_view(*b), el, mut_view(op_i));
+                let t_ety = mb_expr_ty(mut_view(*b), el);
+                if mb_should_snapshot_op_in_list(mut_view(*b), view(op_i), (TypeId { v: t_ety.v }), i, any_tw, last_tw, unsafe { (*el).next }) {
+                    mb_spill_operand_ty(mut_view(*b), mut_view(op_i), (TypeId { v: t_ety.v }), view(sp));
+                }
                 let dst_op = unsafe {
                     mir_op_at(ops, i)
                 };
@@ -68959,6 +70380,8 @@ pub fn mir_build_expr(
             mb_build_expr_as_operand(mut_view(*b), unsafe {
                 (*expr).elems
             }, mut_view(elem_op));
+            let rep_ety = mb_expr_ty(mut_view(*b), unsafe { (*expr).elems });
+            mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(elem_op), (TypeId { v: rep_ety.v }), view(sp), count_expr);
             let mut cnt_op = MirOperand {
                 kind: MIR_OP_COPY, location: Span {
                     file: FileId {
@@ -69033,6 +70456,13 @@ pub fn mir_build_expr(
             }
             let mut ops: *mut MirOperand = 0 as *mut MirOperand;
             if cnt > 0 {
+                let mut last_aw: usize = 0;
+                let mut any_aw = false;
+                if cnt > 1 {
+                    let aw_head: *mut HirExpr = unsafe { (*expr).elems };
+                    let aw_next: *mut HirExpr = unsafe { (*aw_head).next };
+                    any_aw = mb_last_write_in_expr_list(mut_view(*b), aw_next, 1, mut_view(last_aw));
+                }
                 let bytes = mir_mul_usize(cnt, size_of<MirOperand>());
                 ops = unsafe {
                     arena_alloc_raw(mut_view(*b.arena), bytes, align_of<MirOperand>()) as *mut MirOperand
@@ -69060,6 +70490,10 @@ pub fn mir_build_expr(
                         }
                     };
                     mb_build_expr_as_operand(mut_view(*b), el, mut_view(op_i));
+                    let a_ety = mb_expr_ty(mut_view(*b), el);
+                    if mb_should_snapshot_op_in_list(mut_view(*b), view(op_i), (TypeId { v: a_ety.v }), i, any_aw, last_aw, unsafe { (*el).next }) {
+                        mb_spill_operand_ty(mut_view(*b), mut_view(op_i), (TypeId { v: a_ety.v }), view(sp));
+                    }
                     let dst_op = unsafe {
                         mir_op_at(ops, i)
                     };
@@ -69194,6 +70628,11 @@ pub fn mir_build_expr(
             let mut fi: *mut HirFieldInit = unsafe {
                 (*expr).fields
             };
+            let mut last_fw: usize = 0;
+            let mut any_fw = false;
+            if (fi as usize) != 0 && (unsafe { (*fi).next as usize }) != 0 {
+                any_fw = mb_last_write_in_field_list(mut_view(*b), unsafe { (*fi).next }, 1, mut_view(last_fw));
+            }
             let mut pos_idx: usize = 0;
             while ((fi as usize) != 0) {
                 let fi_sp = Span {
@@ -69242,6 +70681,26 @@ pub fn mir_build_expr(
                     mb_build_expr_as_operand(mut_view(*b), unsafe {
                         (*fi).expr
                     }, mut_view(op_f));
+                    let f_ety = mb_expr_ty(mut_view(*b), unsafe { (*fi).expr });
+                    let f_next: *mut HirFieldInit = unsafe { (*fi).next };
+                    let mut spill_f = false;
+                    if (f_next as usize) != 0 && mb_operand_can_observe_write(view(*b), view(op_f)) {
+                        if any_fw && pos_idx < last_fw &&
+                           !mb_op_is_immutable_copy_place(view(*b), view(op_f), (TypeId { v: f_ety.v })) {
+                            spill_f = true;
+                        } else if f_ety.v != 0u32 && !mb_type_is_copy(view(*b), (TypeId { v: f_ety.v })) {
+                            if mb_place_has_deref(view(op_f.place)) ||
+                               mb_struct_later_has_smaller_target(view(*b), f_next, def_item, is_enum_struct, v_idx, f_count, pos_idx + 1, target_idx) ||
+                               mb_field_list_touches_local_or_deref(mut_view(*b), f_next, op_f.place.local.v) {
+                                spill_f = true;
+                            }
+                        } else if mb_field_list_moves_local_or_deref(mut_view(*b), f_next, op_f.place.local.v) {
+                            spill_f = true;
+                        }
+                    }
+                    if spill_f {
+                        mb_spill_operand_ty(mut_view(*b), mut_view(op_f), (TypeId { v: f_ety.v }), view(fi_sp));
+                    }
                     let dst_op = unsafe {
                         mir_op_at(ops, target_idx)
                     };
@@ -69824,6 +71283,8 @@ fn mb_build_intrinsic_mir_op(
     mb_build_expr_as_operand(mut_view(*b), arg0, mut_view(a));
     let mut a2 = mb_intr_copy_op(mir_local_place(0u32));
     if want == 2 {
+        let a0_ty_s = mb_expr_ty(mut_view(*b), arg0);
+        mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(a), (TypeId { v: a0_ty_s.v }), sp, arg1);
         mb_build_expr_as_operand(mut_view(*b), arg1, mut_view(a2));
     }
 
@@ -70363,6 +71824,7 @@ fn mb_try_build_atomic_method_call(
         return true;
     }
     if mb_sv_eq_kw(view(m_sv), 104, 5) {
+        mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(ptr_op), (TypeId { v: recv_ty.v }), sp, arg0);
         let mut val_op = mb_intr_copy_op(mir_local_place(0u32));
         mb_build_expr_as_operand(mut_view(*b), arg0, mut_view(val_op));
         let arg1: *mut HirExpr = if (arg0 as usize) != 0 { unsafe { (*arg0).next } } else { 0 as *mut HirExpr };
@@ -70380,6 +71842,7 @@ fn mb_try_build_atomic_method_call(
     else if mb_sv_eq_kw(view(m_sv), 144, 8) { rmw_op = MIR_ATOMIC_FETCH_OR; }
     else if mb_sv_eq_kw(view(m_sv), 152, 9) { rmw_op = MIR_ATOMIC_FETCH_XOR; }
     if rmw_op != 255u8 {
+        mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(ptr_op), (TypeId { v: recv_ty.v }), sp, arg0);
         let mut val_op = mb_intr_copy_op(mir_local_place(0u32));
         mb_build_expr_as_operand(mut_view(*b), arg0, mut_view(val_op));
         let arg1: *mut HirExpr = if (arg0 as usize) != 0 { unsafe { (*arg0).next } } else { 0 as *mut HirExpr };
@@ -70390,10 +71853,16 @@ fn mb_try_build_atomic_method_call(
     let is_cmpxchg = mb_sv_eq_kw(view(m_sv), 161, 16);
     let is_cmpxchg_weak = mb_sv_eq_kw(view(m_sv), 177, 21);
     if is_cmpxchg || is_cmpxchg_weak {
+        let arg1: *mut HirExpr = if (arg0 as usize) != 0 { unsafe { (*arg0).next } } else { 0 as *mut HirExpr };
+        if mb_operand_can_observe_write(view(*b), view(ptr_op)) &&
+           (mb_expr_may_write(mut_view(*b), arg0) || mb_expr_may_write(mut_view(*b), arg1)) {
+            mb_spill_operand_ty(mut_view(*b), mut_view(ptr_op), (TypeId { v: recv_ty.v }), sp);
+        }
         let mut exp_op = mb_intr_copy_op(mir_local_place(0u32));
         let mut des_op = mb_intr_copy_op(mir_local_place(0u32));
         mb_build_expr_as_operand(mut_view(*b), arg0, mut_view(exp_op));
-        let arg1: *mut HirExpr = if (arg0 as usize) != 0 { unsafe { (*arg0).next } } else { 0 as *mut HirExpr };
+        let exp_ty = mb_expr_ty(mut_view(*b), arg0);
+        mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(exp_op), (TypeId { v: exp_ty.v }), sp, arg1);
         mb_build_expr_as_operand(mut_view(*b), arg1, mut_view(des_op));
         let arg2: *mut HirExpr = if (arg1 as usize) != 0 { unsafe { (*arg1).next } } else { 0 as *mut HirExpr };
         let arg3: *mut HirExpr = if (arg2 as usize) != 0 { unsafe { (*arg2).next } } else { 0 as *mut HirExpr };
@@ -71108,6 +72577,12 @@ fn mb_build_control_or_call_expr(
         }
         let mut args_arr: *mut MirOperand = 0 as *mut MirOperand;
         if arg_count > 0 {
+            let mut last_cw: usize = 0;
+            let any_cw = mb_last_write_in_expr_list(mut_view(*b), unsafe { (*expr).args }, 1, mut_view(last_cw));
+            let c_ty_sp = mb_expr_ty(mut_view(*b), callee_expr);
+            if mb_should_snapshot_op_in_list(mut_view(*b), view(callee_op), (TypeId { v: c_ty_sp.v }), 0, any_cw, last_cw, unsafe { (*expr).args }) {
+                mb_spill_operand_ty(mut_view(*b), mut_view(callee_op), (TypeId { v: c_ty_sp.v }), view(sp));
+            }
             let bytes = mir_mul_usize(arg_count, size_of<MirOperand>());
             args_arr = unsafe {
                 arena_alloc_raw(mut_view(*b.arena), bytes, align_of<MirOperand>()) as *mut MirOperand
@@ -71135,6 +72610,10 @@ fn mb_build_control_or_call_expr(
                     }
                 };
                 mb_build_expr_as_operand(mut_view(*b), cur_a, mut_view(op_a));
+                let c_aty = mb_expr_ty(mut_view(*b), cur_a);
+                if mb_should_snapshot_op_in_list(mut_view(*b), view(op_a), (TypeId { v: c_aty.v }), 1 + i, any_cw, last_cw, unsafe { (*cur_a).next }) {
+                    mb_spill_operand_ty(mut_view(*b), mut_view(op_a), (TypeId { v: c_aty.v }), view(sp));
+                }
                 let dst_op = unsafe {
                     mir_op_at(args_arr, i)
                 };
@@ -71158,6 +72637,9 @@ fn mb_build_control_or_call_expr(
                 mb_consume_op(mut_view(*b), view(*op_ci));
             }
             ci = ci + 1;
+        }
+        if b.is_diverged {
+            return;
         }
         let next_bb = mb_new_bb(mut_view(*b), false);
         let bb = unsafe {
@@ -71394,6 +72876,17 @@ fn mb_build_control_or_call_expr(
         });
         let mut args_arr: *mut MirOperand = 0 as *mut MirOperand;
         if total_args > 0 {
+            let mut last_mw: usize = 0;
+            let mut any_mw = false;
+            if has_self {
+                if explicit_args > 0 {
+                    any_mw = mb_last_write_in_expr_list(mut_view(*b), unsafe { (*expr).args }, 1, mut_view(last_mw));
+                }
+            } else if explicit_args > 1 {
+                let mw_head: *mut HirExpr = unsafe { (*expr).args };
+                let mw_next: *mut HirExpr = unsafe { (*mw_head).next };
+                any_mw = mb_last_write_in_expr_list(mut_view(*b), mw_next, 1, mut_view(last_mw));
+            }
             let bytes = mir_mul_usize(total_args, size_of<MirOperand>());
             args_arr = unsafe {
                 arena_alloc_raw(mut_view(*b.arena), bytes, align_of<MirOperand>()) as *mut MirOperand
@@ -71571,6 +73064,9 @@ fn mb_build_control_or_call_expr(
                         }
                     };
                     mb_build_expr_as_operand(mut_view(*b), recv, mut_view(op0));
+                    if mb_should_snapshot_op_in_list(mut_view(*b), view(op0), (TypeId { v: recv_ty.v }), 0, any_mw, last_mw, unsafe { (*expr).args }) {
+                        mb_spill_operand_ty(mut_view(*b), mut_view(op0), (TypeId { v: recv_ty.v }), view(sp));
+                    }
                     unsafe {
                         mir_copy_operand(mut_view(*dst0), view(op0));
                     }
@@ -71599,6 +73095,10 @@ fn mb_build_control_or_call_expr(
                     }
                 };
                 mb_build_expr_as_operand(mut_view(*b), cur_a, mut_view(op_a));
+                let m_aty = mb_expr_ty(mut_view(*b), cur_a);
+                if mb_should_snapshot_op_in_list(mut_view(*b), view(op_a), (TypeId { v: m_aty.v }), idx, any_mw, last_mw, unsafe { (*cur_a).next }) {
+                    mb_spill_operand_ty(mut_view(*b), mut_view(op_a), (TypeId { v: m_aty.v }), view(sp));
+                }
                 let dst_op = unsafe {
                     mir_op_at(args_arr, idx)
                 };
@@ -71621,6 +73121,9 @@ fn mb_build_control_or_call_expr(
                 mb_consume_op(mut_view(*b), view(*op_mci));
             }
             mci = mci + 1;
+        }
+        if b.is_diverged {
+            return;
         }
         let next_bb = mb_new_bb(mut_view(*b), false);
         let bb = unsafe {
@@ -72873,7 +74376,44 @@ pub fn mir_build_stmt(b: mut_view<MirBuilder>, stmt: *mut HirStmt) {
         let lhs_ty = mb_expr_ty(mut_view(*b), unsafe {
             (*stmt).left
         });
-        if unsafe { mir_type_needs_drop_in((TypeId { v: lhs_ty.v }), view(*b.thir), view(*b.hir), b.db, view(*b.str_in)) } {
+        let st_l: *mut HirExpr = unsafe { (*stmt).left };
+        let st_r: *mut HirExpr = unsafe { (*stmt).right };
+        let mut is_compound_assign = false;
+        if (st_l as usize) != 0 && (st_r as usize) != 0 && (unsafe { (*st_r).kind }) == HIR_EXPR_BINARY &&
+           (unsafe { (*st_r).span.file.v }) == sp.file.v &&
+           (unsafe { (*st_r).span.start }) == sp.start &&
+           (unsafe { (*st_r).span.end }) == sp.end {
+            let rl: *mut HirExpr = unsafe { (*st_r).left };
+            let cmp_mp = unsafe { thir_get_expr_method(view(*b.thir), st_r as *const HirExpr) };
+            if (rl as usize) != 0 && (rl as usize) != (st_l as usize) &&
+               (unsafe { (*rl).span.start }) == (unsafe { (*st_l).span.start }) &&
+               (unsafe { (*rl).span.end }) == (unsafe { (*st_l).span.end }) &&
+               ((cmp_mp as usize) == 0 || (unsafe { *cmp_mp as usize }) == 0) {
+                is_compound_assign = true;
+            }
+        }
+        if is_compound_assign {
+            // SPEC-03 AXS-SEM-044: (1) evaluate rhs, (2) evaluate place once left to right with
+            // bounds checks, (3) read place and compute `old op rhs`, (4) store into place.
+            let rhs_e: *mut HirExpr = unsafe { (*st_r).right };
+            let bin_op_k: u8 = unsafe { (*st_r).op };
+            let mut rhs_op = mb_zero_operand(MIR_OP_COPY);
+            mb_build_expr_as_operand(mut_view(*b), rhs_e, mut_view(rhs_op));
+            let rhs_ty = mb_expr_ty(mut_view(*b), rhs_e);
+            if mb_operand_can_observe_write(view(*b), view(rhs_op)) && mb_lvalue_may_write(mut_view(*b), st_l) {
+                mb_spill_operand_ty(mut_view(*b), mut_view(rhs_op), (TypeId { v: rhs_ty.v }), view(sp));
+            }
+            let mut dummy_sl = false;
+            let mut lhs_pl = mir_build_lvalue(mut_view(*b), st_l, mut_view(dummy_sl));
+            if !b.is_diverged {
+                let mut lhs_op = mb_zero_operand(MIR_OP_COPY);
+                lhs_op.location.file.v = unsafe { (*st_l).span.file.v };
+                lhs_op.location.start = unsafe { (*st_l).span.start };
+                lhs_op.location.end = unsafe { (*st_l).span.end };
+                mir_copy_place(mut_view(lhs_op.place), view(lhs_pl));
+                mb_finish_binary_operands(mut_view(*b), st_r, bin_op_k, view(lhs_op), (TypeId { v: lhs_ty.v }), view(rhs_op), (TypeId { v: rhs_ty.v }), mut_view(lhs_pl), view(sp));
+            }
+        } else if unsafe { mir_type_needs_drop_in((TypeId { v: lhs_ty.v }), view(*b.thir), view(*b.hir), b.db, view(*b.str_in)) } {
             // SPEC-03 AXS-SEM-043: (1) evaluate rhs into a temporary, (2) evaluate the place,
             // (3) drop the old value, (4) move the temporary into the place. Places reached
             // through a raw-pointer deref are raw stores (std writes uninitialised slots with
@@ -72943,13 +74483,34 @@ pub fn mir_build_stmt(b: mut_view<MirBuilder>, stmt: *mut HirStmt) {
                 mb_emit_assign_use(mut_view(*b), view(lhs_pl), view(mv_op), view(sp));
             }
         } else {
-            let mut dummy_sl = false;
-            let mut lhs_pl = mir_build_lvalue(mut_view(*b), unsafe {
-                (*stmt).left
-            }, mut_view(dummy_sl));
-            mir_build_expr(mut_view(*b), unsafe {
-                (*stmt).right
-            }, mut_view(lhs_pl), true);
+            if mb_lhs_needs_rhs_first(mut_view(*b), st_l) && lhs_ty.v != 0u32 &&
+               (mb_lvalue_may_write(mut_view(*b), st_l) || mb_expr_may_write(mut_view(*b), st_r)) {
+                let tmp_nd = mb_new_temp(mut_view(*b), (TypeId { v: lhs_ty.v }), view(sp));
+                let mut tmp_nd_pl = mir_local_place(tmp_nd.v);
+                mir_build_expr(mut_view(*b), st_r, mut_view(tmp_nd_pl), true);
+                if !b.is_diverged {
+                    let mut dummy_sl = false;
+                    let lhs_pl = mir_build_lvalue(mut_view(*b), st_l, mut_view(dummy_sl));
+                    if !b.is_diverged {
+                        let nd_kind = if mb_type_is_copy(view(*b), (TypeId { v: lhs_ty.v })) {
+                            MIR_OP_COPY
+                        } else {
+                            MIR_OP_MOVE
+                        };
+                        let cp_op = MirOperand {
+                            kind: nd_kind,
+                            location: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+                            place: mir_local_place(tmp_nd.v),
+                            constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
+                        };
+                        mb_emit_assign_use(mut_view(*b), view(lhs_pl), view(cp_op), view(sp));
+                    }
+                }
+            } else {
+                let mut dummy_sl = false;
+                let mut lhs_pl = mir_build_lvalue(mut_view(*b), st_l, mut_view(dummy_sl));
+                mir_build_expr(mut_view(*b), st_r, mut_view(lhs_pl), true);
+            }
         }
     } else if sk == HIR_STMT_EXPR {
         let e: *mut HirExpr = unsafe {

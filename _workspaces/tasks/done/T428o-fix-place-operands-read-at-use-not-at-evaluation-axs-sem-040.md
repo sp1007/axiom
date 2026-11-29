@@ -8,7 +8,7 @@ model: opus
 gate_model: opus
 depends: [T428j]
 priority: 25
-status: doing
+status: done
 attempts: 1
 timeout_min: 240
 paths: [tests/run/eval_order_operand_snapshot]
@@ -16,7 +16,7 @@ locks: [compiler/mir/builder.ax]
 spec: [spec/SPEC-03-core-semantics.md]
 covers: [REQ-EXP-007, REQ-MIR-006, REQ-CORE-025, REQ-CORE-026]
 started: 2026-11-28 16:11:45
-agent: axiom-semantics
+finished: 2026-11-29 11:08:25
 ---
 # T428o — Operands keep the value they had when they were evaluated
 
@@ -78,3 +78,4 @@ clear, all three execution modes agree on the wrong value (so no differential te
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/triage-2026-11-26-T502-regression.md`)
 - 2026-11-28 16:11:45 started (attempt 1) axiom-semantics
+- 2026-11-29 11:08:25 accepted by QA -> done
