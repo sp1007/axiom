@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T428m]
 priority: 30
-status: doing
+status: done
 attempts: 1
 paths: [tests/run/never_in_generic_args]
 locks: [compiler/types/typeck.ax, compiler/types/types.ax, compiler/hir/lower.ax]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-02-grammar.md]
 covers: [REQ-TYP-041, REQ-CORE-017]
 started: 2026-11-29 13:34:24
-agent: axiom-semantics
+finished: 2026-11-29 16:39:28
 ---
 # T428q — `never` is an ordinary type argument
 
@@ -49,3 +49,4 @@ generic arguments are bound and keeps the sentinels working there. Implementatio
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428m.md`)
 - 2026-11-29 locks widened by coordinator to include `compiler/types/types.ax` (`type_vars_unify` early `TY_NEVER` return is the root cause)
 - 2026-11-29 13:34:24 started (attempt 1) axiom-semantics
+- 2026-11-29 16:39:28 accepted by QA -> done
