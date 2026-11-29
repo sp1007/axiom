@@ -8,13 +8,15 @@ model: opus
 gate_model: opus
 depends: [T428a, T428b]
 priority: 25
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 timeout_min: 300
 paths: [tests/run/async/drop_flags_across_await]
 locks: [compiler/mir/async_lower.ax, compiler/mir/drop.ax]
 spec: [spec/SPEC-33-async.md, spec/SPEC-12-drop.md, spec/decisions/ADR-0050-async-address-observable-locals-in-place.md]
 covers: [REQ-ASY-018, REQ-ASY-058]
+started: 2026-11-29 18:39:11
+agent: T428h-impl
 ---
 # T428h — Drop flags are part of the async state
 
@@ -50,3 +52,4 @@ path re-arms them. SPEC-33 AXS-ASY-043 item 7 (last bullet, 2026-11-26) and AXS-
 
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428a.md`, triage of T428a-qa.md defect 1)
+- 2026-11-29 18:39:11 started (attempt 1) T428h-impl

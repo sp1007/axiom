@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T428j]
 priority: 30
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/run/enum_struct_variant]
 locks: [compiler/mir/builder.ax, compiler/verify/verifier.ax, compiler/types/typeck.ax, compiler/hir/lower.ax]
 spec: [spec/SPEC-02-grammar.md, spec/SPEC-03-core-semantics.md]
 covers: [REQ-GRM-041, REQ-TYP-083, REQ-TYP-269]
+started: 2026-11-29 18:39:12
+finished: 2026-11-29 21:35:17
 ---
 # T428n — Struct-like enum variants can be constructed and matched
 
@@ -68,3 +70,5 @@ variants (`E.V(a, b)`) work. This is an implementation bug (TYPE A).
 
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/triage-2026-11-26-T502-regression.md`)
+- 2026-11-29 18:39:12 started (attempt 1) T428n-impl
+- 2026-11-29 21:35:17 accepted by QA -> done
