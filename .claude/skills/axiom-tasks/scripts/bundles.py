@@ -140,6 +140,19 @@ def run(tree, check=False, jobs=DEFAULT_JOBS):
     for o in escaped:
         failures.append(("(manifest)", 1, f"a generator wrote outside the tree: {o}"))
         outputs.discard(o)
+    # An empty bundle is never valid: some generators re-read their previous output (old blobs),
+    # so an empty input regenerates to an empty, self-consistent file that --check accepts
+    # (3bf8e18e committed qa_own_mir_diff_native.ax empty that way). Fail loudly instead.
+    if not check:
+        for o in sorted(outputs):
+            fp = os.path.join(tree, *o.split("/"))
+            if os.path.isfile(fp) and os.path.getsize(fp) == 0:
+                failures.append(("(empty)", 1, f"generator wrote an empty bundle: {o}"))
+    else:
+        for o in sorted(_manifest_entries_of(tree)):
+            fp = os.path.join(tree, *o.split("/"))
+            if os.path.isfile(fp) and os.path.getsize(fp) == 0:
+                failures.append(("(empty)", 1, f"generated bundle is empty: {o}"))
     return Result(not failures, sorted(outputs), failures, time.time() - t0, len(gens))
 
 
@@ -178,6 +191,14 @@ def regen(tree, jobs=DEFAULT_JOBS, keep=()):
         write_manifest(tree, r.outputs)
         r.outputs = sorted(set(r.outputs) | {MANIFEST})
     return r
+
+
+def _manifest_entries_of(tree):
+    try:
+        with open(os.path.join(tree, MANIFEST), encoding="utf-8") as fh:
+            return _manifest_entries(fh.read()) - {MANIFEST}
+    except OSError:
+        return set()
 
 
 def _manifest_entries(text):
