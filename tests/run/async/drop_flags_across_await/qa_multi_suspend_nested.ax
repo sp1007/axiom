@@ -1,0 +1,239 @@
+// test: run
+// modes: interp native
+// timeout: 60
+// covers: REQ-ASY-018 REQ-ASY-058
+// stdout: two1 [a] eat d1 [b] after =1\ntwo0 [a] [b] after d1 =1\nnest1 eat d4 after d2 d5 =2\nnest0 after d2 d4 d5 =2\nsub1 [a] tk d6 [b] after =6\nsub0 [a] [b] after d6 =6\nloopf [0] eat d7 [1] =2\ncut two1@a [a] | d1 end\ncut two1@b [a] eat d1 [b] | end\ncut two0@b [a] [b] | d1 end\ncut nest1 eat d4 | d2 d5 end\ncut nest0 | d2 d4 d5 end\ncut sub1@a [a] tk | d6 end\ncut sub1@b [a] tk d6 [b] | end\ncut sub0@b [a] [b] | d6 end\ncut loopf@0 [0] eat d7 | end\n
+
+// QA (T428h gate): adversarial shapes for drop flags kept in the async state.
+//   two   - a guard definitely initialized at the first `.await` and conditionally moved before the second one:
+//           cancelled at the first suspension it must be dropped, at the second only when not moved.
+//   nest  - nested partial move `(Guard, (Guard, Guard))`, inner `.1.0` moved conditionally: resume and cancellation
+//           drop the remaining leaves in declaration order (d2 then d5; d4 too when not moved).
+//   sub   - the guard is moved into an awaited `async fn` call on one branch (its drop then belongs to the sub-future),
+//           live across a later `.await` only on the other branch.
+//   loopf - `loop` is the first statement of the body; the guard is declared inside it and moved on iteration 0.
+
+use std.future.block_on.block_on;
+use std.future.Context;
+use std.future.Waker;
+use std.future.RawWaker;
+use std.future.RawWakerVTable;
+
+struct Guard {
+    pub tag: i64,
+}
+
+impl Drop for Guard {
+    fn drop(self: mut_view<Guard>) {
+        print("d");
+        print_int(self.tag);
+        print(" ");
+    }
+}
+
+// Pending on the first poll, ready on the second; `hang` never becomes ready.
+struct Nap {
+    pub polls: u32,
+    pub hang: bool,
+}
+
+impl Future for Nap {
+    type Output = i64;
+
+    fn poll(self: mut_view<Nap>, cx: mut_view<Context>) -> Poll<i64> {
+        if self.hang || self.polls < 1u32 {
+            self.polls = self.polls + 1u32;
+            return Poll.Pending;
+        }
+        Poll.Ready(0i64)
+    }
+}
+
+fn nap(hang: bool) -> Nap {
+    Nap { polls: 0u32, hang: hang }
+}
+
+fn eat(g: Guard) {
+    print("eat ");
+}
+
+// hang_at: 0 = hang at the first `.await`, 1 = at the second, other = never.
+async fn two(c: bool, hang_at: i64) -> i64 {
+    let g = Guard { tag: 1i64 };
+    print("[a] ");
+    let _ = nap(hang_at == 0i64).await;
+    if c {
+        eat(g);
+    }
+    print("[b] ");
+    let _ = nap(hang_at == 1i64).await;
+    print("after ");
+    1i64
+}
+
+async fn nest(c: bool, hang: bool) -> i64 {
+    let t = (Guard { tag: 2i64 }, (Guard { tag: 4i64 }, Guard { tag: 5i64 }));
+    if c {
+        eat(t.1.0);
+    }
+    let _ = nap(hang).await;
+    print("after ");
+    2i64
+}
+
+async fn take(g: Guard, hang: bool) -> i64 {
+    print("tk ");
+    let _ = nap(hang).await;
+    g.tag
+}
+
+// hang_at: 0 = hang inside `take` (first `.await`), 1 = at the second `.await`, other = never.
+async fn sub(c: bool, hang_at: i64) -> i64 {
+    let g = Guard { tag: 6i64 };
+    print("[a] ");
+    let mut r = 0i64;
+    if c {
+        r = take(g, hang_at == 0i64).await;
+    }
+    print("[b] ");
+    let _ = nap(hang_at == 1i64).await;
+    print("after ");
+    r + 6i64 - r
+}
+
+async fn loopf(hang: bool) -> i64 {
+    loop {
+        let g = Guard { tag: 7i64 };
+        print("[0] ");
+        eat(g);
+        let _ = nap(hang).await;
+        print("[1] ");
+        let _ = nap(false).await;
+        return 2i64;
+    }
+}
+
+fn fin(v: i64) {
+    print("=");
+    print_int(v);
+    print("\n");
+}
+
+fn new_cx() -> Context {
+    Context {
+        waker_val: Waker {
+            raw: RawWaker {
+                data: 0 as *const u8,
+                vtable: 0 as *const RawWakerVTable,
+            },
+        },
+    }
+}
+
+// Polls until Pending is returned `n` times or Ready; returns 1 when it completed (unexpected).
+fn cut_two(c: bool, at: i64) -> i32 {
+    let mut fut = two(c, at);
+    let mut cx = new_cx();
+    let mut k = 0i64;
+    while k <= at {
+        match fut.poll(mut_view(cx)) {
+            Poll.Pending => {},
+            Poll.Ready(_) => return 1i32,
+        }
+        // The first `.await` returns Pending once even when not hanging; poll it to the second one.
+        if at == 1i64 && k == 0i64 {
+            match fut.poll(mut_view(cx)) {
+                Poll.Pending => {},
+                Poll.Ready(_) => return 1i32,
+            }
+            k = k + 1i64;
+        }
+        k = k + 1i64;
+    }
+    print("| ");
+    0i32
+}
+
+fn cut_nest(c: bool) -> i32 {
+    let mut fut = nest(c, true);
+    let mut cx = new_cx();
+    match fut.poll(mut_view(cx)) {
+        Poll.Pending => {},
+        Poll.Ready(_) => return 1i32,
+    }
+    print("| ");
+    0i32
+}
+
+fn cut_sub(c: bool, at: i64) -> i32 {
+    let mut fut = sub(c, at);
+    let mut cx = new_cx();
+    match fut.poll(mut_view(cx)) {
+        Poll.Pending => {},
+        Poll.Ready(_) => return 1i32,
+    }
+    if at == 1i64 && c {
+        // `take` was pending once (not hanging): resume it; it completes and the second `.await` hangs.
+        match fut.poll(mut_view(cx)) {
+            Poll.Pending => {},
+            Poll.Ready(_) => return 1i32,
+        }
+    }
+    if at == 1i64 {
+        match fut.poll(mut_view(cx)) {
+            Poll.Pending => {},
+            Poll.Ready(_) => return 1i32,
+        }
+    }
+    print("| ");
+    0i32
+}
+
+fn cut_loopf() -> i32 {
+    let mut fut = loopf(true);
+    let mut cx = new_cx();
+    match fut.poll(mut_view(cx)) {
+        Poll.Pending => {},
+        Poll.Ready(_) => return 1i32,
+    }
+    print("| ");
+    0i32
+}
+
+fn main() -> i32 {
+    print("two1 ");
+    fin(block_on(two(true, 9i64)));
+    print("two0 ");
+    fin(block_on(two(false, 9i64)));
+    print("nest1 ");
+    fin(block_on(nest(true, false)));
+    print("nest0 ");
+    fin(block_on(nest(false, false)));
+    print("sub1 ");
+    fin(block_on(sub(true, 9i64)));
+    print("sub0 ");
+    fin(block_on(sub(false, 9i64)));
+    print("loopf ");
+    fin(block_on(loopf(false)));
+    let mut bad: i32 = 0i32;
+    print("cut two1@a ");
+    bad = bad + cut_two(true, 0i64);
+    print("end\ncut two1@b ");
+    bad = bad + cut_two(true, 1i64);
+    print("end\ncut two0@b ");
+    bad = bad + cut_two(false, 1i64);
+    print("end\ncut nest1 ");
+    bad = bad + cut_nest(true);
+    print("end\ncut nest0 ");
+    bad = bad + cut_nest(false);
+    print("end\ncut sub1@a ");
+    bad = bad + cut_sub(true, 0i64);
+    print("end\ncut sub1@b ");
+    bad = bad + cut_sub(true, 1i64);
+    print("end\ncut sub0@b ");
+    bad = bad + cut_sub(false, 1i64);
+    print("end\ncut loopf@0 ");
+    bad = bad + cut_loopf();
+    print("end\n");
+    bad
+}
