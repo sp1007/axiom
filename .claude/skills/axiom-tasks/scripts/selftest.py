@@ -992,6 +992,30 @@ sys.exit(99)
           and show_head(d, SB) == "// std bundle\nfn v() = 2"
           and show_head(d, CB) == "// conf bundle\nfn v() = 2"
           and not os.path.exists(os.path.join(d, "tests/std/num/SHOULD_NEVER_RUN.sentinel")), out + "\n" + hf)
+
+    # T428d: converting a manifested bundle in-place to a hand-written file when deleting its generator.
+    # snapshot and accept must preserve the hand-written replacement and drop it from the manifest.
+    CG = "tests/conformance/p11/e11_3_threads_sync/gen_tests.py"
+    write(d, T + "T019-unbundle.md", task("T019", 29, ["T018"], [CB, CG]))
+    commit_all(d, "add T019 unbundle task")
+    tc(d, "start", "T019", "--agent", "T019-impl")
+    os.remove(os.path.join(d, CG))
+    write(d, CB, "// hand-written live-std replacement\nfn main() -> i32 { 0 }\n")
+    pass_gate(d, "T019", [CB, CG])
+    rc, out = tc(d, "snapshot", "T019")
+    s19 = os.path.join(d, "build-snap-T019")
+    check("T428d snapshot preserves in-place unbundled file and drops it from manifest",
+          rc == 0 and os.path.isfile(os.path.join(s19, CB))
+          and open(os.path.join(s19, CB), encoding="utf-8").read() == "// hand-written live-std replacement\nfn main() -> i32 { 0 }\n"
+          and CB not in open(os.path.join(s19, "tests/selfhost/generated-files.txt"), encoding="utf-8").read()
+          and not os.path.exists(os.path.join(s19, CG)), out)
+    rc, out = tc(d, "accept", "T019")
+    hf = head_files(d)
+    check("T428d accept commits hand-written replacement, deletes generator, and drops path from manifest",
+          rc == 0 and CB in hf and CG in hf and "tests/selfhost/generated-files.txt" in hf
+          and os.path.isfile(os.path.join(d, CB))
+          and show_head(d, CB) == "// hand-written live-std replacement\nfn main() -> i32 { 0 }"
+          and CB not in show_head(d, "tests/selfhost/generated-files.txt"), out + "\n" + hf)
     sh(["git", "worktree", "prune"], d)
 
 

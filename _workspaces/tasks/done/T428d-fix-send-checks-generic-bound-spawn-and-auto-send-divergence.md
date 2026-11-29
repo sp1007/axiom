@@ -8,7 +8,7 @@ model: opus
 gate_model: opus
 depends: [T449b]
 priority: 30
-status: doing
+status: done
 attempts: 1
 timeout_min: 300
 paths: [tests/ui/async/send_generic_bound, tests/run/async/send_futures_executor]
@@ -16,7 +16,7 @@ locks: [compiler/types/typeck.ax, compiler/traits/solver.ax, compiler/driver/pip
 spec: [spec/SPEC-33-async.md, spec/SPEC-34-executors-fibers.md, spec/SPEC-30-concurrency.md]
 covers: [REQ-ASY-042, REQ-ASY-092]
 started: 2026-11-29 03:04:26
-agent: axiom-semantics
+finished: 2026-11-29 12:13:00
 ---
 # T428d — Correct and mode-independent Send checking for spawned futures
 
@@ -77,3 +77,4 @@ bugs in the same checker and both block multi-threaded task tests from using the
 - 2026-11-25 created by architect (triage after T428 accept, `_workspaces/reports/triage-2026-11-25-T428.md`)
 - 2026-11-29 locks widened by coordinator to include `.claude/skills/axiom-tasks/scripts/{bundles.py,taskctl.py,selftest.py}` so deleting `e11_6_async_io/gen_tests.py` preserves the in-place converted `taskgroup_async_io.ax` across `snapshot` and `accept`
 - 2026-11-29 03:04:26 started (attempt 1) axiom-semantics
+- 2026-11-29 12:13:00 accepted by QA -> done

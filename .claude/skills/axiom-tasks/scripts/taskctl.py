@@ -1186,10 +1186,10 @@ def head_blob_ids(paths):
     return out
 
 
-def regen_snapshot(i, d, head, record=True):
+def regen_snapshot(i, d, head, record=True, keep=()):
     """Regenerate every bundle of the snapshot d. Returns the bundles.Result; on success (and `record`)
     writes the gate record, on failure removes it."""
-    r = bundles.regen(d)
+    r = bundles.regen(d, keep=keep)
     print(r.summary("regenerated in " + os.path.basename(d)))
     rec = snap_record_path(i)
     if not r.ok:
@@ -1217,14 +1217,15 @@ def cmd_snapshot(tasks, tid, d, remove):
             os.remove(snap_record_path(i))
         print("removed", d)
         return
-    head, refreshed, copied, deleted, notes, problems, _ = prepare_snapshot(tasks, t, d)
+    head, refreshed, copied, deleted, notes, problems, snap_files = prepare_snapshot(tasks, t, d)
     for n in notes:
         print(n)
     for p in problems:
         print("WARN", p)
     print(f"snapshot {d}  ({'refreshed' if refreshed else 'created'}: HEAD {head[:7]} + {copied} changed, "
           f"{deleted} deleted file(s) of {i})")
-    r = regen_snapshot(i, d, head)
+    keep_files = [f for f in snap_files if os.path.isfile(os.path.join(ROOT, f))]
+    r = regen_snapshot(i, d, head, keep=keep_files)
     if not r.ok:
         sys.exit(1)
 
@@ -1239,7 +1240,8 @@ def bundles_for_commit(tasks, t, files, gate_check):
     i = t["meta"]["id"]
     d = snap_dir(i)
     head, _ref, _c, _d, _notes, _probs, listed = prepare_snapshot(tasks, t, d)
-    r = regen_snapshot(i, d, head, record=False)
+    keep_files = [f for f in listed if os.path.isfile(os.path.join(ROOT, f))]
+    r = regen_snapshot(i, d, head, record=False, keep=keep_files)
     if not r.ok:
         die(f"{i}: bundle regeneration failed on HEAD {head[:7]} + the change set; task left in doing, "
             "nothing staged (fix the generator/sources, re-gate)", 1)
@@ -1281,7 +1283,8 @@ def bundles_for_commit(tasks, t, files, gate_check):
             sys.exit(5)
     others = {x: own_paths(o) for x, o in tasks.items() if o["dir"] == "doing" and x != i}
     dirty = set(dirty_under(changed)) if changed else set()
-    keep = [f for f in files if f not in all_gen and not is_generated(f)]
+    unbundled = {f for f in keep_files if f not in all_gen and is_generated(f)}
+    keep = [f for f in files if f not in all_gen and (not is_generated(f) or f in unbundled)]
     prestaged = []
     retired_set = set(retired)
     retired_changed = 0

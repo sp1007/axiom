@@ -47,7 +47,6 @@ EXTRA_GENERATORS = (
     "tests/std/thread/native_panic_hook/gen_tests.py",
     "tests/conformance/p11/e11_3_threads_sync/gen_tests.py",
     "tests/conformance/p11/e11_5_executors/gen_tests.py",
-    "tests/conformance/p11/e11_6_async_io/gen_tests.py",
     "tests/perf/p11_executor/gen_tests.py",
 )
 _EXTRA_SET = frozenset(EXTRA_GENERATORS)
@@ -156,19 +155,21 @@ def write_manifest(tree, outputs):
         fh.write(data)
 
 
-def regen(tree, jobs=DEFAULT_JOBS):
+def regen(tree, jobs=DEFAULT_JOBS, keep=()):
     """Write every bundle of `tree` and its manifest, and delete any previously-manifested bundle
-    that no generator writes anymore (retired bundles). Result.outputs includes the manifest;
-    Result.removed lists the retired bundle paths."""
+    that no generator writes anymore (retired bundles), except paths in `keep` (converted in-place
+    to hand-written sources). Result.outputs includes the manifest; Result.removed lists the
+    retired bundle paths."""
     old_entries = set()
     try:
         with open(os.path.join(tree, MANIFEST), encoding="utf-8") as fh:
             old_entries = _manifest_entries(fh.read())
     except OSError:
         pass
+    keep_set = {_rel(tree, p) for p in (keep or ())}
     r = run(tree, check=False, jobs=jobs)
     if r.ok and r.ngen:
-        retired = sorted(old_entries - set(r.outputs) - {MANIFEST})
+        retired = sorted(old_entries - set(r.outputs) - keep_set - {MANIFEST})
         for p in retired:
             fp = os.path.join(tree, p)
             if os.path.isfile(fp):
