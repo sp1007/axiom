@@ -8,7 +8,7 @@ model: opus
 gate_model: opus
 depends: [T428a]
 priority: 30
-status: doing
+status: done
 attempts: 1
 timeout_min: 300
 paths: [tests/run/async/await_operand_drop, tests/conformance/p11/e11_6_async_io/direct_race_in_task.ax]
@@ -16,7 +16,7 @@ locks: [compiler/mir/async_lower.ax, compiler/mir/drop.ax, compiler/mir/builder.
 spec: [spec/SPEC-33-async.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ASY-058, REQ-ASY-018]
 started: 2026-11-29 13:34:23
-agent: axiom-semantics
+finished: 2026-11-29 18:37:54
 ---
 # T428b — Drop the awaited sub-future when its `.await` completes
 
@@ -59,3 +59,4 @@ in-flight op is never cancelled (no zombie, `Reactor.in_flight_count` stays 1).
 - 2026-11-25 created by architect (triage after T428 accept, `_workspaces/reports/triage-2026-11-25-T428.md`)
 - 2026-11-29 locks widened by coordinator to include `tests/run/async/oracle_trace/qa_branch_suspend_cancel_trace.ax` (expected stdout baked in pre-fix missing `BranchYield` drops on ready await)
 - 2026-11-29 13:34:23 started (attempt 1) axiom-semantics
+- 2026-11-29 18:37:54 accepted by QA -> done

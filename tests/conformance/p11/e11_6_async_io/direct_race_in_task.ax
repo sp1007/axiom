@@ -1,0 +1,252 @@
+// test: run
+// modes: interp native
+// timeout: 90
+// covers: REQ-ASY-058 REQ-ASY-018 REQ-ASY-155 REQ-ASY-157 REQ-ASY-158
+// stdout: OK direct_race_in_task tcp_cancel=10 tcp_timeout=6 file_cancel=10 zombies=0 reclaimed=3 file_ok=1 inflight=0\n
+
+// AXS-ASY-043 item 3, AXS-AIO-005, AXS-AIO-023:
+// Driving `CancelRace` (CancellationToken) and `with_io_timeout_ms` directly inside spawned
+// `async fn` tasks on TCP reads, plus a file read cancelled by a `CancellationToken` inside
+// a spawned task. Because each `.await` drops its sub-future on `Poll.Ready`, every cancelled
+// or timed-out I/O future runs its `Drop`, transferring its in-flight op to the zombie list
+// so the reactor reclaims all 3 zombies and drains to `in_flight_count == 0`.
+
+module test.direct_race_in_task
+
+use std.core.result.Result
+use std.core.option.Option
+use std.core.host.remove
+use std.core.prelude.Future
+use std.core.prelude.Poll
+use std.core.prelude.Context
+use std.asyn.executor.LocalExecutor
+use std.asyn.task.TaskResult
+use std.asyn.task.LocalTaskHandle
+use std.asyn.cancel.CancellationSource
+use std.asyn.cancel.CancellationToken
+use std.asyn.cancel.CancelledFuture
+use std.asyn.timer.sleep_ms
+use std.io.IoError
+use std.io.async_io.IoBuf
+use std.io.async_io.with_io_timeout_ms
+use std.fs.async_file.AsyncFile
+use std.net.SocketAddr
+use std.net.AsyncTcpListener
+use std.net.AsyncTcpStream
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+pub struct CancelRace<F, T> {
+    pub fut: F,
+    pub cancelled: CancelledFuture,
+    pub output_marker: *const T,
+}
+
+impl<F: Future<Output = T>, T> Future for CancelRace<F, T> {
+    type Output = Result<T, IoError>;
+
+    fn poll(self: mut_view<CancelRace<F, T>>, cx: mut_view<Context>) -> Poll<Result<T, IoError>> {
+        match self.fut.poll(mut_view(*cx)) {
+            Poll.Ready(val) => {
+                return Poll.Ready(Result.Ok(val));
+            },
+            Poll.Pending => {
+                match self.cancelled.poll(mut_view(*cx)) {
+                    Poll.Ready(_) => {
+                        return Poll.Ready(Result.Err(IoError.Cancelled));
+                    },
+                    Poll.Pending => {
+                        return Poll.Pending;
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub fn race<F: Future<Output = T>, T>(tok: view<CancellationToken>, fut: F) -> CancelRace<F, T> {
+    CancelRace {
+        fut: fut,
+        cancelled: tok.cancelled(),
+        output_marker: 0 as *const T,
+    }
+}
+
+fn kind(e: IoError) -> i64 {
+    match e {
+        IoError.Cancelled => 10i64,
+        IoError.TimedOut => 6i64,
+        _ => 99i64,
+    }
+}
+
+async fn canceller(src: *const CancellationSource, ms: u64) -> i64 {
+    sleep_ms(ms).await;
+    unsafe { view(*src).cancel(); }
+    0i64
+}
+
+async fn tcp_cancel_task(client: *mut AsyncTcpStream, tok: *const CancellationToken) -> i64 {
+    let res = unsafe {
+        race(view(*tok), mut_view(*client).read_buf(IoBuf.with_capacity(64usize))).await
+    };
+    match res {
+        Result.Ok(_) => 1000i64,
+        Result.Err(e) => kind(e),
+    }
+}
+
+async fn tcp_timeout_task(client: *mut AsyncTcpStream) -> i64 {
+    let res = unsafe {
+        with_io_timeout_ms(20u64, mut_view(*client).read_buf(IoBuf.with_capacity(64usize))).await
+    };
+    match res {
+        Result.Ok(_) => 1000i64,
+        Result.Err(e) => kind(e),
+    }
+}
+
+async fn file_cancel_task(f: *const AsyncFile, tok: *const CancellationToken) -> i64 {
+    let res = unsafe {
+        race(view(*tok), view(*f).read_buf_at(0u64, IoBuf.with_capacity(16usize))).await
+    };
+    match res {
+        Result.Ok(_) => 1000i64,
+        Result.Err(e) => kind(e),
+    }
+}
+
+fn join_i64(exec: mut_view<LocalExecutor>, h: LocalTaskHandle<i64>) -> i64 {
+    match exec.block_on(h.join()) {
+        TaskResult.Completed(v) => v,
+        _ => -100i64,
+    }
+}
+
+fn byte_is(b: view<IoBuf>, idx: usize, want: u8) -> bool {
+    match b.get(idx) {
+        Option.Some(v) => v == want,
+        Option.None => false,
+    }
+}
+
+pub fn main() -> i32 {
+    let mut exec = LocalExecutor.new();
+    let r = view(exec).reactor();
+
+    // TCP pair (nothing is written so reads block until cancelled or timed out)
+    let listener = match AsyncTcpListener.bind(r, SocketAddr.localhost(0u16)) {
+        Result.Ok(l) => l,
+        Result.Err(_) => return 1i32,
+    };
+    let addr = view(listener).local_addr();
+    let acc = view(listener).accept();
+    let con = AsyncTcpStream.connect(r, addr);
+    let mut client = match mut_view(exec).block_on(con) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 2i32,
+    };
+    let server = match mut_view(exec).block_on(acc) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => return 3i32,
+    };
+
+    // File setup: "build/t428b_direct_race.bin" (27)
+    let path: [27]u8 = [
+        98u8, 117u8, 105u8, 108u8, 100u8, 47u8,
+        116u8, 52u8, 50u8, 56u8, 98u8, 95u8,
+        100u8, 105u8, 114u8, 101u8, 99u8, 116u8, 95u8,
+        114u8, 97u8, 99u8, 101u8, 46u8, 98u8, 105u8, 110u8
+    ];
+    let f = match AsyncFile.create_bytes(r, view(path)) {
+        Result.Ok(f) => f,
+        Result.Err(_) => return 4i32,
+    };
+    let content: [16]u8 = [10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8];
+    match mut_view(exec).block_on(view(f).write_buf_at(0u64, IoBuf.from_slice(view(content)))).res {
+        Result.Ok(_) => {},
+        Result.Err(_) => return 5i32,
+    }
+
+    let reclaimed_before = unsafe { view(*r).reclaimed_zombie_count() };
+
+    // 1. CancellationToken race on TCP read inside a spawned task
+    let src_tcp = CancellationSource.new();
+    let tok_tcp = src_tcp.token();
+    let h_c = mut_view(exec).spawn_local(canceller(unsafe { address_of(src_tcp) }, 20u64));
+    let h_tcp_cancel = mut_view(exec).spawn_local(tcp_cancel_task(
+        unsafe { address_of_mut(client) },
+        unsafe { address_of(tok_tcp) }
+    ));
+    let tcp_cancel = join_i64(mut_view(exec), h_tcp_cancel);
+    let _ = join_i64(mut_view(exec), h_c);
+
+    // 2. with_io_timeout_ms race on TCP read inside a spawned task
+    let h_tcp_timeout = mut_view(exec).spawn_local(tcp_timeout_task(unsafe { address_of_mut(client) }));
+    let tcp_timeout = join_i64(mut_view(exec), h_tcp_timeout);
+
+    // 3. File read cancelled by a CancellationToken inside a spawned task
+    let src_file = CancellationSource.new();
+    let tok_file = src_file.token();
+    view(src_file).cancel();
+    let h_file_cancel = mut_view(exec).spawn_local(file_cancel_task(
+        unsafe { address_of(f) },
+        unsafe { address_of(tok_file) }
+    ));
+    let file_cancel = join_i64(mut_view(exec), h_file_cancel);
+
+    // Drain all zombie ops through reactor turns
+    let mut iters: usize = 0;
+    while unsafe { view(*r).in_flight_count() } > 0 && iters < 64 {
+        let _ = unsafe { mut_view(*r).turn(Option.Some(5_000_000u64)) };
+        iters = iters + 1;
+    }
+    let zombies = unsafe { view(*r).zombie_count() } as i64;
+    let reclaimed = (unsafe { view(*r).reclaimed_zombie_count() } - reclaimed_before) as i64;
+
+    // Fresh file read after cancellation must still succeed with intact bytes
+    let again = mut_view(exec).block_on(view(f).read_buf_at(0u64, IoBuf.with_capacity(16usize)));
+    let again_n = match again.res {
+        Result.Ok(n) => n,
+        Result.Err(_) => 0usize,
+    };
+    let mut file_ok: i64 = if again_n == 16usize { 1i64 } else { 0i64 };
+    let mut q: usize = 0;
+    while q < 16usize {
+        if !byte_is(view(again.buf), q, content[q]) {
+            file_ok = 0i64;
+        }
+        q = q + 1;
+    }
+
+    match mut_view(exec).block_on(f.close()) {
+        Result.Ok(_) => {},
+        Result.Err(_) => return 6i32,
+    }
+    let _ = unsafe { remove(address_of(path[0]), 27usize) };
+
+    let inflight = unsafe { view(*r).in_flight_count() } as i64;
+
+    let _ = client.close();
+    let _ = server.close();
+    let _ = listener.close();
+    mut_view(exec).shutdown();
+
+    print("OK direct_race_in_task tcp_cancel=");
+    print_int(tcp_cancel);
+    print(" tcp_timeout=");
+    print_int(tcp_timeout);
+    print(" file_cancel=");
+    print_int(file_cancel);
+    print(" zombies=");
+    print_int(zombies);
+    print(" reclaimed=");
+    print_int(reclaimed);
+    print(" file_ok=");
+    print_int(file_ok);
+    print(" inflight=");
+    print_int(inflight);
+    print("\n");
+    0i32
+}
