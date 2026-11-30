@@ -8,13 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T428f]
 priority: 35
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 timeout_min: 240
 paths: [tests/run/async/oracle_aio_wait]
 locks: [compiler/interp]
 spec: [spec/SPEC-35-async-io.md, spec/SPEC-34-executors-fibers.md, spec/decisions/ADR-0002-oracle-host-interface.md]
 covers: [REQ-ASY-060, REQ-ORC-006]
+started: 2026-12-01 00:24:09
 ---
 # T428s — An infinite reactor wait in the oracle waits (or reports a deadlock)
 
@@ -63,3 +64,4 @@ Determinism (INV-DET-003) is kept: the result depends only on the program and th
 
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
+- 2026-12-01 00:24:09 started (attempt 1) 

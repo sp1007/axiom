@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 40
-status: doing
+status: done
 attempts: 1
 paths: [tests/run/static_items/opt_static_summary_alias_probe.ax.in, tests/run/opt_alias/qa_t545_strict_interp.py, tests/run/opt_bce/opt_bce_probe.ax.in, tests/run/opt_ipa_devirt/opt_ipa_devirt_probe.ax.in, tests/run/opt_lto/opt_lto_probe.ax.in, tests/run/opt_passmgr/passmgr_contract_probe.ax.in, tests/run/opt_pgo_gc/opt_pgo_gc_probe.ax.in, tests/opt/optir_verify_bounds]
 locks: [compiler/opt/optir/mod.ax, compiler/opt/escape/mod.ax, compiler/opt/sroa/mod.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md]
 covers: [REQ-CAP-037, REQ-CAP-038]
 started: 2026-11-30 22:25:12
-agent: T549-impl
+finished: 2026-12-01 02:53:39
 ---
 # T549 — No uninitialised reads in the optimizer verifier or the probe harnesses
 
@@ -51,3 +51,4 @@ in `tests/run/opt_alias/qa_t545_strict_interp.py`. Separately, `opt_static_summa
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
 - 2026-11-30 22:25:12 started (attempt 1) T549-impl
+- 2026-12-01 02:53:39 accepted by QA -> done

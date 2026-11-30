@@ -5,9 +5,8 @@ The probe oracles build the probes natively, so an uninitialised read (UB-04) in
 This test assembles each probe bundle with its own oracle's assemble function and runs it with `axiomc run --interp`
 (the UB detector is always on there). Expected: exit 0, every expected line on stdout, no AX_UNSAFE_INTERP_UB.
 
-`opt_escape` has a known compiler-owned residue (optir_verify_contract under the force_verify_fail hook); for it the
-test only requires that the UB (if any) is not raised at a template site, i.e. that the three probe sections before
-the rollback test still pass.
+`opt_escape` is held to the same standard since T549: optir_verify_contract rejects an oversized pred_count/succ_count
+before indexing, so the force_verify_fail rollback test no longer reads uninitialised memory.
 """
 from __future__ import annotations
 
@@ -45,11 +44,24 @@ def main() -> int:
         ("slp_vec", "opt_slp_vec/opt_slp_vec_oracle.py", "opt_slp_vec/opt_slp_vec_probe.ax.in", "assemble_opt_slp_vec_probe"),
         ("static_atomic", "static_items/qa_opt_static_atomic_oracle.py", None, "assemble_probe"),
         ("escape", "opt_escape/opt_escape_oracle.py", "opt_escape/opt_escape_probe.ax.in", "assemble_opt_escape_probe"),
+        # T549: the remaining probe templates (exact stdout compared with the oracle's EXPECTED_PROBE_STDOUT)
+        ("bce", "opt_bce/opt_bce_oracle.py", "opt_bce/opt_bce_probe.ax.in", "assemble_opt_bce_probe"),
+        ("ipa_devirt", "opt_ipa_devirt/opt_ipa_devirt_oracle.py", "opt_ipa_devirt/opt_ipa_devirt_probe.ax.in", "assemble_opt_ipa_devirt_probe"),
+        ("lto", "opt_lto/opt_lto_oracle.py", "opt_lto/opt_lto_probe.ax.in", "assemble_opt_lto_probe"),
+        ("passmgr", "opt_passmgr/passmgr_verify_each_oracle.py", "opt_passmgr/passmgr_contract_probe.ax.in", "assemble_passmgr_contract_probe"),
+        ("pgo_gc", "opt_pgo_gc/opt_pgo_gc_oracle.py", "opt_pgo_gc/opt_pgo_gc_probe.ax.in", "assemble_opt_pgo_gc_probe"),
+        ("static_summary", "static_items/opt_static_summary_alias_oracle.py", None, "assemble_probe"),
     ]
+    exact = {"bce", "ipa_devirt", "lto", "passmgr", "pgo_gc", "static_summary"}
     only = os.environ.get("QA_T545_ONLY")
+    # argv[5] (optional): comma-separated case names to run; default = the 7 original T545 cases.
+    first_group = {"alias", "loops", "loop_vec", "scalar", "slp_vec", "static_atomic", "escape"}
+    selected = set(sys.argv[5].split(",")) if len(sys.argv) > 5 else first_group
     bad = 0
     for name, oracle, template, fn in cases:
         if only and name != only:
+            continue
+        if name not in selected:
             continue
         mod = load(run / oracle)
         if template is None:
@@ -58,7 +70,7 @@ def main() -> int:
             src = getattr(mod, fn)(root, run / template)
         bundle = tmp / f"strict_{name}.ax"
         bundle.write_text(src, encoding="utf-8", newline="\n")
-        p = subprocess.run([compiler, "run", "--interp", str(bundle)], capture_output=True, timeout=1500, cwd=root)
+        p = subprocess.run([compiler, "run", "--interp", "--step-limit", "0", str(bundle)], capture_output=True, timeout=3300, cwd=root)
         out = p.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
         err = p.stderr.decode("utf-8", "replace")
         (tmp / f"strict_{name}.err").write_text(err, encoding="utf-8", newline="\n")
@@ -67,23 +79,12 @@ def main() -> int:
         if name == "escape":
             need = ["PROBE_ESCAPE_LATTICE_AND_BARRIERS=OK", "PROBE_INTERPROC_SUMMARIES_AND_SCC=OK", "PROBE_LOOP_AND_DISJOINT_SLOTS=OK"]
             ok = all(n in out for n in need)
-            if ub:
-                # Known compiler-owned residue (T545 follow-up): optir_verify_contract walks preds[0..pred_count) after
-                # the force_verify_fail hook set pred_count = 999999. Any other UB site is a regression.
-                import re
-                m = re.search(r"AX_UNSAFE_INTERP_UB[^\n]*\n --> [^\n]*?strict_escape\.ax:(\d+):", err)
-                lines = src.split("\n")
-                fn = ""
-                if m:
-                    for k in range(int(m.group(1)) - 1, -1, -1):
-                        mm = re.match(r"(?:pub )?fn (\w+)", lines[k])
-                        if mm:
-                            fn = mm.group(1)
-                            break
-                if fn != "optir_verify_contract":
-                    ok = False
-                print(f"escape UB site fn={fn!r}")
+            ok = ok and p.returncode == 0 and not ub
             print(f"{name}: rc={p.returncode} ub={ub} ok_lines={len(oks)} -> {'ok' if ok else 'BAD'}")
+        elif name in exact:
+            want = getattr(mod, "EXPECTED_PROBE_STDOUT")
+            ok = p.returncode == 0 and not ub and out == want
+            print(f"{name}: rc={p.returncode} ub={ub} exact_stdout={out == want} -> {'ok' if ok else 'BAD'}")
         else:
             ok = p.returncode == 0 and not ub and len(oks) >= 3
             print(f"{name}: rc={p.returncode} ub={ub} ok_lines={len(oks)} -> {'ok' if ok else 'BAD'}")
