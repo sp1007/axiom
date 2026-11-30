@@ -8,7 +8,7 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 80
-status: doing
+status: done
 attempts: 1
 timeout_min: 180
 paths: [tests/run/numeric_literal_receiver, tests/ui/numeric_literal_receiver]
@@ -16,7 +16,7 @@ locks: [compiler/types/typeck.ax]
 spec: [spec/decisions/ADR-0051-numeric-literal-method-receiver.md, spec/SPEC-41-floating-point.md, spec/SPEC-01-lexical.md]
 covers: [REQ-TYP-123, REQ-EXP-009]
 started: 2026-11-30 15:33:41
-agent: T461b-impl
+finished: 2026-11-30 17:46:00
 ---
 # T461b — Literal method receivers
 
@@ -44,3 +44,4 @@ at lookup time.
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428a.md`, triage of T461-qa.md N5; ADR-0051)
 - 2026-11-30 15:33:41 started (attempt 1) T461b-impl
+- 2026-11-30 17:46:00 accepted by QA -> done
