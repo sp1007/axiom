@@ -410,6 +410,13 @@ pub struct InterpAlloc {
     pub init: *mut u8,
     // T502: INTERP_PERM_RW / INTERP_PERM_READONLY.
     pub perm: u8,
+    // T428r: 1 + the number of bytes from `host_ptr` that a HOST address may designate (0 = not host-addressable; 1 = an
+    // empty literal, whose address is valid for zero-size accesses only). Only immortal read-only
+    // constant blocks set it: a string literal (its `len` bytes, not the NUL slot behind them) and a constant aggregate.
+    // Their host address escapes through the data word of a `Str` / slice value; every other block (heap, frame local,
+    // `@addr` region) is reachable only by its synthetic address, so a stale host pointer into reused host memory never
+    // resolves to a newer block.
+    pub host_view: u64,
 }
 
 pub struct InterpHostArg {
@@ -1247,6 +1254,7 @@ pub fn interp_register_alloc(
         (*a).call_depth = call_depth;
         (*a).init = 0 as *mut u8;
         (*a).perm = INTERP_PERM_RW;
+        (*a).host_view = 0u64;
     }
     ctx.next_synth_addr = base + padded_size + 16u64;
     a
@@ -1289,6 +1297,24 @@ pub fn interp_validate_raw_ptr(
         // T502: a region bound by `@addr(A)` / `@at(A)` (SPEC-50 AXS-UNS-025 `FixedAddrMap`).
         found = interp_find_fixed(view(*ctx), addr, false);
     }
+    // T428r: the data word of a `Str` literal / constant holds the HOST address of its bytes, so a pointer read out of it
+    // (`*(address_of(s) as *const *const u8)`, the std.io / std.env idiom) is a host address. It designates the immortal
+    // read-only constant block whose bytes contain it (`interp_find_alloc_by_host`; never a heap or frame block, never the
+    // NUL slot behind a literal) — translate it to that block's synthetic address so liveness and read-only permission
+    // (UB-07) are checked exactly as for any pointer; the bounds are the literal's `len` bytes.
+    let mut eff_addr = addr;
+    if (found as usize) == 0 && (addr < INTERP_SYNTH_BASE_RUNTIME || addr >= ctx.next_synth_addr) {
+        let ha = interp_find_alloc_by_host(view(*ctx), addr, size, false);
+        if (ha as usize) != 0 {
+            let h_off = addr - (((unsafe { (*ha).host_ptr }) as usize) as u64);
+            if h_off + size + 1u64 > (unsafe { (*ha).host_view }) {
+                interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_OOB);
+                return ctx.dummy_ptr;
+            }
+            found = ha;
+            eff_addr = (unsafe { (*ha).base_addr }) + h_off;
+        }
+    }
     if (found as usize) == 0 {
         interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_UNMAPPED);
         return ctx.dummy_ptr;
@@ -1300,11 +1326,11 @@ pub fn interp_validate_raw_ptr(
     }
     let base = unsafe { (*found).base_addr };
     let asz = unsafe { (*found).size };
-    if addr + size > base + asz {
+    if eff_addr + size > base + asz {
         interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_OOB);
         return ctx.dummy_ptr;
     }
-    let off = (addr - base) as usize;
+    let off = (eff_addr - base) as usize;
     ctx.ub_last_alloc = found;
     if (unsafe { (*found).init } as usize) != 0 && !ctx.ub_load_ctx && size > 0u64 {
         // A raw access that is not a typed load may write: the bytes count as initialised afterwards (never a false UB).
@@ -1344,6 +1370,42 @@ pub fn interp_find_fixed(ctx: view<InterpCtx>, addr: u64, incl_end: bool) -> *mu
         }
     }
     0 as *mut InterpAlloc
+}
+
+/// T428r: the read-only constant block (string literal, constant aggregate; `host_view > 0`, `n = host_view - 1` bytes)
+/// whose host bytes `[host_ptr, host_ptr + n)` contain the host address `h` (with `incl_end` or a zero-size `access` also
+/// `h == host_ptr + n`, the one-past-the-end address). Heap, frame and `@addr` blocks are never matched (their host memory can
+/// be reused after they die). Literals are packed with a NUL slot between them, which belongs to no `host_view`, so an
+/// address one past a literal is never attributed to the next literal. Among several matching blocks (one literal
+/// registered again with a larger size) the first one the access `[h, h + access)` fits in wins, otherwise the first
+/// matching one (the caller reports OOB).
+pub fn interp_find_alloc_by_host(ctx: view<InterpCtx>, h: u64, access: u64, incl_end: bool) -> *mut InterpAlloc {
+    if h == 0u64 || (ctx.allocs as usize) == 0 {
+        return 0 as *mut InterpAlloc;
+    }
+    let mut first: *mut InterpAlloc = 0 as *mut InterpAlloc;
+    let mut i: usize = ctx.alloc_count;
+    while i > 0 {
+        i = i - 1;
+        let a = unsafe { interp_alloc_at(ctx.allocs, i) };
+        let hv_enc = unsafe { (*a).host_view };
+        let hv = if hv_enc > 0u64 { hv_enc - 1u64 } else { 0u64 };
+        if hv_enc > 0u64 && (unsafe { (*a).is_live }) && (unsafe { (*a).perm }) == INTERP_PERM_READONLY {
+            let a_host = (unsafe { (*a).host_ptr as usize }) as u64;
+            if a_host != 0u64 && h >= a_host {
+                let off = h - a_host;
+                if off < hv || ((incl_end || access == 0u64) && off == hv) {
+                    if off + access <= hv {
+                        return a;
+                    }
+                    if (first as usize) == 0 {
+                        first = a;
+                    }
+                }
+            }
+        }
+    }
+    first
 }
 
 /// Maps the region `[addr, addr + size)` on demand (zero-filled backing store, no host OS access). A region contained in an
@@ -1404,6 +1466,7 @@ pub fn interp_register_fixed(ctx: mut_view<InterpCtx>, addr: u64, size: u64) -> 
         (*a).call_depth = -2;
         (*a).init = 0 as *mut u8;
         (*a).perm = INTERP_PERM_RW;
+        (*a).host_view = 0u64;
     }
     a
 }
@@ -1548,6 +1611,19 @@ pub fn interp_validate_ptr_arith(ctx: mut_view<InterpCtx>, orig_addr: u64, new_a
     }
     if (found as usize) == 0 && (orig_addr < INTERP_SYNTH_BASE_RUNTIME || orig_addr >= ctx.next_synth_addr) {
         found = interp_find_fixed(view(*ctx), orig_addr, true);
+        if (found as usize) == 0 {
+            // T428r: a host address read out of a `Str` / slice data word (see `interp_validate_raw_ptr`); the result
+            // must stay inside (or one past) the same backing store.
+            let ha = interp_find_alloc_by_host(view(*ctx), orig_addr, 0u64, true);
+            if (ha as usize) != 0 {
+                let h_base = (unsafe { (*ha).host_ptr as usize }) as u64;
+                let h_size = (unsafe { (*ha).host_view }) - 1u64;
+                if new_addr < h_base || new_addr - h_base > h_size {
+                    interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_PTR_ARITH_OOB);
+                }
+                return;
+            }
+        }
     }
     if (found as usize) == 0 {
         interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_PTR_ARITH_UNMAPPED);
@@ -1640,6 +1716,8 @@ pub fn interp_ensure_const_str_alloc(
     let na = interp_register_alloc(mut_view(*ctx), ptr, alloc_sz, 1u32, 0);
     unsafe {
         (*na).perm = INTERP_PERM_READONLY;
+        // T428r: the `Str` data word holds this host address; its `str_len` bytes (not the NUL slot) are readable through it.
+        (*na).host_view = (str_len as u64) + 1u64;
     }
     unsafe { (*na).base_addr }
 }
@@ -1665,6 +1743,7 @@ pub fn interp_register_const_allocs(ctx: mut_view<InterpCtx>) {
                 let ca = interp_register_alloc(mut_view(*ctx), agg_data, agg_sz, agg_al, 0);
                 unsafe {
                     (*ca).perm = INTERP_PERM_READONLY;
+                    (*ca).host_view = agg_sz + 1u64;
                 }
             }
         }
