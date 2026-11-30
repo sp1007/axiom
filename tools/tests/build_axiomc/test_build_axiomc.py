@@ -362,6 +362,13 @@ class Stage0Reuse(unittest.TestCase):
         write(self.src / "src" / "mir" / "build" / "builder.c", "int builder;\n")  # a SOURCE dir named build
         self.out = self.root / "build"
         self.cmds = []
+        self.cache_seen_at_configure = []
+        self.stuck_build_type = None
+
+    def write_cache(self, defs):
+        lines = ["# This is the CMakeCache file.", "// comment", "CMAKE_GENERATOR:INTERNAL=Ninja"]
+        lines += ["%s:STRING=%s" % (k, v) for k, v in defs.items()]
+        (self.out / "CMakeCache.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def fake_run(self, cmd, **kw):
         self.cmds.append(list(cmd))
@@ -372,6 +379,12 @@ class Stage0Reuse(unittest.TestCase):
         elif "-S" in cmd:
             self.out.mkdir(parents=True, exist_ok=True)
             (self.out / "build.ninja").write_text("# ninja\n", encoding="utf-8")
+            self.cache_seen_at_configure.append((self.out / "CMakeCache.txt").is_file())
+            defs = {a[2:].split("=", 1)[0]: a.split("=", 1)[1] for a in cmd if a.startswith("-D")}
+            if self.stuck_build_type is not None:
+                defs["CMAKE_BUILD_TYPE"] = self.stuck_build_type  # simulates a cache that keeps its old value
+            defs["CMAKE_C_COMPILER"] = "C:/msys64/ucrt64/bin/%s.exe" % defs["CMAKE_C_COMPILER"]
+            self.write_cache(defs)
 
         class R:
             returncode = 0
@@ -439,6 +452,59 @@ class Stage0Reuse(unittest.TestCase):
         self.assertIn("flags changed", out)
         p, out = self.ensure(cc="gcc", build_type="Debug")
         self.assertEqual(len(self.builds()), 1)
+
+    def test_gcc_debug_cache_is_wiped_before_release_configure(self):
+        # T449e: build dir first configured by the QA command `-DCMAKE_C_COMPILER=gcc` (no build type)
+        self.out.mkdir(parents=True)
+        self.write_cache({"CMAKE_C_COMPILER": "C:/msys64/ucrt64/bin/gcc.exe", "CMAKE_BUILD_TYPE": "Debug"})
+        (self.out / "CMakeFiles").mkdir()
+        (self.out / "CMakeFiles" / "stale.txt").write_text("old\n", encoding="utf-8")
+        (self.out / "axiom0.exe").write_bytes(b"debug build")
+        p, out = self.ensure()
+        self.assertEqual(self.cache_seen_at_configure, [False])  # cache and CMakeFiles gone when cmake configured
+        self.assertFalse((self.out / "CMakeFiles").exists())
+        self.assertIn("clean configure", out)
+        self.assertIn("--clean-first", self.builds()[0])
+        cache = build_axiomc.read_cmake_cache(str(self.out))
+        self.assertEqual(cache["CMAKE_BUILD_TYPE"], "Release")
+        self.assertTrue(cache["CMAKE_C_COMPILER"].endswith("clang.exe"))
+        manifest = json.loads((self.out / "axiom0.exe.inputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["flags"]["build_type"], "Release")
+
+    def test_matching_cache_is_kept(self):
+        self.ensure()
+        k = self.src / "src" / "kernel" / "k.c"
+        write(k, "int k = 3;\n")
+        p, out = self.ensure()
+        self.assertEqual(self.cache_seen_at_configure, [False, True])  # same cc/type: incremental configure
+        self.assertNotIn("clean configure", out)
+
+    def test_cache_that_stays_debug_is_an_error_and_writes_no_manifest(self):
+        self.stuck_build_type = "Debug"
+        with self.assertRaises(RuntimeError) as cm:
+            self.ensure()
+        msg = str(cm.exception)
+        self.assertIn("'Debug'", msg)
+        self.assertIn("'Release'", msg)
+        self.assertIn("CMAKE_BUILD_TYPE", msg)
+        self.assertFalse((self.out / "axiom0.exe.inputs.json").exists())
+
+    def test_missing_cache_after_build_is_an_error(self):
+        orig = self.write_cache
+        self.write_cache = lambda defs: None  # a cmake that leaves no cache behind
+        with self.assertRaises(RuntimeError) as cm:
+            self.ensure()
+        self.assertIn("CMakeCache.txt", str(cm.exception))
+        self.assertFalse((self.out / "axiom0.exe.inputs.json").exists())
+        self.write_cache = orig
+
+    def test_compiler_name_comparison(self):
+        names = build_axiomc._compiler_name
+        self.assertEqual(names("C:\\msys64\\ucrt64\\bin\\GCC.EXE"), "gcc")
+        self.assertEqual(names("clang"), "clang")
+        cache = {"CMAKE_C_COMPILER": "/usr/bin/clang", "CMAKE_BUILD_TYPE": "Release"}
+        self.assertIsNone(build_axiomc.cache_disagreement(cache, "clang", "Release"))
+        self.assertIn("CMAKE_C_COMPILER", build_axiomc.cache_disagreement(cache, "gcc", "Release"))
 
     def test_existing_binary_without_manifest_is_rebuilt_clean(self):
         self.out.mkdir(parents=True)

@@ -102,6 +102,46 @@ def stage0_inputs(src_dir, cc, build_type):
     return bootstrap.make_inputs("axiom0", files, flags={"cc": cc, "build_type": build_type})
 
 
+def read_cmake_cache(out_dir):
+    """`{NAME: value}` of the `NAME:TYPE=value` entries of `<out_dir>/CMakeCache.txt`; `None` when there is no cache."""
+    path = os.path.join(out_dir, "CMakeCache.txt")
+    if not os.path.isfile(path):
+        return None
+    entries = {}
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("//") or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            entries[key.split(":", 1)[0]] = value
+    return entries
+
+
+def _compiler_name(cc):
+    """Comparable form of a compiler setting: `gcc`, `C:/msys64/ucrt64/bin/gcc.exe` and `GCC.EXE` all give `gcc`."""
+    name = os.path.basename((cc or "").replace("\\", "/")).lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def cache_disagreement(cache, cc, build_type):
+    """Human-readable description of how a CMake cache differs from the requested compiler/build type, or `None`."""
+    problems = []
+    if _compiler_name(cache.get("CMAKE_C_COMPILER", "")) != _compiler_name(cc):
+        problems.append("CMAKE_C_COMPILER is %r, requested %r" % (cache.get("CMAKE_C_COMPILER", ""), cc))
+    if cache.get("CMAKE_BUILD_TYPE", "") != build_type:
+        problems.append("CMAKE_BUILD_TYPE is %r, requested %r" % (cache.get("CMAKE_BUILD_TYPE", ""), build_type))
+    return "; ".join(problems) if problems else None
+
+
+def wipe_cmake_cache(out_dir):
+    """Delete `CMakeCache.txt` and `CMakeFiles/` so the next configure starts from a clean cache."""
+    cache = os.path.join(out_dir, "CMakeCache.txt")
+    if os.path.isfile(cache):
+        os.remove(cache)
+    shutil.rmtree(os.path.join(out_dir, "CMakeFiles"), ignore_errors=True)
+
+
 def ensure_stage0(out_dir, root, explicit_stage0=None, cc="clang", build_type="Release"):
     if explicit_stage0:
         p = os.path.abspath(explicit_stage0)
@@ -129,6 +169,15 @@ def ensure_stage0(out_dir, root, explicit_stage0=None, cc="clang", build_type="R
 
     env = find_cmake_and_ninja_env()
     os.makedirs(out_dir, exist_ok=True)
+    # A build dir first configured with another compiler / build type (e.g. the QA gcc command, no build type = Debug)
+    # keeps stale cache entries that survive a re-configure: wipe the cache so the requested values really apply.
+    old_cache = read_cmake_cache(out_dir)
+    if old_cache is not None:
+        stale = cache_disagreement(old_cache, cc, build_type)
+        if stale is not None:
+            print("stage0: build dir cache disagrees with the request (%s); clean configure" % stale)
+            wipe_cmake_cache(out_dir)
+            clean_first = True
     cfg_cmd = [
         "cmake",
         "-S",
@@ -153,6 +202,16 @@ def ensure_stage0(out_dir, root, explicit_stage0=None, cc="clang", build_type="R
 
     if not os.path.isfile(cand):
         raise RuntimeError("stage0 binary was not produced at %s" % cand)
+    # Never record in the manifest something other than what the build tree was configured with (T449e).
+    built_cache = read_cmake_cache(out_dir)
+    if built_cache is None:
+        raise RuntimeError("stage0 build left no CMakeCache.txt in %s; cannot verify build type %s / compiler %s"
+                           % (out_dir, build_type, cc))
+    bad = cache_disagreement(built_cache, cc, build_type)
+    if bad is not None:
+        raise RuntimeError("stage0 build type/compiler mismatch: the manifest would record build_type=%s cc=%s but "
+                           "%s (%s); refusing to write a manifest that disagrees with the binary"
+                           % (build_type, cc, bad, os.path.join(out_dir, "CMakeCache.txt")))
     bootstrap.write_manifest(cand, expected)
     print("REBUILT %s (%s)" % (cand, why))
     return cand

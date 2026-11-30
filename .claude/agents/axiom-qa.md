@@ -34,8 +34,8 @@ Use the `general-purpose` capabilities: you must build, run and write scripts, n
    finding. Bundles are never listed under `## Files changed` and never regenerated in the main tree
    (accept regenerates and commits them; owner decision 2026-11-17). A **rebase gate** (accept
    exited 5 REGATE: another task was accepted after your gate and both change sets meet in a bundle)
-   re-runs `taskgate` in the refreshed snapshot and appends `VERDICT: … round=<n> (rebase)`: `cmake -S build-snap-<ID>/bootstrap/axiom0 -B build-snap-<ID>/build -G Ninja
-   -DCMAKE_C_COMPILER=gcc && cmake --build build-snap-<ID>/build`; also clang if portable code
+   re-runs `taskgate` in the refreshed snapshot and appends `VERDICT: … round=<n> (rebase)`: `cmake -S build-snap-<ID>/bootstrap/axiom0 -B build-snap-<ID>/build-gcc -G Ninja
+   -DCMAKE_C_COMPILER=gcc && cmake --build build-snap-<ID>/build-gcc` (its own dir, never `build/`, which `build_axiomc.py` owns as a clang Release tree); also clang if portable code
    changed. Warnings are failures. **Spec/doc-only tasks** (architect tasks, or anything before the
    build exists): skip build/test steps and instead check completeness against the acceptance list,
    internal consistency, cited sources actually say what is claimed (spot-check ≥ 5), conformance

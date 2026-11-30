@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 30
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tools/build_axiomc.py, tools/tests/build_axiomc]
 locks: [tools/bootstrap.py]
 spec: [spec/SPEC-20-selfhost.md]
 covers: [REQ-TST-072, REQ-BLD-028]
+started: 2026-11-30 21:56:07
+finished: 2026-11-30 22:24:34
 ---
 # T449e — The axiom0 manifest never lies about the build type
 
@@ -44,3 +46,5 @@ looks like a compiler regression; deleting `build/CMakeCache.txt`, `build/CMakeF
 
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
+- 2026-11-30 21:56:07 started (attempt 1) T449e-impl
+- 2026-11-30 22:24:34 accepted by QA -> done
