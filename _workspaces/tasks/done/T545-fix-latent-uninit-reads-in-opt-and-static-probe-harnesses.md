@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 40
-status: doing
+status: done
 attempts: 1
 paths: [tests/run/static_items/qa_opt_static_atomic_probe.ax.in, tests/run/opt_alias/opt_alias_probe.ax.in, tests/run/opt_escape/opt_escape_probe.ax.in, tests/run/opt_loops/opt_loops_probe.ax.in, tests/run/opt_loop_vec/opt_loop_vec_probe.ax.in, tests/run/opt_scalar/opt_scalar_probe.ax.in, tests/run/opt_slp_vec/opt_slp_vec_probe.ax.in]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md]
 covers: [REQ-CAP-037, REQ-CAP-038]
 started: 2026-11-29 21:36:23
-agent: T545-impl
+finished: 2026-11-30 07:39:05
 ---
 # T545 — Remove the UB-04 patterns T543 left in the other probe harnesses
 
@@ -46,3 +46,4 @@ oracle (or any change in the probe's control flow) they are UB-04:
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428m.md`, from T543-qa.md F1/F2)
 - 2026-11-29 21:36:23 started (attempt 1) T545-impl
+- 2026-11-30 07:39:05 accepted by QA -> done

@@ -8,13 +8,15 @@ model: opus
 gate_model: opus
 depends: [T428a]
 priority: 30
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 timeout_min: 300
 paths: [tests/run/async/oracle_determinism]
 locks: [compiler/interp, compiler/mir/async_lower.ax]
 spec: [spec/SPEC-33-async.md, spec/SPEC-34-executors-fibers.md]
 covers: [REQ-ASY-060, REQ-ORC-006]
+started: 2026-11-30 06:59:59
+agent: T428k-impl
 ---
 # T428k — The oracle must be deterministic
 
@@ -44,3 +46,4 @@ rebuild the repro from the description if they are gone.
 
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428a.md`, triage of T428a-qa.md defect 6)
+- 2026-11-30 06:59:59 started (attempt 1) T428k-impl
