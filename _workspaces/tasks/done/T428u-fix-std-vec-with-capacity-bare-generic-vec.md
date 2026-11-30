@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 45
-status: doing
+status: done
 attempts: 1
 paths: [tests/std/alloc/vec_generic_struct]
 locks: [std/alloc/vec.ax]
 spec: [spec/SPEC-02-grammar.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-COL-004]
 started: 2026-12-01 02:54:08
+finished: 2026-12-01 06:38:45
 ---
 # T428u — `Vec<T>` constructors are generic over every `T`
 
@@ -47,3 +48,4 @@ generic arguments of `Vec` are omitted. It blocks replacing the module-local `Ve
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
 - 2026-12-01 02:54:08 started (attempt 1) 
+- 2026-12-01 06:38:45 accepted by QA -> done
