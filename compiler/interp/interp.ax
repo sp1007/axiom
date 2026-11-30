@@ -19,7 +19,6 @@ use compiler.kernel.interner.interner_get
 use compiler.source.span.Span
 use compiler.source.manager.SourceDatabase
 use compiler.diag.code.AX_CONST_OVERFLOW
-use compiler.diag.code.AX_DRIVER_INTERP_STEP_LIMIT
 use compiler.diag.emitter.DiagSink
 use compiler.diag.format.DiagBuffer
 use compiler.diag.format.diag_buf_push_byte
@@ -261,6 +260,7 @@ use compiler.interp.value.interp_mul_usize
 use compiler.interp.value.interp_panic
 use compiler.interp.value.interp_panic_sv
 use compiler.interp.value.interp_push_diag
+use compiler.interp.value.interp_report_deadlock
 use compiler.interp.value.interp_register_alloc
 use compiler.interp.value.interp_register_const_allocs
 use compiler.interp.value.interp_report_ffi_not_in_oracle
@@ -285,6 +285,8 @@ use compiler.interp.value.SF_I_ABS
 use compiler.interp.value.SF_I_TO_BITS
 use compiler.interp.value.SF_I_FROM_BITS
 use compiler.interp.oracle.HOST_INTR_FIBER_CREATE
+use compiler.interp.oracle.oracle_aio_epoch
+use compiler.interp.oracle.oracle_aio_poll_wait
 use compiler.interp.oracle.HOST_INTR_FIBER_DESTROY
 use compiler.interp.oracle.HOST_INTR_FIBER_RESUME
 use compiler.interp.oracle.HOST_INTR_FIBER_YIELD
@@ -5573,22 +5575,15 @@ const SCHED_STATE_FINISHED: u8 = 4u8;
 // SCHED_STATE_BLOCKED_FIBER: a resumer waiting inside fiber_resume for the fiber to yield or finish.
 const SCHED_STATE_FIBER_IDLE: u8 = 5u8;
 const SCHED_STATE_BLOCKED_FIBER: u8 = 6u8;
+// T428s: parked in `host.aio_wait` (nothing deliverable, timeout != 0); the deadline (timeout > 0) reuses
+// `futex_has_deadline` / `futex_deadline_ns`. Resumed by `sched_poll_aio_waiters`.
+const SCHED_STATE_BLOCKED_AIO: u8 = 7u8;
 
 const FIBER_ST_SUSPENDED: u8 = 0u8;
 const FIBER_ST_RUNNING: u8 = 1u8;
 const FIBER_ST_COMPLETED: u8 = 2u8;
 const FIBER_ST_DESTROYED: u8 = 3u8;
 const FIBER_ST_PANICKED: u8 = 4u8;
-
-// "deadlock detected: all interpreter threads are blocked" (54 bytes)
-const SCHED_DEADLOCK_MSG_BYTES: [54]u8 = [
-    100u8, 101u8, 97u8, 100u8, 108u8, 111u8, 99u8, 107u8, 32u8,
-    100u8, 101u8, 116u8, 101u8, 99u8, 116u8, 101u8, 100u8, 58u8, 32u8,
-    97u8, 108u8, 108u8, 32u8, 105u8, 110u8, 116u8, 101u8, 114u8, 112u8,
-    114u8, 101u8, 116u8, 101u8, 114u8, 32u8, 116u8, 104u8, 114u8, 101u8,
-    97u8, 100u8, 115u8, 32u8, 97u8, 114u8, 101u8, 32u8, 98u8, 108u8,
-    111u8, 99u8, 107u8, 101u8, 100u8,
-];
 
 struct SchedFrame {
     frame: CallFrame,
@@ -5628,6 +5623,10 @@ struct SchedThread {
     fiber_owner_root: usize,
     fiber_resumer: usize,
     fiber_out_addr: u64,
+    aio_reactor: i64,
+    aio_events_out: u64,
+    aio_max_events: usize,
+    aio_epoch: u64,
 }
 
 struct InterpThreadSched {
@@ -5727,22 +5726,7 @@ fn sched_write_i64_ret(dest_ptr: *mut u8, dest_sz: usize, val: i64) {
 }
 
 fn sched_report_deadlock(ctx: mut_view<InterpCtx>) {
-    let n: usize = 54;
-    let dst = arena_alloc_raw(mut_view(ctx.arena), n + 1, 1);
-    let mut i: usize = 0;
-    while i < n {
-        unsafe {
-            *(dst + i) = SCHED_DEADLOCK_MSG_BYTES[i];
-        }
-        i = i + 1;
-    }
-    unsafe {
-        *(dst + n) = 0u8;
-    }
-    let msg = StrView { ptr: dst as *const u8, len: n };
-    interp_push_diag(mut_view(*ctx), AX_DRIVER_INTERP_STEP_LIMIT, ctx.current_span, msg);
-    ctx.failed = true;
-    ctx.exit_code = 124;
+    interp_report_deadlock(mut_view(*ctx));
 }
 
 fn sched_push_frame(
@@ -6057,6 +6041,52 @@ fn sched_wake_expired_futexes(sched: *mut InterpThreadSched) {
                 (*thr).state = SCHED_STATE_RUNNABLE;
                 (*thr).futex_addr = 0u64;
                 (*thr).futex_has_deadline = false;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// T428s: resume threads parked in `host.aio_wait`. A parked wait is re-attempted only when an aio intrinsic ran since
+// its last attempt (the aio epoch moved): a queued completion or a wake completes it with that result. Otherwise a
+// wait with a deadline the virtual clock has reached returns 0 (timeout). Threads are visited in table order, so the
+// outcome depends only on the program and the scheduler's deterministic order (INV-DET-003).
+fn sched_poll_aio_waiters(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched) {
+    let tlen = unsafe { (*sched).thread_len };
+    let mut i: usize = 0;
+    while i < tlen && !ctx.failed {
+        let thr = unsafe { sched_thread_at((*sched).threads, i) };
+        if (unsafe { (*thr).state }) == SCHED_STATE_BLOCKED_AIO {
+            let epoch = oracle_aio_epoch(view(*ctx));
+            let mut done = false;
+            let mut res: i64 = 0i64;
+            if (unsafe { (*thr).aio_epoch }) != epoch {
+                done = oracle_aio_poll_wait(
+                    mut_view(*ctx),
+                    unsafe { (*thr).aio_reactor },
+                    unsafe { (*thr).aio_events_out },
+                    unsafe { (*thr).aio_max_events },
+                    mut_view(res)
+                );
+                unsafe { (*thr).aio_epoch = epoch; }
+            }
+            if !done && (unsafe { (*thr).futex_has_deadline }) &&
+               (unsafe { (*thr).futex_deadline_ns }) <= (unsafe { (*sched).virtual_ns }) {
+                done = true;
+                res = 0i64;
+            }
+            if done {
+                let p_ptr = unsafe { (*thr).pending_ret_ptr };
+                let p_sz = unsafe { (*thr).pending_ret_sz };
+                sched_write_i64_ret(p_ptr, p_sz, res);
+                unsafe {
+                    (*thr).state = SCHED_STATE_RUNNABLE;
+                    (*thr).futex_has_deadline = false;
+                    (*thr).futex_deadline_ns = 0u64;
+                    (*thr).aio_reactor = 0i64;
+                    (*thr).aio_events_out = 0u64;
+                    (*thr).aio_max_events = 0;
+                }
             }
         }
         i = i + 1;
@@ -6855,12 +6885,42 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
             }
             let sargs_ptr = unsafe { address_of(scalar_args[0]) };
             let mut ret_val = InterpValue { vals: [0u64; 32] };
+            ctx.oracle.aio_block_req = false;
+            ctx.oracle.aio_block_allowed = true;
             let mut handled_intr = interp_eval_host_intrinsic(mut_view(*ctx), StrView { ptr: fname.ptr, len: fname.len }, sargs_ptr, total_args, mut_view(ret_val));
+            ctx.oracle.aio_block_allowed = false;
+            let aio_park = ctx.oracle.aio_block_req;
+            ctx.oracle.aio_block_req = false;
             if !handled_intr {
                 handled_intr = eval_core_intrinsic(mut_view(*ctx), callee, StrView { ptr: fname.ptr, len: fname.len }, sargs_ptr, call_args, total_args, mut_view(ret_val));
             }
             unsafe {
                 heap_free(call_args as *mut u8, args_bytes, align_of<InterpValue>());
+            }
+            if handled_intr && aio_park && !ctx.failed {
+                // T428s: `host.aio_wait` found nothing deliverable with timeout != 0: park this thread at the call's
+                // continuation; `sched_poll_aio_waiters` writes the result into the call destination.
+                let at = unsafe { sched_thread_at((*sched).threads, t_idx) };
+                let tmo = scalar_args[3] as i64;
+                unsafe {
+                    (*sf).current_bb = next_call_bb;
+                    (*sf).stmt_idx = 0;
+                    (*at).state = SCHED_STATE_BLOCKED_AIO;
+                    (*at).aio_reactor = scalar_args[0] as i64;
+                    (*at).aio_events_out = scalar_args[1];
+                    (*at).aio_max_events = scalar_args[2] as usize;
+                    (*at).aio_epoch = oracle_aio_epoch(view(*ctx));
+                    (*at).pending_ret_ptr = dest_ptr;
+                    (*at).pending_ret_sz = dest_sz;
+                    if tmo > 0i64 {
+                        (*at).futex_has_deadline = true;
+                        (*at).futex_deadline_ns = w_add_u64((*sched).virtual_ns, tmo as u64);
+                    } else {
+                        (*at).futex_has_deadline = false;
+                        (*at).futex_deadline_ns = 0u64;
+                    }
+                }
+                return;
             }
             if handled_intr {
                 if !ctx.failed && (dest_ptr as usize) != 0 && dest_sz > 0 {
@@ -7012,6 +7072,10 @@ fn sched_run_main(
         }
 
         sched_wake_expired_futexes(sched_ptr);
+        sched_poll_aio_waiters(mut_view(*ctx), sched_ptr);
+        if ctx.failed {
+            break;
+        }
 
         let tlen = sched.thread_len;
         let mut runnable_count: usize = 0;
@@ -7030,7 +7094,8 @@ fn sched_run_main(
             let mut si: usize = 0;
             while si < tlen {
                 let s_ptr = unsafe { sched_thread_at(sched.threads, si) };
-                if (unsafe { (*s_ptr).state }) == SCHED_STATE_BLOCKED_FUTEX &&
+                let s_state = unsafe { (*s_ptr).state };
+                if (s_state == SCHED_STATE_BLOCKED_FUTEX || s_state == SCHED_STATE_BLOCKED_AIO) &&
                    (unsafe { (*s_ptr).futex_has_deadline }) {
                     let dl = unsafe { (*s_ptr).futex_deadline_ns };
                     if !has_deadline || dl < min_deadline {
@@ -7045,6 +7110,7 @@ fn sched_run_main(
                 sched.virtual_ns = min_deadline;
                 oracle_advance_sleep_ns(mut_view(*ctx), delta);
                 sched_wake_expired_futexes(sched_ptr);
+                sched_poll_aio_waiters(mut_view(*ctx), sched_ptr);
                 continue;
             }
             sched_report_deadlock(mut_view(*ctx));

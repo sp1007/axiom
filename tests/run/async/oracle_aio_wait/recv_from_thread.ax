@@ -1,0 +1,178 @@
+// test: run
+// modes: interp native
+// timeout: 60
+// covers: REQ-ASY-060 REQ-ORC-006
+// stdout: OK recv_from_thread recv=5 data=hello sent=5 empty_returns=0 child=1\n
+
+// T428s: an infinite `host.aio_wait` on a reactor with a pending TCP recv, where the data is sent by ANOTHER thread
+// (after a 20 ms sleep) once the wait has started. The wait must block until the recv completes: it never returns 0
+// (no wake is ever posted, so natively GetQueuedCompletionStatusEx only returns with a completion). Before T428s the
+// oracle returned 0 at once for every infinite wait with nothing queued, so the loop below counted spurious empty
+// returns (`empty_returns` > 0) while natively it is 0.
+
+module test.oracle_aio_wait.recv_from_thread
+
+use std.core.result.Result
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+use std.core.host.thread_sleep_ns
+use std.core.host.aio_create
+use std.core.host.aio_destroy
+use std.core.host.aio_wait
+use std.core.host.aio_close
+use std.core.host.aio_tcp_bind
+use std.core.host.aio_socket_local_port
+use std.core.host.aio_submit_accept
+use std.core.host.aio_submit_connect
+use std.core.host.aio_submit_recv
+use std.core.host.aio_submit_send
+use std.thread.spawn
+
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+const LOOPBACK: u32 = 0x7F000001u32;
+
+// Waits (finite, 1 s per round, at most 20 rounds) until the completions of `op_a` and `op_b` (0 = none) were seen;
+// returns their results through `out_a` / `out_b`.
+fn wait_ops(r: i64, op_a: u64, op_b: u64, out_a: mut_view<i64>, out_b: mut_view<i64>) -> bool {
+    let mut seen_a = op_a == 0u64;
+    let mut seen_b = op_b == 0u64;
+    let mut rounds: u32 = 0u32;
+    while !(seen_a && seen_b) && rounds < 20u32 {
+        let mut events: [24]u64 = [0u64; 24];
+        let n = unsafe { aio_wait(r, address_of_mut(events[0]), 8usize, 1_000_000_000i64) };
+        if n < 0i64 {
+            return false;
+        }
+        let mut k: usize = 0;
+        while k < (n as usize) {
+            let op = events[k * 3 + 0];
+            let res = events[k * 3 + 1] as i64;
+            if op == op_a && !seen_a {
+                seen_a = true;
+                *out_a = res;
+            } else if op == op_b && !seen_b {
+                seen_b = true;
+                *out_b = res;
+            }
+            k = k + 1;
+        }
+        rounds = rounds + 1u32;
+    }
+    seen_a && seen_b
+}
+
+pub fn main() -> i32 {
+    let r = aio_create();
+    let listener = aio_tcp_bind(r, LOOPBACK, 0u16);
+    if r <= 0i64 || listener <= 0i64 {
+        print("FAIL setup\n");
+        return 1i32;
+    }
+    let port = aio_socket_local_port(listener) as u16;
+    let acc = aio_submit_accept(r, listener);
+    let con = aio_submit_connect(r, LOOPBACK, port);
+    let mut server: i64 = 0i64;
+    let mut client: i64 = 0i64;
+    if acc <= 0i64 || con <= 0i64 || !wait_ops(r, acc as u64, con as u64, mut_view(server), mut_view(client)) ||
+       server <= 0i64 || client <= 0i64 {
+        print("FAIL connect\n");
+        return 1i32;
+    }
+
+    let rbuf = unsafe { heap_alloc(16usize, 1usize) };
+    let sbuf = unsafe { heap_alloc(5usize, 1usize) };
+    unsafe {
+        *(sbuf + 0) = 104u8;
+        *(sbuf + 1) = 101u8;
+        *(sbuf + 2) = 108u8;
+        *(sbuf + 3) = 108u8;
+        *(sbuf + 4) = 111u8;
+    }
+    let recv_op = unsafe { aio_submit_recv(r, server, rbuf, 16usize) } as u64;
+    let s_addr = sbuf as usize;
+
+    let h = spawn(|| -> i64 {
+        thread_sleep_ns(20_000_000u64);
+        let op = unsafe { aio_submit_send(r, client, s_addr as *const u8, 5usize) };
+        op
+    });
+
+    // Infinite waits until the recv completes; the send completion may arrive first or in the same batch.
+    let mut empty_returns: i64 = 0i64;
+    let mut recv_res: i64 = -100i64;
+    let mut got_recv = false;
+    let mut send_op: u64 = 0u64;
+    let mut send_res: i64 = -100i64;
+    let mut early_send_res: i64 = -100i64;
+    let mut early_send_op: u64 = 0u64;
+    while !got_recv && empty_returns < 1000i64 {
+        let mut events: [24]u64 = [0u64; 24];
+        let n = unsafe { aio_wait(r, address_of_mut(events[0]), 8usize, -1i64) };
+        if n < 0i64 {
+            print("FAIL wait\n");
+            return 1i32;
+        }
+        if n == 0i64 {
+            empty_returns = empty_returns + 1i64;
+        }
+        let mut k: usize = 0;
+        while k < (n as usize) {
+            let op = events[k * 3 + 0];
+            let res = events[k * 3 + 1] as i64;
+            if op == recv_op {
+                got_recv = true;
+                recv_res = res;
+            } else {
+                early_send_op = op;
+                early_send_res = res;
+            }
+            k = k + 1;
+        }
+    }
+    let child_op = match h.join() {
+        Result.Ok(v) => v,
+        Result.Err(_) => -99i64,
+    };
+    if child_op > 0i64 {
+        send_op = child_op as u64;
+        if early_send_op == send_op {
+            send_res = early_send_res;
+        } else {
+            let mut unused: i64 = 0i64;
+            if !wait_ops(r, send_op, 0u64, mut_view(send_res), mut_view(unused)) {
+                send_res = -101i64;
+            }
+        }
+    }
+
+    print("OK recv_from_thread recv=");
+    print_int(recv_res);
+    print(" data=");
+    let mut ok_data = recv_res == 5i64;
+    let mut i: usize = 0;
+    while ok_data && i < 5usize {
+        if unsafe { *(rbuf + i) } != unsafe { *(sbuf + i) } {
+            ok_data = false;
+        }
+        i = i + 1;
+    }
+    if ok_data { print("hello"); } else { print("BAD"); }
+    print(" sent=");
+    print_int(send_res);
+    print(" empty_returns=");
+    print_int(empty_returns);
+    print(" child=");
+    print_int(if child_op > 0i64 { 1i64 } else { 0i64 });
+    print("\n");
+
+    let _ = aio_close(r, client);
+    let _ = aio_close(r, server);
+    let _ = aio_close(r, listener);
+    let _ = aio_destroy(r);
+    unsafe {
+        heap_free(rbuf, 16usize, 1usize);
+        heap_free(sbuf, 5usize, 1usize);
+    }
+    0i32
+}

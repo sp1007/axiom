@@ -80,6 +80,7 @@ use compiler.interp.value.interp_zero_bytes
 use compiler.interp.value.InterpAsyncFut
 use compiler.interp.value.interp_async_fut_at
 use compiler.interp.value.interp_panic_sv
+use compiler.interp.value.interp_report_deadlock
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -2427,6 +2428,9 @@ struct OracleAioState {
     handles: *mut OracleAioHandle,
     next_op_id: u64,
     next_ephemeral_port: u16,
+    // T428s: bumped by every aio intrinsic call; a scheduler thread parked in `aio_wait` re-checks its reactor only
+    // when the epoch moved (nothing else can make a completion deliverable).
+    epoch: u64,
 }
 
 unsafe fn oracle_aio_reactor_at(base: *mut OracleAioReactor, idx: usize) -> *mut OracleAioReactor {
@@ -2996,6 +3000,94 @@ fn oracle_aio_deliver_pending_recv(ctx: mut_view<InterpCtx>, st: *mut OracleAioS
     }
 }
 
+// T428s: one non-blocking attempt of `aio_wait` on reactor `r`: deliver every pending simulated operation that can
+// complete now (socket data / EOF), then reap up to `max_ev` queued completions into `events_out` (result: their
+// count) or consume a pending wake (result 0). Returns false when nothing is deliverable (`*out_res` untouched).
+fn oracle_aio_wait_try(
+    ctx: mut_view<InterpCtx>,
+    st: *mut OracleAioState,
+    r: *mut OracleAioReactor,
+    events_out: u64,
+    max_ev: usize,
+    out_res: mut_view<i64>
+) -> bool {
+    let mut hi: usize = 0;
+    while hi < ORACLE_AIO_MAX_HANDLES {
+        let hh = unsafe { oracle_aio_handle_at((*st).handles, hi) };
+        if unsafe { (*hh).in_use } && (unsafe { (*hh).pending_recv_op }) != 0u64 {
+            oracle_aio_deliver_pending_recv(mut_view(*ctx), st, hh);
+        }
+        hi = hi + 1;
+    }
+
+    let avail = unsafe { (*r).ev_len };
+    if avail > 0 && max_ev > 0 {
+        let count = if avail < max_ev { avail } else { max_ev };
+        let out_bytes = interp_mul_usize(interp_mul_usize(count, 3), 8);
+        let host_out = interp_validate_raw_ptr(mut_view(*ctx), events_out, out_bytes as u64, 8u32) as *mut u64;
+        if ctx.failed || (host_out as usize) == 0 {
+            *out_res = -4i64;
+            return true;
+        }
+        let cap = unsafe { (*r).ev_cap };
+        let mut k: usize = 0;
+        while k < count {
+            let head = unsafe { (*r).ev_head };
+            let ev = unsafe { oracle_aio_event_at((*r).events, head) };
+            let base_i = interp_mul_usize(k, 3);
+            unsafe {
+                *(host_out + base_i + 0) = (*ev).op_id;
+                *(host_out + base_i + 1) = (*ev).result as u64;
+                *(host_out + base_i + 2) = (*ev).aux;
+                (*r).ev_head = (head + 1) % cap;
+                (*r).ev_len = (*r).ev_len - 1;
+            }
+            k = k + 1;
+        }
+        unsafe { (*r).woken = false; }
+        *out_res = count as i64;
+        return true;
+    }
+    if unsafe { (*r).woken } {
+        unsafe { (*r).woken = false; }
+        *out_res = 0i64;
+        return true;
+    }
+    false
+}
+
+// T428s: the aio mutation epoch (0 before the first aio intrinsic). The scheduler re-polls a parked `aio_wait` only
+// when it changed since the last attempt.
+pub fn oracle_aio_epoch(ctx: view<InterpCtx>) -> u64 {
+    let st = ctx.oracle.last_thread_callee[14] as *mut OracleAioState;
+    if (st as usize) == 0 {
+        return 0u64;
+    }
+    unsafe { (*st).epoch }
+}
+
+// T428s: the scheduler's re-attempt of a parked `aio_wait(reactor, events_out, max_events, _)`. True when the wait
+// completes now with `*out_res` as its result (event count, 0 after a wake, -4 for a reactor destroyed meanwhile).
+pub fn oracle_aio_poll_wait(
+    ctx: mut_view<InterpCtx>,
+    reactor: i64,
+    events_out: u64,
+    max_events: usize,
+    out_res: mut_view<i64>
+) -> bool {
+    let st = ctx.oracle.last_thread_callee[14] as *mut OracleAioState;
+    if (st as usize) == 0 {
+        *out_res = -4i64;
+        return true;
+    }
+    let r = oracle_aio_get_reactor(st, reactor);
+    if (r as usize) == 0 {
+        *out_res = -4i64;
+        return true;
+    }
+    oracle_aio_wait_try(mut_view(*ctx), st, r, events_out, max_events, mut_view(*out_res))
+}
+
 fn oracle_eval_aio_intrinsic(
     ctx: mut_view<InterpCtx>,
     akind: u8,
@@ -3015,6 +3107,7 @@ fn oracle_eval_aio_intrinsic(
         out_ret.vals[0] = (-9i64) as u64;
         return;
     }
+    unsafe { (*st).epoch = oracle_w_add_u64((*st).epoch, 1u64); }
 
     // 1. aio_create() -> i64
     if akind == 1u8 {
@@ -3067,6 +3160,15 @@ fn oracle_eval_aio_intrinsic(
     }
 
     // 4. aio_wait(reactor: i64, events_out: *mut u64, max_events: usize, timeout_ns: i64) -> i64
+    // T428s (ADR-0002 host interface, architect decision of 2026-11-30): when nothing is deliverable —
+    //   timeout_ns == 0: non-blocking, returns 0;
+    //   timeout_ns != 0 under the cooperative scheduler (SPEC-32 AXS-SYNC-004): the calling thread is parked
+    //     (`aio_block_req`) until a completion is queued or the reactor is woken (result: as above) or, for
+    //     timeout_ns > 0, until the virtual clock reaches the deadline (result 0); an infinite wait with no other
+    //     runnable thread and nothing pending ends in the scheduler's deadlock report — it never returns 0;
+    //   single-threaded (no scheduler): timeout_ns > 0 advances the virtual clock and returns 0; timeout_ns < 0 can
+    //     never be satisfied (no other thread exists, every pending simulated operation was delivered above) and stops
+    //     with the deadlock report.
     if akind == 4u8 {
         let r = oracle_aio_get_reactor(st, a0 as i64);
         if (r as usize) == 0 {
@@ -3075,52 +3177,35 @@ fn oracle_eval_aio_intrinsic(
         }
         let max_ev = a2 as usize;
         let timeout_ns = a3 as i64;
-        // Deliver any newly satisfiable pending socket recvs
-        let mut hi: usize = 0;
-        while hi < ORACLE_AIO_MAX_HANDLES {
-            let hh = unsafe { oracle_aio_handle_at((*st).handles, hi) };
-            if unsafe { (*hh).in_use } && (unsafe { (*hh).pending_recv_op }) != 0u64 {
-                oracle_aio_deliver_pending_recv(mut_view(*ctx), st, hh);
-            }
-            hi = hi + 1;
-        }
-
-        let avail = unsafe { (*r).ev_len };
-        if avail > 0 && max_ev > 0 {
-            let count = if avail < max_ev { avail } else { max_ev };
-            let out_bytes = interp_mul_usize(interp_mul_usize(count, 3), 8);
-            let host_out = interp_validate_raw_ptr(mut_view(*ctx), a1, out_bytes as u64, 8u32) as *mut u64;
-            if ctx.failed || (host_out as usize) == 0 {
-                out_ret.vals[0] = (-4i64) as u64;
-                return;
-            }
-            let cap = unsafe { (*r).ev_cap };
-            let mut k: usize = 0;
-            while k < count {
-                let head = unsafe { (*r).ev_head };
-                let ev = unsafe { oracle_aio_event_at((*r).events, head) };
-                let base_i = interp_mul_usize(k, 3);
-                unsafe {
-                    *(host_out + base_i + 0) = (*ev).op_id;
-                    *(host_out + base_i + 1) = (*ev).result as u64;
-                    *(host_out + base_i + 2) = (*ev).aux;
-                    (*r).ev_head = (head + 1) % cap;
-                    (*r).ev_len = (*r).ev_len - 1;
-                }
-                k = k + 1;
-            }
-            unsafe { (*r).woken = false; }
-            out_ret.vals[0] = count as u64;
+        let mut res: i64 = 0i64;
+        if oracle_aio_wait_try(mut_view(*ctx), st, r, a1, max_ev, mut_view(res)) {
+            out_ret.vals[0] = res as u64;
             return;
         }
-        if unsafe { (*r).woken } {
-            unsafe { (*r).woken = false; }
+        if timeout_ns == 0i64 {
+            out_ret.vals[0] = 0u64;
+            return;
+        }
+        if oracle_sched_ptr(view(*ctx)) != 0 {
+            if ctx.oracle.aio_block_allowed {
+                ctx.oracle.aio_block_req = true;
+                out_ret.vals[0] = 0u64;
+                return;
+            }
+            // Reached from a nested evaluation the scheduler cannot park (not a top-level call of a scheduler
+            // thread): keep the non-blocking model (spurious wakeup after the timeout).
+            if timeout_ns > 0i64 {
+                oracle_advance_sleep_ns(mut_view(*ctx), timeout_ns as u64);
+            }
             out_ret.vals[0] = 0u64;
             return;
         }
         if timeout_ns > 0i64 {
             oracle_advance_sleep_ns(mut_view(*ctx), timeout_ns as u64);
+            out_ret.vals[0] = 0u64;
+            return;
         }
+        interp_report_deadlock(mut_view(*ctx));
         out_ret.vals[0] = 0u64;
         return;
     }
