@@ -49401,6 +49401,7 @@ use compiler.interp.value.INTERP_MSG_UB_MISALIGNED
 use compiler.interp.value.INTERP_MSG_UB_MIXED_ATOMIC
 use compiler.interp.value.INTERP_MSG_UB_UNMAPPED
 use compiler.interp.value.InterpAlloc
+use compiler.interp.value.interp_sv_eq
 use compiler.interp.value.InterpAtomicLoc
 use compiler.interp.value.InterpAtomicWrite
 use compiler.interp.value.InterpCtx
@@ -51561,6 +51562,9 @@ pub fn oracle_atomic_compiler_fence(ctx: mut_view<InterpCtx>, ord: u8) {
 // Async Lifecycle Tracing & Verification (SPEC-33 AXS-ASY-050, REQ-ASY-059, REQ-ASY-060)
 // =================================================================================================
 
+// T428k: a future is identified by its host address and its poll function. The address alone is not enough: layout may
+// put a sub-future field at offset 0 of its parent state machine, so the parent and the future it awaits share one
+// address (`async fn r(h: i64) { f(h).await; .. }`), and the child completing marked the parent completed.
 pub fn oracle_find_or_create_fut(
     ctx: mut_view<InterpCtx>,
     self_addr: usize,
@@ -51570,7 +51574,10 @@ pub fn oracle_find_or_create_fut(
     while i < ctx.oracle.async_fut_len {
         let fut = unsafe { interp_async_fut_at(ctx.oracle.async_futs, i) };
         if (unsafe { (*fut).self_addr }) == self_addr {
-            return fut;
+            let fut_name = unsafe { StrView { ptr: (*fut).name_ptr, len: (*fut).name_len } };
+            if interp_sv_eq(view(fut_name), view(name)) {
+                return fut;
+            }
         }
         i = i + 1;
     }
@@ -51625,11 +51632,21 @@ pub fn oracle_record_async_poll(
     state_tag: u32
 ) -> u64 {
     let fut = oracle_find_or_create_fut(mut_view(*ctx), self_addr, name);
-    let fid = unsafe { (*fut).fut_id };
+    let mut fid = unsafe { (*fut).fut_id };
     let is_comp = unsafe { (*fut).is_completed };
     let is_canc = unsafe { (*fut).is_cancelled };
 
     if state_tag == 0u32 {
+        // T428k: a poll in state 0 (UNPOLLED) always starts a new instance: a state machine never returns to
+        // state 0. When an earlier instance at this host address was already polled, the new one gets the next
+        // identifier, so identifiers and lifecycle checks do not depend on how the host reuses addresses.
+        if is_comp || is_canc || (unsafe { (*fut).state_tag }) != 0u32 {
+            fid = ctx.oracle.next_fut_id;
+            ctx.oracle.next_fut_id = fid + 1u64;
+            unsafe {
+                (*fut).fut_id = fid;
+            }
+        }
         unsafe {
             (*fut).name_ptr = name.ptr;
             (*fut).name_len = name.len;
@@ -51677,19 +51694,6 @@ pub fn oracle_record_async_complete(
     unsafe {
         (*fut).state_tag = 0xFFFFFFFFu32;
         (*fut).is_completed = true;
-    }
-}
-
-pub fn oracle_record_async_cancel_drop(
-    ctx: mut_view<InterpCtx>,
-    self_addr: usize,
-    name: StrView,
-    state: u32
-) {
-    let fut = oracle_find_or_create_fut(mut_view(*ctx), self_addr, name);
-    unsafe {
-        (*fut).state_tag = 0xFFFFFFFEu32;
-        (*fut).is_cancelled = true;
     }
 }
 
@@ -54074,7 +54078,6 @@ use compiler.interp.oracle.oracle_set_sched_ptr
 use compiler.interp.oracle.oracle_record_async_poll
 use compiler.interp.oracle.oracle_record_async_suspend
 use compiler.interp.oracle.oracle_record_async_complete
-use compiler.interp.oracle.oracle_record_async_cancel_drop
 use compiler.interp.frame.CallFrame
 use compiler.interp.frame.eval_operand
 use compiler.interp.frame.frame_cleanup
@@ -56696,10 +56699,11 @@ fn exec_assign_use(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut 
             } else {
                 write_scalar_to_ptr(dest, size, val);
             }
-            if size == 4 && (val as u32) == 0xFFFFFFFEu32 {
-                let empty_sv = StrView { ptr: 0 as *const u8, len: 0 };
-                oracle_record_async_cancel_drop(mut_view(*ctx), dest as usize, empty_sv, 0xFFFFFFFEu32);
-            }
+            // T428k: no lifecycle event is derived from a store of `0xFFFFFFFEu32`. That store is
+            // `STATE_PANICKED`, written by every poll body when it starts running (and by unrelated program
+            // code); marking the store address "cancelled" made a later resumption of the future panic with
+            // "polling a completed Future state machine" whenever the tag sat at offset 0 or another future
+            // was later placed at that host address.
         }
     } else {
         let mut src_ty = TypeId { v: 0u32 };
@@ -58897,6 +58901,36 @@ fn exec_concurrent_pair(
 // MIR Body Execution Loop
 // =================================================================================================
 
+// T428k: byte offset of the state tag (field 0) inside the `Future` state machine that the async poll body `body`
+// receives as `_1: mut_view<__AsyncState_f>`. The tag is field 0 of the coroutine type but layout orders fields by
+// alignment, so it is at offset 0 only when no field is more aligned than `u32`: reading offset 0 read a parameter,
+// a live local or a sub-future instead (`f(-1i64)` read `0xFFFFFFFF`; a host address in a view field read a
+// different value on every run). Returns false when `_1` is not a view of a coroutine type.
+fn interp_async_tag_offset(ctx: view<InterpCtx>, body: *mut MirBody, out_off: mut_view<usize>) -> bool {
+    if (unsafe { (*body).local_count }) < 2 {
+        return false;
+    }
+    let decl = unsafe { mir_local_at((*body).locals, 1) };
+    let self_ty = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: (*decl).ty.v }) };
+    if (self_ty as usize) == 0 {
+        return false;
+    }
+    let sk = unsafe { (*self_ty).kind };
+    if sk != TY_MUT_VIEW && sk != TY_VIEW && sk != TY_PTR {
+        return false;
+    }
+    let coro_v = unsafe { (*self_ty).pointee.v };
+    let coro_t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: coro_v }) };
+    if (coro_t as usize) == 0 || (unsafe { (*coro_t).kind }) != TY_COROUTINE {
+        return false;
+    }
+    if (unsafe { (*coro_t).field_count }) == 0 {
+        return false;
+    }
+    *out_off = unsafe { type_field_offset(TypeId { v: coro_v }, 0, view((*ctx.thir).interner)) } as usize;
+    true
+}
+
 fn interp_is_async_poll(ctx: view<InterpCtx>, body: *mut MirBody, out_name: mut_view<StrView>) -> bool {
     if (body as usize) == 0 || (ctx.interner as usize) == 0 {
         return false;
@@ -58951,13 +58985,15 @@ pub fn exec_mir_body(
     let mut async_poll_fn = StrView { ptr: 0 as *const u8, len: 0 };
     let is_async_poll = interp_is_async_poll(view(*ctx), body, mut_view(async_poll_fn));
     let mut async_self_host_ptr: *mut u8 = 0 as *mut u8;
-    if is_async_poll && (frame.local_ptrs as usize) != 0 && frame.local_cap > 1 {
+    let mut async_tag_off: usize = 0;
+    if is_async_poll && (frame.local_ptrs as usize) != 0 && frame.local_cap > 1 &&
+       interp_async_tag_offset(view(*ctx), body, mut_view(async_tag_off)) {
         let p1 = unsafe { *interp_u8_ptr_at(frame.local_ptrs, 1) };
         if (p1 as usize) != 0 {
             let self_addr = unsafe { *(p1 as *const u64) };
             async_self_host_ptr = interp_resolve_synth_ptr(mut_view(*ctx), self_addr);
             if (async_self_host_ptr as usize) != 0 {
-                let init_state = unsafe { *(async_self_host_ptr as *const u32) };
+                let init_state = unsafe { *((async_self_host_ptr + async_tag_off) as *const u32) };
                 let _ = oracle_record_async_poll(mut_view(*ctx), async_self_host_ptr as usize, async_poll_fn, init_state);
             }
         }
@@ -59244,7 +59280,7 @@ pub fn exec_mir_body(
     }
 
     if is_async_poll && !ctx.failed && (async_self_host_ptr as usize) != 0 {
-        let end_state = unsafe { *(async_self_host_ptr as *const u32) };
+        let end_state = unsafe { *((async_self_host_ptr + async_tag_off) as *const u32) };
         if end_state == 0xFFFFFFFFu32 {
             oracle_record_async_complete(mut_view(*ctx), async_self_host_ptr as usize, async_poll_fn);
         } else if end_state >= 1u32 && end_state < 0xFFFFFFFEu32 {
