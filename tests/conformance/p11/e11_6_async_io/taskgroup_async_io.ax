@@ -11,17 +11,19 @@
 // in-flight read is dropped (zombie op), the destination buffer is never written and the group reports exactly one
 // `Cancelled` child.
 //
-// Two defects of the current std shape the test (see the report): the reactor counters are plain fields that every
-// worker updates and the idle loop reads without the reactor lock, which the oracle's race detector reports with two
-// workers (F4), so the executor has ONE worker and `main` never touches the reactor while the group runs; and the
-// oracle listener has no backlog (F2), so the server posts the next accept immediately after closing a connection
-// (before the client can observe the EOF on a single worker) and the client connects sequentially.
+// The executor has TWO workers and `main` observes the reactor (`in_flight_count`, `has_pending_work`) while the group
+// runs: the reactor counters are atomic or read under `Reactor.lock` (T428e F4), so the oracle's race detector stays
+// quiet. The oracle listener has no backlog (F2): the server posts the next accept immediately after closing a
+// connection and the client retries `connect` (yielding) until an accept is pending, because with two workers the
+// order of the first polls is not fixed.
 
 module main
 
 use std.core.result.Result
 use std.core.option.Option
+use std.core.host.thread_sleep_ns
 use std.asyn.executor.Executor
+use std.asyn.executor.yield_now
 use std.asyn.task.TaskError
 use std.asyn.group.TaskGroup
 use std.asyn.reactor.Reactor
@@ -51,8 +53,6 @@ fn accept_on(l: usize) -> AcceptFuture {
 }
 
 // Serve `n` connections one after another; returns 1000 + the number of echoed bytes.
-//
-// The server spawned first posts accept #1 before the client task runs its first poll (FIFO, one worker).
 async fn echo_server(l: usize, n: usize) -> i64 {
     let mut total: i64 = 0i64;
     let mut c: usize = 0;
@@ -106,10 +106,28 @@ fn byte_is(b: view<IoBuf>, idx: usize, want: u8) -> bool {
 // `SocketAddr` is not `Send` for the native checker, so tasks receive the port and build the address themselves.
 // Tasks that own their stream use the owned-buffer `read_buf`/`write_buf` path (slice `read_exact`/`write_all` keep a
 // pointer to the stream, which is not stable across `.await` for an `async fn` local; SPEC-33).
+async fn connect_retry(r: usize, port: u16) -> Option<AsyncTcpStream> {
+    let mut conn: Option<AsyncTcpStream> = Option.None;
+    let mut tries: usize = 0;
+    while tries < 20000usize {
+        match AsyncTcpStream.connect(r as *mut Reactor, SocketAddr.localhost(port)).await {
+            Result.Ok(s) => {
+                conn = Option.Some(s);
+                tries = 20000usize;
+            },
+            Result.Err(_) => {
+                tries = tries + 1usize;
+                yield_now().await;
+            },
+        }
+    }
+    conn
+}
+
 async fn client_task(r: usize, port: u16, idx: u64) -> i64 {
-    let mut s = match AsyncTcpStream.connect(r as *mut Reactor, SocketAddr.localhost(port)).await {
-        Result.Ok(s) => s,
-        Result.Err(_) => return -1i64,
+    let mut s = match connect_retry(r, port).await {
+        Option.Some(s) => s,
+        Option.None => return -1i64,
     };
     let n = 5usize + (idx as usize) * 4usize;
     let w = mut_view(s).write_buf(make_msg(idx, n)).await;
@@ -186,7 +204,7 @@ async fn straggler(r: usize, dst: usize) -> i64 {
 }
 
 pub fn main() -> i32 {
-    let exec = Executor.new(1);
+    let exec = Executor.new(2);
     let r = view(exec).reactor();
 
     let listener = match AsyncTcpListener.bind(r, SocketAddr.localhost(0u16)) {
@@ -210,8 +228,12 @@ pub fn main() -> i32 {
     let mut sum: i64 = 0i64;
     let mut server_total: i64 = 0i64;
     let mut bad: i64 = 0i64;
+    let mut observed: i64 = 0i64;
+    if (unsafe { view(*r).in_flight_count() }) <= 64usize && (unsafe { view(*r).zombie_count() }) <= 64usize {
+        observed = 1i64;
+    }
     while completed < 2i64 {
-        let nx: Option<Result<i64, TaskError>> = mut_view(group).next_blocking();
+        let nx: Option<Result<i64, TaskError>> = mut_view(group).try_next();
         match nx {
             Option.Some(res) => match res {
                 Result.Ok(v) => {
@@ -229,7 +251,16 @@ pub fn main() -> i32 {
                     completed = completed + 1i64;
                 },
             },
-            Option.None => { break; },
+            Option.None => {
+                // Observe the reactor from `main` while the workers drive the I/O (no happens-before edge with
+                // their updates: an unsynchronised counter read would be reported as a data race).
+                let a = (unsafe { view(*r).in_flight_count() });
+                let p = (unsafe { view(*r).has_pending_work() });
+                if a <= 64usize && (p || !p) {
+                    observed = 1i64;
+                }
+                unsafe { thread_sleep_ns(200_000u64); }
+            },
         }
     }
     let live_before = group.live_count() as i64;
@@ -251,7 +282,7 @@ pub fn main() -> i32 {
         }
     }
 
-    // The reactor belongs to the worker thread; `main` only inspects memory the cancelled read must never touch.
+    // `main` inspects memory the cancelled read must never touch.
     let mut untouched = true;
     let mut q: usize = 0;
     while q < 32usize {
@@ -264,7 +295,7 @@ pub fn main() -> i32 {
     let _ = listener.close();
     view(exec).shutdown();
 
-    if bad != 0i64 || live_before != 1i64 {
+    if bad != 0i64 || live_before != 1i64 || observed != 1i64 {
         print("ERR bad=");
         print_int(bad);
         print(" live=");

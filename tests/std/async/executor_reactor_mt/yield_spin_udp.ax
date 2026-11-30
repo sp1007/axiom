@@ -1,0 +1,152 @@
+// test: run
+// modes: interp native
+// timeout: 120
+// covers: REQ-ASY-168 REQ-ASY-165
+// stdout: OK yield_spin_udp recv=7 first=80 last=75 spinners=2 done=4\n
+
+// T428e F6: reactor fairness of the multi-worker `Executor`. Two workers; two tasks spin on `yield_now()` until a
+// flag is set, so BOTH workers always find a runnable task and the "no task found" idle path of the worker loop is
+// never taken. A UDP receiver task (and the sender task whose datagram it receives) can only finish when some worker
+// turns the reactor while tasks are still runnable (`REACTOR_TURN_INTERVAL`); before the fix this program never
+// completed (the receiver is never completed, the spinners never stop).
+//
+// `main` never touches the reactor (it only polls the `done` counter), so the reactor is turned by the workers alone.
+
+module main
+
+use std.core.result.Result
+use std.core.host.thread_sleep_ns
+use std.asyn.executor.Executor
+use std.asyn.executor.yield_now
+use std.asyn.reactor.Reactor
+use std.net.SocketAddr
+use std.net.AsyncUdpSocket
+use std.net.UdpRecvFromFuture
+use std.net.UdpSendToFuture
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+// Raw pointers are `!Send`: tasks carry addresses as `usize` and cast back only inside these non-async helpers.
+fn flag_get(a: usize) -> u32 {
+    let p = a as *const Atomic<u32>;
+    unsafe { (*p).load(Ordering.Acquire) }
+}
+
+fn flag_set(a: usize, v: u32) {
+    let p = a as *const Atomic<u32>;
+    unsafe { (*p).store(v, Ordering.Release); }
+}
+
+fn counter_inc(a: usize) {
+    let p = a as *const Atomic<u32>;
+    unsafe { (*p).fetch_add(1u32, Ordering.AcqRel); }
+}
+
+fn recv_on(sock: usize, dst: usize) -> UdpRecvFromFuture {
+    let p = sock as *const AsyncUdpSocket;
+    unsafe { view(*p).recv_from(dst as *mut u8, 32usize) }
+}
+
+fn send_on(sock: usize, src: usize, port: u16) -> UdpSendToFuture {
+    let p = sock as *const AsyncUdpSocket;
+    unsafe { view(*p).send_to(src as *const u8, 7usize, SocketAddr.localhost(port)) }
+}
+
+async fn receiver(sock: usize, dst: usize, flag: usize, done: usize) -> i64 {
+    let n = match recv_on(sock, dst).await {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => 0usize,
+    };
+    flag_set(flag, 1u32);
+    counter_inc(done);
+    n as i64
+}
+
+async fn sender(sock: usize, src: usize, port: u16, done: usize) -> i64 {
+    let n = match send_on(sock, src, port).await {
+        Result.Ok(k) => k,
+        Result.Err(_) => 0usize,
+    };
+    counter_inc(done);
+    n as i64
+}
+
+// Runs until the receiver has the datagram; every iteration yields so the task stays runnable.
+async fn spinner(flag: usize, done: usize) -> i64 {
+    let mut spins: i64 = 0i64;
+    while flag_get(flag) == 0u32 {
+        yield_now().await;
+        spins = spins + 1i64;
+    }
+    counter_inc(done);
+    spins
+}
+
+pub fn main() -> i32 {
+    let exec = Executor.new(2);
+    let r = view(exec).reactor();
+
+    let sock_rx = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 1i32,
+    };
+    let sock_tx = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 2i32,
+    };
+    let rx_port = view(sock_rx).local_addr().port;
+
+    let flag: Atomic<u32> = Atomic.new(0u32);
+    let done: Atomic<u32> = Atomic.new(0u32);
+    let flag_p = (unsafe { address_of(flag) }) as usize;
+    let done_p = (unsafe { address_of(done) }) as usize;
+    let rx_p = (unsafe { address_of(sock_rx) }) as usize;
+    let tx_p = (unsafe { address_of(sock_tx) }) as usize;
+
+    // "PING-OK" = 80 73 78 71 45 79 75
+    let msg: [7]u8 = [80u8, 73u8, 78u8, 71u8, 45u8, 79u8, 75u8];
+    let mut dst: [32]u8 = [0u8; 32];
+    let msg_p = (unsafe { address_of(msg[0]) }) as usize;
+    let dst_p = (unsafe { address_of_mut(dst[0]) }) as usize;
+
+    // The receiver and the sender come first so that each is polled (and parks on the reactor) before the spinners
+    // occupy both workers.
+    let h_rx = view(exec).spawn(receiver(rx_p, dst_p, flag_p, done_p));
+    let h_tx = view(exec).spawn(sender(tx_p, msg_p, rx_port, done_p));
+    let h_s1 = view(exec).spawn(spinner(flag_p, done_p));
+    let h_s2 = view(exec).spawn(spinner(flag_p, done_p));
+
+    // Wait for the four tasks without touching the reactor (the test runner's timeout is the failure detector).
+    while done.load(Ordering.Acquire) < 4u32 {
+        unsafe { thread_sleep_ns(1_000_000u64); }
+    }
+
+    let _ = h_rx.join_blocking();
+    let _ = h_tx.join_blocking();
+    let _ = h_s1.join_blocking();
+    let _ = h_s2.join_blocking();
+
+    let first = dst[0] as i64;
+    let last = dst[6] as i64;
+    let ok = dst[1] == 73u8 && dst[2] == 78u8 && dst[3] == 71u8 && dst[4] == 45u8 && dst[5] == 79u8 && dst[7] == 0u8;
+
+    let _ = sock_rx.close();
+    let _ = sock_tx.close();
+    view(exec).shutdown();
+
+    if !ok {
+        print("ERR payload\n");
+        return 10i32;
+    }
+    print("OK yield_spin_udp recv=7 first=");
+    print_int(first);
+    print(" last=");
+    print_int(last);
+    print(" spinners=2 done=");
+    print_int(done.load(Ordering.Acquire) as i64);
+    print("\n");
+    0i32
+}

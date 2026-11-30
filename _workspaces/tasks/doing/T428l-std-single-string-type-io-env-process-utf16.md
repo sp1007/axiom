@@ -8,13 +8,15 @@ model: sonnet
 gate_model: opus
 depends: [T428g]
 priority: 60
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 timeout_min: 240
 paths: [tests/std/text/single_string_type]
 locks: [std/io/io.ax, std/env/env.ax, std/process/process.ax, std/text/utf16/utf16.ax, std/text/string.ax]
 spec: [spec/SPEC-20-selfhost.md]
 covers: [REQ-STD-046, REQ-STD-086, REQ-STD-126]
+started: 2026-11-30 09:47:50
+agent: T428l-impl
 ---
 # T428l — std has exactly one owned-text `String`
 
@@ -47,3 +49,4 @@ duplicates are bootstrap leftovers from before `std.text.string` existed.
 
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428a.md`, std layering half of the String collision)
+- 2026-11-30 09:47:50 started (attempt 1) T428l-impl

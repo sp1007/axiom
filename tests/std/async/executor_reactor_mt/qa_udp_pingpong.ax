@@ -1,0 +1,160 @@
+// test: run
+// modes: interp native
+// timeout: 180
+// covers: REQ-ASY-168 REQ-ASY-165
+// stdout: OK qa_udp_pingpong rounds=60 bad=0 done=4 pending=0\n
+
+// QA adversarial test for T428e (submit/register race, orphan-completion table): two workers, two independent UDP
+// ping-pong pairs, 30 rounds each, every message carries its round number. Each round has the submit (`aio_submit_*`)
+// of a datagram completion race the other worker's `turn`, so completions regularly arrive for an operation whose slot
+// is not registered yet (the orphan table must hand them over; a lost completion hangs the test and trips the
+// timeout). The final state must be quiescent: no in-flight operation left.
+
+module main
+
+use std.core.result.Result
+use std.core.host.thread_sleep_ns
+use std.asyn.executor.Executor
+use std.asyn.reactor.Reactor
+use std.asyn.task.TaskResult
+use std.net.SocketAddr
+use std.net.AsyncUdpSocket
+use std.net.UdpRecvFromFuture
+use std.net.UdpSendToFuture
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+const ROUNDS: usize = 30;
+
+fn counter_inc(a: usize) {
+    let p = a as *const Atomic<u32>;
+    unsafe { (*p).fetch_add(1u32, Ordering.AcqRel); }
+}
+
+fn recv_on(sock: usize, dst: usize) -> UdpRecvFromFuture {
+    let p = sock as *const AsyncUdpSocket;
+    unsafe { view(*p).recv_from(dst as *mut u8, 8usize) }
+}
+
+fn send_on(sock: usize, src: usize, port: u16) -> UdpSendToFuture {
+    let p = sock as *const AsyncUdpSocket;
+    unsafe { view(*p).send_to(src as *const u8, 1usize, SocketAddr.localhost(port)) }
+}
+
+fn byte_at(a: usize, off: usize) -> u8 {
+    let p = (a + off) as *const u8;
+    unsafe { *p }
+}
+
+fn byte_put(a: usize, off: usize, v: u8) {
+    let p = (a + off) as *mut u8;
+    unsafe { *p = v; }
+}
+
+// Pinger: sends round i, expects the echo of round i back. Returns the number of correct rounds.
+async fn pinger(sock: usize, peer_port: u16, buf: usize, done: usize) -> i64 {
+    let mut good: i64 = 0i64;
+    let mut i: usize = 0;
+    while i < ROUNDS {
+        byte_put(buf, 8, (i as u8) + 1u8);
+        match send_on(sock, buf + 8, peer_port).await {
+            Result.Ok(_) => {},
+            Result.Err(_) => return -1i64,
+        }
+        match recv_on(sock, buf).await {
+            Result.Ok(_) => {
+                if byte_at(buf, 0) == (i as u8) + 1u8 {
+                    good = good + 1i64;
+                }
+            },
+            Result.Err(_) => return -2i64,
+        }
+        i = i + 1;
+    }
+    counter_inc(done);
+    good
+}
+
+// Ponger: echoes every datagram back to the pinger's port.
+async fn ponger(sock: usize, peer_port: u16, buf: usize, done: usize) -> i64 {
+    let mut i: usize = 0;
+    while i < ROUNDS {
+        match recv_on(sock, buf).await {
+            Result.Ok(_) => {},
+            Result.Err(_) => return -2i64,
+        }
+        match send_on(sock, buf, peer_port).await {
+            Result.Ok(_) => {},
+            Result.Err(_) => return -1i64,
+        }
+        i = i + 1;
+    }
+    counter_inc(done);
+    1i64
+}
+
+pub fn main() -> i32 {
+    let exec = Executor.new(2);
+    let r = view(exec).reactor();
+
+    let a1 = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) { Result.Ok(s) => s, Result.Err(_) => return 1i32 };
+    let b1 = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) { Result.Ok(s) => s, Result.Err(_) => return 2i32 };
+    let a2 = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) { Result.Ok(s) => s, Result.Err(_) => return 3i32 };
+    let b2 = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) { Result.Ok(s) => s, Result.Err(_) => return 4i32 };
+    let pa1 = view(a1).local_addr().port;
+    let pb1 = view(b1).local_addr().port;
+    let pa2 = view(a2).local_addr().port;
+    let pb2 = view(b2).local_addr().port;
+
+    let done: Atomic<u32> = Atomic.new(0u32);
+    let done_p = (unsafe { address_of(done) }) as usize;
+    let mut buf_a1: [16]u8 = [0u8; 16];
+    let mut buf_b1: [16]u8 = [0u8; 16];
+    let mut buf_a2: [16]u8 = [0u8; 16];
+    let mut buf_b2: [16]u8 = [0u8; 16];
+    let ba1 = (unsafe { address_of_mut(buf_a1[0]) }) as usize;
+    let bb1 = (unsafe { address_of_mut(buf_b1[0]) }) as usize;
+    let ba2 = (unsafe { address_of_mut(buf_a2[0]) }) as usize;
+    let bb2 = (unsafe { address_of_mut(buf_b2[0]) }) as usize;
+    let a1p = (unsafe { address_of(a1) }) as usize;
+    let b1p = (unsafe { address_of(b1) }) as usize;
+    let a2p = (unsafe { address_of(a2) }) as usize;
+    let b2p = (unsafe { address_of(b2) }) as usize;
+
+    let h_pong1 = view(exec).spawn(ponger(b1p, pa1, bb1, done_p));
+    let h_pong2 = view(exec).spawn(ponger(b2p, pa2, bb2, done_p));
+    let h_ping1 = view(exec).spawn(pinger(a1p, pb1, ba1, done_p));
+    let h_ping2 = view(exec).spawn(pinger(a2p, pb2, ba2, done_p));
+
+    while done.load(Ordering.Acquire) < 4u32 {
+        unsafe { thread_sleep_ns(1_000_000u64); }
+    }
+
+    let g1 = match h_ping1.join_blocking() { TaskResult.Completed(v) => v, _ => -9i64 };
+    let g2 = match h_ping2.join_blocking() { TaskResult.Completed(v) => v, _ => -9i64 };
+    let _ = h_pong1.join_blocking();
+    let _ = h_pong2.join_blocking();
+    let pending = if (unsafe { view(*r).in_flight_count() }) == 0usize { 0i64 } else { 1i64 };
+
+    let _ = a1.close();
+    let _ = b1.close();
+    let _ = a2.close();
+    let _ = b2.close();
+    view(exec).shutdown();
+
+    let rounds = g1 + g2;
+    let bad = (2i64 * (ROUNDS as i64)) - rounds;
+    print("OK qa_udp_pingpong rounds=");
+    print_int(rounds);
+    print(" bad=");
+    print_int(bad);
+    print(" done=");
+    print_int(done.load(Ordering.Acquire) as i64);
+    print(" pending=");
+    print_int(pending);
+    print("\n");
+    0i32
+}

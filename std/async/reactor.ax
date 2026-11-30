@@ -62,6 +62,15 @@ pub struct IoOpSlot {
     pub free_owned_on_reclaim: bool,
 }
 
+// A completion event whose operation was submitted to the OS but not yet registered in a slot (`aio_submit_*` runs
+// before `register_op`, so with several threads turning the reactor the event can be taken by another thread's `turn`
+// first). It is kept until `register_op` claims it.
+pub struct OrphanEvent {
+    pub op_id: u64,
+    pub result: i64,
+    pub aux: u64,
+}
+
 pub struct Reactor {
     pub os_handle: i64,
     pub lock: Atomic<u32>,
@@ -73,20 +82,37 @@ pub struct Reactor {
     pub zombie_count: usize,
     pub reclaimed_zombie_count: usize,
     pub is_closed: bool,
+    pub orphans: *mut OrphanEvent,
+    pub orphan_len: usize,
+    pub orphan_cap: usize,
 }
+
+const MAX_ORPHAN_EVENTS: usize = 256;
 
 unsafe fn op_slot_at(base: *mut IoOpSlot, idx: usize) -> *mut IoOpSlot {
     ((base as usize) + idx * size_of<IoOpSlot>()) as *mut IoOpSlot
 }
 
-fn reactor_lock(r: mut_view<Reactor>) {
+fn reactor_lock(r: view<Reactor>) {
     while r.lock.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val != 0u32 {
         unsafe { thread_yield(); }
     }
 }
 
-fn reactor_unlock(r: mut_view<Reactor>) {
+fn reactor_unlock(r: view<Reactor>) {
     r.lock.store(0u32, Ordering.Release);
+}
+
+// `TimerWheel.active` is guarded by `TimerWheel.lock` (std/async/timer.ax `tw_lock`); the reactor takes the same lock
+// to read the count from a `view<Reactor>`.
+fn timer_wheel_lock(tw: view<TimerWheel>) {
+    while tw.lock.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val != 0u32 {
+        unsafe { thread_yield(); }
+    }
+}
+
+fn timer_wheel_unlock(tw: view<TimerWheel>) {
+    tw.lock.store(0u32, Ordering.Release);
 }
 
 fn io_state_is_free(st: IoOpState) -> bool {
@@ -137,6 +163,10 @@ unsafe fn reactor_clone_cx_waker(cx: mut_view<Context>) -> RawWaker {
     RawWaker { data: 0 as *const u8, vtable: 0 as *const RawWakerVTable }
 }
 
+unsafe fn orphan_at(base: *mut OrphanEvent, idx: usize) -> *mut OrphanEvent {
+    ((base as usize) + idx * size_of<OrphanEvent>()) as *mut OrphanEvent
+}
+
 impl Reactor {
     pub fn new() -> Result<Reactor, IoError> {
         let h = aio_create();
@@ -154,6 +184,9 @@ impl Reactor {
             zombie_count: 0,
             reclaimed_zombie_count: 0,
             is_closed: false,
+            orphans: 0 as *mut OrphanEvent,
+            orphan_len: 0,
+            orphan_cap: 0,
         })
     }
 
@@ -161,24 +194,102 @@ impl Reactor {
         self.os_handle
     }
 
+    // Counters and the timer wheel are written by every thread that registers, completes or cancels an operation, so
+    // every cross-thread read goes through `Reactor.lock` (counters) or the wheel's own lock (its `active` count);
+    // there is no unsynchronised read (SPEC-30 data-race freedom, T428e F4).
     pub fn has_pending_work(self: view<Reactor>) -> bool {
-        self.in_flight_count > 0 || !view(self.timers).is_empty()
+        if self.in_flight_count() > 0 {
+            return true;
+        }
+        timer_wheel_lock(view(self.timers));
+        let active = self.timers.active;
+        timer_wheel_unlock(view(self.timers));
+        active > 0
     }
 
     pub fn in_flight_count(self: view<Reactor>) -> usize {
-        self.in_flight_count
+        reactor_lock(self);
+        let n = self.in_flight_count;
+        reactor_unlock(self);
+        n
     }
 
     pub fn zombie_count(self: view<Reactor>) -> usize {
-        self.zombie_count
+        reactor_lock(self);
+        let n = self.zombie_count;
+        reactor_unlock(self);
+        n
     }
 
     pub fn reclaimed_zombie_count(self: view<Reactor>) -> usize {
-        self.reclaimed_zombie_count
+        reactor_lock(self);
+        let n = self.reclaimed_zombie_count;
+        reactor_unlock(self);
+        n
     }
 
     pub fn next_timer_delay_ns(self: mut_view<Reactor>) -> Option<u64> {
         mut_view(self.timers).next_expiration_delay_ns()
+    }
+
+    // Caller holds `Reactor.lock`. If a completion for `slot.op_id` arrived before the registration, apply it to
+    // the freshly registered slot (state Completed) and forget the orphan.
+    fn claim_orphan(self: mut_view<Reactor>, slot: *mut IoOpSlot) -> bool {
+        let want = unsafe { (*slot).op_id };
+        let mut i: usize = 0;
+        while i < self.orphan_len {
+            let o = unsafe { orphan_at(self.orphans, i) };
+            if unsafe { (*o).op_id } == want {
+                unsafe {
+                    (*slot).state = IoOpState.Completed;
+                    (*slot).result = (*o).result;
+                    (*slot).aux = (*o).aux;
+                }
+                let last = self.orphan_len - 1;
+                if i != last {
+                    unsafe { *o = *orphan_at(self.orphans, last); }
+                }
+                self.orphan_len = last;
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    // Caller holds `Reactor.lock`. Remember an event whose operation is not registered (yet); the oldest entries
+    // are dropped beyond `MAX_ORPHAN_EVENTS` so a stray event can never grow the table without bound.
+    fn push_orphan(self: mut_view<Reactor>, op_id: u64, result: i64, aux: u64) {
+        if self.orphan_len >= self.orphan_cap {
+            if self.orphan_cap >= MAX_ORPHAN_EVENTS {
+                let mut k: usize = 1;
+                while k < self.orphan_len {
+                    unsafe { *orphan_at(self.orphans, k - 1) = *orphan_at(self.orphans, k); }
+                    k = k + 1;
+                }
+                self.orphan_len = self.orphan_len - 1;
+            } else {
+                let new_cap: usize = if self.orphan_cap == 0 { 16 } else { self.orphan_cap * 2 };
+                let new_arr = unsafe { heap_alloc(new_cap * size_of<OrphanEvent>(), align_of<OrphanEvent>()) as *mut OrphanEvent };
+                let mut k: usize = 0;
+                while k < self.orphan_len {
+                    unsafe { *orphan_at(new_arr, k) = *orphan_at(self.orphans, k); }
+                    k = k + 1;
+                }
+                if (self.orphans as usize) != 0 && self.orphan_cap > 0 {
+                    unsafe { heap_free(self.orphans as *mut u8, self.orphan_cap * size_of<OrphanEvent>(), align_of<OrphanEvent>()); }
+                }
+                self.orphans = new_arr;
+                self.orphan_cap = new_cap;
+            }
+        }
+        let o = unsafe { orphan_at(self.orphans, self.orphan_len) };
+        unsafe {
+            (*o).op_id = op_id;
+            (*o).result = result;
+            (*o).aux = aux;
+        }
+        self.orphan_len = self.orphan_len + 1;
     }
 
     pub fn register_op(
@@ -191,7 +302,7 @@ impl Reactor {
         user_dst_len: usize,
         free_owned_on_reclaim: bool
     ) -> IoOpId {
-        reactor_lock(mut_view(*self));
+        reactor_lock(view(*self));
         let mut target_idx: usize = self.slot_len;
         let mut i: usize = 0;
         while i < self.slot_len {
@@ -236,13 +347,17 @@ impl Reactor {
             (*slot).user_dst_len = user_dst_len;
             (*slot).free_owned_on_reclaim = free_owned_on_reclaim;
         }
-        self.in_flight_count = self.in_flight_count + 1;
-        reactor_unlock(mut_view(*self));
+        if self.claim_orphan(slot) {
+            // The completion was already taken from the OS queue by another thread's `turn`.
+        } else {
+            self.in_flight_count = self.in_flight_count + 1;
+        }
+        reactor_unlock(view(*self));
         IoOpId { raw: op_id }
     }
 
     pub fn poll_op(self: mut_view<Reactor>, id: IoOpId, cx: mut_view<Context>) -> Poll<IoCompletion> {
-        reactor_lock(mut_view(*self));
+        reactor_lock(view(*self));
         let mut i: usize = 0;
         while i < self.slot_len {
             let s = unsafe { op_slot_at(self.slots, i) };
@@ -265,7 +380,7 @@ impl Reactor {
                         (*s).user_dst_ptr = 0 as *mut u8;
                         (*s).user_dst_len = 0;
                     }
-                    reactor_unlock(mut_view(*self));
+                    reactor_unlock(view(*self));
                     return Poll.Ready(out);
                 }
                 if io_state_is_submitted(st) {
@@ -276,7 +391,7 @@ impl Reactor {
                         (*s).waker_data = rw.data;
                         (*s).waker_vtable = rw.vtable;
                     }
-                    reactor_unlock(mut_view(*self));
+                    reactor_unlock(view(*self));
                     unsafe { reactor_drop_waker(old_d, old_v); }
                     return Poll.Pending;
                 }
@@ -284,7 +399,7 @@ impl Reactor {
             }
             i = i + 1;
         }
-        reactor_unlock(mut_view(*self));
+        reactor_unlock(view(*self));
         Poll.Ready(IoCompletion {
             result: -6i64,
             aux: 0u64,
@@ -301,7 +416,7 @@ impl Reactor {
         let mut drop_d: *const u8 = 0 as *const u8;
         let mut drop_v: *const RawWakerVTable = 0 as *const RawWakerVTable;
         let os_h = self.os_handle;
-        reactor_lock(mut_view(*self));
+        reactor_lock(view(*self));
         let mut i: usize = 0;
         while i < self.slot_len {
             let s = unsafe { op_slot_at(self.slots, i) };
@@ -344,7 +459,7 @@ impl Reactor {
             }
             i = i + 1;
         }
-        reactor_unlock(mut_view(*self));
+        reactor_unlock(view(*self));
         unsafe { reactor_drop_waker(drop_d, drop_v); }
         if need_os_cancel {
             let _ = aio_cancel(os_h, id.raw);
@@ -385,17 +500,19 @@ impl Reactor {
         let mut woke_len: usize = 0;
 
         if n > 0i64 {
-            reactor_lock(mut_view(*self));
+            reactor_lock(view(*self));
             let count = n as usize;
             let mut k: usize = 0;
             while k < count {
                 let ev_op = raw_events[k * 3 + 0];
                 let ev_res = raw_events[k * 3 + 1] as i64;
                 let ev_aux = raw_events[k * 3 + 2];
+                let mut found = false;
                 let mut i: usize = 0;
                 while i < self.slot_len {
                     let s = unsafe { op_slot_at(self.slots, i) };
                     if unsafe { (*s).op_id } == ev_op {
+                        found = true;
                         let st = unsafe { (*s).state };
                         if io_state_is_submitted(st) {
                             unsafe {
@@ -447,9 +564,13 @@ impl Reactor {
                     }
                     i = i + 1;
                 }
+                if !found && ev_op != 0u64 {
+                    // Not registered yet: the submitting thread has not reached `register_op`.
+                    self.push_orphan(ev_op, ev_res, ev_aux);
+                }
                 k = k + 1;
             }
-            reactor_unlock(mut_view(*self));
+            reactor_unlock(view(*self));
         }
 
         // Wake I/O waiters outside the reactor lock
@@ -477,7 +598,7 @@ impl Reactor {
             return;
         }
         // Cancel all remaining submitted operations
-        reactor_lock(mut_view(*self));
+        reactor_lock(view(*self));
         let mut i: usize = 0;
         while i < self.slot_len {
             let s = unsafe { op_slot_at(self.slots, i) };
@@ -499,11 +620,11 @@ impl Reactor {
             }
             i = i + 1;
         }
-        reactor_unlock(mut_view(*self));
+        reactor_unlock(view(*self));
 
         // Drain in-flight / zombie completions (bounded loop so shutdown never hangs)
         let mut drain_iters: usize = 0;
-        while self.in_flight_count > 0 && drain_iters < 128 {
+        while view(*self).in_flight_count() > 0 && drain_iters < 128 {
             let _ = self.turn(Option.Some(1_000_000u64));
             drain_iters = drain_iters + 1;
         }
@@ -516,6 +637,13 @@ impl Reactor {
         self.slots = 0 as *mut IoOpSlot;
         self.slot_len = 0;
         self.slot_cap = 0;
+        if (self.orphans as usize) != 0 && self.orphan_cap > 0 {
+            let obytes = self.orphan_cap * size_of<OrphanEvent>();
+            unsafe { heap_free(self.orphans as *mut u8, obytes, align_of<OrphanEvent>()); }
+        }
+        self.orphans = 0 as *mut OrphanEvent;
+        self.orphan_len = 0;
+        self.orphan_cap = 0;
         let _ = aio_destroy(self.os_handle);
         self.os_handle = 0i64;
         self.is_closed = true;

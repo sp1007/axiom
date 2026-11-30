@@ -1,0 +1,155 @@
+// test: run
+// modes: interp native
+// timeout: 120
+// covers: REQ-ASY-168 REQ-ASY-165
+// stdout: OK timers_io_poll recv=5 sleeps=3 early=0 pending_after=0 polled=1\n
+
+// T428e F4 (timer-wheel half): timers and UDP I/O on `Executor.new(2)` while `main` polls `has_pending_work()` and
+// `in_flight_count()`. `has_pending_work` used to read `TimerWheel.active` without the wheel lock (written under it
+// by every `sleep` registration/cancel on the workers), which the oracle race detector reports. Tasks: a UDP receiver,
+// a sender that sleeps 40 ms before it sends, and two sleepers (15 ms, 25 ms). No wake may happen before its
+// deadline (monotonic clock check); the order of the wakes is not asserted (two workers).
+
+module main
+
+use std.core.result.Result
+use std.core.host.thread_sleep_ns
+use std.core.host.monotonic_ns
+use std.asyn.executor.Executor
+use std.asyn.reactor.Reactor
+use std.asyn.task.TaskResult
+use std.asyn.timer.sleep_ms
+use std.net.SocketAddr
+use std.net.AsyncUdpSocket
+use std.net.UdpRecvFromFuture
+use std.net.UdpSendToFuture
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+fn counter_inc(a: usize) {
+    let p = a as *const Atomic<u32>;
+    unsafe { (*p).fetch_add(1u32, Ordering.AcqRel); }
+}
+
+fn recv_on(sock: usize, dst: usize) -> UdpRecvFromFuture {
+    let p = sock as *const AsyncUdpSocket;
+    unsafe { view(*p).recv_from(dst as *mut u8, 16usize) }
+}
+
+fn send_on(sock: usize, src: usize, port: u16) -> UdpSendToFuture {
+    let p = sock as *const AsyncUdpSocket;
+    unsafe { view(*p).send_to(src as *const u8, 5usize, SocketAddr.localhost(port)) }
+}
+
+async fn receiver(sock: usize, dst: usize, done: usize) -> i64 {
+    let n = match recv_on(sock, dst).await {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => 0usize,
+    };
+    counter_inc(done);
+    n as i64
+}
+
+// Returns 1 when the wake happened no earlier than the requested deadline, 0 otherwise.
+async fn sleeper(ms: u64, done: usize) -> i64 {
+    let start = monotonic_ns();
+    sleep_ms(ms).await;
+    let el = monotonic_ns() - start;
+    counter_inc(done);
+    if el >= ms * 1_000_000u64 { 1i64 } else { 0i64 }
+}
+
+async fn delayed_sender(sock: usize, src: usize, port: u16, ms: u64, done: usize) -> i64 {
+    let start = monotonic_ns();
+    sleep_ms(ms).await;
+    let el = monotonic_ns() - start;
+    let n = match send_on(sock, src, port).await {
+        Result.Ok(k) => k,
+        Result.Err(_) => 0usize,
+    };
+    counter_inc(done);
+    if n == 5usize && el >= ms * 1_000_000u64 { 1i64 } else { 0i64 }
+}
+
+pub fn main() -> i32 {
+    let exec = Executor.new(2);
+    let r = view(exec).reactor();
+
+    let sock_rx = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 1i32,
+    };
+    let sock_tx = match AsyncUdpSocket.bind(r, SocketAddr.localhost(0u16)) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 2i32,
+    };
+    let rx_port = view(sock_rx).local_addr().port;
+
+    let done: Atomic<u32> = Atomic.new(0u32);
+    let done_p = (unsafe { address_of(done) }) as usize;
+    let rx_p = (unsafe { address_of(sock_rx) }) as usize;
+    let tx_p = (unsafe { address_of(sock_tx) }) as usize;
+    let msg: [5]u8 = [72u8, 69u8, 76u8, 76u8, 79u8];
+    let mut dst: [16]u8 = [0u8; 16];
+    let msg_p = (unsafe { address_of(msg[0]) }) as usize;
+    let dst_p = (unsafe { address_of_mut(dst[0]) }) as usize;
+
+    let h_rx = view(exec).spawn(receiver(rx_p, dst_p, done_p));
+    let h_tx = view(exec).spawn(delayed_sender(tx_p, msg_p, rx_port, 40u64, done_p));
+    let h_a = view(exec).spawn(sleeper(15u64, done_p));
+    let h_b = view(exec).spawn(sleeper(25u64, done_p));
+
+    let mut polled: i64 = 0i64;
+    while done.load(Ordering.Acquire) < 4u32 {
+        let a = (unsafe { view(*r).in_flight_count() });
+        let p = (unsafe { view(*r).has_pending_work() });
+        if a <= 64usize && (p || !p) {
+            polled = 1i64;
+        }
+        unsafe { thread_sleep_ns(200_000u64); }
+    }
+
+    let n_rx = match h_rx.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => -1i64,
+    };
+    let ok_tx = match h_tx.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => 0i64,
+    };
+    let ok_a = match h_a.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => 0i64,
+    };
+    let ok_b = match h_b.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => 0i64,
+    };
+    let sleeps = ok_tx + ok_a + ok_b;
+    let payload_ok = dst[0] == 72u8 && dst[1] == 69u8 && dst[2] == 76u8 && dst[3] == 76u8 && dst[4] == 79u8;
+    let pending_after = if (unsafe { view(*r).has_pending_work() }) { 1i64 } else { 0i64 };
+
+    let _ = sock_rx.close();
+    let _ = sock_tx.close();
+    view(exec).shutdown();
+
+    if !payload_ok {
+        print("ERR payload\n");
+        return 10i32;
+    }
+    print("OK timers_io_poll recv=");
+    print_int(n_rx);
+    print(" sleeps=");
+    print_int(sleeps);
+    print(" early=");
+    print_int(3i64 - sleeps);
+    print(" pending_after=");
+    print_int(pending_after);
+    print(" polled=");
+    print_int(polled);
+    print("\n");
+    0i32
+}

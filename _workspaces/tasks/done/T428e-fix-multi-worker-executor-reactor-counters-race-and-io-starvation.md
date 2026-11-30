@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T428d, T449b]
 priority: 60
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/std/async/executor_reactor_mt]
 locks: [std/async/reactor.ax, std/async/executor.ax, tests/conformance/p11/e11_6_async_io/taskgroup_async_io.ax]
 spec: [spec/SPEC-34-executors-fibers.md, spec/SPEC-35-async-io.md, spec/SPEC-30-concurrency.md]
 covers: [REQ-ASY-168, REQ-ASY-165]
+started: 2026-11-30 09:47:49
+finished: 2026-11-30 12:06:21
 ---
 # T428e — Multi-worker Executor and reactor integration
 
@@ -55,3 +57,5 @@ two-worker I/O scenarios:
 
 ## Log
 - 2026-11-25 created by architect (triage after T428 accept, `_workspaces/reports/triage-2026-11-25-T428.md`)
+- 2026-11-30 09:47:49 started (attempt 1) T428e-impl
+- 2026-11-30 12:06:21 accepted by QA -> done

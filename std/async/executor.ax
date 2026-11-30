@@ -327,6 +327,13 @@ pub struct ExecutorConfig {
 
 const LOCAL_QUEUE_CAP: usize = 256;
 
+// Reactor fairness (T428e F6): a worker (or a `block_on` caller) that has polled this many tasks in a row without
+// turning the reactor makes a non-blocking turn before the next task, exactly like `LocalExecutor.try_tick`
+// (`poll_ticks & 31`); only one thread at a time sits in a blocking (non-zero timeout) turn.
+const REACTOR_TURN_INTERVAL: usize = 32;
+// Longest a thread waits inside one blocking reactor turn while other workers may produce work.
+const REACTOR_IDLE_WAIT_NS: u64 = 1_000_000u64;
+
 @repr(C)
 pub struct WorkerData {
     pub worker_id: usize,
@@ -355,6 +362,8 @@ pub struct ExecutorInner {
     pub waker_vtable: *const RawWakerVTable,
     pub steal_count: Atomic<usize>,
     pub reactor: *mut Reactor,
+    // 1 while some thread is inside a blocking reactor turn (non-zero timeout); see `blocking_turn_enter`.
+    pub reactor_turn_owner: Atomic<u32>,
 }
 
 // A copyable handle to the shared executor state (like an Arc handle): tasks may hold a copy to spawn
@@ -512,6 +521,23 @@ fn executor_schedule(task: *mut TaskHeader) {
     }
 }
 
+fn blocking_turn_enter(inner: *mut ExecutorInner) -> bool {
+    unsafe { (*inner).reactor_turn_owner.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val == 0u32 }
+}
+
+fn blocking_turn_leave(inner: *mut ExecutorInner) {
+    unsafe {
+        (*inner).reactor_turn_owner.store(0u32, Ordering.Release);
+    }
+}
+
+// Non-blocking reactor turn used by the fairness rule; does nothing when there is nothing to complete or wake.
+fn reactor_fairness_turn(r: *mut Reactor) {
+    if (r as usize) != 0 && unsafe { view(*r).has_pending_work() } {
+        let _ = unsafe { mut_view(*r).turn(Option.Some(0u64)) };
+    }
+}
+
 fn executor_try_help_one(inner: *mut ExecutorInner) -> bool {
     let task = executor_global_dequeue(inner);
     if (task as usize) == 0 {
@@ -545,7 +571,8 @@ fn worker_thread_main(ctx: *mut u8) -> i64 {
         (*w).tid.store(thread_current_id(), Ordering.Release);
     }
     let mut poll_count: usize = 0usize;
-
+    // Consecutive task polls since this worker last turned the reactor (fairness rule, REACTOR_TURN_INTERVAL).
+    let mut polls_since_turn: usize = 0usize;
 
     loop {
         let is_shutdown: bool = unsafe { (*inner).shutdown.load(Ordering.Acquire) };
@@ -558,9 +585,14 @@ fn worker_thread_main(ctx: *mut u8) -> i64 {
         poll_count = poll_count + 1usize;
         let mut task: *mut TaskHeader = 0 as *mut TaskHeader;
 
-        // 1. Every 61 polls, check global queue first (fairness tick)
+        // 1. Every 61 polls, check global queue first (fairness tick); when it is empty take the OLDEST task of the own
+        //    local deque (its head, the end thieves use) -- the LIFO pop below would otherwise keep running the task
+        //    that just re-queued itself (`yield_now` loop) and starve tasks woken earlier, e.g. by the reactor (T428e F6).
         if (poll_count % 61usize) == 0usize {
             task = executor_global_dequeue(inner);
+            if (task as usize) == 0 {
+                task = worker_steal_from(w);
+            }
         }
 
         // 2. Otherwise pop from local queue
@@ -599,6 +631,11 @@ fn worker_thread_main(ctx: *mut u8) -> i64 {
         // 5. If task found, execute poll
         let r = unsafe { (*inner).reactor };
         if (task as usize) != 0 {
+            polls_since_turn = polls_since_turn + 1usize;
+            if polls_since_turn >= REACTOR_TURN_INTERVAL {
+                polls_since_turn = 0usize;
+                reactor_fairness_turn(r);
+            }
             let prev_tw = if (r as usize) != 0 {
                 timer_wheel_enter(unsafe { address_of_mut((*r).timers) })
             } else {
@@ -618,8 +655,17 @@ fn worker_thread_main(ctx: *mut u8) -> i64 {
             }
         } else {
             // No work found across all sources: poll/turn reactor if pending work, else yield
+            polls_since_turn = 0usize;
             if (r as usize) != 0 && unsafe { view(*r).has_pending_work() } {
-                let _ = unsafe { mut_view(*r).turn(Option.Some(1_000_000u64)) };
+                if blocking_turn_enter(inner) {
+                    let _ = unsafe { mut_view(*r).turn(Option.Some(REACTOR_IDLE_WAIT_NS)) };
+                    blocking_turn_leave(inner);
+                } else {
+                    // Another thread is already waiting in the reactor for this worker.
+                    unsafe {
+                        thread_yield();
+                    }
+                }
             } else {
                 unsafe {
                     thread_yield();
@@ -657,6 +703,7 @@ impl Executor {
             (*inner).waker_vtable = new_task_waker_vtable();
             (*inner).steal_count = Atomic.new(0usize);
             (*inner).reactor = alloc_reactor_box();
+            (*inner).reactor_turn_owner = Atomic.new(0u32);
 
             let mut i: usize = 0usize;
             while i < count {
@@ -738,7 +785,13 @@ impl Executor {
             },
         };
         let r = unsafe { (*self.inner).reactor };
+        let mut polls_since_turn: usize = 0usize;
         loop {
+            polls_since_turn = polls_since_turn + 1usize;
+            if polls_since_turn >= REACTOR_TURN_INTERVAL {
+                polls_since_turn = 0usize;
+                reactor_fairness_turn(r);
+            }
             let prev_tw = if (r as usize) != 0 {
                 timer_wheel_enter(unsafe { address_of_mut((*r).timers) })
             } else {
@@ -755,8 +808,26 @@ impl Executor {
                 Poll.Pending => {
                     if !executor_try_help_one(self.inner) {
                         if (r as usize) != 0 && unsafe { view(*r).has_pending_work() } {
-                            let delay = unsafe { mut_view(*r).next_timer_delay_ns() };
-                            let _ = unsafe { mut_view(*r).turn(delay) };
+                            if blocking_turn_enter(self.inner) {
+                                // The wait is bounded: the awaited future may be woken by a worker (this
+                                // caller's waker is null), not by the reactor.
+                                let delay = unsafe { mut_view(*r).next_timer_delay_ns() };
+                                let mut wait: u64 = REACTOR_IDLE_WAIT_NS;
+                                match delay {
+                                    Option.Some(d) => {
+                                        if d < wait {
+                                            wait = d;
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                                let _ = unsafe { mut_view(*r).turn(Option.Some(wait)) };
+                                blocking_turn_leave(self.inner);
+                            } else {
+                                unsafe {
+                                    thread_yield();
+                                }
+                            }
                         } else {
                             unsafe {
                                 thread_yield();
