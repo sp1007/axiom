@@ -16,13 +16,85 @@ use std.core.host.thread_yield
 use std.sync.atomic.Atomic
 use std.sync.atomic.Ordering
 use std.time.Duration
-use std.asyn.timeout.Deadline
 // `Context.waker()` is an inherent method defined in std.asyn.waker; importing the module (through any of
 // its items) makes the method visible here even when no executor module is part of the program.
 use std.asyn.waker.waker_leak
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
+
+// -----------------------------------------------------------------------------
+// Deadline (SPEC-34 AXS-EXEC-024). Defined here so that `std.asyn.timeout` can build `Timeout` on `SleepFuture` without
+// an import cycle; `std.asyn.timeout.Deadline` is a re-export of this type.
+// -----------------------------------------------------------------------------
+
+const NEVER_NS: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+@derive(Copy)
+pub struct Deadline {
+    pub deadline_ns: u64,
+}
+
+impl Deadline {
+    pub fn at_ns(abs_ns: u64) -> Deadline {
+        Deadline { deadline_ns: abs_ns }
+    }
+
+    // `now + duration`, saturating at the maximum representable instant.
+    pub fn after_ns(duration_ns: u64) -> Deadline {
+        let now = monotonic_ns();
+        if duration_ns >= NEVER_NS - now {
+            return Deadline { deadline_ns: NEVER_NS };
+        }
+        Deadline { deadline_ns: now + duration_ns }
+    }
+
+    pub fn after_ms(duration_ms: u64) -> Deadline {
+        if duration_ms >= 18446744073709u64 {
+            return Deadline { deadline_ns: NEVER_NS };
+        }
+        Deadline.after_ns(duration_ms * 1000000u64)
+    }
+
+    // A deadline that never expires.
+    pub fn never() -> Deadline {
+        Deadline { deadline_ns: NEVER_NS }
+    }
+
+    pub fn is_expired_at(self: Deadline, now_ns: u64) -> bool {
+        now_ns >= self.deadline_ns
+    }
+
+    pub fn is_expired(self: Deadline) -> bool {
+        monotonic_ns() >= self.deadline_ns
+    }
+
+    pub fn remaining_ns_at(self: Deadline, now_ns: u64) -> u64 {
+        if now_ns >= self.deadline_ns {
+            return 0u64;
+        }
+        self.deadline_ns - now_ns
+    }
+
+    pub fn remaining_ns(self: Deadline) -> u64 {
+        self.remaining_ns_at(monotonic_ns())
+    }
+
+    // Budget narrowing: the effective deadline of a child operation is the earlier of the two.
+    pub fn min(self: Deadline, other: Deadline) -> Deadline {
+        if other.deadline_ns < self.deadline_ns {
+            return other;
+        }
+        self
+    }
+
+    pub fn max(self: Deadline, other: Deadline) -> Deadline {
+        if other.deadline_ns > self.deadline_ns {
+            return other;
+        }
+        self
+    }
+}
 
 // -----------------------------------------------------------------------------
 // TimerWheel (Min-Heap ordered by (deadline_ns, timer_id), SPEC-35 AXS-AIO-020)
@@ -108,6 +180,16 @@ fn tw_unlock(tw: mut_view<TimerWheel>) {
     tw.lock.store(0u32, Ordering.Release);
 }
 
+fn tw_lock_shared(tw: view<TimerWheel>) {
+    while tw.lock.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val != 0u32 {
+        unsafe { thread_yield(); }
+    }
+}
+
+fn tw_unlock_shared(tw: view<TimerWheel>) {
+    tw.lock.store(0u32, Ordering.Release);
+}
+
 unsafe fn tw_drop_raw_waker(data: *const u8, vtable: *const RawWakerVTable) {
     if (vtable as usize) != 0 {
         ((*vtable).drop_waker)(data);
@@ -140,12 +222,17 @@ impl TimerWheel {
         }
     }
 
+    // `active` is written by every thread that registers, cancels or expires a timer; read it under the wheel lock
+    // (SPEC-30 data-race freedom, T428e follow-up).
     pub fn is_empty(self: view<TimerWheel>) -> bool {
-        self.active == 0
+        self.active_count() == 0
     }
 
     pub fn active_count(self: view<TimerWheel>) -> usize {
-        self.active
+        tw_lock_shared(self);
+        let n = self.active;
+        tw_unlock_shared(self);
+        n
     }
 
     pub fn register_raw(self: mut_view<TimerWheel>, deadline_ns: u64, waker_data: *const u8, waker_vtable: *const RawWakerVTable) -> u64 {
@@ -468,6 +555,17 @@ impl Future for SleepFuture {
             return Poll.Pending;
         }
         Poll.Pending
+    }
+}
+
+impl SleepFuture {
+    // Remove the registered timer now (a deadline adapter whose inner future completed first does not keep a live wheel
+    // entry until it is dropped). The later `Drop` is then a no-op; a never-registered or expired timer is untouched.
+    pub fn cancel(self: mut_view<SleepFuture>) {
+        if self.registered && !self.completed && (self.wheel as usize) != 0 {
+            unsafe { (*self.wheel).cancel(self.timer_id); }
+            self.registered = false;
+        }
     }
 }
 

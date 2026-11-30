@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T449b]
 priority: 60
-status: doing
+status: done
 attempts: 1
 paths: [tests/std/async/timeout_io_block_on, tests/conformance/p11/e11_6_async_io/timeout_adapter_io.ax]
 locks: [std/async/timeout.ax, std/async/timer.ax, std/async/executor.ax]
 spec: [spec/SPEC-34-executors-fibers.md, spec/SPEC-35-async-io.md, spec/SPEC-33-async.md]
 covers: [REQ-ASY-159, REQ-ASY-153]
 started: 2026-11-30 12:06:55
-agent: T428f-impl
+finished: 2026-11-30 17:47:59
 ---
 # T428f — `Timeout` must wake at its deadline under every driver
 
@@ -56,3 +56,4 @@ AXS-AIO-023). QA note N1 also asks for a file-read timeout case.
 ## Log
 - 2026-11-25 created by architect (triage after T428 accept, `_workspaces/reports/triage-2026-11-25-T428.md`)
 - 2026-11-30 12:06:55 started (attempt 1) T428f-impl
+- 2026-11-30 17:47:59 accepted by QA -> done

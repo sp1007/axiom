@@ -1,0 +1,166 @@
+// test: run
+// modes: interp native
+// timeout: 60
+// covers: REQ-ASY-159 REQ-ASY-153
+// stdout: OK local_executor timed_out=1 waited=1 data_first=1 early_cancel=1 pending=1 registered=1 dropped_clean=1 inflight=0 timers=0\n
+
+// T428f: `std.asyn.timeout.Timeout` around a pending TCP read under `LocalExecutor.block_on`. The driver's waker is
+// the null waker, so the adapter must register its deadline with the reactor timer wheel (embedded `SleepFuture`)
+// instead of self-waking; otherwise `block_on` waits in `turn(None)` for an I/O completion that never comes.
+//   1. no data: `with_timeout_ms(20, read_buf)` -> Err(TimeoutError), no earlier than 20 ms after creation.
+//   2. data written first: the same adapter yields Ok with the bytes, long before its (2 s) deadline, and the timer
+//      is cancelled on completion (no timer left in the wheel).
+//   3. a pending `Timeout` polled once by hand registers exactly one timer and, dropped, leaves none.
+
+module test.timeout_io_block_on_local
+
+use std.core.result.Result
+use std.core.option.Option
+use std.core.host.monotonic_ns
+use std.core.prelude.Context
+use std.core.prelude.Future
+use std.core.prelude.Poll
+use std.core.prelude.RawWaker
+use std.core.prelude.RawWakerVTable
+use std.core.prelude.Waker
+use std.asyn.executor.LocalExecutor
+use std.asyn.reactor.Reactor
+use std.asyn.timeout.with_timeout_ms
+use std.asyn.timer.timer_wheel_enter
+use std.asyn.timer.timer_wheel_leave
+use std.io.async_io.IoBuf
+use std.net.SocketAddr
+use std.net.AsyncTcpListener
+use std.net.AsyncTcpStream
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+fn flag(v: bool) -> i64 {
+    if v { 1i64 } else { 0i64 }
+}
+
+fn null_context() -> Context {
+    Context {
+        waker_val: Waker {
+            raw: RawWaker {
+                data: 0 as *const u8,
+                vtable: 0 as *const RawWakerVTable,
+            },
+        },
+    }
+}
+
+fn drain(r: *mut Reactor) {
+    let mut i: usize = 0;
+    while (unsafe { view(*r).in_flight_count() } > 0 || unsafe { view(*r).zombie_count() } > 0) && i < 64 {
+        let _ = unsafe { mut_view(*r).turn(Option.Some(5_000_000u64)) };
+        i = i + 1;
+    }
+}
+
+fn timer_count(r: *mut Reactor) -> usize {
+    unsafe { view((*r).timers).active_count() }
+}
+
+pub fn main() -> i32 {
+    let mut exec = LocalExecutor.new();
+    let r = view(exec).reactor();
+
+    let listener = match AsyncTcpListener.bind(r, SocketAddr.localhost(0u16)) {
+        Result.Ok(l) => l,
+        Result.Err(_) => return 1i32,
+    };
+    let addr = view(listener).local_addr();
+    let acc = view(listener).accept();
+    let con = AsyncTcpStream.connect(r, addr);
+    let mut client = match mut_view(exec).block_on(con) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 2i32,
+    };
+    let mut server = match mut_view(exec).block_on(acc) {
+        Result.Ok(p) => p.0,
+        Result.Err(_) => return 3i32,
+    };
+
+    // 1. No data: the read stays pending and the deadline fires.
+    let start = monotonic_ns();
+    let mut timed_out: bool = false;
+    match mut_view(exec).block_on(with_timeout_ms(20u64, mut_view(client).read_buf(IoBuf.with_capacity(16usize)))) {
+        Result.Ok(_) => {},
+        Result.Err(_) => { timed_out = true; },
+    }
+    let waited = monotonic_ns() - start >= 20_000_000u64;
+    drain(r);
+
+    // 2. Data first: Ok with the bytes; the timer is cancelled by completion.
+    let ping: [4]u8 = [80u8, 73u8, 78u8, 71u8]; // "PING"
+    match mut_view(exec).block_on(mut_view(server).write_all(unsafe { address_of(ping[0]) }, 4usize)) {
+        Result.Ok(_) => {},
+        Result.Err(_) => return 4i32,
+    }
+    let t2 = monotonic_ns();
+    let mut data_first: bool = false;
+    match mut_view(exec).block_on(with_timeout_ms(2000u64, mut_view(client).read_buf(IoBuf.with_capacity(16usize)))) {
+        Result.Ok(out) => {
+            let n_ok = match out.res {
+                Result.Ok(n) => n == 4usize,
+                Result.Err(_) => false,
+            };
+            let b0 = match view(out.buf).get(0usize) {
+                Option.Some(v) => v == 80u8,
+                Option.None => false,
+            };
+            data_first = n_ok && b0;
+        },
+        Result.Err(_) => {},
+    }
+    let early_cancel = monotonic_ns() - t2 < 1_500_000_000u64 && timer_count(r) == 0usize;
+
+    // 3. A pending `Timeout` registers one timer and removes it when dropped.
+    let mut pending: bool = false;
+    let mut registered: bool = false;
+    {
+        let mut t = with_timeout_ms(5000u64, mut_view(client).read_buf(IoBuf.with_capacity(16usize)));
+        let mut cx = null_context();
+        let prev = timer_wheel_enter(unsafe { address_of_mut((*r).timers) });
+        let p = t.poll(mut_view(cx));
+        timer_wheel_leave(prev);
+        pending = match p {
+            Poll.Pending => true,
+            Poll.Ready(_) => false,
+        };
+        registered = timer_count(r) == 1usize;
+    }
+    let dropped_clean = timer_count(r) == 0usize;
+    drain(r);
+
+    let inflight = unsafe { view(*r).in_flight_count() } as i64;
+    let timers = timer_count(r) as i64;
+
+    let _ = client.close();
+    let _ = server.close();
+    let _ = listener.close();
+    mut_view(exec).shutdown();
+
+    print("OK local_executor timed_out=");
+    print_int(flag(timed_out));
+    print(" waited=");
+    print_int(flag(waited));
+    print(" data_first=");
+    print_int(flag(data_first));
+    print(" early_cancel=");
+    print_int(flag(early_cancel));
+    print(" pending=");
+    print_int(flag(pending));
+    print(" registered=");
+    print_int(flag(registered));
+    print(" dropped_clean=");
+    print_int(flag(dropped_clean));
+    print(" inflight=");
+    print_int(inflight);
+    print(" timers=");
+    print_int(timers);
+    print("\n");
+    0i32
+}
