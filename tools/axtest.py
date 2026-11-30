@@ -95,12 +95,14 @@ DIRECTIVES = {
 class Outcome:
     """The result of one test entry: a state and a one-line message."""
 
-    __slots__ = ("state", "msg", "detail")
+    __slots__ = ("state", "msg", "detail", "rc", "tail")
 
     def __init__(self, state, msg="", detail=""):
         self.state = state
         self.msg = msg
         self.detail = detail
+        self.rc = None      # T449d: exit status of the last process of a failing entry (None: none ran / unknown)
+        self.tail = None    # T449d: last lines of that process's stderr+stdout (see failure_tail)
 
 
 def passed(msg=""):
@@ -263,6 +265,7 @@ def run_proc(cmd, timeout, cwd, stdin=None, env=None):
         except Exception:
             res.out, res.err = b"", b""
     res.rc = p.returncode
+    _TLS.last_proc = res
     return res
 
 
@@ -1102,8 +1105,37 @@ def apply_xfail(test, out):
     return out
 
 
+TAIL_LINES = 30
+TAIL_BYTES = 4096
+
+
+def failure_tail(err, out, max_lines=TAIL_LINES, max_bytes=TAIL_BYTES):
+    """The last `max_lines` lines (at most `max_bytes` bytes) of a process's stderr followed by its stdout
+    (T449d). A stdout part is introduced by a `--- stdout ---` line when both streams carry text."""
+    nl = "\n"
+    e = err.decode("utf-8", "replace").replace("\r\n", nl).rstrip(nl)
+    o = out.decode("utf-8", "replace").replace("\r\n", nl).rstrip(nl)
+    text = e if not o else (o if not e else e + nl + "--- stdout ---" + nl + o)
+    lines = text.split(nl) if text else []
+    text = nl.join(lines[-max_lines:])
+    raw = text.encode("utf-8")
+    if len(raw) > max_bytes:
+        text = raw[-max_bytes:].decode("utf-8", "ignore")
+    return text
+
+
+def attach_failure_info(out):
+    """Record exit status and output tail of the entry's last process on a failing outcome (T449d)."""
+    proc = getattr(_TLS, "last_proc", None)
+    _TLS.last_proc = None
+    if out.state in FAIL_STATES and out.tail is None and proc is not None:
+        out.rc = proc.rc
+        out.tail = failure_tail(proc.err, proc.out)
+
+
 def execute_entry(entry):
     t0 = time.time()
+    _TLS.last_proc = None
     if entry.preset is not None:
         out = entry.preset
     else:
@@ -1111,6 +1143,7 @@ def execute_entry(entry):
             out = apply_xfail(entry.test, entry.run())
         except Exception as e:  # a bug in the runner must not look like a pass
             out = failed("runner error: %s: %s" % (type(e).__name__, e))
+        attach_failure_info(out)
     return entry, out, int((time.time() - t0) * 1000)
 
 
@@ -1777,7 +1810,8 @@ def main(argv=None):
             "features": sorted(runner.features),
             "results": [
                 {"id": e.test.id, "mode": e.label, "state": o.state, "message": o.msg, "ms": ms,
-                 "weak_native_evidence": is_weak_native_evidence(e, o), "cached": e.cached}
+                 "weak_native_evidence": is_weak_native_evidence(e, o), "cached": e.cached,
+                 **({"rc": o.rc, "tail": o.tail or ""} if o.state in FAIL_STATES else {})}
                 for e, o, ms in results
             ],
             "counts": {"total": total, "pass": counts["PASS"], "fail": fail, "skip": counts["SKIP"],

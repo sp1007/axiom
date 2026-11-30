@@ -502,6 +502,54 @@ class TaskgateTests(Fixture):
                    "tools/tests/axtest::test_x.C.test_new  undiagnosed:x  T999\n")
         self.assertEqual(self.gate(), 0, self.out)
 
+    def test_failure_records_kind_exit_secs_and_output_tail(self):
+        """T449d: a FAIL, a TIMEOUT and a CRASH each get a record (id, mode, state, exit, secs, tail) in the
+        JSON and a FAILED line plus the indented tail in the log; passing results get none."""
+        many = "".join("line%02d\\n" % i for i in range(40))
+        self.write("tests/run/io/f_fail.ax", hdr("test: run", "modes: interp", "stdout: x\\n")
+                   + "//@ out y\n//@ err %s\n//@ exit 1\n" % many)
+        self.write("tests/run/io/f_timeout.ax", hdr("test: run", "modes: interp", "timeout: 1")
+                   + "//@ err waiting\\n\n//@ sleep 6\n")
+        self.write("tests/run/io/f_crash.ax", hdr("test: run", "modes: interp") + "//@ err about to die\\n\n//@ crash\n")
+        self.assertEqual(self.gate("--extra", "run/io/f_fail.ax", "run/io/f_timeout.ax", "run/io/f_crash.ax"), 1)
+        recs = {f["id"]: f for f in self.json["failures"]}
+        self.assertEqual(sorted(recs), ["run/io/f_crash.ax", "run/io/f_fail.ax", "run/io/f_timeout.ax"])
+        self.assertEqual(self.json["failing"], sorted(recs))
+        f = recs["run/io/f_fail.ax"]
+        self.assertEqual((f["mode"], f["state"], f["exit"], f["cached"]), ("interp", "FAIL", 1, False))
+        lines = f["tail"].splitlines()
+        self.assertLessEqual(len(lines), 30)
+        self.assertEqual(lines[-3:], ["line39", "--- stdout ---", "y"])   # the END of the output is kept
+        self.assertNotIn("line00", f["tail"])
+        t = recs["run/io/f_timeout.ax"]
+        self.assertEqual((t["state"], t["mode"]), ("TIMEOUT", "interp"))
+        self.assertIn("did not finish", t["message"])
+        self.assertGreaterEqual(t["secs"], 1.0)
+        self.assertIn("waiting", t["tail"])
+        c = recs["run/io/f_crash.ax"]
+        self.assertEqual(c["state"], "CRASH")
+        self.assertIsNotNone(c["exit"])
+        self.assertIn("about to die", c["tail"])
+        for pat in ("FAILED run/io/f_fail.ax [interp] FAIL (", "FAILED run/io/f_timeout.ax [interp] TIMEOUT (",
+                    "FAILED run/io/f_crash.ax [interp] CRASH (", "    | line39", "    | waiting", "    | about to die"):
+            self.assertIn(pat, self.out)
+        self.assertNotIn("    | line00", self.out)
+        self.assertEqual(self.out.count("FAILED "), 3)
+
+    def test_clean_gate_has_no_failure_records(self):
+        self.assertEqual(self.gate(), 0, self.out)
+        self.assertEqual(self.json["failures"], [])
+        self.assertNotIn("FAILED ", self.out)
+
+    def test_failure_tail_is_bounded_by_bytes(self):
+        big = "x" * 100
+        text = axtest.failure_tail(("\n".join(big for _ in range(30))).encode(), b"")
+        self.assertLessEqual(len(text.encode()), 4096)
+        self.assertTrue(text.endswith(big))
+        self.assertEqual(axtest.failure_tail(b"", b""), "")
+        both = axtest.failure_tail(b"err1\r\nerr2\r\n", b"out1\n")
+        self.assertEqual(both, "err1\nerr2\n--- stdout ---\nout1")
+
     def test_unknown_task_is_a_usage_error(self):
         rc = self.tool("taskgate.py", "--task", "T000", "--compiler", str(STUB))
         self.assertEqual(rc, 2)

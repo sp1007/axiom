@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 30
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tools/taskgate.py, tools/tests/taskgate]
 locks: [tools/affected_map.txt, tools/axtest.py]
 spec: [spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md, spec/decisions/ADR-0042-architect-inbox-1-baseline-admissions-and-followups.md]
 covers: [REQ-TST-056, REQ-TST-057]
+started: 2026-11-30 19:01:51
+finished: 2026-11-30 21:55:42
 ---
 # T449d — A failing gate id can be classified after the fact; interp changes select the async groups
 
@@ -43,3 +45,5 @@ covers: [REQ-TST-056, REQ-TST-057]
 
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
+- 2026-11-30 19:01:51 started (attempt 1) T449d-impl
+- 2026-11-30 21:55:42 accepted by QA -> done

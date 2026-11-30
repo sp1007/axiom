@@ -280,6 +280,7 @@ def gate(opts, root):
     for r in results:
         by_id.setdefault(r["id"], []).append(r)
     failing = sorted(i for i, rs in by_id.items() if any(r["state"] in FAIL_STATES for r in rs))
+    failures = failure_records(results)
     base_doc = (doc or {}).get("baseline") or {"new_failures": [], "now_passing": [], "ok": True}
     new_fail = list(base_doc.get("new_failures", []))
     tool_fail = [t["dir"] for t in tools_res if t["state"] == "FAIL"]
@@ -352,6 +353,7 @@ def gate(opts, root):
         "axtest": {"exit": ax_rc, "wall_s": round(ax_wall, 1), "total_line": (doc or {}).get("total_line"),
                    "lines": [l for l in ax_lines if re.match(r"^(CACHED|VERIFY-SAMPLE|CACHE-|BASELINE|NEW FAILURES|UNKNOWN-ID)", l)]},
         "failing": failing,
+        "failures": failures,
         "baseline": {"file": str(baseline), "new_failures": new_fail, "now_passing": base_doc.get("now_passing", []),
                      "ok": not new_fail},
         "weak_native": {"total": len(weak_all), "task_scope": weak_task},
@@ -362,6 +364,32 @@ def gate(opts, root):
         "exit": 1 if reasons else 0,
         "reasons": reasons,
     }
+
+
+def failure_records(results):
+    """One record per failing result (state in FAIL_STATES), so that a one-off failure under load can be
+    classified after the fact (T449d): id, mode, state (FAIL/XPASS/CRASH/TIMEOUT), exit status of the last
+    process (None when no process ran), wall time, the one-line message, the last lines of its output
+    (axtest.py --json `tail`, at most 30 lines / 4 KiB) and whether the result came from the cache."""
+    out = []
+    for r in results:
+        if r.get("state") not in FAIL_STATES:
+            continue
+        out.append({"id": r["id"], "mode": r.get("mode"), "state": r["state"], "exit": r.get("rc"),
+                    "secs": round(r.get("ms", 0) / 1000.0, 1), "message": r.get("message", ""),
+                    "tail": r.get("tail", ""), "cached": bool(r.get("cached"))})
+    out.sort(key=lambda f: (f["id"], f["mode"] or ""))
+    return out
+
+
+def failure_lines(f):
+    """The compact log form of one failure record: a FAILED line, then the indented message/exit/tail."""
+    L = ["FAILED %s [%s] %s (%.1fs)" % (f["id"], f["mode"], f["state"], f["secs"])]
+    ex = "exit %s" % f["exit"] if f.get("exit") is not None else "no exit status"
+    L.append("    %s%s; %s" % (ex, ", cached" if f.get("cached") else "", f.get("message") or "(no message)"))
+    for ln in (f.get("tail") or "").splitlines():
+        L.append("    | " + ln)
+    return L
 
 
 FAIL_LINE_RE = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^)]+)\)")
@@ -498,6 +526,8 @@ def markdown(s):
     L.append("Baseline (`%s`): %s%s" % (b["file"], "BASELINE OK" if b["ok"] else "NEW FAILURES: " + " ".join(b["new_failures"]),
                                        ("; BASELINE NOW PASSING: " + " ".join(b["now_passing"])) if b["now_passing"] else ""))
     L.append("Failing ids: %s" % (" ".join(s["failing"]) or "none"))
+    for f in s.get("failures", []):
+        L.extend(failure_lines(f))
     if s["tools"]:
         L.append("Tool self-tests: " + "; ".join("`%s` %s (%s, %.1f s)" % (t["dir"], t["state"], t["detail"], t["s"]) for t in s["tools"]))
         for t in s["tools"]:
