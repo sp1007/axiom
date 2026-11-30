@@ -95,6 +95,85 @@ def test_sample_edges(tmp):
     assert got == ["tests/p/a4.ax"] and starved == [], (got, starved)
 
 
+def ui_doc(*diags, rc=None):
+    """Fake `axiom0 check --json` triple; diags are (severity, code, line)."""
+    body = {
+        "schema": 1,
+        "errors": sum(1 for d in diags if d[0] == "error"),
+        "warnings": sum(1 for d in diags if d[0] == "warning"),
+        "diagnostics": [
+            {"severity": sev, "code": code, "message": "m", "primary": {"file": "f.ax", "line": line}}
+            for sev, code, line in diags
+        ],
+    }
+    if rc is None:
+        rc = 1 if body["errors"] else 0
+    return (rc, b"", json.dumps(body).encode() + b"\n")
+
+
+UI_SRC = (
+    b"// test: ui\n"
+    b"fn a() {\n"
+    b"    let x: Unknown<T> = 0; //~ ERROR AX_NAME_UNRESOLVED\n"
+    b"    //~^ ERROR AX_NAME_UNRESOLVED\n"
+    b"}\n"
+    b"fn b() { break 'foo; } //~ ERROR AX_NAME_UNRESOLVED\n"
+)
+
+
+def test_own_expectations_rule(root):
+    """T548: a sampled file is skipped only when axiom0's own output misses/adds a `//~` expectation."""
+    ax = oracle.load_axtest(root)
+    fails = lambda res, src=UI_SRC: oracle.stage0_fails_own_expectations(res, src, ax)  # noqa: E731
+    E = "error"
+    full = ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 6))
+    assert not fails(full), "axiom0 meeting every annotation must be compared"
+    # The T428m shape: axiom0 reports only the first of the two line-3 diagnostics -> skipped.
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 6)))
+    # One expectation missing entirely / one extra diagnostic / wrong line / wrong code / wrong severity.
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3)))
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 6),
+                        (E, "AX_TYPE_MISMATCH", 6)))
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 5)))
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_DUPLICATE", 6)))
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3), ("warning", "AX_NAME_UNRESOLVED", 6)))
+    # Exit code inconsistent with the error count is also "fails its own expectations" (axtest rule).
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 6), rc=0))
+    # A clean file (no annotations) with a clean axiom0 run is compared; with a stray diagnostic it is skipped.
+    assert not fails(ui_doc(), b"// test: ui\nfn a() {}\n")
+    assert fails(ui_doc((E, "AX_NAME_UNRESOLVED", 2)), b"// test: ui\nfn a() {}\n")
+    # `//~?` matches any line.
+    assert not fails(ui_doc((E, "AX_TYPE_MISMATCH", 9)), b"fn a() {} //~? ERROR AX_TYPE_MISMATCH\n")
+    # Never skip on things that are not a definite mismatch: crash, junk, malformed annotation.
+    assert not fails((139, b"", b""))
+    assert not fails((1, b"", b"not json"))
+    assert not fails(full, b"fn a() {} //~ ERROR\n")
+    # stdout is used when stderr is empty (same precedence as canonical_json_diag).
+    assert not fails((1, full[2], b""))
+    assert fails((1, ui_doc((E, "AX_NAME_UNRESOLVED", 3))[2], b""))
+    # The skip decision depends on axiom0's output only: the same output gives the same answer
+    # regardless of what any other compiler says (the function has no axiomc input at all).
+    import inspect
+    assert list(inspect.signature(oracle.stage0_fails_own_expectations).parameters) == ["result", "source", "axtest"]
+    # Decision line + "axiom0 right, axiomc differs": the file is compared and the comparison fails.
+    line = oracle.frozen_subset_skip_line("tests/ui/resolve/ui_tests.ax", ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 6)), UI_SRC, ax)
+    assert line == "STAGE1-PARITY skipped-post-freeze: tests/ui/resolve/ui_tests.ax (axiom0 fails its own expectations)", line
+    legacy = oracle.frozen_subset_skip_line("x.ax", (1, b"", doc(CODE)), UI_SRC, ax)
+    assert legacy == "STAGE1-PARITY skipped-post-freeze: x.ax", legacy
+    assert oracle.frozen_subset_skip_line("x.ax", full, UI_SRC, ax) is None
+    axiomc_extra = ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 6),
+                          (E, "AX_TYPE_MISMATCH", 6))
+    axiomc_less = ui_doc((E, "AX_NAME_UNRESOLVED", 3), (E, "AX_NAME_UNRESOLVED", 6))
+    for diverged in (axiomc_extra, axiomc_less):
+        assert oracle.frozen_subset_skip_line("x.ax", full, UI_SRC, ax) is None  # axiomc output is not an input
+        assert oracle.canonical_json_diag(full) != oracle.canonical_json_diag(diverged)
+    # An unreadable source never skips.
+    assert oracle.frozen_subset_skip_line("x.ax", axiomc_less, None, ax) is None
+    # The reused parser is axtest's own (no second parser in the oracle).
+    src = open(os.path.join(HERE, "stage1_oracle.py"), "r", encoding="utf-8").read()
+    assert "collect_annotations(" in src and "ANNOTATION_RE" not in src and "re.compile" not in src
+
+
 def test_no_hardcoded_exclusions():
     src = open(os.path.join(HERE, "stage1_oracle.py"), "r", encoding="utf-8").read()
     assert "bug_float" not in src and "float_unsupported" not in src, "hand-maintained exclusion in the oracle"
@@ -105,7 +184,9 @@ def test_no_hardcoded_exclusions():
 def main():
     tmp = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(HERE, "_tmp_t547")
     os.makedirs(tmp, exist_ok=True)
+    root = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath(os.path.join(HERE, "..", "..", ".."))
     test_rule_edges()
+    test_own_expectations_rule(root)
     test_sample_edges(tmp)
     test_no_hardcoded_exclusions()
     print("QA-T547-POST-FREEZE-EDGES OK")

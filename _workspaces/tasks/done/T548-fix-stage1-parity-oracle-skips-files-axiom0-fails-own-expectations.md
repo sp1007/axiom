@@ -8,13 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 15
-status: todo
-attempts: 0
+status: done
+attempts: 1
 timeout_min: 300
 paths: [tests/selfhost/stage1/stage1_oracle.py]
 locks: [tests/selfhost/stage1/qa_stage1_oracle_diff_diag.py, tests/selfhost/stage1/qa_t547_post_freeze_edges.py, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-20-selfhost.md, spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md]
 covers: [REQ-TST-089]
+started: 2026-11-30 17:48:25
+finished: 2026-11-30 19:01:20
 ---
 # T548 — The stage-1 parity oracle compares only files the frozen axiom0 gets right
 
@@ -61,3 +63,5 @@ T547's filter does not see it.
 
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
+- 2026-11-30 17:48:25 started (attempt 1) T548-impl
+- 2026-11-30 19:01:20 accepted by QA -> done

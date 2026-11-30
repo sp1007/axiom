@@ -8,13 +8,15 @@ model: opus
 gate_model: sonnet
 depends: []
 priority: 30
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 timeout_min: 240
 paths: [tests/run/str_ptr_host_intrinsic]
 locks: [compiler/interp, tests/std/text/single_string_type/one_string_type_io_env.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0002-oracle-host-interface.md]
 covers: [REQ-ORC-006, REQ-STD-046]
+started: 2026-11-30 17:48:26
+agent: T428r-impl
 ---
 # T428r — `Str` pointers reach host intrinsics in the oracle
 
@@ -51,3 +53,4 @@ covers: [REQ-ORC-006, REQ-STD-046]
 
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
+- 2026-11-30 17:48:26 started (attempt 1) T428r-impl

@@ -186,6 +186,76 @@ def stage0_reports_post_freeze(result):
     return False
 
 
+_AXTEST = None
+
+
+def load_axtest(root):
+    """Import `tools/axtest.py` of `root` (T548): the `test: ui` annotation parser is reused, not copied."""
+    global _AXTEST
+    if _AXTEST is None:
+        tools = os.path.join(root, "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import axtest  # noqa: E402
+
+        _AXTEST = axtest
+    return _AXTEST
+
+
+def stage0_fails_own_expectations(result, source, axtest):
+    """True when axiom0's diagnostics provably do not satisfy the `//~` annotations of `source` (T548).
+
+    `result` is the `run_cmd` triple of `axiom0 check --json <file>`, `source` the file's bytes and
+    `axtest` the module from `load_axtest`. The annotations are read with `axtest.collect_annotations`
+    and matched like `axtest`'s `run_ui` (severity, code, line; every expectation consumed exactly once;
+    exit code 1 iff errors). Such a file lies outside what the frozen axiom0 handles correctly (a later
+    compiler fix changed the expectation), so there is no stage-0 parity to compare.
+
+    Only a definite mismatch answers True: malformed annotations or output that is not a schema-1
+    diagnostics document (a crash) return False, so they reach the comparison and fail loudly there.
+    """
+    rc, out_bytes, err_bytes = result
+    raw = err_bytes if err_bytes.strip() else out_bytes
+    doc = axtest.parse_diag_json(raw)
+    if doc is None:
+        return False
+    problems = []
+    expected = axtest.collect_annotations(source, None, problems)
+    if problems:
+        return False
+    actual = []
+    for d in doc.get("diagnostics", []):
+        if not isinstance(d, dict):
+            return False
+        prim = d.get("primary") or {}
+        actual.append((d.get("severity"), d.get("code"), prim.get("line")))
+    unmatched = list(expected)
+    for sev, code, line in actual:
+        for i, (_f, esev, ecode, eline) in enumerate(unmatched):
+            if esev == sev and ecode == code and (eline is None or eline == line):
+                del unmatched[i]
+                break
+        else:
+            return True  # unexpected diagnostic
+    if unmatched:
+        return True  # missing diagnostic
+    errors = sum(1 for a in actual if a[0] == "error")
+    return rc != (1 if errors else 0)
+
+
+def frozen_subset_skip_line(rel, result, source, axtest):
+    """The `STAGE1-PARITY skipped-post-freeze` line for a sampled file, or None to compare it.
+
+    Decided from axiom0's own result only (`result`: `run_cmd` triple of `axiom0 check --json`); the
+    axiomc output never enters, so a real axiomc/axiom0 divergence on a file axiom0 gets right fails.
+    """
+    if stage0_reports_post_freeze(result):
+        return "STAGE1-PARITY skipped-post-freeze: %s" % rel
+    if source is not None and stage0_fails_own_expectations(result, source, axtest):
+        return "STAGE1-PARITY skipped-post-freeze: %s (axiom0 fails its own expectations)" % rel
+    return None
+
+
 def collect_sample(root, patterns, per_pattern=3, accept=None, skipped=None, starved=None):
     """Pick up to `per_pattern` non-helper files per glob.
 
@@ -313,10 +383,20 @@ def main():
     stage2 = resolve_stage2(compiler_arg, root, stage0, axiomc1)
 
     # 2. Verify canonical `--json` diagnostics across UI categories + clean programs
+    axtest = load_axtest(root)
+    skip_reason = {}
+
     def in_frozen_subset(rel):
-        return not stage0_reports_post_freeze(
-            run_cmd([stage0, "check", "--json", "--std-root", std, rel], root)
-        )
+        result = run_cmd([stage0, "check", "--json", "--std-root", std, rel], root)
+        try:
+            with open(os.path.join(root, rel), "rb") as f:
+                source = f.read()
+        except OSError:
+            source = None
+        reason = frozen_subset_skip_line(rel, result, source, axtest)
+        if reason is not None:
+            skip_reason[rel] = reason
+        return reason is None
 
     skipped_post_freeze = []
     starved_patterns = []
@@ -329,7 +409,7 @@ def main():
         starved=starved_patterns,
     )
     for rel in skipped_post_freeze:
-        print("STAGE1-PARITY skipped-post-freeze: %s" % rel, flush=True)
+        print(skip_reason[rel], flush=True)
     if starved_patterns:
         return fail_step(
             "step2:check-json",
