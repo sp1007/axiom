@@ -57,3 +57,34 @@ not overlap an address-observable local with another field in any state where th
 ## Sources
 SPEC-33 AXS-ASY-005, AXS-ASY-041, AXS-ASY-043; SPEC-35 AXS-AIO-012; `0135 §47–50`; `tasks/0619 §30, §36–37`;
 `_workspaces/reports/T428-report.md` F1; `_workspaces/reports/T428-qa.md`.
+
+## Addendum A (2026-11-30, T428h) — drop flags of `async fn` locals kept across `.await`
+
+Tóm tắt: cờ drop của biến cục bộ sống qua `.await` mà không chắc chắn đã khởi tạo (hoặc bị move một phần) được lưu
+trong trạng thái của future, ngay sau các trường sub-future; biến khác vẫn dùng cờ trong khung `poll`. Ghi lại thiết kế
+đã được T428h hiện thực và QA chấp nhận (`_workspaces/reports/T428h-report.md`, `T428h-qa.md`). Revisit: không.
+
+Decision (Type B, records the accepted T428h implementation; normative for `compiler/mir/async_lower.ax` and
+`compiler/mir/drop.ax`):
+1. **Which locals keep state flags.** A live-across-`.await` local whose type needs drop keeps its drop flags in the
+   state machine when it is not *definitely* initialized at some suspension point where it is live
+   (`async_local_must_init_at`, the AND-meet counterpart of `async_local_maybe_init_at`), or when it is partially moved
+   anywhere in the body (per-leaf flags, SPEC-12 AXS-DROP-003). Every other local keeps poll-frame flags re-armed by
+   the restore; the layout of an `async fn` that never moves a live local before an `.await` is unchanged.
+2. **Layout.** The flag fields are appended after the sub-future fields (existing field indices unchanged): the
+   whole-local flag (`bool`), then, for a partially moved local, its init flag and one `u8` flag per leaf in the drop
+   elaborator's leaf order. `inspect --emit=async-layout` shows them.
+3. **Lowering → elaboration contract.** Lowering emits one marker per such local in the dispatch block:
+   `StorageLive(slot)` whose place is `(*_1).value_field.flag_field.leaf_count` (4 projections; the in-place markers of
+   this ADR have 2). `mir_drop_elaborate` removes the markers first; the slot's save/restore moves then no longer
+   clear/arm its flags; the flags are initialized to `false` once at the start of the state-0 block; after expansion
+   `drop_coalesce_inplace` rewrites every use of those flag locals to the state field (bb0 prolog excepted). A marker
+   that does not match the elaborator's flags falls back to poll-frame flags (defensive; unreachable by construction —
+   if it ever fires the cancellation glue would read unwritten flag fields, so a future change that can reach it must
+   turn the fallback into an ICE).
+4. **Cancellation glue** (`drop_expand_coroutine`): each per-state field array carries, after its field list,
+   `(first flag field, leaf count)` per live local. A whole-flag local is dropped under `switchInt((*self).flag)`; a
+   partially moved local under its init flag, expanded to its leaves (struct/tuple fields in declaration order, enums
+   via a discriminant switch), each leaf under its own state flag. The awaited operand of a `Suspend` terminator counts
+   as moved (`x.f.await` moves `x.f`).
+5. SPEC-33 AXS-ASY-041/044 read together with this addendum; tests: `tests/run/async/drop_flags_across_await/`.

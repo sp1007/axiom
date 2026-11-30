@@ -302,6 +302,12 @@ impl Executor {
      5. If no work is found across all workers, transitions to parked state via `host.futex_wait` on its worker park word (`tasks/0836 §23–24`).
 3. **Scheduling order is not memory ordering (`REQ-CONC-148`, `tasks/0620 §45 ATASK-28`)**:
    - Work-stealing deque push/pop/steal operations use `Release`/`Acquire` atomic orderings so task state transfers safely across workers, but application logic MUST NOT rely on scheduler poll order for inter-task memory visibility without explicit synchronization (`Atomic`, `AsyncMutex`, channels, or task `.await` completion, `REQ-CONC-148`).
+4. **Reactor fairness and no starvation (`T428e`, decided 2026-11-30, `_workspaces/reports/T428e-report.md`)**: neither I/O completions nor reactor-woken tasks may be starved by tasks that keep re-queueing themselves. Normatively, for both `LocalExecutor` and the multi-worker `Executor` (including the `block_on` caller):
+   - A thread that has polled `REACTOR_TURN_INTERVAL` (`32`) tasks in a row without turning the reactor performs a non-blocking reactor turn (`turn(Some(0))`, only when the reactor `has_pending_work()`) before polling the next task.
+   - At most one thread of an executor waits in a *blocking* reactor turn at a time (turn ownership flag in `ExecutorInner`); the other idle workers park as in item 2 step 5.
+   - On the fairness tick of item 2 step 1 (every `61` polls) a worker takes the global injection queue first and, when that is empty, the **oldest** task of its own deque (FIFO end), so a self-re-queueing LIFO task cannot hide older local tasks.
+   - `Executor.block_on` (whose own waker may be completed by a worker, not by the reactor) caps each blocking reactor wait at `REACTOR_IDLE_WAIT_NS` (1 ms) and then re-polls.
+   - Reactor counters read across threads (`in_flight_count`, `zombie_count`, `reclaimed_zombie_count`) are read under the reactor lock; a completion that arrives before its operation is registered is kept in the reactor's orphan-event table and claimed at registration, never dropped.
 
 **AXS-EXEC-013** (Blocking isolation & `spawn_blocking`; `T421`, `tasks/0620 §13–14 ATASK-17..18`, `tasks/0835 §607.37–39`, `tasks/0836 §G7`).
 1. **Non-blocking `poll()` contract (`ATASK-17`)**: Tasks running on `LocalExecutor` or the CPU work-stealing `Executor` MUST NOT invoke synchronous OS-blocking operations inside `Future.poll` (`SPEC-33 AXS-ASY-027`).
