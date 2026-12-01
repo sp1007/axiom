@@ -114,6 +114,8 @@ pub struct TimerWheel {
     pub len: usize,
     pub cap: usize,
     pub active: usize,
+    // Mirror of `active`, stored under the wheel lock whenever it changes (lock-free read for `Reactor.has_pending_work`).
+    pub active_hint: Atomic<usize>,
     pub next_id: u64,
 }
 
@@ -180,6 +182,12 @@ fn tw_unlock(tw: mut_view<TimerWheel>) {
     tw.lock.store(0u32, Ordering.Release);
 }
 
+// Copy `active` into its lock-free mirror; called with the wheel lock held after every change of `active`.
+fn tw_publish_active(tw: view<TimerWheel>) {
+    let n = tw.active;
+    tw.active_hint.store(n, Ordering.Release);
+}
+
 fn tw_lock_shared(tw: view<TimerWheel>) {
     while tw.lock.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val != 0u32 {
         unsafe { thread_yield(); }
@@ -218,6 +226,7 @@ impl TimerWheel {
             len: 0,
             cap: 0,
             active: 0,
+            active_hint: Atomic.new(0usize),
             next_id: 1u64,
         }
     }
@@ -272,6 +281,7 @@ impl TimerWheel {
             (*slot).cancelled = false;
             self.len = idx + 1;
             self.active = self.active + 1;
+            tw_publish_active(view(*self));
             tw_sift_up(self.entries, idx);
         }
         tw_unlock(mut_view(*self));
@@ -299,6 +309,7 @@ impl TimerWheel {
                     }
                     if self.active > 0 {
                         self.active = self.active - 1;
+                        tw_publish_active(view(*self));
                     }
                 }
                 break;
@@ -375,6 +386,7 @@ impl TimerWheel {
                 if !cancelled {
                     if self.active > 0 {
                         self.active = self.active - 1;
+                        tw_publish_active(view(*self));
                     }
                     batch_data[batch_len] = wd;
                     batch_vt[batch_len] = wv;
@@ -416,6 +428,7 @@ impl TimerWheel {
         self.len = 0;
         self.cap = 0;
         self.active = 0;
+        tw_publish_active(view(*self));
         tw_unlock(mut_view(*self));
     }
 }
@@ -432,6 +445,8 @@ struct TwThreadSlot {
 }
 
 static mut TW_CTX_LOCK: Atomic<u32> = Atomic.new(0u32);
+// Number of occupied slots of `TW_CTX_SLOTS` (guarded by `TW_CTX_LOCK`, like the slots).
+static mut TW_CTX_USED: usize = 0;
 static mut TW_CTX_SLOTS: [32]TwThreadSlot = [TwThreadSlot { tid: 0u64, wheel: 0 as *mut TimerWheel }; 32];
 
 fn tw_ctx_lock() {
@@ -450,15 +465,24 @@ pub fn timer_wheel_enter(tw: *mut TimerWheel) -> *mut TimerWheel {
     let mut prev: *mut TimerWheel = 0 as *mut TimerWheel;
     let mut found_idx: usize = MAX_TW_THREADS;
     let mut free_idx: usize = MAX_TW_THREADS;
+    // Every occupied slot lies below the scan end: the scan stops once `TW_CTX_USED` occupied slots were seen and the first
+    // free slot is known, instead of always reading all `MAX_TW_THREADS` slots (an executor tick enters and leaves the
+    // wheel once per poll, T449c). The slot chosen is the same as for a full scan.
+    let used = unsafe { TW_CTX_USED };
+    let mut seen: usize = 0;
     let mut i: usize = 0;
-    while i < MAX_TW_THREADS {
+    while i < MAX_TW_THREADS && (seen < used || free_idx == MAX_TW_THREADS) {
         let stid = unsafe { TW_CTX_SLOTS[i].tid };
         if stid == me {
             found_idx = i;
             break;
         }
-        if stid == 0u64 && free_idx == MAX_TW_THREADS {
-            free_idx = i;
+        if stid == 0u64 {
+            if free_idx == MAX_TW_THREADS {
+                free_idx = i;
+            }
+        } else {
+            seen = seen + 1;
         }
         i = i + 1;
     }
@@ -469,6 +493,7 @@ pub fn timer_wheel_enter(tw: *mut TimerWheel) -> *mut TimerWheel {
         unsafe {
             TW_CTX_SLOTS[free_idx].tid = me;
             TW_CTX_SLOTS[free_idx].wheel = tw;
+            TW_CTX_USED = TW_CTX_USED + 1;
         }
     }
     tw_ctx_unlock();
@@ -485,6 +510,7 @@ pub fn timer_wheel_leave(prev: *mut TimerWheel) {
                 unsafe {
                     TW_CTX_SLOTS[i].tid = 0u64;
                     TW_CTX_SLOTS[i].wheel = 0 as *mut TimerWheel;
+                    TW_CTX_USED = TW_CTX_USED - 1;
                 }
             } else {
                 unsafe { TW_CTX_SLOTS[i].wheel = prev; }

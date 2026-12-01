@@ -79,6 +79,9 @@ pub struct Reactor {
     pub slot_cap: usize,
     pub timers: TimerWheel,
     pub in_flight_count: usize,
+    // Mirror of `in_flight_count`, stored under `Reactor.lock` whenever the count changes, so the per-tick
+    // `has_pending_work` check of an executor reads it without taking the lock (T449c).
+    pub in_flight_hint: Atomic<usize>,
     pub zombie_count: usize,
     pub reclaimed_zombie_count: usize,
     pub is_closed: bool,
@@ -97,6 +100,12 @@ fn reactor_lock(r: view<Reactor>) {
     while r.lock.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val != 0u32 {
         unsafe { thread_yield(); }
     }
+}
+
+// Copy `in_flight_count` into its lock-free mirror; called with `Reactor.lock` held after every change of the count.
+fn reactor_publish_in_flight(r: view<Reactor>) {
+    let n = r.in_flight_count;
+    r.in_flight_hint.store(n, Ordering.Release);
 }
 
 fn reactor_unlock(r: view<Reactor>) {
@@ -181,6 +190,7 @@ impl Reactor {
             slot_cap: 0,
             timers: TimerWheel.new(),
             in_flight_count: 0,
+            in_flight_hint: Atomic.new(0usize),
             zombie_count: 0,
             reclaimed_zombie_count: 0,
             is_closed: false,
@@ -198,13 +208,12 @@ impl Reactor {
     // every cross-thread read goes through `Reactor.lock` (counters) or the wheel's own lock (its `active` count);
     // there is no unsynchronised read (SPEC-30 data-race freedom, T428e F4).
     pub fn has_pending_work(self: view<Reactor>) -> bool {
-        if self.in_flight_count() > 0 {
+        // Lock-free: both counts are mirrored into atomics by the code that changes them under the respective lock
+        // (an executor asks this on every idle iteration and every reactor-fairness check, T449c).
+        if self.in_flight_hint.load(Ordering.Acquire) > 0 {
             return true;
         }
-        timer_wheel_lock(view(self.timers));
-        let active = self.timers.active;
-        timer_wheel_unlock(view(self.timers));
-        active > 0
+        self.timers.active_hint.load(Ordering.Acquire) > 0
     }
 
     pub fn in_flight_count(self: view<Reactor>) -> usize {
@@ -351,6 +360,7 @@ impl Reactor {
             // The completion was already taken from the OS queue by another thread's `turn`.
         } else {
             self.in_flight_count = self.in_flight_count + 1;
+            reactor_publish_in_flight(view(*self));
         }
         reactor_unlock(view(*self));
         IoOpId { raw: op_id }
@@ -522,6 +532,7 @@ impl Reactor {
                             }
                             if self.in_flight_count > 0 {
                                 self.in_flight_count = self.in_flight_count - 1;
+                                reactor_publish_in_flight(view(*self));
                             }
                             let wd = unsafe { (*s).waker_data as usize };
                             let wv = unsafe { (*s).waker_vtable as usize };
@@ -551,6 +562,7 @@ impl Reactor {
                             }
                             if self.in_flight_count > 0 {
                                 self.in_flight_count = self.in_flight_count - 1;
+                                reactor_publish_in_flight(view(*self));
                             }
                             if self.zombie_count > 0 {
                                 self.zombie_count = self.zombie_count - 1;

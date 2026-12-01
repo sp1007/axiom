@@ -47,8 +47,8 @@ GROUP_SOURCES = ASYNC_CORE + [
 
 # name -> (expected stdout, std sources, timeout seconds)
 TESTS = {
-    "join_waker_race": ("OK join_waker_race 1000 lost 0\\n", ASYNC_CORE, 420),
-    "cancel_self_waking": ("OK cancel_self_waking 500 1000 clobbered 0\\n", ASYNC_CORE, 420),
+    "join_waker_race": ("OK join_waker_race 1000 lost 0\\n", ASYNC_CORE, 120),
+    "cancel_self_waking": ("OK cancel_self_waking 500 1000 clobbered 0\\n", ASYNC_CORE, 240),
     "user_waker_vtable": ("OK user_waker_vtable 41 4 1 2 4\\n", ASYNC_CORE, 60),
     "detached_output_drop": ("OK detached_output_drop 300 0\\n", GROUP_SOURCES, 120),
 }

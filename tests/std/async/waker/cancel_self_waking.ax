@@ -1,6 +1,6 @@
 // test: run
 // modes: interp native
-// timeout: 420
+// timeout: 240
 // stdout: OK cancel_self_waking 500 1000 clobbered 0\n
 
 module std.sync.atomic
@@ -832,7 +832,9 @@ fn handle_join_blocking<T>(raw: *mut TaskHeader) -> TaskResult<T> {
     if (raw as usize) == 0 {
         return TaskResult.Cancelled;
     }
-    while task_state(raw) < TASK_COMPLETED {
+    // The state word is read in place (`task_state` inlined): this loop is the whole cost of a waiting thread under the
+    // MIR interpreter's round-robin scheduler (T449c).
+    while unsafe { (*raw).state.load(Ordering.Acquire) & TASK_STATE_MASK } < TASK_COMPLETED {
         unsafe {
             thread_yield();
         }
@@ -2104,6 +2106,8 @@ pub struct TimerWheel {
     pub len: usize,
     pub cap: usize,
     pub active: usize,
+    // Mirror of `active`, stored under the wheel lock whenever it changes (lock-free read for `Reactor.has_pending_work`).
+    pub active_hint: Atomic<usize>,
     pub next_id: u64,
 }
 
@@ -2170,6 +2174,12 @@ fn tw_unlock(tw: mut_view<TimerWheel>) {
     tw.lock.store(0u32, Ordering.Release);
 }
 
+// Copy `active` into its lock-free mirror; called with the wheel lock held after every change of `active`.
+fn tw_publish_active(tw: view<TimerWheel>) {
+    let n = tw.active;
+    tw.active_hint.store(n, Ordering.Release);
+}
+
 fn tw_lock_shared(tw: view<TimerWheel>) {
     while tw.lock.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val != 0u32 {
         unsafe { thread_yield(); }
@@ -2208,6 +2218,7 @@ impl TimerWheel {
             len: 0,
             cap: 0,
             active: 0,
+            active_hint: Atomic.new(0usize),
             next_id: 1u64,
         }
     }
@@ -2262,6 +2273,7 @@ impl TimerWheel {
             (*slot).cancelled = false;
             self.len = idx + 1;
             self.active = self.active + 1;
+            tw_publish_active(view(*self));
             tw_sift_up(self.entries, idx);
         }
         tw_unlock(mut_view(*self));
@@ -2289,6 +2301,7 @@ impl TimerWheel {
                     }
                     if self.active > 0 {
                         self.active = self.active - 1;
+                        tw_publish_active(view(*self));
                     }
                 }
                 break;
@@ -2365,6 +2378,7 @@ impl TimerWheel {
                 if !cancelled {
                     if self.active > 0 {
                         self.active = self.active - 1;
+                        tw_publish_active(view(*self));
                     }
                     batch_data[batch_len] = wd;
                     batch_vt[batch_len] = wv;
@@ -2406,6 +2420,7 @@ impl TimerWheel {
         self.len = 0;
         self.cap = 0;
         self.active = 0;
+        tw_publish_active(view(*self));
         tw_unlock(mut_view(*self));
     }
 }
@@ -2422,6 +2437,8 @@ struct TwThreadSlot {
 }
 
 static mut TW_CTX_LOCK: Atomic<u32> = Atomic.new(0u32);
+// Number of occupied slots of `TW_CTX_SLOTS` (guarded by `TW_CTX_LOCK`, like the slots).
+static mut TW_CTX_USED: usize = 0;
 static mut TW_CTX_SLOTS: [32]TwThreadSlot = [TwThreadSlot { tid: 0u64, wheel: 0 as *mut TimerWheel }; 32];
 
 fn tw_ctx_lock() {
@@ -2440,15 +2457,24 @@ pub fn timer_wheel_enter(tw: *mut TimerWheel) -> *mut TimerWheel {
     let mut prev: *mut TimerWheel = 0 as *mut TimerWheel;
     let mut found_idx: usize = MAX_TW_THREADS;
     let mut free_idx: usize = MAX_TW_THREADS;
+    // Every occupied slot lies below the scan end: the scan stops once `TW_CTX_USED` occupied slots were seen and the first
+    // free slot is known, instead of always reading all `MAX_TW_THREADS` slots (an executor tick enters and leaves the
+    // wheel once per poll, T449c). The slot chosen is the same as for a full scan.
+    let used = unsafe { TW_CTX_USED };
+    let mut seen: usize = 0;
     let mut i: usize = 0;
-    while i < MAX_TW_THREADS {
+    while i < MAX_TW_THREADS && (seen < used || free_idx == MAX_TW_THREADS) {
         let stid = unsafe { TW_CTX_SLOTS[i].tid };
         if stid == me {
             found_idx = i;
             break;
         }
-        if stid == 0u64 && free_idx == MAX_TW_THREADS {
-            free_idx = i;
+        if stid == 0u64 {
+            if free_idx == MAX_TW_THREADS {
+                free_idx = i;
+            }
+        } else {
+            seen = seen + 1;
         }
         i = i + 1;
     }
@@ -2459,6 +2485,7 @@ pub fn timer_wheel_enter(tw: *mut TimerWheel) -> *mut TimerWheel {
         unsafe {
             TW_CTX_SLOTS[free_idx].tid = me;
             TW_CTX_SLOTS[free_idx].wheel = tw;
+            TW_CTX_USED = TW_CTX_USED + 1;
         }
     }
     tw_ctx_unlock();
@@ -2475,6 +2502,7 @@ pub fn timer_wheel_leave(prev: *mut TimerWheel) {
                 unsafe {
                     TW_CTX_SLOTS[i].tid = 0u64;
                     TW_CTX_SLOTS[i].wheel = 0 as *mut TimerWheel;
+                    TW_CTX_USED = TW_CTX_USED - 1;
                 }
             } else {
                 unsafe { TW_CTX_SLOTS[i].wheel = prev; }
@@ -2789,6 +2817,9 @@ pub struct Reactor {
     pub slot_cap: usize,
     pub timers: TimerWheel,
     pub in_flight_count: usize,
+    // Mirror of `in_flight_count`, stored under `Reactor.lock` whenever the count changes, so the per-tick
+    // `has_pending_work` check of an executor reads it without taking the lock (T449c).
+    pub in_flight_hint: Atomic<usize>,
     pub zombie_count: usize,
     pub reclaimed_zombie_count: usize,
     pub is_closed: bool,
@@ -2807,6 +2838,12 @@ fn reactor_lock(r: view<Reactor>) {
     while r.lock.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).val != 0u32 {
         unsafe { thread_yield(); }
     }
+}
+
+// Copy `in_flight_count` into its lock-free mirror; called with `Reactor.lock` held after every change of the count.
+fn reactor_publish_in_flight(r: view<Reactor>) {
+    let n = r.in_flight_count;
+    r.in_flight_hint.store(n, Ordering.Release);
 }
 
 fn reactor_unlock(r: view<Reactor>) {
@@ -2891,6 +2928,7 @@ impl Reactor {
             slot_cap: 0,
             timers: TimerWheel.new(),
             in_flight_count: 0,
+            in_flight_hint: Atomic.new(0usize),
             zombie_count: 0,
             reclaimed_zombie_count: 0,
             is_closed: false,
@@ -2908,13 +2946,12 @@ impl Reactor {
     // every cross-thread read goes through `Reactor.lock` (counters) or the wheel's own lock (its `active` count);
     // there is no unsynchronised read (SPEC-30 data-race freedom, T428e F4).
     pub fn has_pending_work(self: view<Reactor>) -> bool {
-        if self.in_flight_count() > 0 {
+        // Lock-free: both counts are mirrored into atomics by the code that changes them under the respective lock
+        // (an executor asks this on every idle iteration and every reactor-fairness check, T449c).
+        if self.in_flight_hint.load(Ordering.Acquire) > 0 {
             return true;
         }
-        timer_wheel_lock(view(self.timers));
-        let active = self.timers.active;
-        timer_wheel_unlock(view(self.timers));
-        active > 0
+        self.timers.active_hint.load(Ordering.Acquire) > 0
     }
 
     pub fn in_flight_count(self: view<Reactor>) -> usize {
@@ -3061,6 +3098,7 @@ impl Reactor {
             // The completion was already taken from the OS queue by another thread's `turn`.
         } else {
             self.in_flight_count = self.in_flight_count + 1;
+            reactor_publish_in_flight(view(*self));
         }
         reactor_unlock(view(*self));
         IoOpId { raw: op_id }
@@ -3232,6 +3270,7 @@ impl Reactor {
                             }
                             if self.in_flight_count > 0 {
                                 self.in_flight_count = self.in_flight_count - 1;
+                                reactor_publish_in_flight(view(*self));
                             }
                             let wd = unsafe { (*s).waker_data as usize };
                             let wv = unsafe { (*s).waker_vtable as usize };
@@ -3261,6 +3300,7 @@ impl Reactor {
                             }
                             if self.in_flight_count > 0 {
                                 self.in_flight_count = self.in_flight_count - 1;
+                                reactor_publish_in_flight(view(*self));
                             }
                             if self.zombie_count > 0 {
                                 self.zombie_count = self.zombie_count - 1;
@@ -3854,6 +3894,12 @@ fn executor_global_enqueue(inner: *mut ExecutorInner, task: *mut TaskHeader) {
 }
 
 fn executor_global_dequeue(inner: *mut ExecutorInner) -> *mut TaskHeader {
+    // An idle worker asks every iteration: when the count (changed under the lock by every enqueue and dequeue) is zero
+    // there is nothing to take, so skip the lock round trip. A task enqueued right after this read is found by the
+    // next iteration (workers and `block_on` re-poll; the enqueue also wakes the park word).
+    if unsafe { (*inner).global_count.load(Ordering.Acquire) } == 0usize {
+        return 0 as *mut TaskHeader;
+    }
     spin_lock(inner);
     let h = unsafe { (*inner).global_head };
     if (h as usize) != 0 {
@@ -4022,6 +4068,16 @@ fn worker_thread_main(ctx: *mut u8) -> i64 {
     // Consecutive task polls since this worker last turned the reactor (fairness rule, REACTOR_TURN_INTERVAL).
     let mut polls_since_turn: usize = 0usize;
 
+    // The worker's timer-wheel context (`current_timer_wheel`) is the executor's reactor wheel for the whole life of the
+    // thread: it was entered and left around every single poll before, a lock round trip and a slot scan twice per tick.
+    // Nothing but a task poll reads it, so the observable context inside a poll is the same.
+    let tw_reactor = unsafe { (*inner).reactor };
+    let tw_prev = if (tw_reactor as usize) != 0 {
+        timer_wheel_enter(unsafe { address_of_mut((*tw_reactor).timers) })
+    } else {
+        0 as *mut TimerWheel
+    };
+
     loop {
         let is_shutdown: bool = unsafe { (*inner).shutdown.load(Ordering.Acquire) };
         if is_shutdown {
@@ -4084,17 +4140,9 @@ fn worker_thread_main(ctx: *mut u8) -> i64 {
                 polls_since_turn = 0usize;
                 reactor_fairness_turn(r);
             }
-            let prev_tw = if (r as usize) != 0 {
-                timer_wheel_enter(unsafe { address_of_mut((*r).timers) })
-            } else {
-                0 as *mut TimerWheel
-            };
             let task_w = make_task_waker(task);
             let mut cx = Context { waker_val: task_w };
             let st: u32 = unsafe { ((*task).poll_fn)(task as *mut u8, address_of_mut<Context>(cx) as *mut u8) };
-            if (r as usize) != 0 {
-                timer_wheel_leave(prev_tw);
-            }
             if st >= TASK_COMPLETED {
                 unsafe {
                     (*inner).active_tasks.fetch_sub(1usize, Ordering.Release);
@@ -4120,6 +4168,9 @@ fn worker_thread_main(ctx: *mut u8) -> i64 {
                 }
             }
         }
+    }
+    if (tw_reactor as usize) != 0 {
+        timer_wheel_leave(tw_prev);
     }
     0i64
 }
