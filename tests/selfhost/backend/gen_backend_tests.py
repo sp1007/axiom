@@ -183,7 +183,10 @@ AX_CORPUS_HEAVY = [
     ("tests/run/native_aggr/005-empty-struct.ax", False),
     ("tests/run/native_const/identical_tables.ax", True),
     ("tests/run/native_const/qa_table_str_empty_and_multitables.ax", True),
-    ("tests/run/native_enum/01-simple.ax", False),
+    # tests/run/native_enum/01-simple.ax: excluded since T428w. Its matches have a diverging first arm
+    # (`Status.Ok => { return 3; }`); frozen axiom0 (typeck.c, first-arm join) types such a match `never`,
+    # the self-hosted typeck types it by its non-diverging arms (SPEC-03), so the axiom0 LIR golden
+    # (match result slot type#3 vs type#2) diverges by design.
     ("tests/run/native_enum/02-payload.ax", False),
     ("tests/run/native_enum/03-nested.ax", False),
     ("tests/run/native_enum/04-large-payload.ax", False),
@@ -315,6 +318,15 @@ def gen_unit_member(axiom0, merged_path):
     return orig_name, hdrs, main_mod
 
 
+def cached_by_name(cached_blobs, stride):
+    """Maps each case path (blob 0 of every `stride` group) of a cached member to its group of blobs, so that
+    removing a corpus entry (T428w) does not shift the goldens of the entries after it."""
+    out = {}
+    for i in range(0, len(cached_blobs) - stride + 1, stride):
+        out[cached_blobs[i].decode("utf-8")] = cached_blobs[i:i + stride]
+    return out
+
+
 def gen_lir_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only, merged_path):
     orig_name = "qa_backend_diff_lir_%s.ax" % suffix
     fallback_path = os.path.join(HERE, orig_name)
@@ -323,6 +335,7 @@ def gen_lir_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only,
         cached_blobs = bc.extract_blobs_from_member(
             merged_path, orig_name, "LIR_DATA", "LIR_OFFS", fallback_path=fallback_path
         )
+        cached = cached_by_name(cached_blobs, 3)
     blobs = []
     prelude_flags = []
     for idx, (rel_ax, needs_prelude) in enumerate(ax_items):
@@ -330,7 +343,7 @@ def gen_lir_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only,
         if axiom0:
             exp_lir = run_inspect(axiom0, "lir", rel_ax)
         else:
-            exp_lir = cached_blobs[idx * 3 + 2]
+            exp_lir = cached[rel_ax][2]
         blobs.extend([rel_ax.encode("utf-8"), src_bytes, exp_lir])
         prelude_flags.append(1 if needs_prelude else 0)
 
@@ -338,7 +351,7 @@ def gen_lir_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only,
     for midx, rel_mir in enumerate(mir_files):
         mir_bytes = read_bytes(os.path.join(ROOT, *rel_mir.split("/"))).replace(b"\r\n", b"\n")
         mir_bytes = mir_bytes.replace(b"_0 = (*_1);", b"_0 = copy (*_1);")
-        exp_lir = run_inspect(axiom0, "lir", rel_mir) if axiom0 else cached_blobs[base_mir + midx * 3 + 2]
+        exp_lir = run_inspect(axiom0, "lir", rel_mir) if axiom0 else cached[rel_mir][2]
         blobs.extend([rel_mir.encode("utf-8"), mir_bytes, exp_lir])
 
     packed, offsets = pack_blobs(blobs)
@@ -372,6 +385,7 @@ def gen_mimc_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only
         cached_blobs = bc.extract_blobs_from_member(
             merged_path, orig_name, "MIMC_DATA", "MIMC_OFFS", fallback_path=fallback_path
         )
+        cached = cached_by_name(cached_blobs, 4)
     blobs = []
     prelude_flags = []
     for idx, (rel_ax, needs_prelude) in enumerate(ax_items):
@@ -380,8 +394,8 @@ def gen_mimc_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only
             exp_mi = run_inspect(axiom0, "mi", rel_ax)
             exp_mc = run_inspect(axiom0, "mc", rel_ax)
         else:
-            exp_mi = cached_blobs[idx * 4 + 2]
-            exp_mc = cached_blobs[idx * 4 + 3]
+            exp_mi = cached[rel_ax][2]
+            exp_mc = cached[rel_ax][3]
         blobs.extend([rel_ax.encode("utf-8"), src_bytes, exp_mi, exp_mc])
         prelude_flags.append(1 if needs_prelude else 0)
 
@@ -393,8 +407,8 @@ def gen_mimc_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only
             exp_mi = run_inspect(axiom0, "mi", rel_mir)
             exp_mc = run_inspect(axiom0, "mc", rel_mir)
         else:
-            exp_mi = cached_blobs[base_mir + midx * 4 + 2]
-            exp_mc = cached_blobs[base_mir + midx * 4 + 3]
+            exp_mi = cached[rel_mir][2]
+            exp_mc = cached[rel_mir][3]
         blobs.extend([rel_mir.encode("utf-8"), mir_bytes, exp_mi, exp_mc])
 
     packed, offsets = pack_blobs(blobs)

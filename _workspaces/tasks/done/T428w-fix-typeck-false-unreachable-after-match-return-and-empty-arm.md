@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T461b]
 priority: 45
-status: todo
-attempts: 0
-paths: [tests/ui/typeck/unreachable_after_match, tests/run/unreachable_after_match]
+status: done
+attempts: 1
+paths: [tests/ui/typeck/unreachable_after_match, tests/run/unreachable_after_match, tests/run/parity/diag/unreachable_stmt.ax, tests/run/parity/diag/unreachable_stmt.test, tests/selfhost/backend/gen_backend_tests.py]
 locks: [compiler/types/typeck.ax]
 spec: [spec/SPEC-03-core-semantics.md]
 covers: [REQ-PAT-072, REQ-TYP-089]
+started: 2026-12-01 09:59:40
+finished: 2026-12-01 14:43:16
 ---
 # T428w — Divergence of a `match` needs every arm to diverge
 
@@ -42,3 +44,7 @@ empty `{}` arm has type `()`, so the code after it is reachable.
 
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
+- 2026-12-01 09:59:40 started (attempt 1) 
+- 2026-12-01 10:04:12 orchestrator: paths += tests/run/parity/diag/unreachable_stmt.{ax,test} (parity test encoded the false positive; arm changed to a diverging one, expected stderr unchanged)
+- 2026-12-01 13:04:51 orchestrator: paths += tests/selfhost/backend/gen_backend_tests.py (QA F1: axiom0 LIR golden of native_enum/01-simple.ax encodes frozen first-arm join)
+- 2026-12-01 14:43:16 accepted by QA -> done
