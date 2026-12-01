@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T428a]
 priority: 75
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 timeout_min: 240
 paths: [tests/perf/p11_executor_interp_tick]
 locks: [std/async/executor.ax, std/async/reactor.ax, std/async/timer.ax, std/async/task.ax, tests/std/async/waker]
 spec: [spec/SPEC-34-executors-fibers.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ASY-060]
+started: 2026-12-01 14:43:41
 ---
 # T449c — Make an executor tick cheap when there is no I/O or timer work
 
@@ -46,3 +47,4 @@ async tests (REQ-ASY-060), so its per-tick cost multiplies across the whole asyn
 
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428a.md`, triage of T449a-qa.md F3)
+- 2026-12-01 14:43:41 started (attempt 1) 
