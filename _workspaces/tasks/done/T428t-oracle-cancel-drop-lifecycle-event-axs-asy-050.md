@@ -8,7 +8,7 @@ model: opus
 gate_model: sonnet
 depends: []
 priority: 40
-status: doing
+status: done
 attempts: 1
 timeout_min: 240
 paths: [tests/run/async/oracle_cancel_drop]
@@ -16,6 +16,7 @@ locks: [compiler/interp]
 spec: [spec/SPEC-33-async.md, spec/decisions/ADR-0050-async-address-observable-locals-in-place.md]
 covers: [REQ-ASY-059, REQ-ASY-060]
 started: 2026-12-01 05:42:53
+finished: 2026-12-01 09:59:22
 ---
 # T428t — `CANCEL_DROP` is a real oracle event
 
@@ -54,3 +55,4 @@ old `0xFFFFFFFE`-store heuristic (removed by T428k) only fired on `STATE_PANICKE
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
 - 2026-12-01 05:42:53 started (attempt 1) 
+- 2026-12-01 09:59:22 accepted by QA -> done

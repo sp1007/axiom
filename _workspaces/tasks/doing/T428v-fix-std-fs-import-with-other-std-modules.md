@@ -8,12 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 45
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/modules/std_fs_import]
 locks: [compiler/resolve, std/fs/fs.ax]
 spec: [spec/SPEC-02-grammar.md, spec/decisions/ADR-0006-bootstrap-forms-manifest-std-root.md]
 covers: [REQ-MOD-003, REQ-MOD-064]
+started: 2026-12-01 09:36:59
 ---
 # T428v — std.fs is importable next to any other std module
 
@@ -42,3 +43,4 @@ both imports and defines `read`/`write`. The architect's check at HEAD e49ab731 
 
 ## Log
 - 2026-11-30 created by architect (`_workspaces/reports/triage-2026-11-30-followups.md`)
+- 2026-12-01 09:36:59 started (attempt 1) 

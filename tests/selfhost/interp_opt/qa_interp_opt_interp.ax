@@ -101540,6 +101540,10 @@ pub struct InterpAsyncFut {
     pub is_cancelled: bool,
     pub last_suspended_sp: u32,
     pub has_last_suspended_sp: bool,
+    // T428t: the coroutine `TypeId` (after monomorphization) of the state machine, set on POLL. CANCEL_DROP finds the
+    // instance by `(self_addr, coro_ty)`: the poll key name is the monomorphised poll body name (`wrap_I1E`) while the
+    // drop glue only knows the coroutine type (whose `def` is the generic item `wrap`). 0 = not known yet.
+    pub coro_ty: u32,
 }
 
 pub struct InterpOracleState {
@@ -106621,6 +106625,7 @@ pub fn oracle_find_or_create_fut(
         (*slot).is_cancelled = false;
         (*slot).last_suspended_sp = 0u32;
         (*slot).has_last_suspended_sp = false;
+        (*slot).coro_ty = 0u32;
     }
     slot
 }
@@ -106634,9 +106639,15 @@ pub fn oracle_record_async_poll(
     ctx: mut_view<InterpCtx>,
     self_addr: usize,
     name: StrView,
-    state_tag: u32
+    state_tag: u32,
+    coro_ty: u32
 ) -> u64 {
     let fut = oracle_find_or_create_fut(mut_view(*ctx), self_addr, name);
+    if coro_ty != 0u32 {
+        unsafe {
+            (*fut).coro_ty = coro_ty;
+        }
+    }
     let mut fid = unsafe { (*fut).fut_id };
     let is_comp = unsafe { (*fut).is_completed };
     let is_canc = unsafe { (*fut).is_cancelled };
@@ -106700,6 +106711,77 @@ pub fn oracle_record_async_complete(
         (*fut).state_tag = 0xFFFFFFFFu32;
         (*fut).is_completed = true;
     }
+}
+
+// T428t: SPEC-33 AXS-ASY-050 `CANCEL_DROP fut=<id> fn=<name> state=<tag>` — the coroutine drop glue
+// (`drop_expand_coroutine`) ran on the state machine at `self_addr` while its `state_tag` was `0` (UNPOLLED) or
+// `1..N` (SUSPENDED_k). The event is recorded on the instance (`state_tag` = the tag at drop, `is_cancelled`); a later
+// POLL of the same instance in a non-zero state then raises the poll-after-completion panic
+// (`oracle_record_async_poll`). A drop in state 0 belongs to an instance that was never polled: when the entry at this
+// address already holds an earlier, polled instance, the dropped one gets the next identifier (T428k rule). Returns the
+// cancelled instance's `fut_id`.
+pub fn oracle_record_async_cancel_drop(
+    ctx: mut_view<InterpCtx>,
+    self_addr: usize,
+    name: StrView,
+    state_tag: u32,
+    coro_ty: u32
+) -> u64 {
+    // Round 1 (QA F1): find the instance by its coroutine type first. For a generic `async fn` the poll key is the
+    // monomorphised poll body name (`wrap_I1E`) but `name` here is the generic item's name (`wrap`), so a name lookup
+    // missed the polled instance and a re-poll after the drop was not rejected.
+    let mut fut = oracle_find_fut_by_coro(view(*ctx), self_addr, coro_ty);
+    let mut key = name;
+    if (fut as usize) == 0 {
+        fut = oracle_find_or_create_fut(mut_view(*ctx), self_addr, name);
+        unsafe {
+            (*fut).coro_ty = coro_ty;
+        }
+    } else {
+        key = unsafe { StrView { ptr: (*fut).name_ptr, len: (*fut).name_len } };
+    }
+    let mut fid = unsafe { (*fut).fut_id };
+    if state_tag == 0u32 {
+        let prev_used = (unsafe { (*fut).is_completed }) || (unsafe { (*fut).is_cancelled }) || (unsafe { (*fut).state_tag }) != 0u32;
+        if prev_used {
+            fid = ctx.oracle.next_fut_id;
+            ctx.oracle.next_fut_id = fid + 1u64;
+            unsafe {
+                (*fut).fut_id = fid;
+            }
+        }
+        unsafe {
+            (*fut).last_suspended_sp = 0u32;
+            (*fut).has_last_suspended_sp = false;
+        }
+    }
+    unsafe {
+        (*fut).name_ptr = key.ptr;
+        (*fut).name_len = key.len;
+        (*fut).state_tag = state_tag;
+        (*fut).is_completed = false;
+        (*fut).is_cancelled = true;
+    }
+    fid
+}
+
+// T428t round 1: the instance at `self_addr` whose coroutine type (recorded on POLL) is `coro_ty`, or null.
+fn oracle_find_fut_by_coro(ctx: view<InterpCtx>, self_addr: usize, coro_ty: u32) -> *mut InterpAsyncFut {
+    if coro_ty == 0u32 {
+        return 0 as *mut InterpAsyncFut;
+    }
+    // The last match wins: a cancel creates an entry only when none matches, so an entry created later for the same
+    // address and type (a new instance polled after an UNPOLLED drop recorded under the generic name) is the live one.
+    let mut found: *mut InterpAsyncFut = 0 as *mut InterpAsyncFut;
+    let mut i: usize = 0;
+    while i < ctx.oracle.async_fut_len {
+        let fut = unsafe { interp_async_fut_at(ctx.oracle.async_futs, i) };
+        if (unsafe { (*fut).self_addr }) == self_addr && (unsafe { (*fut).coro_ty }) == coro_ty {
+            found = fut;
+        }
+        i = i + 1;
+    }
+    found
 }
 
 // =================================================================================================
@@ -109003,6 +109085,9 @@ use compiler.mir.mir.MIR_LOCAL_CONST
 use compiler.mir.mir.MIR_LOCAL_STATIC
 use compiler.mir.mir.MIR_LOCAL_TLS
 use compiler.mir.mir.MIR_OP_CONST
+use compiler.mir.mir.MIR_OP_COPY
+use compiler.mir.mir.MIR_OP_MOVE
+use compiler.mir.mir.MIR_PROJ_FIELD
 use compiler.mir.mir.MIR_ORDER_SEQ_CST
 use compiler.mir.mir.MIR_PROJ_DEREF
 use compiler.mir.mir.MIR_RVALUE_AGGREGATE
@@ -109170,6 +109255,7 @@ use compiler.interp.oracle.oracle_set_sched_ptr
 use compiler.interp.oracle.oracle_record_async_poll
 use compiler.interp.oracle.oracle_record_async_suspend
 use compiler.interp.oracle.oracle_record_async_complete
+use compiler.interp.oracle.oracle_record_async_cancel_drop
 use compiler.interp.frame.CallFrame
 use compiler.interp.frame.eval_operand
 use compiler.interp.frame.frame_cleanup
@@ -113660,6 +113746,14 @@ fn exec_task_terminator(
         *out_next_bb = MirBbId { v: unsafe { (*term).drop_target.v } };
     } else if tk == MIR_TERM_SWITCH_INT {
         let discr = eval_operand_u64(mut_view(*ctx), frame, unsafe { view((*term).discr) });
+        if (frame.body as usize) != 0 && (current_bb.v as usize) < (unsafe { (*frame.body).bb_count }) {
+            let cbb = unsafe { mir_bb_at((*frame.body).bbs, current_bb.v as usize) };
+            interp_note_coro_cancel_drop(mut_view(*ctx), frame, frame.body, cbb, term, discr);
+            if ctx.failed {
+                *out_done = true;
+                return;
+            }
+        }
         let mut next = MirBbId { v: unsafe { (*term).otherwise.v } };
         let scount = unsafe { (*term).switch_count };
         let svals = unsafe { (*term).values };
@@ -114004,7 +114098,7 @@ fn exec_concurrent_pair(
 // alignment, so it is at offset 0 only when no field is more aligned than `u32`: reading offset 0 read a parameter,
 // a live local or a sub-future instead (`f(-1i64)` read `0xFFFFFFFF`; a host address in a view field read a
 // different value on every run). Returns false when `_1` is not a view of a coroutine type.
-fn interp_async_tag_offset(ctx: view<InterpCtx>, body: *mut MirBody, out_off: mut_view<usize>) -> bool {
+fn interp_async_tag_offset(ctx: view<InterpCtx>, body: *mut MirBody, out_off: mut_view<usize>, out_coro: mut_view<u32>) -> bool {
     if (unsafe { (*body).local_count }) < 2 {
         return false;
     }
@@ -114026,6 +114120,7 @@ fn interp_async_tag_offset(ctx: view<InterpCtx>, body: *mut MirBody, out_off: mu
         return false;
     }
     *out_off = unsafe { type_field_offset(TypeId { v: coro_v }, 0, view((*ctx.thir).interner)) } as usize;
+    *out_coro = coro_v;
     true
 }
 
@@ -114053,6 +114148,90 @@ fn interp_is_async_poll(ctx: view<InterpCtx>, body: *mut MirBody, out_name: mut_
         }
     }
     false
+}
+
+// T428t: SPEC-33 AXS-ASY-050 `CANCEL_DROP`. Drop elaboration (`drop_expand_coroutine` in `compiler/mir/drop.ax`)
+// expands the drop of an `async` state machine `P` (type `TY_COROUTINE`) inline into the dropping body as
+//     bb_s: _t = copy P.0;  switchInt(move _t) -> [0: <drop state-0 fields>, 1..N: <drop live fields of SP_k>,
+//                                                  otherwise: <after drop>]
+// with one arm per state (`switch_count == variant_count`). No other MIR reads field 0 of a coroutine value except
+// the poll dispatch of the async poll body itself (`_3 = (*_1).0` in bb0), which is excluded. So the oracle identifies
+// the glue from existing MIR (no marker, no change to lowering or native code): called at a `switchInt` with the
+// discriminant value `discr`, it records `CANCEL_DROP` when the tag is a live state (`0..N`); a COMPLETED
+// (`0xFFFFFFFF`) or PANICKED (`0xFFFFFFFE`) tag takes `otherwise` and records nothing.
+fn interp_note_coro_cancel_drop(
+    ctx: mut_view<InterpCtx>,
+    frame: view<CallFrame>,
+    body: *mut MirBody,
+    bb: *mut MirBb,
+    term: *mut MirTerminator,
+    discr: u64
+) {
+    if (body as usize) == 0 || (bb as usize) == 0 {
+        return;
+    }
+    let stmt_count = unsafe { (*bb).stmt_count };
+    if stmt_count == 0 || discr > 0xFFFFFFFFu64 {
+        return;
+    }
+    let dk = unsafe { (*term).discr.kind };
+    if (dk != MIR_OP_MOVE && dk != MIR_OP_COPY) || (unsafe { (*term).discr.place.proj_count }) != 0 {
+        return;
+    }
+    let s = unsafe { mir_stmt_at((*bb).stmts, stmt_count - 1) };
+    if (unsafe { (*s).kind }) != MIR_STMT_ASSIGN || (unsafe { (*s).rvalue.kind }) != MIR_RVALUE_USE {
+        return;
+    }
+    if (unsafe { (*s).place.local.v }) != (unsafe { (*term).discr.place.local.v }) || (unsafe { (*s).place.proj_count }) != 0 {
+        return;
+    }
+    if (unsafe { (*s).rvalue.use_op.kind }) != MIR_OP_COPY {
+        return;
+    }
+    let src_pc = unsafe { (*s).rvalue.use_op.place.proj_count };
+    if src_pc == 0 {
+        return;
+    }
+    let last = unsafe { mir_proj_at((*s).rvalue.use_op.place.projs, src_pc - 1) };
+    if (unsafe { (*last).kind }) != MIR_PROJ_FIELD || (unsafe { (*last).field_idx }) != 0u32 {
+        return;
+    }
+    // The poll dispatch `(*_1).0` of the async poll body is not a drop.
+    if (unsafe { (*s).rvalue.use_op.place.local.v }) == 1u32 && src_pc == 2 {
+        let p0 = unsafe { mir_proj_at((*s).rvalue.use_op.place.projs, 0) };
+        let mut poll_name = StrView { ptr: 0 as *const u8, len: 0 };
+        if (unsafe { (*p0).kind }) == MIR_PROJ_DEREF && interp_is_async_poll(view(*ctx), body, mut_view(poll_name)) {
+            return;
+        }
+    }
+    let mut base = MirPlace {
+        local: MirLocalId { v: unsafe { (*s).rvalue.use_op.place.local.v } },
+        region: unsafe { (*s).rvalue.use_op.place.region },
+        view_kind: unsafe { (*s).rvalue.use_op.place.view_kind },
+        projs: unsafe { (*s).rvalue.use_op.place.projs },
+        proj_count: src_pc - 1,
+        drop_flag: 0u32,
+    };
+    let mut base_ty = TypeId { v: 0u32 };
+    let mut fat_len: u64 = 0u64;
+    let base_ptr = get_place_ptr(mut_view(*ctx), frame, view(base), mut_view(base_ty), mut_view(fat_len));
+    if ctx.failed || (base_ptr as usize) == 0 || base_ty.v == 0u32 {
+        return;
+    }
+    let coro_t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: base_ty.v }) };
+    if (coro_t as usize) == 0 || (unsafe { (*coro_t).kind }) != TY_COROUTINE {
+        return;
+    }
+    let state_count = unsafe { (*coro_t).variant_count };
+    if state_count == 0 || (unsafe { (*term).switch_count }) != state_count || (discr as usize) >= state_count {
+        return;
+    }
+    let def = unsafe { (*coro_t).def };
+    if (def as usize) == 0 || (ctx.interner as usize) == 0 {
+        return;
+    }
+    let name = unsafe { interner_get(view(*ctx.interner), StrId { v: (*def).name.v }) };
+    let _ = oracle_record_async_cancel_drop(mut_view(*ctx), base_ptr as usize, name, discr as u32, base_ty.v);
 }
 
 pub fn exec_mir_body(
@@ -114084,15 +114263,16 @@ pub fn exec_mir_body(
     let is_async_poll = interp_is_async_poll(view(*ctx), body, mut_view(async_poll_fn));
     let mut async_self_host_ptr: *mut u8 = 0 as *mut u8;
     let mut async_tag_off: usize = 0;
+    let mut async_coro_ty: u32 = 0u32;
     if is_async_poll && (frame.local_ptrs as usize) != 0 && frame.local_cap > 1 &&
-       interp_async_tag_offset(view(*ctx), body, mut_view(async_tag_off)) {
+       interp_async_tag_offset(view(*ctx), body, mut_view(async_tag_off), mut_view(async_coro_ty)) {
         let p1 = unsafe { *interp_u8_ptr_at(frame.local_ptrs, 1) };
         if (p1 as usize) != 0 {
             let self_addr = unsafe { *(p1 as *const u64) };
             async_self_host_ptr = interp_resolve_synth_ptr(mut_view(*ctx), self_addr);
             if (async_self_host_ptr as usize) != 0 {
                 let init_state = unsafe { *((async_self_host_ptr + async_tag_off) as *const u32) };
-                let _ = oracle_record_async_poll(mut_view(*ctx), async_self_host_ptr as usize, async_poll_fn, init_state);
+                let _ = oracle_record_async_poll(mut_view(*ctx), async_self_host_ptr as usize, async_poll_fn, init_state, async_coro_ty);
             }
         }
     }
@@ -114201,6 +114381,12 @@ pub fn exec_mir_body(
             current_bb = MirBbId { v: unsafe { (*term).drop_target.v } };
         } else if tk == MIR_TERM_SWITCH_INT {
             let discr = eval_operand_u64(mut_view(*ctx), view(frame), unsafe { view((*term).discr) });
+            if stmt_count > 0 {
+                interp_note_coro_cancel_drop(mut_view(*ctx), view(frame), body, bb, term, discr);
+                if ctx.failed {
+                    break;
+                }
+            }
             let mut next = MirBbId { v: unsafe { (*term).otherwise.v } };
             let scount = unsafe { (*term).switch_count };
             let svals = unsafe { (*term).values };
@@ -115575,6 +115761,11 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
 
     if tk == MIR_TERM_SWITCH_INT {
         let discr = eval_operand_u64(mut_view(*ctx), unsafe { view((*sf).frame) }, unsafe { view((*term).discr) });
+        interp_note_coro_cancel_drop(mut_view(*ctx), unsafe { view((*sf).frame) }, body, bb, term, discr);
+        if ctx.failed {
+            sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+            return;
+        }
         let mut next = MirBbId { v: unsafe { (*term).otherwise.v } };
         let scount = unsafe { (*term).switch_count };
         let svals = unsafe { (*term).values };
