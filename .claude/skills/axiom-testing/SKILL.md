@@ -52,7 +52,7 @@ fn main() -> i32 {
 ```
 
 More directives (all implemented by T005): `args: xin chào` (program arguments), `env: NAME=value`,
-`stdin: text`, `stderr: text`, `timeout: 30` (seconds; default 10), `skip-unless: tool gcc`,
+`stdin: text`, `stderr: text`, `timeout: 30` (seconds; default 10), `skip-unless: tool gcc` (also `feature <name>`, and `pymodule <dotted.name>` = SKIP unless the runner's own Python — the one that runs `cmd: python` steps — can `find_spec` the non-stdlib module, e.g. `skip-unless: pymodule mpmath`),
 `requires: axiom0-internal` (test of the C implementation, excluded when the compiler under test is
 axiomc), and the two below.
 

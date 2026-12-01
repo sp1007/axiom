@@ -279,6 +279,24 @@ def native_path(text):
     return text
 
 
+_PYMODULE_MEMO = {}
+
+
+def python_module_available(name):
+    """`skip-unless: pymodule <name>` (T461c): is the module findable by this very interpreter?
+
+    `cmd:` python steps run under `sys.executable` (see `resolve_exec_tokens`), the interpreter that runs the
+    runner, so `importlib.util.find_spec` here answers for the steps too. Checked once per run per name; a dotted
+    name imports its parents (find_spec semantics), and any error while looking counts as absent."""
+    if name not in _PYMODULE_MEMO:
+        import importlib.util
+        try:
+            _PYMODULE_MEMO[name] = importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError, AttributeError):
+            _PYMODULE_MEMO[name] = False
+    return _PYMODULE_MEMO[name]
+
+
 def exe_cmd(path):
     """Command prefix for an executable or a Python script (stub compilers in self-tests)."""
     p = str(path)
@@ -523,11 +541,12 @@ def parse_directives(test, found):
         else:
             err(ln, "`env:` needs NAME=value, got `%s`" % raw.strip())
     for ln, raw in test.dirs.get("skip-unless", []):
-        m = re.match(r"^(tool|feature)[ \t]+(\S+)$", raw.strip())
-        if m:
+        m = re.match(r"^(tool|feature|pymodule)[ \t]+(\S+)$", raw.strip())
+        if m and (m.group(1) != "pymodule" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", m.group(2))):
             test.skip_unless.append((m.group(1), m.group(2)))
         else:
-            err(ln, "`skip-unless:` needs `tool <name>` or `feature <name>`, got `%s`" % raw.strip())
+            err(ln, "`skip-unless:` needs `tool <name>`, `feature <name>` or `pymodule <dotted.name>`, got `%s`"
+                % raw.strip())
     for ln, raw in test.dirs.get("requires", []):
         r = raw.strip()
         if r:
@@ -758,6 +777,8 @@ class Runner:
                 return "tool %s not found" % name
             if what == "feature" and name not in self.features:
                 return "compiler lacks feature %s" % name
+            if what == "pymodule" and not python_module_available(name):
+                return "python module %s not importable" % name
         return None
 
     # -- entries ----------------------------------------------------------------------------

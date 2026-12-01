@@ -8,13 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 90
-status: todo
-attempts: 0
+status: done
+attempts: 1
 timeout_min: 120
 paths: [tests/tools/skip_unless_pymodule, tests/std/math/check_vectors.test, tests/std/math/check_tables.test]
 locks: [tools/axtest.py, .claude/skills/axiom-testing/SKILL.md]
 spec: [spec/SPEC-104-docgen-test-framework-ux.md]
 covers: [REQ-TST-112]
+started: 2026-12-01 16:43:39
+finished: 2026-12-01 17:39:32
 ---
 # T461c — Python-module prerequisites in the test runner
 
@@ -42,3 +44,5 @@ library is fine, but its absence must be a visible SKIP, not a FAIL.
 
 ## Log
 - 2026-11-26 created by architect (`_workspaces/reports/unblock-T428a.md`, triage of T461-qa.md N1)
+- 2026-12-01 16:43:39 started (attempt 1) 
+- 2026-12-01 17:39:32 accepted by QA -> done
