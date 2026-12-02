@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T464, T458]
 priority: 155
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/interp, compiler/opt, tests/mir/simd_interp, tests/opt/simd_const]
 locks: [compiler/interp_opt/session.ax]
 spec: [spec/SPEC-42-simd.md, 0095, tasks/0341, tasks/0344, tasks/0347]
 covers: [REQ-SIMD-016, REQ-SIMD-017, REQ-SIMD-018, REQ-SIMD-028, REQ-SIMD-124, REQ-SIMD-125, REQ-SIMD-180, REQ-SIMD-181, REQ-SIMD-182, REQ-SIMD-185, REQ-SIMD-258, REQ-SIMD-259, REQ-SIMD-260, REQ-SIMD-261, REQ-SIMD-269, REQ-SIMD-273, REQ-SIMD-274, REQ-SIMD-275, REQ-SIMD-276, REQ-SIMD-277, REQ-SIMD-278, REQ-SIMD-330]
+started: 2026-12-02 22:16:17
+agent: T465-impl
 ---
 # T465 — E12.3 — Oracle MIR interpreter & const evaluator for Vector<T, N> and Mask<N>
 
@@ -43,3 +45,4 @@ Implement the deterministic lane-by-lane reference evaluator for `Vector<T, N>` 
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-02 22:16:17 started (attempt 1) T465-impl

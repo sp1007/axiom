@@ -5953,6 +5953,95 @@ fn mb_emit_cast_kind(b: mut_view<MirBuilder>, dest: view<MirPlace>, v: view<MirO
     mb_emit_assign(mut_view(*b), dest, view(rv), sp);
 }
 
+// T501a (SPEC-50 AXS-UNS-024 rule 1): the hidden address function `unsafe fn __ax_addr_<n>() -> usize { E }` of an
+// item-scope `@addr(E)` / `@at(E)` whose `E` is dynamic (HIR lowering turns the hidden const into this function when `E`
+// reads a place address such as `static_addr(s)`); null when `hit` has no placement or a constant one.
+fn mb_dyn_addr_fn(hit: *mut HirItem) -> *mut HirItem {
+    if (hit as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let src: *mut HirItem = unsafe { (*hit).addr_src };
+    if (src as usize) != 0 && (unsafe { (*src).kind }) == HIR_ITEM_FN {
+        return src;
+    }
+    0 as *mut HirItem
+}
+
+// The dynamically placed fn item named by `e` (a path), or null.
+fn mb_dyn_placed_fn_path(b: mut_view<MirBuilder>, e: *mut HirExpr) -> *mut HirItem {
+    if (e as usize) == 0 || (unsafe { (*e).kind }) != HIR_EXPR_PATH || (b.hir as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let sym_v = unsafe { (*e).path.symbol.v };
+    if sym_v == 0u32 {
+        return 0 as *mut HirItem;
+    }
+    let hit = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, (SymbolId { v: sym_v }));
+    if (hit as usize) == 0 || (unsafe { (*hit).kind }) != HIR_ITEM_FN {
+        return 0 as *mut HirItem;
+    }
+    mb_dyn_addr_fn(hit)
+}
+
+// `dest = __ax_addr_<n>()`: evaluates the dynamic address `E` of a placement at run time (AXS-UNS-024 rule 2).
+fn mb_emit_dyn_addr_call(b: mut_view<MirBuilder>, addr_fn: *mut HirItem, dest: view<MirPlace>, sp: view<Span>) {
+    if b.is_diverged {
+        return;
+    }
+    let fn_ty_id = mb_item_ty(mut_view(*b), addr_fn);
+    let callee_op = MirOperand {
+        kind: MIR_OP_CONST,
+        location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        place: mir_local_place(0u32),
+        constant: MirConst {
+            ty: TypeId { v: fn_ty_id.v },
+            kind: MIR_CONST_FN,
+            val: (unsafe { (*addr_fn).symbol.v }) as u64,
+            str_bytes: 0 as *const u8,
+            str_len: 0,
+            sym: SymbolId { v: unsafe { (*addr_fn).symbol.v } },
+        },
+    };
+    let next_bb = mb_new_bb(mut_view(*b), false);
+    let bb = unsafe { mir_bb_at((*b.body).bbs, b.curr_bb.v as usize) };
+    unsafe {
+        mir_term_zero(mut_view((*bb).terminator), MIR_TERM_CALL);
+        (*bb).terminator.span.file.v = sp.file.v;
+        (*bb).terminator.span.start = sp.start;
+        (*bb).terminator.span.end = sp.end;
+        mir_copy_operand(mut_view((*bb).terminator.func), view(callee_op));
+        (*bb).terminator.args = 0 as *mut MirOperand;
+        (*bb).terminator.arg_count = 0;
+        mir_copy_place(mut_view((*bb).terminator.destination), dest);
+        (*bb).terminator.has_destination = true;
+        (*bb).terminator.call_target.v = next_bb.v;
+        (*bb).terminator.call_unwind.v = 0u32;
+        (*bb).has_terminator = true;
+    }
+    b.curr_bb.v = next_bb.v;
+    b.is_diverged = false;
+}
+
+// `fn_addr(f)`, `addr_of(f)`, `f as <int>` of a dynamically placed `@addr(E) fn f`: the run-time value of `E`
+// (SPEC-50 AXS-UNS-025 rule 1), converted to `to_ty_v` when that is not `usize`. False when `e` is not such a path.
+fn mb_try_build_dyn_fn_addr(b: mut_view<MirBuilder>, e: *mut HirExpr, dest: view<MirPlace>, to_ty_v: u32, sp: view<Span>) -> bool {
+    let addr_fn = mb_dyn_placed_fn_path(mut_view(*b), e);
+    if (addr_fn as usize) == 0 {
+        return false;
+    }
+    let usize_v = unsafe { (*b.thir).interner.t_usize.v };
+    if to_ty_v == 0u32 || to_ty_v == usize_v {
+        mb_emit_dyn_addr_call(mut_view(*b), addr_fn, dest, sp);
+        return true;
+    }
+    let tmp = mb_new_temp(mut_view(*b), TypeId { v: usize_v }, sp);
+    let tmp_pl = mir_local_place(tmp.v);
+    mb_emit_dyn_addr_call(mut_view(*b), addr_fn, view(tmp_pl), sp);
+    let top = mb_intr_copy_op(tmp_pl);
+    mb_emit_cast_kind(mut_view(*b), dest, view(top), MIR_CAST_INT_TO_INT, to_ty_v, sp);
+    true
+}
+
 // `fn_addr(f)`, `static_addr(s)`, `addr_of(x)`: the `usize` address of a function (its code address, `f as usize`) or
 // of a place (`address_of(place) as usize`: a shared borrow into a `*const T` temporary, then a pointer-to-int cast).
 fn mb_build_addr_intrinsic(b: mut_view<MirBuilder>, expr: *mut HirExpr, dest: view<MirPlace>, sp: view<Span>) {
@@ -5961,6 +6050,9 @@ fn mb_build_addr_intrinsic(b: mut_view<MirBuilder>, expr: *mut HirExpr, dest: vi
     let arg_ty = mb_expr_ty(mut_view(*b), arg0);
     let at = unsafe { type_get(view((*b.thir).interner), TypeId { v: arg_ty.v }) };
     if (at as usize) != 0 && (unsafe { (*at).kind }) == TY_FN {
+        if mb_try_build_dyn_fn_addr(mut_view(*b), arg0, dest, usize_v, sp) {
+            return;
+        }
         let mut fop = mb_intr_copy_op(mir_local_place(0u32));
         mb_build_expr_as_operand(mut_view(*b), arg0, mut_view(fop));
         mb_emit_cast_kind(mut_view(*b), dest, view(fop), MIR_CAST_PTR_TO_INT, usize_v, sp);
@@ -6007,6 +6099,15 @@ fn mb_build_fixed_place(b: mut_view<MirBuilder>, addr_op: view<MirOperand>, obj_
 fn mb_build_overlay_static_place(b: mut_view<MirBuilder>, hit: *mut HirItem, obj_ty: TypeId, sp: view<Span>) -> MirPlace {
     let usize_v = unsafe { (*b.thir).interner.t_usize.v };
     let src: *mut HirItem = unsafe { (*hit).addr_src };
+    let addr_fn = mb_dyn_addr_fn(hit);
+    if (addr_fn as usize) != 0 {
+        // T501a: a dynamic item-scope address (AXS-UNS-024 rule 1) is evaluated at run time by its address function.
+        let tmp = mb_new_temp(mut_view(*b), TypeId { v: usize_v }, sp);
+        let tmp_pl = mir_local_place(tmp.v);
+        mb_emit_dyn_addr_call(mut_view(*b), addr_fn, view(tmp_pl), sp);
+        let dop = mb_intr_copy_op(tmp_pl);
+        return mb_build_fixed_place(mut_view(*b), view(dop), TypeId { v: obj_ty.v }, sp);
+    }
     let mut addr: u64 = 0u64;
     if (src as usize) != 0 {
         let cv = unsafe { sym_constmap_get(view((*b.thir).symbol_consts), SymbolId { v: (*src).symbol.v }) };
@@ -9788,6 +9889,11 @@ pub fn mir_build_expr(
         let inner_expr: *mut HirExpr = unsafe {
             (*expr).inner
         };
+        // T501a (SPEC-50 AXS-UNS-025 rule 1): `f as usize` of a dynamically placed `@addr(E) fn f` is the run-time `E`.
+        if unsafe { type_is_int((TypeId { v: e_ty.v }), view((*b.thir).interner)) } &&
+           mb_try_build_dyn_fn_addr(mut_view(*b), inner_expr, view(*dest), e_ty.v, view(sp)) {
+            return;
+        }
         let mut op = MirOperand {
             kind: MIR_OP_COPY, location: Span {
                 file: FileId {

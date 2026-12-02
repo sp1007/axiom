@@ -53,6 +53,8 @@ use compiler.diag.code.AX_TYPE_INVALID_CAST
 use compiler.diag.code.AX_TYPE_NOT_A_PLACE
 use compiler.diag.code.AX_ADDR_BAD_ARGS
 use compiler.diag.code.AX_ADDR_BAD_TARGET
+use compiler.diag.code.AX_UNSAFE_MISALIGNED_AT
+use compiler.diag.code.AX_UNSAFE_INVALID_AT_LAYOUT
 use compiler.diag.code.AX_TYPE_LITERAL_OUT_OF_RANGE
 use compiler.diag.code.AX_TYPE_MAIN_SIGNATURE
 use compiler.diag.code.AX_TYPE_MISMATCH
@@ -1807,6 +1809,52 @@ fn push_const_stack(cx: mut_view<TypeckCtx>, sym: SymbolId) {
     cx.const_eval_stack_len = cx.const_eval_stack_len + 1;
 }
 
+// T501a: the ABI, parameter types and result of two fn types unify (their safety is compared by the caller).
+fn tc_fn_sig_unify(cx: mut_view<TypeckCtx>, a: *const AxType, b: *const AxType) -> bool {
+    if (unsafe { (*a).abi.v }) != (unsafe { (*b).abi.v }) {
+        return false;
+    }
+    let pc = unsafe { (*a).param_count };
+    if pc != (unsafe { (*b).param_count }) {
+        return false;
+    }
+    let a_params = unsafe { (*a).param_types };
+    let b_params = unsafe { (*b).param_types };
+    let a_ret_v = unsafe { (*a).ret_type.v };
+    let b_ret_v = unsafe { (*b).ret_type.v };
+    let mut ok = unify_ty(mut_view(*cx), (TypeId { v: a_ret_v }), (TypeId { v: b_ret_v }));
+    let mut i: usize = 0;
+    while (i < pc && ok) {
+        let ap_v = unsafe { (*typeid_at(a_params, i)).v };
+        let bp_v = unsafe { (*typeid_at(b_params, i)).v };
+        ok = unify_ty(mut_view(*cx), (TypeId { v: ap_v }), (TypeId { v: bp_v }));
+        i = i + 1;
+    }
+    ok
+}
+
+// T501a: `from` is a safe fn type and `to` the `unsafe fn` type with the same signature (SPEC-50 AXS-UNS-004 rule 3).
+fn tc_fn_unsafe_widen(cx: mut_view<TypeckCtx>, from: TypeId, to: TypeId) -> bool {
+    let rf = resolve_ty(mut_view(*cx), (TypeId { v: from.v }));
+    let rt = resolve_ty(mut_view(*cx), (TypeId { v: to.v }));
+    if rf.v == 0u32 || rt.v == 0u32 {
+        return false;
+    }
+    let tf = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: rf.v })) };
+    let tt = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: rt.v })) };
+    if (tf as usize) == 0 || (tt as usize) == 0 {
+        return false;
+    }
+    let kf = unsafe { (*tf).kind };
+    let kt = unsafe { (*tt).kind };
+    let uf = unsafe { (*tf).is_unsafe };
+    let ut = unsafe { (*tt).is_unsafe };
+    if kf != TY_FN || kt != TY_FN || uf || !ut {
+        return false;
+    }
+    tc_fn_sig_unify(mut_view(*cx), tf, tt)
+}
+
 pub fn coerce(cx: mut_view<TypeckCtx>, from: TypeId, to: TypeId, sp: view<Span>) -> TypeId {
     if to.v == 0u32 {
         return (TypeId { v: from.v });
@@ -1892,6 +1940,22 @@ pub fn coerce(cx: mut_view<TypeckCtx>, from: TypeId, to: TypeId, sp: view<Span>)
             }
             if k_f == TY_FN && k_t == TY_CLOSURE {
                 return type_error(mut_view(*cx), sp, AX_TYPE_MISMATCH);
+            }
+            if k_f == TY_FN && k_t == TY_FN {
+                // T501a (SPEC-50 AXS-UNS-004 rule 3): a safe `fn(A) -> R` item or pointer coerces to `unsafe fn(A) -> R`
+                // (same ABI, parameters and result); the converse would let a safe call bypass the callee's
+                // preconditions and is `AX_TYPE_MISMATCH`. Equal safety falls through to ordinary unification.
+                let u_f = unsafe { (*tf).is_unsafe };
+                let u_t = unsafe { (*tt).is_unsafe };
+                if u_f && !u_t {
+                    return type_error(mut_view(*cx), sp, AX_TYPE_MISMATCH);
+                }
+                if !u_f && u_t {
+                    if tc_fn_sig_unify(mut_view(*cx), tf, tt) {
+                        return (TypeId { v: to.v });
+                    }
+                    return type_error(mut_view(*cx), sp, AX_TYPE_MISMATCH);
+                }
             }
         }
     }
@@ -11663,6 +11727,13 @@ pub fn check_block(cx: mut_view<TypeckCtx>, block: *const HirBlock, expected: Ty
             }
             check_pat(mut_view(*cx), spat, (TypeId { v: declared.v }), is_init);
             if (unsafe { (*s).attrs } as usize) != 0 && tc_validate_addr_stmt(mut_view(*cx), s) {
+                // T501a: alignment and layout of the placed object (SPEC-50 AXS-UNS-024 rule 3).
+                let mut slot_addr: u64 = 0u64;
+                let slot_const = tc_addr_stmt_const(mut_view(*cx), block, s, mut_view(slot_addr));
+                let at_s = unsafe { tc_find_addr_attr(view(*cx.str_in), (*s).attrs) };
+                if (at_s as usize) != 0 {
+                    tc_check_addr_object(mut_view(*cx), at_s, (TypeId { v: declared.v }), slot_const, slot_addr);
+                }
                 // T501: the binding lives at the fixed address, so it is initialised from the start and valid for `static_addr`.
                 let mut vi: usize = cx.vars_len;
                 while (vi > 0) {
@@ -11699,6 +11770,10 @@ pub fn check_block(cx: mut_view<TypeckCtx>, block: *const HirBlock, expected: Ty
     }
 
     if expected.v != 0u32 && !unify_ty(mut_view(*cx), (TypeId { v: ty.v }), (TypeId { v: expected.v })) {
+        // T501a: a safe fn tail value coerces to the expected `unsafe fn` type (SPEC-50 AXS-UNS-004 rule 3).
+        if (tail as usize) != 0 && tc_fn_unsafe_widen(mut_view(*cx), (TypeId { v: ty.v }), (TypeId { v: expected.v })) {
+            return (TypeId { v: expected.v });
+        }
         let r_ty = resolve_ty(mut_view(*cx), (TypeId { v: ty.v }));
         if r_ty.v == unit_v {
             return unsafe { type_error(mut_view(*cx), view((*block).span), AX_TYPE_RETURN) };
@@ -14347,6 +14422,246 @@ fn register_item_sig(cx: mut_view<TypeckCtx>, it: *mut HirItem, parent_impl: *co
     }
 }
 
+// ---- T501a (SPEC-50 AXS-UNS-024 rule 3, SPEC-55 AXS-ADR-014): alignment and layout of a constant `@addr(E)` placement ----
+
+// True when `it` carries a `@repr(...)` that fixes its layout (`C`, `transparent`, `packed`, an integer tag, ...): any
+// representation argument except the default `Axiom`.
+fn tc_item_has_fixed_repr(cx: view<TypeckCtx>, it: *const HirItem) -> bool {
+    if (it as usize) == 0 || (cx.str_in as usize) == 0 {
+        return false;
+    }
+    let mut a: *mut HirAttr = unsafe { (*it).attrs };
+    while ((a as usize) != 0) {
+        let aname_id = unsafe { (*a).name };
+        if aname_id.v != 0u32 {
+            let asv = unsafe { interner_get(view(*cx.str_in), (StrId { v: aname_id.v })) };
+            if tc_sv_is_4(view(asv), 114u8, 101u8, 112u8, 114u8) {
+                let mut arg: *mut HirAttrArg = unsafe { (*a).args };
+                while ((arg as usize) != 0) {
+                    let mut arg_sv = StrView { ptr: 0 as *const u8, len: 0 };
+                    let arg_name_id = unsafe { (*arg).name };
+                    if arg_name_id.v != 0u32 {
+                        arg_sv = unsafe { interner_get(view(*cx.str_in), (StrId { v: arg_name_id.v })) };
+                    } else {
+                        let aex: *mut HirExpr = unsafe { (*arg).expr };
+                        if (aex as usize) != 0 && (unsafe { (*aex).kind }) == HIR_EXPR_PATH {
+                            arg_sv = unsafe { tc_path_name_sv(cx, view((*aex).path)) };
+                        }
+                    }
+                    if arg_sv.len > 0 && !tc_sv_is_axiom(view(arg_sv)) {
+                        return true;
+                    }
+                    arg = unsafe { (*arg).next };
+                }
+            }
+        }
+        a = unsafe { (*a).next };
+    }
+    false
+}
+
+// `Axiom` (the default representation name).
+fn tc_sv_is_axiom(sv: view<StrView>) -> bool {
+    if sv.len != 5 {
+        return false;
+    }
+    unsafe {
+        *(sv.ptr + 0) == 65u8 && *(sv.ptr + 1) == 120u8 && *(sv.ptr + 2) == 105u8 && *(sv.ptr + 3) == 111u8 && *(sv.ptr + 4) == 109u8
+    }
+}
+
+// Number of fields of `fields[0..n]` that are not zero-sized (a generic parameter counts as sized).
+fn tc_count_sized_fields(cx: mut_view<TypeckCtx>, fields: *mut TypeId, n: usize) -> usize {
+    let mut cnt: usize = 0;
+    let mut i: usize = 0;
+    while i < n && (fields as usize) != 0 {
+        let fv = unsafe { (*typeid_at(fields, i)).v };
+        let fr = resolve_ty(mut_view(*cx), (TypeId { v: fv }));
+        let fk = kind_of(mut_view(*cx), (TypeId { v: fr.v }));
+        if fk == TY_PARAM || fk == TY_VAR || unsafe { type_size((TypeId { v: fr.v }), view((*cx.thir).interner)) } != 0u32 {
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+    cnt
+}
+
+// SPEC-50 AXS-UNS-024 rule 3: the type of an `@addr` / `@at` object must have a defined layout. Scalars, pointers, fn
+// pointers, `@repr(...)` types, fieldless enums and aggregates with at most one non-zero-sized field qualify; arrays
+// qualify when their element does. A default-representation struct / tuple with several non-zero-sized fields, an
+// enum with a payload, `Str` and slices do not.
+fn tc_type_has_defined_layout(cx: mut_view<TypeckCtx>, ty: TypeId, depth: u32) -> bool {
+    if depth > 32u32 {
+        return true;
+    }
+    let r = resolve_ty(mut_view(*cx), (TypeId { v: ty.v }));
+    if r.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: r.v })) {
+        return true;
+    }
+    let t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: r.v })) };
+    if (t as usize) == 0 {
+        return true;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_STR || k == TY_SLICE {
+        return false;
+    }
+    if k == TY_ARRAY {
+        return tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: unsafe { (*t).elem.v } }), depth + 1u32);
+    }
+    if k == TY_TUPLE {
+        return tc_count_sized_fields(mut_view(*cx), unsafe { (*t).fields }, unsafe { (*t).field_count }) <= 1;
+    }
+    if k == TY_STRUCT {
+        if unsafe { (*t).is_repr_c } || tc_item_has_fixed_repr(view(*cx), unsafe { (*t).def }) {
+            return true;
+        }
+        return tc_count_sized_fields(mut_view(*cx), unsafe { (*t).fields }, unsafe { (*t).field_count }) <= 1;
+    }
+    if k == TY_ENUM {
+        if unsafe { (*t).is_repr_c } || tc_item_has_fixed_repr(view(*cx), unsafe { (*t).def }) {
+            return true;
+        }
+        let vc = unsafe { (*t).variant_count };
+        let vfs = unsafe { (*t).variant_fields };
+        let vcs = unsafe { (*t).variant_field_counts };
+        let mut vi: usize = 0;
+        while vi < vc && (vfs as usize) != 0 && (vcs as usize) != 0 {
+            let vf: *mut TypeId = unsafe { *(((vfs as usize) + mul_usize(vi, size_of<*mut TypeId>())) as *const *mut TypeId) };
+            let n: usize = unsafe { *(((vcs as usize) + mul_usize(vi, size_of<usize>())) as *const usize) };
+            if tc_count_sized_fields(mut_view(*cx), vf, n) > 0 {
+                return false;
+            }
+            vi = vi + 1;
+        }
+        return true;
+    }
+    true
+}
+
+fn tc_int_data_entry(arena: mut_view<Arena>, key_lit: str, v: u64) -> DiagDataEntry {
+    DiagDataEntry {
+        key: fre_arena_str(arena, key_lit),
+        value: DiagDataValue {
+            kind: DiagDataKind.Integer,
+            str_val: StrView { ptr: 0 as *const u8, len: 0 },
+            int_val: v as i64,
+            bool_val: false,
+            list_items: 0 as *mut StrView,
+            list_count: 0,
+        },
+    }
+}
+
+// `AX_UNSAFE_MISALIGNED_AT` at `sp` with `data.address` and `data.required_align`.
+fn tc_report_misaligned_at(cx: mut_view<TypeckCtx>, sp: view<Span>, addr: u64, align: u64) {
+    if (cx.sink as usize) == 0 {
+        return;
+    }
+    let sink: *mut DiagSink = cx.sink;
+    let code = DiagCode { v: AX_UNSAFE_MISALIGNED_AT };
+    let msg_sv = unsafe { tc_alloc_code_default_msg(mut_view((*sink).arena), code) };
+    let data = unsafe {
+        arena_alloc_raw(mut_view((*sink).arena), mul_usize(2, size_of<DiagDataEntry>()), align_of<DiagDataEntry>()) as *mut DiagDataEntry
+    };
+    let e0 = unsafe { tc_int_data_entry(mut_view((*sink).arena), "address", addr) };
+    let e1 = unsafe { tc_int_data_entry(mut_view((*sink).arena), "required_align", align) };
+    unsafe {
+        *data = e0;
+        *(((data as usize) + size_of<DiagDataEntry>()) as *mut DiagDataEntry) = e1;
+    }
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: msg_sv,
+        primary: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: data,
+        data_count: 2,
+    };
+    unsafe { diag_sink_report(mut_view(*sink), view(d)); }
+}
+
+// Checks the object type `obj_ty` of an `@addr(E)` / `@at(E)` static or let (attribute `at`): a defined layout, and, when
+// `E` folds to the constant `addr` (`is_const`), a non-null address aligned to `align_of<T>()`. A dynamic `E` is checked
+// by the oracle when the address is bound (`AX_UNSAFE_INTERP_UB invalid_fixed_addr`).
+fn tc_check_addr_object(cx: mut_view<TypeckCtx>, at: *mut HirAttr, obj_ty: TypeId, is_const: bool, addr: u64) {
+    if obj_ty.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: obj_ty.v })) {
+        return;
+    }
+    if !tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: obj_ty.v }), 0u32) {
+        let _ = unsafe { type_error(mut_view(*cx), view((*at).span), AX_UNSAFE_INVALID_AT_LAYOUT) };
+        return;
+    }
+    if !is_const {
+        return;
+    }
+    let r = resolve_ty(mut_view(*cx), (TypeId { v: obj_ty.v }));
+    let mut al: u64 = unsafe { type_align((TypeId { v: r.v }), view((*cx.thir).interner)) } as u64;
+    if al == 0u64 {
+        al = 1u64;
+    }
+    if addr == 0u64 || (addr % al) != 0u64 {
+        tc_report_misaligned_at(mut_view(*cx), unsafe { view((*at).span) }, addr, al);
+    }
+}
+
+// The constant value of an item-scope placement's hidden `const __ax_addr_<n>: usize = E` (false when `E` does not fold
+// at compile time, i.e. a dynamic address such as `fn_addr(f) + off`).
+fn tc_addr_item_const(cx: mut_view<TypeckCtx>, src: *mut HirItem, out: mut_view<u64>) -> bool {
+    if (src as usize) == 0 || (unsafe { (*src).kind }) != HIR_ITEM_CONST {
+        return false;
+    }
+    let sym_v = unsafe { (*src).symbol.v };
+    if sym_v == 0u32 {
+        return false;
+    }
+    evaluate_const_item(mut_view(*cx), src as *const HirItem);
+    let cv = unsafe { sym_constmap_get(view((*cx.thir).symbol_consts), (SymbolId { v: sym_v })) };
+    if (cv as usize) != 0 && (unsafe { (*cv).kind }) == CONST_INT {
+        *out = unsafe { (*cv).int_val };
+        return true;
+    }
+    false
+}
+
+// Block-scope placement: the constant value of the hidden `let __ax_addr_<n>: usize = E` of statement `s` in `block`.
+fn tc_addr_stmt_const(cx: mut_view<TypeckCtx>, block: *const HirBlock, s: *mut HirStmt, out: mut_view<u64>) -> bool {
+    let slot_v = unsafe { (*s).addr_sym.v };
+    if slot_v == 0u32 || (block as usize) == 0 {
+        return false;
+    }
+    let mut cur: *mut HirStmt = unsafe { (*block).stmts };
+    while (cur as usize) != 0 && (cur as usize) != (s as usize) {
+        let cp: *mut HirPat = unsafe { (*cur).pat };
+        if (unsafe { (*cur).kind }) == HIR_STMT_LET && (cp as usize) != 0 && (unsafe { (*cp).symbol.v }) == slot_v {
+            let e: *mut HirExpr = unsafe { (*cur).expr };
+            if (e as usize) == 0 {
+                return false;
+            }
+            // An ill-typed `E` (already `AX_TYPE_MISMATCH`) is not checked further.
+            let ety = unsafe { thir_get_expr_type(view(*cx.thir), e as *const HirExpr) };
+            let rty = resolve_ty(mut_view(*cx), (TypeId { v: ety.v }));
+            let usize_v = unsafe { (*cx.thir).interner.t_usize.v };
+            if rty.v != usize_v {
+                return false;
+            }
+            let mut err: u32 = 0u32;
+            let ok = eval_const_expr_int(mut_view(*cx), e as *const HirExpr, mut_view(*out), mut_view(err));
+            return ok && err == 0u32;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
 // ---- T501 (REQ-OWNER-008, SPEC-55 AXS-ADR-001/011): `@addr(E)` / `@at(E)` placement validation ----
 
 // First `@addr(...)` / `@at(...)` attribute of `attrs`, or null.
@@ -14398,6 +14713,14 @@ fn tc_validate_addr_item(cx: mut_view<TypeckCtx>, it: *mut HirItem) {
     if ik == HIR_ITEM_STATIC && (unsafe { (*it).expr } as usize) != 0 {
         // An initialiser makes the static a pinned placement (ADR-0001 section 1), which needs the object-model support of T526/T528.
         let _ = unsafe { type_error(mut_view(*cx), view((*at).span), AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP) };
+        return;
+    }
+    if ik == HIR_ITEM_STATIC {
+        // T501a: alignment and layout of the overlaid object (SPEC-50 AXS-UNS-024 rule 3).
+        let obj_ty = unsafe { thir_get_item_type(view(*cx.thir), it) };
+        let mut addr: u64 = 0u64;
+        let is_const = tc_addr_item_const(mut_view(*cx), unsafe { (*it).addr_src }, mut_view(addr));
+        tc_check_addr_object(mut_view(*cx), at, (TypeId { v: obj_ty.v }), is_const, addr);
     }
 }
 
