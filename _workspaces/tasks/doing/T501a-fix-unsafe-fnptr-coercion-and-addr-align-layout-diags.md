@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T501]
 priority: 152
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/ui/unsafe/fnptr_coercion, tests/ui/unsafe/addr_align_layout, tests/run/unsafe/fnptr_coercion]
 locks: [compiler/types/typeck.ax, compiler/types/types.ax, compiler/types/layout.ax, compiler/hir/lower.ax, compiler/mir/builder.ax, compiler/verify/verifier.ax, compiler/own/unsafe.ax, compiler/diag/code.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md]
 covers: [REQ-OWNER-008, REQ-FFI-014]
+started: 2026-12-02 21:51:29
+agent: T501a-impl
 ---
 # T501a — Unsafe fn-pointer coercion and fixed-address compile-time checks
 
@@ -69,3 +71,4 @@ the conformance suite must cover:
 
 ## Log
 - 2026-12-02 created by architect (unblock-T505, findings F1, F2, F4)
+- 2026-12-02 21:51:29 started (attempt 1) T501a-impl

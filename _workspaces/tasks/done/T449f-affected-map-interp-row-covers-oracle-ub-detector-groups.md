@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T449d]
 priority: 40
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tools/affected_map.txt]
 spec: [spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md]
 covers: [REQ-TST-056]
+started: 2026-12-02 21:51:29
+finished: 2026-12-02 22:15:38
 ---
 # T449f — Interpreter changes must select the groups whose interp leg they can change
 
@@ -45,3 +47,5 @@ rest of the suite stays with the smoke set and the periodic full run).
 
 ## Log
 - 2026-12-02 created by architect (unblock-T311, gate finding §4.1)
+- 2026-12-02 21:51:29 started (attempt 1) T449f-impl
+- 2026-12-02 22:15:38 accepted by QA -> done
