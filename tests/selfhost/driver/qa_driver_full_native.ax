@@ -130556,7 +130556,10 @@ fn lb_mapped_slot(b: view<LirBuilder>, loc_v: u32) -> u32 {
 // `lb_fixed_xlat`: `VirtualQuery(A)` classifies the page.
 //   - free or reserved-only: back `[A, A + size)` with `VirtualAlloc` and use `A` itself (a real overlay);
 //   - committed and writable (a live static, stack or heap object): use `A` itself (a real overlay of that memory);
-//   - committed but not writable (the image's own `.text`/`.rdata`): use the shadow address `A + 2^40`, backed on demand.
+//   - committed but not writable (the image's own `.text`/`.rdata`): use the shadow address `A ^ 2^44`, backed on demand.
+//     T504b: the shadow is a bit flip, not `A + 2^40`: a standard linker (GNU ld, lld) marks the image DYNAMICBASE +
+//     HIGH_ENTROPY_VA, so it loads just below 2^47, where `A + 2^40` leaves the user address space and the backing
+//     `VirtualAlloc` fails. `A ^ 2^44` stays below 2^47 for every `A` below 2^47 and never equals `A`, whatever the image base.
 // Address-taking (`&place`, `static_addr`, `addr_of`) keeps the nominal address `A`, so `static_addr(REG) == A` holds.
 
 fn lb_str_view(s: Str) -> StrView {
@@ -130699,9 +130702,9 @@ fn lb_fixed_xlat(b: mut_view<LirBuilder>, a: u32, size_in: u32) -> u32 {
 
     b.cur_bb = shadow_bb;
     b.cur_inst_count = 0;
-    let shadow_off = emit_const(mut_view(*b), 0x100_0000_0000u64, usize_ty);
+    let shadow_bit = emit_const(mut_view(*b), 0x1000_0000_0000u64, usize_ty);
     let sh = make_vreg(mut_view(*b), usize_ty);
-    emit_bin_inst(mut_view(*b), LIR_INST_ADD, sh, a, shadow_off);
+    emit_bin_inst(mut_view(*b), LIR_INST_BIT_XOR, sh, a, shadow_bit);
     if !b.fixed_ref_ctx {
         lb_fixed_back(mut_view(*b), sh, size, 4u64);
         emit_bin_inst(mut_view(*b), LIR_INST_ADD, pv, sh, zero);
@@ -179741,6 +179744,69 @@ fn pipe_is_dll_import_sym(
     false
 }
 
+// T504b: true when the undefined symbol `<dll>$<fn>` is a reference to an `extern "C" fn <fn> { .. }` defined by the program
+// itself, as opposed to a DLL import. Classified by the item's definition, not by the name alone: the definition has a body and
+// no `@link`, so references carry the default `KERNEL32.dll$` prefix; a bodiless `@link(<dll>)` declaration of the same name
+// (a genuine import that merely collides with a local function) keeps its own `<dll>$` prefix and stays an import.
+fn pipe_is_local_extern_def_ref(
+    items_head: *mut HirItem,
+    interner: view<StrInterner>,
+    dll_ptr: *const u8,
+    dll_len: usize,
+    fn_ptr: *const u8,
+    fn_len: usize
+) -> bool {
+    let k32: [12]u8 = [75u8, 69u8, 82u8, 78u8, 69u8, 76u8, 51u8, 50u8, 46u8, 100u8, 108u8, 108u8]; // "KERNEL32.dll"
+    let dll_sv = StrView { ptr: dll_ptr, len: dll_len };
+    if dll_len != 12 || !pipe_sv_eq_ascii(view(dll_sv), unsafe { address_of(k32[0]) }, 12) {
+        return false;
+    }
+    let fn_sv = StrView { ptr: fn_ptr, len: fn_len };
+    let mut found_def: bool = false;
+    let mut it: *mut HirItem = items_head;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).abi.v }) != 0u32 {
+            let item_fn_sv = interner_get(interner, unsafe { (*it).name });
+            if sv_eq(view(item_fn_sv), view(fn_sv)) {
+                if (unsafe { (*it).body as usize }) != 0 {
+                    if !pipe_item_has_link_attr(it as *const HirItem, interner) {
+                        found_def = true;
+                    }
+                } else if pipe_item_has_link_attr(it as *const HirItem, interner) {
+                    return false;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    found_def
+}
+
+// T504b: index of the symbol named `name` that is defined in a section of `obj`, or `usize::MAX` (>= symbols_len) when none.
+fn pipe_find_defined_sym(obj: view<ObjModel>, name: *const u8, name_len: usize) -> usize {
+    let mut i: usize = 0;
+    while i < obj.symbols_len {
+        let s = unsafe { pipe_obj_symbol_at(obj.symbols, i) };
+        if (unsafe { (*s).section_id.v }) != 0u32 && (unsafe { (*s).name_len }) == name_len {
+            let sn = unsafe { (*s).name };
+            let mut k: usize = 0;
+            let mut eq: bool = true;
+            while k < name_len {
+                if (unsafe { *(sn + k) }) != (unsafe { *(name + k) }) {
+                    eq = false;
+                    break;
+                }
+                k = k + 1;
+            }
+            if eq {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    0xFFFFFFFFFFFFFFFFusize
+}
+
 // ADR-0034 section 4 OI-07b / SPEC-26 AXS-WLIB-032:
 // For standalone COFF object emission (`--emit=obj` / `--kind obj`), lower `<dll>$<FuncName>`
 // external symbols into local 6-byte `jmp [rip + __imp_<FuncName>]` stubs in `.text` referencing
@@ -179777,7 +179843,26 @@ fn pipe_lower_dll_imports_for_obj(
             if dollar_pos > 0 && (dollar_pos + 1) < nlen {
                 let fn_ptr = unsafe { nptr + dollar_pos + 1 };
                 let fn_len = nlen - dollar_pos - 1;
-                if pipe_is_dll_import_sym(items_head, interner, nptr, dollar_pos, fn_ptr, fn_len) {
+                if pipe_is_local_extern_def_ref(items_head, interner, nptr, dollar_pos, fn_ptr, fn_len) {
+                    // T504b: `<dll>$f` names a C-ABI function this program itself defines (an `extern "C" fn f { .. }` has no
+                    // `@link`, so references to it carry the default `KERNEL32.dll$` prefix). It is never a DLL import: turn
+                    // the reference into a local alias of the definition so every call / fn-value is a direct REL32/ADDR64.
+                    let def_idx = pipe_find_defined_sym(view(*obj), fn_ptr, fn_len);
+                    if def_idx < orig_len {
+                        let dsym = unsafe { pipe_obj_symbol_at(obj.symbols, def_idx) };
+                        let d_sec = unsafe { (*dsym).section_id };
+                        let d_val = unsafe { (*dsym).value };
+                        let d_size = unsafe { (*dsym).size };
+                        let asym = unsafe { pipe_obj_symbol_at(obj.symbols, si) };
+                        unsafe {
+                            (*asym).section_id = d_sec;
+                            (*asym).value = d_val;
+                            (*asym).size = d_size;
+                            (*asym).linkage = SYM_LOCAL;
+                        }
+                        objmodel_symbol_names_changed(view(*obj));
+                    }
+                } else if pipe_is_dll_import_sym(items_head, interner, nptr, dollar_pos, fn_ptr, fn_len) {
 
                 let tlen = 8 + fn_len;
                 let tbuf = arena_alloc_raw(mut_view(*arena), tlen + 1, 1);

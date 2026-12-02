@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T504]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/run/ffi/callback_qsort.ax, tests/run/ffi/callback_reentrant.ax, tests/run/ffi/opaque_handle.ax, tests/run/unsafe/addr_native/dynamic_base_offset.ax, tests/run/unsafe/addr_native/qa_overlay_loop.ax, tests/run/unsafe/addr_native/qa_text_overlay_intact.ax, tests/run/unsafe/oracle_ub/roundtrip_dynamic_base_offset.ax, tests/link/gnu_ld_t504]
 locks: [compiler/driver/pipeline.ax, compiler/lir/builder.ax, compiler/obj/writer.ax, compiler/link/import.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/SPEC-26-windows-artifact-kinds.md, spec/decisions/ADR-0034-oracle-independence.md, spec/decisions/ADR-0001-fixed-address-declarations.md]
 covers: [REQ-OWNER-006, REQ-OWNER-008, REQ-FFI-034]
+started: 2026-12-02 19:30:08
+finished: 2026-12-02 21:50:36
 ---
 # T504b — GNU-ld cross-link regressions introduced by T504
 
@@ -87,3 +89,5 @@ defect and stays separate; coordinate only through the shared locks.
 
 ## Log
 - 2026-12-02 created by architect (unblock-T311, findings B1/B2 of the P11 gate full run)
+- 2026-12-02 19:30:08 started (attempt 1) T504b-impl
+- 2026-12-02 21:50:36 accepted by QA -> done
