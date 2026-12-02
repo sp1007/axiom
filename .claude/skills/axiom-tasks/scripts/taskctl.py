@@ -998,6 +998,29 @@ def cmd_accept(tasks, tid, flags):
     if os.path.exists(snap_record_path(i)):
         os.remove(snap_record_path(i))
     print("done:", os.path.relpath(t["path"], ROOT))
+    cleanup_task_builds(i)
+
+
+def task_build_dirs(i):
+    """Temporary build trees of task i in the repo root: build-<ID>, build-<ID>r2, build-<ID>-x,
+    build-qa-<ID>, build-snap-<ID>, build-base-<ID>, build-head-<ID>… (never build-<ID>a of a sub-task)."""
+    rx = re.compile(r"^build-(?:[A-Za-z]+-)*" + re.escape(i) + r"(?:r\d+|[-_.].*)?$")
+    try:
+        names = os.listdir(ROOT)
+    except OSError:
+        return []
+    return sorted(os.path.join(ROOT, n) for n in names
+                  if rx.match(n) and os.path.isdir(os.path.join(ROOT, n)))
+
+
+def cleanup_task_builds(i):
+    """Owner decision 2026-12-02: an accepted task leaves no temporary build tree behind (each ~150-500 MB)."""
+    for d in task_build_dirs(i):
+        if os.path.isfile(os.path.join(d, ".git")):
+            drop_worktree(d)
+        else:
+            shutil.rmtree(d, ignore_errors=True)
+        print(("removed " if not os.path.exists(d) else "WARN could not remove ") + os.path.basename(d))
 
 
 def committed_ids():
