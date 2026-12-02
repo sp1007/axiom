@@ -8,7 +8,7 @@ model: opus
 gate_model: sonnet
 depends: [T463, T457]
 priority: 154
-status: doing
+status: done
 attempts: 1
 paths: [compiler/types, compiler/hir, compiler/mir, tests/typeck/simd, tests/mir/simd]
 locks: [compiler/verify/verifier.ax, compiler/diag/code.ax, compiler/syntax/parse.ax, compiler/resolve/resolver.ax, compiler/traits/solver.ax, compiler/traits/mono.ax, compiler/own/init.ax, compiler/own/cap.ax, compiler/opt/dce.ax, compiler/interp_opt/session.ax]
@@ -16,7 +16,7 @@ spec: [spec/SPEC-42-simd.md, spec/SPEC-04-core-extensibility.md, 0095, tasks/034
 covers: [REQ-SIMD-054, REQ-SIMD-055, REQ-SIMD-056, REQ-SIMD-057, REQ-SIMD-098, REQ-SIMD-099, REQ-SIMD-107, REQ-SIMD-111, REQ-SIMD-112, REQ-SIMD-113, REQ-SIMD-114, REQ-SIMD-115, REQ-SIMD-116, REQ-SIMD-178, REQ-SIMD-179, REQ-SIMD-183, REQ-SIMD-184, REQ-SIMD-248, REQ-SIMD-249, REQ-SIMD-250, REQ-SIMD-251, REQ-SIMD-252, REQ-SIMD-253, REQ-SIMD-254, REQ-SIMD-329]
 started: 2026-12-02 13:18:20
 unblocks: 1
-agent: T464-impl
+finished: 2026-12-02 19:29:20
 ---
 # T464 — E12.3 — TypeKind.Vector/Mask, MIR VectorOp/Splat/Shuffle/Reduce lowering & verifier rules
 
@@ -51,3 +51,4 @@ Activate `TypeKind.Vector` and `TypeKind.Mask` (`AXS-EXT-020`), `ConstValue.Vect
 - 2026-12-02 13:18:00 block: T464 impl: STATUS BLOCKED — needs locks widened to 8 more files (parse.ax, resolver.ax, solver.ax, mono.ax, own/init.ax, own/cap.ax, opt/dce.ax, interp_opt/session.ax); see report
 - 2026-12-02 13:18:14 unblocked (cycle 1) 
 - 2026-12-02 13:18:20 started (attempt 1) T464-impl
+- 2026-12-02 19:29:20 accepted by QA -> done

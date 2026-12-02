@@ -360,6 +360,45 @@ use compiler.mir.mir.MIR_PROJ_FIELD
 use compiler.mir.mir.MIR_PROJ_INDEX
 use compiler.mir.mir.MIR_PROJ_SUB_SLICE
 use compiler.mir.mir.MIR_RVALUE_AGGREGATE
+use compiler.mir.mir.MIR_RVALUE_VECTOR_OP
+use compiler.mir.mir.MIR_RVALUE_SPLAT
+use compiler.mir.mir.MIR_RVALUE_EXTRACT
+use compiler.mir.mir.MIR_RVALUE_INSERT
+use compiler.mir.mir.MIR_RVALUE_SHUFFLE
+use compiler.mir.mir.MIR_RVALUE_REDUCE
+use compiler.types.types.SimdIntrinsic
+use compiler.types.types.SimdTypeInfo
+use compiler.types.types.simd_intrinsic_lookup
+use compiler.types.types.simd_type_info
+use compiler.types.types.intern_mask_ty
+use compiler.types.types.TY_MASK
+use compiler.types.types.SIMD_SHAPE_NONE
+use compiler.types.types.SIMD_SHAPE_CMP
+use compiler.types.types.SIMD_SHAPE_SPLAT
+use compiler.types.types.SIMD_SHAPE_EXTRACT
+use compiler.types.types.SIMD_SHAPE_INSERT
+use compiler.types.types.SIMD_SHAPE_SHUFFLE
+use compiler.types.types.SIMD_SHAPE_REDUCE
+use compiler.types.types.SIMD_SHAPE_STORE_MASKED
+use compiler.types.types.SIMD_SHAPE_SCATTER
+use compiler.types.types.SIMD_SHAPE_BITCAST
+use compiler.types.types.SIMD_VOP_ADD
+use compiler.types.types.SIMD_VOP_SUB
+use compiler.types.types.SIMD_VOP_MUL
+use compiler.types.types.SIMD_VOP_DIV
+use compiler.types.types.SIMD_VOP_REM
+use compiler.types.types.SIMD_VOP_BIT_AND
+use compiler.types.types.SIMD_VOP_BIT_OR
+use compiler.types.types.SIMD_VOP_BIT_XOR
+use compiler.types.types.SIMD_VOP_BIT_NOT
+use compiler.types.types.SIMD_VOP_SHL
+use compiler.types.types.SIMD_VOP_SHR
+use compiler.types.types.SIMD_VOP_NEG
+use compiler.types.types.SIMD_VOP_EQ
+use compiler.types.types.SIMD_VOP_NE
+use compiler.types.types.SIMD_ROP_MASK_ALL
+use compiler.types.types.SIMD_ROP_MASK_ANY
+use compiler.types.types.SIMD_ROP_MASK_NONE
 use compiler.mir.mir.MIR_RVALUE_BINARY_OP
 use compiler.mir.mir.MIR_RVALUE_CAST
 use compiler.mir.mir.MIR_RVALUE_DISCRIMINANT
@@ -8215,6 +8254,9 @@ fn mb_build_binary_expr(b: mut_view<MirBuilder>, expr: *mut HirExpr, dest: mut_v
         mb_build_op_trait_binary(mut_view(*b), unsafe { (*mp) as *mut HirItem }, op, left_expr, right_expr, dest, view(sp));
         return;
     }
+    if mb_try_build_simd_binary(mut_view(*b), op, left_expr, right_expr, view(*dest), view(sp)) {
+        return;
+    }
 
     // Short-circuit && and ||
     if op == BINOP_LOGAND || op == BINOP_LOGOR {
@@ -9479,6 +9521,9 @@ pub fn mir_build_expr(
             if has_dest {
                 mb_emit_assign_use(mut_view(*b), view(*dest), view(neg_op), view(sp));
             }
+            return;
+        }
+        if mb_try_build_simd_unary(mut_view(*b), uop, inner_expr, (TypeId { v: e_ty.v }), mut_view(*dest), has_dest, view(sp)) {
             return;
         }
         let mut inner_op = MirOperand {
@@ -10851,6 +10896,269 @@ fn mb_try_build_intrinsic_call(
     mb_build_intrinsic_mir_op(mut_view(*b), iref, arg0, arg1, mut_view(*dest), sp)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// T464 (SPEC-42 AXS-SIMD-033 item 1, SPEC-04 AXS-EXT-042): lowering of `simd_*` intrinsic calls and of the
+// lane-wise operators on `Vector<T, N>` / `Mask<N>` to the six SIMD rvalues (operand layouts: mir.ax).
+// ---------------------------------------------------------------------------------------------------------------
+
+fn mb_simd_info(b: view<MirBuilder>, ty: TypeId) -> SimdTypeInfo {
+    unsafe { simd_type_info(view((*b.thir).interner), TypeId { v: ty.v }) }
+}
+
+// The SIMD intrinsic a call's callee names (`shape == SIMD_SHAPE_NONE` when it is not one).
+fn mb_simd_callee(b: mut_view<MirBuilder>, callee_expr: *mut HirExpr) -> SimdIntrinsic {
+    let none = simd_intrinsic_lookup(StrView { ptr: 0 as *const u8, len: 0 });
+    if (callee_expr as usize) == 0 || (unsafe { (*callee_expr).kind }) != HIR_EXPR_PATH {
+        return none;
+    }
+    let sym_v = unsafe { (*callee_expr).path.symbol.v };
+    let mut item: *mut HirItem = 0 as *mut HirItem;
+    if sym_v != 0u32 {
+        item = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, SymbolId { v: sym_v });
+    }
+    if (item as usize) == 0 || (unsafe { (*item).kind }) != HIR_ITEM_FN || !mb_has_intrinsic_attr(b.str_in, b.db, item) {
+        return none;
+    }
+    simd_intrinsic_lookup(mb_item_name_sv(view(*b), item))
+}
+
+fn mb_simd_alloc_ops(b: mut_view<MirBuilder>, n: usize) -> *mut MirOperand {
+    let cnt: usize = if n == 0 { 1 } else { n };
+    let bytes = mir_mul_usize(cnt, size_of<MirOperand>());
+    unsafe { arena_alloc_raw(mut_view(*b.arena), bytes, align_of<MirOperand>()) as *mut MirOperand }
+}
+
+fn mb_simd_emit(
+    b: mut_view<MirBuilder>,
+    dest: view<MirPlace>,
+    kind: u8,
+    op: u8,
+    lanes: u64,
+    ops: *mut MirOperand,
+    n: usize,
+    sp: view<Span>
+) {
+    let rv = MirRvalue {
+        kind: kind,
+        use_op: mb_intr_copy_op(mir_local_place(0u32)),
+        repeat_count: lanes,
+        repeat_count_op: 0 as *mut MirOperand,
+        borrow_kind: MIR_BORROW_SHARED,
+        place: mir_local_place(0u32),
+        cast_kind: MIR_CAST_INT_TO_INT,
+        target_ty: TypeId { v: 0u32 },
+        bin_op: op,
+        lhs: mb_intr_copy_op(mir_local_place(0u32)),
+        rhs: mb_intr_copy_op(mir_local_place(0u32)),
+        un_op: MIR_UNOP_NOT,
+        variant_idx: 0u32,
+        operands: ops,
+        operand_count: n,
+    };
+    mb_emit_assign(mut_view(*b), dest, view(rv), sp);
+}
+
+// Builds the call arguments left to right into `ops`, spilling an earlier operand when a later argument writes
+// the place it reads (AXS-SEM-040, as `mb_build_intrinsic_mir_op` does for two operands). Returns the count.
+fn mb_simd_build_args(b: mut_view<MirBuilder>, args: *mut HirExpr, ops: *mut MirOperand, max: usize, sp: view<Span>) -> usize {
+    let mut n: usize = 0;
+    let mut a: *mut HirExpr = args;
+    while (a as usize) != 0 && n < max {
+        let mut k: usize = 0;
+        let mut prev: *mut HirExpr = args;
+        while k < n {
+            let pty = mb_expr_ty(mut_view(*b), prev);
+            let kp = unsafe { mir_op_at(ops, k) };
+            unsafe { mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(*kp), TypeId { v: pty.v }, sp, a); }
+            prev = unsafe { (*prev).next };
+            k = k + 1;
+        }
+        let mut op = mb_intr_copy_op(mir_local_place(0u32));
+        mb_build_expr_as_operand(mut_view(*b), a, mut_view(op));
+        let np = unsafe { mir_op_at(ops, n) };
+        unsafe { mir_copy_operand(mut_view(*np), view(op)); }
+        n = n + 1;
+        a = unsafe { (*a).next };
+    }
+    n
+}
+
+fn mb_try_build_simd_call(
+    b: mut_view<MirBuilder>,
+    expr: *mut HirExpr,
+    dest: mut_view<MirPlace>,
+    has_dest: bool,
+    sp: view<Span>
+) -> bool {
+    let si = mb_simd_callee(mut_view(*b), unsafe { (*expr).callee });
+    if si.shape == SIMD_SHAPE_NONE {
+        return false;
+    }
+    let args: *mut HirExpr = unsafe { (*expr).args };
+    let res_ty = mb_expr_ty(mut_view(*b), expr);
+    let mut target = mir_local_place(0u32);
+    if has_dest {
+        mir_copy_place(mut_view(target), view(*dest));
+    } else {
+        target = mb_intr_temp(mut_view(*b), res_ty.v, sp);
+    }
+    let rinfo = mb_simd_info(view(*b), TypeId { v: res_ty.v });
+    let arg0_ty = if (args as usize) != 0 { mb_expr_ty(mut_view(*b), args) } else { TypeId { v: 0u32 } };
+    let a0info = mb_simd_info(view(*b), TypeId { v: arg0_ty.v });
+    if si.shape == SIMD_SHAPE_SHUFFLE {
+        // Operands: lhs, rhs, then the constant selectors of the `[M]u32` literal (checked by typeck).
+        let a1: *mut HirExpr = if (args as usize) != 0 { unsafe { (*args).next } } else { 0 as *mut HirExpr };
+        let a2: *mut HirExpr = if (a1 as usize) != 0 { unsafe { (*a1).next } } else { 0 as *mut HirExpr };
+        let mut m: usize = 0;
+        let mut e: *mut HirExpr = if (a2 as usize) != 0 { unsafe { (*a2).elems } } else { 0 as *mut HirExpr };
+        while (e as usize) != 0 {
+            m = m + 1;
+            e = unsafe { (*e).next };
+        }
+        let ops = mb_simd_alloc_ops(mut_view(*b), 2 + m);
+        let n = mb_simd_build_args(mut_view(*b), args, ops, 2, sp);
+        let u32_v = unsafe { (*b.thir).interner.t_u32.v };
+        let mut j: usize = 0;
+        e = if (a2 as usize) != 0 { unsafe { (*a2).elems } } else { 0 as *mut HirExpr };
+        while (e as usize) != 0 {
+            let val = unsafe { (*e).literal.int_val };
+            let c_op = mb_intr_const_op(u32_v, val);
+            let jp = unsafe { mir_op_at(ops, n + j) };
+            unsafe { mir_copy_operand(mut_view(*jp), view(c_op)); }
+            j = j + 1;
+            e = unsafe { (*e).next };
+        }
+        let lanes = (a0info.lanes & 0xFFFFFFFFu64) | ((m as u64) << 32u64);
+        mb_simd_emit(mut_view(*b), view(target), MIR_RVALUE_SHUFFLE, 0u8, lanes, ops, n + j, sp);
+        return true;
+    }
+    let ops = mb_simd_alloc_ops(mut_view(*b), 4);
+    let n = mb_simd_build_args(mut_view(*b), args, ops, 4, sp);
+    let mut kind: u8 = MIR_RVALUE_VECTOR_OP;
+    let mut lanes: u64 = rinfo.lanes;
+    if si.shape == SIMD_SHAPE_SPLAT {
+        kind = MIR_RVALUE_SPLAT;
+    } else if si.shape == SIMD_SHAPE_EXTRACT {
+        kind = MIR_RVALUE_EXTRACT;
+        lanes = a0info.lanes;
+    } else if si.shape == SIMD_SHAPE_INSERT {
+        kind = MIR_RVALUE_INSERT;
+    } else if si.shape == SIMD_SHAPE_REDUCE {
+        kind = MIR_RVALUE_REDUCE;
+        lanes = a0info.lanes;
+    } else if si.shape == SIMD_SHAPE_CMP || si.shape == SIMD_SHAPE_STORE_MASKED || si.shape == SIMD_SHAPE_SCATTER ||
+               si.shape == SIMD_SHAPE_BITCAST {
+        lanes = a0info.lanes;
+    }
+    mb_simd_emit(mut_view(*b), view(target), kind, si.op, lanes, ops, n, sp);
+    true
+}
+
+// Lane-wise binary operator on `Vector` / `Mask` operands; `==` / `!=` compare whole values (`bool`, AXS-SIMD-003):
+// vectors lower to `VectorOp(Eq|Ne)` + `Reduce(MaskAll|MaskAny)`, masks to `VectorOp(BitXor)` + `Reduce(MaskNone|MaskAny)`.
+fn mb_try_build_simd_binary(
+    b: mut_view<MirBuilder>,
+    op: u8,
+    left_expr: *mut HirExpr,
+    right_expr: *mut HirExpr,
+    dest: view<MirPlace>,
+    sp: view<Span>
+) -> bool {
+    let lty = mb_expr_ty(mut_view(*b), left_expr);
+    let info = mb_simd_info(view(*b), TypeId { v: lty.v });
+    if info.kind == 0u8 {
+        return false;
+    }
+    let mut vop: u8 = 255u8;
+    if op == BINOP_ADD { vop = SIMD_VOP_ADD; }
+    else if op == BINOP_SUB { vop = SIMD_VOP_SUB; }
+    else if op == BINOP_MUL { vop = SIMD_VOP_MUL; }
+    else if op == BINOP_DIV { vop = SIMD_VOP_DIV; }
+    else if op == BINOP_REM { vop = SIMD_VOP_REM; }
+    else if op == BINOP_BITAND { vop = SIMD_VOP_BIT_AND; }
+    else if op == BINOP_BITOR { vop = SIMD_VOP_BIT_OR; }
+    else if op == BINOP_BITXOR { vop = SIMD_VOP_BIT_XOR; }
+    else if op == BINOP_SHL { vop = SIMD_VOP_SHL; }
+    else if op == BINOP_SHR { vop = SIMD_VOP_SHR; }
+    else if op == BINOP_EQ || op == BINOP_NE { vop = 254u8; }
+    if vop == 255u8 {
+        return false;
+    }
+    let ops = mb_simd_alloc_ops(mut_view(*b), 2);
+    let mut lhs = mb_intr_copy_op(mir_local_place(0u32));
+    mb_build_expr_as_operand(mut_view(*b), left_expr, mut_view(lhs));
+    mb_snapshot_op_if_expr_writes(mut_view(*b), mut_view(lhs), TypeId { v: lty.v }, sp, right_expr);
+    let mut rhs = mb_intr_copy_op(mir_local_place(0u32));
+    mb_build_expr_as_operand(mut_view(*b), right_expr, mut_view(rhs));
+    let p0 = unsafe { mir_op_at(ops, 0) };
+    let p1 = unsafe { mir_op_at(ops, 1) };
+    unsafe {
+        mir_copy_operand(mut_view(*p0), view(lhs));
+        mir_copy_operand(mut_view(*p1), view(rhs));
+    }
+    if vop != 254u8 {
+        mb_simd_emit(mut_view(*b), dest, MIR_RVALUE_VECTOR_OP, vop, info.lanes, ops, 2, sp);
+        return true;
+    }
+    let mask_ty = unsafe { intern_mask_ty(mut_view((*b.thir).interner), info.lanes) };
+    let m = mb_intr_temp(mut_view(*b), mask_ty.v, sp);
+    let mut rop: u8 = SIMD_ROP_MASK_ANY;
+    if info.kind == TY_MASK {
+        mb_simd_emit(mut_view(*b), view(m), MIR_RVALUE_VECTOR_OP, SIMD_VOP_BIT_XOR, info.lanes, ops, 2, sp);
+        if op == BINOP_EQ {
+            rop = SIMD_ROP_MASK_NONE;
+        }
+    } else {
+        let cop: u8 = if op == BINOP_EQ { SIMD_VOP_EQ } else { SIMD_VOP_NE };
+        mb_simd_emit(mut_view(*b), view(m), MIR_RVALUE_VECTOR_OP, cop, info.lanes, ops, 2, sp);
+        if op == BINOP_EQ {
+            rop = SIMD_ROP_MASK_ALL;
+        }
+    }
+    let rops = mb_simd_alloc_ops(mut_view(*b), 1);
+    let m_op = mb_intr_copy_op(m);
+    let rp = unsafe { mir_op_at(rops, 0) };
+    unsafe { mir_copy_operand(mut_view(*rp), view(m_op)); }
+    mb_simd_emit(mut_view(*b), dest, MIR_RVALUE_REDUCE, rop, info.lanes, rops, 1, sp);
+    true
+}
+
+// Lane-wise `-v`, `!v` / `~v` on `Vector` / `Mask` operands.
+fn mb_try_build_simd_unary(
+    b: mut_view<MirBuilder>,
+    uop: u8,
+    inner_expr: *mut HirExpr,
+    e_ty: TypeId,
+    dest: mut_view<MirPlace>,
+    has_dest: bool,
+    sp: view<Span>
+) -> bool {
+    let ity = mb_expr_ty(mut_view(*b), inner_expr);
+    let info = mb_simd_info(view(*b), TypeId { v: ity.v });
+    if info.kind == 0u8 {
+        return false;
+    }
+    let mut vop: u8 = 255u8;
+    if uop == UNOP_NEG { vop = SIMD_VOP_NEG; }
+    else if uop == UNOP_NOT || uop == UNOP_BITNOT { vop = SIMD_VOP_BIT_NOT; }
+    if vop == 255u8 {
+        return false;
+    }
+    let ops = mb_simd_alloc_ops(mut_view(*b), 1);
+    let mut x = mb_intr_copy_op(mir_local_place(0u32));
+    mb_build_expr_as_operand(mut_view(*b), inner_expr, mut_view(x));
+    let xp = unsafe { mir_op_at(ops, 0) };
+    unsafe { mir_copy_operand(mut_view(*xp), view(x)); }
+    let mut target = mir_local_place(0u32);
+    if has_dest {
+        mir_copy_place(mut_view(target), view(*dest));
+    } else {
+        target = mb_intr_temp(mut_view(*b), e_ty.v, sp);
+    }
+    mb_simd_emit(mut_view(*b), view(target), MIR_RVALUE_VECTOR_OP, vop, info.lanes, ops, 1, sp);
+    true
+}
+
 fn mb_build_intrinsic_mir_op(
     b: mut_view<MirBuilder>,
     iref: IntrinsicRef,
@@ -11703,6 +12011,9 @@ fn mb_build_control_or_call_expr(
         };
         if (callee_expr as usize) != 0 && (unsafe { (*callee_expr).kind }) == HIR_EXPR_PATH {
             if mb_try_build_intrinsic_call(mut_view(*b), expr, mut_view(*dest), has_dest, view(sp)) {
+                return;
+            }
+            if mb_try_build_simd_call(mut_view(*b), expr, mut_view(*dest), has_dest, view(sp)) {
                 return;
             }
             if mb_try_build_atomic_call(mut_view(*b), expr, mut_view(*dest), has_dest, view(sp)) {

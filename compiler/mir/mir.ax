@@ -56,6 +56,16 @@ use compiler.types.types.intern_tuple_ty
 use compiler.types.types.intern_fn_ty
 use compiler.types.types.type_get
 use compiler.types.types.typeid_at
+use compiler.types.types.TY_VECTOR
+use compiler.types.types.TY_MASK
+use compiler.types.types.intern_vector_ty
+use compiler.types.types.intern_mask_ty
+use compiler.types.types.simd_lit_sv
+use compiler.types.types.simd_sv_eq
+use compiler.types.types.simd_vop_name
+use compiler.types.types.simd_rop_name
+use compiler.types.types.SIMD_VOP_COUNT
+use compiler.types.types.SIMD_ROP_COUNT
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -276,6 +286,39 @@ pub const MIR_RVALUE_BINARY_OP: u8 = 6u8;
 pub const MIR_RVALUE_UNARY_OP: u8 = 7u8;
 pub const MIR_RVALUE_DISCRIMINANT: u8 = 8u8;
 pub const MIR_RVALUE_AGGREGATE: u8 = 9u8;
+// T464 (SPEC-42 AXS-SIMD-033, SPEC-04 AXS-EXT-042): portable SIMD rvalues. Every operand lives in
+// `operands[0..operand_count]` (read in order, like an aggregate); `bin_op` holds the `SIMD_VOP_*` /
+// `SIMD_ROP_*` code (compiler/types/types.ax); `repeat_count` holds the lane count `N` (for `Shuffle`:
+// `N | (M << 32)`). Operand layouts:
+//   VectorOp  : lane-wise operands in spec order (`Select`: mask, on_true, on_false; `LoadMasked`: slice,
+//               offset, mask, passthrough; `Gather`: slice, indices, mask, passthrough; `StoreMasked`: v, dst,
+//               offset, mask; `Scatter`: v, dst, indices, mask - the last two assign `()`).
+//   Splat     : src.        Extract: vec, idx.        Insert: vec, idx, val.
+//   Shuffle   : lhs, rhs, then the M selectors as `u32` constants.
+//   Reduce    : src (and an optional init).
+// Text: `VectorOp(Add, 4; a, b)`, `Splat(4; x)`, `Extract(4; v, i)`, `Insert(4; v, i, x)`,
+// `Shuffle(4, 4; a, b, [0, 5, 2, 7])` (input N, output M), `Reduce(Add, 4; v)`.
+pub const MIR_RVALUE_VECTOR_OP: u8 = 10u8;
+pub const MIR_RVALUE_SPLAT: u8 = 11u8;
+pub const MIR_RVALUE_EXTRACT: u8 = 12u8;
+pub const MIR_RVALUE_INSERT: u8 = 13u8;
+pub const MIR_RVALUE_SHUFFLE: u8 = 14u8;
+pub const MIR_RVALUE_REDUCE: u8 = 15u8;
+
+// T464: true for the six SIMD rvalue kinds (all operands in `operands`).
+pub fn mir_rvalue_is_simd(k: u8) -> bool {
+    k >= MIR_RVALUE_VECTOR_OP && k <= MIR_RVALUE_REDUCE
+}
+
+// T464: lane count `N` of a SIMD rvalue (the input lane count for `Shuffle`).
+pub fn mir_simd_lanes(rv: view<MirRvalue>) -> u64 {
+    rv.repeat_count & 0xFFFFFFFFu64
+}
+
+// T464: output lane count `M` of a `Shuffle`.
+pub fn mir_simd_lanes_out(rv: view<MirRvalue>) -> u64 {
+    rv.repeat_count >> 32u64
+}
 
 // Marker stored in `MirRvalue.variant_idx` for non-aggregate rvalues synthesized by
 // `mb_build_intrinsic_mir_op` (`compiler/mir/builder.ax`) so `-O1` constant folding
@@ -1750,6 +1793,70 @@ pub fn mir_print_binop(out: mut_view<DiagBuffer>, op: u8) {
     }
 }
 
+fn mir_push_sv(out: mut_view<DiagBuffer>, sv: StrView) {
+    let mut i: usize = 0;
+    while i < sv.len {
+        diag_buf_push_byte(mut_view(*out), unsafe { *(sv.ptr + i) });
+        i = i + 1;
+    }
+}
+
+// T464: text form of the six SIMD rvalues (see MIR_RVALUE_VECTOR_OP).
+fn mir_print_simd_rvalue(out: mut_view<DiagBuffer>, rv: view<MirRvalue>) {
+    let k = rv.kind;
+    if k == MIR_RVALUE_VECTOR_OP {
+        mir_push_sv(mut_view(*out), simd_lit_sv("VectorOp("));
+        mir_push_sv(mut_view(*out), simd_vop_name(rv.bin_op));
+        mir_push_sv(mut_view(*out), simd_lit_sv(", "));
+    } else if k == MIR_RVALUE_SPLAT {
+        mir_push_sv(mut_view(*out), simd_lit_sv("Splat("));
+    } else if k == MIR_RVALUE_EXTRACT {
+        mir_push_sv(mut_view(*out), simd_lit_sv("Extract("));
+    } else if k == MIR_RVALUE_INSERT {
+        mir_push_sv(mut_view(*out), simd_lit_sv("Insert("));
+    } else if k == MIR_RVALUE_SHUFFLE {
+        mir_push_sv(mut_view(*out), simd_lit_sv("Shuffle("));
+    } else {
+        mir_push_sv(mut_view(*out), simd_lit_sv("Reduce("));
+        mir_push_sv(mut_view(*out), simd_rop_name(rv.bin_op));
+        mir_push_sv(mut_view(*out), simd_lit_sv(", "));
+    }
+    mir_buf_push_u64(mut_view(*out), mir_simd_lanes(rv));
+    let mut nvals: usize = rv.operand_count;
+    if k == MIR_RVALUE_SHUFFLE {
+        mir_push_sv(mut_view(*out), simd_lit_sv(", "));
+        mir_buf_push_u64(mut_view(*out), mir_simd_lanes_out(rv));
+        if nvals > 2 {
+            nvals = 2;
+        }
+    }
+    diag_buf_push_byte(mut_view(*out), 59u8);
+    let mut i: usize = 0;
+    while i < nvals {
+        if i > 0 {
+            diag_buf_push_byte(mut_view(*out), 44u8);
+        }
+        diag_buf_push_byte(mut_view(*out), 32u8);
+        let opp = unsafe { mir_op_at(rv.operands, i) };
+        unsafe { mir_print_operand(mut_view(*out), view(*opp)); }
+        i = i + 1;
+    }
+    if k == MIR_RVALUE_SHUFFLE {
+        mir_push_sv(mut_view(*out), simd_lit_sv(", ["));
+        let mut j: usize = 2;
+        while j < rv.operand_count {
+            if j > 2 {
+                mir_push_sv(mut_view(*out), simd_lit_sv(", "));
+            }
+            let sel = unsafe { (*mir_op_at(rv.operands, j)).constant.val };
+            mir_buf_push_u64(mut_view(*out), sel);
+            j = j + 1;
+        }
+        diag_buf_push_byte(mut_view(*out), 93u8);
+    }
+    diag_buf_push_byte(mut_view(*out), 41u8);
+}
+
 pub fn mir_print_rvalue(out: mut_view<DiagBuffer>, rv: view<MirRvalue>) {
     if rv.kind == MIR_RVALUE_USE {
         mir_print_operand(mut_view(*out), view(rv.use_op));
@@ -1844,6 +1951,8 @@ pub fn mir_print_rvalue(out: mut_view<DiagBuffer>, rv: view<MirRvalue>) {
         mir_push_str(mut_view(*out), 145, 13);
         mir_print_place(mut_view(*out), view(rv.place));
         diag_buf_push_byte(mut_view(*out), 41u8);
+    } else if mir_rvalue_is_simd(rv.kind) {
+        mir_print_simd_rvalue(mut_view(*out), rv);
     } else if rv.kind == MIR_RVALUE_AGGREGATE {
         diag_buf_push_byte(mut_view(*out), 97u8);
         mir_push_str(mut_view(*out), 159, 17);
@@ -1951,6 +2060,45 @@ pub fn mir_print_ext(out: mut_view<DiagBuffer>, body: view<MirBody>, interner: *
                     };
                     diag_buf_push_u32(mut_view(*out), rv);
                     mir_push_str(mut_view(*out), 267, 2);
+                }
+            }
+            if (ty_ptr as usize) != 0 && ((unsafe { (*ty_ptr).kind }) == TY_VECTOR || (unsafe { (*ty_ptr).kind }) == TY_MASK) {
+                // T464: `type N = Vector<type#E, L>;` / `type N = Mask<L>;` so a dump with vector locals re-parses.
+                let mut seen: bool = false;
+                let mut prev: usize = 0;
+                while (prev < ti_idx) {
+                    let decl_p = unsafe { mir_local_at(body.locals, prev) };
+                    if (unsafe { (*decl_p).ty.v }) == tid_v {
+                        seen = true;
+                        break;
+                    }
+                    prev = prev + 1;
+                }
+                if !seen {
+                    let is_vec = (unsafe { (*ty_ptr).kind }) == TY_VECTOR;
+                    let lanes = unsafe { (*ty_ptr).array_len };
+                    let elem_v = unsafe { (*ty_ptr).elem.v };
+                    mir_push_spaces(mut_view(*out), 4);
+                    mir_push_sv(mut_view(*out), simd_lit_sv("type "));
+                    diag_buf_push_u32(mut_view(*out), tid_v);
+                    mir_push_sv(mut_view(*out), simd_lit_sv(" = "));
+                    if is_vec {
+                        mir_push_sv(mut_view(*out), simd_lit_sv("Vector<"));
+                        if elem_v == TYPEID_F32 {
+                            mir_push_sv(mut_view(*out), simd_lit_sv("f32"));
+                        } else if elem_v == TYPEID_F64 {
+                            mir_push_sv(mut_view(*out), simd_lit_sv("f64"));
+                        } else {
+                            mir_push_sv(mut_view(*out), simd_lit_sv("type#"));
+                            diag_buf_push_u32(mut_view(*out), elem_v);
+                        }
+                        mir_push_sv(mut_view(*out), simd_lit_sv(", "));
+                    } else {
+                        mir_push_sv(mut_view(*out), simd_lit_sv("Mask<"));
+                    }
+                    mir_buf_push_u64(mut_view(*out), lanes);
+                    mir_push_sv(mut_view(*out), simd_lit_sv(">;"));
+                    diag_buf_push_byte(mut_view(*out), 10u8);
                 }
             }
             ti_idx = ti_idx + 1;
@@ -3116,6 +3264,141 @@ fn mp_try_parse_binop(p: mut_view<MirParser>) -> u8 {
     255u8
 }
 
+// T464: matches the literal bytes of `lit` after whitespace.
+fn mp_match_lit(p: mut_view<MirParser>, lit: str) -> bool {
+    mp_skip_ws(mut_view(*p));
+    let sv = simd_lit_sv(lit);
+    if p.pos + sv.len > p.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < sv.len {
+        if (unsafe { *(p.src + p.pos + i) }) != (unsafe { *(sv.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    p.pos = p.pos + sv.len;
+    true
+}
+
+// T464: reads a run of ASCII letters (an op name such as `WrappingAdd`).
+fn mp_read_word(p: mut_view<MirParser>) -> StrView {
+    mp_skip_ws(mut_view(*p));
+    let start = p.pos;
+    while (p.pos) < p.len {
+        let c = unsafe { *(p.src + p.pos) };
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) {
+            break;
+        }
+        p.pos = p.pos + 1;
+    }
+    StrView { ptr: unsafe { p.src + start }, len: p.pos - start }
+}
+
+// T464 (SPEC-42 AXS-SIMD-033): parses `VectorOp(Op, N; ...)`, `Splat(N; ...)`, `Extract(N; ...)`,
+// `Insert(N; ...)`, `Shuffle(N, M; a, b, [i, ...])` and `Reduce(Op, N; ...)`; false when none starts here.
+fn mp_parse_simd_rvalue(
+    p: mut_view<MirParser>,
+    interner: mut_view<TypeInterner>,
+    arena: mut_view<Arena>,
+    type_map: *const TypeId,
+    out: mut_view<MirRvalue>
+) -> bool {
+    let mut kind: u8 = 0u8;
+    if mp_match_lit(mut_view(*p), "VectorOp(") {
+        kind = MIR_RVALUE_VECTOR_OP;
+    } else if mp_match_lit(mut_view(*p), "Splat(") {
+        kind = MIR_RVALUE_SPLAT;
+    } else if mp_match_lit(mut_view(*p), "Extract(") {
+        kind = MIR_RVALUE_EXTRACT;
+    } else if mp_match_lit(mut_view(*p), "Insert(") {
+        kind = MIR_RVALUE_INSERT;
+    } else if mp_match_lit(mut_view(*p), "Shuffle(") {
+        kind = MIR_RVALUE_SHUFFLE;
+    } else if mp_match_lit(mut_view(*p), "Reduce(") {
+        kind = MIR_RVALUE_REDUCE;
+    } else {
+        return false;
+    }
+    out.kind = kind;
+    if kind == MIR_RVALUE_VECTOR_OP || kind == MIR_RVALUE_REDUCE {
+        let w = mp_read_word(mut_view(*p));
+        let count: u8 = if kind == MIR_RVALUE_VECTOR_OP { SIMD_VOP_COUNT } else { SIMD_ROP_COUNT };
+        let mut found: u8 = 255u8;
+        let mut op: u8 = 0u8;
+        while op < count {
+            let nm = if kind == MIR_RVALUE_VECTOR_OP { simd_vop_name(op) } else { simd_rop_name(op) };
+            if simd_sv_eq(view(w), view(nm)) {
+                found = op;
+                break;
+            }
+            op = op + 1u8;
+        }
+        if found == 255u8 {
+            p.failed = true;
+            found = 0u8;
+        }
+        out.bin_op = found;
+        let _ = mp_match_lit(mut_view(*p), ",");
+    }
+    let lanes = mp_parse_u64(mut_view(*p));
+    let mut lanes_out: u64 = 0u64;
+    if kind == MIR_RVALUE_SHUFFLE {
+        let _ = mp_match_lit(mut_view(*p), ",");
+        lanes_out = mp_parse_u64(mut_view(*p));
+    }
+    out.repeat_count = (lanes & 0xFFFFFFFFu64) | (lanes_out << 32u64);
+    let _ = mp_match_lit(mut_view(*p), ";");
+    let cap: usize = 72;
+    let ops = arena_alloc_raw(mut_view(*arena), mir_mul_usize(cap, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand;
+    let mut n: usize = 0;
+    loop {
+        if mp_match_lit(mut_view(*p), ")") || p.pos >= p.len || p.failed {
+            break;
+        }
+        let before = p.pos;
+        if kind == MIR_RVALUE_SHUFFLE && mp_match_lit(mut_view(*p), "[") {
+            loop {
+                if mp_match_lit(mut_view(*p), "]") || p.pos >= p.len {
+                    break;
+                }
+                let sel_before = p.pos;
+                let sel = mp_parse_u64(mut_view(*p));
+                if p.pos == sel_before {
+                    p.failed = true;
+                    break;
+                }
+                if n < cap {
+                    let c_op = mir_op_const_int(interner.t_u32.v, sel);
+                    let dstp = unsafe { mir_op_at(ops, n) };
+                    unsafe { mir_copy_operand(mut_view(*dstp), view(c_op)); }
+                    n = n + 1;
+                }
+                let _ = mp_match_lit(mut_view(*p), ",");
+            }
+        } else {
+            let mut tmp_op = mir_op_copy_local(0u32);
+            mp_parse_operand(mut_view(*p), mut_view(*interner), mut_view(*arena), type_map, mut_view(tmp_op));
+            if n < cap {
+                let dstp = unsafe { mir_op_at(ops, n) };
+                unsafe { mir_copy_operand(mut_view(*dstp), view(tmp_op)); }
+                n = n + 1;
+            }
+        }
+        if p.pos == before {
+            p.failed = true;
+            break;
+        }
+        let _ = mp_match_lit(mut_view(*p), ",");
+    }
+    out.operand_count = n;
+    if n > 0 {
+        out.operands = ops;
+    }
+    true
+}
+
 fn mp_parse_rvalue(
     p: mut_view<MirParser>,
     interner: mut_view<TypeInterner>,
@@ -3125,6 +3408,9 @@ fn mp_parse_rvalue(
 ) {
     mir_rvalue_reset(mut_view(*out), MIR_RVALUE_USE);
     mp_skip_ws(mut_view(*p));
+    if mp_parse_simd_rvalue(mut_view(*p), mut_view(*interner), mut_view(*arena), type_map, mut_view(*out)) {
+        return;
+    }
 
     if mp_match_bytes(mut_view(*p), 479, 4) {
         out.kind = MIR_RVALUE_REF;
@@ -3663,6 +3949,29 @@ pub fn mir_parse(text: StrView, interner: mut_view<TypeInterner>, arena: mut_vie
         let tid = mp_parse_u32(mut_view(p));
         mp_match_bytes(mut_view(p), 716, 1);
         mp_skip_ws(mut_view(p));
+        // T464: `type <id> = Vector<T, N>;` / `type <id> = Mask<N>;`
+        if mp_match_lit(mut_view(p), "Vector<") {
+            let el = mp_parse_type(mut_view(p), mut_view(*interner), type_map as *const TypeId);
+            let _ = mp_match_lit(mut_view(p), ",");
+            let ln = mp_parse_u64(mut_view(p));
+            let _ = mp_match_lit(mut_view(p), ">");
+            let _ = mp_match_lit(mut_view(p), ";");
+            let vt = intern_vector_ty(mut_view(*interner), el, ln);
+            if tid < 1024u32 {
+                unsafe { (*typeid_at(type_map, tid as usize)).v = vt.v; }
+            }
+            continue;
+        }
+        if mp_match_lit(mut_view(p), "Mask<") {
+            let ln = mp_parse_u64(mut_view(p));
+            let _ = mp_match_lit(mut_view(p), ">");
+            let _ = mp_match_lit(mut_view(p), ";");
+            let mt = intern_mask_ty(mut_view(*interner), ln);
+            if tid < 1024u32 {
+                unsafe { (*typeid_at(type_map, tid as usize)).v = mt.v; }
+            }
+            continue;
+        }
         if (p.pos + 2) <= p.len &&
             (unsafe { *(p.src + p.pos + 0) }) == 102u8 &&
             (unsafe { *(p.src + p.pos + 1) }) == 110u8 {
