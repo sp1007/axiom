@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 160
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/link/extern_method_name_clash]
 locks: [compiler/lir/builder.ax, compiler/link/pe.ax, compiler/backend/session.ax, std/sys/windows/iocp.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ABI-018]
+started: 2026-12-02 14:01:06
+agent: T541-impl
 ---
 # T541 — Extern import names must not collide with Axiom method symbols
 
@@ -50,3 +52,4 @@ symbols.
 
 ## Log
 - 2026-11-25 created by architect (triage after T427 accept, `_workspaces/reports/triage-2026-11-25-T427.md`)
+- 2026-12-02 14:01:06 started (attempt 1) T541-impl

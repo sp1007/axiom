@@ -14,8 +14,9 @@ paths: [compiler/types, compiler/hir, compiler/mir, tests/typeck/simd, tests/mir
 locks: [compiler/verify/verifier.ax, compiler/diag/code.ax, compiler/syntax/parse.ax, compiler/resolve/resolver.ax, compiler/traits/solver.ax, compiler/traits/mono.ax, compiler/own/init.ax, compiler/own/cap.ax, compiler/opt/dce.ax, compiler/interp_opt/session.ax]
 spec: [spec/SPEC-42-simd.md, spec/SPEC-04-core-extensibility.md, 0095, tasks/0341, tasks/0344, tasks/0347]
 covers: [REQ-SIMD-054, REQ-SIMD-055, REQ-SIMD-056, REQ-SIMD-057, REQ-SIMD-098, REQ-SIMD-099, REQ-SIMD-107, REQ-SIMD-111, REQ-SIMD-112, REQ-SIMD-113, REQ-SIMD-114, REQ-SIMD-115, REQ-SIMD-116, REQ-SIMD-178, REQ-SIMD-179, REQ-SIMD-183, REQ-SIMD-184, REQ-SIMD-248, REQ-SIMD-249, REQ-SIMD-250, REQ-SIMD-251, REQ-SIMD-252, REQ-SIMD-253, REQ-SIMD-254, REQ-SIMD-329]
-started: 2026-12-02 09:44:24
-agent: axiom-semantics
+started: 2026-12-02 13:18:20
+unblocks: 1
+agent: T464-impl
 ---
 # T464 — E12.3 — TypeKind.Vector/Mask, MIR VectorOp/Splat/Shuffle/Reduce lowering & verifier rules
 
@@ -47,3 +48,6 @@ Activate `TypeKind.Vector` and `TypeKind.Mask` (`AXS-EXT-020`), `ConstValue.Vect
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
 - 2026-12-02 locks widened by coordinator with 8 verified frontend-to-MIR files (`parse.ax`, `resolver.ax`, `solver.ax`, `mono.ax`, `init.ax`, `cap.ax`, `dce.ax`, `interp_opt/session.ax`) per `_workspaces/reports/T464-report.md`
 - 2026-12-02 09:44:24 started (attempt 1) axiom-semantics
+- 2026-12-02 13:18:00 block: T464 impl: STATUS BLOCKED — needs locks widened to 8 more files (parse.ax, resolver.ax, solver.ax, mono.ax, own/init.ax, own/cap.ax, opt/dce.ax, interp_opt/session.ax); see report
+- 2026-12-02 13:18:14 unblocked (cycle 1) 
+- 2026-12-02 13:18:20 started (attempt 1) T464-impl
