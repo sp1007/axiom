@@ -1,0 +1,240 @@
+// test: run
+// modes: interp native
+// timeout: 180
+// covers: REQ-ASY-155 REQ-ASY-152 REQ-ASY-168 REQ-CONC-153
+// stdout: OK direct_mt_taskgroup_io clients=3 bytes=36 server=36 spinners=2 inflight=0\n
+// QA (T311 phase gate): the direct forms of the T428 follow-ups F1, F2, F6 and F7 together, on the multi-worker
+// `Executor` (two workers) inside a live-std `TaskGroup` (F3/F4 direct forms are `taskgroup_async_io.ax`).
+//   F7: every client task takes its peer `SocketAddr` as a parameter and keeps it, together with a `SleepFuture`,
+//       across `.await` (no "pass the port and rebuild the address" workaround).
+//   F2: the three clients connect concurrently while the echo server is still busy with the first connection; the
+//       other two wait in the listener backlog (no connect-retry loop, no accept-before-connect ordering).
+//   F1: clients and server read/write through raw pointers into byte arrays that are locals of their own `async fn`
+//       (slice `read`/`write` of `AsyncRead`/`AsyncWrite`; the future migrates between the two worker threads).
+//   F6: two spinner tasks re-queue themselves with `yield_now()` until all three clients are done, so both workers
+//       always find a runnable task; the I/O completes only because a busy worker still turns the reactor.
+// Every byte is checked; the reactor has no operation in flight at the end.
+
+module main
+
+use std.core.result.Result
+use std.core.option.Option
+use std.asyn.executor.Executor
+use std.asyn.executor.yield_now
+use std.asyn.task.TaskError
+use std.asyn.group.TaskGroup
+use std.asyn.reactor.Reactor
+use std.asyn.timer.sleep_ms
+use std.io.async_io.AsyncRead
+use std.io.async_io.AsyncWrite
+use std.net.SocketAddr
+use std.net.ShutdownMode
+use std.net.AsyncTcpListener
+use std.net.AcceptFuture
+use std.net.AsyncTcpStream
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+// Raw pointers are `!Send`: addresses owned by `main` travel as `usize` and are cast back in these non-async helpers.
+fn accept_on(l: usize) -> AcceptFuture {
+    let p = l as *const AsyncTcpListener;
+    unsafe { view(*p).accept() }
+}
+
+fn counter_get(a: usize) -> u32 {
+    let p = a as *const Atomic<u32>;
+    unsafe { (*p).load(Ordering.Acquire) }
+}
+
+fn counter_inc(a: usize) {
+    let p = a as *const Atomic<u32>;
+    unsafe { (*p).fetch_add(1u32, Ordering.AcqRel); }
+}
+
+fn msg_byte(idx: u64, k: usize) -> u8 {
+    (idx * 37u64 + (k as u64) * 11u64 + 5u64) as u8
+}
+
+// Serves `n` connections one after another, echoing through a local buffer; returns 1000 + echoed bytes.
+async fn echo_server(l: usize, n: usize) -> i64 {
+    let mut total: i64 = 0i64;
+    let mut c: usize = 0usize;
+    while c < n {
+        let mut s = match accept_on(l).await {
+            Result.Ok(p) => p.0,
+            Result.Err(_) => return -1i64,
+        };
+        let mut buf: [32]u8 = [0u8; 32];
+        loop {
+            let k = match mut_view(s).read(unsafe { address_of_mut(buf[0]) }, 32usize).await {
+                Result.Ok(k) => k,
+                Result.Err(_) => return -2i64,
+            };
+            if k == 0usize {
+                break;
+            }
+            let mut off: usize = 0usize;
+            while off < k {
+                match mut_view(s).write(unsafe { address_of(buf[off]) }, k - off).await {
+                    Result.Ok(w) => {
+                        if w == 0usize {
+                            return -3i64;
+                        }
+                        off = off + w;
+                    },
+                    Result.Err(_) => return -4i64,
+                }
+            }
+            total = total + (k as i64);
+        }
+        let _ = s.close();
+        c = c + 1usize;
+    }
+    total + 1000i64
+}
+
+// Sends 8 + 4 * idx bytes from a local array, reads the echo into a second local array, half-closes and expects EOF.
+async fn client(addr: SocketAddr, r: usize, idx: u64, done: usize) -> i64 {
+    // `addr` (a `SocketAddr`) and the `SleepFuture` are both live across this `.await`.
+    sleep_ms(1u64 + idx).await;
+    let mut s = match AsyncTcpStream.connect(r as *mut Reactor, addr).await {
+        Result.Ok(s) => s,
+        Result.Err(_) => return -1i64,
+    };
+    let n = 8usize + (idx as usize) * 4usize;
+    let mut msg: [16]u8 = [0u8; 16];
+    let mut k: usize = 0usize;
+    while k < n {
+        msg[k] = msg_byte(idx, k);
+        k = k + 1usize;
+    }
+    let mut sent: usize = 0usize;
+    while sent < n {
+        match mut_view(s).write(unsafe { address_of(msg[sent]) }, n - sent).await {
+            Result.Ok(w) => {
+                if w == 0usize {
+                    return -2i64;
+                }
+                sent = sent + w;
+            },
+            Result.Err(_) => return -2i64,
+        }
+    }
+    let mut reply: [16]u8 = [0u8; 16];
+    let mut got: usize = 0usize;
+    while got < n {
+        match mut_view(s).read(unsafe { address_of_mut(reply[got]) }, n - got).await {
+            Result.Ok(m) => {
+                if m == 0usize {
+                    return -3i64;
+                }
+                got = got + m;
+            },
+            Result.Err(_) => return -3i64,
+        }
+    }
+    k = 0usize;
+    while k < n {
+        if reply[k] != msg_byte(idx, k) {
+            return -4i64;
+        }
+        k = k + 1usize;
+    }
+    if addr.port == 0u16 {
+        return -5i64;
+    }
+    let _ = view(s).shutdown(ShutdownMode.Write);
+    let mut tail: [4]u8 = [0u8; 4];
+    match mut_view(s).read(unsafe { address_of_mut(tail[0]) }, 4usize).await {
+        Result.Ok(m) => {
+            if m != 0usize {
+                return -6i64;
+            }
+        },
+        Result.Err(_) => return -7i64,
+    }
+    let _ = s.close();
+    counter_inc(done);
+    n as i64
+}
+
+// Stays runnable (re-queues itself) until the three clients are done.
+async fn spinner(done: usize) -> i64 {
+    while counter_get(done) < 3u32 {
+        yield_now().await;
+    }
+    1i64
+}
+
+pub fn main() -> i32 {
+    let exec = Executor.new(2);
+    let r = view(exec).reactor();
+    let listener = match AsyncTcpListener.bind(r, SocketAddr.localhost(0u16)) {
+        Result.Ok(l) => l,
+        Result.Err(_) => return 1i32,
+    };
+    let addr = view(listener).local_addr();
+    let done: Atomic<u32> = Atomic.new(0u32);
+    let done_p = (unsafe { address_of(done) }) as usize;
+    let lp = (unsafe { address_of(listener) }) as usize;
+    let rp = r as usize;
+
+    let mut group: TaskGroup<i64> = TaskGroup.new();
+    let _ = mut_view(group).spawn(view(exec), spinner(done_p));
+    let _ = mut_view(group).spawn(view(exec), spinner(done_p));
+    let _ = mut_view(group).spawn(view(exec), echo_server(lp, 3usize));
+    let _ = mut_view(group).spawn(view(exec), client(addr, rp, 0u64, done_p));
+    let _ = mut_view(group).spawn(view(exec), client(addr, rp, 1u64, done_p));
+    let _ = mut_view(group).spawn(view(exec), client(addr, rp, 2u64, done_p));
+
+    let mut clients: i64 = 0i64;
+    let mut bytes: i64 = 0i64;
+    let mut server: i64 = 0i64;
+    let mut spinners: i64 = 0i64;
+    let mut bad: i64 = 0i64;
+    loop {
+        let nx: Option<Result<i64, TaskError>> = mut_view(group).next_blocking();
+        match nx {
+            Option.Some(res) => match res {
+                Result.Ok(v) => {
+                    if v == 1i64 {
+                        spinners = spinners + 1i64;
+                    } else if v >= 1000i64 {
+                        server = v - 1000i64;
+                    } else if v == 8i64 || v == 12i64 || v == 16i64 {
+                        clients = clients + 1i64;
+                        bytes = bytes + v;
+                    } else {
+                        print("ERR child=");
+                        print_int(v);
+                        print("\n");
+                        bad = bad + 1i64;
+                    }
+                },
+                Result.Err(_) => { bad = bad + 1i64; },
+            },
+            Option.None => { break; },
+        }
+    }
+    let inflight = (unsafe { view(*r).in_flight_count() }) as i64;
+    let _ = listener.close();
+    view(exec).shutdown();
+    if bad != 0i64 {
+        return 10i32;
+    }
+    print("OK direct_mt_taskgroup_io clients=");
+    print_int(clients);
+    print(" bytes=");
+    print_int(bytes);
+    print(" server=");
+    print_int(server);
+    print(" spinners=");
+    print_int(spinners);
+    print(" inflight=");
+    print_int(inflight);
+    print("\n");
+    0i32
+}

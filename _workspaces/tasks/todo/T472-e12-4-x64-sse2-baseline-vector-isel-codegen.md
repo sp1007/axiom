@@ -11,7 +11,7 @@ priority: 162
 status: todo
 attempts: 0
 paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/run/simd/sse2_native]
-locks: [compiler/target/x64/mod.ax, tests/std/simd, tests/std/tensor_matrix]
+locks: [compiler/target/x64/mod.ax, tests/std/simd, tests/std/tensor_matrix, tests/mir/simd_interp, tests/opt/simd_const]
 spec: [spec/SPEC-43-simd-backend.md, 0095, 0179, tasks/0403, tasks/0407]
 covers: [REQ-SIMD-058, REQ-SIMD-059, REQ-SIMD-060, REQ-SIMD-061, REQ-SIMD-062, REQ-SIMD-063, REQ-SIMD-068, REQ-SIMD-069, REQ-SIMD-070, REQ-SIMD-071, REQ-SIMD-072, REQ-SIMD-073, REQ-SIMD-074, REQ-SIMD-075, REQ-SIMD-076, REQ-SIMD-077, REQ-SIMD-080, REQ-SIMD-081, REQ-SIMD-082, REQ-SIMD-083, REQ-SIMD-084]
 ---
@@ -24,6 +24,7 @@ Implement x86-64 SSE2 baseline instruction selection in `compiler/target/x64/ise
 - Implement SSE2 instruction selection in `compiler/target/x64/isel.ax` for 128-bit `Vec128` and `Mask` operations: aligned/unaligned loads and stores (`MOVDQA`/`MOVDQU`, `MOVAPS`/`MOVUPS`, `MOVAPD`/`MOVUPD`), packed integer wrapping & checked arithmetic (`PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PMULLW`, `PMULUDQ`), hardware saturating arithmetic (`PADDSB/W`, `PADDUSB/W`, `PSUBSB/W`, `PSUBUSB/W` plus software saturation for 32/64-bit lanes), and packed IEEE-754 float ops (`ADDPS`/`ADDPD`, `SUBPS`/`SUBPD`, `MULPS`/`MULPD`, `DIVPS`/`DIVPD`, `SQRTPS`/`SQRTPD`, `MINPS`/`MINPD`, `MAXPS`/`MAXPD`).
 - Implement SSE2 bitwise ops (`PAND`, `POR`, `PXOR`, `PANDN`), lane shifts (`PSLLW/D/Q`, `PSRLW/D/Q`, `PSRAW/D`), lane comparisons (`PCMPEQB/W/D`, `PCMPGTB/W/D` with sign-bias for unsigned & 64-bit lanes, `CMPPS`/`CMPPD`), mask extraction (`PMOVMSKB`, `MOVMSKPS`, `MOVMSKPD`), mask `select` (`(a & mask) | (b & ~mask)`), broadcast/extract/insert/shuffle (`PSHUFD`, `PSHUFLW`, `PSHUFHW`, `SHUFPS`, `SHUFPD`, `PUNPCKL*`/`PUNPCKH*`, `PINSRW`, `PEXTRW`), and horizontal reductions.
 - Remove any `native-after: T472` markers from `tests/std/simd/` and `tests/std/tensor_matrix/` so all portable SIMD tests run natively with `WEAK-NATIVE 0`.
+- Remove the `// native-after: T472` markers that T465 put on every run test of `tests/mir/simd_interp/` and `tests/opt/simd_const/` (regenerate through `tests/mir/simd_interp/gen_simd_interp.py` where generated); those tests then run natively with exact `stdout:` and `WEAK-NATIVE 0`.
 
 ## Acceptance
 - [ ] `tests/run/simd/sse2_native/*.ax`, `tests/std/simd/*.ax`, and `tests/std/tensor_matrix/*.ax` pass in both `--interp` and native x86-64 execution (`WEAK-NATIVE 0`).
@@ -41,3 +42,4 @@ Implement x86-64 SSE2 baseline instruction selection in `compiler/target/x64/ise
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-03 locks += tests/mir/simd_interp, tests/opt/simd_const; acceptance: remove T465 native-after markers (architect, T311 gate review; T465 report note)

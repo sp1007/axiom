@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T211, T088, T089, T090, T400, T401, T402, T403, T404, T405, T406, T407, T408, T409, T410, T411, T412, T413, T414, T415, T416, T417, T418, T419, T420, T421, T422, T423, T424, T425, T426, T427, T428, T429, T434, T435, T436, T430, T431, T432, T433, T438, T439, T440, T441, T442, T443, T444, T445, T446, T447, T448, T449, T421a, T422a, T422b, T422c, T444a, T444b, T444c, T164, T423a, T423b, T423c, T423d, T423e, T423f, T445a, T428a, T428b, T428c, T428d, T428e, T428f, T428r, T428s, T428t, T428u, T428v, T428w, T504b]
 priority: 311
-status: doing
+status: done
 attempts: 1
 paths: [tests/conformance/p11, _workspaces/reports/phase-P11-review.md]
 spec: [spec/ROADMAP.md, spec/SPEC-30-concurrency.md, spec/SPEC-31-atomics.md, spec/SPEC-32-threads-sync.md, spec/SPEC-33-async.md, spec/SPEC-34-executors-fibers.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ASY-167, REQ-ASY-168]
 started: 2026-12-02 21:51:25
 unblocks: 1
-agent: T311-impl
+finished: 2026-12-03 06:08:26
 ---
 # T311 — Phase P11 gate: Concurrency & async
 
@@ -60,3 +60,4 @@ Certify that phase P11 meets the exit criteria of every epic (`E11.1`–`E11.6`)
 - 2026-12-02 16:16:05 block: P11 passes, but full non-selfhost run: link/dll/gnu_ld_run.test FAIL — 7 programs added by T504 (b60c0f32) misbehave under GNU ld: B1 __imp_ refs to program-defined C-ABI callbacks (cmp_i32/cmp_abs/twice); B2 4 dynamic @addr base+offset programs crash 0xC0000005 under ld; needs axiom-backend fix task; also tools/affected_map.txt compiler/interp row too narrow
 - 2026-12-02 16:19:25 unblocked (cycle 1) 
 - 2026-12-02 21:51:25 started (attempt 1) T311-impl
+- 2026-12-03 06:08:26 accepted by QA -> done

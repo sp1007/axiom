@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T504]
 priority: 152
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/run/unsafe/addr_native/dynamic_fn]
 locks: [compiler/lir/builder.ax, compiler/driver/pipeline.ax, compiler/types/types.ax, compiler/mir/builder.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0034-oracle-independence.md]
 covers: [REQ-OWNER-008]
+started: 2026-12-03 05:10:42
+agent: T504a-impl
 ---
 # T504a — Native `@addr(<non-literal>) fn` placement
 
@@ -67,3 +69,4 @@ For every `@addr(E)` / `@at(E)` on a defined `fn f` where `E` evaluates to `A`:
 
 ## Log
 - 2026-12-02 created by architect (unblock-T505, finding F3)
+- 2026-12-03 05:10:42 started (attempt 1) T504a-impl
