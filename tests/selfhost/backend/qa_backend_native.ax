@@ -94127,6 +94127,79 @@ use compiler.mir.mir.mir_stmt_is_sync_barrier
 use compiler.mir.mir.mir_stmt_is_acquire_barrier
 use compiler.mir.mir.mir_stmt_is_release_barrier
 use compiler.mir.mir.mir_term_is_sync_barrier
+use compiler.mir.mir.mir_op_at
+use compiler.mir.mir.mir_rvalue_is_simd
+use compiler.mir.mir.mir_simd_lanes
+use compiler.mir.mir.mir_simd_lanes_out
+use compiler.mir.mir.MIR_RVALUE_VECTOR_OP
+use compiler.mir.mir.MIR_RVALUE_SPLAT
+use compiler.mir.mir.MIR_RVALUE_EXTRACT
+use compiler.mir.mir.MIR_RVALUE_INSERT
+use compiler.mir.mir.MIR_RVALUE_SHUFFLE
+use compiler.mir.mir.MIR_RVALUE_REDUCE
+use compiler.types.types.TY_VECTOR
+use compiler.types.types.TY_MASK
+use compiler.types.types.SimdTypeInfo
+use compiler.types.types.simd_type_info
+use compiler.types.types.simd_elem_kind_size
+use compiler.types.types.simd_elem_kind_is_float
+use compiler.types.types.simd_elem_kind_is_signed_int
+use compiler.types.types.SIMD_VOP_ADD
+use compiler.types.types.SIMD_VOP_SUB
+use compiler.types.types.SIMD_VOP_MUL
+use compiler.types.types.SIMD_VOP_DIV
+use compiler.types.types.SIMD_VOP_REM
+use compiler.types.types.SIMD_VOP_WRAPPING_ADD
+use compiler.types.types.SIMD_VOP_WRAPPING_SUB
+use compiler.types.types.SIMD_VOP_WRAPPING_MUL
+use compiler.types.types.SIMD_VOP_SAT_ADD
+use compiler.types.types.SIMD_VOP_SAT_SUB
+use compiler.types.types.SIMD_VOP_SAT_MUL
+use compiler.types.types.SIMD_VOP_BIT_AND
+use compiler.types.types.SIMD_VOP_BIT_OR
+use compiler.types.types.SIMD_VOP_BIT_XOR
+use compiler.types.types.SIMD_VOP_BIT_NOT
+use compiler.types.types.SIMD_VOP_SHL
+use compiler.types.types.SIMD_VOP_SHR
+use compiler.types.types.SIMD_VOP_WRAPPING_SHL
+use compiler.types.types.SIMD_VOP_WRAPPING_SHR
+use compiler.types.types.SIMD_VOP_NEG
+use compiler.types.types.SIMD_VOP_ABS
+use compiler.types.types.SIMD_VOP_MIN
+use compiler.types.types.SIMD_VOP_MAX
+use compiler.types.types.SIMD_VOP_SQRT
+use compiler.types.types.SIMD_VOP_FMA
+use compiler.types.types.SIMD_VOP_FLOOR
+use compiler.types.types.SIMD_VOP_CEIL
+use compiler.types.types.SIMD_VOP_ROUND
+use compiler.types.types.SIMD_VOP_TRUNC
+use compiler.types.types.SIMD_VOP_EQ
+use compiler.types.types.SIMD_VOP_NE
+use compiler.types.types.SIMD_VOP_LT
+use compiler.types.types.SIMD_VOP_LE
+use compiler.types.types.SIMD_VOP_GT
+use compiler.types.types.SIMD_VOP_GE
+use compiler.types.types.SIMD_VOP_SELECT
+use compiler.types.types.SIMD_VOP_CAST
+use compiler.types.types.SIMD_VOP_BITCAST
+use compiler.types.types.SIMD_VOP_LOAD_MASKED
+use compiler.types.types.SIMD_VOP_GATHER
+use compiler.types.types.SIMD_VOP_STORE_MASKED
+use compiler.types.types.SIMD_VOP_SCATTER
+use compiler.types.types.SIMD_ROP_ADD
+use compiler.types.types.SIMD_ROP_ADD_ORDERED
+use compiler.types.types.SIMD_ROP_ADD_CHECKED
+use compiler.types.types.SIMD_ROP_MUL
+use compiler.types.types.SIMD_ROP_MUL_ORDERED
+use compiler.types.types.SIMD_ROP_MIN
+use compiler.types.types.SIMD_ROP_MAX
+use compiler.types.types.SIMD_ROP_AND
+use compiler.types.types.SIMD_ROP_OR
+use compiler.types.types.SIMD_ROP_XOR
+use compiler.types.types.SIMD_ROP_MASK_ALL
+use compiler.types.types.SIMD_ROP_MASK_ANY
+use compiler.types.types.SIMD_ROP_MASK_NONE
+use compiler.types.types.SIMD_ROP_MASK_BITMASK
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -95847,6 +95920,855 @@ unsafe fn opt_resolve_operand(
     }
 }
 
+// =================================================================================================
+// T465 (SPEC-42 AXS-SIMD-007): constant folding of the six SIMD rvalues (`Vector<T, N>` / `Mask<N>`).
+//
+// A vector or mask local defined once from known operands is tracked as its lane bit patterns (`vec_ptrs`, one
+// arena array of `N` u64 lanes per local); there is no vector constant operand in MIR, so a folded result is
+//   - a scalar (`Extract`, `Reduce`): the statement becomes `_x = const <value>`;
+//   - a vector / mask whose lanes are all equal: the statement becomes `Splat(N; const <lane>)`;
+//   - any other vector / mask: the statement is kept and only its lanes are remembered for its users.
+// The lane arithmetic below is the integer / mask half of the oracle's evaluator (compiler/interp/interp.ax,
+// `simd_int_binop` ...) written on the `opt_*` helpers of this module, so `-O0 --interp` and `-O1` agree
+// lane for lane. A lane operation that would trap (overflow, division by zero, shift out of range, lane or
+// selector out of range) is never folded - the trap stays at run time. Floating-point lanes are never folded
+// (SPEC-41 AXS-FLT-014: strict IEEE-754 is computed by the oracle and by native code), and neither are the
+// memory operations (`LoadMasked`, `Gather`, `StoreMasked`, `Scatter`).
+// =================================================================================================
+
+const OPT_SIMD_TRAP_NONE: u8 = 0u8;
+const OPT_SIMD_TRAP: u8 = 1u8;
+
+unsafe fn opt_simd_lane_at(base: *mut u64, i: usize) -> *mut u64 {
+    ((base as usize) + (i * 8)) as *mut u64
+}
+
+unsafe fn opt_simd_get(base: *mut u64, i: usize) -> u64 {
+    *opt_simd_lane_at(base, i)
+}
+
+unsafe fn opt_simd_put(base: *mut u64, i: usize, v: u64) {
+    let p = opt_simd_lane_at(base, i);
+    *p = v;
+}
+
+fn opt_simd_ek_bits(ek: u8) -> u32 {
+    (simd_elem_kind_size(ek) as u32) * 8u32
+}
+
+// Integer lane arithmetic; `trap` is set for a lane that must trap at run time (never folded).
+fn opt_simd_int_binop(op: u8, ek: u8, a_in: u64, b_in: u64, trap: mut_view<u8>) -> u64 {
+    let bits = opt_simd_ek_bits(ek);
+    let signed = simd_elem_kind_is_signed_int(ek);
+    let mask = opt_bit_mask(bits);
+    let ua = a_in & mask;
+    let ub = b_in & mask;
+    let sa = if signed { opt_sign_extend_u64(ua, bits) } else { ua };
+    let sb = if signed { opt_sign_extend_u64(ub, bits) } else { ub };
+    let sign_a = signed && (sa & OPT_SIGN64_U64) != 0u64;
+    let sign_b = signed && (sb & OPT_SIGN64_U64) != 0u64;
+    let top = opt_sign_bit_mask(bits);
+
+    let is_add = op == SIMD_VOP_ADD || op == SIMD_VOP_WRAPPING_ADD || op == SIMD_VOP_SAT_ADD;
+    let is_sub = op == SIMD_VOP_SUB || op == SIMD_VOP_WRAPPING_SUB || op == SIMD_VOP_SAT_SUB;
+    let is_mul = op == SIMD_VOP_MUL || op == SIMD_VOP_WRAPPING_MUL || op == SIMD_VOP_SAT_MUL;
+    if is_add || is_sub || is_mul {
+        let mut res: u64 = 0u64;
+        let mut ovf = false;
+        if is_add {
+            if signed {
+                ovf = opt_checked_add_signed(sa, sb, bits, mut_view(res));
+            } else {
+                ovf = opt_checked_add_u64(ua, ub, bits, mut_view(res));
+            }
+        } else if is_sub {
+            if signed {
+                ovf = opt_checked_sub_signed(sa, sb, bits, mut_view(res));
+            } else {
+                ovf = opt_checked_sub_u64(ua, ub, bits, mut_view(res));
+                res = opt_wrapping_add_u64(ua, opt_twos_complement_u64(ub)) & mask;
+            }
+        } else {
+            if signed {
+                ovf = opt_checked_mul_signed(sa, sb, bits, mut_view(res));
+                let mut lo: u64 = 0u64;
+                let _ = opt_checked_mul_u64_raw(sa, sb, mut_view(lo));
+                res = lo & mask;
+            } else {
+                ovf = opt_checked_mul_u64(ua, ub, bits, mut_view(res));
+            }
+        }
+        if op == SIMD_VOP_ADD || op == SIMD_VOP_SUB || op == SIMD_VOP_MUL {
+            if ovf {
+                *trap = OPT_SIMD_TRAP;
+                return 0u64;
+            }
+            return res;
+        }
+        if op == SIMD_VOP_WRAPPING_ADD || op == SIMD_VOP_WRAPPING_SUB || op == SIMD_VOP_WRAPPING_MUL {
+            return res;
+        }
+        if !ovf {
+            return res;
+        }
+        if signed {
+            let to_max = if is_mul { sign_a == sign_b } else { !sign_a };
+            if to_max {
+                return top - 1u64;
+            }
+            return top;
+        }
+        if is_sub {
+            return 0u64;
+        }
+        return mask;
+    }
+
+    if op == SIMD_VOP_DIV || op == SIMD_VOP_REM {
+        if ub == 0u64 {
+            *trap = OPT_SIMD_TRAP;
+            return 0u64;
+        }
+        if signed {
+            if sb == OPT_ALL_ONES_U64 && ua == top {
+                *trap = OPT_SIMD_TRAP;
+                return 0u64;
+            }
+            let abs_a: u64 = if sign_a { opt_twos_complement_u64(sa) } else { sa };
+            let abs_b: u64 = if sign_b { opt_twos_complement_u64(sb) } else { sb };
+            let mut rem: u64 = 0u64;
+            let q = opt_div_rem_u64(abs_a, abs_b, mut_view(rem));
+            if op == SIMD_VOP_DIV {
+                let r: u64 = if sign_a != sign_b && q != 0u64 { opt_twos_complement_u64(q) } else { q };
+                return r & mask;
+            }
+            let r: u64 = if sign_a && rem != 0u64 { opt_twos_complement_u64(rem) } else { rem };
+            return r & mask;
+        }
+        let mut rem_u: u64 = 0u64;
+        let q_u = opt_div_rem_u64(ua, ub, mut_view(rem_u));
+        if op == SIMD_VOP_DIV {
+            return q_u & mask;
+        }
+        return rem_u & mask;
+    }
+
+    if op == SIMD_VOP_BIT_AND {
+        return ua & ub;
+    }
+    if op == SIMD_VOP_BIT_OR {
+        return ua | ub;
+    }
+    if op == SIMD_VOP_BIT_XOR {
+        return ua ^ ub;
+    }
+
+    if op == SIMD_VOP_SHL || op == SIMD_VOP_SHR || op == SIMD_VOP_WRAPPING_SHL || op == SIMD_VOP_WRAPPING_SHR {
+        let mut cnt: u64 = ub;
+        if op == SIMD_VOP_WRAPPING_SHL || op == SIMD_VOP_WRAPPING_SHR {
+            cnt = ub & ((bits as u64) - 1u64);
+        } else if ub >= (bits as u64) {
+            *trap = OPT_SIMD_TRAP;
+            return 0u64;
+        }
+        if op == SIMD_VOP_SHL || op == SIMD_VOP_WRAPPING_SHL {
+            return (ua << cnt) & mask;
+        }
+        if sign_a && cnt != 0u64 {
+            let fill = OPT_ALL_ONES_U64 << (64u64 - cnt);
+            return ((sa >> cnt) | fill) & mask;
+        }
+        return (sa >> cnt) & mask;
+    }
+
+    if op == SIMD_VOP_MIN || op == SIMD_VOP_MAX {
+        let a_lt_b = if signed { opt_signed_lt(sa, sb) } else { ua < ub };
+        if op == SIMD_VOP_MIN {
+            return if a_lt_b { ua } else { ub };
+        }
+        return if a_lt_b { ub } else { ua };
+    }
+    *trap = OPT_SIMD_TRAP;
+    0u64
+}
+
+fn opt_simd_int_unop(op: u8, ek: u8, a_in: u64, trap: mut_view<u8>) -> u64 {
+    let bits = opt_simd_ek_bits(ek);
+    let signed = simd_elem_kind_is_signed_int(ek);
+    let mask = opt_bit_mask(bits);
+    let ua = a_in & mask;
+    let sa = if signed { opt_sign_extend_u64(ua, bits) } else { ua };
+    let top = opt_sign_bit_mask(bits);
+    if op == SIMD_VOP_BIT_NOT {
+        return (ua ^ mask) & mask;
+    }
+    if op == SIMD_VOP_NEG {
+        if signed && ua != top {
+            return opt_twos_complement_u64(sa) & mask;
+        }
+        if !signed && ua == 0u64 {
+            return 0u64;
+        }
+        *trap = OPT_SIMD_TRAP;
+        return 0u64;
+    }
+    if op == SIMD_VOP_ABS {
+        if signed && (sa & OPT_SIGN64_U64) != 0u64 {
+            if ua == top {
+                *trap = OPT_SIMD_TRAP;
+                return 0u64;
+            }
+            return opt_twos_complement_u64(sa) & mask;
+        }
+        return ua;
+    }
+    *trap = OPT_SIMD_TRAP;
+    0u64
+}
+
+fn opt_simd_op_is_unary(op: u8) -> bool {
+    op == SIMD_VOP_BIT_NOT || op == SIMD_VOP_NEG || op == SIMD_VOP_ABS
+}
+
+fn opt_simd_lane_cmp(op: u8, ek: u8, a: u64, b: u64) -> u64 {
+    let bits = opt_simd_ek_bits(ek);
+    let signed = simd_elem_kind_is_signed_int(ek);
+    let mask = opt_bit_mask(bits);
+    let ua = a & mask;
+    let ub = b & mask;
+    let sa = if signed { opt_sign_extend_u64(ua, bits) } else { ua };
+    let sb = if signed { opt_sign_extend_u64(ub, bits) } else { ub };
+    let lt = if signed { opt_signed_lt(sa, sb) } else { ua < ub };
+    let gt = if signed { opt_signed_lt(sb, sa) } else { ua > ub };
+    let r: bool = if op == SIMD_VOP_EQ {
+        ua == ub
+    } else if op == SIMD_VOP_NE {
+        ua != ub
+    } else if op == SIMD_VOP_LT {
+        lt
+    } else if op == SIMD_VOP_LE {
+        !gt
+    } else if op == SIMD_VOP_GT {
+        gt
+    } else {
+        !lt
+    };
+    if r { 1u64 } else { 0u64 }
+}
+
+// Integer reductions and mask reductions (AXS-SIMD-032); `buf` is clobbered.
+fn opt_simd_reduce(rop: u8, ek: u8, n: usize, buf: *mut u64, trap: mut_view<u8>) -> u64 {
+    if rop >= SIMD_ROP_MASK_ALL {
+        let mut cnt_true: usize = 0;
+        let mut bm: u64 = 0u64;
+        let mut i: usize = 0;
+        while i < n {
+            if unsafe { opt_simd_get(buf, i) } != 0u64 {
+                cnt_true = cnt_true + 1;
+                bm = bm | (1u64 << (i as u64));
+            }
+            i = i + 1;
+        }
+        if rop == SIMD_ROP_MASK_ALL {
+            return if cnt_true == n { 1u64 } else { 0u64 };
+        }
+        if rop == SIMD_ROP_MASK_ANY {
+            return if cnt_true > 0 { 1u64 } else { 0u64 };
+        }
+        if rop == SIMD_ROP_MASK_NONE {
+            return if cnt_true == 0 { 1u64 } else { 0u64 };
+        }
+        return bm;
+    }
+    let bits = opt_simd_ek_bits(ek);
+    let signed = simd_elem_kind_is_signed_int(ek);
+    let mask = opt_bit_mask(bits);
+    let mut acc: u64 = unsafe { opt_simd_get(buf, 0) } & mask;
+    let mut i: usize = 1;
+    while i < n {
+        let x = unsafe { opt_simd_get(buf, i) } & mask;
+        if rop == SIMD_ROP_ADD || rop == SIMD_ROP_ADD_ORDERED {
+            acc = opt_wrapping_add_u64(acc, x) & mask;
+        } else if rop == SIMD_ROP_ADD_CHECKED {
+            acc = opt_simd_int_binop(SIMD_VOP_ADD, ek, acc, x, mut_view(*trap));
+            if *trap != OPT_SIMD_TRAP_NONE {
+                return 0u64;
+            }
+        } else if rop == SIMD_ROP_MUL || rop == SIMD_ROP_MUL_ORDERED {
+            acc = opt_simd_int_binop(SIMD_VOP_WRAPPING_MUL, ek, acc, x, mut_view(*trap));
+        } else if rop == SIMD_ROP_AND {
+            acc = acc & x;
+        } else if rop == SIMD_ROP_OR {
+            acc = acc | x;
+        } else if rop == SIMD_ROP_XOR {
+            acc = acc ^ x;
+        } else if rop == SIMD_ROP_MIN || rop == SIMD_ROP_MAX {
+            let a_lt_x = if signed {
+                opt_signed_lt(opt_sign_extend_u64(acc, bits), opt_sign_extend_u64(x, bits))
+            } else {
+                acc < x
+            };
+            if rop == SIMD_ROP_MIN {
+                if !a_lt_x {
+                    acc = x;
+                }
+            } else if a_lt_x {
+                acc = x;
+            }
+        }
+        i = i + 1;
+    }
+    acc
+}
+
+// `simd_cast` between integer element types (the scalar `as` rule: extend by the source sign, then truncate).
+fn opt_simd_cast_lane(sek: u8, dek: u8, v: u64) -> u64 {
+    let s_bits = opt_simd_ek_bits(sek);
+    let x = v & opt_bit_mask(s_bits);
+    let ext = if simd_elem_kind_is_signed_int(sek) { opt_sign_extend_u64(x, s_bits) } else { x };
+    ext & opt_bit_mask(opt_simd_ek_bits(dek))
+}
+
+// Element kind and lane count of a vector / mask local operand (kind 0 when it is not one, or not a plain local).
+fn opt_simd_operand_info(body: view<MirBody>, thir: *const Thir, op: view<MirOperand>) -> SimdTypeInfo {
+    let none = SimdTypeInfo { kind: 0u8, elem: TypeId { v: 0u32 }, elem_kind: 0u8, lanes: 0u64 };
+    if op.kind == MIR_OP_CONST || op.place.proj_count != 0 || (body.locals as usize) == 0 {
+        return none;
+    }
+    let lv = op.place.local.v as usize;
+    if lv >= body.local_count {
+        return none;
+    }
+    let ty_v = unsafe { (*mir_local_at(body.locals, lv)).ty.v };
+    unsafe { simd_type_info(view((*thir).interner), TypeId { v: ty_v }) }
+}
+
+// The `n` lanes of the vector operand `op`, when it is a single-definition local with remembered lanes that
+// dominates the statement at (cur_bb, cur_stmt).
+unsafe fn opt_simd_vec_operand(
+    body: view<MirBody>,
+    op: view<MirOperand>,
+    cur_bb: usize,
+    cur_stmt: usize,
+    max_locals: usize,
+    vec_ptrs: *mut *mut u64,
+    def_bb: *mut u32,
+    def_stmt: *mut u32,
+    base_reach: *mut u8,
+    base_reach_ready: mut_view<bool>,
+    reach_scratch: *mut u8
+) -> *mut u64 {
+    if op.kind == MIR_OP_CONST || op.place.proj_count != 0 {
+        return 0 as *mut u64;
+    }
+    let lv = op.place.local.v as usize;
+    if lv >= max_locals {
+        return 0 as *mut u64;
+    }
+    let p = *((((vec_ptrs as usize) + (lv * 8)) as *mut *mut u64));
+    if (p as usize) == 0 {
+        return 0 as *mut u64;
+    }
+    if !opt_known_dominates_stmt(body, lv, cur_bb, cur_stmt, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch) {
+        return 0 as *mut u64;
+    }
+    p
+}
+
+// A non-float scalar constant operand (a literal or a known single-definition constant local). `ok` tells whether
+// the operand resolved.
+unsafe fn opt_simd_scalar_operand(
+    body: view<MirBody>,
+    op: view<MirOperand>,
+    cur_bb: usize,
+    cur_stmt: usize,
+    max_locals: usize,
+    known_state: *mut u8,
+    known_const: *mut MirConst,
+    from_intr: *mut u8,
+    def_bb: *mut u32,
+    def_stmt: *mut u32,
+    base_reach: *mut u8,
+    base_reach_ready: mut_view<bool>,
+    reach_scratch: *mut u8,
+    out_val: mut_view<u64>
+) -> bool {
+    let mut eff = opt_dummy_operand();
+    let mut used_fi: bool = false;
+    opt_resolve_operand(
+        body,
+        op,
+        cur_bb,
+        cur_stmt,
+        true,
+        max_locals,
+        known_state,
+        known_const,
+        from_intr,
+        def_bb,
+        def_stmt,
+        base_reach,
+        mut_view(*base_reach_ready),
+        reach_scratch,
+        mut_view(eff),
+        mut_view(used_fi)
+    );
+    if !opt_is_scalar_const_op(view(eff)) {
+        return false;
+    }
+    *out_val = eff.constant.val;
+    true
+}
+
+// `_x = copy _y` where `_y` holds remembered lanes: `_x` (a single-definition local of the same vector / mask type)
+// remembers them too. Returns 2 when a new local was recorded, else 0.
+unsafe fn opt_simd_fold_use(
+    body: view<MirBody>,
+    thir: *const Thir,
+    stmt: *mut MirStmt,
+    cur_bb: usize,
+    cur_stmt: usize,
+    max_locals: usize,
+    def_bb: *mut u32,
+    def_stmt: *mut u32,
+    def_cnt: *mut u32,
+    bad_loc: *mut u8,
+    base_reach: *mut u8,
+    base_reach_ready: mut_view<bool>,
+    reach_scratch: *mut u8,
+    vec_ptrs: *mut *mut u64,
+    arena: mut_view<Arena>
+) -> u8 {
+    let uk = (*stmt).rvalue.use_op.kind;
+    if (uk != MIR_OP_COPY && uk != MIR_OP_MOVE) || (*stmt).rvalue.use_op.place.proj_count != 0 || (*stmt).place.proj_count != 0 {
+        return 0u8;
+    }
+    if (body.locals as usize) == 0 {
+        return 0u8;
+    }
+    let dst_lv = (*stmt).place.local.v as usize;
+    if dst_lv == 0 || dst_lv >= max_locals {
+        return 0u8;
+    }
+    if (*opt_cf_u8_at(bad_loc, dst_lv)) != 0u8 || (*opt_cf_u32_at(def_cnt, dst_lv)) != 1u32 {
+        return 0u8;
+    }
+    let slot = ((vec_ptrs as usize) + (dst_lv * 8)) as *mut *mut u64;
+    if (*slot as usize) != 0 {
+        return 0u8;
+    }
+    let dty_v = (*mir_local_at(body.locals, dst_lv)).ty.v;
+    let dinfo = simd_type_info(view((*thir).interner), TypeId { v: dty_v });
+    if dinfo.kind == 0u8 || dinfo.lanes == 0u64 || dinfo.lanes > 64u64 {
+        return 0u8;
+    }
+    let src = opt_simd_vec_operand(body, view((*stmt).rvalue.use_op), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+    if (src as usize) == 0 {
+        return 0u8;
+    }
+    let keep = arena_alloc_raw(mut_view(*arena), 512, 8) as *mut u64;
+    let mut i: usize = 0;
+    while i < (dinfo.lanes as usize) {
+        opt_simd_put(keep, i, opt_simd_get(src, i));
+        i = i + 1;
+    }
+    *slot = keep;
+    *opt_cf_u32_at(def_bb, dst_lv) = cur_bb as u32;
+    *opt_cf_u32_at(def_stmt, dst_lv) = cur_stmt as u32;
+    2u8
+}
+
+// Folds one SIMD statement. Returns 0 when nothing changed, 1 when the statement was rewritten, 2 when only the
+// lanes of its (vector) destination were recorded.
+unsafe fn opt_simd_fold_stmt(
+    body: view<MirBody>,
+    thir: *const Thir,
+    stmt: *mut MirStmt,
+    cur_bb: usize,
+    cur_stmt: usize,
+    max_locals: usize,
+    known_state: *mut u8,
+    known_const: *mut MirConst,
+    from_intr: *mut u8,
+    def_bb: *mut u32,
+    def_stmt: *mut u32,
+    def_cnt: *mut u32,
+    bad_loc: *mut u8,
+    base_reach: *mut u8,
+    base_reach_ready: mut_view<bool>,
+    reach_scratch: *mut u8,
+    vec_ptrs: *mut *mut u64,
+    arena: mut_view<Arena>
+) -> u8 {
+    let rvk = (*stmt).rvalue.kind;
+    let op = (*stmt).rvalue.bin_op;
+    let cnt = (*stmt).rvalue.operand_count;
+    let ops = (*stmt).rvalue.operands;
+    if (*stmt).place.proj_count != 0 || cnt == 0 || (ops as usize) == 0 || (body.locals as usize) == 0 {
+        return 0u8;
+    }
+    let dst_lv = (*stmt).place.local.v as usize;
+    if dst_lv >= max_locals {
+        return 0u8;
+    }
+    let dst_ok = (*opt_cf_u8_at(bad_loc, dst_lv)) == 0u8 && (*opt_cf_u32_at(def_cnt, dst_lv)) == 1u32;
+    let dty_v = (*mir_local_at(body.locals, dst_lv)).ty.v;
+    let dinfo = simd_type_info(view((*thir).interner), TypeId { v: dty_v });
+    let n = mir_simd_lanes(view((*stmt).rvalue)) as usize;
+    if n == 0 || n > 64 {
+        return 0u8;
+    }
+    // Memory operations and floating-point lanes are never folded.
+    if rvk == MIR_RVALUE_VECTOR_OP &&
+       (op == SIMD_VOP_LOAD_MASKED || op == SIMD_VOP_GATHER || op == SIMD_VOP_STORE_MASKED || op == SIMD_VOP_SCATTER) {
+        return 0u8;
+    }
+    let o0 = mir_op_at(ops, 0);
+    let i0 = opt_simd_operand_info(body, thir, view(*o0));
+    if rvk != MIR_RVALUE_SPLAT && i0.kind == 0u8 {
+        return 0u8;
+    }
+    if (i0.kind != 0u8 && simd_elem_kind_is_float(i0.elem_kind)) || (dinfo.kind != 0u8 && simd_elem_kind_is_float(dinfo.elem_kind)) {
+        return 0u8;
+    }
+
+    let b0 = arena_alloc_raw(mut_view(*arena), 512, 8) as *mut u64;
+    let b1 = arena_alloc_raw(mut_view(*arena), 512, 8) as *mut u64;
+    let b2 = arena_alloc_raw(mut_view(*arena), 512, 8) as *mut u64;
+    let b3 = arena_alloc_raw(mut_view(*arena), 512, 8) as *mut u64;
+    let mut trap: u8 = OPT_SIMD_TRAP_NONE;
+    // 0: no value, 1: `out_n` lanes in `out_p` (dest vector / mask), 2: scalar `out_scalar`.
+    let mut out_mode: u8 = 0u8;
+    let mut out_n: usize = 0;
+    let mut out_p: *mut u64 = b0;
+    let mut out_scalar: u64 = 0u64;
+    let mut ev: u64 = 0u64;
+
+    if rvk == MIR_RVALUE_SPLAT {
+        if dinfo.kind == 0u8 {
+            return 0u8;
+        }
+        if !opt_simd_scalar_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, known_state, known_const, from_intr, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch, mut_view(ev)) {
+            return 0u8;
+        }
+        let x: u64 = if dinfo.kind == TY_MASK {
+            if (ev & 0xFFu64) != 0u64 { 1u64 } else { 0u64 }
+        } else {
+            ev & opt_bit_mask(opt_simd_ek_bits(dinfo.elem_kind))
+        };
+        let mut i: usize = 0;
+        while i < n {
+            opt_simd_put(b0, i, x);
+            i = i + 1;
+        }
+        out_mode = 1u8;
+        out_n = n;
+    } else if rvk == MIR_RVALUE_EXTRACT || rvk == MIR_RVALUE_INSERT {
+        let v0 = opt_simd_vec_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        if (v0 as usize) == 0 || cnt < 2 {
+            return 0u8;
+        }
+        let o1 = mir_op_at(ops, 1);
+        let mut idx: u64 = 0u64;
+        if !opt_simd_scalar_operand(body, view(*o1), cur_bb, cur_stmt, max_locals, known_state, known_const, from_intr, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch, mut_view(idx)) {
+            return 0u8;
+        }
+        if idx >= (n as u64) {
+            return 0u8;
+        }
+        if rvk == MIR_RVALUE_EXTRACT {
+            out_scalar = opt_simd_get(v0, idx as usize);
+            out_mode = 2u8;
+        } else {
+            if cnt < 3 {
+                return 0u8;
+            }
+            let o2 = mir_op_at(ops, 2);
+            if !opt_simd_scalar_operand(body, view(*o2), cur_bb, cur_stmt, max_locals, known_state, known_const, from_intr, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch, mut_view(ev)) {
+                return 0u8;
+            }
+            let x: u64 = if i0.kind == TY_MASK {
+                if (ev & 0xFFu64) != 0u64 { 1u64 } else { 0u64 }
+            } else {
+                ev & opt_bit_mask(opt_simd_ek_bits(i0.elem_kind))
+            };
+            let mut i: usize = 0;
+            while i < n {
+                opt_simd_put(b0, i, opt_simd_get(v0, i));
+                i = i + 1;
+            }
+            opt_simd_put(b0, idx as usize, x);
+            out_mode = 1u8;
+            out_n = n;
+        }
+    } else if rvk == MIR_RVALUE_SHUFFLE {
+        let m = mir_simd_lanes_out(view((*stmt).rvalue)) as usize;
+        if m == 0 || m > 64 || cnt < 2 + m {
+            return 0u8;
+        }
+        let v0 = opt_simd_vec_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        let o1 = mir_op_at(ops, 1);
+        let v1 = opt_simd_vec_operand(body, view(*o1), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        if (v0 as usize) == 0 || (v1 as usize) == 0 {
+            return 0u8;
+        }
+        let mut j: usize = 0;
+        while j < m {
+            let oj = mir_op_at(ops, 2 + j);
+            let mut sel: u64 = 0u64;
+            if !opt_simd_scalar_operand(body, view(*oj), cur_bb, cur_stmt, max_locals, known_state, known_const, from_intr, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch, mut_view(sel)) {
+                return 0u8;
+            }
+            sel = sel & OPT_LOW32_U64;
+            if sel >= ((2 * n) as u64) {
+                return 0u8;
+            }
+            let lane: u64 = if sel < (n as u64) { opt_simd_get(v0, sel as usize) } else { opt_simd_get(v1, (sel as usize) - n) };
+            opt_simd_put(b0, j, lane);
+            j = j + 1;
+        }
+        out_mode = 1u8;
+        out_n = m;
+    } else if rvk == MIR_RVALUE_REDUCE {
+        if cnt != 1 {
+            return 0u8;
+        }
+        let v0 = opt_simd_vec_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        if (v0 as usize) == 0 {
+            return 0u8;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            opt_simd_put(b0, i, opt_simd_get(v0, i));
+            i = i + 1;
+        }
+        out_scalar = opt_simd_reduce(op, i0.elem_kind, n, b0, mut_view(trap));
+        out_mode = 2u8;
+    } else if op == SIMD_VOP_SELECT {
+        if cnt != 3 {
+            return 0u8;
+        }
+        let o1 = mir_op_at(ops, 1);
+        let o2 = mir_op_at(ops, 2);
+        let m0 = opt_simd_vec_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        let v1 = opt_simd_vec_operand(body, view(*o1), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        let v2 = opt_simd_vec_operand(body, view(*o2), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        if (m0 as usize) == 0 || (v1 as usize) == 0 || (v2 as usize) == 0 {
+            return 0u8;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            let lane: u64 = if opt_simd_get(m0, i) != 0u64 { opt_simd_get(v1, i) } else { opt_simd_get(v2, i) };
+            opt_simd_put(b0, i, lane);
+            i = i + 1;
+        }
+        out_mode = 1u8;
+        out_n = n;
+    } else if op == SIMD_VOP_BITCAST || op == SIMD_VOP_CAST {
+        if cnt != 1 || dinfo.kind != TY_VECTOR || i0.kind != TY_VECTOR {
+            return 0u8;
+        }
+        let v0 = opt_simd_vec_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        if (v0 as usize) == 0 {
+            return 0u8;
+        }
+        let dn = dinfo.lanes as usize;
+        if dn == 0 || dn > 64 {
+            return 0u8;
+        }
+        if op == SIMD_VOP_CAST {
+            let mut i: usize = 0;
+            while i < n {
+                opt_simd_put(b0, i, opt_simd_cast_lane(i0.elem_kind, dinfo.elem_kind, opt_simd_get(v0, i)));
+                i = i + 1;
+            }
+            out_n = n;
+        } else {
+            let sesz = simd_elem_kind_size(i0.elem_kind) as usize;
+            let desz = simd_elem_kind_size(dinfo.elem_kind) as usize;
+            if sesz * n != desz * dn {
+                return 0u8;
+            }
+            let mut k: usize = 0;
+            while k < dn {
+                let mut lane: u64 = 0u64;
+                let mut b: usize = 0;
+                while b < desz {
+                    let g = k * desz + b;
+                    let src_lane = opt_simd_get(v0, g / sesz);
+                    let byte = (src_lane >> (((g % sesz) * 8) as u64)) & 0xFFu64;
+                    lane = lane | (byte << ((b * 8) as u64));
+                    b = b + 1;
+                }
+                opt_simd_put(b0, k, lane);
+                k = k + 1;
+            }
+            out_n = dn;
+        }
+        out_mode = 1u8;
+    } else if op >= SIMD_VOP_EQ && op <= SIMD_VOP_GE {
+        if cnt != 2 || i0.kind != TY_VECTOR {
+            return 0u8;
+        }
+        let o1 = mir_op_at(ops, 1);
+        let v0 = opt_simd_vec_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        let v1 = opt_simd_vec_operand(body, view(*o1), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        if (v0 as usize) == 0 || (v1 as usize) == 0 {
+            return 0u8;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            opt_simd_put(b0, i, opt_simd_lane_cmp(op, i0.elem_kind, opt_simd_get(v0, i), opt_simd_get(v1, i)));
+            i = i + 1;
+        }
+        out_mode = 1u8;
+        out_n = n;
+    } else if op == SIMD_VOP_SQRT || op == SIMD_VOP_FMA || op == SIMD_VOP_FLOOR || op == SIMD_VOP_CEIL ||
+              op == SIMD_VOP_ROUND || op == SIMD_VOP_TRUNC {
+        return 0u8;
+    } else {
+        // Lane-wise integer / mask arithmetic (operands and destination share one type).
+        let want: usize = if opt_simd_op_is_unary(op) { 1 } else { 2 };
+        if cnt != want {
+            return 0u8;
+        }
+        let v0 = opt_simd_vec_operand(body, view(*o0), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+        if (v0 as usize) == 0 {
+            return 0u8;
+        }
+        let mut v1: *mut u64 = v0;
+        if want == 2 {
+            let o1 = mir_op_at(ops, 1);
+            v1 = opt_simd_vec_operand(body, view(*o1), cur_bb, cur_stmt, max_locals, vec_ptrs, def_bb, def_stmt, base_reach, mut_view(*base_reach_ready), reach_scratch);
+            if (v1 as usize) == 0 {
+                return 0u8;
+            }
+        }
+        let ek = i0.elem_kind;
+        let mut i: usize = 0;
+        while i < n {
+            let a = opt_simd_get(v0, i);
+            let b = opt_simd_get(v1, i);
+            let mut r: u64 = 0u64;
+            if ek == TY_BOOL {
+                if op == SIMD_VOP_BIT_AND {
+                    r = a & b;
+                } else if op == SIMD_VOP_BIT_OR {
+                    r = a | b;
+                } else if op == SIMD_VOP_BIT_XOR {
+                    r = a ^ b;
+                } else if op == SIMD_VOP_BIT_NOT {
+                    r = a ^ 1u64;
+                } else {
+                    return 0u8;
+                }
+            } else if opt_simd_op_is_unary(op) {
+                r = opt_simd_int_unop(op, ek, a, mut_view(trap));
+            } else {
+                r = opt_simd_int_binop(op, ek, a, b, mut_view(trap));
+            }
+            if trap != OPT_SIMD_TRAP_NONE {
+                return 0u8;
+            }
+            opt_simd_put(b0, i, r);
+            i = i + 1;
+        }
+        out_mode = 1u8;
+        out_n = n;
+    }
+
+    if trap != OPT_SIMD_TRAP_NONE || out_mode == 0u8 {
+        return 0u8;
+    }
+
+    if out_mode == 2u8 {
+        // Scalar result: `_x = const <value>` typed by the destination local.
+        if dty_v == 0u32 || dinfo.kind != 0u8 {
+            return 0u8;
+        }
+        let mut loc = Span {
+            file: compiler.kernel.id.FileId { v: 0u32 },
+            start: 0u32,
+            end: 0u32,
+        };
+        mir_span_copy(mut_view(loc), view((*o0).location));
+        mir_rvalue_reset(mut_view((*stmt).rvalue), MIR_RVALUE_USE);
+        (*stmt).rvalue.use_op.kind = MIR_OP_CONST;
+        mir_span_copy(mut_view((*stmt).rvalue.use_op.location), view(loc));
+        mir_const_reset_vals(mut_view((*stmt).rvalue.use_op.constant), MIR_CONST_INT, dty_v, out_scalar);
+        if dst_ok {
+            let _ = opt_record_known_const(
+                body,
+                dst_lv,
+                cur_bb,
+                cur_stmt,
+                view((*stmt).rvalue.use_op.constant),
+                false,
+                known_state,
+                known_const,
+                from_intr,
+                def_bb,
+                def_stmt
+            );
+        }
+        return 1u8;
+    }
+
+    // Vector / mask result.
+    if dinfo.kind == 0u8 || (dinfo.lanes as usize) != out_n {
+        return 0u8;
+    }
+    let mut changed: u8 = 0u8;
+    if dst_ok {
+        let slot = ((vec_ptrs as usize) + (dst_lv * 8)) as *mut *mut u64;
+        if (*slot as usize) == 0 {
+            let keep = arena_alloc_raw(mut_view(*arena), 512, 8) as *mut u64;
+            let mut i: usize = 0;
+            while i < out_n {
+                opt_simd_put(keep, i, opt_simd_get(out_p, i));
+                i = i + 1;
+            }
+            *slot = keep;
+            *opt_cf_u32_at(def_bb, dst_lv) = cur_bb as u32;
+            *opt_cf_u32_at(def_stmt, dst_lv) = cur_stmt as u32;
+            changed = 2u8;
+        }
+    }
+    // Canonical form of a uniform result: `Splat(N; const lane)`.
+    let first = opt_simd_get(out_p, 0);
+    let mut uniform = true;
+    let mut u: usize = 1;
+    while u < out_n {
+        if opt_simd_get(out_p, u) != first {
+            uniform = false;
+            break;
+        }
+        u = u + 1;
+    }
+    if uniform {
+        let already = rvk == MIR_RVALUE_SPLAT && (*o0).kind == MIR_OP_CONST && (*o0).constant.kind == MIR_CONST_INT &&
+            (*o0).constant.val == first && (*o0).constant.ty.v == dinfo.elem.v && cnt == 1;
+        if !already {
+            let mut loc2 = Span {
+                file: compiler.kernel.id.FileId { v: 0u32 },
+                start: 0u32,
+                end: 0u32,
+            };
+            mir_span_copy(mut_view(loc2), view((*o0).location));
+            // The first operand slot is reused for the broadcast constant (a Splat has exactly one operand).
+            mir_const_reset_vals(mut_view((*o0).constant), MIR_CONST_INT, dinfo.elem.v, first);
+            (*o0).kind = MIR_OP_CONST;
+            mir_span_copy(mut_view((*o0).location), view(loc2));
+            (*stmt).rvalue.kind = MIR_RVALUE_SPLAT;
+            (*stmt).rvalue.operand_count = 1;
+            (*stmt).rvalue.repeat_count = out_n as u64;
+            (*stmt).rvalue.bin_op = 0u8;
+            changed = 1u8;
+        }
+    }
+    changed
+}
+
 pub fn opt_const_fold_in_arena(
     body: mut_view<MirBody>,
     thir: *const Thir,
@@ -95891,6 +96813,39 @@ pub fn opt_const_fold_in_arena(
         }
     }
 
+    // T465: bodies without a SIMD rvalue never touch the vector tables.
+    let mut has_simd = false;
+    let mut vec_ptrs: *mut *mut u64 = 0 as *mut *mut u64;
+    if max_locals > 0 {
+        let mut sb: usize = 0;
+        while sb < body.bb_count && !has_simd {
+            let sbb = unsafe { mir_bb_at(body.bbs, sb) };
+            let ssc = unsafe { (*sbb).stmt_count };
+            let sss = unsafe { (*sbb).stmts };
+            let mut sj: usize = 0;
+            while sj < ssc {
+                let sst = unsafe { mir_stmt_at(sss, sj) };
+                if (unsafe { (*sst).kind }) == MIR_STMT_ASSIGN && mir_rvalue_is_simd(unsafe { (*sst).rvalue.kind }) {
+                    has_simd = true;
+                    break;
+                }
+                sj = sj + 1;
+            }
+            sb = sb + 1;
+        }
+        if has_simd {
+            vec_ptrs = arena_alloc_raw(mut_view(*arena), mir_mul_usize(max_locals, 8), 8) as *mut *mut u64;
+            let mut vz: usize = 0;
+            while vz < max_locals {
+                unsafe {
+                    let vslot = ((vec_ptrs as usize) + (vz * 8)) as *mut *mut u64;
+                    *vslot = 0 as *mut u64;
+                }
+                vz = vz + 1;
+            }
+        }
+    }
+
     let bool_ty = opt_bool_type_id(thir);
     let mut total_changed: bool = false;
     let mut pass_changed: bool = true;
@@ -95932,6 +96887,30 @@ pub fn opt_const_fold_in_arena(
                         (unsafe { *opt_cf_u8_at(bad_loc, dst_lv) }) == 0u8 &&
                         (unsafe { *opt_cf_u32_at(def_cnt, dst_lv) }) == 1u32;
 
+                    if has_simd && rv_kind == MIR_RVALUE_USE {
+                        let ur = unsafe {
+                            opt_simd_fold_use(
+                                view(*body),
+                                thir,
+                                stmt,
+                                i,
+                                j,
+                                max_locals,
+                                def_bb,
+                                def_stmt,
+                                def_cnt,
+                                bad_loc,
+                                base_reach,
+                                mut_view(base_reach_ready),
+                                reach_scratch,
+                                vec_ptrs,
+                                mut_view(*arena)
+                            )
+                        };
+                        if ur == 2u8 {
+                            pass_changed = true;
+                        }
+                    }
                     if rv_kind == MIR_RVALUE_USE {
                         let uok = unsafe { opt_is_scalar_const_op(view((*stmt).rvalue.use_op)) };
                         if uok {
@@ -96349,6 +97328,35 @@ pub fn opt_const_fold_in_arena(
                             }
                             pass_changed = true;
                             total_changed = true;
+                        }
+                    } else if has_simd && mir_rvalue_is_simd(rv_kind) {
+                        let sr = unsafe {
+                            opt_simd_fold_stmt(
+                                view(*body),
+                                thir,
+                                stmt,
+                                i,
+                                j,
+                                max_locals,
+                                known_state,
+                                known_const,
+                                from_intr,
+                                def_bb,
+                                def_stmt,
+                                def_cnt,
+                                bad_loc,
+                                base_reach,
+                                mut_view(base_reach_ready),
+                                reach_scratch,
+                                vec_ptrs,
+                                mut_view(*arena)
+                            )
+                        };
+                        if sr == 1u8 {
+                            pass_changed = true;
+                            total_changed = true;
+                        } else if sr == 2u8 {
+                            pass_changed = true;
                         }
                     }
                 }
