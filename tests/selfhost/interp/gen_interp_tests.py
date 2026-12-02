@@ -38,6 +38,7 @@ UNIT_MODULES = [
     ("compiler.mir.builder", "compiler"),
     ("compiler.mir.async_lower", "compiler"),
     ("compiler.mir", "compiler"),
+    ("compiler.own.cap", "compiler"),
     ("compiler.interp.value", "compiler"),
     ("compiler.interp.oracle", "compiler"),
     ("compiler.interp.frame", "compiler"),

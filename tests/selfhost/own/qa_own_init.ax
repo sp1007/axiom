@@ -18565,6 +18565,413 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
     }
 }
 
+// =================================================================================================
+// T542 (SPEC-50 AXS-UNS-007/014, ADR-0034): capability live-range facts for the MIR oracle (UB-06).
+// The oracle locks the region of a `view` / `mut_view` from its `MakeView` / `MakeMutView` (a whole-local
+// `Ref`) to the capability's semantic last use. "Live" is exactly this checker's notion: some normal CFG
+// path from the position reaches a use of a holder local before it is reassigned or its storage ends
+// (`cap_local_used_from`, `cap_stmt_effect`, `cap_term_uses`). The facts are a per-body side table: the
+// candidate holder locals (the closure of `Ref` destinations through whole-local copies, moves and
+// aggregates, as in `own_cap_check`) and, per block, the live-out set of those locals. `own_cap_live_at`
+// answers the forward query from any position with the same effect functions, so the oracle never
+// re-derives liveness by rules of its own.
+// =================================================================================================
+
+pub struct OwnCapFacts {
+    pub local_count: usize,
+    pub bb_count: usize,
+    pub slot_count: usize,
+    pub words: usize,
+    // local -> slot, or CAP_SLOT_NONE when the local can never hold a capability.
+    pub slot_of: *mut u32,
+    // bb_count * words bits: the candidate holders live on exit of each block.
+    pub live_out: *mut u64,
+}
+
+fn capf_mark_local(f: view<OwnCapFacts>, bits: *mut u64, l: u32) {
+    if (l as usize) < f.local_count {
+        let s = unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) };
+        if s != CAP_SLOT_NONE {
+            cap_bit_set(bits, s as usize);
+        }
+    }
+}
+
+fn capf_clear_local(f: view<OwnCapFacts>, bits: *mut u64, l: u32) {
+    if (l as usize) < f.local_count {
+        let s = unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) };
+        if s != CAP_SLOT_NONE {
+            let wp = unsafe { cap_u64_at_mut(bits, (s as usize) >> 6usize) };
+            unsafe { *wp = (*wp) & (0xFFFFFFFFFFFFFFFFu64 ^ (1u64 << (((s as usize) & 63usize) as u64))); }
+        }
+    }
+}
+
+// Every local `cap_place_uses` counts as used by place `p`.
+fn capf_gen_place(f: view<OwnCapFacts>, bits: *mut u64, p: view<MirPlace>) {
+    capf_mark_local(f, bits, p.local.v);
+    let mut i: usize = 0;
+    while (i < p.proj_count) {
+        let pr = unsafe { mir_proj_at(p.projs, i) };
+        let k = unsafe { (*pr).kind };
+        if k == MIR_PROJ_INDEX {
+            capf_mark_local(f, bits, unsafe { (*pr).index_local.v });
+        } else if k == MIR_PROJ_SUB_SLICE {
+            if unsafe { (*pr).has_from } {
+                capf_mark_local(f, bits, unsafe { (*pr).from_local.v });
+            }
+            if unsafe { (*pr).has_to } {
+                capf_mark_local(f, bits, unsafe { (*pr).to_local.v });
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn capf_gen_operand(f: view<OwnCapFacts>, bits: *mut u64, op: view<MirOperand>) {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        capf_gen_place(f, bits, view(op.place));
+    }
+}
+
+// Mirrors `cap_rvalue_uses`.
+fn capf_gen_rvalue(f: view<OwnCapFacts>, bits: *mut u64, rv: view<MirRvalue>) {
+    let k = rv.kind;
+    if k == MIR_RVALUE_USE || k == MIR_RVALUE_CAST || k == MIR_RVALUE_UNARY_OP || k == MIR_RVALUE_REPEAT {
+        capf_gen_operand(f, bits, view(rv.use_op));
+    } else if k == MIR_RVALUE_REF || k == MIR_RVALUE_LEN || k == MIR_RVALUE_DISCRIMINANT {
+        capf_gen_place(f, bits, view(rv.place));
+    } else if k == MIR_RVALUE_BINARY_OP || k == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+        capf_gen_operand(f, bits, view(rv.lhs));
+        capf_gen_operand(f, bits, view(rv.rhs));
+    } else if k == MIR_RVALUE_AGGREGATE {
+        let mut i: usize = 0;
+        while (i < rv.operand_count) {
+            let op = unsafe { mir_op_at(rv.operands, i) };
+            unsafe { capf_gen_operand(f, bits, view(*op)); }
+            i = i + 1;
+        }
+    }
+}
+
+// Backward transfer of one statement, the dual of `cap_stmt_effect` (a use wins over a kill).
+fn capf_stmt_backward(f: view<OwnCapFacts>, bits: *mut u64, st: view<MirStmt>) {
+    let sk = st.kind;
+    if sk == MIR_STMT_ASSIGN {
+        if st.place.proj_count == 0 {
+            capf_clear_local(f, bits, st.place.local.v);
+        } else {
+            capf_gen_place(f, bits, view(st.place));
+        }
+        capf_gen_rvalue(f, bits, view(st.rvalue));
+    } else if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+        capf_clear_local(f, bits, st.storage_local.v);
+    } else if sk == MIR_STMT_DROP {
+        capf_gen_place(f, bits, view(st.place));
+    }
+}
+
+// Backward transfer of a terminator, the dual of the terminator step of `cap_local_used_from`.
+fn capf_term_backward(f: view<OwnCapFacts>, bits: *mut u64, t: view<MirTerminator>) {
+    let tk = t.kind;
+    if (tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND) && t.destination.proj_count == 0 {
+        capf_clear_local(f, bits, t.destination.local.v);
+    }
+    if tk == MIR_TERM_SWITCH_INT {
+        capf_gen_operand(f, bits, view(t.discr));
+    } else if tk == MIR_TERM_RETURN {
+        capf_mark_local(f, bits, 0u32);
+    } else if tk == MIR_TERM_DROP {
+        capf_gen_place(f, bits, view(t.drop_place));
+    } else if tk == MIR_TERM_CALL {
+        capf_gen_operand(f, bits, view(t.func));
+        let mut a: usize = 0;
+        while (a < t.arg_count) {
+            let op = unsafe { mir_op_at(t.args, a) };
+            unsafe { capf_gen_operand(f, bits, view(*op)); }
+            a = a + 1;
+        }
+        if t.destination.proj_count > 0 {
+            capf_gen_place(f, bits, view(t.destination));
+        }
+    } else if tk == MIR_TERM_ASSERT {
+        capf_gen_operand(f, bits, view(t.cond));
+    } else if tk == MIR_TERM_SUSPEND {
+        capf_gen_place(f, bits, view(t.drop_place));
+    }
+}
+
+fn capf_operand_is_cand(op: view<MirOperand>, can: *mut u8, lc: usize) -> bool {
+    if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
+        return false;
+    }
+    if op.place.proj_count != 0 {
+        return false;
+    }
+    let sl = op.place.local.v as usize;
+    (sl < lc) && (unsafe { *(can + sl) }) != 0u8
+}
+
+// Candidate holders: whole-local `Ref` destinations and, transitively, the destinations of whole-local
+// copies / moves / aggregate operands of a candidate (the propagation rules of `cap_visit_stmt`).
+fn capf_mark_candidates(body: view<MirBody>, can: *mut u8) -> usize {
+    let lc = body.local_count;
+    let mut n: usize = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut b: usize = 0;
+        while b < body.bb_count {
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let sc = unsafe { (*bb).stmt_count };
+            let mut i: usize = 0;
+            while i < sc {
+                let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).place.proj_count }) == 0 && (dl < lc) &&
+                   (unsafe { *(can + dl) }) == 0u8 {
+                    let rvk = unsafe { (*st).rvalue.kind };
+                    let mut hit = false;
+                    if rvk == MIR_RVALUE_REF {
+                        hit = true;
+                    } else if rvk == MIR_RVALUE_USE {
+                        hit = unsafe { capf_operand_is_cand(view((*st).rvalue.use_op), can, lc) };
+                    } else if rvk == MIR_RVALUE_AGGREGATE {
+                        let mut k: usize = 0;
+                        let oc = unsafe { (*st).rvalue.operand_count };
+                        while k < oc && !hit {
+                            let op = unsafe { mir_op_at((*st).rvalue.operands, k) };
+                            hit = unsafe { capf_operand_is_cand(view(*op), can, lc) };
+                            k = k + 1;
+                        }
+                    }
+                    if hit {
+                        unsafe { *(can + dl) = 1u8; }
+                        n = n + 1;
+                        changed = true;
+                    }
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+    }
+    n
+}
+
+/// Builds the capability live-range side table of `body` in `arena`. Returns null when no local of the body
+/// can hold a capability (no whole-local `Ref`).
+pub fn own_cap_facts_build(body: view<MirBody>, arena: mut_view<Arena>) -> *mut OwnCapFacts {
+    let lc = body.local_count;
+    let bbn = body.bb_count;
+    if lc == 0 || bbn == 0 {
+        return 0 as *mut OwnCapFacts;
+    }
+    let can = unsafe { heap_alloc(lc, 1) };
+    let mut z: usize = 0;
+    while z < lc {
+        unsafe { *(can + z) = 0u8; }
+        z = z + 1;
+    }
+    let nslots = capf_mark_candidates(body, can);
+    if nslots == 0 {
+        unsafe { heap_free(can, lc, 1); }
+        return 0 as *mut OwnCapFacts;
+    }
+    let f = arena_alloc_raw(mut_view(*arena), size_of<OwnCapFacts>(), align_of<OwnCapFacts>()) as *mut OwnCapFacts;
+    let slot_of = arena_alloc_raw(mut_view(*arena), lc << 2usize, 4) as *mut u32;
+    let mut s: u32 = 0u32;
+    z = 0;
+    while z < lc {
+        if (unsafe { *(can + z) }) != 0u8 {
+            unsafe { *cap_u32_at_mut(slot_of, z) = s; }
+            s = s + 1u32;
+        } else {
+            unsafe { *cap_u32_at_mut(slot_of, z) = CAP_SLOT_NONE; }
+        }
+        z = z + 1;
+    }
+    unsafe { heap_free(can, lc, 1); }
+    let words = (nslots + 63) >> 6usize;
+    let total = mul_usize(bbn, words);
+    let live_out = arena_alloc_raw(mut_view(*arena), total << 3usize, 8) as *mut u64;
+    let live_in = unsafe { heap_alloc(total << 3usize, 8) } as *mut u64;
+    let tmp = unsafe { heap_alloc(words << 3usize, 8) } as *mut u64;
+    z = 0;
+    while z < total {
+        unsafe {
+            *cap_u64_at_mut(live_out, z) = 0u64;
+            *cap_u64_at_mut(live_in, z) = 0u64;
+        }
+        z = z + 1;
+    }
+    unsafe {
+        (*f).local_count = lc;
+        (*f).bb_count = bbn;
+        (*f).slot_count = nslots;
+        (*f).words = words;
+        (*f).slot_of = slot_of;
+        (*f).live_out = live_out;
+    }
+    let mut succ: [16]u32 = [0u32; 16];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut bi: usize = bbn;
+        while bi > 0 {
+            bi = bi - 1;
+            let bb = unsafe { mir_bb_at(body.bbs, bi) };
+            let base = mul_usize(bi, words);
+            // live_out = union of live_in over the normal successors.
+            let mut w: usize = 0;
+            while w < words {
+                unsafe { *cap_u64_at_mut(tmp, w) = 0u64; }
+                w = w + 1;
+            }
+            let has_term = unsafe { (*bb).has_terminator };
+            let mut nsucc: usize = 0;
+            if has_term {
+                nsucc = unsafe { cap_term_successors(view((*bb).terminator), mut_view(succ)) };
+            }
+            let mut j: usize = 0;
+            while j < nsucc {
+                let sb = succ[j] as usize;
+                if sb < bbn {
+                    let sbase = mul_usize(sb, words);
+                    w = 0;
+                    while w < words {
+                        let a = unsafe { *cap_u64_at(tmp as *const u64, w) };
+                        let b2 = unsafe { *cap_u64_at(live_in as *const u64, sbase + w) };
+                        unsafe { *cap_u64_at_mut(tmp, w) = a | b2; }
+                        w = w + 1;
+                    }
+                }
+                j = j + 1;
+            }
+            w = 0;
+            while w < words {
+                let a = unsafe { *cap_u64_at(tmp as *const u64, w) };
+                unsafe { *cap_u64_at_mut(live_out, base + w) = a; }
+                w = w + 1;
+            }
+            // live_in = backward transfer of the block over live_out.
+            if has_term {
+                unsafe { capf_term_backward(view(*f), tmp, view((*bb).terminator)); }
+            }
+            let sc = unsafe { (*bb).stmt_count };
+            let mut si = sc;
+            while si > 0 {
+                si = si - 1;
+                let st = unsafe { mir_stmt_at((*bb).stmts, si) };
+                unsafe { capf_stmt_backward(view(*f), tmp, view(*st)); }
+            }
+            w = 0;
+            while w < words {
+                let nv = unsafe { *cap_u64_at(tmp as *const u64, w) };
+                let ip = unsafe { cap_u64_at_mut(live_in, base + w) };
+                if (unsafe { *ip }) != nv {
+                    unsafe { *ip = nv; }
+                    changed = true;
+                }
+                w = w + 1;
+            }
+        }
+    }
+    unsafe {
+        heap_free(live_in as *mut u8, total << 3usize, 8);
+        heap_free(tmp as *mut u8, words << 3usize, 8);
+    }
+    f
+}
+
+/// True when local `l` can ever hold a capability of the body `f` was built for.
+pub fn own_cap_facts_is_holder(f: view<OwnCapFacts>, l: u32) -> bool {
+    if (l as usize) >= f.local_count {
+        return false;
+    }
+    (unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) }) != CAP_SLOT_NONE
+}
+
+/// The capability held by `l` is live at statement `stmt_idx` of block `bb_idx` (inclusive; the terminator is
+/// `stmt_idx == stmt_count`). Same answer as `cap_local_used_from`, using the per-block facts.
+pub fn own_cap_live_at(f: view<OwnCapFacts>, body: view<MirBody>, bb_idx: usize, stmt_idx: usize, l: u32) -> bool {
+    if bb_idx >= f.bb_count || (l as usize) >= f.local_count {
+        return false;
+    }
+    let slot = unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) };
+    if slot == CAP_SLOT_NONE {
+        return false;
+    }
+    let bb = unsafe { mir_bb_at(body.bbs, bb_idx) };
+    let sc = unsafe { (*bb).stmt_count };
+    let mut i = stmt_idx;
+    while i < sc {
+        let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+        let eff = unsafe { cap_stmt_effect(view(*st), l) };
+        if eff == CAP_EFF_USE {
+            return true;
+        }
+        if eff == CAP_EFF_KILL {
+            return false;
+        }
+        i = i + 1;
+    }
+    if !(unsafe { (*bb).has_terminator }) {
+        return false;
+    }
+    if unsafe { cap_term_uses(view((*bb).terminator), l) } {
+        return true;
+    }
+    let tk = unsafe { (*bb).terminator.kind };
+    let dpc = unsafe { (*bb).terminator.destination.proj_count };
+    let dl = unsafe { (*bb).terminator.destination.local.v };
+    if (tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND) && dpc == 0 && dl == l {
+        return false;
+    }
+    cap_bit_test(unsafe { cap_u64_at(f.live_out as *const u64, mul_usize(bb_idx, f.words)) }, slot as usize)
+}
+
+/// Statement `stmt_idx` of block `bb_idx` binds its whole-local destination to the capability held by `src`
+/// (the propagation rules of `cap_visit_stmt`: a whole-local copy / move, or an aggregate operand, except a
+/// closure aggregate built only to be passed to the block's call).
+pub fn own_cap_stmt_binds(body: view<MirBody>, bb_idx: usize, stmt_idx: usize, src: u32) -> bool {
+    if bb_idx >= body.bb_count {
+        return false;
+    }
+    let bb = unsafe { mir_bb_at(body.bbs, bb_idx) };
+    if stmt_idx >= (unsafe { (*bb).stmt_count }) {
+        return false;
+    }
+    let st = unsafe { mir_stmt_at((*bb).stmts, stmt_idx) };
+    if (unsafe { (*st).kind }) != MIR_STMT_ASSIGN || (unsafe { (*st).place.proj_count }) != 0 {
+        return false;
+    }
+    let rvk = unsafe { (*st).rvalue.kind };
+    if rvk == MIR_RVALUE_USE {
+        let ok = unsafe { (*st).rvalue.use_op.kind };
+        return (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) && (unsafe { (*st).rvalue.use_op.place.proj_count }) == 0 &&
+               (unsafe { (*st).rvalue.use_op.place.local.v }) == src;
+    }
+    if rvk == MIR_RVALUE_AGGREGATE {
+        let dl = unsafe { (*st).place.local.v };
+        if unsafe { cap_is_inline_call_arg_closure(body, bb_idx, stmt_idx, dl, view((*st).rvalue)) } {
+            return false;
+        }
+        let oc = unsafe { (*st).rvalue.operand_count };
+        let mut k: usize = 0;
+        while k < oc {
+            let op = unsafe { mir_op_at((*st).rvalue.operands, k) };
+            let ok = unsafe { (*op).kind };
+            if (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) && (unsafe { (*op).place.proj_count }) == 0 &&
+               (unsafe { (*op).place.local.v }) == src {
+                return true;
+            }
+            k = k + 1;
+        }
+    }
+    false
+}
+
 // Definite initialization analysis and use-after-move checker across MIR CFG.
 // Port of bootstrap/axiom0/src/own/own.c.
 module compiler.own.init

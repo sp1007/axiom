@@ -45,6 +45,7 @@ use compiler.types.types.ConstValue
 use compiler.types.types.Thir
 use compiler.traits.mono.MonoEngine
 use compiler.mir.mir.MirBody
+use compiler.own.cap.OwnCapFacts
 use compiler.mir.mir.MIR_BINOP_ADD
 use compiler.mir.mir.MIR_BINOP_SUB
 use compiler.mir.mir.MIR_BINOP_MUL
@@ -513,6 +514,53 @@ pub struct InterpCtx {
     pub placement_count: usize,
     pub placement_cap: usize,
     pub placement_scanned: bool,
+    // T542 (SPEC-50 AXS-UNS-014, UB-06): active capability locks, the per-body capability facts cache, the position
+    // record of the frame whose statement is executing (null in executors that do not track positions: no lock is
+    // created there), and whether the last place resolved by `get_place_ptr` ended in a raw-pointer dereference.
+    pub caplocks: *mut InterpCapLock,
+    pub caplock_len: usize,
+    pub caplock_cap: usize,
+    pub cap_fcache: *mut InterpCapFactsEntry,
+    pub cap_fcache_len: usize,
+    pub cap_fcache_cap: usize,
+    pub cap_pos: *mut InterpFramePos,
+    pub cap_deref_kind: u8,
+}
+
+// T542: the execution position of one `exec_mir_body` frame (statement index `stmt == stmt_count` is the terminator).
+// `facts` is the body's `OwnCapFacts` side table, looked up on the first capability created in the frame.
+pub struct InterpFramePos {
+    pub body: *mut MirBody,
+    pub storage: *mut u8,
+    pub facts: *mut OwnCapFacts,
+    pub facts_ready: bool,
+    pub bb: u32,
+    pub stmt: u32,
+}
+
+pub const INTERP_CAPLOCK_MAX_HOLDERS: usize = 8;
+pub const INTERP_CAP_DEREF_NONE: u8 = 0u8;
+pub const INTERP_CAP_DEREF_RAW: u8 = 1u8;
+pub const INTERP_CAP_DEREF_CAP: u8 = 2u8;
+
+// T542: an active `view` (read) or `mut_view` (unique) lock over host bytes `[lo, hi)`, created by a whole-local `Ref`
+// in the frame `pos` and held by the locals `holders` of that frame. The lock ends when no holder is live any more
+// (`own_cap_live_at`), when its last holder is reassigned, or when the frame returns. `derived`: a raw pointer was
+// derived from this `mut_view` (a cast of a capability into its region), which may then access the region.
+pub struct InterpCapLock {
+    pub lo: u64,
+    pub hi: u64,
+    pub is_mut: bool,
+    pub derived: bool,
+    pub pos: *mut InterpFramePos,
+    pub holders: [8]u32,
+    pub holder_count: usize,
+    pub pointee_ty: u32,
+}
+
+pub struct InterpCapFactsEntry {
+    pub key: usize,
+    pub facts: *mut OwnCapFacts,
 }
 
 // =================================================================================================
@@ -1173,6 +1221,101 @@ pub fn interp_report_ub(ctx: mut_view<InterpCtx>, msg_kind: u8) {
     let mut klen: usize = 0;
     interp_ub_kind_range(msg_kind, mut_view(koff), mut_view(klen));
     interp_push_diag_kind(mut_view(*ctx), AX_UNSAFE_INTERP_UB, ctx.current_span, msg, koff, klen);
+    ctx.failed = true;
+    ctx.exit_code = 125;
+}
+
+// T542 (SPEC-50 AXS-UNS-014/015, UB-06) messages and `ub_kind`.
+// "write through a raw pointer to a region read-locked by an active view" (69 bytes)
+const INTERP_MSG_CAP_VIEW_WRITE_BYTES: [69]u8 = [
+    119u8, 114u8, 105u8, 116u8, 101u8, 32u8, 116u8, 104u8, 114u8, 111u8, 117u8, 103u8,
+    104u8, 32u8, 97u8, 32u8, 114u8, 97u8, 119u8, 32u8, 112u8, 111u8, 105u8, 110u8,
+    116u8, 101u8, 114u8, 32u8, 116u8, 111u8, 32u8, 97u8, 32u8, 114u8, 101u8, 103u8,
+    105u8, 111u8, 110u8, 32u8, 114u8, 101u8, 97u8, 100u8, 45u8, 108u8, 111u8, 99u8,
+    107u8, 101u8, 100u8, 32u8, 98u8, 121u8, 32u8, 97u8, 110u8, 32u8, 97u8, 99u8,
+    116u8, 105u8, 118u8, 101u8, 32u8, 118u8, 105u8, 101u8, 119u8,
+];
+
+// "access through a raw pointer not derived from the active mut_view that uniquely locks the region" (96 bytes)
+const INTERP_MSG_CAP_MUT_ACCESS_BYTES: [96]u8 = [
+    97u8, 99u8, 99u8, 101u8, 115u8, 115u8, 32u8, 116u8, 104u8, 114u8, 111u8, 117u8,
+    103u8, 104u8, 32u8, 97u8, 32u8, 114u8, 97u8, 119u8, 32u8, 112u8, 111u8, 105u8,
+    110u8, 116u8, 101u8, 114u8, 32u8, 110u8, 111u8, 116u8, 32u8, 100u8, 101u8, 114u8,
+    105u8, 118u8, 101u8, 100u8, 32u8, 102u8, 114u8, 111u8, 109u8, 32u8, 116u8, 104u8,
+    101u8, 32u8, 97u8, 99u8, 116u8, 105u8, 118u8, 101u8, 32u8, 109u8, 117u8, 116u8,
+    95u8, 118u8, 105u8, 101u8, 119u8, 32u8, 116u8, 104u8, 97u8, 116u8, 32u8, 117u8,
+    110u8, 105u8, 113u8, 117u8, 101u8, 108u8, 121u8, 32u8, 108u8, 111u8, 99u8, 107u8,
+    115u8, 32u8, 116u8, 104u8, 101u8, 32u8, 114u8, 101u8, 103u8, 105u8, 111u8, 110u8,
+];
+
+// "capability_alias_violation" (26 bytes)
+const INTERP_UB_KIND_CAP_ALIAS_BYTES: [26]u8 = [
+    99u8, 97u8, 112u8, 97u8, 98u8, 105u8, 108u8, 105u8, 116u8, 121u8, 95u8, 97u8,
+    108u8, 105u8, 97u8, 115u8, 95u8, 118u8, 105u8, 111u8, 108u8, 97u8, 116u8, 105u8,
+    111u8, 110u8,
+];
+
+// T542: 0 = the `view` message, 1 = the `mut_view` message, 2 = the `ub_kind` string.
+fn interp_cap_msg_sv(arena: mut_view<Arena>, which: u8) -> StrView {
+    let len: usize = if which == 0u8 { 69 } else if which == 1u8 { 96 } else { 26 };
+    let dst = arena_alloc_raw(mut_view(*arena), len + 1, 1);
+    let mut i: usize = 0;
+    while i < len {
+        let b = if which == 0u8 {
+            INTERP_MSG_CAP_VIEW_WRITE_BYTES[i]
+        } else if which == 1u8 {
+            INTERP_MSG_CAP_MUT_ACCESS_BYTES[i]
+        } else {
+            INTERP_UB_KIND_CAP_ALIAS_BYTES[i]
+        };
+        unsafe {
+            *(dst + i) = b;
+        }
+        i = i + 1;
+    }
+    unsafe {
+        *(dst + len) = 0u8;
+    }
+    StrView { ptr: dst as *const u8, len: len }
+}
+
+/// T542: reports UB-06 (`capability_alias_violation`): a raw-pointer write into a region read-locked by an active `view`
+/// (`is_mut` false) or a raw-pointer access, not derived from it, into a region uniquely locked by an active `mut_view`.
+pub fn interp_report_cap_alias(ctx: mut_view<InterpCtx>, is_mut: bool) {
+    let msg = if is_mut {
+        interp_cap_msg_sv(mut_view(ctx.arena), 1u8)
+    } else {
+        interp_cap_msg_sv(mut_view(ctx.arena), 0u8)
+    };
+    if (ctx.sink as usize) != 0 {
+        let d_ptr = arena_alloc_raw(mut_view(ctx.arena), size_of<Diagnostic>(), align_of<Diagnostic>()) as *mut Diagnostic;
+        let key = interp_ub_kind_sv(mut_view(ctx.arena), 153, 7);
+        let val = interp_cap_msg_sv(mut_view(ctx.arena), 2u8);
+        let ent = arena_alloc_raw(mut_view(ctx.arena), size_of<DiagDataEntry>(), align_of<DiagDataEntry>()) as *mut DiagDataEntry;
+        unsafe {
+            interp_zero_bytes(d_ptr as *mut u8, size_of<Diagnostic>());
+            let c = diag_code(AX_UNSAFE_INTERP_UB);
+            let sev = diag_code_severity(c);
+            (*d_ptr).code = c;
+            (*d_ptr).severity = sev;
+            (*d_ptr).message = msg;
+            (*d_ptr).primary = ctx.current_span;
+            *ent = DiagDataEntry {
+                key: key,
+                value: DiagDataValue {
+                    kind: DiagDataKind.String,
+                    str_val: val,
+                    int_val: 0i64,
+                    bool_val: false,
+                    list_items: 0 as *mut StrView,
+                    list_count: 0usize,
+                },
+            };
+            (*d_ptr).data = ent;
+            (*d_ptr).data_count = 1;
+            diag_sink_report(mut_view(*ctx.sink), view(*d_ptr));
+        }
+    }
     ctx.failed = true;
     ctx.exit_code = 125;
 }
@@ -1855,6 +1998,14 @@ pub fn interp_ctx_init(
     ctx.placement_count = 0;
     ctx.placement_cap = 0;
     ctx.placement_scanned = false;
+    ctx.caplocks = 0 as *mut InterpCapLock;
+    ctx.caplock_len = 0;
+    ctx.caplock_cap = 0;
+    ctx.cap_fcache = 0 as *mut InterpCapFactsEntry;
+    ctx.cap_fcache_len = 0;
+    ctx.cap_fcache_cap = 0;
+    ctx.cap_pos = 0 as *mut InterpFramePos;
+    ctx.cap_deref_kind = 0u8;
     ctx.next_synth_addr = INTERP_SYNTH_BASE_RUNTIME;
     ctx.is_comptime = false;
     ctx.comptime_err_code = 0u16;
@@ -2035,6 +2186,24 @@ pub fn interp_ctx_free_allocs(ctx: mut_view<InterpCtx>) {
         ctx.fixed_cap = 0;
     }
     ctx.ub_last_alloc = 0 as *mut InterpAlloc;
+    // T542: capability locks and the per-body facts cache (the facts themselves live in `ctx.arena`).
+    if (ctx.caplocks as usize) != 0 && ctx.caplock_cap > 0 {
+        unsafe {
+            heap_free(ctx.caplocks as *mut u8, interp_mul_usize(ctx.caplock_cap, size_of<InterpCapLock>()), align_of<InterpCapLock>());
+        }
+    }
+    ctx.caplocks = 0 as *mut InterpCapLock;
+    ctx.caplock_len = 0;
+    ctx.caplock_cap = 0;
+    if (ctx.cap_fcache as usize) != 0 && ctx.cap_fcache_cap > 0 {
+        unsafe {
+            heap_free(ctx.cap_fcache as *mut u8, interp_mul_usize(ctx.cap_fcache_cap, size_of<InterpCapFactsEntry>()), align_of<InterpCapFactsEntry>());
+        }
+    }
+    ctx.cap_fcache = 0 as *mut InterpCapFactsEntry;
+    ctx.cap_fcache_len = 0;
+    ctx.cap_fcache_cap = 0;
+    ctx.cap_pos = 0 as *mut InterpFramePos;
 }
 
 // =================================================================================================

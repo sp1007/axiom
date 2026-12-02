@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T502]
 priority: 153
-status: todo
-attempts: 0
-paths: [tests/run/unsafe/oracle_ub_alias]
+status: done
+attempts: 1
+paths: [tests/run/unsafe/oracle_ub_alias, tests/selfhost/interp/gen_interp_tests.py]
 locks: [compiler/interp, compiler/own]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0034-oracle-independence.md, 0071, tasks/0339]
 covers: [REQ-CAP-071]
+started: 2026-12-01 22:48:39
+finished: 2026-12-02 07:25:20
 ---
 # T542 — E13.1 — Oracle UB-06 capability-alias detector
 
@@ -67,3 +69,6 @@ lexical lock (until scope end) would reject valid NLL-style programs, so T502 le
 
 ## Log
 - 2026-11-26 created by architect (unblock of T502, `_workspaces/reports/unblock-T502.md`)
+- 2026-12-01 22:48:39 started (attempt 1) 
+- 2026-12-01 22:56:59 orchestrator: paths += tests/selfhost/interp/gen_interp_tests.py (UNIT_MODULES needs compiler.own.cap for interp->own facts)
+- 2026-12-02 07:25:20 accepted by QA -> done

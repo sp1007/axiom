@@ -85396,6 +85396,413 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
     }
 }
 
+// =================================================================================================
+// T542 (SPEC-50 AXS-UNS-007/014, ADR-0034): capability live-range facts for the MIR oracle (UB-06).
+// The oracle locks the region of a `view` / `mut_view` from its `MakeView` / `MakeMutView` (a whole-local
+// `Ref`) to the capability's semantic last use. "Live" is exactly this checker's notion: some normal CFG
+// path from the position reaches a use of a holder local before it is reassigned or its storage ends
+// (`cap_local_used_from`, `cap_stmt_effect`, `cap_term_uses`). The facts are a per-body side table: the
+// candidate holder locals (the closure of `Ref` destinations through whole-local copies, moves and
+// aggregates, as in `own_cap_check`) and, per block, the live-out set of those locals. `own_cap_live_at`
+// answers the forward query from any position with the same effect functions, so the oracle never
+// re-derives liveness by rules of its own.
+// =================================================================================================
+
+pub struct OwnCapFacts {
+    pub local_count: usize,
+    pub bb_count: usize,
+    pub slot_count: usize,
+    pub words: usize,
+    // local -> slot, or CAP_SLOT_NONE when the local can never hold a capability.
+    pub slot_of: *mut u32,
+    // bb_count * words bits: the candidate holders live on exit of each block.
+    pub live_out: *mut u64,
+}
+
+fn capf_mark_local(f: view<OwnCapFacts>, bits: *mut u64, l: u32) {
+    if (l as usize) < f.local_count {
+        let s = unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) };
+        if s != CAP_SLOT_NONE {
+            cap_bit_set(bits, s as usize);
+        }
+    }
+}
+
+fn capf_clear_local(f: view<OwnCapFacts>, bits: *mut u64, l: u32) {
+    if (l as usize) < f.local_count {
+        let s = unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) };
+        if s != CAP_SLOT_NONE {
+            let wp = unsafe { cap_u64_at_mut(bits, (s as usize) >> 6usize) };
+            unsafe { *wp = (*wp) & (0xFFFFFFFFFFFFFFFFu64 ^ (1u64 << (((s as usize) & 63usize) as u64))); }
+        }
+    }
+}
+
+// Every local `cap_place_uses` counts as used by place `p`.
+fn capf_gen_place(f: view<OwnCapFacts>, bits: *mut u64, p: view<MirPlace>) {
+    capf_mark_local(f, bits, p.local.v);
+    let mut i: usize = 0;
+    while (i < p.proj_count) {
+        let pr = unsafe { mir_proj_at(p.projs, i) };
+        let k = unsafe { (*pr).kind };
+        if k == MIR_PROJ_INDEX {
+            capf_mark_local(f, bits, unsafe { (*pr).index_local.v });
+        } else if k == MIR_PROJ_SUB_SLICE {
+            if unsafe { (*pr).has_from } {
+                capf_mark_local(f, bits, unsafe { (*pr).from_local.v });
+            }
+            if unsafe { (*pr).has_to } {
+                capf_mark_local(f, bits, unsafe { (*pr).to_local.v });
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn capf_gen_operand(f: view<OwnCapFacts>, bits: *mut u64, op: view<MirOperand>) {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        capf_gen_place(f, bits, view(op.place));
+    }
+}
+
+// Mirrors `cap_rvalue_uses`.
+fn capf_gen_rvalue(f: view<OwnCapFacts>, bits: *mut u64, rv: view<MirRvalue>) {
+    let k = rv.kind;
+    if k == MIR_RVALUE_USE || k == MIR_RVALUE_CAST || k == MIR_RVALUE_UNARY_OP || k == MIR_RVALUE_REPEAT {
+        capf_gen_operand(f, bits, view(rv.use_op));
+    } else if k == MIR_RVALUE_REF || k == MIR_RVALUE_LEN || k == MIR_RVALUE_DISCRIMINANT {
+        capf_gen_place(f, bits, view(rv.place));
+    } else if k == MIR_RVALUE_BINARY_OP || k == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+        capf_gen_operand(f, bits, view(rv.lhs));
+        capf_gen_operand(f, bits, view(rv.rhs));
+    } else if k == MIR_RVALUE_AGGREGATE {
+        let mut i: usize = 0;
+        while (i < rv.operand_count) {
+            let op = unsafe { mir_op_at(rv.operands, i) };
+            unsafe { capf_gen_operand(f, bits, view(*op)); }
+            i = i + 1;
+        }
+    }
+}
+
+// Backward transfer of one statement, the dual of `cap_stmt_effect` (a use wins over a kill).
+fn capf_stmt_backward(f: view<OwnCapFacts>, bits: *mut u64, st: view<MirStmt>) {
+    let sk = st.kind;
+    if sk == MIR_STMT_ASSIGN {
+        if st.place.proj_count == 0 {
+            capf_clear_local(f, bits, st.place.local.v);
+        } else {
+            capf_gen_place(f, bits, view(st.place));
+        }
+        capf_gen_rvalue(f, bits, view(st.rvalue));
+    } else if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+        capf_clear_local(f, bits, st.storage_local.v);
+    } else if sk == MIR_STMT_DROP {
+        capf_gen_place(f, bits, view(st.place));
+    }
+}
+
+// Backward transfer of a terminator, the dual of the terminator step of `cap_local_used_from`.
+fn capf_term_backward(f: view<OwnCapFacts>, bits: *mut u64, t: view<MirTerminator>) {
+    let tk = t.kind;
+    if (tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND) && t.destination.proj_count == 0 {
+        capf_clear_local(f, bits, t.destination.local.v);
+    }
+    if tk == MIR_TERM_SWITCH_INT {
+        capf_gen_operand(f, bits, view(t.discr));
+    } else if tk == MIR_TERM_RETURN {
+        capf_mark_local(f, bits, 0u32);
+    } else if tk == MIR_TERM_DROP {
+        capf_gen_place(f, bits, view(t.drop_place));
+    } else if tk == MIR_TERM_CALL {
+        capf_gen_operand(f, bits, view(t.func));
+        let mut a: usize = 0;
+        while (a < t.arg_count) {
+            let op = unsafe { mir_op_at(t.args, a) };
+            unsafe { capf_gen_operand(f, bits, view(*op)); }
+            a = a + 1;
+        }
+        if t.destination.proj_count > 0 {
+            capf_gen_place(f, bits, view(t.destination));
+        }
+    } else if tk == MIR_TERM_ASSERT {
+        capf_gen_operand(f, bits, view(t.cond));
+    } else if tk == MIR_TERM_SUSPEND {
+        capf_gen_place(f, bits, view(t.drop_place));
+    }
+}
+
+fn capf_operand_is_cand(op: view<MirOperand>, can: *mut u8, lc: usize) -> bool {
+    if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
+        return false;
+    }
+    if op.place.proj_count != 0 {
+        return false;
+    }
+    let sl = op.place.local.v as usize;
+    (sl < lc) && (unsafe { *(can + sl) }) != 0u8
+}
+
+// Candidate holders: whole-local `Ref` destinations and, transitively, the destinations of whole-local
+// copies / moves / aggregate operands of a candidate (the propagation rules of `cap_visit_stmt`).
+fn capf_mark_candidates(body: view<MirBody>, can: *mut u8) -> usize {
+    let lc = body.local_count;
+    let mut n: usize = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut b: usize = 0;
+        while b < body.bb_count {
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let sc = unsafe { (*bb).stmt_count };
+            let mut i: usize = 0;
+            while i < sc {
+                let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).place.proj_count }) == 0 && (dl < lc) &&
+                   (unsafe { *(can + dl) }) == 0u8 {
+                    let rvk = unsafe { (*st).rvalue.kind };
+                    let mut hit = false;
+                    if rvk == MIR_RVALUE_REF {
+                        hit = true;
+                    } else if rvk == MIR_RVALUE_USE {
+                        hit = unsafe { capf_operand_is_cand(view((*st).rvalue.use_op), can, lc) };
+                    } else if rvk == MIR_RVALUE_AGGREGATE {
+                        let mut k: usize = 0;
+                        let oc = unsafe { (*st).rvalue.operand_count };
+                        while k < oc && !hit {
+                            let op = unsafe { mir_op_at((*st).rvalue.operands, k) };
+                            hit = unsafe { capf_operand_is_cand(view(*op), can, lc) };
+                            k = k + 1;
+                        }
+                    }
+                    if hit {
+                        unsafe { *(can + dl) = 1u8; }
+                        n = n + 1;
+                        changed = true;
+                    }
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+    }
+    n
+}
+
+/// Builds the capability live-range side table of `body` in `arena`. Returns null when no local of the body
+/// can hold a capability (no whole-local `Ref`).
+pub fn own_cap_facts_build(body: view<MirBody>, arena: mut_view<Arena>) -> *mut OwnCapFacts {
+    let lc = body.local_count;
+    let bbn = body.bb_count;
+    if lc == 0 || bbn == 0 {
+        return 0 as *mut OwnCapFacts;
+    }
+    let can = unsafe { heap_alloc(lc, 1) };
+    let mut z: usize = 0;
+    while z < lc {
+        unsafe { *(can + z) = 0u8; }
+        z = z + 1;
+    }
+    let nslots = capf_mark_candidates(body, can);
+    if nslots == 0 {
+        unsafe { heap_free(can, lc, 1); }
+        return 0 as *mut OwnCapFacts;
+    }
+    let f = arena_alloc_raw(mut_view(*arena), size_of<OwnCapFacts>(), align_of<OwnCapFacts>()) as *mut OwnCapFacts;
+    let slot_of = arena_alloc_raw(mut_view(*arena), lc << 2usize, 4) as *mut u32;
+    let mut s: u32 = 0u32;
+    z = 0;
+    while z < lc {
+        if (unsafe { *(can + z) }) != 0u8 {
+            unsafe { *cap_u32_at_mut(slot_of, z) = s; }
+            s = s + 1u32;
+        } else {
+            unsafe { *cap_u32_at_mut(slot_of, z) = CAP_SLOT_NONE; }
+        }
+        z = z + 1;
+    }
+    unsafe { heap_free(can, lc, 1); }
+    let words = (nslots + 63) >> 6usize;
+    let total = mul_usize(bbn, words);
+    let live_out = arena_alloc_raw(mut_view(*arena), total << 3usize, 8) as *mut u64;
+    let live_in = unsafe { heap_alloc(total << 3usize, 8) } as *mut u64;
+    let tmp = unsafe { heap_alloc(words << 3usize, 8) } as *mut u64;
+    z = 0;
+    while z < total {
+        unsafe {
+            *cap_u64_at_mut(live_out, z) = 0u64;
+            *cap_u64_at_mut(live_in, z) = 0u64;
+        }
+        z = z + 1;
+    }
+    unsafe {
+        (*f).local_count = lc;
+        (*f).bb_count = bbn;
+        (*f).slot_count = nslots;
+        (*f).words = words;
+        (*f).slot_of = slot_of;
+        (*f).live_out = live_out;
+    }
+    let mut succ: [16]u32 = [0u32; 16];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut bi: usize = bbn;
+        while bi > 0 {
+            bi = bi - 1;
+            let bb = unsafe { mir_bb_at(body.bbs, bi) };
+            let base = mul_usize(bi, words);
+            // live_out = union of live_in over the normal successors.
+            let mut w: usize = 0;
+            while w < words {
+                unsafe { *cap_u64_at_mut(tmp, w) = 0u64; }
+                w = w + 1;
+            }
+            let has_term = unsafe { (*bb).has_terminator };
+            let mut nsucc: usize = 0;
+            if has_term {
+                nsucc = unsafe { cap_term_successors(view((*bb).terminator), mut_view(succ)) };
+            }
+            let mut j: usize = 0;
+            while j < nsucc {
+                let sb = succ[j] as usize;
+                if sb < bbn {
+                    let sbase = mul_usize(sb, words);
+                    w = 0;
+                    while w < words {
+                        let a = unsafe { *cap_u64_at(tmp as *const u64, w) };
+                        let b2 = unsafe { *cap_u64_at(live_in as *const u64, sbase + w) };
+                        unsafe { *cap_u64_at_mut(tmp, w) = a | b2; }
+                        w = w + 1;
+                    }
+                }
+                j = j + 1;
+            }
+            w = 0;
+            while w < words {
+                let a = unsafe { *cap_u64_at(tmp as *const u64, w) };
+                unsafe { *cap_u64_at_mut(live_out, base + w) = a; }
+                w = w + 1;
+            }
+            // live_in = backward transfer of the block over live_out.
+            if has_term {
+                unsafe { capf_term_backward(view(*f), tmp, view((*bb).terminator)); }
+            }
+            let sc = unsafe { (*bb).stmt_count };
+            let mut si = sc;
+            while si > 0 {
+                si = si - 1;
+                let st = unsafe { mir_stmt_at((*bb).stmts, si) };
+                unsafe { capf_stmt_backward(view(*f), tmp, view(*st)); }
+            }
+            w = 0;
+            while w < words {
+                let nv = unsafe { *cap_u64_at(tmp as *const u64, w) };
+                let ip = unsafe { cap_u64_at_mut(live_in, base + w) };
+                if (unsafe { *ip }) != nv {
+                    unsafe { *ip = nv; }
+                    changed = true;
+                }
+                w = w + 1;
+            }
+        }
+    }
+    unsafe {
+        heap_free(live_in as *mut u8, total << 3usize, 8);
+        heap_free(tmp as *mut u8, words << 3usize, 8);
+    }
+    f
+}
+
+/// True when local `l` can ever hold a capability of the body `f` was built for.
+pub fn own_cap_facts_is_holder(f: view<OwnCapFacts>, l: u32) -> bool {
+    if (l as usize) >= f.local_count {
+        return false;
+    }
+    (unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) }) != CAP_SLOT_NONE
+}
+
+/// The capability held by `l` is live at statement `stmt_idx` of block `bb_idx` (inclusive; the terminator is
+/// `stmt_idx == stmt_count`). Same answer as `cap_local_used_from`, using the per-block facts.
+pub fn own_cap_live_at(f: view<OwnCapFacts>, body: view<MirBody>, bb_idx: usize, stmt_idx: usize, l: u32) -> bool {
+    if bb_idx >= f.bb_count || (l as usize) >= f.local_count {
+        return false;
+    }
+    let slot = unsafe { *cap_u32_at(f.slot_of as *const u32, l as usize) };
+    if slot == CAP_SLOT_NONE {
+        return false;
+    }
+    let bb = unsafe { mir_bb_at(body.bbs, bb_idx) };
+    let sc = unsafe { (*bb).stmt_count };
+    let mut i = stmt_idx;
+    while i < sc {
+        let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+        let eff = unsafe { cap_stmt_effect(view(*st), l) };
+        if eff == CAP_EFF_USE {
+            return true;
+        }
+        if eff == CAP_EFF_KILL {
+            return false;
+        }
+        i = i + 1;
+    }
+    if !(unsafe { (*bb).has_terminator }) {
+        return false;
+    }
+    if unsafe { cap_term_uses(view((*bb).terminator), l) } {
+        return true;
+    }
+    let tk = unsafe { (*bb).terminator.kind };
+    let dpc = unsafe { (*bb).terminator.destination.proj_count };
+    let dl = unsafe { (*bb).terminator.destination.local.v };
+    if (tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND) && dpc == 0 && dl == l {
+        return false;
+    }
+    cap_bit_test(unsafe { cap_u64_at(f.live_out as *const u64, mul_usize(bb_idx, f.words)) }, slot as usize)
+}
+
+/// Statement `stmt_idx` of block `bb_idx` binds its whole-local destination to the capability held by `src`
+/// (the propagation rules of `cap_visit_stmt`: a whole-local copy / move, or an aggregate operand, except a
+/// closure aggregate built only to be passed to the block's call).
+pub fn own_cap_stmt_binds(body: view<MirBody>, bb_idx: usize, stmt_idx: usize, src: u32) -> bool {
+    if bb_idx >= body.bb_count {
+        return false;
+    }
+    let bb = unsafe { mir_bb_at(body.bbs, bb_idx) };
+    if stmt_idx >= (unsafe { (*bb).stmt_count }) {
+        return false;
+    }
+    let st = unsafe { mir_stmt_at((*bb).stmts, stmt_idx) };
+    if (unsafe { (*st).kind }) != MIR_STMT_ASSIGN || (unsafe { (*st).place.proj_count }) != 0 {
+        return false;
+    }
+    let rvk = unsafe { (*st).rvalue.kind };
+    if rvk == MIR_RVALUE_USE {
+        let ok = unsafe { (*st).rvalue.use_op.kind };
+        return (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) && (unsafe { (*st).rvalue.use_op.place.proj_count }) == 0 &&
+               (unsafe { (*st).rvalue.use_op.place.local.v }) == src;
+    }
+    if rvk == MIR_RVALUE_AGGREGATE {
+        let dl = unsafe { (*st).place.local.v };
+        if unsafe { cap_is_inline_call_arg_closure(body, bb_idx, stmt_idx, dl, view((*st).rvalue)) } {
+            return false;
+        }
+        let oc = unsafe { (*st).rvalue.operand_count };
+        let mut k: usize = 0;
+        while k < oc {
+            let op = unsafe { mir_op_at((*st).rvalue.operands, k) };
+            let ok = unsafe { (*op).kind };
+            if (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) && (unsafe { (*op).place.proj_count }) == 0 &&
+               (unsafe { (*op).place.local.v }) == src {
+                return true;
+            }
+            k = k + 1;
+        }
+    }
+    false
+}
+
 // Definite initialization analysis and use-after-move checker across MIR CFG.
 // Port of bootstrap/axiom0/src/own/own.c.
 module compiler.own.init
@@ -101235,6 +101642,7 @@ use compiler.types.types.ConstValue
 use compiler.types.types.Thir
 use compiler.traits.mono.MonoEngine
 use compiler.mir.mir.MirBody
+use compiler.own.cap.OwnCapFacts
 use compiler.mir.mir.MIR_BINOP_ADD
 use compiler.mir.mir.MIR_BINOP_SUB
 use compiler.mir.mir.MIR_BINOP_MUL
@@ -101703,6 +102111,53 @@ pub struct InterpCtx {
     pub placement_count: usize,
     pub placement_cap: usize,
     pub placement_scanned: bool,
+    // T542 (SPEC-50 AXS-UNS-014, UB-06): active capability locks, the per-body capability facts cache, the position
+    // record of the frame whose statement is executing (null in executors that do not track positions: no lock is
+    // created there), and whether the last place resolved by `get_place_ptr` ended in a raw-pointer dereference.
+    pub caplocks: *mut InterpCapLock,
+    pub caplock_len: usize,
+    pub caplock_cap: usize,
+    pub cap_fcache: *mut InterpCapFactsEntry,
+    pub cap_fcache_len: usize,
+    pub cap_fcache_cap: usize,
+    pub cap_pos: *mut InterpFramePos,
+    pub cap_deref_kind: u8,
+}
+
+// T542: the execution position of one `exec_mir_body` frame (statement index `stmt == stmt_count` is the terminator).
+// `facts` is the body's `OwnCapFacts` side table, looked up on the first capability created in the frame.
+pub struct InterpFramePos {
+    pub body: *mut MirBody,
+    pub storage: *mut u8,
+    pub facts: *mut OwnCapFacts,
+    pub facts_ready: bool,
+    pub bb: u32,
+    pub stmt: u32,
+}
+
+pub const INTERP_CAPLOCK_MAX_HOLDERS: usize = 8;
+pub const INTERP_CAP_DEREF_NONE: u8 = 0u8;
+pub const INTERP_CAP_DEREF_RAW: u8 = 1u8;
+pub const INTERP_CAP_DEREF_CAP: u8 = 2u8;
+
+// T542: an active `view` (read) or `mut_view` (unique) lock over host bytes `[lo, hi)`, created by a whole-local `Ref`
+// in the frame `pos` and held by the locals `holders` of that frame. The lock ends when no holder is live any more
+// (`own_cap_live_at`), when its last holder is reassigned, or when the frame returns. `derived`: a raw pointer was
+// derived from this `mut_view` (a cast of a capability into its region), which may then access the region.
+pub struct InterpCapLock {
+    pub lo: u64,
+    pub hi: u64,
+    pub is_mut: bool,
+    pub derived: bool,
+    pub pos: *mut InterpFramePos,
+    pub holders: [8]u32,
+    pub holder_count: usize,
+    pub pointee_ty: u32,
+}
+
+pub struct InterpCapFactsEntry {
+    pub key: usize,
+    pub facts: *mut OwnCapFacts,
 }
 
 // =================================================================================================
@@ -102363,6 +102818,101 @@ pub fn interp_report_ub(ctx: mut_view<InterpCtx>, msg_kind: u8) {
     let mut klen: usize = 0;
     interp_ub_kind_range(msg_kind, mut_view(koff), mut_view(klen));
     interp_push_diag_kind(mut_view(*ctx), AX_UNSAFE_INTERP_UB, ctx.current_span, msg, koff, klen);
+    ctx.failed = true;
+    ctx.exit_code = 125;
+}
+
+// T542 (SPEC-50 AXS-UNS-014/015, UB-06) messages and `ub_kind`.
+// "write through a raw pointer to a region read-locked by an active view" (69 bytes)
+const INTERP_MSG_CAP_VIEW_WRITE_BYTES: [69]u8 = [
+    119u8, 114u8, 105u8, 116u8, 101u8, 32u8, 116u8, 104u8, 114u8, 111u8, 117u8, 103u8,
+    104u8, 32u8, 97u8, 32u8, 114u8, 97u8, 119u8, 32u8, 112u8, 111u8, 105u8, 110u8,
+    116u8, 101u8, 114u8, 32u8, 116u8, 111u8, 32u8, 97u8, 32u8, 114u8, 101u8, 103u8,
+    105u8, 111u8, 110u8, 32u8, 114u8, 101u8, 97u8, 100u8, 45u8, 108u8, 111u8, 99u8,
+    107u8, 101u8, 100u8, 32u8, 98u8, 121u8, 32u8, 97u8, 110u8, 32u8, 97u8, 99u8,
+    116u8, 105u8, 118u8, 101u8, 32u8, 118u8, 105u8, 101u8, 119u8,
+];
+
+// "access through a raw pointer not derived from the active mut_view that uniquely locks the region" (96 bytes)
+const INTERP_MSG_CAP_MUT_ACCESS_BYTES: [96]u8 = [
+    97u8, 99u8, 99u8, 101u8, 115u8, 115u8, 32u8, 116u8, 104u8, 114u8, 111u8, 117u8,
+    103u8, 104u8, 32u8, 97u8, 32u8, 114u8, 97u8, 119u8, 32u8, 112u8, 111u8, 105u8,
+    110u8, 116u8, 101u8, 114u8, 32u8, 110u8, 111u8, 116u8, 32u8, 100u8, 101u8, 114u8,
+    105u8, 118u8, 101u8, 100u8, 32u8, 102u8, 114u8, 111u8, 109u8, 32u8, 116u8, 104u8,
+    101u8, 32u8, 97u8, 99u8, 116u8, 105u8, 118u8, 101u8, 32u8, 109u8, 117u8, 116u8,
+    95u8, 118u8, 105u8, 101u8, 119u8, 32u8, 116u8, 104u8, 97u8, 116u8, 32u8, 117u8,
+    110u8, 105u8, 113u8, 117u8, 101u8, 108u8, 121u8, 32u8, 108u8, 111u8, 99u8, 107u8,
+    115u8, 32u8, 116u8, 104u8, 101u8, 32u8, 114u8, 101u8, 103u8, 105u8, 111u8, 110u8,
+];
+
+// "capability_alias_violation" (26 bytes)
+const INTERP_UB_KIND_CAP_ALIAS_BYTES: [26]u8 = [
+    99u8, 97u8, 112u8, 97u8, 98u8, 105u8, 108u8, 105u8, 116u8, 121u8, 95u8, 97u8,
+    108u8, 105u8, 97u8, 115u8, 95u8, 118u8, 105u8, 111u8, 108u8, 97u8, 116u8, 105u8,
+    111u8, 110u8,
+];
+
+// T542: 0 = the `view` message, 1 = the `mut_view` message, 2 = the `ub_kind` string.
+fn interp_cap_msg_sv(arena: mut_view<Arena>, which: u8) -> StrView {
+    let len: usize = if which == 0u8 { 69 } else if which == 1u8 { 96 } else { 26 };
+    let dst = arena_alloc_raw(mut_view(*arena), len + 1, 1);
+    let mut i: usize = 0;
+    while i < len {
+        let b = if which == 0u8 {
+            INTERP_MSG_CAP_VIEW_WRITE_BYTES[i]
+        } else if which == 1u8 {
+            INTERP_MSG_CAP_MUT_ACCESS_BYTES[i]
+        } else {
+            INTERP_UB_KIND_CAP_ALIAS_BYTES[i]
+        };
+        unsafe {
+            *(dst + i) = b;
+        }
+        i = i + 1;
+    }
+    unsafe {
+        *(dst + len) = 0u8;
+    }
+    StrView { ptr: dst as *const u8, len: len }
+}
+
+/// T542: reports UB-06 (`capability_alias_violation`): a raw-pointer write into a region read-locked by an active `view`
+/// (`is_mut` false) or a raw-pointer access, not derived from it, into a region uniquely locked by an active `mut_view`.
+pub fn interp_report_cap_alias(ctx: mut_view<InterpCtx>, is_mut: bool) {
+    let msg = if is_mut {
+        interp_cap_msg_sv(mut_view(ctx.arena), 1u8)
+    } else {
+        interp_cap_msg_sv(mut_view(ctx.arena), 0u8)
+    };
+    if (ctx.sink as usize) != 0 {
+        let d_ptr = arena_alloc_raw(mut_view(ctx.arena), size_of<Diagnostic>(), align_of<Diagnostic>()) as *mut Diagnostic;
+        let key = interp_ub_kind_sv(mut_view(ctx.arena), 153, 7);
+        let val = interp_cap_msg_sv(mut_view(ctx.arena), 2u8);
+        let ent = arena_alloc_raw(mut_view(ctx.arena), size_of<DiagDataEntry>(), align_of<DiagDataEntry>()) as *mut DiagDataEntry;
+        unsafe {
+            interp_zero_bytes(d_ptr as *mut u8, size_of<Diagnostic>());
+            let c = diag_code(AX_UNSAFE_INTERP_UB);
+            let sev = diag_code_severity(c);
+            (*d_ptr).code = c;
+            (*d_ptr).severity = sev;
+            (*d_ptr).message = msg;
+            (*d_ptr).primary = ctx.current_span;
+            *ent = DiagDataEntry {
+                key: key,
+                value: DiagDataValue {
+                    kind: DiagDataKind.String,
+                    str_val: val,
+                    int_val: 0i64,
+                    bool_val: false,
+                    list_items: 0 as *mut StrView,
+                    list_count: 0usize,
+                },
+            };
+            (*d_ptr).data = ent;
+            (*d_ptr).data_count = 1;
+            diag_sink_report(mut_view(*ctx.sink), view(*d_ptr));
+        }
+    }
     ctx.failed = true;
     ctx.exit_code = 125;
 }
@@ -103045,6 +103595,14 @@ pub fn interp_ctx_init(
     ctx.placement_count = 0;
     ctx.placement_cap = 0;
     ctx.placement_scanned = false;
+    ctx.caplocks = 0 as *mut InterpCapLock;
+    ctx.caplock_len = 0;
+    ctx.caplock_cap = 0;
+    ctx.cap_fcache = 0 as *mut InterpCapFactsEntry;
+    ctx.cap_fcache_len = 0;
+    ctx.cap_fcache_cap = 0;
+    ctx.cap_pos = 0 as *mut InterpFramePos;
+    ctx.cap_deref_kind = 0u8;
     ctx.next_synth_addr = INTERP_SYNTH_BASE_RUNTIME;
     ctx.is_comptime = false;
     ctx.comptime_err_code = 0u16;
@@ -103225,6 +103783,24 @@ pub fn interp_ctx_free_allocs(ctx: mut_view<InterpCtx>) {
         ctx.fixed_cap = 0;
     }
     ctx.ub_last_alloc = 0 as *mut InterpAlloc;
+    // T542: capability locks and the per-body facts cache (the facts themselves live in `ctx.arena`).
+    if (ctx.caplocks as usize) != 0 && ctx.caplock_cap > 0 {
+        unsafe {
+            heap_free(ctx.caplocks as *mut u8, interp_mul_usize(ctx.caplock_cap, size_of<InterpCapLock>()), align_of<InterpCapLock>());
+        }
+    }
+    ctx.caplocks = 0 as *mut InterpCapLock;
+    ctx.caplock_len = 0;
+    ctx.caplock_cap = 0;
+    if (ctx.cap_fcache as usize) != 0 && ctx.cap_fcache_cap > 0 {
+        unsafe {
+            heap_free(ctx.cap_fcache as *mut u8, interp_mul_usize(ctx.cap_fcache_cap, size_of<InterpCapFactsEntry>()), align_of<InterpCapFactsEntry>());
+        }
+    }
+    ctx.cap_fcache = 0 as *mut InterpCapFactsEntry;
+    ctx.cap_fcache_len = 0;
+    ctx.cap_fcache_cap = 0;
+    ctx.cap_pos = 0 as *mut InterpFramePos;
 }
 
 // =================================================================================================
@@ -108326,6 +108902,9 @@ use compiler.interp.value.interp_register_alloc
 use compiler.interp.value.interp_resolve_synth_ptr
 use compiler.interp.value.interp_u8_ptr_at
 use compiler.interp.value.interp_validate_raw_ptr
+use compiler.interp.value.INTERP_CAP_DEREF_NONE
+use compiler.interp.value.INTERP_CAP_DEREF_RAW
+use compiler.interp.value.INTERP_CAP_DEREF_CAP
 use compiler.interp.value.interp_zero_bytes
 use compiler.interp.value.interp_zero_val
 use compiler.interp.value.mir_body_entry_at
@@ -108719,6 +109298,9 @@ pub fn get_place_ptr(
     out_ty: mut_view<TypeId>,
     out_fat_len: mut_view<u64>
 ) -> *mut u8 {
+    // T542: the kind of the place's last dereference (a raw-pointer one is a raw access that UB-06 checks; a
+    // capability one may derive a raw pointer from a `mut_view`).
+    ctx.cap_deref_kind = INTERP_CAP_DEREF_NONE;
     if (frm.body as usize) == 0 {
         *out_ty = TypeId { v: 0u32 };
         *out_fat_len = 0u64;
@@ -108747,6 +109329,13 @@ pub fn get_place_ptr(
         if pkind == MIR_PROJ_DEREF {
             let ty = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: current_ty_v }) };
             let tk = unsafe { (*ty).kind };
+            if tk == TY_PTR {
+                ctx.cap_deref_kind = INTERP_CAP_DEREF_RAW;
+            } else if tk == TY_VIEW || tk == TY_MUT_VIEW {
+                ctx.cap_deref_kind = INTERP_CAP_DEREF_CAP;
+            } else {
+                ctx.cap_deref_kind = INTERP_CAP_DEREF_NONE;
+            }
             if tk == TY_VIEW || tk == TY_MUT_VIEW {
                 let pt_ty = interp_view_pointee_ty(ty);
                 let pt_ty_v = pt_ty.v;
@@ -109120,6 +109709,20 @@ use compiler.mir.mir.MIR_RVALUE_UNARY_OP
 use compiler.mir.mir.MIR_RVALUE_USE
 use compiler.mir.mir.MIR_STMT_ASSIGN
 use compiler.mir.mir.MIR_STMT_ATOMIC
+use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
+use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
+use compiler.own.cap.OwnCapFacts
+use compiler.own.cap.own_cap_facts_build
+use compiler.own.cap.own_cap_facts_is_holder
+use compiler.own.cap.own_cap_live_at
+use compiler.own.cap.own_cap_stmt_binds
+use compiler.interp.value.InterpFramePos
+use compiler.interp.value.InterpCapLock
+use compiler.interp.value.InterpCapFactsEntry
+use compiler.interp.value.INTERP_CAPLOCK_MAX_HOLDERS
+use compiler.interp.value.INTERP_CAP_DEREF_RAW
+use compiler.interp.value.INTERP_CAP_DEREF_CAP
+use compiler.interp.value.interp_report_cap_alias
 use compiler.mir.mir.MIR_TERM_ASSERT
 use compiler.mir.mir.MIR_TERM_CALL
 use compiler.mir.mir.MIR_TERM_DROP
@@ -110905,6 +111508,9 @@ fn interp_load_place_ptr(
     ctx.ub_last_alloc = 0 as *mut InterpAlloc;
     let p = get_place_ptr(mut_view(*ctx), frame, place, mut_view(*out_ty), mut_view(*out_fat_len));
     ctx.ub_load_ctx = false;
+    if ctx.caplock_len > 0 && ctx.cap_deref_kind == INTERP_CAP_DEREF_RAW {
+        interp_cap_check_place(mut_view(*ctx), p, TypeId { v: out_ty.v }, false);
+    }
     p
 }
 
@@ -111857,6 +112463,7 @@ fn exec_assign_use(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut 
     let mut dummy_len: u64 = 0u64;
     let dest = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).place) }, mut_view(dest_ty), mut_view(dummy_len));
     let dest_alloc = ctx.ub_last_alloc;
+    interp_cap_check_place(mut_view(*ctx), dest, TypeId { v: dest_ty.v }, true);
     if (unsafe { (*stmt).place.proj_count }) > 0 {
         interp_check_write_perm(mut_view(*ctx), dest as *const u8);
         if ctx.failed {
@@ -111938,6 +112545,7 @@ fn exec_assign_aggregate(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt:
     let mut dest_ty = TypeId { v: 0u32 };
     let mut dummy_len: u64 = 0u64;
     let dest = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).place) }, mut_view(dest_ty), mut_view(dummy_len));
+    interp_cap_check_place(mut_view(*ctx), dest, TypeId { v: dest_ty.v }, true);
     let dest_ty_v = dest_ty.v;
     let ty = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: dest_ty_v }) };
     if (ty as usize) == 0 {
@@ -112036,6 +112644,7 @@ fn exec_assign_repeat(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *m
     let mut dest_ty = TypeId { v: 0u32 };
     let mut dummy_len: u64 = 0u64;
     let dest = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).place) }, mut_view(dest_ty), mut_view(dummy_len));
+    interp_cap_check_place(mut_view(*ctx), dest, TypeId { v: dest_ty.v }, true);
     let ty = unsafe { type_get(view((*ctx.thir).interner), dest_ty) };
     if (ty as usize) == 0 {
         return;
@@ -112087,9 +112696,11 @@ fn exec_assign_ref(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut 
     let mut dest_ty = TypeId { v: 0u32 };
     let mut dummy_len: u64 = 0u64;
     let dest = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).place) }, mut_view(dest_ty), mut_view(dummy_len));
+    interp_cap_check_place(mut_view(*ctx), dest, TypeId { v: dest_ty.v }, true);
     let mut src_ty = TypeId { v: 0u32 };
     let mut src_fat_len: u64 = 0u64;
     let src = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).rvalue.place) }, mut_view(src_ty), mut_view(src_fat_len));
+    let src_deref = ctx.cap_deref_kind;
     let t = unsafe { type_get(view((*ctx.thir).interner), dest_ty) };
     if (t as usize) == 0 {
         return;
@@ -112102,6 +112713,11 @@ fn exec_assign_ref(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut 
         }
         unsafe {
             *(dest as *mut u64) = synth;
+        }
+        // T542: `address_of_mut((*mv).f)` derives a raw pointer from the capability it goes through.
+        if src_deref == INTERP_CAP_DEREF_CAP && ctx.caplock_len > 0 {
+            let ssz = unsafe { type_size(src_ty, view((*ctx.thir).interner)) } as u64;
+            interp_caplock_mark_derived(mut_view(*ctx), (src as usize) as u64, ssz);
         }
         return;
     }
@@ -112140,6 +112756,7 @@ fn exec_assign_ref(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut 
             unsafe {
                 *((dest as *mut u64) + 1) = slen;
             }
+            interp_caplock_on_ref(mut_view(*ctx), frame, stmt, dest, t);
             return;
         }
     }
@@ -112147,12 +112764,16 @@ fn exec_assign_ref(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut 
     unsafe {
         *(dest as *mut u64) = (src as usize) as u64;
     }
+    if tk == TY_VIEW || tk == TY_MUT_VIEW {
+        interp_caplock_on_ref(mut_view(*ctx), frame, stmt, dest, t);
+    }
 }
 
 fn exec_assign_len(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut MirStmt) {
     let mut dest_ty = TypeId { v: 0u32 };
     let mut dummy_len: u64 = 0u64;
     let dest = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).place) }, mut_view(dest_ty), mut_view(dummy_len));
+    interp_cap_check_place(mut_view(*ctx), dest, TypeId { v: dest_ty.v }, true);
     let mut arg_ty = TypeId { v: 0u32 };
     let mut arg_fat_len: u64 = 0u64;
     let ptr = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).rvalue.place) }, mut_view(arg_ty), mut_view(arg_fat_len));
@@ -112855,6 +113476,7 @@ fn exec_assign_cast(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut
     let op_val = eval_operand_u128(mut_view(*ctx), frame, unsafe { view((*stmt).rvalue.use_op) });
     let op_hi = ctx.val_hi;
     let src_ty = operand_type_id(mut_view(*ctx), frame, unsafe { view((*stmt).rvalue.use_op) });
+    let src_ty_v0: u32 = src_ty.v;
     let dest_ty = TypeId { v: unsafe { (*stmt).rvalue.target_ty.v } };
     let dest_ty_raw: u32 = dest_ty.v;
 
@@ -112968,6 +113590,15 @@ fn exec_assign_cast(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut
         }
     }
 
+    if d_kind == TY_PTR && ctx.caplock_len > 0 && src_ty_v0 != 0u32 {
+        // T542: `copy _t as *mut T` derives a raw pointer from the capability `_t` (SPEC-50 AXS-UNS-014).
+        let st = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: src_ty_v0 }) };
+        if (st as usize) != 0 && ((unsafe { (*st).kind }) == TY_VIEW || (unsafe { (*st).kind }) == TY_MUT_VIEW) {
+            let pt = interp_view_pointee_ty(st);
+            let psz = unsafe { type_size(pt, view((*ctx.thir).interner)) } as u64;
+            interp_caplock_mark_derived(mut_view(*ctx), op_val, psz);
+        }
+    }
     if d_kind == TY_PTR {
         // T502: provenance of an integer-to-pointer cast and binding of `@addr(E)` / `@at(E)` fixed-address declarations.
         interp_check_int_to_ptr(mut_view(*ctx), stmt, TypeId { v: dest_ty_raw }, res_lo);
@@ -113266,6 +113897,10 @@ fn exec_builtin_call(
         let bytes = w_mul_u64(count, elem_sz);
         let src_host = interp_validate_raw_ptr(mut_view(*ctx), src_addr, bytes, 1u32);
         let dst_host = interp_validate_raw_ptr(mut_view(*ctx), dst_addr, bytes, 1u32);
+        if ctx.caplock_len > 0 && !ctx.failed {
+            interp_caplock_check(mut_view(*ctx), src_host as *const u8, bytes, false);
+            interp_caplock_check(mut_view(*ctx), dst_host as *const u8, bytes, true);
+        }
         if !ctx.failed && bytes > 0u64 {
             if ft_kind == TY_BUILTIN_PTR_COPY_NONOVERLAPPING {
                 if src_addr < w_add_u64(dst_addr, bytes) && dst_addr < w_add_u64(src_addr, bytes) {
@@ -113299,6 +113934,9 @@ fn exec_builtin_call(
         }
         let bytes = w_mul_u64(count, elem_sz);
         let dst_host = interp_validate_raw_ptr(mut_view(*ctx), dst_addr, bytes, 1u32);
+        if ctx.caplock_len > 0 && !ctx.failed {
+            interp_caplock_check(mut_view(*ctx), dst_host as *const u8, bytes, true);
+        }
         if !ctx.failed && bytes > 0u64 {
             unsafe {
                 interp_fill_bytes(dst_host, byte_val, bytes as usize);
@@ -113407,6 +114045,482 @@ fn exec_builtin_call(
 // Single Statement Execution, Thread Classification & Concurrent Scheduler
 // =================================================================================================
 
+// =================================================================================================
+// T542 (SPEC-50 AXS-UNS-007/014/015, UB-06): capability locks of the oracle.
+// A whole-local `Ref` whose destination is a `view` / `mut_view` (`MakeView` / `MakeMutView`) locks the bytes of its
+// referent. The lock lasts while some holder local of the creating frame is live by the `compiler/own` capability
+// facts (`own_cap_live_at`, ADR-0034: the oracle reads the model, it does not re-derive liveness), and ends at the
+// frame's return. A raw-pointer write into a `view` lock, or a raw-pointer read or write into a `mut_view` lock from
+// which no raw pointer was derived, is UB-06. Interior-mutable sub-regions (`UnsafeCell`, `Atomic*`, `Volatile*`,
+// `Mmio*`) are exempt.
+// =================================================================================================
+
+unsafe fn caplock_at(base: *mut InterpCapLock, idx: usize) -> *mut InterpCapLock {
+    ((base as usize) + interp_mul_usize(idx, size_of<InterpCapLock>())) as *mut InterpCapLock
+}
+
+unsafe fn capfe_at(base: *mut InterpCapFactsEntry, idx: usize) -> *mut InterpCapFactsEntry {
+    ((base as usize) + interp_mul_usize(idx, size_of<InterpCapFactsEntry>())) as *mut InterpCapFactsEntry
+}
+
+fn capfe_slot(cap: usize, key: usize) -> usize {
+    ((key >> 4usize) ^ (key >> 13usize)) & (cap - 1)
+}
+
+// The `OwnCapFacts` of `body` (cached per body; null when no local of the body can hold a capability).
+fn interp_cap_facts_for(ctx: mut_view<InterpCtx>, body: *mut MirBody) -> *mut OwnCapFacts {
+    let key = body as usize;
+    if ctx.cap_fcache_cap > 0 {
+        let mut h = capfe_slot(ctx.cap_fcache_cap, key);
+        loop {
+            let e = unsafe { capfe_at(ctx.cap_fcache, h) };
+            let k = unsafe { (*e).key };
+            if k == key {
+                return unsafe { (*e).facts };
+            }
+            if k == 0 {
+                break;
+            }
+            h = (h + 1) & (ctx.cap_fcache_cap - 1);
+        }
+    }
+    let facts = unsafe { own_cap_facts_build(view(*body), mut_view(ctx.arena)) };
+    if (ctx.cap_fcache_len + 1) * 2 > ctx.cap_fcache_cap {
+        let old: *mut InterpCapFactsEntry = ctx.cap_fcache;
+        let old_cap = ctx.cap_fcache_cap;
+        let new_cap: usize = if old_cap == 0 { 64 } else { old_cap * 2 };
+        let nbytes = interp_mul_usize(new_cap, size_of<InterpCapFactsEntry>());
+        let arr = unsafe { heap_alloc(nbytes, align_of<InterpCapFactsEntry>()) as *mut InterpCapFactsEntry };
+        unsafe {
+            interp_zero_bytes(arr as *mut u8, nbytes);
+        }
+        let mut i: usize = 0;
+        while i < old_cap {
+            let oe = unsafe { capfe_at(old, i) };
+            let ok = unsafe { (*oe).key };
+            if ok != 0 {
+                let mut h2 = capfe_slot(new_cap, ok);
+                while (unsafe { (*capfe_at(arr, h2)).key }) != 0 {
+                    h2 = (h2 + 1) & (new_cap - 1);
+                }
+                unsafe {
+                    (*capfe_at(arr, h2)).key = ok;
+                    (*capfe_at(arr, h2)).facts = (*oe).facts;
+                }
+            }
+            i = i + 1;
+        }
+        if old_cap > 0 {
+            unsafe {
+                heap_free(old as *mut u8, interp_mul_usize(old_cap, size_of<InterpCapFactsEntry>()), align_of<InterpCapFactsEntry>());
+            }
+        }
+        ctx.cap_fcache = arr;
+        ctx.cap_fcache_cap = new_cap;
+    }
+    let mut h = capfe_slot(ctx.cap_fcache_cap, key);
+    while (unsafe { (*capfe_at(ctx.cap_fcache, h)).key }) != 0 {
+        h = (h + 1) & (ctx.cap_fcache_cap - 1);
+    }
+    unsafe {
+        (*capfe_at(ctx.cap_fcache, h)).key = key;
+        (*capfe_at(ctx.cap_fcache, h)).facts = facts;
+    }
+    ctx.cap_fcache_len = ctx.cap_fcache_len + 1;
+    facts
+}
+
+// The position record of `frame` when it is the frame `exec_mir_body` tracks (null otherwise: no locking).
+fn interp_cap_frame_pos(ctx: view<InterpCtx>, frame: view<CallFrame>) -> *mut InterpFramePos {
+    let pos: *mut InterpFramePos = ctx.cap_pos;
+    if (pos as usize) == 0 || ctx.is_comptime {
+        return 0 as *mut InterpFramePos;
+    }
+    let p_storage: usize = (unsafe { (*pos).storage }) as usize;
+    let p_body: usize = (unsafe { (*pos).body }) as usize;
+    let f_storage: usize = frame.storage as usize;
+    let f_body: usize = frame.body as usize;
+    if p_storage != f_storage || p_body != f_body {
+        return 0 as *mut InterpFramePos;
+    }
+    pos
+}
+
+fn interp_caplock_remove(ctx: mut_view<InterpCtx>, idx: usize) {
+    let last = ctx.caplock_len - 1;
+    if idx != last {
+        unsafe {
+            interp_copy_bytes(caplock_at(ctx.caplocks, idx) as *mut u8, caplock_at(ctx.caplocks, last) as *const u8, size_of<InterpCapLock>());
+        }
+    }
+    ctx.caplock_len = last;
+}
+
+// Removes every lock created by the frame `pos` (its `exec_mir_body` returns).
+fn interp_caplock_release_frame(ctx: mut_view<InterpCtx>, pos: *mut InterpFramePos) {
+    let mut i: usize = 0;
+    while i < ctx.caplock_len {
+        if (unsafe { (*caplock_at(ctx.caplocks, i)).pos }) == pos {
+            interp_caplock_remove(mut_view(*ctx), i);
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+// Some holder of the lock is live at its frame's current position (`own_cap_live_at`).
+fn interp_caplock_alive(lk: *mut InterpCapLock) -> bool {
+    let pos: *mut InterpFramePos = unsafe { (*lk).pos };
+    let facts: *mut OwnCapFacts = unsafe { (*pos).facts };
+    if (facts as usize) == 0 {
+        return false;
+    }
+    let body: *mut MirBody = unsafe { (*pos).body };
+    let bb = (unsafe { (*pos).bb }) as usize;
+    let st = (unsafe { (*pos).stmt }) as usize;
+    let n = unsafe { (*lk).holder_count };
+    let mut i: usize = 0;
+    while i < n {
+        let h = unsafe { (*lk).holders[i] };
+        if unsafe { own_cap_live_at(view(*facts), view(*body), bb, st, h) } {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// "UnsafeCell" 0/10, "Atomic" 10/6, "Volatile" 16/8, "Mmio" 24/4.
+const INTERP_CAP_INTERIOR_NAMES: [28]u8 = [
+    85u8, 110u8, 115u8, 97u8, 102u8, 101u8, 67u8, 101u8, 108u8, 108u8,
+    65u8, 116u8, 111u8, 109u8, 105u8, 99u8,
+    86u8, 111u8, 108u8, 97u8, 116u8, 105u8, 108u8, 101u8,
+    77u8, 109u8, 105u8, 111u8,
+];
+
+fn interp_cap_name_has_prefix(sv: view<StrView>, off: usize, plen: usize) -> bool {
+    let slen = sv.len;
+    if slen < plen || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < plen {
+        if (unsafe { *(sv.ptr + i) }) != INTERP_CAP_INTERIOR_NAMES[off + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// BOOTSTRAP-SHORTCUT(T505): interior-mutable wrappers are recognised by struct name (`UnsafeCell*`, `Atomic*`,
+// `Volatile*`, `Mmio*`; std has `Atomic<T>` only) until they carry lang items.
+fn interp_cap_ty_is_interior(ctx: view<InterpCtx>, ty_v: u32) -> bool {
+    if ty_v == 0u32 || (ctx.interner as usize) == 0 {
+        return false;
+    }
+    let ty = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: ty_v }) };
+    if (ty as usize) == 0 || (unsafe { (*ty).kind }) != TY_STRUCT {
+        return false;
+    }
+    let mut nid = unsafe { (*ty).name.v };
+    if nid == 0u32 {
+        let def = unsafe { (*ty).def };
+        if (def as usize) != 0 {
+            nid = unsafe { (*def).name.v };
+        }
+    }
+    if nid == 0u32 {
+        return false;
+    }
+    let sv = unsafe { interner_get(view(*ctx.interner), StrId { v: nid }) };
+    interp_cap_name_has_prefix(view(sv), 0, 10) || interp_cap_name_has_prefix(view(sv), 10, 6) ||
+    interp_cap_name_has_prefix(view(sv), 16, 8) || interp_cap_name_has_prefix(view(sv), 24, 4)
+}
+
+// The byte range `[off, off + size)` of a value of type `ty_v` lies inside an interior-mutable sub-object.
+fn interp_cap_range_interior(ctx: view<InterpCtx>, ty_v: u32, off: u64, size: u64, depth: u32) -> bool {
+    if depth > 32u32 || ty_v == 0u32 {
+        return false;
+    }
+    if interp_cap_ty_is_interior(ctx, ty_v) {
+        return true;
+    }
+    let ty = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: ty_v }) };
+    if (ty as usize) == 0 {
+        return false;
+    }
+    let tk = unsafe { (*ty).kind };
+    if tk == TY_STRUCT || tk == TY_TUPLE {
+        let fc = unsafe { (*ty).field_count };
+        let mut f: usize = 0;
+        while f < fc {
+            let fty_v = unsafe { (*typeid_at((*ty).fields, f)).v };
+            let foff = unsafe { type_field_offset(TypeId { v: ty_v }, f, view((*ctx.thir).interner)) } as u64;
+            let fsz = unsafe { type_size(TypeId { v: fty_v }, view((*ctx.thir).interner)) } as u64;
+            if (off >= foff) && (off + size <= foff + fsz) {
+                return interp_cap_range_interior(ctx, fty_v, off - foff, size, depth + 1u32);
+            }
+            f = f + 1;
+        }
+        return false;
+    }
+    if tk == TY_ARRAY || tk == TY_SLICE {
+        let ety_v = unsafe { (*ty).elem.v };
+        let esz = unsafe { type_size(TypeId { v: ety_v }, view((*ctx.thir).interner)) } as u64;
+        if esz == 0u64 {
+            return false;
+        }
+        let eoff = off % esz;
+        if eoff + size <= esz {
+            return interp_cap_range_interior(ctx, ety_v, eoff, size, depth + 1u32);
+        }
+    }
+    false
+}
+
+/// UB-06 check of a raw-pointer access of `size` bytes at host address `host` (`is_write`: a store).
+fn interp_caplock_check(ctx: mut_view<InterpCtx>, host: *const u8, size: u64, is_write: bool) {
+    if ctx.caplock_len == 0 || ctx.failed || size == 0u64 || (host as usize) == 0 {
+        return;
+    }
+    let a_lo = (host as usize) as u64;
+    let a_hi = a_lo + size;
+    let mut i: usize = 0;
+    while i < ctx.caplock_len {
+        let lk = unsafe { caplock_at(ctx.caplocks, i) };
+        let lo = unsafe { (*lk).lo };
+        let hi = unsafe { (*lk).hi };
+        let is_mut = unsafe { (*lk).is_mut };
+        let mut relevant = (a_lo < hi) && (lo < a_hi);
+        if relevant && !is_mut && !is_write {
+            relevant = false;
+        }
+        if relevant && is_mut && (unsafe { (*lk).derived }) {
+            relevant = false;
+        }
+        if relevant && (a_lo >= lo) && (a_hi <= hi) &&
+           interp_cap_range_interior(view(*ctx), unsafe { (*lk).pointee_ty }, a_lo - lo, size, 0u32) {
+            relevant = false;
+        }
+        if relevant {
+            if interp_caplock_alive(lk) {
+                interp_report_cap_alias(mut_view(*ctx), is_mut);
+                return;
+            }
+            // Past the capability's last use: the lock has ended.
+            interp_caplock_remove(mut_view(*ctx), i);
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+// A raw-pointer access through a place just resolved by `get_place_ptr` (checked only when its last dereference was
+// through a raw pointer).
+fn interp_cap_check_place(ctx: mut_view<InterpCtx>, host: *mut u8, ty: TypeId, is_write: bool) {
+    if ctx.cap_deref_kind != INTERP_CAP_DEREF_RAW || ctx.caplock_len == 0 || ctx.failed {
+        return;
+    }
+    let sz = unsafe { type_size(ty, view((*ctx.thir).interner)) } as u64;
+    interp_caplock_check(mut_view(*ctx), host as *const u8, sz, is_write);
+}
+
+// A raw pointer derived from a capability whose referent is `[host, host + size)`: every `mut_view` lock it points
+// into may now be accessed through raw pointers (SPEC-50 AXS-UNS-014: `p_sub = address_of_mut(*mv)`).
+fn interp_caplock_mark_derived(ctx: mut_view<InterpCtx>, host: u64, size: u64) {
+    if ctx.caplock_len == 0 || host == 0u64 {
+        return;
+    }
+    let sz: u64 = if size == 0u64 { 1u64 } else { size };
+    let mut i: usize = 0;
+    while i < ctx.caplock_len {
+        let lk = unsafe { caplock_at(ctx.caplocks, i) };
+        if (unsafe { (*lk).is_mut }) && (host < (unsafe { (*lk).hi })) && ((unsafe { (*lk).lo }) < host + sz) {
+            unsafe {
+                (*lk).derived = true;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn interp_caplock_drop_holder(ctx: mut_view<InterpCtx>, pos: *mut InterpFramePos, l: u32) {
+    let mut i: usize = 0;
+    while i < ctx.caplock_len {
+        let lk = unsafe { caplock_at(ctx.caplocks, i) };
+        let mut removed = false;
+        if (unsafe { (*lk).pos }) == pos {
+            let n = unsafe { (*lk).holder_count };
+            let mut j: usize = 0;
+            while j < n {
+                if (unsafe { (*lk).holders[j] }) == l {
+                    unsafe {
+                        (*lk).holders[j] = (*lk).holders[n - 1];
+                        (*lk).holder_count = n - 1;
+                    }
+                    break;
+                }
+                j = j + 1;
+            }
+            if (unsafe { (*lk).holder_count }) == 0 {
+                interp_caplock_remove(mut_view(*ctx), i);
+                removed = true;
+            }
+        }
+        if !removed {
+            i = i + 1;
+        }
+    }
+}
+
+/// Holder bookkeeping before statement `stmt` of the tracked frame runs: a whole-local destination stops holding
+/// the capability it held (it is reassigned) and starts holding the one its source holds (`own_cap_stmt_binds`); a
+/// `StorageLive` / `StorageDead` local stops holding any.
+fn interp_caplock_before_stmt(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut MirStmt) {
+    if ctx.caplock_len == 0 {
+        return;
+    }
+    let pos = interp_cap_frame_pos(view(*ctx), frame);
+    if (pos as usize) == 0 {
+        return;
+    }
+    let sk = unsafe { (*stmt).kind };
+    if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+        interp_caplock_drop_holder(mut_view(*ctx), pos, unsafe { (*stmt).storage_local.v });
+        return;
+    }
+    if sk != MIR_STMT_ASSIGN || (unsafe { (*stmt).place.proj_count }) != 0 {
+        return;
+    }
+    let d = unsafe { (*stmt).place.local.v };
+    let rvk = unsafe { (*stmt).rvalue.kind };
+    let body: *mut MirBody = unsafe { (*pos).body };
+    let bb = (unsafe { (*pos).bb }) as usize;
+    let si = (unsafe { (*pos).stmt }) as usize;
+    let mut i: usize = 0;
+    while i < ctx.caplock_len {
+        let lk = unsafe { caplock_at(ctx.caplocks, i) };
+        if (unsafe { (*lk).pos }) == pos {
+            let n = unsafe { (*lk).holder_count };
+            let mut binds = false;
+            let mut has_d = false;
+            let mut j: usize = 0;
+            while j < n {
+                let h = unsafe { (*lk).holders[j] };
+                if h == d {
+                    has_d = true;
+                }
+                if !binds && (rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_AGGREGATE) &&
+                   unsafe { own_cap_stmt_binds(view(*body), bb, si, h) } {
+                    binds = true;
+                }
+                j = j + 1;
+            }
+            if binds {
+                if !has_d && n < INTERP_CAPLOCK_MAX_HOLDERS {
+                    unsafe {
+                        (*lk).holders[n] = d;
+                        (*lk).holder_count = n + 1;
+                    }
+                }
+            } else if has_d {
+                let mut k: usize = 0;
+                while k < n {
+                    if (unsafe { (*lk).holders[k] }) == d {
+                        unsafe {
+                            (*lk).holders[k] = (*lk).holders[n - 1];
+                            (*lk).holder_count = n - 1;
+                        }
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if n == 1 {
+                    interp_caplock_remove(mut_view(*ctx), i);
+                    continue;
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+/// `MakeView` / `MakeMutView`: the whole-local `Ref` statement `stmt` just stored a `view` / `mut_view` of `src`
+/// (place type `src_ty`) into `dest`; lock its referent while the capability is live.
+fn interp_caplock_on_ref(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut MirStmt, dest: *mut u8, view_ty: *mut AxType) {
+    if (unsafe { (*stmt).place.proj_count }) != 0 || (dest as usize) == 0 {
+        return;
+    }
+    let pos = interp_cap_frame_pos(view(*ctx), frame);
+    if (pos as usize) == 0 {
+        return;
+    }
+    let body: *mut MirBody = unsafe { (*pos).body };
+    if unsafe { (*body).async_lowered } {
+        return;
+    }
+    if !(unsafe { (*pos).facts_ready }) {
+        let f = interp_cap_facts_for(mut_view(*ctx), body);
+        unsafe {
+            (*pos).facts = f;
+            (*pos).facts_ready = true;
+        }
+    }
+    let facts: *mut OwnCapFacts = unsafe { (*pos).facts };
+    let d = unsafe { (*stmt).place.local.v };
+    if (facts as usize) == 0 || !(unsafe { own_cap_facts_is_holder(view(*facts), d) }) {
+        return;
+    }
+    let pt_id = interp_view_pointee_ty(view_ty);
+    let pt_v: u32 = pt_id.v;
+    let pt_ax = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: pt_v }) };
+    if (pt_ax as usize) == 0 {
+        return;
+    }
+    let ptk = unsafe { (*pt_ax).kind };
+    let lo = unsafe { *(dest as *const u64) };
+    let mut size: u64 = 0u64;
+    if ptk == TY_SLICE {
+        let n = unsafe { *((dest as *const u64) + 1) };
+        let esz = unsafe { type_size(TypeId { v: (*pt_ax).elem.v }, view((*ctx.thir).interner)) } as u64;
+        size = w_mul_u64(n, esz);
+    } else if ptk == TY_STR {
+        return;
+    } else {
+        size = unsafe { type_size(TypeId { v: pt_v }, view((*ctx.thir).interner)) } as u64;
+    }
+    if size == 0u64 || lo == 0u64 {
+        return;
+    }
+    if ctx.caplock_len >= ctx.caplock_cap {
+        let new_cap: usize = if ctx.caplock_cap == 0 { 32 } else { ctx.caplock_cap * 2 };
+        let nbytes = interp_mul_usize(new_cap, size_of<InterpCapLock>());
+        let arr = unsafe { heap_alloc(nbytes, align_of<InterpCapLock>()) as *mut InterpCapLock };
+        if ctx.caplock_cap > 0 {
+            unsafe {
+                interp_copy_bytes(arr as *mut u8, ctx.caplocks as *const u8, interp_mul_usize(ctx.caplock_len, size_of<InterpCapLock>()));
+                heap_free(ctx.caplocks as *mut u8, interp_mul_usize(ctx.caplock_cap, size_of<InterpCapLock>()), align_of<InterpCapLock>());
+            }
+        }
+        ctx.caplocks = arr;
+        ctx.caplock_cap = new_cap;
+    }
+    let lk = unsafe { caplock_at(ctx.caplocks, ctx.caplock_len) };
+    ctx.caplock_len = ctx.caplock_len + 1;
+    unsafe {
+        (*lk).lo = lo;
+        (*lk).hi = lo + size;
+        (*lk).is_mut = (*view_ty).kind == TY_MUT_VIEW;
+        (*lk).derived = false;
+        (*lk).pos = pos;
+        (*lk).holders = [0u32; 8];
+        (*lk).holders[0] = d;
+        (*lk).holder_count = 1;
+        (*lk).pointee_ty = pt_v;
+    }
+}
+
 fn exec_single_mir_stmt(
     ctx: mut_view<InterpCtx>,
     frame: view<CallFrame>,
@@ -113434,6 +114548,9 @@ fn exec_single_mir_stmt(
 
     let local_count = unsafe { (*body).local_count };
     let sk = unsafe { (*stmt).kind };
+    if ctx.caplock_len > 0 {
+        interp_caplock_before_stmt(mut_view(*ctx), frame, stmt);
+    }
     if sk == MIR_STMT_ATOMIC {
         *out_spin = exec_atomic_stmt(mut_view(*ctx), frame, stmt);
         *out_yield = true;
@@ -113486,6 +114603,7 @@ fn exec_single_mir_stmt(
                     let mut dest_ty = TypeId { v: 0u32 };
                     let mut dummy_len: u64 = 0u64;
                     let dest = get_place_ptr(mut_view(*ctx), frame, unsafe { view((*stmt).place) }, mut_view(dest_ty), mut_view(dummy_len));
+                    interp_cap_check_place(mut_view(*ctx), dest, TypeId { v: dest_ty.v }, true);
                     let dest_size = unsafe { type_size(dest_ty, view((*ctx.thir).interner)) };
                     if (unsafe { (*stmt).place.proj_count }) > 0 {
                         interp_check_write_perm(mut_view(*ctx), dest as *const u8);
@@ -114268,6 +115386,18 @@ pub fn exec_mir_body(
     };
     let alloc_start = frame_init(mut_view(*ctx), mut_view(frame), body, args_raw, arg_count);
     interp_init_frame_tls(mut_view(*ctx), mut_view(frame), body);
+    // T542: the position of this frame, read by the capability locks it creates (UB-06).
+    let mut cpos = InterpFramePos {
+        body: body,
+        storage: frame.storage,
+        facts: 0 as *mut OwnCapFacts,
+        facts_ready: false,
+        bb: 0u32,
+        stmt: 0u32,
+    };
+    let prev_cap_pos = ctx.cap_pos;
+    let cpos_ptr = unsafe { address_of_mut(cpos) };
+    ctx.cap_pos = cpos_ptr;
     let prev_frame_storage = ctx.oracle.current_frame_storage;
     let prev_frame_storage_size = ctx.oracle.current_frame_storage_size;
     ctx.oracle.current_frame_storage = frame.storage;
@@ -114328,6 +115458,10 @@ pub fn exec_mir_body(
             let stmt = unsafe { mir_stmt_at(stmts, i) };
             let mut dummy_yield = false;
             let mut dummy_spin = false;
+            unsafe {
+                (*cpos_ptr).bb = current_bb.v;
+                (*cpos_ptr).stmt = i as u32;
+            }
             exec_single_mir_stmt(mut_view(*ctx), view(frame), body, stmt, mut_view(dummy_yield), mut_view(dummy_spin));
             if ctx.failed {
                 break;
@@ -114339,6 +115473,10 @@ pub fn exec_mir_body(
             break;
         }
 
+        unsafe {
+            (*cpos_ptr).bb = current_bb.v;
+            (*cpos_ptr).stmt = stmt_count as u32;
+        }
         let term = mir_bb_term_mut(bb);
         let tloc = Span {
             file: FileId { v: unsafe { (*term).location.file.v } },
@@ -114480,6 +115618,10 @@ pub fn exec_mir_body(
                             let s1 = unsafe { mir_stmt_at(stmts1, s1_idx) };
                             let mut dy = false;
                             let mut ds = false;
+                            unsafe {
+                                (*cpos_ptr).bb = next_call_bb_v;
+                                (*cpos_ptr).stmt = s1_idx as u32;
+                            }
                             exec_single_mir_stmt(mut_view(*ctx), view(frame), body, s1, mut_view(dy), mut_view(ds));
                             s1_idx = s1_idx + 1;
                         }
@@ -114589,6 +115731,10 @@ pub fn exec_mir_body(
     if ctx.oracle.current_tid == 0u32 && ctx.oracle.active_thread_mask > 1u32 {
         oracle_join_threads(mut_view(*ctx));
     }
+    if ctx.caplock_len > 0 {
+        interp_caplock_release_frame(mut_view(*ctx), cpos_ptr);
+    }
+    ctx.cap_pos = prev_cap_pos;
     frame_cleanup(mut_view(*ctx), mut_view(frame), alloc_start, out_ret, out_ret_size);
     ctx.oracle.current_frame_storage = prev_frame_storage;
     ctx.oracle.current_frame_storage_size = prev_frame_storage_size;
