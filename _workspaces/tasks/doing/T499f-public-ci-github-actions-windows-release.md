@@ -8,12 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 145
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [.github/workflows, tests/ci-hosted.list, tools/ci_hosted.py, tools/tests/test_ci_hosted.py]
 locks: [README.md]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
+started: 2026-12-04 01:11:03
 ---
 # T499f — Public CI (ADR-0054 D1)
 
@@ -71,3 +72,4 @@ Changing `tools/ci.ps1` / `tools/ci.sh`. Self-hosted runners.
   `--timeout-scale 3` and the 60 min prediction bound.
 
 ## Log
+- 2026-12-04 01:11:03 started (attempt 1) 

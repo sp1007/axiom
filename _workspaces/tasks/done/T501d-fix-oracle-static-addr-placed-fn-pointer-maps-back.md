@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T504a, T505]
 priority: 153
-status: doing
+status: done
 attempts: 1
 paths: [tests/run/unsafe/addr_native/dynamic_fn/static_addr_fn_ptr_identity.ax, tests/run/unsafe/addr_native/dynamic_fn/static_addr_fn_ptr_call.ax, tests/conformance/p13/e13_1_unsafe_ffi_addr/req_owner_008_dynamic_addr_fn.ax]
 locks: [compiler/interp/interp.ax, compiler/interp/value.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0034-oracle-independence.md]
 covers: [REQ-OWNER-008]
 started: 2026-12-03 21:09:41
-agent: T501d-impl
+finished: 2026-12-04 02:14:20
 ---
 # T501d — oracle pointer value of a `static_addr`-based placed fn
 
@@ -51,3 +51,4 @@ INV-ORACLE-002 requires oracle and native to agree; the pointer-identity and poi
 ## Log
 - 2026-12-03 created by axiom-qa (T505 gate)
 - 2026-12-03 21:09:41 started (attempt 1) T501d-impl
+- 2026-12-04 02:14:20 accepted by QA -> done

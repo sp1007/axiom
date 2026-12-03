@@ -111687,6 +111687,11 @@ pub struct InterpCtx {
     pub placement_scanned: bool,
     // T501b: the module-level dynamic `@addr` statics were bound (AXS-UNS-024 rule 2); set once, before the first top-level call.
     pub item_placements_bound: bool,
+    // T501d: the bound run-time addresses of the dynamic `@addr(E) fn` items, as (address, function symbol) pairs of `u64`
+    // (arena memory), recorded when the module initialiser evaluates `E`; the oracle's `addr <-> fn` table for them.
+    pub fn_placed: *mut u64,
+    pub fn_placed_count: usize,
+    pub fn_placed_cap: usize,
     // T542 (SPEC-50 AXS-UNS-014, UB-06): active capability locks, the per-body capability facts cache, the position
     // record of the frame whose statement is executing (null in executors that do not track positions: no lock is
     // created there), and whether the last place resolved by `get_place_ptr` ended in a raw-pointer dereference.
@@ -113172,6 +113177,9 @@ pub fn interp_ctx_init(
     ctx.placement_cap = 0;
     ctx.placement_scanned = false;
     ctx.item_placements_bound = false;
+    ctx.fn_placed = 0 as *mut u64;
+    ctx.fn_placed_count = 0;
+    ctx.fn_placed_cap = 0;
     ctx.caplocks = 0 as *mut InterpCapLock;
     ctx.caplock_len = 0;
     ctx.caplock_cap = 0;
@@ -120772,9 +120780,60 @@ fn interp_find_placed_item(ctx: view<InterpCtx>, kind: u8, addr: u64) -> *mut Hi
     0 as *mut HirItem
 }
 
+// T501d (SPEC-50 AXS-UNS-024/025): the bound run-time address of the dynamic `@addr(E) fn` with symbol `sym_v` (0 when it has
+// none, or the module initialiser has not bound it yet).
+fn interp_fn_placed_addr(ctx: view<InterpCtx>, sym_v: u64) -> u64 {
+    let mut i: usize = 0;
+    while i < ctx.fn_placed_count {
+        let pair = ((ctx.fn_placed as usize) + interp_mul_usize(i, 16)) as *mut u64;
+        if unsafe { *(((pair as usize) + 8) as *mut u64) } == sym_v {
+            return unsafe { *pair };
+        }
+        i = i + 1;
+    }
+    0u64
+}
+
+// The dynamic `@addr(E) fn` symbol bound at run-time address `addr` (0 when there is none).
+fn interp_fn_placed_sym(ctx: view<InterpCtx>, addr: u64) -> u64 {
+    let mut i: usize = 0;
+    while i < ctx.fn_placed_count {
+        let pair = ((ctx.fn_placed as usize) + interp_mul_usize(i, 16)) as *mut u64;
+        if unsafe { *pair } == addr {
+            return unsafe { *(((pair as usize) + 8) as *mut u64) };
+        }
+        i = i + 1;
+    }
+    0u64
+}
+
+fn interp_note_fn_placed(ctx: mut_view<InterpCtx>, addr: u64, sym_v: u64) {
+    if ctx.fn_placed_count >= ctx.fn_placed_cap {
+        let new_cap: usize = if ctx.fn_placed_cap == 0 { 8 } else { interp_mul_usize(ctx.fn_placed_cap, 2) };
+        let new_arr = arena_alloc_raw(mut_view(ctx.arena), interp_mul_usize(new_cap, 16), 8) as *mut u64;
+        if ctx.fn_placed_count > 0 {
+            unsafe {
+                interp_copy_bytes(new_arr as *mut u8, ctx.fn_placed as *const u8, interp_mul_usize(ctx.fn_placed_count, 16));
+            }
+        }
+        ctx.fn_placed = new_arr;
+        ctx.fn_placed_cap = new_cap;
+    }
+    let dst = ((ctx.fn_placed as usize) + interp_mul_usize(ctx.fn_placed_count, 16)) as *mut u64;
+    unsafe {
+        *dst = addr;
+        *(((dst as usize) + 8) as *mut u64) = sym_v;
+    }
+    ctx.fn_placed_count = ctx.fn_placed_count + 1;
+}
+
 /// The oracle's code address of function symbol `sym_v` (SPEC-50 AXS-UNS-021): its `@addr(A)` / `@at(A)` placement, else the
 /// deterministic `INTERP_FNCODE_BASE + INTERP_FNCODE_STRIDE * sym_v` of the synthetic `.text` segment.
 pub fn interp_fn_code_addr(ctx: view<InterpCtx>, sym_v: u64) -> u64 {
+    let bound = interp_fn_placed_addr(ctx, sym_v);
+    if bound != 0u64 {
+        return bound;
+    }
     let item = find_func_by_symbol(ctx, sym_v);
     if (item as usize) != 0 {
         let mut a: u64 = 0u64;
@@ -120787,6 +120846,10 @@ pub fn interp_fn_code_addr(ctx: view<InterpCtx>, sym_v: u64) -> u64 {
 
 /// Inverse of `interp_fn_code_addr`: the function symbol whose code address is `addr` (0 when no function has it).
 pub fn interp_fn_from_code_addr(ctx: view<InterpCtx>, addr: u64) -> u64 {
+    let bsym = interp_fn_placed_sym(ctx, addr);
+    if bsym != 0u64 {
+        return bsym;
+    }
     let placed = interp_find_placed_item(ctx, HIR_ITEM_FN, addr);
     if (placed as usize) != 0 {
         return unsafe { (*placed).symbol.v as u64 };
@@ -121022,6 +121085,25 @@ fn interp_bind_item_placements(ctx: mut_view<InterpCtx>) {
             let src: *mut HirItem = unsafe { (*it).addr_src };
             if (src as usize) != 0 && (unsafe { (*src).kind }) == HIR_ITEM_FN {
                 interp_bind_item_placement(mut_view(*ctx), it, src);
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    // T501d: then the dynamic `@addr(E) fn` items: `E` is evaluated once and its value recorded as the function's address.
+    it = unsafe { (*ctx.hir).items };
+    while (it as usize) != 0 && !ctx.failed {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN {
+            let src: *mut HirItem = unsafe { (*it).addr_src };
+            if (src as usize) != 0 && (unsafe { (*src).kind }) == HIR_ITEM_FN {
+                let mut ret = InterpValue { vals: [0u64; 32] };
+                eval_call(mut_view(*ctx), src, 0 as *mut InterpValue, 0, mut_view(ret));
+                if ctx.failed {
+                    return;
+                }
+                let a: u64 = ret.vals[0];
+                if a != 0u64 && interp_fn_placed_sym(view(*ctx), a) == 0u64 {
+                    interp_note_fn_placed(mut_view(*ctx), a, (unsafe { (*it).symbol.v }) as u64);
+                }
             }
         }
         it = unsafe { (*it).next };
