@@ -3,19 +3,33 @@
 drop elaboration, verifier) must scale linearly with the size of the input file.
 
 Generates the same program shape at N and 4*N units, runs `<compiler> check --time-passes` on both
-(`--samples 3` sequential compiles per size, taking the minimum of `own` to reject host-load jitter
-while also printing the median and all samples on stderr) and requires own(4N) / own(N) <= LIMIT
-(linear = 4; the default LIMIT 8 absorbs machine noise and the remaining mildly superlinear parts;
-HEAD before T485 measured 13.4).
+and requires own(4N) / own(N) <= LIMIT (linear = 4; the default LIMIT 8 absorbs the remaining mildly
+superlinear parts; HEAD before T485 measured 13.4, a quadratic pass would give ~16).
+
+T493a: robust to host load. The metric is the `own` pass time converted to CPU time: the compiler's
+`time: own` line is wall clock inside the child, so it is scaled by that child's CPU share
+(user+kernel CPU time / wall time of the whole process, capped at 1; `GetProcessTimes` on Windows,
+`getrusage(RUSAGE_CHILDREN)` elsewhere, plain wall clock if neither works). A round takes `--samples`
+compiles per size, interleaved (N, 4N, N, 4N, ...) so load hits both sizes alike, and uses the minimum
+per size. If the ratio exceeds LIMIT, up to `--rounds` - 1 further rounds are measured and the check
+FAILs only if EVERY round exceeds LIMIT (a genuinely superlinear pass exceeds it every time; a load
+spike does not). A round's ratio is min(CPU-scaled ratio from per-size medians, wall-clock ratio from
+per-size minima): host load inflates one estimator or the other (the CPU share is an average over the
+whole compile), a superlinear pass inflates both.
+
+Self-check: `OWN_SCALING_INJECT=quadratic` makes the generator emit 16N units for the "4N" input
+(4x more own work than linear scaling gives, as a quadratic pass would cost); the check must FAIL.
+The compiler is not touched.
 Before T485 the unsafe/concurrency checker rescanned every item of the file for every path and call
 expression (quadratic in file size).
 
-usage: own_scaling.py --compiler PATH --tmp DIR [--units N] [--limit X] [--samples K] [--print]
+usage: own_scaling.py --compiler PATH --tmp DIR [--units N] [--limit X] [--samples K] [--rounds R] [--print]
 Prints `OK own scaling` on success, `SKIP ...` (exit 0) when a compile exceeds the step timeout,
 `FAIL ...` (exit 1) otherwise.
 """
 
 import argparse
+import ctypes
 import os
 import re
 import statistics
@@ -99,17 +113,61 @@ def gen_program(units):
 PASS_RE = re.compile(r"^time:\s+(\w+)\s+([0-9.]+)\s*s", re.M)
 
 
+def _filetime(ft):
+    return ((ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 1e7
+
+
+def child_cpu_seconds(proc):
+    """User+kernel CPU seconds of a finished child (Windows), or None when it cannot be read."""
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(int(proc._handle), ctypes.byref(c), ctypes.byref(e), ctypes.byref(k),
+                                       ctypes.byref(u)):
+                return None
+            return _filetime(k) + _filetime(u)
+        except Exception:
+            return None
+    return None
+
+
+def rusage_children():
+    try:
+        import resource
+        r = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return r.ru_utime + r.ru_stime
+    except Exception:
+        return None
+
+
 def own_time(compiler, path, timeout):
+    """Returns (own_est, own_wall, wall, cpu): `own_est` is the `own` pass wall time scaled by the child's CPU share."""
+    ru0 = rusage_children() if os.name != "nt" else None
     t0 = time.time()
-    p = subprocess.run([os.path.abspath(compiler), "check", "--time-passes", path], capture_output=True,
-                       timeout=timeout)
-    text = (p.stdout + p.stderr).decode("utf-8", "replace")
+    p = subprocess.Popen([os.path.abspath(compiler), "check", "--time-passes", path], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        raise
+    wall = time.time() - t0
+    cpu = child_cpu_seconds(p)
+    if cpu is None and ru0 is not None:
+        ru1 = rusage_children()
+        cpu = None if ru1 is None else ru1 - ru0
+    text = out.decode("utf-8", "replace")
     if p.returncode != 0:
         raise RuntimeError("compiler exit %d on %s:\n%s" % (p.returncode, path, text[-2000:]))
     times = {m.group(1): float(m.group(2)) for m in PASS_RE.finditer(text)}
     if "own" not in times:
         raise RuntimeError("no `own` line in --time-passes output:\n" + text[-2000:])
-    return times["own"], time.time() - t0
+    share = 1.0 if cpu is None or wall <= 0 else min(1.0, cpu / wall)
+    return times["own"] * share, times["own"], wall, cpu
 
 
 def main():
@@ -119,49 +177,64 @@ def main():
     ap.add_argument("--units", type=int, default=300)
     ap.add_argument("--limit", type=float, default=8.0)
     ap.add_argument("--samples", type=int, default=3,
-                    help="sequential compiles per size; min of own timer is used (default: 3)")
+                    help="compiles per size per round, interleaved; min of the CPU-scaled own time is used (default: 3)")
+    ap.add_argument("--rounds", type=int, default=3,
+                    help="max measurement rounds; fail only if every round exceeds --limit (default: 3)")
     ap.add_argument("--timeout", type=float, default=240.0)
     ap.add_argument("--print", action="store_true", help="print the timings")
     a = ap.parse_args()
-    if a.samples < 1:
-        raise ValueError("--samples must be >= 1")
+    if a.samples < 1 or a.rounds < 1:
+        raise ValueError("--samples and --rounds must be >= 1")
+    inject = os.environ.get("OWN_SCALING_INJECT", "") == "quadratic"
     os.makedirs(a.tmp, exist_ok=True)
-    res = []
-    for n in (a.units, 4 * a.units):
+    sizes = (a.units, 4 * a.units)
+    gen_sizes = (a.units, 16 * a.units if inject else 4 * a.units)
+    paths = []
+    for n, g in zip(sizes, gen_sizes):
         path = os.path.join(a.tmp, "own_scaling_%d.ax" % n)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(gen_program(n))
-        own_samples = []
-        wall_samples = []
+            f.write(gen_program(g))
+        paths.append(path)
+    if inject:
+        sys.stderr.write("OWN_SCALING_INJECT=quadratic: the %d-unit input is generated with %d units\n"
+                         % (sizes[1], gen_sizes[1]))
+    n1, n4 = sizes
+    floor = 0.05  # sub-0.05 s timings are noise: a tiny N cannot fail the ratio
+    ratios = []
+    for rnd in range(1, a.rounds + 1):
+        samples = {n1: [], n4: []}
         for _ in range(a.samples):
-            try:
-                own, wall = own_time(a.compiler, path, a.timeout)
-            except subprocess.TimeoutExpired:
-                print("SKIP own scaling: compile of %d units exceeded %ss" % (n, a.timeout))
-                return 0
-            own_samples.append(own)
-            wall_samples.append(wall)
-        own_min = min(own_samples)
-        own_med = statistics.median(own_samples)
-        wall_total = sum(wall_samples)
+            for n, path in zip(sizes, paths):
+                try:
+                    est, own_wall, wall, cpu = own_time(a.compiler, path, a.timeout)
+                except subprocess.TimeoutExpired:
+                    print("SKIP own scaling: compile of %d units exceeded %ss" % (n, a.timeout))
+                    return 0
+                samples[n].append((est, own_wall, wall, cpu))
+                sys.stderr.write(
+                    "round %d units=%d own_wall=%.3fs wall=%.3fs cpu=%s own_cpu_est=%.3fs\n"
+                    % (rnd, n, own_wall, wall, "n/a" if cpu is None else "%.3fs" % cpu, est))
+        # CPU-scaled estimate: median per size (the share is an average over the whole compile, so a single
+        # sample can be skewed either way; the median is symmetric). Wall estimate: min per size (original check).
+        o1 = statistics.median(x[0] for x in samples[n1])
+        o4 = statistics.median(x[0] for x in samples[n4])
+        w1 = min(x[1] for x in samples[n1])
+        w4 = min(x[1] for x in samples[n4])
+        ratio_cpu = o4 / max(o1, floor)
+        ratio_wall = w4 / max(w1, floor)
+        # Both estimators must exceed the limit: load inflates one or the other, a superlinear pass inflates both.
+        ratio = min(ratio_cpu, ratio_wall)
+        ratios.append(ratio)
         sys.stderr.write(
-            "units=%d own samples=[%s] min=%.3fs med=%.3fs wall_total=%.3fs\n"
-            % (n, ", ".join("%.3f" % x for x in own_samples), own_min, own_med, wall_total)
-        )
-        res.append((n, own_min, own_med, wall_total))
-    (n1, o1, o1_med, _), (n4, o4, o4_med, _) = res
-    # Sub-0.05 s timings are noise: compare against a floor so a tiny N cannot fail the ratio.
-    ratio = o4 / max(o1, 0.05)
-    med_ratio = o4_med / max(o1_med, 0.05)
-    sys.stderr.write(
-        "own(%d)=min %.3fs (med %.3fs) own(%d)=min %.3fs (med %.3fs) ratio %.2f (med %.2f) limit %.2f\n"
-        % (n1, o1, o1_med, n4, o4, o4_med, ratio, med_ratio, a.limit)
-    )
-    if ratio > a.limit:
-        print("FAIL own scaling: own(%d)=%.3fs own(%d)=%.3fs ratio %.2f > %.2f" % (n1, o1, n4, o4, ratio, a.limit))
-        return 1
-    print("OK own scaling")
-    return 0
+            "round %d: own_cpu_med(%d)=%.3fs own_cpu_med(%d)=%.3fs ratio_cpu %.2f | own_wall_min(%d)=%.3fs "
+            "own_wall_min(%d)=%.3fs ratio_wall %.2f | ratio=min %.2f limit %.2f\n"
+            % (rnd, n1, o1, n4, o4, ratio_cpu, n1, w1, n4, w4, ratio_wall, ratio, a.limit))
+        if ratio <= a.limit:
+            print("OK own scaling")
+            return 0
+    print("FAIL own scaling: own(%d) -> own(%d) ratio exceeded %.2f in all %d round(s): %s"
+          % (n1, n4, a.limit, len(ratios), ", ".join("%.2f" % r for r in ratios)))
+    return 1
 
 
 if __name__ == "__main__":

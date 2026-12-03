@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T493]
 priority: 30
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/perf/own_scaling/own_scaling.py, tests/perf/own_scaling/own_scaling.test]
 spec: [spec/SPEC-76-performance-contract.md, spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md]
 covers: [REQ-OPT-292]
+started: 2026-12-03 06:09:28
+finished: 2026-12-03 09:47:10
 ---
 # T493a — `perf/own_scaling` robust to host load
 
@@ -49,3 +51,5 @@ samples per size and compares one ratio with a hard limit of 8 (linear scaling w
 
 ## Log
 - 2026-12-03 created by architect (T311 gate review, follow-up a)
+- 2026-12-03 06:09:28 started (attempt 1) T493a-impl
+- 2026-12-03 09:47:10 accepted by QA -> done
