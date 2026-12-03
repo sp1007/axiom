@@ -760,6 +760,8 @@ class Runner:
         env = dict(os.environ)
         if 'AXIOM_STD' not in env and os.path.isdir('std'):
             env['AXIOM_STD'] = 'std'
+        # T548a: children that run their own sub-commands (cmd: oracles) scale their inner timeouts too
+        env['AXTEST_TIMEOUT_SCALE'] = repr(float(self.timeout_scale))
         if not test.env:
             return env
         env.update(test.env)

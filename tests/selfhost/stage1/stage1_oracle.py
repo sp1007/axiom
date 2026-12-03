@@ -94,15 +94,43 @@ def format_bytes_diff(label_a, bytes_a, label_b, bytes_b):
     return msg
 
 
+def timeout_scale():
+    """The runner's `--timeout-scale` (T548a): `tools/axtest.py` exports it as `AXTEST_TIMEOUT_SCALE`.
+
+    Missing, unparsable or non-positive values mean 1.0 (the oracle also runs stand-alone).
+    """
+    try:
+        v = float(os.environ.get("AXTEST_TIMEOUT_SCALE", "1"))
+    except ValueError:
+        return 1.0
+    return v if v > 0 else 1.0
+
+
+_STEP = ["step0"]
+
+
+def set_step(name):
+    _STEP[0] = name
+
+
+class StepTimeout(Exception):
+    pass
+
+
 def run_cmd(cmd, cwd, timeout=180):
-    res = subprocess.run(
-        cmd,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
+    scale = timeout_scale()
+    eff = timeout * scale
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=eff,
+        )
+    except subprocess.TimeoutExpired:
+        raise StepTimeout("STAGE1 %s timed out after %g s (scale %g)" % (_STEP[0], eff, scale))
     return (
         res.returncode,
         res.stdout.replace(b"\r\n", b"\n"),
@@ -352,6 +380,7 @@ def main():
     bootstrap_py = os.path.join(root, "tools", "bootstrap.py")
 
     # 1. Build or validate axiomc1 via tools/bootstrap.py
+    set_step("step1")
     prebuilt_c1 = resolve_prebuilt_stage1(compiler_arg, root)
     bootstrap_cmd = [
         sys.executable,
@@ -383,6 +412,7 @@ def main():
     stage2 = resolve_stage2(compiler_arg, root, stage0, axiomc1)
 
     # 2. Verify canonical `--json` diagnostics across UI categories + clean programs
+    set_step("step2")
     axtest = load_axtest(root)
     skip_reason = {}
 
@@ -447,6 +477,7 @@ def main():
             )
 
     # 3. Verify `--emit=obj` and `.exe` build + execution parity on run sample (-O0 and -O1)
+    set_step("step3")
     for idx, rel in enumerate(run_files):
         for opt in ("O0", "O1"):
             opt_flags = ["-O1"] if opt == "O1" else []
@@ -521,6 +552,7 @@ def main():
                     )
 
     # 4. Run axtest.py on representative slices with axiomc1 and stage2
+    set_step("step4")
     axtest_py = os.path.join(root, "tools", "axtest.py")
     slices = [
         (
@@ -548,6 +580,8 @@ def main():
                 "--no-cache",
                 "-j",
                 "2",
+                "--timeout-scale",
+                "%g" % timeout_scale(),
             ]
             + slice_filters,
             root,
@@ -569,5 +603,14 @@ def main():
     return 0
 
 
+def guarded_main():
+    try:
+        return main()
+    except StepTimeout as e:
+        print(str(e), file=sys.stderr, flush=True)
+        print(str(e), file=sys.stdout, flush=True)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(guarded_main())
