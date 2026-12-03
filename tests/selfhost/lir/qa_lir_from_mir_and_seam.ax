@@ -17294,6 +17294,7 @@ use compiler.types.types.intern_view_ty
 use compiler.types.types.ptr_itemmap_get
 use compiler.types.types.thir_get_item_type
 use compiler.types.types.type_get
+use compiler.types.types.type_is_copy
 use compiler.types.types.typeid_at
 use compiler.types.types.typeid_ptr_at
 use compiler.types.types.u32_at
@@ -17695,12 +17696,21 @@ fn drop_variant_field_count(t: *mut AxType, variant: usize) -> usize {
 // Enabled only when `thir.expr_methods` has the `6usize` drop-indexed sentinel and no synthetic
 // unit-test head impls are present. Invalidated automatically if `hir.items`, `db`, or
 // `thir.expr_methods.len` changes.
+//
+// T454a: `copy_states` records, per TypeId, whether a struct type is `@derive(Copy)` (1) or not (2).
+// The fact depends only on the type, so it survives the key changes above. It is filled whenever a
+// caller passes a real string interner (drop elaboration). A caller without one (the MIR verifier
+// passes an empty interner and cannot read attribute names) reads it back, so both passes agree on
+// whether a fieldless Copy struct needs drop.
 struct DropNeedsCache {
     hir_head: *mut HirItem,
     db: *const SourceDatabase,
     expr_methods_len: usize,
     cap: usize,
     states: *mut u8,
+    copy_cap: usize,
+    copy_filled: usize,
+    copy_states: *mut u8,
 }
 
 fn drop_zero_u8(ptr: *mut u8, n: usize) {
@@ -17748,6 +17758,9 @@ fn drop_get_needs_cache(
             (*c).expr_methods_len = thir.expr_methods.len;
             (*c).cap = 0;
             (*c).states = 0 as *mut u8;
+            (*c).copy_cap = 0;
+            (*c).copy_filled = 0;
+            (*c).copy_states = 0 as *mut u8;
             (*slot_ty).fields = c as *mut TypeId;
         }
     } else if (unsafe { (*c).hir_head as usize }) != (hir_head as usize) ||
@@ -17786,6 +17799,74 @@ fn drop_cache_ensure(c: *mut DropNeedsCache, thir: view<Thir>, need: usize) {
         (*c).states = new_states;
         (*c).cap = new_cap;
     }
+}
+
+// T454a: record the Copy fact of every struct type interned since the last fill (see `DropNeedsCache`).
+fn drop_copy_fill(c: *mut DropNeedsCache, thir: view<Thir>, str_in: view<StrInterner>) {
+    // Interned TypeIds are the indices 1 .. interner.len - 1 (0 is the error type).
+    let n = thir.interner.len;
+    let filled = unsafe { (*c).copy_filled };
+    if n <= filled {
+        return;
+    }
+    let cur_cap = unsafe { (*c).copy_cap };
+    if n > cur_cap {
+        let mut new_cap = if cur_cap == 0 { 256 } else { cur_cap };
+        while new_cap < n {
+            new_cap = new_cap + new_cap;
+        }
+        let arena = unsafe { address_of(thir.interner.arena.head) as *mut Arena };
+        let new_states = unsafe { arena_alloc_raw(mut_view(*arena), new_cap, 1) };
+        if cur_cap > 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>((*c).copy_states as *const u8, new_states, cur_cap);
+            }
+        }
+        drop_zero_u8(((new_states as usize) + cur_cap) as *mut u8, new_cap - cur_cap);
+        unsafe {
+            (*c).copy_states = new_states;
+            (*c).copy_cap = new_cap;
+        }
+    }
+    let mut v: usize = if filled == 0 { 1 } else { filled };
+    while v < n {
+        let t = drop_type_get(thir, TypeId { v: v as u32 });
+        if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_STRUCT {
+            let is_copy = type_is_copy(TypeId { v: v as u32 }, thir, str_in);
+            let st: u8 = if is_copy { 1u8 } else { 2u8 };
+            unsafe {
+                *((((*c).copy_states) as usize + v) as *mut u8) = st;
+            }
+        }
+        v = v + 1;
+    }
+    unsafe {
+        (*c).copy_filled = n;
+    }
+}
+
+// T454a: is the struct type `ty_v` Copy? It gives the same answer with or without a string interner,
+// provided a caller with one used this THIR before (drop elaboration always runs before the verifier).
+fn drop_struct_is_copy(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>, cache: *mut DropNeedsCache) -> bool {
+    if str_in.len > 0 {
+        if (cache as usize) != 0 {
+            drop_copy_fill(cache, thir, str_in);
+        }
+        return type_is_copy(TypeId { v: ty_v }, thir, str_in);
+    }
+    if (cache as usize) != 0 {
+        let idx = ty_v as usize;
+        if idx < (unsafe { (*cache).copy_cap }) {
+            let st = unsafe { *((((*cache).copy_states) as usize + idx) as *mut u8) };
+            if st == 1u8 {
+                return true;
+            }
+            if st == 2u8 {
+                return false;
+            }
+        }
+    }
+    type_is_copy(TypeId { v: ty_v }, thir, str_in)
 }
 
 fn mir_type_needs_drop_cached(
@@ -17854,24 +17935,28 @@ fn mir_type_needs_drop_cached(
                 i = i + 1;
             }
         } else if kind == TY_STRUCT {
+            // T454a (SPEC-03): a Copy type is never moved and never dropped. A user `impl Drop` is
+            // honoured first; then a `@derive(Copy)` struct needs no drop, so a fieldless one does not
+            // take the fieldless-resource rule (axiom0, frozen, keeps the old rule; the suite runs axiomc2).
             let def = unsafe { (*t).def };
-            if (def as usize) != 0 && (unsafe { (*def).struct_fields as usize }) == 0 {
+            let drop_fn = drop_find_impl_fn_with_thir(TypeId { v: ty_v }, thir, hir, def, db, str_in);
+            let is_copy = drop_struct_is_copy(ty_v, thir, str_in, cache);
+            if (drop_fn as usize) != 0 {
+                res = true;
+            } else if is_copy {
+                res = false;
+            } else if (def as usize) != 0 && (unsafe { (*def).struct_fields as usize }) == 0 {
                 res = true;
             } else {
-                let drop_fn = drop_find_impl_fn_with_thir(TypeId { v: ty_v }, thir, hir, def, db, str_in);
-                if (drop_fn as usize) != 0 {
-                    res = true;
-                } else {
-                    let field_count = unsafe { (*t).field_count };
-                    let fields = unsafe { (*t).fields };
-                    let mut i: usize = 0;
-                    while i < field_count {
-                        if mir_type_needs_drop_cached(drop_field_type(fields, i), thir, hir, db, str_in, cache) {
-                            res = true;
-                            break;
-                        }
-                        i = i + 1;
+                let field_count = unsafe { (*t).field_count };
+                let fields = unsafe { (*t).fields };
+                let mut i: usize = 0;
+                while i < field_count {
+                    if mir_type_needs_drop_cached(drop_field_type(fields, i), thir, hir, db, str_in, cache) {
+                        res = true;
+                        break;
                     }
+                    i = i + 1;
                 }
             }
         } else if kind == TY_TUPLE {

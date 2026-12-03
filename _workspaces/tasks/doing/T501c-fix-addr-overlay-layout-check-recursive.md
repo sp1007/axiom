@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T501a]
 priority: 153
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/ui/unsafe/addr_layout_recursive]
 locks: [compiler/types/typeck.ax, spec/SPEC-50-unsafe-ub-ffi.md]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0053-addr-overlay-layout-recursion-and-shadow-aliasing.md, spec/decisions/ADR-0001-fixed-address-declarations.md]
 covers: [REQ-OWNER-003, REQ-OWNER-008]
+started: 2026-12-03 15:48:30
+agent: T501c-impl
 ---
 # T501c — recursive layout check for fixed-address declarations
 
@@ -44,3 +46,4 @@ default-repr two-field `Pair`) is accepted for `@addr(0x4000_0000) unsafe static
 
 ## Log
 - 2026-12-03 created by architect (T311 gate review; T501a-QA N2, ADR-0053)
+- 2026-12-03 15:48:30 started (attempt 1) T501c-impl

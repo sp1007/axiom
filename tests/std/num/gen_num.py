@@ -633,8 +633,8 @@ use std.core.cmp.PartialEq
 use std.core.cmp.Eq
 
 // Error of every failed range-checked integer conversion (SPEC-40 AXS-INT-043).  Debug and Display are not
-// implemented: std has no such traits yet (follow-up for the formatting library).  `@derive(Copy)` on an empty
-// struct is accepted but the verifier still treats a second use as a move (tests/std/num/empty_copy_xfail.ax).
+// implemented: std has no such traits yet (follow-up for the formatting library).  `@derive(Copy)` makes this
+// empty struct Copy: it is never moved or dropped (T454a; tests/std/num/empty_copy.ax).
 @derive(Copy)
 pub struct TryFromIntError {}
 
