@@ -11,7 +11,7 @@ priority: 233
 status: todo
 attempts: 0
 paths: [std/device, std/sys/gpu/vulkan, std/sys/gpu/d3d12, std/sys/gpu/cpu_fallback, compiler/interp/host_gpu, tests/run/gpu_host_driver]
-locks: [std/core/host.ax, compiler/interp/interp.ax]
+locks: [std/core/host.ax, compiler/interp/interp.ax, compiler/interp/exec]
 spec: [spec/decisions/ADR-0040-unified-memory-architecture-uma.md, spec/SPEC-133-host-runtime-vulkan-d3d12-compute.md, spec/SPEC-04-core-extensibility.md, spec/requirements/OWNER.md, tasks/0626, tasks/0843, tasks/0845, tasks/0846]
 covers: [REQ-OWNER-009, REQ-ECO-5958, REQ-GPU-035, REQ-GPU-036, REQ-GPU-064, REQ-GPU-065]
 ---

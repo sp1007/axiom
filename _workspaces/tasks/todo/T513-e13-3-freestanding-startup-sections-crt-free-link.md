@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 timeout_min: 480
 paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/freestanding]
-locks: [compiler/driver/pipeline.ax, compiler/backend/session.ax, compiler/types/typeck.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/abi/win64.ax, compiler/interp_opt/session.ax, compiler/interp/interp.ax, compiler/interp/frame.ax]
+locks: [compiler/driver/pipeline.ax, compiler/backend/session.ax, compiler/types/typeck.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/abi/win64.ax, compiler/interp_opt/session.ax, compiler/interp/interp.ax, compiler/interp/frame.ax, compiler/types/check, compiler/mir/lower, compiler/interp/exec, compiler/driver/stages]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, 0143, 0097, tasks/0370, tasks/0455]
 covers: [REQ-ABI-055, REQ-ABI-056, REQ-ABI-083, REQ-RES-145, REQ-CAP-140, REQ-CAP-143]
 started: 2026-11-23 09:11:08

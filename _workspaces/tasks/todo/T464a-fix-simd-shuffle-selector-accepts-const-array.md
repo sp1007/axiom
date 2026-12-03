@@ -11,7 +11,7 @@ priority: 155
 status: todo
 attempts: 0
 paths: [tests/typeck/simd/const_selector]
-locks: [compiler/types/typeck.ax]
+locks: [compiler/types/typeck.ax, compiler/types/check]
 spec: [spec/SPEC-42-simd.md]
 covers: [REQ-SIMD-054]
 ---

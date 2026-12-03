@@ -11,7 +11,7 @@ priority: 150
 status: todo
 attempts: 0
 paths: [tests/std/num/trait_dispatch_xfail.ax, tests/std/num/into_xfail.test, tests/std/num/prog/into_xfail.ax]
-locks: [compiler/traits/solver.ax, compiler/traits/mono.ax, compiler/types/typeck.ax, tests/std/num/gen_tests.py, std/core/convert.ax]
+locks: [compiler/traits/solver.ax, compiler/traits/mono.ax, compiler/types/typeck.ax, tests/std/num/gen_tests.py, std/core/convert.ax, compiler/types/check]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-40-integers.md, spec/decisions/ADR-0046-t423-fiber-followups-and-tracked-xfail.md]
 covers: [REQ-SIMD-241, REQ-SIMD-242]
 ---

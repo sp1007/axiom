@@ -11,7 +11,7 @@ priority: 150
 status: todo
 attempts: 0
 paths: [tests/ui/copy_drop]
-locks: [compiler/types/typeck.ax, compiler/types/types.ax, compiler/diag]
+locks: [compiler/types/typeck.ax, compiler/types/types.ax, compiler/diag, compiler/types/check]
 spec: [spec/SPEC-61-reflection-derive.md, spec/SPEC-12-drop.md, spec/SPEC-10-ownership.md, spec/diagnostics.md]
 covers: [REQ-CORE-627]
 ---

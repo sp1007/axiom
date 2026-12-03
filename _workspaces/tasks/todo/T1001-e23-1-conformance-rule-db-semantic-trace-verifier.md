@@ -11,7 +11,7 @@ priority: 231
 status: todo
 attempts: 0
 paths: [compiler/conformance/rules, compiler/conformance/semantic_trace, compiler/conformance/oracle, tests/selfhost/conformance_engine]
-locks: [compiler/interp/interp.ax, compiler/mir/verifier.ax]
+locks: [compiler/interp/interp.ax, compiler/mir/verifier.ax, compiler/interp/exec]
 spec: [spec/SPEC-140-conformance-suite-compiler-qualification.md, 0017, 0145, 0150, tasks/0602]
 covers: [REQ-CORE-3133, REQ-CORE-3134]
 ---

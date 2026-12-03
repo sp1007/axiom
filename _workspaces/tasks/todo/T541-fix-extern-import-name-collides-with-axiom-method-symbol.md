@@ -11,7 +11,7 @@ priority: 160
 status: todo
 attempts: 0
 paths: [tests/link/extern_method_name_clash]
-locks: [compiler/mir/builder.ax, compiler/lir/builder.ax, compiler/link/pe.ax, compiler/backend/session.ax, std/sys/windows/iocp.ax]
+locks: [compiler/mir/builder.ax, compiler/lir/builder.ax, compiler/link/pe.ax, compiler/backend/session.ax, std/sys/windows/iocp.ax, compiler/mir/lower]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ABI-018]
 started: 2026-12-02 14:01:06

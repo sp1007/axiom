@@ -11,7 +11,7 @@ priority: 164
 status: todo
 attempts: 0
 paths: [compiler/syntax, compiler/hir, compiler/mir, compiler/target/x64, tests/run/inline_asm]
-locks: [compiler/verify/verifier.ax, compiler/interp/interp.ax, compiler/diag/codes/UNSAFE.def]
+locks: [compiler/verify/verifier.ax, compiler/interp/interp.ax, compiler/diag/codes/UNSAFE.def, compiler/interp/exec]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0039-p12-p22-systems-web-zeroday-opengl-expansion.md]
 covers: [REQ-OWNER-008, REQ-ABI-102]
 ---

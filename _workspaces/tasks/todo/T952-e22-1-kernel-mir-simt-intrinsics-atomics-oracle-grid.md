@@ -11,7 +11,7 @@ priority: 222
 status: todo
 attempts: 0
 paths: [compiler/mir/gpu_kernel, compiler/interp/gpu_sim, std/gpu/kernel, tests/run/gpu_kernel_model]
-locks: [compiler/mir/mir.ax, compiler/mir/verifier.ax, compiler/interp/interp.ax]
+locks: [compiler/mir/mir.ax, compiler/mir/verifier.ax, compiler/interp/interp.ax, compiler/interp/exec]
 spec: [spec/SPEC-130-execution-domains-kernel-model.md, spec/SPEC-04-core-extensibility.md, spec/SPEC-31-atomics.md, 0128, 0139, 0162, tasks/0299, tasks/0470, tasks/0626]
 covers: [REQ-GPU-005, REQ-GPU-023, REQ-GPU-044, REQ-GPU-045, REQ-GPU-055, REQ-GPU-056, REQ-GPU-062]
 ---

@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: []
 priority: 40
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [spec/decisions, _workspaces/reports/T499e-plan.md]
 locks: [spec/ROADMAP.md]
 spec: [spec/ROADMAP.md]
 covers: []
+started: 2026-12-04 00:08:24
+finished: 2026-12-04 01:10:42
 ---
 # T499e — Plan the remediation of an external review
 
@@ -75,3 +77,7 @@ changes here.
 - [ ] `_workspaces/reports/T499e-plan.md` summarising findings → tasks (Vietnamese `## Tóm tắt`).
 - [ ] Does not touch `docs/`, `LICENSE`, or `.claude/settings.json`; adding `.github/workflows/` itself is done by
   the CI task it creates, not here.
+
+## Log
+- 2026-12-04 00:08:24 started (attempt 1) 
+- 2026-12-04 01:10:42 accepted by QA -> done

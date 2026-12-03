@@ -11,7 +11,7 @@ priority: 229
 status: todo
 attempts: 0
 paths: [compiler/gpu/agir, compiler/gpu/opt, compiler/gpu/structurize, tests/selfhost/gpu_agir]
-locks: [compiler/driver/pipeline.ax]
+locks: [compiler/driver/pipeline.ax, compiler/driver/stages]
 spec: [spec/SPEC-132-gpu-ir-spirv-codegen-backend.md, spec/SPEC-04-core-extensibility.md, 0139, 0162, tasks/0626]
 covers: [REQ-GPU-023, REQ-GPU-024, REQ-GPU-032, REQ-GPU-045, REQ-GPU-046, REQ-GPU-047, REQ-GPU-052, REQ-GPU-053, REQ-GPU-054, REQ-GPU-055]
 ---

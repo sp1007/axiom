@@ -11,7 +11,7 @@ priority: 160
 status: todo
 attempts: 0
 paths: [tests/run/float_const_tls, tests/ui/float_const_tls]
-locks: [compiler/types/typeck.ax, compiler/interp_opt/session.ax, compiler/backend/session.ax, spec/SPEC-41-floating-point.md]
+locks: [compiler/types/typeck.ax, compiler/interp_opt/session.ax, compiler/backend/session.ax, spec/SPEC-41-floating-point.md, compiler/types/check]
 spec: [spec/SPEC-41-floating-point.md, spec/SPEC-04-core-extensibility.md]
 covers: [REQ-OWNER-007, REQ-CORE-2278]
 ---
