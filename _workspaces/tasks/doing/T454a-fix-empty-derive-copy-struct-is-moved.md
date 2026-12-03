@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T454]
 priority: 150
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/std/num/empty_copy_xfail.ax]
 locks: [compiler/own, compiler/traits/solver.ax, compiler/types/typeck.ax, tests/std/num/gen_tests.py]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-40-integers.md, spec/decisions/ADR-0046-t423-fiber-followups-and-tracked-xfail.md]
 covers: [REQ-SIMD-211]
+started: 2026-12-03 11:10:20
+agent: T454a-impl
 ---
 # T454a — empty `@derive(Copy)` struct is Copy
 
@@ -44,3 +46,4 @@ which ADR-0046 D1 does not allow (found at the P11 gate T311); this task owns th
 
 ## Log
 - 2026-12-03 created by architect (T311 gate review; xfail naming a done task, ADR-0046 D1)
+- 2026-12-03 11:10:20 started (attempt 1) T454a-impl

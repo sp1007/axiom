@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T501, T502, T503, T504, T542, T504a, T501a]
 priority: 154
-status: doing
+status: done
 attempts: 1
 paths: [tests/conformance/p13/e13_1_unsafe_ffi_addr]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0034-oracle-independence.md]
 covers: [REQ-OWNER-008, REQ-FFI-014, REQ-FFI-017, REQ-FFI-030, REQ-FFI-033, REQ-FFI-040, REQ-FFI-055, REQ-FFI-057, REQ-FFI-064, REQ-FFI-067, REQ-FFI-068, REQ-FFI-076, REQ-FFI-077, REQ-FFI-079, REQ-FFI-084, REQ-FFI-086, REQ-FFI-089, REQ-FFI-092, REQ-FFI-100, REQ-FFI-109, REQ-FFI-111, REQ-FFI-112, REQ-FFI-114, REQ-FFI-116]
 started: 2026-12-03 11:01:12
 unblocks: 1
-agent: T505-impl
+finished: 2026-12-03 11:40:08
 ---
 # T505 — E13.1 — Unsafe, UB, provenance, FFI & REQ-OWNER-008 address-placement conformance suite
 
@@ -57,3 +57,4 @@ Certify E13.1 exit criteria with an end-to-end conformance suite covering `unsaf
 - 2026-12-02 architect (unblock-T505): prerequisites T504a (native non-literal `@addr` fn placement, F3) and T501a (fn->unsafe fn coercion, MISALIGNED_AT/INVALID_AT_LAYOUT, static_addr in @addr fn; F1/F2/F4) added to depends; no xfail — REQ-OWNER-008 is certified only when native agrees
 - 2026-12-02 14:02:46 unblocked (cycle 1) 
 - 2026-12-03 11:01:12 started (attempt 1) T505-impl
+- 2026-12-03 11:40:08 accepted by QA -> done
