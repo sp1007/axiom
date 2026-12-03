@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T501a, T502]
 priority: 153
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/run/unsafe/oracle_ub/item_dynamic_addr_outside_object.ax, tests/run/unsafe/oracle_ub/item_dynamic_addr_inside_object.ax]
 locks: [compiler/interp/value.ax, compiler/interp/interp.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0034-oracle-independence.md]
 covers: [REQ-OWNER-008]
+started: 2026-12-03 11:40:31
+agent: T501b-impl
 ---
 # T501b — bind-point check for item-scope dynamic `@addr` statics in the oracle
 
@@ -45,3 +47,4 @@ access, while the block-scope form already reports the binding as an invalid fix
 
 ## Log
 - 2026-12-03 created by architect (T311 gate review; T501a-QA N1)
+- 2026-12-03 11:40:31 started (attempt 1) T501b-impl

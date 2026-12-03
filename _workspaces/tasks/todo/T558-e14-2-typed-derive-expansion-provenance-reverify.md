@@ -32,6 +32,7 @@ Implement the typed `@derive` expansion and code-generation pipeline in `compile
 ## Out of scope
 - Standard library `std.reflect` and reflection-implemented `derive(Debug, Eq, Ord, Hash, Clone, Default, Serialize)` (`T559`).
 - Editing `docs/` or `bootstrap/axiom0/` (frozen at `axiom0-frozen`).
+- `@derive(Copy)` + lang `impl Drop` -> `AX_DERIVE_UNSUPPORTED_ITEM` is already implemented by T454c (P12); reuse its code and check, do not add a second one.
 
 ## Notes
 - Phase P14 (`P14-comptime-2-0-reflection-genera`). `bootstrap/axiom0` is frozen at tag `axiom0-frozen` (ROADMAP R3); all compiler and library changes live in `compiler/` and `std/`.
@@ -40,3 +41,4 @@ Implement the typed `@derive` expansion and code-generation pipeline in `compile
 
 ## Log
 - 2026-11-03 02:21:00 created by T214 (P14 phase planning)
+- 2026-12-03 out of scope += Copy + Drop check done by T454c (architect, unblock-T454a)

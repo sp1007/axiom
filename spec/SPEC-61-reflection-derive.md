@@ -168,7 +168,7 @@ In addition to `AX_TRAIT_UNKNOWN_DERIVE` (`spec/diagnostics.md §11`), self-host
 | `AX_DERIVE_FIELD_BOUND` | E | T558 | `@derive(Trait)` applied to a struct or enum whose field or variant payload type does not implement `Trait`, carrying provenance spans for both `@derive` and the offending field/variant (`AXS-RFL-021..022`, `AMETA-44`, `AMETA-60`) |
 | `AX_DERIVE_CONFLICT` | E | T558 | duplicate `@derive(Trait)` on the same type, or conflict between `@derive(Trait)` and an explicit `impl Trait for T` (`AXS-RFL-022`, `AMETA-69`, `AMETA-91`, `COMPTIME-61`) |
 | `AX_DERIVE_CYCLE` | E | T558 | cyclic derive or compile-time declaration generation dependency (`AXS-RFL-022`, `AMETA-70`, `COMPTIME-62`) |
-| `AX_DERIVE_UNSUPPORTED_ITEM` | E | T558 | `@derive(...)` attached to an unsupported declaration kind or illegal combination such as `@derive(Copy)` on a type implementing `Drop` (`AXS-RFL-021`, `AMETA-45`) |
+| `AX_DERIVE_UNSUPPORTED_ITEM` | E | T454c (Copy + Drop), T558 | `@derive(...)` attached to an unsupported declaration kind or illegal combination such as `@derive(Copy)` on a type implementing `Drop` (`AXS-RFL-021`, `AMETA-45`) |
 
 ### AXS-RFL-051 — Canonical Positive & Negative Examples (`axiom-syntax`: `=` and `.` only)
 

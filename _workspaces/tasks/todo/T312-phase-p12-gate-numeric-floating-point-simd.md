@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: opus
 gate_model: opus
-depends: [T212, T450, T451, T452, T453, T454, T455, T456, T457, T458, T459, T460, T461, T462, T463, T464, T465, T466, T467, T468, T469, T470, T471, T472, T473, T474, T475, T476, T477, T478, T479, T480, T481, T482, T483, T484, T498e, T498f, T498g, T499b, T499c, T423h, T458a, T458b, T493a, T464a, T454a, T454b]
+depends: [T212, T450, T451, T452, T453, T454, T455, T456, T457, T458, T459, T460, T461, T462, T463, T464, T465, T466, T467, T468, T469, T470, T471, T472, T473, T474, T475, T476, T477, T478, T479, T480, T481, T482, T483, T484, T498e, T498f, T498g, T499b, T499c, T423h, T458a, T458b, T493a, T464a, T454a, T454b, T454c]
 priority: 312
 status: todo
 attempts: 0
@@ -40,3 +40,4 @@ Certify that phase P12 meets the exit criteria of every epic (`E12.1`–`E12.5`)
 - 2026-11-22 depends += T499c (architect, unblock-T499b: single sound exhaustiveness checker)
 - 2026-11-24 depends += T458a, T458b (architect, unblock-T458, ADR-0049)
 - 2026-12-03 depends += T493a, T464a, T454a, T454b (architect, T311 gate review follow-ups)
+- 2026-12-03 depends += T454c (architect, unblock-T454a)
