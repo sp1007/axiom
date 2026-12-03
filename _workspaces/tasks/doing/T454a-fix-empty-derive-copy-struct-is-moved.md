@@ -8,14 +8,15 @@ model: opus
 gate_model: sonnet
 depends: [T454]
 priority: 150
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/std/num/empty_copy_xfail.ax, tests/std/num/empty_copy.ax, tests/std/num/empty_no_copy_moved.ax]
 locks: [compiler/mir/drop.ax, tests/std/num/gen_num.py, std/core/convert.ax]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-40-integers.md, spec/decisions/ADR-0046-t423-fiber-followups-and-tracked-xfail.md]
 covers: [REQ-SIMD-211]
-started: 2026-12-03 11:10:20
+started: 2026-12-03 12:29:40
 unblocks: 1
+agent: T454a-impl
 ---
 # T454a — empty `@derive(Copy)` struct is Copy
 
@@ -67,3 +68,4 @@ add the negative test, update the generator comment and regenerate `std/core/con
 - 2026-12-03 12:24:13 block: fix is in compiler/mir/drop.ax (mir_type_needs_drop_cached: no-fields rule before Copy check); needs paths/locks: compiler/mir/drop.ax, tests/std/num/empty_copy.ax, tests/std/num/empty_no_copy_moved.ax (+opt gen_num.py); verified patch in report
 - 2026-12-03 rescoped by architect (unblock-T454a): paths += empty_copy.ax, empty_no_copy_moved.ax; locks = compiler/mir/drop.ax, gen_num.py, std/core/convert.ax (own/solver/typeck/gen_tests.py not needed); negative test expects AX_MOVE_USE_AFTER_MOVE; follow-up T454c
 - 2026-12-03 12:28:22 unblocked (cycle 1) 
+- 2026-12-03 12:29:40 started (attempt 1) T454a-impl

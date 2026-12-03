@@ -111292,6 +111292,8 @@ pub struct InterpCtx {
     pub placement_count: usize,
     pub placement_cap: usize,
     pub placement_scanned: bool,
+    // T501b: the module-level dynamic `@addr` statics were bound (AXS-UNS-024 rule 2); set once, before the first top-level call.
+    pub item_placements_bound: bool,
     // T542 (SPEC-50 AXS-UNS-014, UB-06): active capability locks, the per-body capability facts cache, the position
     // record of the frame whose statement is executing (null in executors that do not track positions: no lock is
     // created there), and whether the last place resolved by `get_place_ptr` ended in a raw-pointer dereference.
@@ -112776,6 +112778,7 @@ pub fn interp_ctx_init(
     ctx.placement_count = 0;
     ctx.placement_cap = 0;
     ctx.placement_scanned = false;
+    ctx.item_placements_bound = false;
     ctx.caplocks = 0 as *mut InterpCapLock;
     ctx.caplock_len = 0;
     ctx.caplock_cap = 0;
@@ -120539,26 +120542,11 @@ fn interp_current_is_placement(ctx: mut_view<InterpCtx>) -> bool {
     false
 }
 
-// An integer-to-pointer cast (SPEC-50 AXS-UNS-011): the address must lie in a live allocation (exposed provenance), in a mapped
-// `@addr` region, or bind a fixed-address declaration (a block-scope `@addr(E)` slot, or a constant equal to the placement of a
-// static item), in which case its region is mapped on demand (`FixedAddrMap`). Anything else is a forged pointer (UB-01).
-fn interp_check_int_to_ptr(ctx: mut_view<InterpCtx>, stmt: *mut MirStmt, dest_ty: TypeId, addr: u64) {
-    let mut pt_size: u64 = 1u64;
-    let mut pt_align: u32 = 1u32;
-    if dest_ty.v != 0u32 && (ctx.thir as usize) != 0 {
-        let pt = unsafe { type_get(view((*ctx.thir).interner), dest_ty) };
-        if (pt as usize) != 0 {
-            let pte = interp_view_pointee_ty(pt);
-            if pte.v != 0u32 {
-                pt_size = unsafe { type_size(TypeId { v: pte.v }, view((*ctx.thir).interner)) } as u64;
-                pt_align = unsafe { type_align(TypeId { v: pte.v }, view((*ctx.thir).interner)) };
-            }
-        }
-    }
-    let aligned = pt_align <= 1u32 || (addr % (pt_align as u64)) == 0u64;
-    let is_const_op = (unsafe { (*stmt).rvalue.use_op.kind }) == MIR_OP_CONST;
+// True when `addr` lies in a live allocation (exposed provenance), in the host bytes of a live allocation, or in a mapped
+// `@addr` region. `partial_fixed` is set when the object `[addr, addr + pt_size)` starts inside a mapped region but extends
+// past its end (a partial overlap). Shared by the int-to-pointer cast check and the item-scope placement bind (T501b).
+fn interp_addr_is_known(ctx: mut_view<InterpCtx>, addr: u64, pt_size: u64, partial_fixed: mut_view<bool>) -> bool {
     let mut known = false;
-    let mut partial_fixed = false;
     if addr != 0u64 {
         let mut i: usize = 0;
         while i < ctx.alloc_count {
@@ -120583,10 +120571,90 @@ fn interp_check_int_to_ptr(ctx: mut_view<InterpCtx>, stmt: *mut MirStmt, dest_ty
             if (fr as usize) != 0 {
                 known = true;
                 // a region that starts inside an existing one but extends past its end is a partial overlap
-                partial_fixed = addr + pt_size > (unsafe { (*fr).base_addr }) + (unsafe { (*fr).size });
+                *partial_fixed = addr + pt_size > (unsafe { (*fr).base_addr }) + (unsafe { (*fr).size });
             }
         }
     }
+    known
+}
+
+// T501b (SPEC-50 AXS-UNS-024 rules 2 and 3): binds the module-level dynamic placement `@addr(E) unsafe static [mut] S: T`
+// `it` (its hidden address function is `src`). `E` is evaluated once, before `main`, and checked like a block-scope bind:
+// non-null, aligned to `align_of<T>()`, and inside a live object or a mapped fixed region, else a new fixed region is mapped
+// on demand; an address that cannot be mapped (inside the synthetic range, a partial overlap) is `invalid_fixed_addr`.
+fn interp_bind_item_placement(ctx: mut_view<InterpCtx>, it: *mut HirItem, src: *mut HirItem) {
+    let mut ret = InterpValue { vals: [0u64; 32] };
+    eval_call(mut_view(*ctx), src, 0 as *mut InterpValue, 0, mut_view(ret));
+    if ctx.failed {
+        return;
+    }
+    let addr: u64 = ret.vals[0];
+    let mut pt_size: u64 = 1u64;
+    let mut pt_align: u32 = 1u32;
+    let ty_ptr = unsafe { thir_get_item_type(view(*ctx.thir), it as *const HirItem) };
+    if (ty_ptr as usize) != 0 {
+        let ty_v = unsafe { (*ty_ptr).v };
+        if ty_v != 0u32 {
+            pt_size = unsafe { type_size(TypeId { v: ty_v }, view((*ctx.thir).interner)) } as u64;
+            pt_align = unsafe { type_align(TypeId { v: ty_v }, view((*ctx.thir).interner)) };
+        }
+    }
+    ctx.current_span = Span {
+        file: FileId { v: unsafe { (*it).span.file.v } },
+        start: unsafe { (*it).span.start },
+        end: unsafe { (*it).span.end },
+    };
+    if addr == 0u64 || (pt_align > 1u32 && (addr % (pt_align as u64)) != 0u64) {
+        interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_INVALID_FIXED_ADDR);
+        return;
+    }
+    let mut partial_fixed = false;
+    let known = interp_addr_is_known(mut_view(*ctx), addr, pt_size, mut_view(partial_fixed));
+    if known && !partial_fixed {
+        return;
+    }
+    if (interp_register_fixed(mut_view(*ctx), addr, pt_size) as usize) == 0 {
+        interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_INVALID_FIXED_ADDR);
+    }
+}
+
+// T501b: binds every module-level dynamic `@addr` static in item order (the module initialiser of AXS-UNS-024 rule 2).
+fn interp_bind_item_placements(ctx: mut_view<InterpCtx>) {
+    if (ctx.hir as usize) == 0 || (ctx.thir as usize) == 0 {
+        return;
+    }
+    let mut it: *mut HirItem = unsafe { (*ctx.hir).items };
+    while (it as usize) != 0 && !ctx.failed {
+        if (unsafe { (*it).kind }) == HIR_ITEM_STATIC {
+            let src: *mut HirItem = unsafe { (*it).addr_src };
+            if (src as usize) != 0 && (unsafe { (*src).kind }) == HIR_ITEM_FN {
+                interp_bind_item_placement(mut_view(*ctx), it, src);
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+}
+
+// An integer-to-pointer cast (SPEC-50 AXS-UNS-011): the address must lie in a live allocation (exposed provenance), in a mapped
+// `@addr` region, or bind a fixed-address declaration (a block-scope `@addr(E)` slot, or a constant equal to the placement of a
+// static item), in which case its region is mapped on demand (`FixedAddrMap`). Anything else is a forged pointer (UB-01).
+fn interp_check_int_to_ptr(ctx: mut_view<InterpCtx>, stmt: *mut MirStmt, dest_ty: TypeId, addr: u64) {
+    let mut pt_size: u64 = 1u64;
+    let mut pt_align: u32 = 1u32;
+    if dest_ty.v != 0u32 && (ctx.thir as usize) != 0 {
+        let pt = unsafe { type_get(view((*ctx.thir).interner), dest_ty) };
+        if (pt as usize) != 0 {
+            let pte = interp_view_pointee_ty(pt);
+            if pte.v != 0u32 {
+                pt_size = unsafe { type_size(TypeId { v: pte.v }, view((*ctx.thir).interner)) } as u64;
+                pt_align = unsafe { type_align(TypeId { v: pte.v }, view((*ctx.thir).interner)) };
+            }
+        }
+    }
+    let aligned = pt_align <= 1u32 || (addr % (pt_align as u64)) == 0u64;
+    let is_const_op = (unsafe { (*stmt).rvalue.use_op.kind }) == MIR_OP_CONST;
+    let mut partial_fixed = false;
+    let known = interp_addr_is_known(mut_view(*ctx), addr, pt_size, mut_view(partial_fixed));
     if known && aligned && !partial_fixed {
         return;
     }
@@ -121568,6 +121636,15 @@ pub fn eval_call_into(
     if (func_in as usize) == 0 {
         interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
         return;
+    }
+
+    // T501b: the module initialiser — bind the module-level dynamic `@addr` statics before the first top-level call.
+    if !ctx.is_comptime && ctx.call_depth == 0 && !ctx.item_placements_bound {
+        ctx.item_placements_bound = true;
+        interp_bind_item_placements(mut_view(*ctx));
+        if ctx.failed {
+            return;
+        }
     }
 
     if !ctx.is_comptime && ctx.call_depth == 0 && oracle_sched_ptr(view(*ctx)) == 0 && program_uses_host_threads(view(*ctx)) {
