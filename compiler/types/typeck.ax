@@ -14486,14 +14486,167 @@ fn tc_count_sized_fields(cx: mut_view<TypeckCtx>, fields: *mut TypeId, n: usize)
     cnt
 }
 
-// SPEC-50 AXS-UNS-024 rule 3: the type of an `@addr` / `@at` object must have a defined layout. Scalars, pointers, fn
-// pointers, `@repr(...)` types, fieldless enums and aggregates with at most one non-zero-sized field qualify; arrays
-// qualify when their element does. A default-representation struct / tuple with several non-zero-sized fields, an
-// enum with a payload, `Str` and slices do not.
-fn tc_type_has_defined_layout(cx: mut_view<TypeckCtx>, ty: TypeId, depth: u32) -> bool {
-    if depth > 32u32 {
-        return true;
+// T501c (ADR-0053 D1): the descent path of the first sub-type without a defined layout, e.g. `Outer.p: Pair`.
+// It also carries the per-check memo of type ids already known to be defined (open addressing, linear probing): each
+// distinct type is visited once, so the check is linear in the type graph (a shared sub-type is not re-walked per use).
+struct TcLayoutPath {
+    buf: *mut u8,
+    len: usize,
+    cap: usize,
+    memo: *mut u32,
+    memo_cap: usize,
+    memo_used: usize,
+}
+
+const TC_LP_MEMO_CAP: usize = 4096;
+// Nesting bound of the recursion (stack safety only). Exhausting it fails closed: the type is reported as undefined.
+const TC_LP_MAX_DEPTH: u32 = 1024u32;
+
+fn tc_lp_memo_slot(base: *mut u32, i: usize) -> *mut u32 {
+    ((base as usize) + mul_usize(i, 4)) as *mut u32
+}
+
+fn tc_lp_memo_has(p: mut_view<TcLayoutPath>, id: u32) -> bool {
+    let cap: usize = p.memo_cap;
+    if cap == 0 || (p.memo as usize) == 0 {
+        return false;
     }
+    let mut i: usize = (id as usize) & (cap - 1);
+    let mut n: usize = 0;
+    while n < cap {
+        let e: u32 = unsafe { *(tc_lp_memo_slot(p.memo, i)) };
+        if e == 0u32 {
+            return false;
+        }
+        if e == id {
+            return true;
+        }
+        i = (i + 1) & (cap - 1);
+        n = n + 1;
+    }
+    false
+}
+
+fn tc_lp_memo_add(p: mut_view<TcLayoutPath>, id: u32) {
+    let cap: usize = p.memo_cap;
+    let used: usize = p.memo_used;
+    if cap == 0 || (p.memo as usize) == 0 || used * 4 >= cap * 3 {
+        return;
+    }
+    let mut i: usize = (id as usize) & (cap - 1);
+    let mut e: u32 = unsafe { *(tc_lp_memo_slot(p.memo, i)) };
+    while e != 0u32 {
+        if e == id {
+            return;
+        }
+        i = (i + 1) & (cap - 1);
+        e = unsafe { *(tc_lp_memo_slot(p.memo, i)) };
+    }
+    unsafe { *(tc_lp_memo_slot(p.memo, i)) = id; }
+    p.memo_used = used + 1;
+}
+
+fn tc_lp_push_byte(p: mut_view<TcLayoutPath>, b: u8) {
+    let used: usize = p.len;
+    let cap: usize = p.cap;
+    if used < cap && (p.buf as usize) != 0 {
+        unsafe { *(p.buf + used) = b; }
+        p.len = used + 1;
+    }
+}
+
+fn tc_lp_push_sv(p: mut_view<TcLayoutPath>, sv: StrView) {
+    let mut i: usize = 0;
+    while (i < sv.len) && (sv.ptr as usize) != 0 {
+        tc_lp_push_byte(mut_view(*p), unsafe { *(sv.ptr + i) });
+        i = i + 1;
+    }
+}
+
+fn tc_lp_push_lit(p: mut_view<TcLayoutPath>, lit: str) {
+    let raw: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    let bytes: view<[u8]> = unsafe { *(address_of(lit) as *const view<[u8]>) };
+    let mut i: usize = 0;
+    while (i < raw.len) {
+        tc_lp_push_byte(mut_view(*p), bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn tc_lp_push_uint(p: mut_view<TcLayoutPath>, v: usize) {
+    if v >= 10 {
+        tc_lp_push_uint(mut_view(*p), v / 10);
+    }
+    tc_lp_push_byte(mut_view(*p), (48 + (v % 10)) as u8);
+}
+
+// `.<name>` when the HIR field list has a name at `idx`, otherwise `.<idx>`.
+fn tc_lp_push_field(cx: mut_view<TypeckCtx>, p: mut_view<TcLayoutPath>, fields: *mut HirFieldDecl, idx: usize) {
+    tc_lp_push_byte(mut_view(*p), 46u8);
+    let mut f: *mut HirFieldDecl = fields;
+    let mut i: usize = 0;
+    while (f as usize) != 0 && i < idx {
+        f = unsafe { (*f).next };
+        i = i + 1;
+    }
+    if (f as usize) != 0 && (unsafe { (*f).name.v }) != 0u32 && (cx.str_in as usize) != 0 {
+        let nsv = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*f).name.v })) };
+        tc_lp_push_sv(mut_view(*p), nsv);
+    } else {
+        tc_lp_push_uint(mut_view(*p), idx);
+    }
+}
+
+// The name of the struct / enum `t` (the HIR item name when the interned type has none), else the kind word.
+fn tc_lp_push_type_word(cx: mut_view<TypeckCtx>, p: mut_view<TcLayoutPath>, t: *mut AxType) {
+    let k = unsafe { (*t).kind };
+    if k == TY_STRUCT || k == TY_ENUM {
+        let mut nid: u32 = unsafe { (*t).name.v };
+        let def: *const HirItem = unsafe { (*t).def };
+        if nid == 0u32 && (def as usize) != 0 {
+            nid = unsafe { (*def).name.v };
+        }
+        if nid != 0u32 && (cx.str_in as usize) != 0 {
+            let nsv = unsafe { interner_get(view(*cx.str_in), (StrId { v: nid })) };
+            tc_lp_push_sv(mut_view(*p), nsv);
+            return;
+        }
+        if k == TY_STRUCT {
+            tc_lp_push_lit(mut_view(*p), "struct");
+        } else {
+            tc_lp_push_lit(mut_view(*p), "enum");
+        }
+        return;
+    }
+    if k == TY_TUPLE {
+        tc_lp_push_lit(mut_view(*p), "tuple");
+    } else if k == TY_ARRAY {
+        tc_lp_push_lit(mut_view(*p), "array");
+    } else if k == TY_STR {
+        tc_lp_push_lit(mut_view(*p), "str");
+    } else if k == TY_SLICE {
+        tc_lp_push_lit(mut_view(*p), "slice");
+    } else {
+        tc_lp_push_lit(mut_view(*p), "type");
+    }
+}
+
+// Records the failing node: `<path>: <type word>` (the root is already named by the path itself).
+fn tc_lp_fail(cx: mut_view<TypeckCtx>, p: mut_view<TcLayoutPath>, t: *mut AxType, depth: u32) -> bool {
+    if depth > 0u32 {
+        tc_lp_push_byte(mut_view(*p), 58u8);
+        tc_lp_push_byte(mut_view(*p), 32u8);
+        tc_lp_push_type_word(mut_view(*cx), mut_view(*p), t);
+    }
+    false
+}
+
+// SPEC-50 AXS-UNS-024 rule 3 (ADR-0053 D1): the type of an `@addr` / `@at` object must have a defined layout, checked
+// recursively. A node qualifies when its own shape is allowed (scalars, pointers, fn pointers, `@repr(...)` structs /
+// enums, fieldless enums, default-representation structs / tuples with at most one non-zero-sized field, arrays) AND every
+// field, variant payload and element type qualifies. A default-representation struct / tuple with several non-zero-sized
+// fields, an enum with a payload (unless `@repr`), `Str` and slices do not. On failure `p` holds the descent path.
+fn tc_type_has_defined_layout(cx: mut_view<TypeckCtx>, ty: TypeId, depth: u32, p: mut_view<TcLayoutPath>) -> bool {
     let r = resolve_ty(mut_view(*cx), (TypeId { v: ty.v }));
     if r.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: r.v })) {
         return true;
@@ -14503,25 +14656,77 @@ fn tc_type_has_defined_layout(cx: mut_view<TypeckCtx>, ty: TypeId, depth: u32) -
         return true;
     }
     let k = unsafe { (*t).kind };
+    if depth > TC_LP_MAX_DEPTH {
+        return tc_lp_fail(mut_view(*cx), mut_view(*p), t, depth);
+    }
+    if depth == 0u32 && (k == TY_STRUCT || k == TY_ENUM || k == TY_TUPLE || k == TY_ARRAY || k == TY_STR || k == TY_SLICE) {
+        tc_lp_push_type_word(mut_view(*cx), mut_view(*p), t);
+    }
     if k == TY_STR || k == TY_SLICE {
-        return false;
+        return tc_lp_fail(mut_view(*cx), mut_view(*p), t, depth);
+    }
+    if k == TY_ARRAY || k == TY_TUPLE || k == TY_STRUCT || k == TY_ENUM {
+        // already verified (or being verified: a by-value cycle cannot occur, and a failure aborts the whole check)
+        if tc_lp_memo_has(mut_view(*p), r.v) {
+            return true;
+        }
+        tc_lp_memo_add(mut_view(*p), r.v);
     }
     if k == TY_ARRAY {
-        return tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: unsafe { (*t).elem.v } }), depth + 1u32);
+        let save = p.len;
+        tc_lp_push_lit(mut_view(*p), "[]");
+        if !tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: unsafe { (*t).elem.v } }), depth + 1u32, mut_view(*p)) {
+            return false;
+        }
+        p.len = save;
+        return true;
     }
     if k == TY_TUPLE {
-        return tc_count_sized_fields(mut_view(*cx), unsafe { (*t).fields }, unsafe { (*t).field_count }) <= 1;
+        let n: usize = unsafe { (*t).field_count };
+        let fields: *mut TypeId = unsafe { (*t).fields };
+        if tc_count_sized_fields(mut_view(*cx), fields, n) > 1 {
+            return tc_lp_fail(mut_view(*cx), mut_view(*p), t, depth);
+        }
+        let mut i: usize = 0;
+        while i < n && (fields as usize) != 0 {
+            let save = p.len;
+            tc_lp_push_byte(mut_view(*p), 46u8);
+            tc_lp_push_uint(mut_view(*p), i);
+            if !tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: unsafe { (*typeid_at(fields, i)).v } }), depth + 1u32, mut_view(*p)) {
+                return false;
+            }
+            p.len = save;
+            i = i + 1;
+        }
+        return true;
     }
     if k == TY_STRUCT {
-        if unsafe { (*t).is_repr_c } || tc_item_has_fixed_repr(view(*cx), unsafe { (*t).def }) {
-            return true;
+        let n: usize = unsafe { (*t).field_count };
+        let fields: *mut TypeId = unsafe { (*t).fields };
+        let def: *const HirItem = unsafe { (*t).def };
+        let fixed = unsafe { (*t).is_repr_c } || tc_item_has_fixed_repr(view(*cx), def);
+        if !fixed && tc_count_sized_fields(mut_view(*cx), fields, n) > 1 {
+            return tc_lp_fail(mut_view(*cx), mut_view(*p), t, depth);
         }
-        return tc_count_sized_fields(mut_view(*cx), unsafe { (*t).fields }, unsafe { (*t).field_count }) <= 1;
+        let mut i: usize = 0;
+        while i < n && (fields as usize) != 0 {
+            let save = p.len;
+            let mut decls: *mut HirFieldDecl = 0 as *mut HirFieldDecl;
+            if (def as usize) != 0 {
+                decls = unsafe { (*def).struct_fields };
+            }
+            tc_lp_push_field(mut_view(*cx), mut_view(*p), decls, i);
+            if !tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: unsafe { (*typeid_at(fields, i)).v } }), depth + 1u32, mut_view(*p)) {
+                return false;
+            }
+            p.len = save;
+            i = i + 1;
+        }
+        return true;
     }
     if k == TY_ENUM {
-        if unsafe { (*t).is_repr_c } || tc_item_has_fixed_repr(view(*cx), unsafe { (*t).def }) {
-            return true;
-        }
+        let def: *const HirItem = unsafe { (*t).def };
+        let fixed = unsafe { (*t).is_repr_c } || tc_item_has_fixed_repr(view(*cx), def);
         let vc = unsafe { (*t).variant_count };
         let vfs = unsafe { (*t).variant_fields };
         let vcs = unsafe { (*t).variant_field_counts };
@@ -14529,14 +14734,101 @@ fn tc_type_has_defined_layout(cx: mut_view<TypeckCtx>, ty: TypeId, depth: u32) -
         while vi < vc && (vfs as usize) != 0 && (vcs as usize) != 0 {
             let vf: *mut TypeId = unsafe { *(((vfs as usize) + mul_usize(vi, size_of<*mut TypeId>())) as *const *mut TypeId) };
             let n: usize = unsafe { *(((vcs as usize) + mul_usize(vi, size_of<usize>())) as *const usize) };
-            if tc_count_sized_fields(mut_view(*cx), vf, n) > 0 {
-                return false;
+            if !fixed {
+                if tc_count_sized_fields(mut_view(*cx), vf, n) > 0 {
+                    return tc_lp_fail(mut_view(*cx), mut_view(*p), t, depth);
+                }
+            } else {
+                let mut fi: usize = 0;
+                while fi < n && (vf as usize) != 0 {
+                    let save = p.len;
+                    tc_lp_push_byte(mut_view(*p), 46u8);
+                    // the variant name from the HIR variant list
+                    let mut vd: *mut HirVariantDecl = 0 as *mut HirVariantDecl;
+                    if (def as usize) != 0 {
+                        vd = unsafe { (*def).variants };
+                    }
+                    let mut vk: usize = 0;
+                    while (vd as usize) != 0 && vk < vi {
+                        vd = unsafe { (*vd).next };
+                        vk = vk + 1;
+                    }
+                    if (vd as usize) != 0 && (unsafe { (*vd).name.v }) != 0u32 && (cx.str_in as usize) != 0 {
+                        let vsv = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*vd).name.v })) };
+                        tc_lp_push_sv(mut_view(*p), vsv);
+                    } else {
+                        tc_lp_push_uint(mut_view(*p), vi);
+                    }
+                    tc_lp_push_byte(mut_view(*p), 46u8);
+                    tc_lp_push_uint(mut_view(*p), fi);
+                    if !tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: unsafe { (*typeid_at(vf, fi)).v } }), depth + 1u32, mut_view(*p)) {
+                        return false;
+                    }
+                    p.len = save;
+                    fi = fi + 1;
+                }
             }
             vi = vi + 1;
         }
         return true;
     }
     true
+}
+
+// `AX_UNSAFE_INVALID_AT_LAYOUT` at `sp`: the default message followed by ` (<field path>)`, and `data.field_path`.
+fn tc_report_invalid_at_layout(cx: mut_view<TypeckCtx>, sp: view<Span>, path: StrView) {
+    if (cx.sink as usize) == 0 {
+        return;
+    }
+    let sink: *mut DiagSink = cx.sink;
+    let code = DiagCode { v: AX_UNSAFE_INVALID_AT_LAYOUT };
+    let base = unsafe { tc_alloc_code_default_msg(mut_view((*sink).arena), code) };
+    let total: usize = base.len + path.len + 4;
+    let dst = unsafe { arena_alloc_raw(mut_view((*sink).arena), total + 1, 1) };
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while (i < base.len) {
+        unsafe { *(dst + n) = *(base.ptr + i); }
+        n = n + 1;
+        i = i + 1;
+    }
+    unsafe {
+        *(dst + n) = 32u8;
+        *(dst + n + 1) = 40u8;
+    }
+    n = n + 2;
+    i = 0;
+    while (i < path.len) {
+        unsafe { *(dst + n) = *(path.ptr + i); }
+        n = n + 1;
+        i = i + 1;
+    }
+    unsafe {
+        *(dst + n) = 41u8;
+        *(dst + n + 1) = 0u8;
+    }
+    n = n + 1;
+    let msg_sv = StrView { ptr: dst as *const u8, len: n };
+    let data = unsafe { arena_alloc_raw(mut_view((*sink).arena), size_of<DiagDataEntry>(), align_of<DiagDataEntry>()) as *mut DiagDataEntry };
+    let e0 = unsafe { fre_make_str_data_entry(mut_view((*sink).arena), "field_path", path) };
+    unsafe { *data = e0; }
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: msg_sv,
+        primary: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: data,
+        data_count: 1,
+    };
+    unsafe { diag_sink_report(mut_view(*sink), view(d)); }
 }
 
 fn tc_int_data_entry(arena: mut_view<Arena>, key_lit: str, v: u64) -> DiagDataEntry {
@@ -14596,8 +14888,28 @@ fn tc_check_addr_object(cx: mut_view<TypeckCtx>, at: *mut HirAttr, obj_ty: TypeI
     if obj_ty.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: obj_ty.v })) {
         return;
     }
-    if !tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: obj_ty.v }), 0u32) {
-        let _ = unsafe { type_error(mut_view(*cx), view((*at).span), AX_UNSAFE_INVALID_AT_LAYOUT) };
+    let mut path_buf: *mut u8 = 0 as *mut u8;
+    if (cx.sink as usize) != 0 {
+        path_buf = unsafe { arena_alloc_raw(mut_view((*cx.sink).arena), 256, 1) };
+    }
+    let mut memo_buf: *mut u32 = 0 as *mut u32;
+    if (cx.sink as usize) != 0 {
+        memo_buf = unsafe { arena_alloc_raw(mut_view((*cx.sink).arena), TC_LP_MEMO_CAP * 4, 4) as *mut u32 };
+        let mut z: usize = 0;
+        while z < TC_LP_MEMO_CAP {
+            unsafe { *(tc_lp_memo_slot(memo_buf, z)) = 0u32; }
+            z = z + 1;
+        }
+    }
+    let mut lp = TcLayoutPath { buf: path_buf, len: 0, cap: 255, memo: memo_buf, memo_cap: TC_LP_MEMO_CAP, memo_used: 0 };
+    if (memo_buf as usize) == 0 {
+        lp.memo_cap = 0;
+    }
+    if (path_buf as usize) == 0 {
+        lp.cap = 0;
+    }
+    if !tc_type_has_defined_layout(mut_view(*cx), (TypeId { v: obj_ty.v }), 0u32, mut_view(lp)) {
+        tc_report_invalid_at_layout(mut_view(*cx), unsafe { view((*at).span) }, StrView { ptr: path_buf as *const u8, len: lp.len });
         return;
     }
     if !is_const {
