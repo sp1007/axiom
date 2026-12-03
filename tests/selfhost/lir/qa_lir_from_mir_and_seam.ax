@@ -22470,12 +22470,23 @@ use compiler.kernel.interner.StrInterner
 use compiler.kernel.interner.StrView
 use compiler.kernel.interner.interner_get
 use compiler.source.manager.SourceDatabase
+use compiler.syntax.ast.BINOP_ADD
+use compiler.syntax.ast.BINOP_BITAND
+use compiler.syntax.ast.BINOP_BITOR
+use compiler.syntax.ast.BINOP_BITXOR
+use compiler.syntax.ast.BINOP_MUL
+use compiler.syntax.ast.BINOP_SHL
+use compiler.syntax.ast.BINOP_SHR
+use compiler.syntax.ast.BINOP_SUB
 use compiler.hir.hir.HirAttr
 use compiler.hir.hir.HirAttrArg
 use compiler.hir.hir.HirExpr
 use compiler.hir.hir.HirFile
 use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirType
+use compiler.hir.hir.HIR_EXPR_BINARY
+use compiler.hir.hir.HIR_EXPR_CALL
+use compiler.hir.hir.HIR_EXPR_CAST
 use compiler.hir.hir.HIR_EXPR_LITERAL
 use compiler.hir.hir.HIR_EXPR_PATH
 use compiler.hir.hir.HIR_ITEM_CONST
@@ -22806,6 +22817,10 @@ struct LirSymCache {
     ct_cap: usize,
     ct_keys: *mut u32,
     ct_vals: *mut *const LirConstEntry,
+    // T504a: the module's `@addr(<non-literal>) fn` items; indirect calls through a placed address are redirected to them.
+    placed_count: usize,
+    placed_cap: usize,
+    placed_items: *mut *mut HirItem,
 }
 
 pub struct LirBuilder {
@@ -23390,6 +23405,44 @@ fn lb_cache_put_const(c: *mut LirSymCache, arena: *mut Arena, sym_v: u32, val: *
     }
 }
 
+// T504a: records `it` when it is an `@addr(E) fn` whose `E` is not a single literal (those keep the T504 trampoline only).
+fn lb_cache_note_placed(c: *mut LirSymCache, arena: *mut Arena, it: *mut HirItem) {
+    let src: *mut HirItem = unsafe { (*it).addr_src };
+    if (src as usize) == 0 {
+        return;
+    }
+    if (unsafe { (*src).kind }) != HIR_ITEM_FN {
+        let e: *mut HirExpr = unsafe { (*src).expr };
+        if (e as usize) == 0 || (unsafe { (*e).kind }) == HIR_EXPR_LITERAL {
+            return;
+        }
+    }
+    let n = unsafe { (*c).placed_count };
+    if n >= (unsafe { (*c).placed_cap }) {
+        // No fixed limit: the table doubles with the number of placed functions of the module.
+        let new_cap: usize = if (unsafe { (*c).placed_cap }) == 0 { 16 } else { (unsafe { (*c).placed_cap }) * 2 };
+        let new_items = unsafe {
+            arena_alloc_raw(mut_view(*arena), lir_mul_usize(new_cap, size_of<*mut HirItem>()), align_of<*mut HirItem>()) as *mut *mut HirItem
+        };
+        let mut i: usize = 0;
+        while i < n {
+            unsafe {
+                *(((new_items as usize) + lir_mul_usize(i, size_of<*mut HirItem>())) as *mut *mut HirItem) =
+                    *((((*c).placed_items as usize) + lir_mul_usize(i, size_of<*mut HirItem>())) as *const *mut HirItem);
+            }
+            i = i + 1;
+        }
+        unsafe {
+            (*c).placed_items = new_items;
+            (*c).placed_cap = new_cap;
+        }
+    }
+    unsafe {
+        *(((((*c).placed_items) as usize) + lir_mul_usize(n, size_of<*mut HirItem>())) as *mut *mut HirItem) = it;
+        (*c).placed_count = n + 1;
+    }
+}
+
 fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
     if (b.interner as usize) == 0 ||
        (unsafe { (*b.interner).t_i128.v }) != 0x3FFF0128u32 ||
@@ -23419,6 +23472,9 @@ fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
             (*c).ct_cap = 0;
             (*c).ct_keys = 0 as *mut u32;
             (*c).ct_vals = 0 as *mut *const LirConstEntry;
+            (*c).placed_count = 0;
+            (*c).placed_cap = 0;
+            (*c).placed_items = 0 as *mut *mut HirItem;
             (*slot_ty).def = c as *const HirItem;
         }
     }
@@ -23430,6 +23486,7 @@ fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
                 (*c).items_tail = 0 as *mut HirItem;
                 (*c).fn_len = 0;
                 (*c).const_len = 0;
+                (*c).placed_count = 0;
                 if (*c).fn_cap > 0 {
                     lb_zero_u32_slice((*c).fn_keys, (*c).fn_cap);
                 }
@@ -23448,6 +23505,7 @@ fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
             let sv = unsafe { (*cur).symbol.v };
             if ik == HIR_ITEM_FN && sv != 0u32 {
                 lb_cache_put_fn(c, arena, sv, cur as usize);
+                lb_cache_note_placed(c, arena, cur);
             } else if (ik == HIR_ITEM_CONST || ik == HIR_ITEM_STATIC) && sv != 0u32 {
                 lb_cache_put_const(c, arena, sv, cur);
             }
@@ -24652,27 +24710,23 @@ fn const_sym_v(op: view<MirOperand>) -> u32 {
     }
 }
 
-// T504: the literal address `A` of an `@addr(A) fn` item, 0 when `sym_v` is not a placed function (or `A` is not a literal).
-fn lb_fn_placed_addr(b: view<LirBuilder>, sym_v: u32) -> u64 {
-    if (b.interner as usize) != 0 && (unsafe { (*b.interner).fixed_unhosted }) {
-        return 0u64;
-    }
+// The fn item (not a member) of function symbol `sym_v`; null when there is none.
+fn lb_fn_item_of(b: view<LirBuilder>, sym_v: u32) -> *mut HirItem {
     if sym_v == 0u32 || (b.hir as usize) == 0 || (b.str_in as usize) == 0 {
-        return 0u64;
+        return 0 as *mut HirItem;
     }
     let c = lb_get_sym_cache(b);
     if (c as usize) == 0 {
-        return 0u64;
+        return 0 as *mut HirItem;
     }
     let cap = unsafe { (*c).fn_cap };
     if cap == 0 {
-        return 0u64;
+        return 0 as *mut HirItem;
     }
     let keys = unsafe { (*c).fn_keys };
     let vals = unsafe { (*c).fn_vals };
     let mask = cap - 1;
     let mut slot = lb_sym_hash(sym_v) & mask;
-    let mut result: u64 = 0u64;
     while true {
         let k = unsafe { *lb_u32_at(keys, slot) };
         if k == 0u32 {
@@ -24680,31 +24734,310 @@ fn lb_fn_placed_addr(b: view<LirBuilder>, sym_v: u32) -> u64 {
         }
         if k == sym_v {
             let raw = unsafe { *lb_usize_at(vals, slot) };
-            let it_ptr = (raw & (0xFFFFFFFFFFFFFFFFusize ^ 1usize)) as *mut HirItem;
-            if (it_ptr as usize) != 0 {
-                let src: *mut HirItem = unsafe { (*it_ptr).addr_src };
-                if (src as usize) != 0 {
-                    let e: *mut HirExpr = unsafe { (*src).expr };
-                    if (e as usize) != 0 && (unsafe { (*e).kind }) == HIR_EXPR_LITERAL {
-                        result = unsafe { (*e).literal.int_val };
-                    }
-                }
-            }
-            break;
+            return (raw & (0xFFFFFFFFFFFFFFFFusize ^ 1usize)) as *mut HirItem;
         }
         slot = (slot + 1) & mask;
     }
-    result
+    0 as *mut HirItem
 }
 
-// T504: makes the placed address `placed` of an `@addr(A) fn` executable: maps one RWX page at `A` and writes the 12-byte
-// trampoline `mov rax, <real entry>; jmp rax` there, so a function pointer equal to `A` can be called and `fn_addr(f) == A`.
-fn lb_fn_install_trampoline(b: mut_view<LirBuilder>, real_v: u32, placed: u64) {
+// The `const` / `static` item of symbol `sym_v`; null when there is none.
+fn lb_const_item_of(b: view<LirBuilder>, sym_v: u32) -> *mut HirItem {
+    if sym_v == 0u32 || (b.hir as usize) == 0 || (b.str_in as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let c = lb_get_sym_cache(b);
+    if (c as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let cap = unsafe { (*c).const_cap };
+    if cap == 0 {
+        return 0 as *mut HirItem;
+    }
+    let keys = unsafe { (*c).const_keys };
+    let vals = unsafe { (*c).const_vals };
+    let mask = cap - 1;
+    let mut slot = lb_sym_hash(sym_v) & mask;
+    while true {
+        let k = unsafe { *lb_u32_at(keys, slot) };
+        if k == 0u32 {
+            break;
+        }
+        if k == sym_v {
+            return unsafe { *lb_item_ptr_at(vals, slot) };
+        }
+        slot = (slot + 1) & mask;
+    }
+    0 as *mut HirItem
+}
+
+// True when the text of `sv` is exactly the bytes of `lit`.
+fn lb_sv_is(sv: view<StrView>, lit: Str) -> bool {
+    let l = lb_str_view(lit);
+    if sv.len != l.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < l.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(l.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// T504a: true when the call expression `e` is `fn_addr(<path>)` / `addr_of(<path>)` of the intrinsic of that name.
+fn lb_is_fn_addr_call(b: view<LirBuilder>, e: *mut HirExpr) -> bool {
+    let callee: *mut HirExpr = unsafe { (*e).callee };
+    if (callee as usize) == 0 || (unsafe { (*callee).kind }) != HIR_EXPR_PATH || (b.str_in as usize) == 0 {
+        return false;
+    }
+    let it = lb_fn_item_of(b, unsafe { (*callee).path.symbol.v });
+    if (it as usize) == 0 || !has_intrinsic_attr(unsafe { (*it).attrs }, b.str_in) {
+        return false;
+    }
+    let nm = unsafe { interner_get(view(*b.str_in), (*it).name) };
+    lb_sv_is(view(nm), "fn_addr") || lb_sv_is(view(nm), "addr_of")
+}
+
+// T504a (SPEC-50 AXS-UNS-024 rule 1-2): evaluates the address expression `e` of an item-scope `@addr(E)` / `@at(E)` fn
+// placement at run time, into a `usize` vreg. Supported: integer literals, `const` items, `+ - * & | ^ << >>`, `as` casts and
+// `fn_addr(f)` / `addr_of(f)` of a function item (its value, so a placed `f` contributes its own placed address). Returns
+// `LIR_VREG_NONE` for any other form (the placement is then ignored, as before T504a). `fn_addr(f)` must be evaluated here,
+// not folded by the compile-time evaluator: natively it is the real code address of `f`.
+fn lb_eval_addr_expr(b: mut_view<LirBuilder>, e: *mut HirExpr, depth: u32) -> u32 {
+    if (e as usize) == 0 || depth > 8u32 {
+        return LIR_VREG_NONE;
+    }
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let k = unsafe { (*e).kind };
+    if k == HIR_EXPR_LITERAL {
+        return emit_const(mut_view(*b), unsafe { (*e).literal.int_val }, usize_ty);
+    }
+    if k == HIR_EXPR_PATH {
+        let it = lb_const_item_of(view(*b), unsafe { (*e).path.symbol.v });
+        if (it as usize) == 0 || (unsafe { (*it).kind }) != HIR_ITEM_CONST {
+            return LIR_VREG_NONE;
+        }
+        return lb_eval_addr_expr(mut_view(*b), unsafe { (*it).expr }, depth + 1u32);
+    }
+    if k == HIR_EXPR_CAST {
+        return lb_eval_addr_expr(mut_view(*b), unsafe { (*e).inner }, depth + 1u32);
+    }
+    if k == HIR_EXPR_BINARY {
+        let op = unsafe { (*e).op };
+        let mut li: u8 = LIR_INST_ADD;
+        let mut known: bool = true;
+        if op == BINOP_ADD {
+            li = LIR_INST_ADD;
+        } else if op == BINOP_SUB {
+            li = LIR_INST_SUB;
+        } else if op == BINOP_MUL {
+            li = LIR_INST_MUL;
+        } else if op == BINOP_BITAND {
+            li = LIR_INST_BIT_AND;
+        } else if op == BINOP_BITOR {
+            li = LIR_INST_BIT_OR;
+        } else if op == BINOP_BITXOR {
+            li = LIR_INST_BIT_XOR;
+        } else if op == BINOP_SHL {
+            li = LIR_INST_SHL;
+        } else if op == BINOP_SHR {
+            li = LIR_INST_SHR;
+        } else {
+            known = false;
+        }
+        if !known {
+            return LIR_VREG_NONE;
+        }
+        let l = lb_eval_addr_expr(mut_view(*b), unsafe { (*e).left }, depth + 1u32);
+        if l == LIR_VREG_NONE {
+            return LIR_VREG_NONE;
+        }
+        let r = lb_eval_addr_expr(mut_view(*b), unsafe { (*e).right }, depth + 1u32);
+        if r == LIR_VREG_NONE {
+            return LIR_VREG_NONE;
+        }
+        let res = make_vreg(mut_view(*b), usize_ty);
+        emit_bin_inst(mut_view(*b), li, res, l, r);
+        return res;
+    }
+    if k == HIR_EXPR_CALL {
+        if !lb_is_fn_addr_call(view(*b), e) {
+            return LIR_VREG_NONE;
+        }
+        let a0: *mut HirExpr = unsafe { (*e).args };
+        if (a0 as usize) == 0 || (unsafe { (*a0).kind }) != HIR_EXPR_PATH {
+            return LIR_VREG_NONE;
+        }
+        let fsym = unsafe { (*a0).path.symbol.v };
+        if (lb_fn_item_of(view(*b), fsym) as usize) == 0 {
+            return LIR_VREG_NONE;
+        }
+        return lb_fn_value(mut_view(*b), fsym, usize_ty, depth + 1u32);
+    }
+    LIR_VREG_NONE
+}
+
+// T504a (AXS-UNS-024 rule 2): `dest = __ax_addr_<n>()` for a dynamic placement whose address function `addr_fn` the HIR
+// lowering built (`E` reads a place address such as `static_addr(S)`); starts a new LIR block after the call.
+fn lb_call_addr_fn(b: mut_view<LirBuilder>, addr_fn: *mut HirItem) -> u32 {
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let sym = get_fn_sym_name(view(*b), unsafe { (*addr_fn).symbol.v });
+    let mut dummy: u32 = 0u32;
+    let dummy_ptr = unsafe { address_of_mut(dummy) as *mut TypeId };
+    let callee_ty = unsafe {
+        intern_fn_ty(mut_view(*b.interner), false, StrId { v: 0u32 }, dummy_ptr, 0, TypeId { v: usize_ty })
+    };
+    let call_inst = push_new_inst(mut_view(*b), LIR_INST_CALL);
+    unsafe {
+        (*call_inst).sym_name = sym.ptr;
+        (*call_inst).sym_len = sym.len;
+        (*call_inst).callee_ty.v = callee_ty.v;
+        (*call_inst).dst_addr.v = LIR_VREG_NONE;
+        (*call_inst).callee_vreg.v = LIR_VREG_NONE;
+    }
+    let res = make_vreg(mut_view(*b), usize_ty);
+    let rinst = push_new_inst(mut_view(*b), LIR_INST_ABI_RESULT);
+    unsafe {
+        (*rinst).dest.v = res;
+        (*rinst).index = 0u32;
+    }
+    let next_bb = add_lir_bb(mut_view(*b));
+    finish_jmp_bb(mut_view(*b), b.cur_bb, next_bb as u32);
+    b.cur_bb = next_bb;
+    b.cur_inst_count = 0;
+    res
+}
+
+// T504/T504a: the value of function item `sym_v` (type `fn_ty_v`). An ordinary function yields its real entry address. An
+// `@addr(E) fn` yields the placed address `A = E` (SPEC-50 AXS-UNS-025 rule 1) after making `A` executable: `E` is evaluated
+// here at run time (constant expression, `fn_addr(g) + off`, or the hidden address function of a place-address `E`) and
+// a trampoline to the real entry is installed at `A` (idempotent, so every value use may repeat it).
+fn lb_fn_value(b: mut_view<LirBuilder>, sym_v: u32, fn_ty_v: u32, depth: u32) -> u32 {
+    let fn_sym = get_fn_sym_name(view(*b), sym_v);
+    let real = make_vreg(mut_view(*b), fn_ty_v);
+    emit_fn_addr_inst(mut_view(*b), real, fn_sym.ptr, fn_sym.len);
+    if (b.interner as usize) == 0 || (unsafe { (*b.interner).fixed_unhosted }) {
+        return real;
+    }
+    let it = lb_fn_item_of(view(*b), sym_v);
+    if (it as usize) == 0 {
+        return real;
+    }
+    let src: *mut HirItem = unsafe { (*it).addr_src };
+    if (src as usize) == 0 {
+        return real;
+    }
+    let mut a: u32 = LIR_VREG_NONE;
+    if (unsafe { (*src).kind }) == HIR_ITEM_FN {
+        a = lb_call_addr_fn(mut_view(*b), src);
+    } else {
+        a = lb_eval_addr_expr(mut_view(*b), unsafe { (*src).expr }, depth);
+    }
+    if a == LIR_VREG_NONE {
+        return real;
+    }
+    lb_fn_install_trampoline(mut_view(*b), real, a);
+    let zero = emit_const(mut_view(*b), 0u64, unsafe { (*b.interner).t_usize.v });
+    let res = make_vreg(mut_view(*b), fn_ty_v);
+    emit_bin_inst(mut_view(*b), LIR_INST_ADD, res, a, zero);
+    res
+}
+
+// 1 (bool vreg) when `VirtualQuery(addr_v)` reports committed memory with an execute+write protection (0x40 / 0x80).
+fn lb_query_code_ok(b: mut_view<LirBuilder>, addr_v: u32) -> u32 {
     let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
     let u32_ty: u32 = unsafe { (*b.interner).t_u32.v };
     let u64_ty: u32 = unsafe { (*b.interner).t_u64.v };
-    let a = emit_const(mut_view(*b), placed, usize_ty);
+    let bool_ty: u32 = unsafe { (*b.interner).t_bool.v };
+    if b.fixed_mbi_slot == LIR_VREG_NONE {
+        let mbi_ty = unsafe { intern_array_ty(mut_view(*b.interner), TypeId { v: u64_ty }, 6u64) };
+        b.fixed_mbi_slot = add_lir_slot(mut_view(*b), mbi_ty.v);
+    }
+    let mbi = emit_stack_addr(mut_view(*b), b.fixed_mbi_slot);
+    let c48 = emit_const(mut_view(*b), 48u64, usize_ty);
+    let _q = lb_call_kernel32(mut_view(*b), "VirtualQuery", addr_v, mbi, c48, 0u32, 3);
+    let mbi2 = emit_stack_addr(mut_view(*b), b.fixed_mbi_slot);
+    let off32 = emit_const(mut_view(*b), 32u64, usize_ty);
+    let state_addr = emit_offset(mut_view(*b), mbi2, off32);
+    let state = emit_load(mut_view(*b), state_addr, u32_ty);
+    let off36 = emit_const(mut_view(*b), 36u64, usize_ty);
+    let prot_addr = emit_offset(mut_view(*b), mbi2, off36);
+    let prot = emit_load(mut_view(*b), prot_addr, u32_ty);
+    let c_commit = emit_const(mut_view(*b), 0x1000u64, u32_ty);
+    let is_commit = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_ICMP_EQ, is_commit, state, c_commit);
+    let xmask = emit_const(mut_view(*b), 0xC0u64, u32_ty);
+    let xbits = make_vreg(mut_view(*b), u32_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_BIT_AND, xbits, prot, xmask);
+    let c0u = emit_const(mut_view(*b), 0u64, u32_ty);
+    let has_x = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_ICMP_NE, has_x, xbits, c0u);
+    let ok = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_BIT_AND, ok, is_commit, has_x);
+    ok
+}
+
+// T504: makes the placed address `a` (a `usize` vreg) of an `@addr(A) fn` executable: maps one RWX page at `A` and writes the
+// 12-byte trampoline `mov rax, <real entry>; jmp rax` there, so a function pointer equal to `A` can be called and `fn_addr(f) == A`.
+fn lb_fn_install_trampoline(b: mut_view<LirBuilder>, real_v: u32, a: u32) {
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let u32_ty: u32 = unsafe { (*b.interner).t_u32.v };
+    let u64_ty: u32 = unsafe { (*b.interner).t_u64.v };
+    let bool_ty: u32 = unsafe { (*b.interner).t_bool.v };
+
+    // T504a: memory that is committed but cannot hold code (the image's own `.text`/`.rdata`, a plain RW page) is left alone:
+    // patching it would corrupt the program, so a function placed there is only reachable through the redirect of
+    // `lb_redirect_placed_callee`. Free/reserved memory and committed executable-writable pages get the trampoline.
+    if b.fixed_mbi_slot == LIR_VREG_NONE {
+        let mbi_ty = unsafe { intern_array_ty(mut_view(*b.interner), TypeId { v: u64_ty }, 6u64) };
+        b.fixed_mbi_slot = add_lir_slot(mut_view(*b), mbi_ty.v);
+    }
+    let mbi = emit_stack_addr(mut_view(*b), b.fixed_mbi_slot);
+    let c48q = emit_const(mut_view(*b), 48u64, usize_ty);
+    let _q = lb_call_kernel32(mut_view(*b), "VirtualQuery", a, mbi, c48q, 0u32, 3);
+    let mbi2 = emit_stack_addr(mut_view(*b), b.fixed_mbi_slot);
+    let off32 = emit_const(mut_view(*b), 32u64, usize_ty);
+    let state_addr = emit_offset(mut_view(*b), mbi2, off32);
+    let state = emit_load(mut_view(*b), state_addr, u32_ty);
+    let off36 = emit_const(mut_view(*b), 36u64, usize_ty);
+    let prot_addr = emit_offset(mut_view(*b), mbi2, off36);
+    let prot = emit_load(mut_view(*b), prot_addr, u32_ty);
+    let c_commit = emit_const(mut_view(*b), 0x1000u64, u32_ty);
+    let is_commit = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_ICMP_EQ, is_commit, state, c_commit);
+    let xmask = emit_const(mut_view(*b), 0xC0u64, u32_ty);
+    let xbits = make_vreg(mut_view(*b), u32_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_BIT_AND, xbits, prot, xmask);
+    let c0u = emit_const(mut_view(*b), 0u64, u32_ty);
+    let has_x = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_ICMP_NE, has_x, xbits, c0u);
+    let chk_bb = add_lir_bb(mut_view(*b));
+    let inst_bb = add_lir_bb(mut_view(*b));
+    let join_bb = add_lir_bb(mut_view(*b));
+    finish_switch1_bb(mut_view(*b), b.cur_bb, is_commit, 1u64, chk_bb as u32, inst_bb as u32);
+    b.cur_bb = chk_bb;
+    b.cur_inst_count = 0;
+    finish_switch1_bb(mut_view(*b), b.cur_bb, has_x, 1u64, inst_bb as u32, join_bb as u32);
+    b.cur_bb = inst_bb;
+    b.cur_inst_count = 0;
+
     lb_fixed_back(mut_view(*b), a, 4096u32, 0x40u64);
+    // F2 (T504a QA): backing can fail (an address in the free tail of the image's own 64 KiB allocation block: `VirtualQuery`
+    // says free, `VirtualAlloc` cannot take it). Store only when both ends of the 12 bytes are now committed executable-writable
+    // memory; otherwise the redirect of `lb_redirect_placed_callee` serves the calls.
+    let ok_lo = lb_query_code_ok(mut_view(*b), a);
+    let c11 = emit_const(mut_view(*b), 11u64, usize_ty);
+    let a_hi = emit_offset(mut_view(*b), a, c11);
+    let ok_hi = lb_query_code_ok(mut_view(*b), a_hi);
+    let ok_both = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_BIT_AND, ok_both, ok_lo, ok_hi);
+    let store_bb = add_lir_bb(mut_view(*b));
+    finish_switch1_bb(mut_view(*b), b.cur_bb, ok_both, 1u64, store_bb as u32, join_bb as u32);
+    b.cur_bb = store_bb;
+    b.cur_inst_count = 0;
     let zero = emit_const(mut_view(*b), 0u64, u64_ty);
     let r64 = make_vreg(mut_view(*b), u64_ty);
     emit_bin_inst(mut_view(*b), LIR_INST_ADD, r64, real_v, zero);
@@ -24724,6 +25057,64 @@ fn lb_fn_install_trampoline(b: mut_view<LirBuilder>, real_v: u32, placed: u64) {
     let c8 = emit_const(mut_view(*b), 8u64, usize_ty);
     let a8 = emit_offset(mut_view(*b), a, c8);
     emit_store(mut_view(*b), a8, w1);
+    finish_jmp_bb(mut_view(*b), b.cur_bb, join_bb as u32);
+    b.cur_bb = join_bb;
+    b.cur_inst_count = 0;
+}
+
+// T504a: the callee of an indirect call, with every placed address of the module redirected to the real entry. A function
+// placed inside memory that cannot host a trampoline (`fn_addr(foo) + off` lands in the image's code) is not executable at its
+// placed address, so a function pointer equal to that address is replaced by the function's real entry right before the call
+// (`callee == A_i ? real_i : callee`, the `A_i` evaluated like the value of the function, `lb_fn_value`). Only modules that
+// declare an `@addr(<non-literal>) fn` pay for it. Must run before the call's argument registers are set up.
+fn lb_redirect_placed_callee(b: mut_view<LirBuilder>, callee_v: u32) -> u32 {
+    if (b.interner as usize) == 0 || (unsafe { (*b.interner).fixed_unhosted }) {
+        return callee_v;
+    }
+    let c = lb_get_sym_cache(view(*b));
+    if (c as usize) == 0 || (unsafe { (*c).placed_count }) == 0 {
+        return callee_v;
+    }
+    let cnt = unsafe { (*c).placed_count };
+    let items = unsafe { (*c).placed_items };
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let bool_ty: u32 = unsafe { (*b.interner).t_bool.v };
+    let zero = emit_const(mut_view(*b), 0u64, usize_ty);
+    let res = make_vreg(mut_view(*b), usize_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_ADD, res, callee_v, zero);
+    let join_bb = add_lir_bb(mut_view(*b));
+    let mut i: usize = 0;
+    while i < cnt {
+        let it = unsafe { *(((items as usize) + lir_mul_usize(i, size_of<*mut HirItem>())) as *const *mut HirItem) };
+        let src: *mut HirItem = unsafe { (*it).addr_src };
+        let mut a: u32 = LIR_VREG_NONE;
+        if (unsafe { (*src).kind }) == HIR_ITEM_FN {
+            a = lb_call_addr_fn(mut_view(*b), src);
+        } else {
+            a = lb_eval_addr_expr(mut_view(*b), unsafe { (*src).expr }, 0u32);
+        }
+        if a != LIR_VREG_NONE {
+            let eq = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_EQ, eq, callee_v, a);
+            let hit_bb = add_lir_bb(mut_view(*b));
+            let next_bb = add_lir_bb(mut_view(*b));
+            finish_switch1_bb(mut_view(*b), b.cur_bb, eq, 1u64, hit_bb as u32, next_bb as u32);
+            b.cur_bb = hit_bb;
+            b.cur_inst_count = 0;
+            let fn_sym = get_fn_sym_name(view(*b), unsafe { (*it).symbol.v });
+            let real = make_vreg(mut_view(*b), usize_ty);
+            emit_fn_addr_inst(mut_view(*b), real, fn_sym.ptr, fn_sym.len);
+            emit_bin_inst(mut_view(*b), LIR_INST_ADD, res, real, zero);
+            finish_jmp_bb(mut_view(*b), b.cur_bb, join_bb as u32);
+            b.cur_bb = next_bb;
+            b.cur_inst_count = 0;
+        }
+        i = i + 1;
+    }
+    finish_jmp_bb(mut_view(*b), b.cur_bb, join_bb as u32);
+    b.cur_bb = join_bb;
+    b.cur_inst_count = 0;
+    res
 }
 
 fn lower_operand(b: mut_view<LirBuilder>, op: view<MirOperand>) -> u32 {
@@ -24746,17 +25137,13 @@ fn lower_operand(b: mut_view<LirBuilder>, op: view<MirOperand>) -> u32 {
             let ctk = unsafe { (*ct).kind };
             if ctk == TY_FN || ctk == TY_CLOSURE {
                 let sym_v = const_sym_v(op);
+                if ctk == TY_FN {
+                    // T504/T504a: `@addr(E) fn f`: the value of `f` is `A = E` (a trampoline to the real entry is installed there).
+                    return lb_fn_value(mut_view(*b), sym_v, op.constant.ty.v, 0u32);
+                }
                 let fn_sym = get_fn_sym_name(view(*b), sym_v);
                 let dest = make_vreg(mut_view(*b), op.constant.ty.v);
                 emit_fn_addr_inst(mut_view(*b), dest, fn_sym.ptr, fn_sym.len);
-                if ctk == TY_FN {
-                    let placed = lb_fn_placed_addr(view(*b), sym_v);
-                    if placed != 0u64 {
-                        // T504: `@addr(A) fn f`: the value of `f` is `A` (a trampoline to the real entry is installed there).
-                        lb_fn_install_trampoline(mut_view(*b), dest, placed);
-                        return emit_const(mut_view(*b), placed, op.constant.ty.v);
-                    }
-                }
                 return dest;
             }
         }
@@ -27503,6 +27890,7 @@ fn lower_call_terminator(b: mut_view<LirBuilder>, mbb: *const MirBb, mir_bb_idx:
         callee_vreg = emit_load(mut_view(*b), closure_base, usize_ty);
     } else {
         callee_vreg = lower_operand(mut_view(*b), func_op);
+        callee_vreg = lb_redirect_placed_callee(mut_view(*b), callee_vreg);
     }
 
     let mut dst_ty_v: u32 = 0u32;

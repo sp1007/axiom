@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T548]
 priority: 30
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/selfhost/stage1/stage1_oracle.py]
 locks: [tools/axtest.py]
 spec: [spec/SPEC-20-selfhost.md, spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md]
 covers: [REQ-TST-089]
+started: 2026-12-03 09:47:27
+agent: T548a-impl
 ---
 # T548a — stage-1 oracle inner timeout follows `--timeout-scale`
 
@@ -49,3 +51,4 @@ call.
 
 ## Log
 - 2026-12-03 created by architect (T311 gate review, follow-up b)
+- 2026-12-03 09:47:27 started (attempt 1) T548a-impl
