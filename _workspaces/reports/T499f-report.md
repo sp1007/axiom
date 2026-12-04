@@ -31,3 +31,10 @@ During local dry-run verification in `build-snap-T499f/`, two issues were identi
 
 ## Status
 STATUS: COMPLETE round=0
+
+
+## Hosted CI Run Log
+- **First hosted CI run (2026-12-04, `windows-latest`, `T499f` acceptance)**:
+  - `ci_hosted.py` duration: `24.6 min` (`axtest` `TOTAL 6667 PASS 6552 FAIL 1 SKIP 114 XFAIL 0`, `archcheck` `1.2 s`, `252 files, 0 violations`).
+  - Single failure: `CRASH conformance/p11/e11_5_executors/fiber_switch_conformance.ax [native-O1]: axiom0 build died with status 3221225477 (0xC0000005)`.
+  - Follow-up fix task filed: **`T549a`** (`_workspaces/tasks/todo/T549a-fix-ci-fiber-switch-conformance-o1-crash.md`, priority 15).
