@@ -1,5 +1,7 @@
 # Axiom
 
+[![CI](https://github.com/sp1007/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sp1007/axiom/actions/workflows/ci.yml)
+
 **Axiom** is a self-hosted systems programming language and ahead-of-time native compiler engineered from first principles with zero external runtime, assembler, or linker dependencies.
 
 Originally bootstrapped from a minimal C11 seed (`bootstrap/axiom0/`, frozen after reaching the Phase 10 self-hosting fixed point), the compiler (`compiler/`, ~280k LOC of Axiom) and standard library (`std/`, ~29k LOC of Axiom) are written in Axiom itself and compile directly to native Windows x64 PE32+ executables (`.exe`), dynamic libraries (`.dll`), import/static libraries (`.lib`), relocatable COFF objects (`.obj`), and `.axlib`/`.axmod` module artifacts without invoking an external C compiler, assembler, or system linker.
@@ -175,6 +177,31 @@ Key testing invariants:
 - **Content-Addressed Test Cache (`tools/axtest_cache.py`)**: Caches deterministic test outcomes keyed by `sha256(compiler)` and exact transitive source/fixture dependencies (`--no-cache` forces a cold run; `--gate` re-verifies a deterministic random sample fresh).
 - **Binary Fixtures Policy**: Compiled artifacts (`*.exe`, `*.obj`, `*.dll`, `*.lib`, `*.pdb`) are git-ignored everywhere except under `tests/**/fixtures/` (marked `binary` in `.gitattributes`). All source, spec, and test files enforce LF (`\n`) line endings.
 - **Full CI Script**: `powershell -File tools/ci.ps1` (Windows) or `bash tools/ci.sh` (POSIX).
+
+---
+
+## Continuous integration
+
+The badge above is the [`CI` workflow](.github/workflows/ci.yml) (push to `main`, pull requests, manual dispatch) on one
+`windows-latest` job. It runs, in this order, and fails on the first problem:
+
+1. **Bootstrap with the fixed-point check**: `python tools/build_axiomc.py --out build-ci/build --stage 3 --force` builds
+   `axiom0` (C11, clang from an MSYS2 UCRT64 install), then Stage-1, Stage-2 and Stage-3 with `axiom0` -> `axiomc1` ->
+   `axiomc2` -> `axiomc3`. The job fails unless `tools/bootstrap.py` prints `FIXED-POINT (...) OK`, i.e. the Stage-2 and
+   Stage-3 compilers are byte-identical.
+2. **A fixed test subset**: `python tools/ci_hosted.py --compiler build-ci/build/axiomc.exe` runs the ids selected by
+   [`tests/ci-hosted.list`](tests/ci-hosted.list) with `tools/axtest.py -j 2 --timeout-scale 3 --no-cache` (about 3,000
+   test ids: every `always:` id of `tests/smoke.list`, the smoke draw with `--seed 0`, and whole groups such as
+   `run/basic`, `run/str`, `ui`, `diff`, `mir`, `lex`, `lir`, `mc`, `opt`, `std/core` and the rest of the cheap groups),
+   followed by `python tools/archcheck.py`. `python tools/ci_hosted.py --check` validates the list; `--dry-run` prints the
+   ids. The subset leaves out `perf/**`, every id of `_workspaces/baseline-failures.txt`, the heavy `selfhost/**` bundles,
+   the ids measured above 120 s, and tests that need GNU `ld`/`gcc`/`objdump`, WSL or QEMU.
+3. Logs, the stage hashes and the selected ids are uploaded as the `ci-logs-windows-x64` artifact.
+
+The **full suite** (about 7,800 test entries including the selfhost bundles, many minutes each) does **not** run on a
+hosted runner; it runs locally as the maintainers' periodic Tier-1 (non-selfhost sweep) and Tier-2 (phase-gate, `--no-cache`) full runs. Tags `v*` run the
+[`Release` workflow](.github/workflows/release.yml), which repeats the bootstrap and attaches
+`axiom-<tag>-windows-x64.zip` (`axiomc.exe`, `std/`, `LICENSE`, `NOTICE`, `README.md`) to the GitHub release.
 
 ---
 

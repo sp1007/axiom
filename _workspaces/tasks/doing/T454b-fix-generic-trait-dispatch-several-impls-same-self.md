@@ -8,12 +8,13 @@ model: opus
 gate_model: opus
 depends: [T454, T454a]
 priority: 150
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/std/num/trait_dispatch_xfail.ax, tests/std/num/into_xfail.test, tests/std/num/prog/into_xfail.ax]
 locks: [compiler/traits/solver.ax, compiler/traits/mono.ax, compiler/types/typeck.ax, tests/std/num/gen_tests.py, std/core/convert.ax, compiler/types/check]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-40-integers.md, spec/decisions/ADR-0046-t423-fiber-followups-and-tracked-xfail.md]
 covers: [REQ-SIMD-241, REQ-SIMD-242]
+started: 2026-12-04 02:14:55
 ---
 # T454b — generic-trait dispatch with several impls for one Self
 
@@ -49,3 +50,4 @@ done (ADR-0046 D1 violation found at the P11 gate T311); this task owns them and
 
 ## Log
 - 2026-12-03 created by architect (T311 gate review; xfail naming a done task, ADR-0046 D1)
+- 2026-12-04 02:14:55 started (attempt 1) 
