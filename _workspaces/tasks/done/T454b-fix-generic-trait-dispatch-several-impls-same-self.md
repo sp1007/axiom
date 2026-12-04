@@ -8,13 +8,14 @@ model: opus
 gate_model: opus
 depends: [T454, T454a]
 priority: 150
-status: doing
+status: done
 attempts: 1
 paths: [tests/std/num/trait_dispatch_xfail.ax, tests/std/num/trait_dispatch_generic.ax, tests/std/num/trait_dispatch_ambiguous.ax, tests/std/num/into_xfail.test, tests/std/num/prog/into_xfail.ax]
 locks: [compiler/traits/solver.ax, compiler/traits/mono.ax, compiler/types/typeck.ax, compiler/mir/builder.ax, tests/std/num/gen_tests.py, tests/std/num/gen_num.py, std/core/convert.ax, compiler/types/check]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-40-integers.md, spec/decisions/ADR-0046-t423-fiber-followups-and-tracked-xfail.md]
 covers: [REQ-SIMD-241, REQ-SIMD-242]
 started: 2026-12-04 02:14:55
+finished: 2026-12-04 18:23:24
 ---
 # T454b — generic-trait dispatch with several impls for one Self
 
@@ -52,3 +53,4 @@ done (ADR-0046 D1 violation found at the P11 gate T311); this task owns them and
 - 2026-12-03 created by architect (T311 gate review; xfail naming a done task, ADR-0046 D1)
 - 2026-12-04 02:14:55 started (attempt 1) 
 - 2026-12-04 locks/paths widened by coordinator to include `compiler/mir/builder.ax` (trait-call resolution), `tests/std/num/gen_num.py` (generator for `std/core/convert.ax`), and `tests/std/num/trait_dispatch_{generic,ambiguous}.ax`
+- 2026-12-04 18:23:24 accepted by QA -> done

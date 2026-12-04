@@ -602,28 +602,19 @@ CONVERT_HEAD = """module std.core.convert
 """ + BANNER + """//
 // Integer conversions (SPEC-40 AXS-INT-042/043).
 //
-// Surface (all 12 integer types; `bool` is a source of `from`):
+// Surface (all 12 integer types; `bool` is a source of `from` and `into`):
 //   Dst.from(x)       lossless widening, checked by the compiler: x must be of a type whose every value fits in Dst
 //   Dst.try_from(x)   range-checked conversion from any integer type, Result<Dst, TryFromIntError>
+//   x.into()          lossless widening via `impl Into<Dst> for Src` (destination chosen by expected type / turbofish)
+//   x.try_into()      range-checked conversion via `impl TryInto<Dst> for Src` (Result<Dst, TryFromIntError>)
 //
 // Design notes (for the architect)
-//   1. `From<T>`/`TryFrom<T>` are generic traits with one impl per source type for the same destination.  The
-//      compiler cannot select between several impls of one generic trait for the same Self
-//      (`AX_TRAIT_AMBIGUOUS_METHOD`; through a generic bound it silently picks the first impl; see
-//      tests/std/num/trait_dispatch_xfail.ax).  Until that works, `from` and `try_from` are inherent generic
-//      methods of each integer type whose parameter is bounded by small non-generic helper traits:
-//        LosslessToD  "values of Self convert to D without loss"   (one trait per destination D)
-//        IntValue     sign and magnitude of any integer value      (read side of try_from)
-//      The call syntax of SPEC-40 (`u16.try_from(x)`, `i128.from(x)`) is unchanged and `u32.from(5i64)` is a
-//      compile-time error (AX_TRAIT_UNSATISFIED_BOUND), as the spec requires.
-//   2. `x.into()` and `x.try_into()` choose the destination from the expected type.  That needs either the
-//      generic-trait dispatch above or a static trait method called through a type parameter (`D.f(x)`), which
-//      the compiler resolves to the first impl whatever D is (tests/std/num/static_dispatch_xfail.ax).  Neither
-//      works yet, so the integer `into`/`try_into` are NOT provided; tests/std/num/into_xfail.test is the
-//      executable form of that gap and starts passing (XPASS) when the compiler is fixed.
-//   3. The generic traits From/Into/TryFrom/TryInto below are the extension point for non-integer types (a user
-//      impl of From<Celsius> for f32, say); they have no integer impls yet.
-//   4. i128 and u128 sources work only because trait impl selection knows those two types
+//   1. `x.into()` and `x.try_into()` are provided as concrete `impl Into<Dst> for Src` and `impl TryInto<Dst> for Src`
+//      blocks (T454b: multi-impl generic-trait dispatch selects the impl by the trait's generic arguments).
+//   2. `Dst.from(x)` and `Dst.try_from(x)` remain inherent generic methods bounded by `LosslessToD` / `IntValue` so
+//      converting them to `impl From<S> for D` / `impl TryFrom<S> for D` plus blanket `Into`/`TryInto` can land as a
+//      clean follow-up without disturbing existing inherent call sites.
+//   3. i128 and u128 sources work because trait impl selection knows those two types
 //      (prim_kind_matches_name in compiler/traits/solver.ax, fixed by T454).  tests/std/num/convert128.test and
 //      int128_generic_dispatch.ax guard it.
 
@@ -774,6 +765,33 @@ def gen_convert() -> str:
             "        Result.Ok(magnitude as %s)\n"
             "    }\n"
             "}\n\n" % (name, name.upper(), name, name, name, check, name, name))
+
+    # T454b (SPEC-40 AXS-INT-042/043): integer Into<Dst> and TryInto<Dst> impls.
+    for src in sources:
+        for dst in TYPE_NAMES:
+            if src == "bool":
+                body = "if self { 1%s } else { 0%s }" % (dst, dst)
+            elif lossless(src, dst):
+                body = "self as %s" % dst
+            else:
+                continue
+            out.append(
+                "impl Into<%s> for %s {\n"
+                "    fn into(self: %s) -> %s {\n"
+                "        %s\n"
+                "    }\n"
+                "}\n\n" % (dst, src, src, dst, body))
+
+    for src in TYPE_NAMES:
+        for dst in TYPE_NAMES:
+            out.append(
+                "impl TryInto<%s> for %s {\n"
+                "    type Error = TryFromIntError;\n"
+                "    fn try_into(self: %s) -> Result<%s, TryFromIntError> {\n"
+                "        %s.try_from(self)\n"
+                "    }\n"
+                "}\n\n" % (dst, src, src, dst, dst))
+
     return "".join(out).rstrip("\n") + "\n"
 
 

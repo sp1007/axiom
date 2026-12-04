@@ -1566,6 +1566,199 @@ pub fn find_method(
     )
 }
 
+// T454b (SPEC-03 trait selection): `impl Conv<u8> for S` and `impl Conv<u16> for S` are two impls of ONE generic
+// trait for the same Self.  A method call on `S` that reaches both is not ambiguous by itself: the trait's generic
+// arguments (fixed later by the argument and expected types) select the impl.  Returns that trait when every impl
+// that provides `method_name` for `base_ty` (at least two of them) is an impl of the same generic trait; null
+// otherwise (an inherent method among them, impls of different traits, or a non-generic trait stay ambiguous).
+pub fn find_generic_trait_of_method_impls(
+    hir: view<HirFile>,
+    thir: view<Thir>,
+    base_ty: TypeId,
+    method_name: view<StrView>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>
+) -> *mut HirItem {
+    let base_v = base_ty.v;
+    if base_v == 0u32 {
+        return 0 as *mut HirItem;
+    }
+    let mut the_trait: *mut HirItem = 0 as *mut HirItem;
+    let mut count: usize = 0;
+    let mut it: *mut HirItem = hir.items;
+    while ((it as usize) != 0) {
+        if unsafe { (*it).kind } == HIR_ITEM_IMPL && !unsafe { (*it).is_negative } {
+            if receiver_matches_impl_self(thir, str_in, it, (TypeId { v: base_v })) {
+                let m = find_method_in_impl(hir, it, method_name, str_in, db);
+                if (m as usize) != 0 {
+                    let tp = unsafe { (*it).trait_path };
+                    if (tp as usize) == 0 {
+                        return 0 as *mut HirItem;
+                    }
+                    let tr = find_trait_by_type_path(hir, tp, str_in, db);
+                    if (tr as usize) == 0 {
+                        return 0 as *mut HirItem;
+                    }
+                    if (the_trait as usize) == 0 {
+                        the_trait = tr;
+                    } else if (the_trait as usize) != (tr as usize) {
+                        return 0 as *mut HirItem;
+                    }
+                    count = count + 1;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    if count < 2 || solver_item_generic_count(the_trait) == 0u32 {
+        return 0 as *mut HirItem;
+    }
+    the_trait
+}
+
+// T454b: the declared member fn `method_name` of trait `tr` (not an impl's), or null.
+pub fn find_trait_member_fn(
+    tr: *const HirItem,
+    method_name: view<StrView>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>
+) -> *mut HirItem {
+    if (tr as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let mut m: *mut HirItem = unsafe { (*tr).members };
+    while ((m as usize) != 0) {
+        if unsafe { (*m).kind } == HIR_ITEM_FN {
+            let m_name = hir_item_name_sv(m, str_in, db);
+            if sv_eq(view(m_name), method_name) {
+                return m;
+            }
+        }
+        m = unsafe { (*m).next };
+    }
+    0 as *mut HirItem
+}
+
+fn sig_kind_is_int(k: u8) -> bool {
+    (k >= TY_I8 && k <= TY_USIZE) || k == TY_I128 || k == TY_U128
+}
+
+// T454b: could a value of type `a` be passed where `b` is expected, as far as choosing between impls of one generic
+// trait goes?  Identical types are; an unknown (0), generic, error or inference-variable type is compatible with
+// anything (an integer-literal variable only with an integer type); views, pointers, ADTs and tuples are compared
+// structurally.  Never unifies anything: it only filters candidates.
+pub fn trait_sig_ty_compatible(ti: view<TypeInterner>, a: TypeId, b: TypeId, depth: usize) -> bool {
+    if a.v == b.v || a.v == 0u32 || b.v == 0u32 || depth > 16 {
+        return true;
+    }
+    let at = type_get(ti, a);
+    let bt = type_get(ti, b);
+    if (at as usize) == 0 || (bt as usize) == 0 {
+        return true;
+    }
+    let ak = unsafe { (*at).kind };
+    let bk = unsafe { (*bt).kind };
+    if ak == TY_PARAM || bk == TY_PARAM || ak == TY_VAR || bk == TY_VAR || ak == TY_ERROR || bk == TY_ERROR {
+        return true;
+    }
+    if ak == TY_INT_VAR || bk == TY_INT_VAR {
+        let other = if ak == TY_INT_VAR { bk } else { ak };
+        return other == TY_INT_VAR || sig_kind_is_int(other);
+    }
+    if ak != bk {
+        return false;
+    }
+    if ak == TY_VIEW || ak == TY_MUT_VIEW || ak == TY_PTR {
+        return trait_sig_ty_compatible(ti, TypeId { v: unsafe { (*at).pointee.v } }, TypeId { v: unsafe { (*bt).pointee.v } }, depth + 1);
+    }
+    if ak == TY_SLICE {
+        return trait_sig_ty_compatible(ti, TypeId { v: unsafe { (*at).elem.v } }, TypeId { v: unsafe { (*bt).elem.v } }, depth + 1);
+    }
+    if ak == TY_ARRAY {
+        if (unsafe { (*at).array_len }) != (unsafe { (*bt).array_len }) {
+            return false;
+        }
+        return trait_sig_ty_compatible(ti, TypeId { v: unsafe { (*at).elem.v } }, TypeId { v: unsafe { (*bt).elem.v } }, depth + 1);
+    }
+    if ak == TY_STRUCT || ak == TY_ENUM {
+        if (unsafe { (*at).def as usize }) != (unsafe { (*bt).def as usize }) {
+            return false;
+        }
+        let n = unsafe { (*at).arg_count };
+        if n != (unsafe { (*bt).arg_count }) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            let x = TypeId { v: unsafe { (*typeid_at((*at).args, i)).v } };
+            let y = TypeId { v: unsafe { (*typeid_at((*bt).args, i)).v } };
+            if !trait_sig_ty_compatible(ti, x, y, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if ak == TY_TUPLE {
+        let n = unsafe { (*at).field_count };
+        if n != (unsafe { (*bt).field_count }) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            let x = TypeId { v: unsafe { (*typeid_at((*at).fields, i)).v } };
+            let y = TypeId { v: unsafe { (*typeid_at((*bt).fields, i)).v } };
+            if !trait_sig_ty_compatible(ti, x, y, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if sig_kind_is_int(ak) || ak == TY_BOOL || ak == TY_CHAR || ak == TY_UNIT || ak == TY_STR || ak == TY_NEVER {
+        return true;
+    }
+    false
+}
+
+// T454b: is parameter `idx` of the (non-generic) impl member `m` compatible with an argument of type `arg_ty`?
+// Monomorphization uses it to bind a call of a generic trait's member to the impl whose trait arguments match the
+// call (`Conv<u8>` vs `Conv<u16>` for the same Self) instead of the first impl of the trait.
+pub fn impl_member_param_compatible(thir: view<Thir>, m: *const HirItem, idx: usize, arg_ty: TypeId) -> bool {
+    if (m as usize) == 0 {
+        return true;
+    }
+    let fty = thir_get_item_type(thir, m);
+    if (fty as usize) == 0 {
+        return true;
+    }
+    let ft = type_get(view(thir.interner), TypeId { v: unsafe { (*fty).v } });
+    if (ft as usize) == 0 || unsafe { (*ft).kind } != TY_FN {
+        return true;
+    }
+    if idx >= (unsafe { (*ft).param_count }) {
+        return false;
+    }
+    let p = TypeId { v: unsafe { (*typeid_at((*ft).param_types, idx)).v } };
+    trait_sig_ty_compatible(view(thir.interner), p, arg_ty, 0)
+}
+
+// T454b: is the result type of the impl member `m` compatible with `ret_ty` (0 = unknown)?
+pub fn impl_member_ret_compatible(thir: view<Thir>, m: *const HirItem, ret_ty: TypeId) -> bool {
+    if (m as usize) == 0 || ret_ty.v == 0u32 {
+        return true;
+    }
+    let fty = thir_get_item_type(thir, m);
+    if (fty as usize) == 0 {
+        return true;
+    }
+    let ft = type_get(view(thir.interner), TypeId { v: unsafe { (*fty).v } });
+    if (ft as usize) == 0 || unsafe { (*ft).kind } != TY_FN {
+        return true;
+    }
+    trait_sig_ty_compatible(view(thir.interner), TypeId { v: unsafe { (*ft).ret_type.v } }, ret_ty, 0)
+}
+
 pub fn resolve_assoc_type_in_impl(
     hir: view<HirFile>,
     impl_it: *const HirItem,

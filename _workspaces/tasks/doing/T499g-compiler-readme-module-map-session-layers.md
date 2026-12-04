@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 146
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/README.md]
 locks: [README.md, .gitignore, compiler/lexer/mod.ax, compiler/parser/mod.ax, compiler/typeck/mod.ax, compiler/resolve_hir/mod.ax, compiler/typeck_traits/mod.ax, compiler/kernel_source_diag/mod.ax, compiler/own_mir_verify/mod.ax, compiler/interp_opt/mod.ax, compiler/obj_link_driver/mod.ax]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
+started: 2026-12-04 11:09:10
+agent: axiom-stdlib
 ---
 # T499g — Module map and session-layer naming rule (ADR-0054 D4, D2)
 
@@ -49,3 +51,4 @@ thin session/driver layer, in what order the pipeline runs them, and how to look
 Renaming modules (rejected in ADR-0054 D4). Examples section (T499o). CI badge (T499f).
 
 ## Log
+- 2026-12-04 11:09:10 started (attempt 1) axiom-stdlib
