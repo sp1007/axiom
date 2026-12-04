@@ -2,14 +2,19 @@ Xem CLAUDE.md
 
 ## Quy tắc chọn model khi chạy trong Antigravity
 
-1. **Carbon (`Gemini 4 Carbon (High)` / `gemini-4-carbon-high`):** Dùng để chốt đặc tả ngữ pháp (Grammar/EBNF), thiết kế cấu trúc cây cú pháp (AST), hệ thống kiểu (Type System) và bộ sinh mã (Code Generator / LLVM IR / native backend), cũng như thiết kế kiến trúc tổng thể.
-2. **Neon (`Gemini 4 Neon (Medium)` / `gemini-4-neon-medium`):** Chuyển sang để triển khai chi tiết từng module nhỏ, viết các ca kiểm thử biên (edge cases / QA adversarial tests) và tối ưu tốc độ phản hồi khi debug từng lỗi nhỏ.
+Do các model Gemini 4 dùng chung bể quota trong khi dự án đã có đặc tả (`SPEC-*`/`ADR-*`), oracle và bộ kiểm định tự động chặt chẽ, áp dụng phân tầng 3 mức để tối ưu chất lượng/quota:
 
-### Cách áp dụng trong công cụ Antigravity
+1. **Hydrogen (`Gemini 4 Hydrogen (Medium/High)` / `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`):** Dùng cho coordinator, `fullrun` sweeps, QA rebase/re-gate, script harness Python (`bundles.py`, `selftest.py`), bộ test conformance/UI, triển khai các task `model: sonnet` (stdlib, sửa lỗi nhỏ/cục bộ) và QA cho các task nhẹ.
+2. **Neon (`Gemini 4 Neon (Medium/High)` / `gemini-4-neon-medium`, `gemini-4-neon-high`):** Dùng làm model chính cho triển khai các task compiler lõi (`model: opus`: parser, resolve, typeck, MIR, verifier, optimizer, LIR, x64 codegen, async lowering) và QA vòng 0 (adversarial audit/test) cho các task compiler lõi phức tạp.
+3. **Carbon (`Gemini 4 Carbon (High)` / `gemini-4-carbon-high`):** Chỉ dùng khi cần nâng bậc (escalate): chốt đặc tả ngữ pháp/kiến trúc mới (`ADR`), `architect` triage lỗi hóc búa chưa rõ nguyên nhân gốc, hoặc task compiler lõi đã bị `QA FAIL` vòng 1 trên Neon.
+
+### Cách áp dụng & xoay vòng quota trong Antigravity
 - Khi khởi tạo hoặc đổi model cho worker qua `swarm` (`action: "add"` hoặc `action: "model"`), truyền trực tiếp mã model:
-  - Đặc tả ngữ pháp / AST / Type System / Code Generator: `model: "gemini-4-carbon-high"`
-  - Triển khai chi tiết module nhỏ / Kiểm thử biên (edge cases) / Debug lỗi nhỏ: `model: "gemini-4-neon-medium"`
-- Khi gọi `invoke_subagent` (`Model: "inherit"`), subagent kế thừa model đang chọn của phiên điều phối tại thời điểm khởi tạo; nếu cần ghim riêng `gemini-4-carbon-high` hoặc `gemini-4-neon-medium` cho từng vai trò độc lập thì dùng `swarm` hoặc chuyển model bằng `swarm(action="model", ...)`.
+  - Coordinator / `fullrun` / QA rebase / harness / conformance / task nhỏ (`model: sonnet`) / QA task nhẹ: `model: "gemini-4-hydrogen-medium"` (hoặc `"gemini-4-hydrogen-high"` khi cần kỹ hơn)
+  - Compiler lõi (`model: opus`: Frontend/Typeck/MIR/Backend) & QA vòng 0 cho compiler lõi: `model: "gemini-4-neon-medium"` (hoặc `"gemini-4-neon-high"`)
+  - Escalate kiến trúc / ADR / triage khó / fix sau `QA FAIL`: `model: "gemini-4-carbon-high"`
+- **Xoay vòng quota hai chiều (Gemini 4 ⇄ Claude Opus 5.5):** Khi Gemini 4 hết quota (429 / ≤5%), tự động chuyển coordinator và worker đang chờ sang `claude-opus-5-5-medium` bằng `swarm(action="model", ...)` (giữ nguyên hội thoại, không `kill` rồi `add`, không tính thêm lượt thử). Ngược lại khi Opus hết quota thì tự chuyển lại `gemini-4-hydrogen-medium` / `gemini-4-neon-medium`.
+- Khi gọi `invoke_subagent` (`Model: "inherit"`), subagent kế thừa model đang chọn của phiên điều phối tại thời điểm khởi tạo; nếu cần ghim riêng model cho từng vai trò độc lập thì dùng `swarm` hoặc chuyển model bằng `swarm(action="model", ...)`.
 
 ## Quy tắc đặt tên subagent / swarm worker theo Task đang chạy
 
