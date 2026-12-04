@@ -32,6 +32,8 @@ pub fn main() -> i32 {
 
 ## Project Status & Roadmap
 
+**Project status — what works today:** The self-hosted `axiomc` compiler runs on Windows x64, compiling Axiom programs (and itself, reaching a byte-identical Stage-2/Stage-3 fixed point) directly to native PE32+ `.exe`, `.dll`, `.lib`, and COFF `.obj` artifacts as well as executing via the deterministic MIR interpreter (`run --interp`). Phases **P0–P10** (kernel through self-hosting), **P15** (Optimizer 2.0 + linear-scan regalloc), **P18** (query engine, incremental/parallel compilation, `.axlib`/`.axmod`, Windows library kinds), and **P19** (formatter, docgen, LSP, refactor, semantic query, test runner) are completed. **Not yet there:** Linux ELF, macOS Mach-O, Wasm, ARM64, and RISC-V targets (`P16`), DWARF/PDB debug info (`P17`), cross-language C/Rust benchmark targets (`E15.7`), and full standard-library networking/ecosystem packages (`P20–P22`) are still in progress or planned.
+
 Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisions/ADR-*`), requirement traceability (`spec/requirements/`), and the binding phase graph live in [`spec/ROADMAP.md`](spec/ROADMAP.md).
 
 | Phase | Milestone | Status |
@@ -51,7 +53,7 @@ Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisi
 
 | Directory | Contents |
 |-----------|----------|
-| `compiler/` | Self-hosted `axiomc` compiler written in Axiom (175 modules across `kernel/`, `source/`, `diag/`, `lex/`, `syntax/`, `resolve/`, `hir/`, `types/`, `traits/`, `own/`, `mir/`, `verify/`, `interp/`, `opt/`, `lir/`, `abi/`, `target/`, `backend/`, `obj/`, `link/`, `artifact/`, `query/`, `incremental/`, `parallel/`, `build/`, `pkg/`, `fmt/`, `docgen/`, `lsp/`, `refactor/`, `ai_query/`, `test_runner/`, `driver/`) |
+| `compiler/` | Self-hosted `axiomc` compiler written in Axiom — see [`compiler/README.md`](compiler/README.md) for the module map, pipeline order, and core vs session-layer rules |
 | `std/` | Axiom standard library written entirely in Axiom (`core/`, `alloc/`, `collections/`, `text/`, `bytes/`, `io/`, `fs/`, `path/`, `env/`, `process/`, `time/`, `thread/`, `sync/`, `future/`, `async/`, `sys/`, `pkg/`, `vcs/`, `sdk/`, ...) |
 | `bootstrap/axiom0/` | Frozen Stage-0 bootstrap compiler in C11 (`CMakeLists.txt`, `cmake/`, `src/<module>/`; ~37k LOC) |
 | `spec/` | Normative language & compiler specifications (`SPEC-*.md`), ADRs (`spec/decisions/`), `ROADMAP.md`, and requirement catalogs (`spec/requirements/`) |
@@ -80,6 +82,11 @@ Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisi
 ---
 
 ## Building from Source
+
+> **Light clone:** If you only want a lightweight working tree without fetching full historical file blobs upfront, use a blobless clone:
+> ```powershell
+> git clone --filter=blob:none https://github.com/sp1007/axiom.git
+> ```
 
 ### Prerequisites
 - **Python 3.10+** (standard library only; no `pip install` needed)
