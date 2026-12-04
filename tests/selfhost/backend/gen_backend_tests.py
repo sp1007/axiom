@@ -275,12 +275,9 @@ def run_inspect(axiom0, emit_kind, rel_path):
 
 def gen_unit_member(axiom0, merged_path):
     orig_name = "qa_backend_unit.ax"
-    fallback_path = os.path.join(HERE, orig_name)
     cached_blobs = None
     if not axiom0:
-        cached_blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "UNIT_DATA", "UNIT_OFFS", fallback_path=fallback_path
-        )
+        cached_blobs = bc.load_golden_blobs("backend", orig_name)
     blobs = []
     for idx, (rel_mir, do_mi_mc) in enumerate(UNIT_MIR_FILES):
         mir_bytes = read_bytes(os.path.join(ROOT, *rel_mir.split("/"))).replace(b"\r\n", b"\n")
@@ -329,12 +326,9 @@ def cached_by_name(cached_blobs, stride):
 
 def gen_lir_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only, merged_path):
     orig_name = "qa_backend_diff_lir_%s.ax" % suffix
-    fallback_path = os.path.join(HERE, orig_name)
     cached_blobs = None
     if not axiom0:
-        cached_blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "LIR_DATA", "LIR_OFFS", fallback_path=fallback_path
-        )
+        cached_blobs = bc.load_golden_blobs("backend", orig_name)
         cached = cached_by_name(cached_blobs, 3)
     blobs = []
     prelude_flags = []
@@ -379,12 +373,9 @@ def gen_lir_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only,
 
 def gen_mimc_diff_member(axiom0, suffix, label, ax_items, mir_files, native_only, merged_path):
     orig_name = "qa_backend_diff_mi_mc_%s.ax" % suffix
-    fallback_path = os.path.join(HERE, orig_name)
     cached_blobs = None
     if not axiom0:
-        cached_blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "MIMC_DATA", "MIMC_OFFS", fallback_path=fallback_path
-        )
+        cached_blobs = bc.load_golden_blobs("backend", orig_name)
         cached = cached_by_name(cached_blobs, 4)
     blobs = []
     prelude_flags = []

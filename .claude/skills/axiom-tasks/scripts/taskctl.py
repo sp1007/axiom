@@ -27,16 +27,16 @@ Optional keys: locks (shared files, honoured like paths), needs (requirement ids
 reqcov), timeout_min (hang limit for impl/fix, see overdue.py), unblocks, unblock_failures,
 superseded_by.
 
-Generated live-source bundles (owner decision 2026-11-17, T449b): the files written by
-tests/selfhost/**/gen_*.py and the allowlisted live-source std/conformance/perf generators in
-bundles.EXTRA_GENERATORS (list: tests/selfhost/generated-files.txt, plus every X with an X.in
-template) belong to the harness, not to tasks. An unlisted change to one of them in the main tree
-is ignored (never staged, never a REFUSED entry); `snapshot` regenerates them inside the snapshot
-and `accept` regenerates them on the current HEAD + the task's change set and stages them in the
-task's commit (see bundles.py). A listed generated file (legacy report, or a bundle whose axiom0
-goldens were refreshed on purpose) is copied into the snapshot as an input and regenerated over.
+Generated live-source bundles (owner decision 2026-11-17, T449b; ADR-0054 D2, T499n): the files
+written by tests/selfhost/**/gen_*.py and the allowlisted live-source std/conformance/perf
+generators in bundles.EXTRA_GENERATORS (list: tests/selfhost/generated-files.txt, plus every X
+with an X.in template) are git-ignored build products, never committed. An unlisted change to
+one of them in the main tree is ignored (never staged, never a REFUSED entry); `snapshot`
+regenerates them inside the snapshot, and `accept` never stages generated bundles (any manifest
+entry still tracked at HEAD and now git-ignored is removed index-only via
+`git update-index --force-remove` while keeping the file on disk).
 
-Commands (exit 0 ok, 1 refused/check failed, 2 usage or board error, 3 wait, 4 parked, 5 re-gate):
+Commands (exit 0 ok, 1 refused/check failed, 2 usage or board error, 3 wait, 4 parked):
     status [--json]            board summary; --json adds total/finished for the tick
     list [todo|doing|done|blocked|deferred|parked]
     next [--max N]             ready tasks: deps done, not blocked, paths/locks disjoint from doing,
@@ -49,15 +49,10 @@ Commands (exit 0 ok, 1 refused/check failed, 2 usage or board error, 3 wait, 4 p
                                the ONLY way to close a task: checks that the last VERDICT line of
                                <ID>-qa.md is PASS, checks the change set (see commit), moves the
                                task to done and commits code + reports + board in ONE commit; if
-                               the commit fails the task goes back to doing. Before that it
-                               refreshes build-snap-<ID> onto the current HEAD + the change set,
-                               regenerates every bundle there, runs every generator with --check
-                               and stages the bundles the commit changes. A changed bundle whose
-                               content is neither what the gate's snapshot tested (record
-                               _workspaces/locks/snap-<ID>.json) nor HEAD's — HEAD moved since the
-                               gate and the two change sets meet in that bundle, or the sources
-                               changed after the gate — is untested: exit 5 (REGATE, task stays in
-                               doing; re-gate in the refreshed snapshot, then accept again)
+                               the commit fails the task goes back to doing. Generated bundles are
+                               never staged (any manifest entry still tracked at HEAD and now
+                               git-ignored is staged as an index-only removal, keeping the file
+                               on disk).
     finish ID                  doing -> done without committing (manual repair only; prefer accept)
     commit ID [--include-unlisted|--allow-unlisted] [--all]
                                commit a done task (repair path used by reconcile): files listed in
@@ -87,7 +82,7 @@ Commands (exit 0 ok, 1 refused/check failed, 2 usage or board error, 3 wait, 4 p
                                exactly this task's change set (listed files + every changed file
                                under its paths, unlisted generated bundles excepted), then every
                                generator in write mode inside it (the snapshot's bundles match its
-                               sources) and records the base commit + bundle blob ids for accept.
+                               sources).
                                Exit 1 when a generator fails (the snapshot is still created). Run
                                again to refresh in place (build dirs inside are kept). QA gates
                                build and test only there, so another task's half-written files can
@@ -951,9 +946,10 @@ def cmd_commit(tasks, tid, flags):
     print_plan(files, problems, notes)
     if problems:
         die(f"{t['meta']['id']}: commit refused ({len(problems)} problem(s)); nothing staged", 1)
-    prestaged = []
+    prestaged = untrack_ignored_bundles()
     if "--all" not in flags and touches_bundle_inputs(files):
-        files, prestaged = bundles_for_commit(tasks, t, files, gate_check=False)
+        files, extra_pre = bundles_for_commit(tasks, t, files)
+        prestaged = sorted(set(prestaged) | set(extra_pre))
     r = do_commit(t, files, prestaged=prestaged)
     if r is False:
         die("git commit failed", 1)
@@ -977,9 +973,10 @@ def cmd_accept(tasks, tid, flags):
     print_plan(files, problems, notes)
     if problems:
         die(f"{i}: accept refused ({len(problems)} problem(s)); task left in doing, nothing staged", 1)
-    prestaged = []
+    prestaged = untrack_ignored_bundles()
     if touches_bundle_inputs(files):
-        files, prestaged = bundles_for_commit(tasks, t, files, gate_check=True)  # exit 5 = REGATE
+        files, extra_pre = bundles_for_commit(tasks, t, files)
+        prestaged = sorted(set(prestaged) | set(extra_pre))
     else:
         print("bundles: change set cannot affect a generated bundle (spec/board/harness/Markdown only)")
     t["meta"]["status"] = "done"
@@ -995,8 +992,6 @@ def cmd_accept(tasks, tid, flags):
         log(t, "accept rolled back: git commit failed")
         move(t, "doing")
         die(f"{i}: git commit failed; task moved back to doing (fix the cause, rerun accept)", 1)
-    if os.path.exists(snap_record_path(i)):
-        os.remove(snap_record_path(i))
     print("done:", os.path.relpath(t["path"], ROOT))
     cleanup_task_builds(i)
 
@@ -1048,9 +1043,10 @@ def cmd_reconcile(tasks, do_commit_flag):
             ok = False
             print(f"{i}: reconcile refused; fix the report and rerun")
             continue
-        prestaged = []
+        prestaged = untrack_ignored_bundles()
         if touches_bundle_inputs(files):
-            files, prestaged = bundles_for_commit(tasks, t, files, gate_check=False)
+            files, extra_pre = bundles_for_commit(tasks, t, files)
+            prestaged = sorted(set(prestaged) | set(extra_pre))
         r = do_commit(t, files, "\n(reconciled after an interrupted accept)", prestaged)
         if r is None:
             log(t, "reconciled: nothing to commit (already in history under another subject)")
@@ -1209,24 +1205,13 @@ def head_blob_ids(paths):
     return out
 
 
-def regen_snapshot(i, d, head, record=True, keep=()):
-    """Regenerate every bundle of the snapshot d. Returns the bundles.Result; on success (and `record`)
-    writes the gate record, on failure removes it."""
+def regen_snapshot(i, d, head, keep=()):
+    """Regenerate every bundle of the snapshot d. Returns the bundles.Result."""
     r = bundles.regen(d, keep=keep)
     print(r.summary("regenerated in " + os.path.basename(d)))
-    rec = snap_record_path(i)
     if not r.ok:
         print("BUNDLES FAILED (the snapshot's bundles are not current; a gate cannot pass):")
         print(r.failure_text())
-        if record and os.path.exists(rec):
-            os.remove(rec)
-        return r
-    if record:
-        os.makedirs(LOCKS, exist_ok=True)
-        with open(rec, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump({"task": i, "base": head, "time": now(),
-                       "blobs": blob_ids(d, r.outputs), "removed": list(r.removed)}, fh, indent=1)
-            fh.write("\n")
     return r
 
 
@@ -1236,8 +1221,6 @@ def cmd_snapshot(tasks, tid, d, remove):
     d = snap_dir(i, d)
     if remove:
         drop_worktree(d)
-        if os.path.exists(snap_record_path(i)):
-            os.remove(snap_record_path(i))
         print("removed", d)
         return
     head, refreshed, copied, deleted, notes, problems, snap_files = prepare_snapshot(tasks, t, d)
@@ -1253,99 +1236,60 @@ def cmd_snapshot(tasks, tid, d, remove):
         sys.exit(1)
 
 
-def bundles_for_commit(tasks, t, files, gate_check):
-    """Regenerate the bundles for t's commit on the current HEAD + t's change set (in build-snap-<ID>),
-    run every generator with --check there, and bring the bundles the commit changes into the main tree.
-    Returns (files, prestaged): the change set without generated files plus the regenerated bundles to
-    stage from the working tree, and the bundles staged straight into the index (their main-tree copy
-    is dirty and inside another running task's paths/locks, so it is left untouched).
-    gate_check: exit 5 (REGATE) when a changed bundle differs from what the gate's snapshot tested."""
+def untrack_ignored_bundles(dry_run=False):
+    """Stage index-only removals for every manifest entry still tracked in git and now matched by
+    .gitignore, keeping the working-tree file on disk (ADR-0054 D2, T499n)."""
+    if bundles is None:
+        return []
+    entries = set(bundles.manifest_entries_of(ROOT))
+    if not entries:
+        return []
+    ls = git_lit("ls-files", "-z", check=False)
+    tracked = sorted(p for p in ls.stdout.split("\0") if p and p in entries)
+    if not tracked:
+        return []
+    ign = git("check-ignore", "--no-index", "-z", "--stdin", stdin="\0".join(tracked) + "\0", check=False)
+    to_untrack = sorted(p for p in ign.stdout.split("\0") if p)
+    if to_untrack and not dry_run:
+        for k in range(0, len(to_untrack), 50):
+            git_lit("update-index", "--force-remove", "--", *to_untrack[k:k + 50])
+        print(f"bundles: staged {len(to_untrack)} index-only removal(s) for git-ignored generated bundles")
+    return to_untrack
+
+
+def bundles_for_commit(tasks, t, files):
+    """Verify bundle generation succeeds on current HEAD + t's change set (in build-snap-<ID>),
+    and filter generated bundle paths out of `files` (they are build products, never committed).
+    If the tracked manifest `tests/selfhost/generated-files.txt` changed (e.g. a generator added
+    or retired a bundle), copy it into ROOT and include it in the commit.
+    Returns (files, prestaged)."""
     i = t["meta"]["id"]
     d = snap_dir(i)
     head, _ref, _c, _d, _notes, _probs, listed = prepare_snapshot(tasks, t, d)
     keep_files = [f for f in listed if os.path.isfile(os.path.join(ROOT, f))]
-    r = regen_snapshot(i, d, head, record=False, keep=keep_files)
+    r = regen_snapshot(i, d, head, keep=keep_files)
     if not r.ok:
         die(f"{i}: bundle regeneration failed on HEAD {head[:7]} + the change set; task left in doing, "
             "nothing staged (fix the generator/sources, re-gate)", 1)
-    c = bundles.run(d, check=True)
-    print(c.summary("--check in " + os.path.basename(d)))
-    if not c.ok:
-        print(c.failure_text())
-        die(f"{i}: a generator's --check fails right after regeneration (non-deterministic generator?); "
-            "nothing staged", 1)
     gen = sorted(set(r.outputs))
     retired = sorted(set(r.removed) - set(gen))
     all_gen = sorted(set(gen) | set(retired))
-    new, old = blob_ids(d, gen), head_blob_ids(all_gen)
-    changed = [p for p in all_gen if new.get(p) != old.get(p)]
-    if gate_check and changed:
-        rec_path = snap_record_path(i)
-        try:
-            with open(rec_path, encoding="utf-8") as fh:
-                rec = json.load(fh)
-        except (OSError, ValueError):
-            rec = None
-        if rec is not None:
-            tested, base = rec.get("blobs", {}), rec.get("base", "")
-            untested = [p for p in changed if new.get(p) != tested.get(p)]
-        else:  # snapshot made by the pre-2026-11-17 taskctl: it held HEAD's bundles + the listed ones
-            base = "(none)"
-            main = blob_ids(ROOT, [p for p in changed if p in listed])
-            untested = [p for p in changed if not (p in listed and main.get(p) == new.get(p))]
-            print(f"WARN {i}: no gate record {os.path.relpath(rec_path, ROOT)}; assuming the gate tested "
-                  "HEAD's bundles plus the listed ones")
-        if untested:
-            why = "HEAD moved since the gate" if base != head else "the change set changed after the gate"
-            print(f"REGATE {i}: {len(untested)} bundle(s) this commit would change were never tested "
-                  f"(gate base {base[:7]}, HEAD {head[:7]}: {why}):")
-            for p in untested[:40]:
-                print("  " + p)
-            print(f"  -> re-gate (QA 'rebase' round: taskctl snapshot {i}, taskgate in build-snap-{i}), "
-                  "then accept again; the task stays in doing")
-            sys.exit(5)
-    others = {x: own_paths(o) for x, o in tasks.items() if o["dir"] == "doing" and x != i}
-    dirty = set(dirty_under(changed)) if changed else set()
     unbundled = {f for f in keep_files if f not in all_gen and is_generated(f)}
     keep = [f for f in files if f not in all_gen and (not is_generated(f) or f in unbundled)]
-    prestaged = []
-    retired_set = set(retired)
-    retired_changed = 0
-    for p in changed:
-        src, dst = os.path.join(d, p), os.path.join(ROOT, p)
-        held = [x for x, ps in others.items() if any(under(p, q) for q in ps)]
-        if p in retired_set:
-            retired_changed += 1
-            if p in dirty and held:
-                git_lit("update-index", "--force-remove", p)
-                prestaged.append(p)
-                print(f"note: {p} removal staged from the snapshot; main-tree copy untouched (dirty, inside "
-                      f"the paths/locks of running task {', '.join(held)})")
-                continue
-            if os.path.isfile(dst):
-                os.remove(dst)
-            keep.append(p)
-            continue
-        if p in dirty and held:
-            # another running task may hold a deliberate input there (refreshed goldens): index only
-            sha = subprocess.run(["git", "hash-object", "-w", f"--path={p}", src], cwd=ROOT,
-                                 capture_output=True, text=True, encoding="utf-8").stdout.strip()
-            git_lit("update-index", "--add", "--cacheinfo", f"100644,{sha},{p}")
-            prestaged.append(p)
-            print(f"note: {p} staged from the snapshot; main-tree copy untouched (dirty, inside the "
-                  f"paths/locks of running task {', '.join(held)})")
-            continue
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(src, dst)
-        keep.append(p)
-    extra = []
-    if retired_changed:
-        extra.append(f"{retired_changed} retired")
-    if prestaged:
-        extra.append(f"{len(prestaged)} staged index-only")
-    print(f"bundles: {len(changed)} generated file(s) change in this commit"
-          + (f" ({', '.join(extra)})" if extra else ""))
-    return sorted(set(keep)), prestaged
+    # Keep the tracked manifest in sync if a generator added/removed/unbundled an entry.
+    man_rel = bundles.MANIFEST
+    src_man = os.path.join(d, man_rel)
+    dst_man = os.path.join(ROOT, man_rel)
+    if os.path.isfile(src_man):
+        new_man = open(src_man, "rb").read()
+        old_man = open(dst_man, "rb").read() if os.path.isfile(dst_man) else b""
+        if new_man != old_man:
+            os.makedirs(os.path.dirname(dst_man), exist_ok=True)
+            with open(dst_man, "wb") as fh:
+                fh.write(new_man)
+            keep.append(man_rel)
+    print(f"bundles: verified {len(gen)} generated file(s) (build products, not committed)")
+    return sorted(set(keep)), []
 
 
 # ---------------------------------------------------------------- unblock / park
@@ -1671,6 +1615,8 @@ def main(argv):
         print_plan(files, problems, notes)
         for f in files:
             print("stage", f)
+        for f in untrack_ignored_bundles(dry_run=True):
+            print("untrack-index", f)
         sys.exit(1 if problems else 0)
     elif cmd == "reconcile":
         sys.exit(0 if cmd_reconcile(tasks, "--commit" in rest) else 1)

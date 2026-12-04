@@ -8,6 +8,8 @@ Header-only import shims (`_session_mod_shim`, `_own_mir_shim`,
 imports when concatenating `compiler/*` into a single multi-module `.ax` bundle.
 """
 
+import base64
+import json
 import os
 import re
 import subprocess
@@ -1197,6 +1199,51 @@ def extract_ints_from_member(bundle_path, member_name, const_name, fallback_path
     block = extract_const_block_from_member(bundle_path, member_name, const_name, fallback_path)
     rhs = block.split("=", 1)[1]
     return [int(x) for x in re.findall(r"(-?\d+)(?:i32|u32|i64|u64|usize|isize)?", rhs)]
+
+
+GOLDENS_DIR = os.path.join(ROOT, "tests", "selfhost", "goldens")
+
+
+def golden_fixture_path(area, name):
+    """Path to committed golden fixture JSON under `tests/selfhost/goldens/<area>/<stem>.json`."""
+    stem = name[:-3] if name.endswith(".ax") else name
+    return os.path.join(GOLDENS_DIR, area, stem + ".json")
+
+
+def load_golden_fixture(area, name):
+    """Load committed golden fixture dict from `tests/selfhost/goldens/<area>/<stem>.json`.
+    Raises FileNotFoundError if missing (generators must never read their own output)."""
+    path = golden_fixture_path(area, name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError("missing golden fixture: %s" % path)
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def load_golden_blobs(area, name, key="blobs"):
+    """Load base64-encoded byte blobs from `tests/selfhost/goldens/<area>/<stem>.json`."""
+    data = load_golden_fixture(area, name)
+    if key not in data:
+        raise KeyError("missing key %r in golden fixture %s/%s" % (key, area, name))
+    return [base64.b64decode(s) for s in data[key]]
+
+
+def load_golden_ints(area, name, key="ints"):
+    """Load integer list from `tests/selfhost/goldens/<area>/<stem>.json`."""
+    data = load_golden_fixture(area, name)
+    if key not in data:
+        raise KeyError("missing key %r in golden fixture %s/%s" % (key, area, name))
+    return [int(x) for x in data[key]]
+
+
+def save_golden_fixture(area, name, payload):
+    """Write committed golden fixture JSON with LF line endings."""
+    path = golden_fixture_path(area, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    return path
 
 
 def first_diff_line(a_bytes, b_bytes):

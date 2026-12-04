@@ -213,11 +213,8 @@ def pack_blobs(blobs):
 
 def gen_cli_and_project_member(axiom0, merged_path):
     orig_name = "qa_driver_cli_and_project.ax"
-    fallback_path = os.path.join(HERE, orig_name)
     if axiom0 is None:
-        blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "BLOBS", "BLOB_OFFS", "BLOB_LENS", fallback_path=fallback_path
-        )
+        blobs = bc.load_golden_blobs("driver", orig_name)
         blob_bytes, offs, lens = pack_blobs(blobs)
     else:
         _, exp_help, _ = run_axiom0(axiom0, ["help"], expect_rc=0)
@@ -938,12 +935,9 @@ def _unified_emit_mc_override(emit_flag, opt_o1, input_path):
 
 
 def gen_inspect_diff_member(filename, modes, axiom0, cases, merged_path, fast_std=False):
-    fallback_path = os.path.join(HERE, filename)
     case_meta = []
     if axiom0 is None:
-        blobs = bc.extract_blobs_from_member(
-            merged_path, filename, "BLOBS", "BLOB_OFFS", "BLOB_LENS", fallback_path=fallback_path
-        )
+        blobs = bc.load_golden_blobs("driver", filename)
         for idx, (emit_flag, opt_o1, input_path) in enumerate(cases):
             base = 4 + 4 * idx
             override = _unified_emit_mc_override(emit_flag, opt_o1, input_path)
@@ -1123,11 +1117,8 @@ pub fn main() -> i32 {
 
 def gen_commands_a_member(axiom0, merged_path):
     orig_name = "qa_driver_commands_a.ax"
-    fallback_path = os.path.join(HERE, orig_name)
     if axiom0 is None:
-        blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "BLOBS", "BLOB_OFFS", "BLOB_LENS", fallback_path=fallback_path
-        )
+        blobs = bc.load_golden_blobs("driver", orig_name)
         blob_bytes, offs, lens = pack_blobs(blobs)
     else:
         _, exp_version, _ = run_axiom0(axiom0, ["version"], expect_rc=0)
@@ -1367,11 +1358,8 @@ pub fn main() -> i32 {
 
 def gen_commands_b_member(axiom0, merged_path):
     orig_name = "qa_driver_commands_b.ax"
-    fallback_path = os.path.join(HERE, orig_name)
     if axiom0 is None:
-        blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "BLOBS", "BLOB_OFFS", "BLOB_LENS", fallback_path=fallback_path
-        )
+        blobs = bc.load_golden_blobs("driver", orig_name)
         blob_bytes, offs, lens = pack_blobs(blobs)
     else:
         # Precompute reference COFF .obj and PE32+ .exe outputs from axiom0 build
@@ -1739,11 +1727,8 @@ pub fn main() -> i32 {
 
 def gen_boundary_edges_member(axiom0, merged_path):
     orig_name = "qa_driver_boundary_edges.ax"
-    fallback_path = os.path.join(HERE, orig_name)
     if axiom0 is None:
-        blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "BLOBS", "BLOB_OFFS", "BLOB_LENS", fallback_path=fallback_path
-        )
+        blobs = bc.load_golden_blobs("driver", orig_name)
         blob_bytes, offs, lens = pack_blobs(blobs)
     else:
         _, _, exp_ver_extra = run_axiom0(axiom0, ["version", "extra_arg"], expect_rc=2)

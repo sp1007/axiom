@@ -180,6 +180,7 @@ python tools/reqcov.py
 ```
 
 Key testing invariants:
+- **Generated Selfhost Bundles (`tools/gen_selfhost_bundles.py`)**: Selfhost test bundles (`tests/selfhost/generated-files.txt`, ~121 MB) are build products, not committed; the first test run generates them automatically (~70 s, stamped at `tests/selfhost/.bundles.stamp`).
 - **Observable Native Evidence (`WEAK-NATIVE 0`)**: Native `run` tests must verify an observable outcome (exact `// stdout:`, `// stderr:`, `stdout-contains:`, non-zero `// exit:`, or `test: diff` agreement against `--interp`), never a bare exit-code `0` alone.
 - **Content-Addressed Test Cache (`tools/axtest_cache.py`)**: Caches deterministic test outcomes keyed by `sha256(compiler)` and exact transitive source/fixture dependencies (`--no-cache` forces a cold run; `--gate` re-verifies a deterministic random sample fresh).
 - **Binary Fixtures Policy**: Compiled artifacts (`*.exe`, `*.obj`, `*.dll`, `*.lib`, `*.pdb`) are git-ignored everywhere except under `tests/**/fixtures/` (marked `binary` in `.gitattributes`). All source, spec, and test files enforce LF (`\n`) line endings.

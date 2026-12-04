@@ -179,8 +179,7 @@ for needle, why in (("STATUS: COMPLETE", "impl prompt must require the report ST
                     ("taskctl.py accept", "PASS must go through `taskctl accept` (atomic)"),
                     ("taskctl.py snapshot", "QA must build from the task snapshot"),
                     ("unblock-begin", "unblocks must take the unblock lock"),
-                    ("--infra", "infrastructure failures must not burn attempts"),
-                    ("REGATE", "accept exit 5 (bundles untested after HEAD moved) must lead to a re-gate")):
+                    ("--infra", "infrastructure failures must not burn attempts")):
     if needle not in comp:
         p(f"axiom-compiler SKILL.md: {why} (missing '{needle}')")
 tick = open(os.path.join(skills_dir, "axiom-tick", "SKILL.md"), encoding="utf-8").read()
@@ -204,13 +203,34 @@ for agent, needle, why in (
     if os.path.exists(f) and needle not in open(f, encoding="utf-8").read():
         p(f".claude/agents/{agent}.md: {why} (missing '{needle}')")
 
-# generated selfhost bundles: the manifest the harness classifies them by must exist
+# generated selfhost bundles: manifest must exist, be git-ignored, and not be tracked (after T499n)
 _sd = os.path.dirname(os.path.realpath(__file__))
 if not os.path.exists(os.path.join(_sd, "bundles.py")):
     p(".claude/skills/axiom-tasks/scripts/bundles.py missing (snapshot/accept regenerate selfhost bundles)")
-elif glob.glob(os.path.join(ROOT, "tests", "selfhost", "**", "gen_*.py"), recursive=True) and         not os.path.exists(os.path.join(ROOT, "tests", "selfhost", "generated-files.txt")):
-    p("tests/selfhost/generated-files.txt missing: run `python .claude/skills/axiom-tasks/scripts/bundles.py regen`"
+elif glob.glob(os.path.join(ROOT, "tests", "selfhost", "**", "gen_*.py"), recursive=True) and \
+        not os.path.exists(os.path.join(ROOT, "tests", "selfhost", "generated-files.txt")):
+    p("tests/selfhost/generated-files.txt missing: run `python tools/gen_selfhost_bundles.py`"
       " in a clean tree and commit it")
+elif os.path.exists(os.path.join(ROOT, "tests", "selfhost", "generated-files.txt")):
+    import bundles as _bundles  # noqa: E402
+    _man = sorted(_bundles.manifest_entries_of(ROOT))
+    if _man:
+        _check_ign = subprocess.run(
+            ["git", "check-ignore", "--no-index", "-z", "--stdin"],
+            cwd=ROOT, input="\0".join(_man + [_bundles.STAMP]) + "\0",
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        _ignored = {x for x in _check_ign.stdout.split("\0") if x}
+        _unignored = [x for x in _man + [_bundles.STAMP] if x not in _ignored]
+        if _unignored:
+            p(f".gitignore does not ignore {len(_unignored)} generated bundle path(s): {', '.join(_unignored[:5])}")
+        _ls = set(git("-c", "core.quotepath=false", "ls-files").stdout.splitlines())
+        _tracked_gen = sorted(_ls & set(_man))
+        if _tracked_gen:
+            if "T499n" in tasks and tasks["T499n"]["dir"] == "doing":
+                warns.append(f"{len(_tracked_gen)} generated bundle(s) still tracked; T499n accept will untrack index-only")
+            else:
+                p(f"{len(_tracked_gen)} generated bundle(s) tracked in git index (must be untracked): {', '.join(_tracked_gen[:5])}")
 
 # --- settings / gitignore guard rails -------------------------------------------
 def git_bash():

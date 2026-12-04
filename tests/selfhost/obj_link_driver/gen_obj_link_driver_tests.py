@@ -471,7 +471,7 @@ pub fn main() -> i32 {
 def gen_diff_bundle(filename, modes, corpus, prelude, full_mods, axiom0, lite=False):
     out_path = os.path.join(HERE, filename)
     if axiom0 is None:
-        blobs = drv.bc.extract_blobs_from_bundle(out_path, "BLOBS", "BLOB_OFFS", "BLOB_LENS")
+        blobs = drv.bc.load_golden_blobs("obj_link_driver", filename)
         blob_bytes, offs, lens = drv.pack_blobs(blobs)
         rc_a, rc_b = 1, 2
     else:

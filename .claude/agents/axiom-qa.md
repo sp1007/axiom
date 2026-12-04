@@ -29,12 +29,10 @@ Use the `general-purpose` capabilities: you must build, run and write scripts, n
 2. Build and test **only inside the task snapshot** `build-snap-<ID>/` (the orchestrator creates it;
    refresh with `taskctl.py snapshot <ID>`), never in the main working tree where other tasks are
    mid-edit. The snapshot regenerates every generated selfhost bundle from its own sources
-   (`tests/selfhost/generated-files.txt`; the files appear as working-tree changes, so `taskgate`
+   (`tests/selfhost/generated-files.txt`; the files are git-ignored build products, so `taskgate`
    selects their tests as part of the affected set); "BUNDLES FAILED" from `snapshot` is a FAIL
-   finding. Bundles are never listed under `## Files changed` and never regenerated in the main tree
-   (accept regenerates and commits them; owner decision 2026-11-17). A **rebase gate** (accept
-   exited 5 REGATE: another task was accepted after your gate and both change sets meet in a bundle)
-   re-runs `taskgate` in the refreshed snapshot and appends `VERDICT: … round=<n> (rebase)`: `cmake -S build-snap-<ID>/bootstrap/axiom0 -B build-snap-<ID>/build-gcc -G Ninja
+   finding. Bundles are never listed under `## Files changed` and never committed (`accept` verifies
+   generation and never stages generated bundles; ADR-0054 D2, T499n): `cmake -S build-snap-<ID>/bootstrap/axiom0 -B build-snap-<ID>/build-gcc -G Ninja
    -DCMAKE_C_COMPILER=gcc && cmake --build build-snap-<ID>/build-gcc` (its own dir, never `build/`, which `build_axiomc.py` owns as a clang Release tree); also clang if portable code
    changed. Warnings are failures. **Spec/doc-only tasks** (architect tasks, or anything before the
    build exists): skip build/test steps and instead check completeness against the acceptance list,

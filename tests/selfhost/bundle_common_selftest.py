@@ -264,6 +264,27 @@ def main():
             pass
     mok("extract_blobs/ints_from_member isolates goldens, supports fallback, and errors when absent")
 
+    # 11. committed golden fixture helpers (save/load_golden_blobs, load_golden_ints, missing error)
+    import base64 as _b64
+    with tempfile.TemporaryDirectory() as td:
+        orig_gdir = bc.GOLDENS_DIR
+        bc.GOLDENS_DIR = td
+        try:
+            bc.save_golden_fixture("demo", "qa_demo.ax", {
+                "blobs": [_b64.b64encode(b"hello").decode("ascii"), _b64.b64encode(b"\x00\xff").decode("ascii")],
+                "exits": [0, 2],
+            })
+            assert bc.load_golden_blobs("demo", "qa_demo.ax") == [b"hello", b"\x00\xff"]
+            assert bc.load_golden_ints("demo", "qa_demo.ax", key="exits") == [0, 2]
+            try:
+                bc.load_golden_blobs("demo", "qa_missing.ax")
+                raise AssertionError("missing golden fixture should raise FileNotFoundError")
+            except FileNotFoundError:
+                pass
+        finally:
+            bc.GOLDENS_DIR = orig_gdir
+    mok("committed golden fixture helpers round-trip and error when missing")
+
     print("bundle_common merge selftest: %d checks passed" % merge_passed)
     return 0
 

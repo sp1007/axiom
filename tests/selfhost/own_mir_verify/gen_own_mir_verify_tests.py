@@ -304,12 +304,9 @@ def build_mir_diff_member(group, upper, items, native_only):
 
 def build_diag_diff_member(axiom0, group, upper, ax_cases, mir_cases, native_only, merged_path):
     orig_name = "qa_own_mir_diff_diag_%s.ax" % group
-    fallback_path = os.path.join(HERE, orig_name)
     old_ax_blobs = None
     if not axiom0 and ax_cases:
-        old_ax_blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "AX_DATA", "AX_OFF", fallback_path=fallback_path
-        )
+        old_ax_blobs = bc.load_golden_blobs("own_mir_verify", orig_name)
 
     ax_blobs = []
     ax_counts = []
@@ -397,13 +394,9 @@ def main():
 
     for group, upper, names, native_only in MIR_BUILD_GROUPS:
         orig_name = "qa_own_mir_diff_%s.ax" % group
-        merged_path = native_out if native_only else interp_out
-        fallback_path = os.path.join(HERE, orig_name)
         old_blobs = None
         if not oracle:
-            old_blobs = bc.extract_blobs_from_member(
-                merged_path, orig_name, "CASE_DATA", "CASE_OFF", fallback_path=fallback_path
-            )
+            old_blobs = bc.load_golden_blobs("own_mir_verify", orig_name)
         items = []
         for idx, name in enumerate(names):
             rel_ax = "tests/mir/build/%s.ax" % name

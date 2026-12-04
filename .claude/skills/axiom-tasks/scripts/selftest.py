@@ -83,6 +83,9 @@ def new_repo(name, copy_claude=True):
     for f in os.listdir(os.path.join(REAL, SCRIPTS)):
         if f.endswith(".py"):
             shutil.copy2(os.path.join(REAL, SCRIPTS, f), os.path.join(root, SCRIPTS, f))
+    os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+    if os.path.isfile(os.path.join(REAL, "tools", "gen_selfhost_bundles.py")):
+        shutil.copy2(os.path.join(REAL, "tools", "gen_selfhost_bundles.py"), os.path.join(root, "tools", "gen_selfhost_bundles.py"))
     os.makedirs(os.path.join(root, ".claude", "hooks"))
     shutil.copy2(os.path.join(REAL, ".claude", "hooks", "guard.py"), os.path.join(root, ".claude", "hooks"))
     for f in (".gitignore", ".gitattributes"):
@@ -773,6 +776,9 @@ def pass_gate(root, tid, files):
 def test_d():
     d = new_repo("D")
     B1, B2, MAN = "tests/selfhost/demo/bundle.ax", "tests/selfhost/demo2/bundle2.ax", "tests/selfhost/generated-files.txt"
+    B3 = "tests/selfhost/demo2/bundle2_merged.ax"
+    SB = "tests/std/sync/sync_bundle.ax"
+    CB = "tests/conformance/p11/e11_3_threads_sync/conf_bundle.ax"
     write(d, "tests/selfhost/demo/gen_demo_tests.py", GEN_SRC % (["a.ax", "b.ax"], B1))
     write(d, "tests/selfhost/demo2/gen_demo2_tests.py", GEN_SRC % (["c.ax"], B2))
     for m in "abc":
@@ -782,107 +788,87 @@ def test_d():
           rc == 0 and open(os.path.join(d, B1)).read() == "// generated\na0\nb0\n"
           and B1 in open(os.path.join(d, MAN)).read() and B2 in open(os.path.join(d, MAN)).read(), out)
     T = "_workspaces/tasks/todo/"
-    write(d, T + "T010-a.md", task("T010", 20, [], ["compiler/a.ax", "tests/selfhost/demo"]))
-    write(d, T + "T011-b.md", task("T011", 21, [], ["compiler/b.ax"]))
-    write(d, T + "T012-c.md", task("T012", 22, [], ["compiler/c.ax"]))
-    write(d, T + "T013-spec.md", task("T013", 23, [], ["spec/x"]))
-    write(d, T + "T014-legacy.md", task("T014", 24, ["T010"], ["compiler/a.ax"], "locks: [tests/selfhost]\n"))
-    write(d, T + "T015-late.md", task("T015", 25, ["T011"], ["compiler/b.ax"]))
+    write(d, T + "T010-untrack.md", task("T010", 20, [], [".gitignore"]))
+    write(d, T + "T011-b.md", task("T011", 21, ["T010"], ["compiler/b.ax"]))
+    write(d, T + "T012-c.md", task("T012", 22, ["T010"], ["compiler/c.ax"]))
+    write(d, T + "T013-spec.md", task("T013", 23, ["T010"], ["spec/x"]))
+    write(d, T + "T015-a.md", task("T015", 25, ["T011"], ["compiler/a.ax", "tests/selfhost/demo"]))
     write(d, T + "T016-broken.md", task("T016", 26, ["T015"], ["compiler/c.ax"]))
     write(d, T + "T017-retire.md", task("T017", 27, ["T015"], ["tests/selfhost/demo2"]))
+    # Initial commit has B1 and B2 tracked (pre-T499n state)
     commit_all(d)
     rc, out = bundles_cli(d, "check", "--root", d)
     check("D bundles.py check passes on a fresh tree", rc == 0 and "0 FAILED" not in out, out)
-    for i in ("T010", "T011", "T012", "T013"):
+
+    # T499n untrack mechanism: add B1, B2, B3, SB, CB, .bundles.stamp to .gitignore -> accept untracks index-only, keeps files on disk
+    tc(d, "start", "T010", "--agent", "T010-impl")
+    gi_path = os.path.join(d, ".gitignore")
+    with open(gi_path, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n/" + B1 + "\n/" + B2 + "\n/" + B3 + "\n/" + SB + "\n/" + CB + "\n/tests/selfhost/.bundles.stamp\n")
+    pass_gate(d, "T010", [".gitignore"])
+    rc, out = tc(d, "accept", "T010")
+    rc_b1, _ = sh(["git", "ls-files", "--error-unmatch", B1], d)
+    rc_b2, _ = sh(["git", "ls-files", "--error-unmatch", B2], d)
+    check("T499n accept stages index-only removal for tracked+ignored bundles and keeps files on disk",
+          rc == 0 and "2 index-only removal" in out and rc_b1 != 0 and rc_b2 != 0
+          and os.path.isfile(os.path.join(d, B1)) and os.path.isfile(os.path.join(d, B2)), out)
+
+    # Compiler changes in parallel: snapshot regenerates, accept stages NO bundle and has no REGATE
+    for i in ("T011", "T012", "T013"):
         tc(d, "start", i, "--agent", i + "-impl")
-    write(d, "compiler/a.ax", "a1\n")
     write(d, "compiler/b.ax", "b1\n")
     write(d, "compiler/c.ax", "c1\n")
-    write(d, "tests/selfhost/demo/t1.test", "cmd: x\n")                  # hand-written selfhost test of T010
-    write(d, B1, "garbage left by an in-flight task\n")                  # stale bundle in the main tree
+    write(d, B1, "garbage left by an in-flight task\n")
     write(d, "spec/x/s.md", "spec\n")
-    pass_gate(d, "T010", ["compiler/a.ax", "tests/selfhost/demo/t1.test"])
     pass_gate(d, "T011", ["compiler/b.ax"])
     pass_gate(d, "T012", ["compiler/c.ax"])
     pass_gate(d, "T013", ["spec/x/s.md"])
 
-    rc, out = tc(d, "changes", "T010")
-    check("stale generated bundle under the task's paths is neither REFUSED nor in the change set",
-          rc == 0 and "REFUSED" not in out and "generated bundle" in out and B1 not in out.split("generated")[0], out)
-    rc, out = tc(d, "snapshot", "T010")
-    s10 = os.path.join(d, "build-snap-T010")
-    rec10 = os.path.join(d, "_workspaces", "locks", "snap-T010.json")
+    rc, out = tc(d, "changes", "T011")
+    check("stale generated bundle is neither REFUSED nor in the change set",
+          rc == 0 and "REFUSED" not in out and B1 not in out, out)
+    rc, out = tc(d, "snapshot", "T011")
+    s11 = os.path.join(d, "build-snap-T011")
     check("snapshot regenerates the bundles from the snapshot's sources (not the main tree's stale copy)",
-          rc == 0 and open(os.path.join(s10, B1)).read() == "// generated\na1\nb0\n"
-          and os.path.exists(rec10) and "regenerated" in out, out)
-    rec = json.load(open(rec10, encoding="utf-8"))
-    check("snapshot records the base commit and the bundle blob ids",
-          rec.get("base") == sh(["git", "rev-parse", "HEAD"], d)[1] and B1 in rec.get("blobs", {}), str(rec))
-    for i in ("T011", "T012"):
-        rc, out = tc(d, "snapshot", i)
+          rc == 0 and open(os.path.join(s11, B1)).read() == "// generated\na0\nb1\n"
+          and "regenerated" in out, out)
+
     rc, out = tc(d, "accept", "T011")
-    check("accept stages the regenerated bundle in the task's single commit",
-          rc == 0 and show_head(d, B1) == "// generated\na0\nb1" and B1 in head_files(d)
-          and head_files(d).startswith("T011:"), out + head_files(d))
-    check("a dirty bundle inside a running task's paths is staged index-only (main-tree copy untouched)",
-          open(os.path.join(d, B1)).read().startswith("garbage") and "staged from the snapshot" in out, out)
-    check("accept removes the gate record", not os.path.exists(os.path.join(d, "_workspaces", "locks", "snap-T011.json")))
+    hf11 = head_files(d)
+    check("accept with compiler change commits compiler/b.ax and stages NO bundle (second accept untracks nothing)",
+          rc == 0 and "compiler/b.ax" in hf11 and B1 not in hf11 and "index-only removal" not in out, out + "\n" + hf11)
     rc, out = tc(d, "accept", "T012")
-    check("HEAD moved but no shared bundle changed untested -> accept proceeds",
-          rc == 0 and show_head(d, B2) == "// generated\nc1" and where(d, "T012")[0] == "done", out)
-    rc, out = tc(d, "accept", "T010")
-    check("HEAD moved and the change sets meet in a bundle -> exit 5 REGATE, task stays in doing",
-          rc == 5 and "REGATE T010" in out and B1 in out and "HEAD moved" in out
-          and where(d, "T010")[0] == "doing" and sh(["git", "diff", "--cached", "--name-only"], d)[1] == "", out)
-    rc, out = tc(d, "snapshot", "T010")             # the re-gate's snapshot (rebase onto the new HEAD)
-    rc, out = tc(d, "accept", "T010")
-    check("after the re-gate snapshot the accept commits the combined bundle; main-tree copy refreshed",
-          rc == 0 and show_head(d, B1) == "// generated\na1\nb1"
-          and open(os.path.join(d, B1)).read() == "// generated\na1\nb1\n"
-          and "t1.test" in head_files(d), out + head_files(d))
+    hf12 = head_files(d)
+    check("HEAD moved: accept proceeds without REGATE and stages NO bundle",
+          rc == 0 and "compiler/c.ax" in hf12 and B2 not in hf12 and where(d, "T012")[0] == "done", out + "\n" + hf12)
     rc, out = tc(d, "accept", "T013")
     check("a spec-only change set skips the regeneration (no snapshot built)",
           rc == 0 and "cannot affect a generated bundle" in out
           and not os.path.exists(os.path.join(d, "build-snap-T013")), out)
 
-    # legacy task: holds tests/selfhost, regenerated in the main tree and lists the bundle, no gate record
-    tc(d, "start", "T014", "--agent", "T014-impl")
-    write(d, "compiler/a.ax", "a2\n")
-    sh([sys.executable, os.path.join(d, "tests/selfhost/demo/gen_demo_tests.py")], d)
-    pass_gate(d, "T014", ["compiler/a.ax", B1])
-    rc, out = tc(d, "accept", "T014")
-    check("legacy task listing its regenerated bundle, no gate record -> accepted with a WARN",
-          rc == 0 and "no gate record" in out and show_head(d, B1) == "// generated\na2\nb1", out)
-
-    # sources changed after the gate
+    # T015: hand-written selfhost test + compiler change -> hand-written test committed, bundle NOT committed
     tc(d, "start", "T015", "--agent", "T015-impl")
-    write(d, "compiler/b.ax", "b2\n")
-    pass_gate(d, "T015", ["compiler/b.ax"])
-    tc(d, "snapshot", "T015")
-    write(d, "compiler/b.ax", "b3\n")
+    write(d, "compiler/a.ax", "a1\n")
+    write(d, "tests/selfhost/demo/t1.test", "cmd: x\n")
+    pass_gate(d, "T015", ["compiler/a.ax", "tests/selfhost/demo/t1.test"])
     rc, out = tc(d, "accept", "T015")
-    check("change set edited after the gate's snapshot -> REGATE",
-          rc == 5 and "changed after the gate" in out and where(d, "T015")[0] == "doing", out)
-    tc(d, "snapshot", "T015")
-    rc, out = tc(d, "accept", "T015")
-    check("re-gated T015 accepted with the edited source's bundle", rc == 0 and show_head(d, B1).endswith("b3"), out)
+    hf15 = head_files(d)
+    check("accept commits hand-written selfhost test and compiler change without committing generated bundle",
+          rc == 0 and "t1.test" in hf15 and "compiler/a.ax" in hf15 and B1 not in hf15, out + "\n" + hf15)
 
     # a generator failure
     tc(d, "start", "T016", "--agent", "T016-impl")
     os.remove(os.path.join(d, "compiler", "c.ax"))
     pass_gate(d, "T016", ["compiler/c.ax"])
     rc, out = tc(d, "snapshot", "T016")
-    check("snapshot exits 1 and records nothing when a generator fails",
-          rc == 1 and "BUNDLES FAILED" in out
-          and not os.path.exists(os.path.join(d, "_workspaces", "locks", "snap-T016.json")), out)
+    check("snapshot exits 1 when a generator fails",
+          rc == 1 and "BUNDLES FAILED" in out, out)
     rc, out = tc(d, "accept", "T016")
     check("accept refuses when the regeneration fails", rc == 1 and where(d, "T016")[0] == "doing", out)
-    # restore compiler/c.ax and requeue T016 so T017 can test retiring a generated bundle cleanly
     sh(["git", "checkout", "--", "compiler/c.ax"], d)
     tc(d, "requeue", "T016", "--no-attempt", "--reason", "cleanup")
 
-    # retiring a generated bundle: generator replaces B2 with B3
-    B3 = "tests/selfhost/demo2/bundle2_merged.ax"
+    # retiring/renaming a generated bundle: manifest updates without committing the bundle itself
     tc(d, "start", "T017", "--agent", "T017-impl")
     write(d, "tests/selfhost/demo2/gen_demo2_tests.py", GEN_SRC % (["c.ax"], B3))
     pass_gate(d, "T017", ["tests/selfhost/demo2/gen_demo2_tests.py"])
@@ -893,23 +879,10 @@ def test_d():
           and os.path.isfile(os.path.join(s17, B3))
           and B2 not in open(os.path.join(s17, MAN)).read()
           and B3 in open(os.path.join(s17, MAN)).read(), out)
-    # mutating generator after snapshot to another output must REGATE
-    B4 = "tests/selfhost/demo2/bundle2_v2.ax"
-    write(d, "tests/selfhost/demo2/gen_demo2_tests.py", GEN_SRC % (["c.ax"], B4))
-    rc, out = tc(d, "accept", "T017")
-    check("retiring/renaming bundle changed after snapshot -> REGATE",
-          rc == 5 and where(d, "T017")[0] == "doing", out)
-    # restore B3 and re-snapshot -> accept commits B3 and removes B2 from git and working tree
-    write(d, "tests/selfhost/demo2/gen_demo2_tests.py", GEN_SRC % (["c.ax"], B3))
-    rc, out = tc(d, "snapshot", "T017")
     rc2, out2 = tc(d, "accept", "T017")
-    rc_b2, _ = sh(["git", "cat-file", "-e", f"HEAD:{B2}"], d)
-    check("accept commits replacement bundle, deletes retired bundle from git and working tree, updates manifest",
-          rc == 0 and rc2 == 0 and "1 retired" in out2 and rc_b2 != 0
-          and not os.path.exists(os.path.join(d, B2))
-          and os.path.isfile(os.path.join(d, B3))
-          and show_head(d, B3) == "// generated\nc1"
-          and B2 not in show_head(d, MAN) and B3 in show_head(d, MAN), out2)
+    hf17 = head_files(d)
+    check("accept updates manifest without committing replacement bundle",
+          rc2 == 0 and B3 not in hf17 and B2 not in show_head(d, MAN) and B3 in show_head(d, MAN), out2 + "\n" + hf17)
 
     # ---- T449b: class (a) std live-source bundles vs class (b) static fixture generators
     STD_GEN_SRC = '''#!/usr/bin/env python3
@@ -963,8 +936,6 @@ with open(os.path.join(HERE, "SHOULD_NEVER_RUN.sentinel"), "w", encoding="utf-8"
     fh.write("ran\\n")
 sys.exit(99)
 '''
-    SB = "tests/std/sync/sync_bundle.ax"
-    CB = "tests/conformance/p11/e11_3_threads_sync/conf_bundle.ax"
     write(d, "std/sync/demo.ax", "fn v() = 1\n")
     write(d, "tests/std/sync/gen_tests.py", STD_GEN_SRC)
     write(d, "tests/conformance/p11/e11_3_threads_sync/gen_tests.py", CONF_GEN_SRC)
@@ -987,14 +958,17 @@ sys.exit(99)
           and not os.path.exists(os.path.join(s18, "tests/std/num/SHOULD_NEVER_RUN.sentinel")), out)
     rc, out = tc(d, "accept", "T018")
     hf = head_files(d)
-    check("T449b accept stages regenerated class (a) std/conformance bundles in single commit and never runs class (b)",
-          rc == 0 and SB in hf and CB in hf
-          and show_head(d, SB) == "// std bundle\nfn v() = 2"
-          and show_head(d, CB) == "// conf bundle\nfn v() = 2"
+    check("T449b accept commits std/sync/demo.ax without committing generated bundles and never runs class (b)",
+          rc == 0 and "std/sync/demo.ax" in hf and SB not in hf and CB not in hf
           and not os.path.exists(os.path.join(d, "tests/std/num/SHOULD_NEVER_RUN.sentinel")), out + "\n" + hf)
 
     # T428d: converting a manifested bundle in-place to a hand-written file when deleting its generator.
-    # snapshot and accept must preserve the hand-written replacement and drop it from the manifest.
+    # Remove CB from .gitignore first since it becomes a tracked hand-written source.
+    with open(gi_path, "r", encoding="utf-8") as fh:
+        gi_lines = [ln for ln in fh.read().splitlines() if ln.strip() != "/" + CB]
+    with open(gi_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(gi_lines) + "\n")
+    commit_all(d, "unignore CB for unbundle test")
     CG = "tests/conformance/p11/e11_3_threads_sync/gen_tests.py"
     write(d, T + "T019-unbundle.md", task("T019", 29, ["T018"], [CB, CG]))
     commit_all(d, "add T019 unbundle task")

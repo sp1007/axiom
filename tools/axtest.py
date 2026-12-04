@@ -1622,6 +1622,30 @@ def change_seed(root, changed=None):
     return int(h[:8], 16)
 
 
+def _ensure_selfhost_bundles(root, opts, info):
+    """Ensure generated selfhost/std bundles are up to date before test discovery."""
+    try:
+        import gen_selfhost_bundles as gsb  # noqa: E402
+    except ImportError:
+        return
+    if not gsb.generators(root):
+        return
+    filters = list(opts.filters or []) + list(opts.filter or [])
+    if filters and not (opts.smoke or opts.affected or opts.id_file or opts.list_directive):
+        mids = [p[len("tests/"):] if p.startswith("tests/") else p for p in gsb.manifest_entries_of(root)]
+        if mids and not any(
+            any(f in mid for mid in mids) or f in "selfhost/bundles_current.test"
+            for f in filters
+        ):
+            return
+    r = gsb.ensure_bundles(root)
+    if not r.skipped:
+        info(r.summary("regen"))
+    if not r.ok:
+        print(r.failure_text(), file=sys.stderr)
+        sys.exit(1)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -1643,6 +1667,7 @@ def main(argv=None):
     cache_dir = Path(native_path(opts.cache_dir)).resolve() if opts.cache_dir else \
         axtest_cache.default_cache_dir(root)
     durations = axtest_cache.load_durations(cache_dir)
+    _ensure_selfhost_bundles(root, opts, info)
     all_tests = discover(root / "tests")
 
     import axtest_affected  # noqa: E402  (selection: --affected, --smoke)

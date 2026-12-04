@@ -813,12 +813,9 @@ def build_unit_member():
 
 def build_mir_opt_member(axiom0, group, upper, spec_list, native_only, merged_path):
     orig_name = "qa_interp_opt_diff_%s.ax" % group
-    fallback_path = os.path.join(HERE, orig_name)
     cached_blobs = None
     if not axiom0:
-        cached_blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "CASE_DATA", "CASE_OFF", fallback_path=fallback_path
-        )
+        cached_blobs = bc.load_golden_blobs("interp_opt", orig_name)
     blobs = []
     prelude_flags = []
     for idx, (rel_ax, needs_prelude) in enumerate(spec_list):
@@ -855,16 +852,11 @@ def build_mir_opt_member(axiom0, group, upper, spec_list, native_only, merged_pa
 
 def build_run_or_comptime_member(axiom0, group, upper, spec_list, native_only, merged_path):
     orig_name = "qa_interp_opt_diff_%s.ax" % group
-    fallback_path = os.path.join(HERE, orig_name)
     cached_blobs = None
     cached_exits = None
     if not axiom0:
-        cached_blobs = bc.extract_blobs_from_member(
-            merged_path, orig_name, "CASE_DATA", "CASE_OFF", fallback_path=fallback_path
-        )
-        cached_exits = bc.extract_ints_from_member(
-            merged_path, orig_name, "CASE_EXP_EXIT", fallback_path=fallback_path
-        )
+        cached_blobs = bc.load_golden_blobs("interp_opt", orig_name)
+        cached_exits = bc.load_golden_ints("interp_opt", orig_name, key="exits")
     blobs = []
     prelude_flags = []
     ui_err_flags = []
