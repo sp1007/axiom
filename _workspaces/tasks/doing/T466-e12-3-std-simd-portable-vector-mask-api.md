@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T465, T460]
 priority: 156
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/simd, tests/std/simd]
 locks: [std/core/prelude.ax]
 spec: [spec/SPEC-42-simd.md, 0095, tasks/0337, tasks/0341, tasks/0344, tasks/0347, tasks/0427]
 covers: [REQ-SIMD-041, REQ-SIMD-052, REQ-SIMD-053, REQ-SIMD-126, REQ-SIMD-127, REQ-SIMD-128, REQ-SIMD-190, REQ-SIMD-191, REQ-SIMD-192, REQ-SIMD-193, REQ-SIMD-212, REQ-SIMD-225, REQ-SIMD-226, REQ-SIMD-227, REQ-SIMD-228, REQ-SIMD-286, REQ-SIMD-287, REQ-SIMD-288, REQ-SIMD-289, REQ-SIMD-290, REQ-SIMD-328]
+started: 2026-12-05 19:02:58
+agent: t466-impl
 ---
 # T466 — E12.3 — std.simd portable Vector<T, N>, Mask<N>, lane ops, reductions & masked memory API
 
@@ -41,3 +43,4 @@ Implement the portable `std.simd` module (`std/simd/mod.ax`) exposing `Vector<T,
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-05 19:02:58 started (attempt 1) t466-impl

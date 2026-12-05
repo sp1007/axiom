@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T504a]
 priority: 155
-status: doing
+status: done
 attempts: 1
 paths: [tests/run/unsafe/addr_native/dynamic_fn/qa_many_placed_call_sites.ax]
 locks: [compiler/lir/builder.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md]
 covers: [REQ-OWNER-008]
 started: 2026-12-05 14:05:04
-agent: t504f-impl
+finished: 2026-12-05 19:08:55
 ---
 # T504f — shared redirect helper for placed-fn calls
 
@@ -42,3 +42,4 @@ sites = 16.8 s compile, 1.6 MB). A program that uses a table of placed functions
 ## Log
 - 2026-12-03 created by axiom-qa (T505 gate)
 - 2026-12-05 14:05:04 started (attempt 1) t504f-impl
+- 2026-12-05 19:08:55 accepted by QA -> done
