@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T504a, T505]
 priority: 153
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tools/affected_map.txt]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md]
 covers: [REQ-OWNER-008]
+started: 2026-12-05 13:43:09
+finished: 2026-12-05 13:51:18
 ---
 # T504e — affected-map coverage of the unsafe / address / FFI groups
 
@@ -42,3 +44,5 @@ change to `compiler/types`, `compiler/mir`, `compiler/interp`, `compiler/lir` or
 
 ## Log
 - 2026-12-03 created by axiom-qa (T505 gate)
+- 2026-12-05 13:43:09 started (attempt 1) t504e-impl
+- 2026-12-05 13:51:18 accepted by QA -> done
