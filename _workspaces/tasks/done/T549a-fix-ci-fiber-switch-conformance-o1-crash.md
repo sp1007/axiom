@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: []
 priority: 15
-status: doing
+status: done
 attempts: 1
 paths: [tests/conformance/p11/e11_5_executors/fiber_switch_conformance.ax]
 locks: [compiler/opt, compiler/mir, compiler/target/x64, compiler/lir, compiler/types, compiler/traits]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md]
 covers: []
 started: 2026-12-04 18:24:21
-agent: t549a-impl
+finished: 2026-12-05 07:31:08
 ---
 # T549a — Fix `fiber_switch_conformance.ax [native-O1]` compiler crash (0xC0000005)
 
@@ -43,3 +43,4 @@ Per `T499f` Acceptance: a hosted failure becomes a fix task for the failing area
 ## Log
 - 2026-12-04 created after first GitHub Actions CI run (`T499f` acceptance follow-up)
 - 2026-12-04 18:24:21 started (attempt 1) t549a-impl
+- 2026-12-05 07:31:08 accepted by QA -> done

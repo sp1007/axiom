@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 148
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [examples, tests/examples]
 locks: [README.md, tests/smoke.list, tools/affected_map.txt]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
+started: 2026-12-04 21:58:12
+agent: t499o-impl
 ---
 # T499o — Real example programs (ADR-0054 D5)
 
@@ -46,3 +48,4 @@ Benchmarks against C/Rust and backend optimisation (owner: after the core tasks)
 `std.net`, E21).
 
 ## Log
+- 2026-12-04 21:58:12 started (attempt 1) t499o-impl
