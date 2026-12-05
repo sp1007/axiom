@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T504a, T504c, T504d, T504f]
 priority: 156
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/run/unsafe/addr_native/static_const_placed_fn]
-locks: [compiler/backend/session.ax, compiler/lir/builder.ax, compiler/mir/builder.ax, compiler/mir/lower, compiler/interp/interp.ax, compiler/interp/exec, compiler/driver/pipeline.ax, compiler/driver/stages, spec/SPEC-50-unsafe-ub-ffi.md]
+locks: [compiler/backend/session.ax, compiler/lir/builder.ax, compiler/mir/builder.ax, compiler/mir/lower, compiler/interp/interp.ax, compiler/interp/exec, compiler/interp_opt/session.ax, compiler/driver/pipeline.ax, compiler/driver/stages, spec/SPEC-50-unsafe-ub-ffi.md]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0055-hosted-addr-fn-limits.md]
 covers: [REQ-OWNER-008]
+started: 2026-12-05 19:09:20
+agent: t504g-impl
 ---
 # T504g — retire hosted bootstrap limit on placed `@addr`/`@at` `fn` values in `static` and `const` initialisers
 
@@ -65,3 +67,5 @@ yield its placed address `A = E` (`(slot as usize) == fn_addr(f) == A`) and rema
 
 ## Log
 - 2026-12-05 created by axiom-architect (T504d / ADR-0055 D2)
+- 2026-12-05 19:48 coordinator: widened `locks:` to include `compiler/interp_opt/session.ax` (`session_is_valid_const_type` must accept `TY_FN` for scalar and aggregate `const` initialisers required by T504g Scope).
+- 2026-12-05 19:09:20 started (attempt 1) t504g-impl
