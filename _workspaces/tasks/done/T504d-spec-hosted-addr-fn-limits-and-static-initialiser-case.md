@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T504a]
 priority: 153
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [spec/decisions]
 locks: [spec/SPEC-50-unsafe-ub-ffi.md]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0034-oracle-independence.md]
 covers: [REQ-OWNER-008]
+started: 2026-12-05 13:22:48
+finished: 2026-12-05 13:42:44
 ---
 # T504d — normative text for the hosted limits of placed functions
 
@@ -48,3 +50,5 @@ but say nothing about two behaviours of the hosted native mechanism (T504, T504a
 
 ## Log
 - 2026-12-03 created by axiom-qa (T505 gate)
+- 2026-12-05 13:22:48 started (attempt 1) t504d-impl
+- 2026-12-05 13:42:44 accepted by QA -> done
