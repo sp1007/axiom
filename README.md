@@ -55,6 +55,7 @@ Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisi
 |-----------|----------|
 | `compiler/` | Self-hosted `axiomc` compiler written in Axiom — see [`compiler/README.md`](compiler/README.md) for the module map, pipeline order, and core vs session-layer rules |
 | `std/` | Axiom standard library written entirely in Axiom (`core/`, `alloc/`, `collections/`, `text/`, `bytes/`, `io/`, `fs/`, `path/`, `env/`, `process/`, `time/`, `thread/`, `sync/`, `future/`, `async/`, `sys/`, `pkg/`, `vcs/`, `sdk/`, ...) |
+| `examples/` | Real CLI example programs (`wc/`, `grep/`, `json_fmt/`) with READMEs and interp/native test fixtures |
 | `bootstrap/axiom0/` | Frozen Stage-0 bootstrap compiler in C11 (`CMakeLists.txt`, `cmake/`, `src/<module>/`; ~37k LOC) |
 | `spec/` | Normative language & compiler specifications (`SPEC-*.md`), ADRs (`spec/decisions/`), `ROADMAP.md`, and requirement catalogs (`spec/requirements/`) |
 | `tests/` | 2,160+ test suites: `lex/`, `parse/`, `resolve/`, `hir/`, `typeck/`, `ui/`, `mir/`, `verify/`, `opt/`, `opt2/`, `lir/`, `mc/`, `encode/`, `obj/`, `link/`, `link2/`, `run/`, `diff/`, `std/`, `modules/`, `driver/`, `inspect/`, `conformance/`, `fuzz/`, `perf/`, `unit/`, and `selfhost/` |
@@ -152,6 +153,47 @@ build/axiomc2.exe inspect --emit=mir path/to/main.ax
 | `2` | CLI usage error (unknown command/flag or missing argument) |
 | `3` | Internal compiler error (ICE) |
 | `101` | Runtime panic in an executed Axiom program (`assert` / `panic`) |
+
+---
+
+## Examples
+
+The [`examples/`](examples) directory contains three standalone CLI utilities written in Axiom using only `std/` APIs, runnable both via the MIR interpreter (`run --interp`) and as standalone native PE32+ executables (`build`):
+
+- [`examples/wc/`](examples/wc/README.md) — line, word, UTF-8 character, and byte counter (`wc`-style table + `total` row, file args or `stdin`)
+- [`examples/grep/`](examples/grep/README.md) — substring search (`[-i] [-n] [-c] <pattern> <files…>`, `grep`-compatible `0`/`1`/`2` exit codes)
+- [`examples/json_fmt/`](examples/json_fmt/README.md) — RFC 8259 JSON validator (`line:column` errors) and 2-space pretty-printer with lossless `\uXXXX` round-trip
+
+```powershell
+# 1. wc — count lines, words, UTF-8 chars, and bytes
+build/axiomc2.exe build -o build/wc.exe examples/wc/main.ax
+build/wc.exe tests/examples/fixtures/hello_vn.txt tests/examples/fixtures/ascii.txt
+#        2       7      36      41 tests/examples/fixtures/hello_vn.txt
+#        3       5      29      29 tests/examples/fixtures/ascii.txt
+#        5      12      65      70 total
+
+# 2. grep — case-insensitive (-i) search with line numbers (-n)
+build/axiomc2.exe build -o build/grep.exe examples/grep/main.ax
+build/grep.exe -in "alpha" tests/examples/fixtures/ascii.txt
+# 1:Alpha Beta
+# 2:alpha gamma
+
+# 3. json_fmt — validate and pretty-print JSON (or run directly in the MIR interpreter)
+build/axiomc2.exe run --interp examples/json_fmt/main.ax -- tests/examples/fixtures/sample.json
+# {
+#   "greeting": "Xin chào thế giới",
+#   "escape": "hello \u0041\u1234",
+#   "nums": [
+#     1,
+#     -2.5,
+#     true,
+#     false,
+#     null,
+#     {}
+#   ],
+#   "empty": []
+# }
+```
 
 ---
 
