@@ -22,3 +22,8 @@ Do các model Gemini 4 dùng chung bể quota trong khi dự án đã có đặc
    - Với `swarm(action="add")`: đặt `name` đúng theo mã task viết thường kèm giai đoạn, ví dụ `t436-impl`, `t436-qa`, `t441-impl`, `t441-qa` (không đặt tên chung chung như `impl-neon` hay `qa-gate`). Khi task/giai đoạn đó kết thúc, dọn worker cũ (`action: "kill"`) để danh sách luôn chỉ hiển thị đúng các task đang chạy.
    - Với `swarm(action="title")`: cập nhật tiêu đề swarm mỗi khi chuyển task/giai đoạn theo mẫu `<TaskID> (<stage>) — <mô tả ngắn>` (ví dụ: `T436 (impl) — Selfhost driver & stage-1 parity`).
    - Với `invoke_subagent`: đặt `Role` bắt đầu bằng mã task, ví dụ `T436-impl: Selfhost driver & stage-1 parity` hoặc `T436-qa: QA Gate T436`.
+
+## Quy tắc tối ưu kiểm định `impl` vs `qa`
+
+- **Giai đoạn `impl`:** Chỉ chạy `build_axiomc.py --stage 3` (khi có sửa `compiler/`), bộ `axtest.py` targeted theo phạm vi task + `--smoke`, `tools/archcheck.py`, `taskctl.py changes <ID>` và `harness_check.py`. **Không** chạy full `taskgate.py` ở bước `impl` để tránh chạy lặp `fixedpoint.test` và selfhost bundles trong working tree chung.
+- **Giai đoạn `qa`:** Chạy full `taskgate.py` duy nhất 1 lần trong snapshot sạch `build-snap-<ID>/` (dùng `--cache-dir`).
