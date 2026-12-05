@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T464, T465]
 priority: 155
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/typeck/simd/const_selector]
-locks: [compiler/types/typeck.ax, compiler/types/check]
+locks: [compiler/types/typeck.ax, compiler/types/check, compiler/mir/builder.ax]
 spec: [spec/SPEC-42-simd.md]
 covers: [REQ-SIMD-054]
+started: 2026-12-05 13:51:42
+agent: t464a-impl
 ---
 # T464a — shuffle selector as a compile-time constant array
 
@@ -46,3 +48,5 @@ dynamic. T464-QA F1 also notes the restriction carries no `BOOTSTRAP-SHORTCUT(..
 
 ## Log
 - 2026-12-03 created by architect (T311 gate review; T464-QA F1)
+- 2026-12-05 13:54 coordinator: widened `locks:` to include `compiler/mir/builder.ax` (`SIMD_SHAPE_SHUFFLE` lowering must read evaluated const selectors from THIR in addition to typeck validation).
+- 2026-12-05 13:51:42 started (attempt 1) t464a-impl

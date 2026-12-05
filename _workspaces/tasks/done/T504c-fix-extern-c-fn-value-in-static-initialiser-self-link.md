@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T504b]
 priority: 153
-status: doing
+status: done
 attempts: 1
 paths: [tests/run/ffi/static_extern_c_fn_table.ax]
 locks: [compiler/backend/session.ax, compiler/lir/builder.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0053-addr-overlay-layout-recursion-and-shadow-aliasing.md]
 covers: [REQ-FFI-034]
 started: 2026-12-05 09:23:56
-agent: t504c-impl
+finished: 2026-12-05 14:04:44
 ---
 # T504c — `extern "C" fn` values inside static initialisers
 
@@ -47,3 +47,4 @@ call path fixed by T504b.
 ## Log
 - 2026-12-03 created by architect (T311 gate review; T504b-QA N1/N2)
 - 2026-12-05 09:23:56 started (attempt 1) t504c-impl
+- 2026-12-05 14:04:44 accepted by QA -> done
