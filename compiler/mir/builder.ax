@@ -11091,6 +11091,29 @@ fn mb_simd_build_args(b: mut_view<MirBuilder>, args: *mut HirExpr, ops: *mut Mir
     n
 }
 
+fn mb_simd_unwrap_block(e: *mut HirExpr) -> *mut HirExpr {
+    let mut cur = e;
+    let mut depth: usize = 0;
+    while (cur as usize) != 0 && depth < 16 {
+        let ek = unsafe { (*cur).kind };
+        if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME {
+            let blk: *mut HirBlock = unsafe { (*cur).block };
+            if (blk as usize) != 0 && (unsafe { (*blk).stmts as usize }) != 0 {
+                let s0: *mut HirStmt = unsafe { (*blk).stmts };
+                if (unsafe { (*s0).next as usize }) == 0 &&
+                   (unsafe { (*s0).kind }) == HIR_STMT_EXPR &&
+                   !(unsafe { (*s0).has_semi }) {
+                    cur = unsafe { (*s0).expr };
+                    depth = depth + 1;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    cur
+}
+
 fn mb_try_build_simd_call(
     b: mut_view<MirBuilder>,
     expr: *mut HirExpr,
@@ -11114,27 +11137,75 @@ fn mb_try_build_simd_call(
     let arg0_ty = if (args as usize) != 0 { mb_expr_ty(mut_view(*b), args) } else { TypeId { v: 0u32 } };
     let a0info = mb_simd_info(view(*b), TypeId { v: arg0_ty.v });
     if si.shape == SIMD_SHAPE_SHUFFLE {
-        // Operands: lhs, rhs, then the constant selectors of the `[M]u32` literal (checked by typeck).
+        // Operands: lhs, rhs, then the M constant `u32` selectors (validated & recorded by typeck).
         let a1: *mut HirExpr = if (args as usize) != 0 { unsafe { (*args).next } } else { 0 as *mut HirExpr };
-        let a2: *mut HirExpr = if (a1 as usize) != 0 { unsafe { (*a1).next } } else { 0 as *mut HirExpr };
-        let mut m: usize = 0;
-        let mut e: *mut HirExpr = if (a2 as usize) != 0 { unsafe { (*a2).elems } } else { 0 as *mut HirExpr };
-        while (e as usize) != 0 {
-            m = m + 1;
-            e = unsafe { (*e).next };
-        }
+        let a2_raw: *mut HirExpr = if (a1 as usize) != 0 { unsafe { (*a1).next } } else { 0 as *mut HirExpr };
+        let a2: *mut HirExpr = mb_simd_unwrap_block(a2_raw);
+        let m: usize = rinfo.lanes as usize;
         let ops = mb_simd_alloc_ops(mut_view(*b), 2 + m);
         let n = mb_simd_build_args(mut_view(*b), args, ops, 2, sp);
         let u32_v = unsafe { (*b.thir).interner.t_u32.v };
         let mut j: usize = 0;
-        e = if (a2 as usize) != 0 { unsafe { (*a2).elems } } else { 0 as *mut HirExpr };
-        while (e as usize) != 0 {
-            let val = unsafe { (*e).literal.int_val };
-            let c_op = mb_intr_const_op(u32_v, val);
-            let jp = unsafe { mir_op_at(ops, n + j) };
-            unsafe { mir_copy_operand(mut_view(*jp), view(c_op)); }
-            j = j + 1;
-            e = unsafe { (*e).next };
+        let a2k: u8 = if (a2 as usize) != 0 { unsafe { (*a2).kind } } else { 0u8 };
+        if a2k == HIR_EXPR_ARRAY && (unsafe { (*a2).count_expr } as usize) == 0 {
+            let mut e: *mut HirExpr = unsafe { (*a2).elems };
+            while (e as usize) != 0 && j < m {
+                let vp = unsafe { thir_get_expr_variant(view(*b.thir), e as *const HirExpr) };
+                let val: u64 = if (vp as usize) != 0 {
+                    (unsafe { *vp }) as u64
+                } else {
+                    mb_eval_const_int_expr(view(*b), e)
+                };
+                let c_op = mb_intr_const_op(u32_v, val);
+                let jp = unsafe { mir_op_at(ops, n + j) };
+                unsafe { mir_copy_operand(mut_view(*jp), view(c_op)); }
+                j = j + 1;
+                e = unsafe { (*e).next };
+            }
+        } else if a2k == HIR_EXPR_ARRAY && (unsafe { (*a2).count_expr } as usize) != 0 {
+            let elem: *mut HirExpr = unsafe { (*a2).elems };
+            let vp = if (elem as usize) != 0 {
+                unsafe { thir_get_expr_variant(view(*b.thir), elem as *const HirExpr) }
+            } else {
+                0 as *mut u32
+            };
+            let val: u64 = if (vp as usize) != 0 {
+                (unsafe { *vp }) as u64
+            } else {
+                mb_eval_const_int_expr(view(*b), elem)
+            };
+            while j < m {
+                let c_op = mb_intr_const_op(u32_v, val);
+                let jp = unsafe { mir_op_at(ops, n + j) };
+                unsafe { mir_copy_operand(mut_view(*jp), view(c_op)); }
+                j = j + 1;
+            }
+        } else {
+            let mut csym_v: u32 = 0u32;
+            if a2k == HIR_EXPR_PATH {
+                csym_v = unsafe { (*a2).path.symbol.v };
+            } else if a2k == HIR_EXPR_FIELD {
+                let mp = unsafe { thir_get_expr_method(view(*b.thir), a2 as *const HirExpr) };
+                if (mp as usize) != 0 && (unsafe { (**mp).kind }) == HIR_ITEM_CONST {
+                    csym_v = unsafe { (**mp).symbol.v };
+                }
+            }
+            let cv = if csym_v != 0u32 {
+                unsafe { sym_constmap_get(view((*b.thir).symbol_consts), SymbolId { v: csym_v }) }
+            } else {
+                0 as *mut ConstValue
+            };
+            if (cv as usize) != 0 && (unsafe { (*cv).kind }) == CONST_AGGREGATE &&
+               (unsafe { (*cv).agg_data as usize }) != 0 && (unsafe { (*cv).agg_size }) >= m * 4 {
+                let base_addr = (unsafe { (*cv).agg_data }) as usize;
+                while j < m {
+                    let val = (unsafe { *((base_addr + j * 4) as *const u32) }) as u64;
+                    let c_op = mb_intr_const_op(u32_v, val);
+                    let jp = unsafe { mir_op_at(ops, n + j) };
+                    unsafe { mir_copy_operand(mut_view(*jp), view(c_op)); }
+                    j = j + 1;
+                }
+            }
         }
         let lanes = (a0info.lanes & 0xFFFFFFFFu64) | ((m as u64) << 32u64);
         mb_simd_emit(mut_view(*b), view(target), MIR_RVALUE_SHUFFLE, 0u8, lanes, ops, n + j, sp);
