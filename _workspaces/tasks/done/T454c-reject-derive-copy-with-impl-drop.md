@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T454a]
 priority: 150
-status: doing
+status: done
 attempts: 1
 paths: [tests/ui/copy_drop]
 locks: [compiler/types/typeck.ax, compiler/types/types.ax, compiler/diag, compiler/types/check]
 spec: [spec/SPEC-61-reflection-derive.md, spec/SPEC-12-drop.md, spec/SPEC-10-ownership.md, spec/diagnostics.md]
 covers: [REQ-CORE-627]
 started: 2026-12-05 07:31:31
-agent: t454c-impl
+finished: 2026-12-05 13:22:22
 ---
 # T454c — `@derive(Copy)` + `impl Drop` is a compile error
 
@@ -57,3 +57,4 @@ never moved, so a destructor would run once per copy (double release of the reso
 ## Log
 - 2026-12-03 created by architect (unblock-T454a follow-up)
 - 2026-12-05 07:31:31 started (attempt 1) t454c-impl
+- 2026-12-05 13:22:22 accepted by QA -> done
