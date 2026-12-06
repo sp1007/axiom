@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T457, T458, T458a, T459, T460, T466]
 priority: 149
-status: doing
+status: done
 attempts: 1
 paths: [compiler/types, compiler/mir, compiler/target/x64, std/num, tests/run/float16]
-locks: [compiler/verify/verifier.ax, compiler/interp, compiler/interp_opt/session.ax, compiler/lir, compiler/diag/code.ax, compiler/resolve/resolver.ax, std/core/float.ax]
+locks: [compiler/verify/verifier.ax, compiler/interp, compiler/interp_opt/session.ax, compiler/lir, compiler/diag/code.ax, compiler/resolve/resolver.ax, std/core/float.ax, tests/encode/axiom/gnu_as_vectors.ax]
 spec: [spec/SPEC-41-floating-point.md, spec/SPEC-42-simd.md, spec/decisions/ADR-0039-p12-p22-systems-web-zeroday-opengl-expansion.md]
 covers: [REQ-SIMD-108, REQ-SIMD-109, REQ-SIMD-110]
 started: 2026-12-06 09:10:37
-agent: t480-impl
+finished: 2026-12-06 14:25:36
 ---
 # T480 — E12.2 IEEE-754 f16 scalar lattice, bf16 storage/SIMD model & SSE2/F16C lowering
 
@@ -49,4 +49,6 @@ Implement IEEE-754 half-precision `f16` in the type promotion lattice and runtim
 - 2026-11-24 depends += T458, T458a, T460, T466 and locks corrected: the task uses the float oracle, bit intrinsics, std.core.float and std.simd, and named a path that does not exist (architect, unblock-T458, ADR-0049)
 - 2026-12-06 10:05 coordinator: widened `locks:` to include `compiler/resolve/resolver.ax` (recognize `f16` as a compiler-known primitive head without shifting prelude SymbolIds).
 - 2026-12-06 10:30 coordinator: widened `locks:` to include `compiler/interp_opt/session.ax` (allow `TY_F16` in `const` evaluation alongside `TY_F32`/`TY_F64` for `f16` associated constants).
+- 2026-12-06 14:18 coordinator: widened `locks:` to include `tests/encode/axiom/gnu_as_vectors.ax` (`encode/encode_tables_current.test` requires regenerating encode vectors after editing `compiler/target/x64/encode.ax`).
 - 2026-12-06 09:10:37 started (attempt 1) t480-impl
+- 2026-12-06 14:25:36 accepted by QA -> done

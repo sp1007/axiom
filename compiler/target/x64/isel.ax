@@ -37,8 +37,10 @@ use compiler.types.types.TY_PTR
 use compiler.types.types.TY_VIEW
 use compiler.types.types.TY_MUT_VIEW
 use compiler.types.types.TY_CLOSURE
+use compiler.types.types.TY_F16
 use compiler.types.types.TY_F32
 use compiler.types.types.TY_F64
+use compiler.types.types.TYPEID_F16
 use compiler.types.types.TYPEID_F32
 use compiler.types.types.TYPEID_F64
 use compiler.types.types.type_get
@@ -328,6 +330,9 @@ use compiler.target.x64.encode.X64_MI_FAND
 use compiler.target.x64.encode.X64_MI_FPREM
 use compiler.target.x64.encode.X64_MI_U128TOF
 use compiler.target.x64.encode.X64_MI_F2I128
+use compiler.target.x64.encode.X64_MI_CVTF16_TO_F32
+use compiler.target.x64.encode.X64_MI_CVTF32_TO_F16
+use compiler.target.x64.encode.X64_MI_CVTF64_TO_F16
 use compiler.target.x64.encode.x64_reg_is_xmm
 pub use compiler.target.x64.encode.X64_MI_ADD
 pub use compiler.target.x64.encode.X64_MI_SUB
@@ -3101,6 +3106,22 @@ pub fn x64_float_size(ty: TypeId, interner: view<TypeInterner>) -> u8 {
     }
 }
 
+// T480 (ADR-0039 Pillar 1, P12 E12.2): true for IEEE-754 binary16 (stored in 16-bit GPR slots).
+pub fn x64_is_f16(ty: TypeId, interner: view<TypeInterner>) -> bool {
+    let v = ty.v;
+    if v == 0u32 {
+        return false;
+    }
+    if v == TYPEID_F16 {
+        return true;
+    }
+    let t = type_get(interner, ty);
+    if (t as usize) == 0 {
+        return false;
+    }
+    (unsafe { (*t).kind }) == TY_F16
+}
+
 fn isel_fmi_rr(mi: mut_view<X64MIBody>, mbb: mut_view<X64MIBb>, opc: u32, fsz: u8, r0: i32, r1: i32) -> *mut X64MI {
     let inst = isel_alloc_mi(mut_view(*mi), mut_view(*mbb), opc, fsz, 2u8);
     unsafe {
@@ -3355,7 +3376,7 @@ fn isel_lower_float_inst(
     let op_v = unsafe { (*inst).operand.v };
     let bw = unsafe { (*inst).bit_width };
     let dty = isel_vreg_ty(lir, dest_v);
-    let dfsz = x64_float_size(dty, interner);
+    let dfsz = x64_float_size(TypeId { v: dty.v }, interner);
 
     if kind == LIR_INST_FCMP {
         let fsz0 = x64_float_size(isel_vreg_ty(lir, lhs_v), interner);
@@ -3392,7 +3413,24 @@ fn isel_lower_float_inst(
     }
 
     let sfsz = x64_float_size(isel_vreg_ty(lir, op_v), interner);
+    let is_src_f16 = x64_is_f16(isel_vreg_ty(lir, op_v), interner);
+    let is_dst_f16 = x64_is_f16(TypeId { v: dty.v }, interner);
     if kind == LIR_INST_FNEG || kind == LIR_INST_FABS || kind == LIR_INST_FSQRT {
+        if is_src_f16 || is_dst_f16 {
+            isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, op_v);
+            if kind == LIR_INST_FSQRT {
+                isel_fmi_0(mut_view(*mi), mut_view(*mbb), X64_MI_CVTF16_TO_F32, 4u8);
+                isel_fmi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_FSQRT, 4u8, REG_XMM0, REG_XMM0);
+                isel_fmi_0(mut_view(*mi), mut_view(*mbb), X64_MI_CVTF32_TO_F16, 4u8);
+            } else if kind == LIR_INST_FABS {
+                isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_AND, REG_RAX, 0x7FFFi64);
+            } else {
+                isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_XOR, REG_RAX, 0x8000i64);
+                isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_AND, REG_RAX, 0xFFFFi64);
+            }
+            isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
+            return true;
+        }
         let fsz = if dfsz != 0u8 { dfsz } else if sfsz != 0u8 { sfsz } else { 8u8 };
         isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM0, op_v, fsz);
         if kind == LIR_INST_FSQRT {
@@ -3406,6 +3444,13 @@ fn isel_lower_float_inst(
         return true;
     }
     if kind == LIR_INST_FBITCAST {
+        if is_src_f16 || is_dst_f16 || bw == 16u32 {
+            // T480: f16 <-> u16 pure 16-bit reinterpretation in GPR.
+            isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, op_v);
+            isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_AND, REG_RAX, 0xFFFFi64);
+            isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
+            return true;
+        }
         if sfsz != 0u8 {
             // to_bits: XMM -> GPR via MOVD (4, zero-extends RAX[63:32]) / MOVQ (8).
             isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM0, op_v, sfsz);
@@ -3421,6 +3466,22 @@ fn isel_lower_float_inst(
         return true;
     }
     if kind == LIR_INST_FPEXT || kind == LIR_INST_FPTRUNC {
+        if is_src_f16 {
+            isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, op_v);
+            isel_fmi_0(mut_view(*mi), mut_view(*mbb), X64_MI_CVTF16_TO_F32, 4u8);
+            if dfsz == 8u8 {
+                isel_fmi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_CVTF2F, 8u8, REG_XMM0, REG_XMM0);
+            }
+            isel_f_store_x(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+            return true;
+        }
+        if is_dst_f16 {
+            let src_sz: u8 = if sfsz == 4u8 { 4u8 } else { 8u8 };
+            isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM0, op_v, src_sz);
+            isel_fmi_0(mut_view(*mi), mut_view(*mbb), if src_sz == 4u8 { X64_MI_CVTF32_TO_F16 } else { X64_MI_CVTF64_TO_F16 }, src_sz);
+            isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
+            return true;
+        }
         let src_sz: u8 = if kind == LIR_INST_FPEXT { 4u8 } else { 8u8 };
         let dst_sz: u8 = if kind == LIR_INST_FPEXT { 8u8 } else { 4u8 };
         isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM0, op_v, src_sz);
@@ -3429,7 +3490,7 @@ fn isel_lower_float_inst(
         return true;
     }
     if kind == LIR_INST_SITOFP || kind == LIR_INST_UITOFP {
-        let fsz = if dfsz != 0u8 { dfsz } else { 8u8 };
+        let fsz = if is_dst_f16 { 4u8 } else if dfsz != 0u8 { dfsz } else { 8u8 };
         let is_signed = kind == LIR_INST_SITOFP;
         if bw > 64u32 {
             let src = isel_f_resolve(ctxp, op_v);
@@ -3455,13 +3516,23 @@ fn isel_lower_float_inst(
             isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, op_v);
             isel_f_emit_from_int64(mut_view(*mi), mut_view(*mbb), fsz, if bw == 0u32 { 64u32 } else { bw }, is_signed);
         }
-        isel_f_store_x(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        if is_dst_f16 {
+            isel_fmi_0(mut_view(*mi), mut_view(*mbb), X64_MI_CVTF32_TO_F16, 4u8);
+            isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
+        } else {
+            isel_f_store_x(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        }
         return true;
     }
     // FPTOSI / FPTOUI
-    let fsz = if sfsz != 0u8 { sfsz } else { 8u8 };
+    let fsz = if is_src_f16 { 4u8 } else if sfsz != 0u8 { sfsz } else { 8u8 };
     let is_signed = kind == LIR_INST_FPTOSI;
-    isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM0, op_v, fsz);
+    if is_src_f16 {
+        isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, op_v);
+        isel_fmi_0(mut_view(*mi), mut_view(*mbb), X64_MI_CVTF16_TO_F32, 4u8);
+    } else {
+        isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM0, op_v, fsz);
+    }
     if bw > 64u32 {
         let f2 = isel_alloc_mi(mut_view(*mi), mut_view(*mbb), X64_MI_F2I128, fsz, 1u8);
         unsafe {
