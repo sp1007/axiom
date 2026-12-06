@@ -408,6 +408,32 @@ def find_duplicate_modules(names):
     return dups
 
 
+SPLIT_SUBMODULES = {
+    "compiler.types.typeck": "compiler.types.check.",
+    "compiler.mir.builder": "compiler.mir.lower.",
+    "compiler.interp.interp": "compiler.interp.exec.",
+    "compiler.driver.pipeline": "compiler.driver.stages.",
+}
+
+
+def _expand_split_submodules(names, files):
+    """Auto-include ADR-0054 D3 split submodules right after their entry module."""
+    existing = {_canonical_module_name(n) for n in names}
+    out = []
+    for raw_name in names:
+        out.append(raw_name)
+        prefix = SPLIT_SUBMODULES.get(_canonical_module_name(raw_name))
+        if prefix:
+            subs = sorted(
+                k for k in files
+                if k.startswith(prefix) and not k.endswith(".mod") and _canonical_module_name(k) not in existing
+            )
+            for sub in subs:
+                out.append(sub)
+                existing.add(_canonical_module_name(sub))
+    return out
+
+
 def assemble_compiler_modules(mod_list, root=ROOT, caller=None):
     files = compiler_module_files(root)
     names = [m[0] if isinstance(m, tuple) else m for m in mod_list]
@@ -418,6 +444,7 @@ def assemble_compiler_modules(mod_list, root=ROOT, caller=None):
         if caller is None:
             caller = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "<unknown caller>"
         raise ValueError("duplicate module(s) %s in module list of %s" % (dups, caller))
+    names = _expand_split_submodules(names, files)
     name_set = set(names)
     has_own_session = (
         "compiler.own_mir_verify.session" in name_set
@@ -460,6 +487,13 @@ def assemble_compiler_modules(mod_list, root=ROOT, caller=None):
                     "use _typeck_diag_shim._shim_diag_sink_report as diag_sink_report",
                     1,
                 )
+
+        if raw_name.startswith("compiler.types.check.") and has_own_session:
+            src = src.replace(
+                "use compiler.diag.emitter.diag_sink_report",
+                "use _typeck_diag_shim._shim_diag_sink_report as diag_sink_report",
+                1,
+            )
 
         if raw_name == "compiler.interp_opt.session" and has_own_session:
             src = src.replace(

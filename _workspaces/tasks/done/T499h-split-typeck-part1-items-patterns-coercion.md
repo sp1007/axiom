@@ -8,7 +8,7 @@ model: opus
 gate_model: sonnet
 depends: [T499g]
 priority: 183
-status: doing
+status: done
 attempts: 1
 paths: [compiler/types/typeck.ax, compiler/types/check, tools/refactor_equiv.py, tools/tests/test_refactor_equiv.py]
 locks: [compiler/README.md, tools/archcheck_rules.txt, tools/affected_map.txt, tests/selfhost/bundle_common.py]
@@ -16,7 +16,7 @@ spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
 timeout_min: 300
 started: 2026-12-06 22:06:48
-agent: t499h-impl
+finished: 2026-12-07 01:55:48
 ---
 # T499h — Split compiler/types/typeck.ax, part 1 (items/signatures, patterns, coercion + numeric lattice) into compiler/types/check/
 
@@ -57,3 +57,4 @@ monolith files (each has its own task).
 
 ## Log
 - 2026-12-06 22:06:48 started (attempt 1) t499h-impl
+- 2026-12-07 01:55:48 accepted by QA -> done

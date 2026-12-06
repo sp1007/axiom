@@ -101,6 +101,9 @@ Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archchec
 | `compiler/typeck/` | Session wiring for type checking & THIR rendering | `session_typeck_into`, `session_render_thir_into` | `types` (session) | Session |
 | `compiler/typeck_traits/` | Session wiring for typeck, trait solving & monomorphization | `session_typeck_and_seed_mono` | `traits` (session) | Session |
 | `compiler/types/` | Type interner, layout/size/align, exhaustiveness & type checker | `type_layout`, `match_check_exhaustiveness_with_tv` | `types` | Core |
+| `compiler/types/check/coercion.ax` | Typeck split seam: coercion, numeric promotion lattice & literal/arithmetic checks | `coerce`, `join_int`, `check_binary` | `types` | Core |
+| `compiler/types/check/items.ax` | Typeck split seam: item collection, signatures, path type lookup & item validation | `hir_type_to_typeid`, `lookup_path_type`, `typeck_pass1a`, `finalize_types` | `types` | Core |
+| `compiler/types/check/patterns.ax` | Typeck split seam: pattern typing, irrefutability, bindings & pattern/loop desugaring | `check_pat`, `is_pat_irrefutable`, `desugar_for` | `types` | Core |
 | `compiler/verify/` | Structural MIR verifier, pass contracts & translation validation | `verify_types_compatible`, `verify_check_place_projections` | `verify` | Core |
 
 ---
