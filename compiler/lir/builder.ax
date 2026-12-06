@@ -949,12 +949,12 @@ fn lb_cache_put_const(c: *mut LirSymCache, arena: *mut Arena, sym_v: u32, val: *
 // T504a: records `it` when it is an `@addr(E) fn` whose `E` is not a single literal (those keep the T504 trampoline only).
 fn lb_cache_note_placed(c: *mut LirSymCache, arena: *mut Arena, it: *mut HirItem) {
     let src: *mut HirItem = unsafe { (*it).addr_src };
-    if (src as usize) == 0 {
+    if (src as usize) == 0 || (unsafe { (*it).body as usize }) == 0 {
         return;
     }
     if (unsafe { (*src).kind }) != HIR_ITEM_FN {
         let e: *mut HirExpr = unsafe { (*src).expr };
-        if (e as usize) == 0 || (unsafe { (*e).kind }) == HIR_EXPR_LITERAL {
+        if (e as usize) == 0 {
             return;
         }
     }
@@ -2833,6 +2833,296 @@ pub fn lir_build_placed_redirect_helper(
     b.cur_inst_count = 0;
     let ret_addr = emit_stack_addr(mut_view(b), 0u32);
     emit_store(mut_view(b), ret_addr, res);
+    let bb_ptr = finish_bb_insts(mut_view(b), b.cur_bb);
+    unsafe {
+        lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_RETURN);
+    }
+
+    if b.has_ice {
+        return 0 as *mut LirBody;
+    }
+    unsafe {
+        (*lir).slots = b.slots;
+        (*lir).slot_count = b.slot_count;
+        (*lir).vregs = if b.vreg_count > 0 { b.vregs } else { 0 as *mut LirVReg };
+        (*lir).vreg_count = b.vreg_count;
+        (*lir).bbs = if b.bb_count > 0 { b.bbs } else { 0 as *mut LirBb };
+        (*lir).bb_count = b.bb_count;
+    }
+    lir
+}
+
+// T504g: one hosted placed-`fn` slot inside a `static` or aggregate `const` table that must be
+// relocated through `lb_fn_value` (evaluating `A = E` and installing any reservable trampoline)
+// during hosted startup before user `main`/`@entry` executes.
+pub struct LirPlacedSlotReloc {
+    pub target_sym: *const u8,
+    pub target_sym_len: usize,
+    pub byte_offset: usize,
+    pub fn_sym_v: u32,
+}
+
+pub struct LirPlacedSlotList {
+    pub items: *mut LirPlacedSlotReloc,
+    pub count: usize,
+    pub cap: usize,
+}
+
+unsafe fn lir_placed_slot_at(base: *mut LirPlacedSlotReloc, idx: usize) -> *mut LirPlacedSlotReloc {
+    ((base as usize) + lir_mul_usize(idx, size_of<LirPlacedSlotReloc>())) as *mut LirPlacedSlotReloc
+}
+
+pub fn lir_placed_slot_list_push(
+    arena: mut_view<Arena>,
+    list: mut_view<LirPlacedSlotList>,
+    target_sym: *const u8,
+    target_sym_len: usize,
+    byte_offset: usize,
+    fn_sym_v: u32
+) {
+    if list.count >= list.cap {
+        let new_cap: usize = if list.cap == 0 { 16 } else { lir_mul_usize(list.cap, 2) };
+        let new_items = arena_alloc_raw(
+            mut_view(*arena),
+            lir_mul_usize(new_cap, size_of<LirPlacedSlotReloc>()),
+            align_of<LirPlacedSlotReloc>()
+        ) as *mut LirPlacedSlotReloc;
+        let mut i: usize = 0;
+        while i < list.count {
+            unsafe {
+                let dst = lir_placed_slot_at(new_items, i);
+                let src = lir_placed_slot_at(list.items, i);
+                (*dst).target_sym = (*src).target_sym;
+                (*dst).target_sym_len = (*src).target_sym_len;
+                (*dst).byte_offset = (*src).byte_offset;
+                (*dst).fn_sym_v = (*src).fn_sym_v;
+            }
+            i = i + 1;
+        }
+        list.items = new_items;
+        list.cap = new_cap;
+    }
+    unsafe {
+        let slot = lir_placed_slot_at(list.items, list.count);
+        (*slot).target_sym = target_sym;
+        (*slot).target_sym_len = target_sym_len;
+        (*slot).byte_offset = byte_offset;
+        (*slot).fn_sym_v = fn_sym_v;
+    }
+    list.count = list.count + 1;
+}
+
+fn lb_is_entry_or_main_fn(b: view<LirBuilder>) -> bool {
+    if (b.mir as usize) == 0 || (b.hir as usize) == 0 || (b.str_in as usize) == 0 {
+        return false;
+    }
+    let sym_v = unsafe { (*b.mir).sym.v };
+    if sym_v == 0u32 {
+        return false;
+    }
+    let it = lb_fn_item_of(b, sym_v);
+    if (it as usize) == 0 {
+        return false;
+    }
+    let nm = unsafe { interner_get(view(*b.str_in), (*it).name) };
+    if lb_sv_is(view(nm), "main") {
+        return true;
+    }
+    let mut attr = unsafe { (*it).attrs };
+    while (attr as usize) != 0 {
+        let an = unsafe { interner_get(view(*b.str_in), (*attr).name) };
+        if lb_sv_is(view(an), "entry") {
+            return true;
+        }
+        attr = unsafe { (*attr).next };
+    }
+    false
+}
+
+fn lb_call_init_placed_fn_slots(b: mut_view<LirBuilder>) {
+    if (b.interner as usize) == 0 || (unsafe { (*b.interner).fixed_unhosted }) || (b.hir as usize) == 0 {
+        return;
+    }
+    let c = lb_get_sym_cache(view(*b));
+    if (c as usize) == 0 || (unsafe { (*c).placed_count }) == 0 {
+        return;
+    }
+    let unit_ty: u32 = unsafe { (*b.interner).t_unit.v };
+    let sym_sv = lb_str_view("__ax_init_placed_fn_slots");
+    let sym = lb_alloc_cstr(b.arena, sym_sv.ptr, sym_sv.len);
+    let mut dummy: u32 = 0u32;
+    let dummy_ptr = unsafe { address_of_mut(dummy) as *mut TypeId };
+    let callee_ty = unsafe {
+        intern_fn_ty(mut_view(*b.interner), false, StrId { v: 0u32 }, dummy_ptr, 0, TypeId { v: unit_ty })
+    };
+    let call_inst = push_new_inst(mut_view(*b), LIR_INST_CALL);
+    unsafe {
+        (*call_inst).sym_name = sym.ptr;
+        (*call_inst).sym_len = sym.len;
+        (*call_inst).callee_ty.v = callee_ty.v;
+        (*call_inst).dst_addr.v = LIR_VREG_NONE;
+        (*call_inst).callee_vreg.v = LIR_VREG_NONE;
+    }
+    let next_bb = add_lir_bb(mut_view(*b));
+    finish_jmp_bb(mut_view(*b), b.cur_bb, next_bb as u32);
+    b.cur_bb = next_bb;
+    b.cur_inst_count = 0;
+}
+
+// T504g: builds the per-module `__ax_init_placed_fn_slots()` LIR body when the module declares
+// any hosted defined `@addr`/`@at` functions (or has recorded `placed_slots`). Returns null when
+// `fixed_unhosted` is set or neither `placed_count` nor `placed_slots.count` is non-zero.
+pub fn lir_build_placed_slots_init_helper(
+    arena: mut_view<Arena>,
+    hir: *const HirFile,
+    interner: *mut TypeInterner,
+    str_in: *const StrInterner,
+    const_table: *const LirConstTable,
+    placed_slots: view<LirPlacedSlotList>,
+    is_opt: bool,
+    out_fn_ty: mut_view<*const AxType>
+) -> *mut LirBody {
+    if (interner as usize) == 0 || (unsafe { (*interner).fixed_unhosted }) || (hir as usize) == 0 {
+        return 0 as *mut LirBody;
+    }
+    let probe = LirBuilder {
+        arena: 0 as *mut Arena,
+        interner: interner,
+        mir: 0 as *const MirBody,
+        hir: hir,
+        str_in: str_in,
+        const_table: const_table,
+        slots: 0 as *mut LirStackSlot,
+        slot_count: 0,
+        slot_cap: 0,
+        vregs: 0 as *mut LirVReg,
+        vreg_count: 0,
+        vreg_cap: 0,
+        bbs: 0 as *mut LirBb,
+        bb_count: 0,
+        bb_cap: 0,
+        cur_bb: 0,
+        cur_insts: 0 as *mut LirInst,
+        cur_inst_count: 0,
+        cur_inst_cap: 0,
+        is_opt: is_opt,
+        has_fn_ty: true,
+        param_is_indirect_ptr: 0 as *mut u8,
+        param_ptr_count: 0,
+        local_addr_taken: 0 as *mut u8,
+        local_addr_count: 0,
+        slot_remap: 0 as *mut u32,
+        slot_remap_count: 0,
+        copy_slot_tys: 0 as *mut u32,
+        copy_slot_ids: 0 as *mut u32,
+        copy_slot_used: 0 as *mut u8,
+        copy_slot_count: 0,
+        copy_slot_cap: 0,
+        bfs_visited: 0 as *mut u8,
+        bfs_queue: 0 as *mut u32,
+        bfs_cap: 0,
+        has_ice: false,
+        fixed_tmp: 0 as *mut u8,
+        fixed_ref_ctx: false,
+        fixed_mbi_slot: LIR_VREG_NONE,
+    };
+    let c = lb_get_sym_cache(view(probe));
+    let pcnt = if (c as usize) != 0 { unsafe { (*c).placed_count } } else { 0 };
+    if pcnt == 0 && placed_slots.count == 0 {
+        return 0 as *mut LirBody;
+    }
+
+    let usize_ty: u32 = unsafe { (*interner).t_usize.v };
+    let unit_ty: u32 = unsafe { (*interner).t_unit.v };
+    let mut dummy: u32 = 0u32;
+    let dummy_ptr = unsafe { address_of_mut(dummy) as *mut TypeId };
+    let fn_ty_id = unsafe {
+        intern_fn_ty(mut_view(*interner), false, StrId { v: 0u32 }, dummy_ptr, 0, TypeId { v: unit_ty })
+    };
+    *out_fn_ty = unsafe { type_get(view(*interner), fn_ty_id) as *const AxType };
+
+    let lir = lir_body_new(mut_view(*arena));
+    unsafe { (*lir).is_opt = is_opt; }
+    let arena_ptr = unsafe { (*lir).arena };
+
+    let slot_cap: usize = 4;
+    let slot_bytes = lir_mul_usize(slot_cap, size_of<LirStackSlot>());
+    let slots = unsafe { arena_alloc_raw(mut_view(*arena_ptr), slot_bytes, align_of<LirStackSlot>()) as *mut LirStackSlot };
+    unsafe {
+        (*lir_slot_at(slots, 0)).ty.v = unit_ty;
+        (*lir_slot_at(slots, 0)).is_const = false;
+    }
+
+    let init_bb_cap = lir_mul_usize(placed_slots.count, 16) + 16;
+    let init_bb_bytes = lir_mul_usize(init_bb_cap, size_of<LirBb>());
+    let bbs_buf = unsafe { arena_alloc_raw(mut_view(*arena_ptr), init_bb_bytes, align_of<LirBb>()) as *mut LirBb };
+    let mut bi: usize = 0;
+    while bi < init_bb_cap {
+        let bbp = unsafe { lir_bb_at(bbs_buf, bi) };
+        unsafe { lir_bb_reset(mut_view(*bbp), bi as u32); }
+        bi = bi + 1;
+    }
+
+    let mut b = LirBuilder {
+        arena: arena_ptr,
+        interner: interner,
+        mir: 0 as *const MirBody,
+        hir: hir,
+        str_in: str_in,
+        const_table: const_table,
+        slots: slots,
+        slot_count: 1,
+        slot_cap: slot_cap,
+        vregs: 0 as *mut LirVReg,
+        vreg_count: 0,
+        vreg_cap: 0,
+        bbs: bbs_buf,
+        bb_count: 1,
+        bb_cap: init_bb_cap,
+        cur_bb: 0,
+        cur_insts: 0 as *mut LirInst,
+        cur_inst_count: 0,
+        cur_inst_cap: 0,
+        is_opt: is_opt,
+        has_fn_ty: true,
+        param_is_indirect_ptr: 0 as *mut u8,
+        param_ptr_count: 0,
+        local_addr_taken: 0 as *mut u8,
+        local_addr_count: 0,
+        slot_remap: 0 as *mut u32,
+        slot_remap_count: 0,
+        copy_slot_tys: 0 as *mut u32,
+        copy_slot_ids: 0 as *mut u32,
+        copy_slot_used: 0 as *mut u8,
+        copy_slot_count: 0,
+        copy_slot_cap: 0,
+        bfs_visited: 0 as *mut u8,
+        bfs_queue: 0 as *mut u32,
+        bfs_cap: 0,
+        has_ice: false,
+        fixed_tmp: 0 as *mut u8,
+        fixed_ref_ctx: false,
+        fixed_mbi_slot: LIR_VREG_NONE,
+    };
+
+    let mut i: usize = 0;
+    while i < placed_slots.count {
+        let rec = unsafe { lir_placed_slot_at(placed_slots.items, i) };
+        let fn_sym_v = unsafe { (*rec).fn_sym_v };
+        let val = lb_fn_value(mut_view(b), fn_sym_v, usize_ty, 0u32);
+        let sym_copy = lb_alloc_cstr(b.arena, unsafe { (*rec).target_sym }, unsafe { (*rec).target_sym_len });
+        let base_addr = make_vreg(mut_view(b), usize_ty);
+        emit_fn_addr_inst(mut_view(b), base_addr, sym_copy.ptr, sym_copy.len);
+        let boff = unsafe { (*rec).byte_offset };
+        let mut dst_addr = base_addr;
+        if boff != 0 {
+            let off_v = emit_const(mut_view(b), boff as u64, usize_ty);
+            dst_addr = emit_offset(mut_view(b), base_addr, off_v);
+        }
+        emit_store(mut_view(b), dst_addr, val);
+        i = i + 1;
+    }
+
     let bb_ptr = finish_bb_insts(mut_view(b), b.cur_bb);
     unsafe {
         lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_RETURN);
@@ -6202,6 +6492,9 @@ pub fn lir_lower_ext_opt(
                     p = p + 1;
                 }
             }
+        }
+        if i == 0 && lb_is_entry_or_main_fn(view(b)) {
+            lb_call_init_placed_fn_slots(mut_view(b));
         }
 
         let stmt_cnt = unsafe { (*mbb).stmt_count };

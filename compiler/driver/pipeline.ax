@@ -246,10 +246,13 @@ use compiler.backend.session.backend_resolve_item_fn_ty
 use compiler.backend.session.backend_resolve_body_call_types
 use compiler.backend.session.backend_populate_hir_const_aggregates
 use compiler.backend.session.backend_promote_const_aggregates
-use compiler.backend.session.backend_emit_const_tables
+use compiler.backend.session.backend_emit_const_tables_ex
 use compiler.backend.session.backend_lower_fn_to_mc_checked_opt
 use compiler.backend.session.backend_lower_fn_to_mc_checked_timed
 use compiler.backend.session.backend_lower_placed_redirect_helper_to_mc_checked
+use compiler.backend.session.backend_lower_placed_slots_init_helper_to_mc_checked
+use compiler.lir.builder.LirPlacedSlotReloc
+use compiler.lir.builder.LirPlacedSlotList
 use compiler.backend.session.backend_emit_fn_strings_rdata
 use compiler.backend.session.backend_format_const_sym_name
 use compiler.backend.session.backend_format_static_sym_name
@@ -5765,12 +5768,13 @@ fn pipe_emit_statics(
     filter_fid_v: u32,
     include_std_weak: bool,
     rdata_sec_id_v: u32,
+    data_sec_id_v: mut_view<u32>,
     cstr_counter: mut_view<u32>,
     obj: mut_view<ObjModel>,
-    drectve_buf: mut_view<CoffBuf>
+    drectve_buf: mut_view<CoffBuf>,
+    placed_slots: mut_view<LirPlacedSlotList>
 ) {
     let restrict_private: bool = for_lib || (for_obj && filter_fid_v != 0u32);
-    let mut data_sec_id_v: u32 = 0u32;
     let mut bss_sec_id_v: u32 = 0u32;
     let mut bss_offset: u64 = 0u64;
     let hir_ptr = unsafe { address_of(ctx.hir.items) as *const HirFile };
@@ -5817,14 +5821,15 @@ fn pipe_emit_statics(
                     view(ctx.sess.interner),
                     mut_view(*obj),
                     rdata_sec_id_v,
-                    mut_view(data_sec_id_v),
+                    mut_view(*data_sec_id_v),
                     mut_view(bss_sec_id_v),
                     mut_view(bss_offset),
                     mut_view(*cstr_counter),
                     sym_bind,
                     mut_view(out_sec_v),
                     mut_view(out_off),
-                    mut_view(out_sz)
+                    mut_view(out_sz),
+                    mut_view(*placed_slots)
                 );
                 if is_build_mode && has_export {
                     let sname_sv = interner_get(view(ctx.sess.interner), unsafe { (*sit).name });
@@ -8050,7 +8055,13 @@ fn driver_emit_objmodel_filtered_ex(
     bt0 = bt_add(mut_view(*ctx), BT_COLLECT, bt0);
     let mut cstr_counter: u32 = 0u32;
     let mut panic_counter: u32 = 0u32;
-    let ctable = backend_emit_const_tables(
+    let mut data_sec_id_v: u32 = 0u32;
+    let mut placed_slots = LirPlacedSlotList {
+        items: 0 as *mut LirPlacedSlotReloc,
+        count: 0,
+        cap: 0,
+    };
+    let ctable = backend_emit_const_tables_ex(
         mut_view(ctx.backend_arena),
         bodies_buf as *const *mut MirBody,
         fn_count,
@@ -8059,7 +8070,9 @@ fn driver_emit_objmodel_filtered_ex(
         view(ctx.sess.interner),
         mut_view(*obj),
         SectionId { v: rdata_id_v },
-        mut_view(cstr_counter)
+        mut_view(data_sec_id_v),
+        mut_view(cstr_counter),
+        mut_view(placed_slots)
     );
 
     pipe_emit_tls_statics(mut_view(*ctx), filter_fid_v, mut_view(*obj));
@@ -8355,10 +8368,97 @@ fn driver_emit_objmodel_filtered_ex(
         filter_fid_v,
         include_std_weak,
         rdata_id_v,
+        mut_view(data_sec_id_v),
         mut_view(cstr_counter),
         mut_view(*obj),
-        mut_view(drectve_buf)
+        mut_view(drectve_buf),
+        mut_view(placed_slots)
     );
+
+    let mut pi_layout = X64FrameLayout {
+        slot_offsets: 0 as *mut i32,
+        slot_count: 0u32,
+        frame_size: 0u32,
+    };
+    let mut pi_lir: *mut LirBody = 0 as *mut LirBody;
+    let mut pi_mi: *mut X64MIBody = 0 as *mut X64MIBody;
+    let pi_err = backend_lower_placed_slots_init_helper_to_mc_checked(
+        mut_view(ctx.backend_arena),
+        hir_ptr,
+        ti_ptr,
+        str_in_ptr as *const StrInterner,
+        ctable as *const LirConstTable,
+        view(placed_slots),
+        mut_view(pi_lir),
+        mut_view(pi_mi),
+        mut_view(pi_layout),
+        run_opt
+    );
+    if pi_err != X64_VERIFY_OK {
+        coff_buf_free(mut_view(drectve_buf));
+        return false;
+    }
+    if (pi_mi as usize) != 0 {
+        backend_emit_fn_strings_rdata(
+            mut_view(ctx.backend_arena),
+            unsafe { mut_view(*pi_mi) },
+            mut_view(*obj),
+            SectionId { v: rdata_id_v },
+            (fn_count + 1) as u32
+        );
+        let pi_text_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+        unsafe {
+            while ((*pi_text_sec).bytes_len % 16) != 0 {
+                x64_nop(mut_view(*pi_text_sec));
+            }
+        }
+        let pi_start = unsafe { (*pi_text_sec).bytes_len as u64 };
+        if is_build_mode {
+            driver_emit_build_mi_body_obj(
+                mut_view(ctx.backend_arena),
+                SectionId { v: text_id_v },
+                SectionId { v: rdata_id_v },
+                unsafe { view(*pi_mi) },
+                view(pi_layout),
+                mut_view(*obj),
+                mut_view(panic_counter)
+            );
+        } else {
+            x64_frame_emit_prologue(unsafe { mut_view(*pi_text_sec) }, view(pi_layout));
+            let mut pb: usize = 0;
+            let pi_bb_cnt = unsafe { (*pi_mi).bb_count };
+            while pb < pi_bb_cnt {
+                let pi_mbb = unsafe { x64_mi_bb_at((*pi_mi).bbs, pb) };
+                let mut pi_inst = unsafe { (*pi_mbb).first_inst };
+                while (pi_inst as usize) != 0 {
+                    unsafe {
+                        let opc = (*pi_inst).opcode;
+                        if opc != X64_MI_MOV && opc != X64_MI_CMP && !x64_mi_is_sub64_atomic(opc) {
+                            (*pi_inst).size = 8u8;
+                        } else if (*pi_inst).size == 0u8 {
+                            (*pi_inst).size = 8u8;
+                        }
+                        x64_encode_mi_inst_obj(mut_view(*pi_text_sec), view(*pi_inst), view(pi_layout), mut_view(*obj));
+                        pi_inst = (*pi_inst).next;
+                    }
+                }
+                pb = pb + 1;
+            }
+        }
+        let pi_text_end = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+        let pi_end = unsafe { (*pi_text_end).bytes_len as u64 };
+        let pi_name: Str = "__ax_init_placed_fn_slots";
+        let pi_ptr = unsafe { *(address_of(pi_name) as *const *const u8) };
+        let _ = objmodel_add_symbol_bytes(
+            mut_view(*obj),
+            pi_ptr,
+            len(pi_name),
+            SectionId { v: text_id_v },
+            pi_start,
+            pi_end - pi_start,
+            SYM_LOCAL
+        );
+    }
 
     if is_build_mode {
         pipe_strip_unlinked_extern_c_prefixes(view(*ctx), mut_view(*obj));

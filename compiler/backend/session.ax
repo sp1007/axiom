@@ -138,6 +138,10 @@ use compiler.lir.builder.lir_lower_opt
 use compiler.lir.builder.lir_lower_ext
 use compiler.lir.builder.lir_lower_ext_opt
 use compiler.lir.builder.lir_build_placed_redirect_helper
+use compiler.lir.builder.LirPlacedSlotReloc
+use compiler.lir.builder.LirPlacedSlotList
+use compiler.lir.builder.lir_placed_slot_list_push
+use compiler.lir.builder.lir_build_placed_slots_init_helper
 use compiler.abi.win64.Abi
 use compiler.abi.win64.AbiSig
 use compiler.abi.win64.abi_win64
@@ -1383,9 +1387,61 @@ struct ConstTableEntry {
     reloc_offsets: *mut usize,
     reloc_str_ptrs: *mut *const u8,
     reloc_str_lens: *mut u64,
+    fn_reloc_count: usize,
+    fn_reloc_offsets: *mut usize,
+    fn_reloc_sym_ids: *mut u32,
+    has_placed_fn: bool,
     is_duplicate: bool,
     duplicate_of_idx: usize,
     emitted_offset: u32,
+    emitted_sec_id_v: u32,
+}
+
+fn backend_is_hosted_placed_fn(hir: view<HirFile>, thir: view<Thir>, fn_sym_id: u32) -> bool {
+    if thir.interner.fixed_unhosted || fn_sym_id == 0u32 {
+        return false;
+    }
+    let mut it: *mut HirItem = hir.items;
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN && (unsafe { (*it).symbol.v }) == fn_sym_id {
+            return (unsafe { (*it).addr_src as usize }) != 0 && (unsafe { (*it).body as usize }) != 0;
+        }
+        if ik == HIR_ITEM_IMPL || ik == HIR_ITEM_TRAIT {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).symbol.v }) == fn_sym_id {
+                    return (unsafe { (*m).addr_src as usize }) != 0 && (unsafe { (*m).body as usize }) != 0;
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+fn backend_ensure_data_section(arena: mut_view<Arena>, obj: mut_view<ObjModel>, data_sec_id_v: mut_view<u32>) -> u32 {
+    if *data_sec_id_v == 0u32 {
+        // ".data" (5 bytes)
+        let data_arr: [6]u8 = [46u8, 100u8, 97u8, 116u8, 97u8, 0u8];
+        let data_buf = arena_alloc_raw(mut_view(*arena), 6, 1);
+        let mut di: usize = 0;
+        while di < 6 {
+            unsafe { *(data_buf + di) = data_arr[di]; }
+            di = di + 1;
+        }
+        let data_id = objmodel_add_section_bytes(
+            mut_view(*obj),
+            data_buf as *const u8,
+            5,
+            SEC_DATA,
+            SEC_FLAG_READ | SEC_FLAG_WRITE,
+            16u32
+        );
+        *data_sec_id_v = data_id.v;
+    }
+    *data_sec_id_v
 }
 
 unsafe fn const_table_entry_at(base: *mut ConstTableEntry, idx: usize) -> *mut ConstTableEntry {
@@ -1419,7 +1475,8 @@ fn raw_bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
 }
 
 fn are_const_tables_identical(a: view<ConstTableEntry>, b: view<ConstTableEntry>) -> bool {
-    if a.size != b.size || a.align != b.align || a.reloc_count != b.reloc_count {
+    if a.size != b.size || a.align != b.align || a.reloc_count != b.reloc_count ||
+       a.fn_reloc_count != b.fn_reloc_count || a.has_placed_fn != b.has_placed_fn {
         return false;
     }
     let mut r: usize = 0;
@@ -1443,15 +1500,30 @@ fn are_const_tables_identical(a: view<ConstTableEntry>, b: view<ConstTableEntry>
         }
         r = r + 1;
     }
+    let mut fr: usize = 0;
+    while fr < a.fn_reloc_count {
+        let oa = unsafe { *usize_ptr_at(a.fn_reloc_offsets, fr) };
+        let ob = unsafe { *usize_ptr_at(b.fn_reloc_offsets, fr) };
+        if oa != ob {
+            return false;
+        }
+        let sa = unsafe { *u32_ptr_at(a.fn_reloc_sym_ids, fr) };
+        let sb = unsafe { *u32_ptr_at(b.fn_reloc_sym_ids, fr) };
+        if sa != sb {
+            return false;
+        }
+        fr = fr + 1;
+    }
     if a.size > 0 && !raw_bytes_eq(a.data as *const u8, b.data as *const u8, a.size) {
         return false;
     }
     true
 }
 
-// Emit `.rdata` constant aggregate tables referenced by `bodies[0..body_count]` into `obj`,
-// and return a `LirConstTable` mapping `sym_v -> .Lconst_<sym_v>_<name>` (`emit_obj.c:290-433`).
-pub fn backend_emit_const_tables(
+// Emit `.rdata` (or `.data` when containing hosted placed `fn` slots) constant aggregate tables
+// referenced by `bodies[0..body_count]` into `obj`, and return a `LirConstTable` mapping
+// `sym_v -> .Lconst_<sym_v>_<name>` (`emit_obj.c:290-433`, `T504g`).
+pub fn backend_emit_const_tables_ex(
     arena: mut_view<Arena>,
     bodies: *const *mut MirBody,
     body_count: usize,
@@ -1460,7 +1532,9 @@ pub fn backend_emit_const_tables(
     str_in: view<StrInterner>,
     obj: mut_view<ObjModel>,
     rdata_sec_id: SectionId,
-    cstr_counter: mut_view<u32>
+    data_sec_id_v: mut_view<u32>,
+    cstr_counter: mut_view<u32>,
+    placed_slots: mut_view<LirPlacedSlotList>
 ) -> *mut LirConstTable {
     let rdata_id_v = rdata_sec_id.v;
     let mut sym_cap: usize = 16;
@@ -1550,8 +1624,21 @@ pub fn backend_emit_const_tables(
                 count: 0,
                 cap: 0,
             };
+            let mut fn_acc = StrRelocAccumulator {
+                offsets: 0 as *mut usize,
+                count: 0,
+                cap: 0,
+            };
             let cty_v = unsafe { (*cval).ty.v };
-            find_str_locations(mut_view(*arena), TypeId { v: cty_v }, view(thir.interner), 0, mut_view(acc));
+            find_agg_reloc_locations(
+                mut_view(*arena),
+                TypeId { v: cty_v },
+                view(thir.interner),
+                agg_src as *const u8,
+                0,
+                mut_view(acc),
+                mut_view(fn_acc)
+            );
 
             let mut r_offs: *mut usize = 0 as *mut usize;
             let mut r_ptrs: *mut *const u8 = 0 as *mut *const u8;
@@ -1580,6 +1667,33 @@ pub fn backend_emit_const_tables(
                 }
             }
 
+            let mut fn_r_offs: *mut usize = 0 as *mut usize;
+            let mut fn_r_syms: *mut u32 = 0 as *mut u32;
+            let mut has_placed_fn = false;
+            if fn_acc.count > 0 {
+                fn_r_offs = fn_acc.offsets;
+                fn_r_syms = arena_alloc_raw(mut_view(*arena), lir_mul_usize(fn_acc.count, size_of<u32>()), align_of<u32>()) as *mut u32;
+                let mut fk: usize = 0;
+                while fk < fn_acc.count {
+                    let foff = unsafe { *usize_ptr_at(fn_r_offs, fk) };
+                    let fn_sym_id = (unsafe { *(((agg_src as usize) + foff) as *const u64) } & 0xFFFFFFFFu64) as u32;
+                    unsafe {
+                        *u32_ptr_at(fn_r_syms, fk) = fn_sym_id;
+                    }
+                    if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
+                        has_placed_fn = true;
+                    }
+                    let mut z: usize = 0;
+                    while z < 8 {
+                        unsafe {
+                            *(data_copy + foff + z) = 0u8;
+                        }
+                        z = z + 1;
+                    }
+                    fk = fk + 1;
+                }
+            }
+
             unsafe {
                 (*entry).sym_v = sv;
                 (*entry).sym_name = name_sv.ptr;
@@ -1591,9 +1705,14 @@ pub fn backend_emit_const_tables(
                 (*entry).reloc_offsets = r_offs;
                 (*entry).reloc_str_ptrs = r_ptrs;
                 (*entry).reloc_str_lens = r_lens;
+                (*entry).fn_reloc_count = fn_acc.count;
+                (*entry).fn_reloc_offsets = fn_r_offs;
+                (*entry).fn_reloc_sym_ids = fn_r_syms;
+                (*entry).has_placed_fn = has_placed_fn;
                 (*entry).is_duplicate = false;
                 (*entry).duplicate_of_idx = 0;
                 (*entry).emitted_offset = 0u32;
+                (*entry).emitted_sec_id_v = rdata_id_v;
             }
         }
         s = s + 1;
@@ -1627,6 +1746,10 @@ pub fn backend_emit_const_tables(
                 let tmp_roffs = (*prev).reloc_offsets;
                 let tmp_rptrs = (*prev).reloc_str_ptrs;
                 let tmp_rlens = (*prev).reloc_str_lens;
+                let tmp_frcnt = (*prev).fn_reloc_count;
+                let tmp_froffs = (*prev).fn_reloc_offsets;
+                let tmp_frsyms = (*prev).fn_reloc_sym_ids;
+                let tmp_placed = (*prev).has_placed_fn;
 
                 (*prev).sym_v = (*curr).sym_v;
                 (*prev).sym_name = (*curr).sym_name;
@@ -1638,6 +1761,10 @@ pub fn backend_emit_const_tables(
                 (*prev).reloc_offsets = (*curr).reloc_offsets;
                 (*prev).reloc_str_ptrs = (*curr).reloc_str_ptrs;
                 (*prev).reloc_str_lens = (*curr).reloc_str_lens;
+                (*prev).fn_reloc_count = (*curr).fn_reloc_count;
+                (*prev).fn_reloc_offsets = (*curr).fn_reloc_offsets;
+                (*prev).fn_reloc_sym_ids = (*curr).fn_reloc_sym_ids;
+                (*prev).has_placed_fn = (*curr).has_placed_fn;
 
                 (*curr).sym_v = tmp_sym_v;
                 (*curr).sym_name = tmp_sym_name;
@@ -1649,6 +1776,10 @@ pub fn backend_emit_const_tables(
                 (*curr).reloc_offsets = tmp_roffs;
                 (*curr).reloc_str_ptrs = tmp_rptrs;
                 (*curr).reloc_str_lens = tmp_rlens;
+                (*curr).fn_reloc_count = tmp_frcnt;
+                (*curr).fn_reloc_offsets = tmp_froffs;
+                (*curr).fn_reloc_sym_ids = tmp_frsyms;
+                (*curr).has_placed_fn = tmp_placed;
             }
             j = j - 1;
         }
@@ -1674,7 +1805,6 @@ pub fn backend_emit_const_tables(
         i = i + 1;
     }
 
-    let rdata_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: rdata_id_v });
     let lir_entries = arena_alloc_raw(
         mut_view(*arena),
         lir_mul_usize(table_count, size_of<LirConstEntry>()),
@@ -1695,13 +1825,15 @@ pub fn backend_emit_const_tables(
             let dup_idx = unsafe { (*entry).duplicate_of_idx };
             let dup_entry = unsafe { const_table_entry_at(tables, dup_idx) };
             let dup_off = unsafe { (*dup_entry).emitted_offset };
+            let dup_sec_v = unsafe { (*dup_entry).emitted_sec_id_v };
             unsafe {
                 (*entry).emitted_offset = dup_off;
+                (*entry).emitted_sec_id_v = dup_sec_v;
                 let _ = objmodel_add_symbol_bytes(
                     mut_view(*obj),
                     (*entry).sym_name,
                     (*entry).sym_len,
-                    SectionId { v: rdata_id_v },
+                    SectionId { v: dup_sec_v },
                     dup_off as u64,
                     (*entry).size as u64,
                     SYM_GLOBAL
@@ -1720,6 +1852,7 @@ pub fn backend_emit_const_tables(
                 while k < rcnt {
                     let s_bytes = unsafe { *u8_const_ptr_at((*entry).reloc_str_ptrs, k) };
                     let s_len = unsafe { *u64_ptr_at((*entry).reloc_str_lens, k) };
+                    let rdata_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: rdata_id_v });
                     let s_offset = unsafe { (*rdata_sec).bytes_len as u32 };
                     if (s_bytes as usize) != 0 && s_len > 0u64 {
                         unsafe {
@@ -1751,12 +1884,36 @@ pub fn backend_emit_const_tables(
                 }
             }
 
+            let fn_rcnt = unsafe { (*entry).fn_reloc_count };
+            let mut fn_syms: *mut SymbolId = 0 as *mut SymbolId;
+            if fn_rcnt > 0 {
+                fn_syms = arena_alloc_raw(
+                    mut_view(*arena),
+                    lir_mul_usize(fn_rcnt, size_of<SymbolId>()),
+                    align_of<SymbolId>()
+                ) as *mut SymbolId;
+                let mut fk: usize = 0;
+                while fk < fn_rcnt {
+                    let fn_sym_id = unsafe { *u32_ptr_at((*entry).fn_reloc_sym_ids, fk) };
+                    let fid_sym = backend_resolve_fn_reloc_symbol(mut_view(*arena), hir, str_in, mut_view(*obj), fn_sym_id);
+                    unsafe { *sym_id_ptr_at(fn_syms, fk) = fid_sym; }
+                    fk = fk + 1;
+                }
+            }
+
+            let target_sec_id_v: u32 = if unsafe { (*entry).has_placed_fn } {
+                backend_ensure_data_section(mut_view(*arena), mut_view(*obj), mut_view(*data_sec_id_v))
+            } else {
+                rdata_id_v
+            };
+            let tsec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: target_sec_id_v });
             let align_req = unsafe { (*entry).align };
             unsafe {
-                while ((*rdata_sec).bytes_len % align_req) != 0 {
-                    section_add_byte(mut_view(*rdata_sec), 0u8);
+                while ((*tsec).bytes_len % align_req) != 0 {
+                    section_add_byte(mut_view(*tsec), 0u8);
                 }
-                (*entry).emitted_offset = (*rdata_sec).bytes_len as u32;
+                (*entry).emitted_offset = (*tsec).bytes_len as u32;
+                (*entry).emitted_sec_id_v = target_sec_id_v;
             }
 
             let emitted_off = unsafe { (*entry).emitted_offset };
@@ -1766,7 +1923,7 @@ pub fn backend_emit_const_tables(
                 let s_sym_v = unsafe { (*sym_id_ptr_at(str_syms, k)).v };
                 unsafe {
                     section_add_reloc(
-                        mut_view(*rdata_sec),
+                        mut_view(*tsec),
                         emitted_off + roff,
                         RELOC_X86_64_64,
                         SymbolId { v: s_sym_v },
@@ -1775,11 +1932,39 @@ pub fn backend_emit_const_tables(
                 }
                 k = k + 1;
             }
+            let mut fk2: usize = 0;
+            while fk2 < fn_rcnt {
+                let foff = unsafe { *usize_ptr_at((*entry).fn_reloc_offsets, fk2) };
+                let fid_sym = unsafe { *sym_id_ptr_at(fn_syms, fk2) };
+                if fid_sym.v != 0u32 {
+                    unsafe {
+                        section_add_reloc(
+                            mut_view(*tsec),
+                            emitted_off + (foff as u32),
+                            RELOC_X86_64_64,
+                            fid_sym,
+                            0i64
+                        );
+                    }
+                }
+                let fn_sym_id = unsafe { *u32_ptr_at((*entry).fn_reloc_sym_ids, fk2) };
+                if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
+                    lir_placed_slot_list_push(
+                        mut_view(*arena),
+                        mut_view(*placed_slots),
+                        unsafe { (*entry).sym_name },
+                        unsafe { (*entry).sym_len },
+                        foff,
+                        fn_sym_id
+                    );
+                }
+                fk2 = fk2 + 1;
+            }
 
             let esize = unsafe { (*entry).size };
             if esize > 0 {
                 unsafe {
-                    section_add_bytes(mut_view(*rdata_sec), (*entry).data as *const u8, esize);
+                    section_add_bytes(mut_view(*tsec), (*entry).data as *const u8, esize);
                 }
             }
 
@@ -1788,7 +1973,7 @@ pub fn backend_emit_const_tables(
                     mut_view(*obj),
                     (*entry).sym_name,
                     (*entry).sym_len,
-                    SectionId { v: rdata_id_v },
+                    SectionId { v: target_sec_id_v },
                     emitted_off as u64,
                     esize as u64,
                     SYM_GLOBAL
@@ -1804,6 +1989,39 @@ pub fn backend_emit_const_tables(
         (*ctable).count = table_count;
     }
     ctable
+}
+
+// Legacy 9-argument entry point preserving API compatibility for external/test callers.
+pub fn backend_emit_const_tables(
+    arena: mut_view<Arena>,
+    bodies: *const *mut MirBody,
+    body_count: usize,
+    hir: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    obj: mut_view<ObjModel>,
+    rdata_sec_id: SectionId,
+    cstr_counter: mut_view<u32>
+) -> *mut LirConstTable {
+    let mut data_sec_id_v: u32 = 0u32;
+    let mut placed_slots = LirPlacedSlotList {
+        items: 0 as *mut LirPlacedSlotReloc,
+        count: 0,
+        cap: 0,
+    };
+    backend_emit_const_tables_ex(
+        mut_view(*arena),
+        bodies,
+        body_count,
+        hir,
+        thir,
+        str_in,
+        mut_view(*obj),
+        rdata_sec_id,
+        mut_view(data_sec_id_v),
+        mut_view(*cstr_counter),
+        mut_view(placed_slots)
+    )
 }
 
 fn find_agg_reloc_locations(
@@ -2183,7 +2401,8 @@ pub fn backend_emit_one_static_item(
     sym_bind: u32,
     out_sec_id_v: mut_view<u32>,
     out_sym_off: mut_view<u64>,
-    out_sym_sz: mut_view<u64>
+    out_sym_sz: mut_view<u64>,
+    placed_slots: mut_view<LirPlacedSlotList>
 ) -> SymbolId {
     let sym_v = unsafe { (*it).symbol.v };
     let is_mut = unsafe { (*it).is_mut };
@@ -2221,7 +2440,6 @@ pub fn backend_emit_one_static_item(
     let ty_ptr = if ty_v != 0u32 { type_get(view(thir.interner), TypeId { v: ty_v }) } else { 0 as *mut AxType };
     let tk: u8 = if (ty_ptr as usize) != 0 { unsafe { (*ty_ptr).kind } } else { 0u8 };
     let ckind: u8 = if (cval as usize) != 0 { unsafe { (*cval).kind } } else { CONST_INT };
-    let needs_writable: bool = is_mut || backend_type_contains_atomic(TypeId { v: ty_v }, view(thir.interner), str_in, 0);
 
     let hir_ptr = unsafe { address_of(hir.items) as *const HirFile };
     let str_in_ptr = unsafe { address_of(str_in.bytes.head) as *const StrInterner };
@@ -2230,6 +2448,7 @@ pub fn backend_emit_one_static_item(
     let mut str_acc = StrRelocAccumulator { offsets: 0 as *mut usize, count: 0, cap: 0 };
     let mut fn_acc = StrRelocAccumulator { offsets: 0 as *mut usize, count: 0, cap: 0 };
     let mut has_reloc = false;
+    let mut has_placed_fn = false;
     let mut is_all_zero = true;
     let mut scalar_bytes: [16]u8 = [0u8; 16];
 
@@ -2270,6 +2489,9 @@ pub fn backend_emit_one_static_item(
             if fn_sym_id != 0u32 {
                 has_reloc = true;
                 is_all_zero = false;
+                if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
+                    has_placed_fn = true;
+                }
             }
             fk = fk + 1;
         }
@@ -2297,6 +2519,9 @@ pub fn backend_emit_one_static_item(
         if fn_sym_id != 0u32 {
             has_reloc = true;
             is_all_zero = false;
+            if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
+                has_placed_fn = true;
+            }
         }
     } else {
         let lo: u64 = if (cval as usize) != 0 { unsafe { (*cval).int_val } } else { 0u64 };
@@ -2318,6 +2543,8 @@ pub fn backend_emit_one_static_item(
             k = k + 1;
         }
     }
+
+    let needs_writable: bool = is_mut || has_placed_fn || backend_type_contains_atomic(TypeId { v: ty_v }, view(thir.interner), str_in, 0);
 
     if needs_writable && !has_reloc && is_all_zero {
         if *bss_sec_id_v == 0u32 {
@@ -2471,6 +2698,16 @@ pub fn backend_emit_one_static_item(
                 let fn_sym_id = (unsafe { *((agg_src + foff) as *const u64) } & 0xFFFFFFFFu64) as u32;
                 let fid_sym = backend_resolve_fn_reloc_symbol(mut_view(*arena), hir, str_in, mut_view(*obj), fn_sym_id);
                 unsafe { *sym_id_ptr_at(fn_syms, fk) = fid_sym; }
+                if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
+                    lir_placed_slot_list_push(
+                        mut_view(*arena),
+                        mut_view(*placed_slots),
+                        name_sv.ptr,
+                        name_sv.len,
+                        foff,
+                        fn_sym_id
+                    );
+                }
                 let mut z: usize = 0;
                 while z < 8 {
                     unsafe { *(data_copy + foff + z) = 0u8; }
@@ -2541,6 +2778,16 @@ pub fn backend_emit_one_static_item(
         }
         if fid_sym.v != 0u32 {
             section_add_reloc(unsafe { mut_view(*tsec) }, sym_off as u32, RELOC_X86_64_64, fid_sym, 0i64);
+        }
+        if has_placed_fn && fn_sym_id != 0u32 {
+            lir_placed_slot_list_push(
+                mut_view(*arena),
+                mut_view(*placed_slots),
+                name_sv.ptr,
+                name_sv.len,
+                0,
+                fn_sym_id
+            );
         }
         *out_sec_id_v = target_sec_id_v;
         *out_sym_off = sym_off;
@@ -3042,6 +3289,49 @@ pub fn backend_lower_placed_redirect_helper_to_mc_checked(
         interner,
         str_in,
         const_table,
+        is_opt,
+        mut_view(fn_ty)
+    );
+    if (lir as usize) == 0 {
+        *out_lir = 0 as *mut LirBody;
+        *out_mi = 0 as *mut X64MIBody;
+        return X64_VERIFY_OK;
+    }
+    let win64 = abi_win64();
+    lir_lower_abi_in_arena(lir, interner, view(win64), fn_ty, mut_view(*arena));
+    let mi = unsafe { x64_isel_in_arena(mut_view(*arena), view(*lir), view(*interner)) };
+    if (mi as usize) == 0 {
+        return 101u32;
+    }
+    let layout = unsafe {
+        x64_frame_lower_in_arena(mut_view(*arena), mut_view(*mi), view(*lir), view(*interner))
+    };
+    *out_layout = layout;
+    *out_lir = lir;
+    *out_mi = mi;
+    unsafe { x64_verify_checked(view(*mi), view(layout)) }
+}
+
+pub fn backend_lower_placed_slots_init_helper_to_mc_checked(
+    arena: mut_view<Arena>,
+    hir: *const HirFile,
+    interner: *mut TypeInterner,
+    str_in: *const StrInterner,
+    const_table: *const LirConstTable,
+    placed_slots: view<LirPlacedSlotList>,
+    out_lir: mut_view<*mut LirBody>,
+    out_mi: mut_view<*mut X64MIBody>,
+    out_layout: mut_view<X64FrameLayout>,
+    is_opt: bool
+) -> u32 {
+    let mut fn_ty: *const AxType = 0 as *const AxType;
+    let lir = lir_build_placed_slots_init_helper(
+        mut_view(*arena),
+        hir,
+        interner,
+        str_in,
+        const_table,
+        placed_slots,
         is_opt,
         mut_view(fn_ty)
     );
@@ -3846,7 +4136,13 @@ pub fn session_emit_objmodel_hir(
 
     let mut cstr_counter: u32 = 0u32;
     let mut panic_counter: u32 = 0u32; // per object, independent of the const-table counter (ADR-0035 section 1)
-    let ctable = backend_emit_const_tables(
+    let mut data_sec_id_v: u32 = 0u32;
+    let mut placed_slots = LirPlacedSlotList {
+        items: 0 as *mut LirPlacedSlotReloc,
+        count: 0,
+        cap: 0,
+    };
+    let ctable = backend_emit_const_tables_ex(
         mut_view(*backend_arena),
         bodies_buf as *const *mut MirBody,
         fn_count,
@@ -3855,7 +4151,9 @@ pub fn session_emit_objmodel_hir(
         view(sess.interner),
         mut_view(*obj),
         SectionId { v: rdata_id_v },
-        mut_view(cstr_counter)
+        mut_view(data_sec_id_v),
+        mut_view(cstr_counter),
+        mut_view(placed_slots)
     );
 
     let hir_ptr = unsafe { address_of(hir.items) as *const HirFile };
@@ -4040,7 +4338,6 @@ pub fn session_emit_objmodel_hir(
         );
     }
 
-    let mut data_sec_id_v: u32 = 0u32;
     let mut bss_sec_id_v: u32 = 0u32;
     let mut bss_offset: u64 = 0u64;
     let mut sit: *mut HirItem = hir.items;
@@ -4068,10 +4365,88 @@ pub fn session_emit_objmodel_hir(
                 SYM_GLOBAL,
                 mut_view(out_sec_v),
                 mut_view(out_off),
-                mut_view(out_sz)
+                mut_view(out_sz),
+                mut_view(placed_slots)
             );
         }
         sit = unsafe { (*sit).next };
+    }
+
+    let mut pi_layout = X64FrameLayout {
+        slot_offsets: 0 as *mut i32,
+        slot_count: 0u32,
+        frame_size: 0u32,
+    };
+    let mut pi_lir: *mut LirBody = 0 as *mut LirBody;
+    let mut pi_mi: *mut X64MIBody = 0 as *mut X64MIBody;
+    let pi_err = backend_lower_placed_slots_init_helper_to_mc_checked(
+        mut_view(*backend_arena),
+        hir_ptr,
+        ti_ptr,
+        str_in_ptr,
+        ctable as *const LirConstTable,
+        view(placed_slots),
+        mut_view(pi_lir),
+        mut_view(pi_mi),
+        mut_view(pi_layout),
+        run_opt
+    );
+    if pi_err != X64_VERIFY_OK {
+        return false;
+    }
+    if (pi_mi as usize) != 0 {
+        backend_emit_fn_strings_rdata(
+            mut_view(*backend_arena),
+            unsafe { mut_view(*pi_mi) },
+            mut_view(*obj),
+            SectionId { v: rdata_id_v },
+            (fn_count + 1) as u32
+        );
+        let pi_text_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+        unsafe {
+            while ((*pi_text_sec).bytes_len % 16) != 0 {
+                x64_nop(mut_view(*pi_text_sec));
+            }
+        }
+        let pi_start = unsafe { (*pi_text_sec).bytes_len as u64 };
+        if full_native_mode {
+            backend_emit_mi_body_full_obj(
+                mut_view(*backend_arena),
+                unsafe { mut_view(*pi_text_sec) },
+                SectionId { v: rdata_id_v },
+                unsafe { view(*pi_mi) },
+                view(pi_layout),
+                mut_view(*obj),
+                mut_view(panic_counter)
+            );
+        } else {
+            x64_frame_emit_prologue(unsafe { mut_view(*pi_text_sec) }, view(pi_layout));
+            let mut pb: usize = 0;
+            let pi_bb_cnt = unsafe { (*pi_mi).bb_count };
+            while pb < pi_bb_cnt {
+                let pi_mbb = unsafe { x64_mi_bb_at((*pi_mi).bbs, pb) };
+                let mut pi_inst = unsafe { (*pi_mbb).first_inst };
+                while (pi_inst as usize) != 0 {
+                    unsafe {
+                        x64_encode_mi_inst_obj(mut_view(*pi_text_sec), view(*pi_inst), view(pi_layout), mut_view(*obj));
+                        pi_inst = (*pi_inst).next;
+                    }
+                }
+                pb = pb + 1;
+            }
+        }
+        let pi_end = unsafe { (*pi_text_sec).bytes_len as u64 };
+        let pi_name: Str = "__ax_init_placed_fn_slots";
+        let pi_ptr = unsafe { *(address_of(pi_name) as *const *const u8) };
+        let _ = objmodel_add_symbol_bytes(
+            mut_view(*obj),
+            pi_ptr,
+            len(pi_name),
+            SectionId { v: text_id_v },
+            pi_start,
+            pi_end - pi_start,
+            SYM_LOCAL
+        );
     }
 
     true
