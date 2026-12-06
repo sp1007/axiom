@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T501, T504]
 priority: 164
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/syntax, compiler/hir, compiler/mir, compiler/target/x64, tests/run/inline_asm]
-locks: [compiler/verify/verifier.ax, compiler/interp/interp.ax, compiler/diag/codes/UNSAFE.def, compiler/interp/exec]
+locks: [compiler/verify/verifier.ax, compiler/interp/interp.ax, compiler/diag/codes/UNSAFE.def, compiler/diag/code.ax, compiler/opt, compiler/interp/exec]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0039-p12-p22-systems-web-zeroday-opengl-expansion.md]
 covers: [REQ-OWNER-008, REQ-ABI-102]
+started: 2026-12-06 22:06:48
+agent: t534-impl
 ---
 # T534 — E13.1 Canonical unsafe asm(...) HIR/MIR/LIR representation, verification & x86-64 codegen
 
@@ -44,3 +46,5 @@ Implement canonical typed inline assembly `unsafe asm(...)` across the full comp
 
 ## Log
 - 2026-11-09 created for ADR-0039 P13 inline assembly integration
+- 2026-12-06 22:09 coordinator: widened `locks:` with `compiler/diag/code.ax` (`AX_VERIFY_INLINE_ASM_IN_ORACLE`) and `compiler/opt` (`MIR_STMT_INLINE_ASM` preservation & memory clobber fence); `compiler/lir` will be added once `T470` lands.
+- 2026-12-06 22:06:48 started (attempt 1) t534-impl

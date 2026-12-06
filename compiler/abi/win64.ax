@@ -20,12 +20,15 @@ use compiler.types.types.TY_I128
 use compiler.types.types.TY_U128
 use compiler.types.types.TY_F32
 use compiler.types.types.TY_F64
+use compiler.types.types.TY_VECTOR
+use compiler.types.types.TY_MASK
 use compiler.types.types.TYPEID_F32
 use compiler.types.types.TYPEID_F64
 use compiler.types.types.type_get
 use compiler.types.types.typeid_at
 use compiler.types.types.intern_singleton
 use compiler.types.layout.type_size
+use compiler.types.layout.type_align
 use compiler.lir.lir.LIR_VREG_NONE
 use compiler.lir.lir.LIR_INST_CALL
 use compiler.lir.lir.LIR_INST_ABI_ARG
@@ -36,6 +39,7 @@ use compiler.lir.lir.LirBody
 use compiler.lir.lir.lir_bb_at
 use compiler.lir.lir.lir_inst_at
 use compiler.lir.lir.lir_mul_usize
+use compiler.lir.lir.lir_slot_at
 use compiler.lir.lir.lir_vreg_at
 
 @intrinsic fn size_of<T>() -> usize { 0 }
@@ -105,6 +109,8 @@ pub const WIN64_XMM_SAVE_SLOT_SIZE: u32 = 16u32;
 
 pub const WIN64_SHADOW_SPACE: u32 = 32u32;
 pub const WIN64_STACK_ALIGN: u32 = 16u32;
+pub const WIN64_VEC128_ALIGN: u32 = 16u32;
+pub const WIN64_VEC256_ALIGN: u32 = 32u32;
 pub const WIN64_STACK_SLOT_SIZE: u32 = 8u32;
 pub const WIN64_MAX_REG_ARGS: u32 = 4u32;
 pub const WIN64_RET_REG: u32 = 0u32;
@@ -157,6 +163,7 @@ pub struct AbiLoc {
 pub struct AbiArg {
     pub ty: TypeId,
     pub loc: AbiLoc,
+    pub align: u32,
 }
 
 pub struct AbiSig {
@@ -165,6 +172,7 @@ pub struct AbiSig {
     pub ret: AbiArg,
     pub shadow_space: u32,
     pub stack_args_size: u32,
+    pub max_arg_align: u32,
 }
 
 pub struct Abi {
@@ -239,9 +247,11 @@ pub fn abi_sig_empty() -> AbiSig {
                 reg: 0u32,
                 offset: 0u32,
             },
+            align: 8u32,
         },
         shadow_space: 0u32,
         stack_args_size: 0u32,
+        max_arg_align: 8u32,
     }
 }
 
@@ -357,9 +367,67 @@ pub fn win64_needs_indirect(size_bytes: u32) -> bool {
     size_bytes != 8u32
 }
 
+// `Vector<T, N>` and `Mask<N>` classification helpers (SPEC-43 AXS-SBE-020..021).
+pub fn win64_is_vector_type(ty: TypeId, interner: view<TypeInterner>) -> bool {
+    if ty.v == 0u32 {
+        return false;
+    }
+    let t = type_get(interner, ty);
+    if (t as usize) == 0 {
+        return false;
+    }
+    (unsafe { (*t).kind }) == TY_VECTOR
+}
+
+pub fn win64_is_mask_type(ty: TypeId, interner: view<TypeInterner>) -> bool {
+    if ty.v == 0u32 {
+        return false;
+    }
+    let t = type_get(interner, ty);
+    if (t as usize) == 0 {
+        return false;
+    }
+    (unsafe { (*t).kind }) == TY_MASK
+}
+
+// Required stack-slot alignment for a Windows x64 parameter/return value:
+// 16 bytes for 128-bit `Vector<T, N>`, 32 bytes for >= 256-bit `Vector<T, N>`,
+// min(N, 16) for `Mask<N>`, and natural `type_align` for all other types.
+pub fn win64_vector_slot_align(ty: TypeId, interner: view<TypeInterner>) -> u32 {
+    let tv = ty.v;
+    if tv == 0u32 {
+        return 8u32;
+    }
+    let a = type_align(TypeId { v: tv }, interner);
+    if win64_is_vector_type((TypeId { v: tv }), interner) {
+        let sz = type_size(TypeId { v: tv }, interner);
+        if sz >= 32u32 {
+            return WIN64_VEC256_ALIGN;
+        }
+        if sz >= 16u32 {
+            return WIN64_VEC128_ALIGN;
+        }
+        return if a > 0u32 { a } else { 8u32 };
+    }
+    if win64_is_mask_type((TypeId { v: tv }), interner) {
+        let sz = type_size(TypeId { v: tv }, interner);
+        if sz >= 16u32 {
+            return WIN64_VEC128_ALIGN;
+        }
+        return if a > 0u32 { a } else { 1u32 };
+    }
+    if a > 0u32 { a } else { 8u32 }
+}
+
 // Aligns a byte count up to a 16-byte stack boundary (`WIN64_STACK_ALIGN`).
 pub fn win64_align_stack(bytes: u32) -> u32 {
     let mask = WIN64_STACK_ALIGN - 1u32;
+    (bytes + mask) & (0xFFFFFFFFu32 ^ mask)
+}
+
+// Aligns a byte count up to a 32-byte stack boundary (`WIN64_VEC256_ALIGN`) for YMM frames.
+pub fn win64_align_stack_32(bytes: u32) -> u32 {
+    let mask = WIN64_VEC256_ALIGN - 1u32;
     (bytes + mask) & (0xFFFFFFFFu32 ^ mask)
 }
 
@@ -449,15 +517,21 @@ pub fn win64_classify_ex(
     }
 
     let ret_in_mem = win64_needs_indirect(ret_size);
+    let ret_align = unsafe { win64_vector_slot_align(TypeId { v: ret_ty_v }, view(*interner)) };
+    if ret_align > sig.max_arg_align {
+        sig.max_arg_align = ret_align;
+    }
     if ret_in_mem {
         let sret_reg = WIN64_ARG_REGS[arg_idx as usize];
         arg_idx = arg_idx + 1u32;
         sig.ret.ty = TypeId { v: ret_ty_v };
         sig.ret.loc = abi_loc_indirect_reg(sret_reg);
+        sig.ret.align = ret_align;
     } else {
         sig.ret.ty = TypeId { v: ret_ty_v };
         let ret_is_float = unsafe { win64_is_float_type(TypeId { v: ret_ty_v }, view(*interner)) };
         sig.ret.loc = abi_loc_reg(if ret_is_float { WIN64_FLOAT_RET_REG } else { WIN64_RET_REG });
+        sig.ret.align = ret_align;
     }
 
     sig.arg_count = param_count;
@@ -493,9 +567,14 @@ pub fn win64_classify_ex(
         }
 
         let in_mem = win64_needs_indirect(psize);
+        let p_align = unsafe { win64_vector_slot_align(TypeId { v: pty_v }, view(*interner)) };
+        if p_align > sig.max_arg_align {
+            sig.max_arg_align = p_align;
+        }
         let arg_ptr = unsafe { abi_arg_at(sig.args, i) };
         unsafe {
             (*arg_ptr).ty.v = pty_v;
+            (*arg_ptr).align = p_align;
         }
 
         if in_mem {
@@ -571,9 +650,32 @@ pub fn lir_lower_abi_in_arena(
     }
 
     let sig = abi_classify(abi, fn_ty, interner, mut_view(*arena));
+    let mut max_align: u32 = sig.max_arg_align;
     unsafe {
         (*body).frame_req.max_outgoing_args_bytes = sig.shadow_space;
         (*body).frame_req.requires_16_byte_alignment = true;
+        if (*body).frame_req.max_slot_align > max_align {
+            max_align = (*body).frame_req.max_slot_align;
+        }
+        let scnt = (*body).slot_count;
+        let slots = (*body).slots;
+        if (slots as usize) != 0 && (interner as usize) != 0 {
+            let mut si: usize = 0;
+            while si < scnt {
+                let sp = lir_slot_at(slots, si);
+                let sty_v = (*sp).ty.v;
+                if win64_is_vector_type((TypeId { v: sty_v }), view(*interner)) || win64_is_mask_type((TypeId { v: sty_v }), view(*interner)) {
+                    let va = win64_vector_slot_align(TypeId { v: sty_v }, view(*interner));
+                    if va > (*sp).align {
+                        (*sp).align = va;
+                    }
+                    if va > max_align {
+                        max_align = va;
+                    }
+                }
+                si = si + 1;
+            }
+        }
     }
 
     let bb_count = unsafe { (*body).bb_count };
@@ -666,6 +768,9 @@ pub fn lir_lower_abi_in_arena(
                                 }
                             }
                             let outgoing = call_sig.shadow_space + call_sig.stack_args_size;
+                            if call_sig.max_arg_align > max_align {
+                                max_align = call_sig.max_arg_align;
+                            }
                             let cur_max = unsafe { (*body).frame_req.max_outgoing_args_bytes };
                             if outgoing > cur_max {
                                 unsafe {
@@ -712,6 +817,14 @@ pub fn lir_lower_abi_in_arena(
             i = i + 1;
         }
         b = b + 1;
+    }
+    unsafe {
+        if max_align > (*body).frame_req.max_slot_align {
+            (*body).frame_req.max_slot_align = max_align;
+        }
+        if max_align >= WIN64_VEC256_ALIGN {
+            (*body).frame_req.requires_32_byte_alignment = true;
+        }
     }
 }
 
