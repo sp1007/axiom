@@ -1,0 +1,3213 @@
+module std.simd.tensor
+
+// std.simd.tensor (T467, SPEC-42 AXS-SIMD-050..053, 055.3): data-oriented tensor views and SoA bundles.
+//
+// A tensor view is one flat slice capability (`data: view<[T]>` or `data: mut_view<[T]>`) plus fixed-rank
+// metadata (`offset`, `shape: [R]usize`, `strides: [R]isize`). There are no nested views, no heap
+// allocation, no dynamic dispatch and no runtime beyond plain Axiom (ANUM-64..70, ASIMD-83..86).
+//
+// Rank specialisation: the self-hosted type system has no const-generic array lengths yet, so the rank `R`
+// is stamped into the type name (`TensorView1D<T>`..`TensorView4D<T>`, `TensorMutView1D<T>`..
+// `TensorMutView4D<T>`), as allowed by SPEC-42 AXS-SIMD-051 note 1.
+//
+// Construction in place: the stored-view rule (SPEC-11 AXS-CAP-006, `AX_TYPE_STORED_VIEW_ESCAPE`) forbids a
+// function from returning a view-carrying aggregate, so a view is built with a struct literal holding the
+// slice capability and then validated in place: `init_contiguous`, `init_col_major` and `init_strided`
+// return `false` (and leave the view untouched) exactly where SPEC-42 returns `Option.None`. Metadata
+// transformations (`subview`, `transpose`, `permute_axes`, `reshape_contiguous`, `broadcast_to`) likewise
+// update the descriptor in place in O(1) without copying elements; a rank-changing reshape writes into an
+// `out` descriptor (`reshape_into_<R2>d`).
+//
+// Safety: every `get`/`set` checks each index against `shape` (panic "tensor index out of bounds", exit
+// code 101) and the final element access is a checked slice index, so a hand-edited descriptor can never
+// read or write outside its capability. `TensorMutView*` rejects zero strides on non-singleton axes and
+// any self-overlapping stride combination (ANUM-72, ASIMD-84); `broadcast_to` exists only on the read-only
+// `TensorView*` (ANUM-71, ASIMD-83).
+
+use std.simd.f32x4
+use std.simd.f64x4
+use std.simd.f32x8
+use std.simd.usizex4
+
+@intrinsic fn panic(msg: str) {}
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+fn abs_isize(x: isize) -> usize {
+    if x < 0isize {
+        return (0isize - x) as usize;
+    }
+    x as usize
+}
+
+// ================================================================================================
+// Rank-1 layout helpers (shape/stride arithmetic, SPEC-42 AXS-SIMD-052)
+// ================================================================================================
+
+// Number of elements, or (false, 0) when the product overflows usize.
+pub fn tensor_numel_1d(shape: [1]usize) -> (bool, usize) {
+    let mut n: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        let s = shape[d];
+        if s == 0usize {
+            return (true, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 1usize {
+        let s = shape[d];
+        if n > 18446744073709551615usize / s {
+            return (false, 0usize);
+        }
+        n = n * s;
+        d = d + 1usize;
+    }
+    (true, n)
+}
+
+// Canonical row-major (C-contiguous) strides: strides[R-1] = 1, strides[d] = prod(shape[d+1..]).
+pub fn tensor_row_major_strides_1d(shape: [1]usize) -> [1]isize {
+    let mut st: [1]isize = [0isize; 1];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 1usize;
+    while d > 0usize {
+        d = d - 1usize;
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+    }
+    st
+}
+
+// Canonical column-major (Fortran) strides: strides[0] = 1, strides[d] = prod(shape[..d]).
+pub fn tensor_col_major_strides_1d(shape: [1]usize) -> [1]isize {
+    let mut st: [1]isize = [0isize; 1];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    st
+}
+
+// Every reachable linear index lies in [0, len): the view is empty, or
+// 0 <= offset + sum(neg contributions) and offset + sum(pos contributions) < len.
+pub fn tensor_layout_in_bounds_1d(buf_len: usize, offset: usize, shape: [1]usize, strides: [1]isize) -> bool {
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        if shape[d] == 0usize {
+            return offset <= buf_len;
+        }
+        d = d + 1usize;
+    }
+    if offset >= buf_len {
+        return false;
+    }
+    let mut lo: isize = offset as isize;
+    let mut hi: isize = offset as isize;
+    d = 0usize;
+    while d < 1usize {
+        let ext = shape[d] - 1usize;
+        if ext > 0usize {
+            let sa = abs_isize(strides[d]);
+            if sa > 0usize {
+                // A single contribution larger than the slice can never stay in bounds; checking it first
+                // also keeps the isize arithmetic below free of overflow.
+                if ext > buf_len / sa {
+                    return false;
+                }
+                let c = (ext * sa) as isize;
+                if strides[d] < 0isize {
+                    lo = lo - c;
+                } else {
+                    hi = hi + c;
+                }
+            }
+        }
+        d = d + 1usize;
+    }
+    lo >= 0isize && hi < (buf_len as isize)
+}
+
+// No two distinct multi-indices map to the same linear index (ANUM-72, ASIMD-84). Axes of extent <= 1 are
+// irrelevant; every other axis needs a non-zero stride, and after sorting those axes by |stride| each
+// |stride| must exceed the span already covered by the smaller axes.
+pub fn tensor_layout_non_overlapping_1d(shape: [1]usize, strides: [1]isize) -> bool {
+    let mut mags: [1]usize = [0usize; 1];
+    let mut exts: [1]usize = [0usize; 1];
+    let mut n: usize = 0usize;
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        if shape[d] == 0usize {
+            return true;
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 1usize {
+        if shape[d] > 1usize {
+            let sa = abs_isize(strides[d]);
+            if sa == 0usize {
+                return false;
+            }
+            // insertion sort by |stride|
+            let mut j: usize = n;
+            while j > 0usize && mags[j - 1usize] > sa {
+                mags[j] = mags[j - 1usize];
+                exts[j] = exts[j - 1usize];
+                j = j - 1usize;
+            }
+            mags[j] = sa;
+            exts[j] = shape[d] - 1usize;
+            n = n + 1usize;
+        }
+        d = d + 1usize;
+    }
+    let mut span: usize = 1usize;
+    let mut k: usize = 0usize;
+    while k < n {
+        if mags[k] < span {
+            return false;
+        }
+        if exts[k] > (18446744073709551615usize - span) / mags[k] {
+            return false;
+        }
+        span = span + exts[k] * mags[k];
+        k = k + 1usize;
+    }
+    true
+}
+
+pub fn tensor_is_row_major_1d(shape: [1]usize, strides: [1]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 1usize;
+    while d > 0usize {
+        d = d - 1usize;
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+    }
+    true
+}
+
+pub fn tensor_is_col_major_1d(shape: [1]usize, strides: [1]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    true
+}
+
+// Linear element index of a multi-index; panics "tensor index out of bounds" if any idx[d] >= shape[d].
+pub fn tensor_linear_index_1d(offset: usize, shape: [1]usize, strides: [1]isize, idx: [1]usize) -> usize {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        if idx[d] >= shape[d] {
+            panic("tensor index out of bounds");
+        }
+        li = li + (idx[d] as isize) * strides[d];
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        panic("tensor index out of bounds");
+    }
+    li as usize
+}
+
+// Row-major multi-index of the k-th logical element (k < numel).
+pub fn tensor_unravel_1d(shape: [1]usize, k: usize) -> [1]usize {
+    let mut idx: [1]usize = [0usize; 1];
+    let mut rem: usize = k;
+    let mut d: usize = 1usize;
+    while d > 0usize {
+        d = d - 1usize;
+        idx[d] = rem % shape[d];
+        rem = rem / shape[d];
+    }
+    idx
+}
+
+fn tensor_numel_or_panic_1d(shape: [1]usize) -> usize {
+    let (ok, n) = tensor_numel_1d(shape);
+    if !ok {
+        panic("tensor shape overflow");
+    }
+    n
+}
+
+fn tensor_check_axis_1d(axis: usize) {
+    if axis >= 1usize {
+        panic("tensor axis out of range");
+    }
+}
+
+// Offset after narrowing to [starts, starts + lengths) along every axis, or (false, 0).
+fn tensor_subview_offset_1d(offset: usize, shape: [1]usize, strides: [1]isize, starts: [1]usize, lengths: [1]usize) -> (bool, usize) {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        if starts[d] > shape[d] || lengths[d] > shape[d] - starts[d] {
+            return (false, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 1usize {
+        if starts[d] < shape[d] {
+            li = li + (starts[d] as isize) * strides[d];
+        }
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        return (false, 0usize);
+    }
+    (true, li as usize)
+}
+
+fn tensor_is_permutation_1d(perm: [1]usize) -> bool {
+    let mut seen: [1]bool = [false; 1];
+    let mut d: usize = 0usize;
+    while d < 1usize {
+        let p = perm[d];
+        if p >= 1usize || seen[p] {
+            return false;
+        }
+        seen[p] = true;
+        d = d + 1usize;
+    }
+    true
+}
+
+// ================================================================================================
+// Rank-2 layout helpers (shape/stride arithmetic, SPEC-42 AXS-SIMD-052)
+// ================================================================================================
+
+// Number of elements, or (false, 0) when the product overflows usize.
+pub fn tensor_numel_2d(shape: [2]usize) -> (bool, usize) {
+    let mut n: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        let s = shape[d];
+        if s == 0usize {
+            return (true, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 2usize {
+        let s = shape[d];
+        if n > 18446744073709551615usize / s {
+            return (false, 0usize);
+        }
+        n = n * s;
+        d = d + 1usize;
+    }
+    (true, n)
+}
+
+// Canonical row-major (C-contiguous) strides: strides[R-1] = 1, strides[d] = prod(shape[d+1..]).
+pub fn tensor_row_major_strides_2d(shape: [2]usize) -> [2]isize {
+    let mut st: [2]isize = [0isize; 2];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 2usize;
+    while d > 0usize {
+        d = d - 1usize;
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+    }
+    st
+}
+
+// Canonical column-major (Fortran) strides: strides[0] = 1, strides[d] = prod(shape[..d]).
+pub fn tensor_col_major_strides_2d(shape: [2]usize) -> [2]isize {
+    let mut st: [2]isize = [0isize; 2];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    st
+}
+
+// Every reachable linear index lies in [0, len): the view is empty, or
+// 0 <= offset + sum(neg contributions) and offset + sum(pos contributions) < len.
+pub fn tensor_layout_in_bounds_2d(buf_len: usize, offset: usize, shape: [2]usize, strides: [2]isize) -> bool {
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        if shape[d] == 0usize {
+            return offset <= buf_len;
+        }
+        d = d + 1usize;
+    }
+    if offset >= buf_len {
+        return false;
+    }
+    let mut lo: isize = offset as isize;
+    let mut hi: isize = offset as isize;
+    d = 0usize;
+    while d < 2usize {
+        let ext = shape[d] - 1usize;
+        if ext > 0usize {
+            let sa = abs_isize(strides[d]);
+            if sa > 0usize {
+                // A single contribution larger than the slice can never stay in bounds; checking it first
+                // also keeps the isize arithmetic below free of overflow.
+                if ext > buf_len / sa {
+                    return false;
+                }
+                let c = (ext * sa) as isize;
+                if strides[d] < 0isize {
+                    lo = lo - c;
+                } else {
+                    hi = hi + c;
+                }
+            }
+        }
+        d = d + 1usize;
+    }
+    lo >= 0isize && hi < (buf_len as isize)
+}
+
+// No two distinct multi-indices map to the same linear index (ANUM-72, ASIMD-84). Axes of extent <= 1 are
+// irrelevant; every other axis needs a non-zero stride, and after sorting those axes by |stride| each
+// |stride| must exceed the span already covered by the smaller axes.
+pub fn tensor_layout_non_overlapping_2d(shape: [2]usize, strides: [2]isize) -> bool {
+    let mut mags: [2]usize = [0usize; 2];
+    let mut exts: [2]usize = [0usize; 2];
+    let mut n: usize = 0usize;
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        if shape[d] == 0usize {
+            return true;
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 2usize {
+        if shape[d] > 1usize {
+            let sa = abs_isize(strides[d]);
+            if sa == 0usize {
+                return false;
+            }
+            // insertion sort by |stride|
+            let mut j: usize = n;
+            while j > 0usize && mags[j - 1usize] > sa {
+                mags[j] = mags[j - 1usize];
+                exts[j] = exts[j - 1usize];
+                j = j - 1usize;
+            }
+            mags[j] = sa;
+            exts[j] = shape[d] - 1usize;
+            n = n + 1usize;
+        }
+        d = d + 1usize;
+    }
+    let mut span: usize = 1usize;
+    let mut k: usize = 0usize;
+    while k < n {
+        if mags[k] < span {
+            return false;
+        }
+        if exts[k] > (18446744073709551615usize - span) / mags[k] {
+            return false;
+        }
+        span = span + exts[k] * mags[k];
+        k = k + 1usize;
+    }
+    true
+}
+
+pub fn tensor_is_row_major_2d(shape: [2]usize, strides: [2]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 2usize;
+    while d > 0usize {
+        d = d - 1usize;
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+    }
+    true
+}
+
+pub fn tensor_is_col_major_2d(shape: [2]usize, strides: [2]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    true
+}
+
+// Linear element index of a multi-index; panics "tensor index out of bounds" if any idx[d] >= shape[d].
+pub fn tensor_linear_index_2d(offset: usize, shape: [2]usize, strides: [2]isize, idx: [2]usize) -> usize {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        if idx[d] >= shape[d] {
+            panic("tensor index out of bounds");
+        }
+        li = li + (idx[d] as isize) * strides[d];
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        panic("tensor index out of bounds");
+    }
+    li as usize
+}
+
+// Row-major multi-index of the k-th logical element (k < numel).
+pub fn tensor_unravel_2d(shape: [2]usize, k: usize) -> [2]usize {
+    let mut idx: [2]usize = [0usize; 2];
+    let mut rem: usize = k;
+    let mut d: usize = 2usize;
+    while d > 0usize {
+        d = d - 1usize;
+        idx[d] = rem % shape[d];
+        rem = rem / shape[d];
+    }
+    idx
+}
+
+fn tensor_numel_or_panic_2d(shape: [2]usize) -> usize {
+    let (ok, n) = tensor_numel_2d(shape);
+    if !ok {
+        panic("tensor shape overflow");
+    }
+    n
+}
+
+fn tensor_check_axis_2d(axis: usize) {
+    if axis >= 2usize {
+        panic("tensor axis out of range");
+    }
+}
+
+// Offset after narrowing to [starts, starts + lengths) along every axis, or (false, 0).
+fn tensor_subview_offset_2d(offset: usize, shape: [2]usize, strides: [2]isize, starts: [2]usize, lengths: [2]usize) -> (bool, usize) {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        if starts[d] > shape[d] || lengths[d] > shape[d] - starts[d] {
+            return (false, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 2usize {
+        if starts[d] < shape[d] {
+            li = li + (starts[d] as isize) * strides[d];
+        }
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        return (false, 0usize);
+    }
+    (true, li as usize)
+}
+
+fn tensor_is_permutation_2d(perm: [2]usize) -> bool {
+    let mut seen: [2]bool = [false; 2];
+    let mut d: usize = 0usize;
+    while d < 2usize {
+        let p = perm[d];
+        if p >= 2usize || seen[p] {
+            return false;
+        }
+        seen[p] = true;
+        d = d + 1usize;
+    }
+    true
+}
+
+// ================================================================================================
+// Rank-3 layout helpers (shape/stride arithmetic, SPEC-42 AXS-SIMD-052)
+// ================================================================================================
+
+// Number of elements, or (false, 0) when the product overflows usize.
+pub fn tensor_numel_3d(shape: [3]usize) -> (bool, usize) {
+    let mut n: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        let s = shape[d];
+        if s == 0usize {
+            return (true, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 3usize {
+        let s = shape[d];
+        if n > 18446744073709551615usize / s {
+            return (false, 0usize);
+        }
+        n = n * s;
+        d = d + 1usize;
+    }
+    (true, n)
+}
+
+// Canonical row-major (C-contiguous) strides: strides[R-1] = 1, strides[d] = prod(shape[d+1..]).
+pub fn tensor_row_major_strides_3d(shape: [3]usize) -> [3]isize {
+    let mut st: [3]isize = [0isize; 3];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 3usize;
+    while d > 0usize {
+        d = d - 1usize;
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+    }
+    st
+}
+
+// Canonical column-major (Fortran) strides: strides[0] = 1, strides[d] = prod(shape[..d]).
+pub fn tensor_col_major_strides_3d(shape: [3]usize) -> [3]isize {
+    let mut st: [3]isize = [0isize; 3];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    st
+}
+
+// Every reachable linear index lies in [0, len): the view is empty, or
+// 0 <= offset + sum(neg contributions) and offset + sum(pos contributions) < len.
+pub fn tensor_layout_in_bounds_3d(buf_len: usize, offset: usize, shape: [3]usize, strides: [3]isize) -> bool {
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        if shape[d] == 0usize {
+            return offset <= buf_len;
+        }
+        d = d + 1usize;
+    }
+    if offset >= buf_len {
+        return false;
+    }
+    let mut lo: isize = offset as isize;
+    let mut hi: isize = offset as isize;
+    d = 0usize;
+    while d < 3usize {
+        let ext = shape[d] - 1usize;
+        if ext > 0usize {
+            let sa = abs_isize(strides[d]);
+            if sa > 0usize {
+                // A single contribution larger than the slice can never stay in bounds; checking it first
+                // also keeps the isize arithmetic below free of overflow.
+                if ext > buf_len / sa {
+                    return false;
+                }
+                let c = (ext * sa) as isize;
+                if strides[d] < 0isize {
+                    lo = lo - c;
+                } else {
+                    hi = hi + c;
+                }
+            }
+        }
+        d = d + 1usize;
+    }
+    lo >= 0isize && hi < (buf_len as isize)
+}
+
+// No two distinct multi-indices map to the same linear index (ANUM-72, ASIMD-84). Axes of extent <= 1 are
+// irrelevant; every other axis needs a non-zero stride, and after sorting those axes by |stride| each
+// |stride| must exceed the span already covered by the smaller axes.
+pub fn tensor_layout_non_overlapping_3d(shape: [3]usize, strides: [3]isize) -> bool {
+    let mut mags: [3]usize = [0usize; 3];
+    let mut exts: [3]usize = [0usize; 3];
+    let mut n: usize = 0usize;
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        if shape[d] == 0usize {
+            return true;
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 3usize {
+        if shape[d] > 1usize {
+            let sa = abs_isize(strides[d]);
+            if sa == 0usize {
+                return false;
+            }
+            // insertion sort by |stride|
+            let mut j: usize = n;
+            while j > 0usize && mags[j - 1usize] > sa {
+                mags[j] = mags[j - 1usize];
+                exts[j] = exts[j - 1usize];
+                j = j - 1usize;
+            }
+            mags[j] = sa;
+            exts[j] = shape[d] - 1usize;
+            n = n + 1usize;
+        }
+        d = d + 1usize;
+    }
+    let mut span: usize = 1usize;
+    let mut k: usize = 0usize;
+    while k < n {
+        if mags[k] < span {
+            return false;
+        }
+        if exts[k] > (18446744073709551615usize - span) / mags[k] {
+            return false;
+        }
+        span = span + exts[k] * mags[k];
+        k = k + 1usize;
+    }
+    true
+}
+
+pub fn tensor_is_row_major_3d(shape: [3]usize, strides: [3]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 3usize;
+    while d > 0usize {
+        d = d - 1usize;
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+    }
+    true
+}
+
+pub fn tensor_is_col_major_3d(shape: [3]usize, strides: [3]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    true
+}
+
+// Linear element index of a multi-index; panics "tensor index out of bounds" if any idx[d] >= shape[d].
+pub fn tensor_linear_index_3d(offset: usize, shape: [3]usize, strides: [3]isize, idx: [3]usize) -> usize {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        if idx[d] >= shape[d] {
+            panic("tensor index out of bounds");
+        }
+        li = li + (idx[d] as isize) * strides[d];
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        panic("tensor index out of bounds");
+    }
+    li as usize
+}
+
+// Row-major multi-index of the k-th logical element (k < numel).
+pub fn tensor_unravel_3d(shape: [3]usize, k: usize) -> [3]usize {
+    let mut idx: [3]usize = [0usize; 3];
+    let mut rem: usize = k;
+    let mut d: usize = 3usize;
+    while d > 0usize {
+        d = d - 1usize;
+        idx[d] = rem % shape[d];
+        rem = rem / shape[d];
+    }
+    idx
+}
+
+fn tensor_numel_or_panic_3d(shape: [3]usize) -> usize {
+    let (ok, n) = tensor_numel_3d(shape);
+    if !ok {
+        panic("tensor shape overflow");
+    }
+    n
+}
+
+fn tensor_check_axis_3d(axis: usize) {
+    if axis >= 3usize {
+        panic("tensor axis out of range");
+    }
+}
+
+// Offset after narrowing to [starts, starts + lengths) along every axis, or (false, 0).
+fn tensor_subview_offset_3d(offset: usize, shape: [3]usize, strides: [3]isize, starts: [3]usize, lengths: [3]usize) -> (bool, usize) {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        if starts[d] > shape[d] || lengths[d] > shape[d] - starts[d] {
+            return (false, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 3usize {
+        if starts[d] < shape[d] {
+            li = li + (starts[d] as isize) * strides[d];
+        }
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        return (false, 0usize);
+    }
+    (true, li as usize)
+}
+
+fn tensor_is_permutation_3d(perm: [3]usize) -> bool {
+    let mut seen: [3]bool = [false; 3];
+    let mut d: usize = 0usize;
+    while d < 3usize {
+        let p = perm[d];
+        if p >= 3usize || seen[p] {
+            return false;
+        }
+        seen[p] = true;
+        d = d + 1usize;
+    }
+    true
+}
+
+// ================================================================================================
+// Rank-4 layout helpers (shape/stride arithmetic, SPEC-42 AXS-SIMD-052)
+// ================================================================================================
+
+// Number of elements, or (false, 0) when the product overflows usize.
+pub fn tensor_numel_4d(shape: [4]usize) -> (bool, usize) {
+    let mut n: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        let s = shape[d];
+        if s == 0usize {
+            return (true, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 4usize {
+        let s = shape[d];
+        if n > 18446744073709551615usize / s {
+            return (false, 0usize);
+        }
+        n = n * s;
+        d = d + 1usize;
+    }
+    (true, n)
+}
+
+// Canonical row-major (C-contiguous) strides: strides[R-1] = 1, strides[d] = prod(shape[d+1..]).
+pub fn tensor_row_major_strides_4d(shape: [4]usize) -> [4]isize {
+    let mut st: [4]isize = [0isize; 4];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 4usize;
+    while d > 0usize {
+        d = d - 1usize;
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+    }
+    st
+}
+
+// Canonical column-major (Fortran) strides: strides[0] = 1, strides[d] = prod(shape[..d]).
+pub fn tensor_col_major_strides_4d(shape: [4]usize) -> [4]isize {
+    let mut st: [4]isize = [0isize; 4];
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        st[d] = acc as isize;
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    st
+}
+
+// Every reachable linear index lies in [0, len): the view is empty, or
+// 0 <= offset + sum(neg contributions) and offset + sum(pos contributions) < len.
+pub fn tensor_layout_in_bounds_4d(buf_len: usize, offset: usize, shape: [4]usize, strides: [4]isize) -> bool {
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        if shape[d] == 0usize {
+            return offset <= buf_len;
+        }
+        d = d + 1usize;
+    }
+    if offset >= buf_len {
+        return false;
+    }
+    let mut lo: isize = offset as isize;
+    let mut hi: isize = offset as isize;
+    d = 0usize;
+    while d < 4usize {
+        let ext = shape[d] - 1usize;
+        if ext > 0usize {
+            let sa = abs_isize(strides[d]);
+            if sa > 0usize {
+                // A single contribution larger than the slice can never stay in bounds; checking it first
+                // also keeps the isize arithmetic below free of overflow.
+                if ext > buf_len / sa {
+                    return false;
+                }
+                let c = (ext * sa) as isize;
+                if strides[d] < 0isize {
+                    lo = lo - c;
+                } else {
+                    hi = hi + c;
+                }
+            }
+        }
+        d = d + 1usize;
+    }
+    lo >= 0isize && hi < (buf_len as isize)
+}
+
+// No two distinct multi-indices map to the same linear index (ANUM-72, ASIMD-84). Axes of extent <= 1 are
+// irrelevant; every other axis needs a non-zero stride, and after sorting those axes by |stride| each
+// |stride| must exceed the span already covered by the smaller axes.
+pub fn tensor_layout_non_overlapping_4d(shape: [4]usize, strides: [4]isize) -> bool {
+    let mut mags: [4]usize = [0usize; 4];
+    let mut exts: [4]usize = [0usize; 4];
+    let mut n: usize = 0usize;
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        if shape[d] == 0usize {
+            return true;
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 4usize {
+        if shape[d] > 1usize {
+            let sa = abs_isize(strides[d]);
+            if sa == 0usize {
+                return false;
+            }
+            // insertion sort by |stride|
+            let mut j: usize = n;
+            while j > 0usize && mags[j - 1usize] > sa {
+                mags[j] = mags[j - 1usize];
+                exts[j] = exts[j - 1usize];
+                j = j - 1usize;
+            }
+            mags[j] = sa;
+            exts[j] = shape[d] - 1usize;
+            n = n + 1usize;
+        }
+        d = d + 1usize;
+    }
+    let mut span: usize = 1usize;
+    let mut k: usize = 0usize;
+    while k < n {
+        if mags[k] < span {
+            return false;
+        }
+        if exts[k] > (18446744073709551615usize - span) / mags[k] {
+            return false;
+        }
+        span = span + exts[k] * mags[k];
+        k = k + 1usize;
+    }
+    true
+}
+
+pub fn tensor_is_row_major_4d(shape: [4]usize, strides: [4]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 4usize;
+    while d > 0usize {
+        d = d - 1usize;
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+    }
+    true
+}
+
+pub fn tensor_is_col_major_4d(shape: [4]usize, strides: [4]isize) -> bool {
+    let mut acc: usize = 1usize;
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        if shape[d] != 1usize && strides[d] != (acc as isize) {
+            return false;
+        }
+        acc = acc * shape[d];
+        d = d + 1usize;
+    }
+    true
+}
+
+// Linear element index of a multi-index; panics "tensor index out of bounds" if any idx[d] >= shape[d].
+pub fn tensor_linear_index_4d(offset: usize, shape: [4]usize, strides: [4]isize, idx: [4]usize) -> usize {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        if idx[d] >= shape[d] {
+            panic("tensor index out of bounds");
+        }
+        li = li + (idx[d] as isize) * strides[d];
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        panic("tensor index out of bounds");
+    }
+    li as usize
+}
+
+// Row-major multi-index of the k-th logical element (k < numel).
+pub fn tensor_unravel_4d(shape: [4]usize, k: usize) -> [4]usize {
+    let mut idx: [4]usize = [0usize; 4];
+    let mut rem: usize = k;
+    let mut d: usize = 4usize;
+    while d > 0usize {
+        d = d - 1usize;
+        idx[d] = rem % shape[d];
+        rem = rem / shape[d];
+    }
+    idx
+}
+
+fn tensor_numel_or_panic_4d(shape: [4]usize) -> usize {
+    let (ok, n) = tensor_numel_4d(shape);
+    if !ok {
+        panic("tensor shape overflow");
+    }
+    n
+}
+
+fn tensor_check_axis_4d(axis: usize) {
+    if axis >= 4usize {
+        panic("tensor axis out of range");
+    }
+}
+
+// Offset after narrowing to [starts, starts + lengths) along every axis, or (false, 0).
+fn tensor_subview_offset_4d(offset: usize, shape: [4]usize, strides: [4]isize, starts: [4]usize, lengths: [4]usize) -> (bool, usize) {
+    let mut li: isize = offset as isize;
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        if starts[d] > shape[d] || lengths[d] > shape[d] - starts[d] {
+            return (false, 0usize);
+        }
+        d = d + 1usize;
+    }
+    d = 0usize;
+    while d < 4usize {
+        if starts[d] < shape[d] {
+            li = li + (starts[d] as isize) * strides[d];
+        }
+        d = d + 1usize;
+    }
+    if li < 0isize {
+        return (false, 0usize);
+    }
+    (true, li as usize)
+}
+
+fn tensor_is_permutation_4d(perm: [4]usize) -> bool {
+    let mut seen: [4]bool = [false; 4];
+    let mut d: usize = 0usize;
+    while d < 4usize {
+        let p = perm[d];
+        if p >= 4usize || seen[p] {
+            return false;
+        }
+        seen[p] = true;
+        d = d + 1usize;
+    }
+    true
+}
+
+// ================================================================================================
+// TensorView1D<T> — read-only rank-1 view (Copy, CAP_VIEW; SPEC-42 AXS-SIMD-051..053)
+// ================================================================================================
+
+@derive(Copy)
+pub struct TensorView1D<T> {
+    pub data: view<[T]>,
+    pub offset: usize,
+    pub shape: [1]usize,
+    pub strides: [1]isize,
+}
+
+impl<T: Copy> TensorView1D<T> {
+    pub fn rank() -> usize {
+        1usize
+    }
+
+    // Row-major (C-contiguous) layout over data[0 .. prod(shape)]; false on overflow or short slice.
+    pub fn init_contiguous(self: mut_view<TensorView1D<T>>, shape: [1]usize) -> bool {
+        let (ok, n) = tensor_numel_1d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_1d(shape);
+        true
+    }
+
+    // Column-major (Fortran) layout over data[0 .. prod(shape)].
+    pub fn init_col_major(self: mut_view<TensorView1D<T>>, shape: [1]usize) -> bool {
+        let (ok, n) = tensor_numel_1d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_1d(shape);
+        true
+    }
+
+    // Arbitrary strides (negative and zero strides allowed for read-only views); every reachable index must
+    // lie inside `data`.
+    pub fn init_strided(self: mut_view<TensorView1D<T>>, offset: usize, shape: [1]usize, strides: [1]isize) -> bool {
+        if !tensor_layout_in_bounds_1d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorView1D<T>>) -> bool {
+        tensor_layout_in_bounds_1d(len(self.data), self.offset, self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorView1D<T>>) -> usize {
+        tensor_numel_or_panic_1d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorView1D<T>>) -> bool {
+        tensor_numel_or_panic_1d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorView1D<T>>, axis: usize) -> usize {
+        tensor_check_axis_1d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorView1D<T>>, axis: usize) -> isize {
+        tensor_check_axis_1d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorView1D<T>>) -> bool {
+        tensor_is_row_major_1d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorView1D<T>>) -> bool {
+        tensor_is_col_major_1d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorView1D<T>>) -> bool {
+        self.strides[1usize - 1usize] == 1isize || self.shape[1usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorView1D<T>>, idx: [1]usize) -> usize {
+        tensor_linear_index_1d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorView1D<T>>, idx: [1]usize) -> T {
+        self.data[tensor_linear_index_1d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    // Narrow to [starts, starts + lengths) in O(1): advances offset, keeps strides.
+    pub fn subview(self: mut_view<TensorView1D<T>>, starts: [1]usize, lengths: [1]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_1d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    // Swap two axes in O(1) (panics "tensor axis out of range").
+    pub fn transpose(self: mut_view<TensorView1D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_1d(axis_a);
+        tensor_check_axis_1d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    // New axis d is old axis perm[d]; false unless perm is a permutation of 0..R.
+    pub fn permute_axes(self: mut_view<TensorView1D<T>>, perm: [1]usize) -> bool {
+        if !tensor_is_permutation_1d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 1usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Same-rank reshape; succeeds iff the view is row-major contiguous and the element count is preserved.
+    pub fn reshape_contiguous(self: mut_view<TensorView1D<T>>, new_shape: [1]usize) -> bool {
+        if !tensor_is_row_major_1d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_1d(self.shape);
+        let (ok_b, nb) = tensor_numel_1d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_1d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 2); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_2d(self: view<TensorView1D<T>>, out: mut_view<TensorView2D<T>>, new_shape: [2]usize) -> bool {
+        if !tensor_is_row_major_1d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_1d(self.shape);
+        let (ok_b, nb) = tensor_numel_2d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_2d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 3); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_3d(self: view<TensorView1D<T>>, out: mut_view<TensorView3D<T>>, new_shape: [3]usize) -> bool {
+        if !tensor_is_row_major_1d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_1d(self.shape);
+        let (ok_b, nb) = tensor_numel_3d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_3d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 4); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_4d(self: view<TensorView1D<T>>, out: mut_view<TensorView4D<T>>, new_shape: [4]usize) -> bool {
+        if !tensor_is_row_major_1d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_1d(self.shape);
+        let (ok_b, nb) = tensor_numel_4d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_4d(new_shape);
+        true
+    }
+
+    // Read-only broadcast (ANUM-71, ASIMD-83): every axis keeps its extent or expands a singleton axis with
+    // stride 0. Validated before any field changes.
+    pub fn broadcast_to(self: mut_view<TensorView1D<T>>, shape: [1]usize) -> bool {
+        let mut d: usize = 0usize;
+        while d < 1usize {
+            if self.shape[d] != shape[d] && self.shape[d] != 1usize {
+                return false;
+            }
+            d = d + 1usize;
+        }
+        d = 0usize;
+        while d < 1usize {
+            if self.shape[d] != shape[d] {
+                self.shape[d] = shape[d];
+                self.strides[d] = 0isize;
+            }
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Copy the logical elements in row-major order into dst[0 .. numel]; returns numel.
+    pub fn copy_to_slice(self: view<TensorView1D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_1d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_1d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_1d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// TensorMutView1D<T> — exclusive mutable rank-1 view (move-only, CAP_MUT_VIEW; ANUM-70, 72)
+// ================================================================================================
+
+pub struct TensorMutView1D<T> {
+    pub data: mut_view<[T]>,
+    pub offset: usize,
+    pub shape: [1]usize,
+    pub strides: [1]isize,
+}
+
+impl<T: Copy> TensorMutView1D<T> {
+    pub fn rank() -> usize {
+        1usize
+    }
+
+    pub fn init_contiguous(self: mut_view<TensorMutView1D<T>>, shape: [1]usize) -> bool {
+        let (ok, n) = tensor_numel_1d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_1d(shape);
+        true
+    }
+
+    pub fn init_col_major(self: mut_view<TensorMutView1D<T>>, shape: [1]usize) -> bool {
+        let (ok, n) = tensor_numel_1d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_1d(shape);
+        true
+    }
+
+    // Like TensorView.init_strided, but additionally rejects zero strides on axes of extent > 1 and any
+    // self-overlapping stride combination (two multi-indices aliasing one element).
+    pub fn init_strided(self: mut_view<TensorMutView1D<T>>, offset: usize, shape: [1]usize, strides: [1]isize) -> bool {
+        if !tensor_layout_in_bounds_1d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        if !tensor_layout_non_overlapping_1d(shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorMutView1D<T>>) -> bool {
+        tensor_layout_in_bounds_1d(len(self.data), self.offset, self.shape, self.strides) && tensor_layout_non_overlapping_1d(self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorMutView1D<T>>) -> usize {
+        tensor_numel_or_panic_1d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorMutView1D<T>>) -> bool {
+        tensor_numel_or_panic_1d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorMutView1D<T>>, axis: usize) -> usize {
+        tensor_check_axis_1d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorMutView1D<T>>, axis: usize) -> isize {
+        tensor_check_axis_1d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorMutView1D<T>>) -> bool {
+        tensor_is_row_major_1d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorMutView1D<T>>) -> bool {
+        tensor_is_col_major_1d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorMutView1D<T>>) -> bool {
+        self.strides[1usize - 1usize] == 1isize || self.shape[1usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorMutView1D<T>>, idx: [1]usize) -> usize {
+        tensor_linear_index_1d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorMutView1D<T>>, idx: [1]usize) -> T {
+        self.data[tensor_linear_index_1d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    pub fn set(self: mut_view<TensorMutView1D<T>>, idx: [1]usize, val: T) {
+        let li = tensor_linear_index_1d(self.offset, self.shape, self.strides, idx);
+        self.data[li] = val;
+    }
+
+    pub fn fill(self: mut_view<TensorMutView1D<T>>, val: T) {
+        let p = unsafe { address_of(val) };
+        let n = tensor_numel_or_panic_1d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_1d(self.shape, k);
+            let li = tensor_linear_index_1d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = unsafe { *p };
+            k = k + 1usize;
+        }
+    }
+
+    // Element-wise copy from a read-only view of identical shape (panics "tensor shape mismatch"). The
+    // capability checker already rejects `src` overlapping this exclusive view at the call site.
+    pub fn copy_from(self: mut_view<TensorMutView1D<T>>, src: TensorView1D<T>) {
+        let mut d: usize = 0usize;
+        while d < 1usize {
+            if src.shape[d] != self.shape[d] {
+                panic("tensor shape mismatch");
+            }
+            d = d + 1usize;
+        }
+        let n = tensor_numel_or_panic_1d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_1d(self.shape, k);
+            let v = src.data[tensor_linear_index_1d(src.offset, src.shape, src.strides, idx)];
+            let li = tensor_linear_index_1d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = v;
+            k = k + 1usize;
+        }
+    }
+
+    pub fn subview(self: mut_view<TensorMutView1D<T>>, starts: [1]usize, lengths: [1]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_1d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    pub fn transpose(self: mut_view<TensorMutView1D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_1d(axis_a);
+        tensor_check_axis_1d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    pub fn permute_axes(self: mut_view<TensorMutView1D<T>>, perm: [1]usize) -> bool {
+        if !tensor_is_permutation_1d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 1usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    pub fn reshape_contiguous(self: mut_view<TensorMutView1D<T>>, new_shape: [1]usize) -> bool {
+        if !tensor_is_row_major_1d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_1d(self.shape);
+        let (ok_b, nb) = tensor_numel_1d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_1d(new_shape);
+        true
+    }
+
+    pub fn copy_to_slice(self: view<TensorMutView1D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_1d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_1d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_1d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// TensorView2D<T> — read-only rank-2 view (Copy, CAP_VIEW; SPEC-42 AXS-SIMD-051..053)
+// ================================================================================================
+
+@derive(Copy)
+pub struct TensorView2D<T> {
+    pub data: view<[T]>,
+    pub offset: usize,
+    pub shape: [2]usize,
+    pub strides: [2]isize,
+}
+
+impl<T: Copy> TensorView2D<T> {
+    pub fn rank() -> usize {
+        2usize
+    }
+
+    // Row-major (C-contiguous) layout over data[0 .. prod(shape)]; false on overflow or short slice.
+    pub fn init_contiguous(self: mut_view<TensorView2D<T>>, shape: [2]usize) -> bool {
+        let (ok, n) = tensor_numel_2d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_2d(shape);
+        true
+    }
+
+    // Column-major (Fortran) layout over data[0 .. prod(shape)].
+    pub fn init_col_major(self: mut_view<TensorView2D<T>>, shape: [2]usize) -> bool {
+        let (ok, n) = tensor_numel_2d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_2d(shape);
+        true
+    }
+
+    // Arbitrary strides (negative and zero strides allowed for read-only views); every reachable index must
+    // lie inside `data`.
+    pub fn init_strided(self: mut_view<TensorView2D<T>>, offset: usize, shape: [2]usize, strides: [2]isize) -> bool {
+        if !tensor_layout_in_bounds_2d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorView2D<T>>) -> bool {
+        tensor_layout_in_bounds_2d(len(self.data), self.offset, self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorView2D<T>>) -> usize {
+        tensor_numel_or_panic_2d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorView2D<T>>) -> bool {
+        tensor_numel_or_panic_2d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorView2D<T>>, axis: usize) -> usize {
+        tensor_check_axis_2d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorView2D<T>>, axis: usize) -> isize {
+        tensor_check_axis_2d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorView2D<T>>) -> bool {
+        tensor_is_row_major_2d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorView2D<T>>) -> bool {
+        tensor_is_col_major_2d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorView2D<T>>) -> bool {
+        self.strides[2usize - 1usize] == 1isize || self.shape[2usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorView2D<T>>, idx: [2]usize) -> usize {
+        tensor_linear_index_2d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorView2D<T>>, idx: [2]usize) -> T {
+        self.data[tensor_linear_index_2d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    // Narrow to [starts, starts + lengths) in O(1): advances offset, keeps strides.
+    pub fn subview(self: mut_view<TensorView2D<T>>, starts: [2]usize, lengths: [2]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_2d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    // Swap two axes in O(1) (panics "tensor axis out of range").
+    pub fn transpose(self: mut_view<TensorView2D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_2d(axis_a);
+        tensor_check_axis_2d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    // New axis d is old axis perm[d]; false unless perm is a permutation of 0..R.
+    pub fn permute_axes(self: mut_view<TensorView2D<T>>, perm: [2]usize) -> bool {
+        if !tensor_is_permutation_2d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 2usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Same-rank reshape; succeeds iff the view is row-major contiguous and the element count is preserved.
+    pub fn reshape_contiguous(self: mut_view<TensorView2D<T>>, new_shape: [2]usize) -> bool {
+        if !tensor_is_row_major_2d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_2d(self.shape);
+        let (ok_b, nb) = tensor_numel_2d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_2d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 1); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_1d(self: view<TensorView2D<T>>, out: mut_view<TensorView1D<T>>, new_shape: [1]usize) -> bool {
+        if !tensor_is_row_major_2d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_2d(self.shape);
+        let (ok_b, nb) = tensor_numel_1d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_1d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 3); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_3d(self: view<TensorView2D<T>>, out: mut_view<TensorView3D<T>>, new_shape: [3]usize) -> bool {
+        if !tensor_is_row_major_2d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_2d(self.shape);
+        let (ok_b, nb) = tensor_numel_3d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_3d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 4); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_4d(self: view<TensorView2D<T>>, out: mut_view<TensorView4D<T>>, new_shape: [4]usize) -> bool {
+        if !tensor_is_row_major_2d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_2d(self.shape);
+        let (ok_b, nb) = tensor_numel_4d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_4d(new_shape);
+        true
+    }
+
+    // Read-only broadcast (ANUM-71, ASIMD-83): every axis keeps its extent or expands a singleton axis with
+    // stride 0. Validated before any field changes.
+    pub fn broadcast_to(self: mut_view<TensorView2D<T>>, shape: [2]usize) -> bool {
+        let mut d: usize = 0usize;
+        while d < 2usize {
+            if self.shape[d] != shape[d] && self.shape[d] != 1usize {
+                return false;
+            }
+            d = d + 1usize;
+        }
+        d = 0usize;
+        while d < 2usize {
+            if self.shape[d] != shape[d] {
+                self.shape[d] = shape[d];
+                self.strides[d] = 0isize;
+            }
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Copy the logical elements in row-major order into dst[0 .. numel]; returns numel.
+    pub fn copy_to_slice(self: view<TensorView2D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_2d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_2d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_2d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// TensorMutView2D<T> — exclusive mutable rank-2 view (move-only, CAP_MUT_VIEW; ANUM-70, 72)
+// ================================================================================================
+
+pub struct TensorMutView2D<T> {
+    pub data: mut_view<[T]>,
+    pub offset: usize,
+    pub shape: [2]usize,
+    pub strides: [2]isize,
+}
+
+impl<T: Copy> TensorMutView2D<T> {
+    pub fn rank() -> usize {
+        2usize
+    }
+
+    pub fn init_contiguous(self: mut_view<TensorMutView2D<T>>, shape: [2]usize) -> bool {
+        let (ok, n) = tensor_numel_2d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_2d(shape);
+        true
+    }
+
+    pub fn init_col_major(self: mut_view<TensorMutView2D<T>>, shape: [2]usize) -> bool {
+        let (ok, n) = tensor_numel_2d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_2d(shape);
+        true
+    }
+
+    // Like TensorView.init_strided, but additionally rejects zero strides on axes of extent > 1 and any
+    // self-overlapping stride combination (two multi-indices aliasing one element).
+    pub fn init_strided(self: mut_view<TensorMutView2D<T>>, offset: usize, shape: [2]usize, strides: [2]isize) -> bool {
+        if !tensor_layout_in_bounds_2d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        if !tensor_layout_non_overlapping_2d(shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorMutView2D<T>>) -> bool {
+        tensor_layout_in_bounds_2d(len(self.data), self.offset, self.shape, self.strides) && tensor_layout_non_overlapping_2d(self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorMutView2D<T>>) -> usize {
+        tensor_numel_or_panic_2d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorMutView2D<T>>) -> bool {
+        tensor_numel_or_panic_2d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorMutView2D<T>>, axis: usize) -> usize {
+        tensor_check_axis_2d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorMutView2D<T>>, axis: usize) -> isize {
+        tensor_check_axis_2d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorMutView2D<T>>) -> bool {
+        tensor_is_row_major_2d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorMutView2D<T>>) -> bool {
+        tensor_is_col_major_2d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorMutView2D<T>>) -> bool {
+        self.strides[2usize - 1usize] == 1isize || self.shape[2usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorMutView2D<T>>, idx: [2]usize) -> usize {
+        tensor_linear_index_2d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorMutView2D<T>>, idx: [2]usize) -> T {
+        self.data[tensor_linear_index_2d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    pub fn set(self: mut_view<TensorMutView2D<T>>, idx: [2]usize, val: T) {
+        let li = tensor_linear_index_2d(self.offset, self.shape, self.strides, idx);
+        self.data[li] = val;
+    }
+
+    pub fn fill(self: mut_view<TensorMutView2D<T>>, val: T) {
+        let p = unsafe { address_of(val) };
+        let n = tensor_numel_or_panic_2d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_2d(self.shape, k);
+            let li = tensor_linear_index_2d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = unsafe { *p };
+            k = k + 1usize;
+        }
+    }
+
+    // Element-wise copy from a read-only view of identical shape (panics "tensor shape mismatch"). The
+    // capability checker already rejects `src` overlapping this exclusive view at the call site.
+    pub fn copy_from(self: mut_view<TensorMutView2D<T>>, src: TensorView2D<T>) {
+        let mut d: usize = 0usize;
+        while d < 2usize {
+            if src.shape[d] != self.shape[d] {
+                panic("tensor shape mismatch");
+            }
+            d = d + 1usize;
+        }
+        let n = tensor_numel_or_panic_2d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_2d(self.shape, k);
+            let v = src.data[tensor_linear_index_2d(src.offset, src.shape, src.strides, idx)];
+            let li = tensor_linear_index_2d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = v;
+            k = k + 1usize;
+        }
+    }
+
+    pub fn subview(self: mut_view<TensorMutView2D<T>>, starts: [2]usize, lengths: [2]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_2d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    pub fn transpose(self: mut_view<TensorMutView2D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_2d(axis_a);
+        tensor_check_axis_2d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    pub fn permute_axes(self: mut_view<TensorMutView2D<T>>, perm: [2]usize) -> bool {
+        if !tensor_is_permutation_2d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 2usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    pub fn reshape_contiguous(self: mut_view<TensorMutView2D<T>>, new_shape: [2]usize) -> bool {
+        if !tensor_is_row_major_2d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_2d(self.shape);
+        let (ok_b, nb) = tensor_numel_2d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_2d(new_shape);
+        true
+    }
+
+    pub fn copy_to_slice(self: view<TensorMutView2D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_2d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_2d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_2d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// TensorView3D<T> — read-only rank-3 view (Copy, CAP_VIEW; SPEC-42 AXS-SIMD-051..053)
+// ================================================================================================
+
+@derive(Copy)
+pub struct TensorView3D<T> {
+    pub data: view<[T]>,
+    pub offset: usize,
+    pub shape: [3]usize,
+    pub strides: [3]isize,
+}
+
+impl<T: Copy> TensorView3D<T> {
+    pub fn rank() -> usize {
+        3usize
+    }
+
+    // Row-major (C-contiguous) layout over data[0 .. prod(shape)]; false on overflow or short slice.
+    pub fn init_contiguous(self: mut_view<TensorView3D<T>>, shape: [3]usize) -> bool {
+        let (ok, n) = tensor_numel_3d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_3d(shape);
+        true
+    }
+
+    // Column-major (Fortran) layout over data[0 .. prod(shape)].
+    pub fn init_col_major(self: mut_view<TensorView3D<T>>, shape: [3]usize) -> bool {
+        let (ok, n) = tensor_numel_3d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_3d(shape);
+        true
+    }
+
+    // Arbitrary strides (negative and zero strides allowed for read-only views); every reachable index must
+    // lie inside `data`.
+    pub fn init_strided(self: mut_view<TensorView3D<T>>, offset: usize, shape: [3]usize, strides: [3]isize) -> bool {
+        if !tensor_layout_in_bounds_3d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorView3D<T>>) -> bool {
+        tensor_layout_in_bounds_3d(len(self.data), self.offset, self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorView3D<T>>) -> usize {
+        tensor_numel_or_panic_3d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorView3D<T>>) -> bool {
+        tensor_numel_or_panic_3d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorView3D<T>>, axis: usize) -> usize {
+        tensor_check_axis_3d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorView3D<T>>, axis: usize) -> isize {
+        tensor_check_axis_3d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorView3D<T>>) -> bool {
+        tensor_is_row_major_3d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorView3D<T>>) -> bool {
+        tensor_is_col_major_3d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorView3D<T>>) -> bool {
+        self.strides[3usize - 1usize] == 1isize || self.shape[3usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorView3D<T>>, idx: [3]usize) -> usize {
+        tensor_linear_index_3d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorView3D<T>>, idx: [3]usize) -> T {
+        self.data[tensor_linear_index_3d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    // Narrow to [starts, starts + lengths) in O(1): advances offset, keeps strides.
+    pub fn subview(self: mut_view<TensorView3D<T>>, starts: [3]usize, lengths: [3]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_3d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    // Swap two axes in O(1) (panics "tensor axis out of range").
+    pub fn transpose(self: mut_view<TensorView3D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_3d(axis_a);
+        tensor_check_axis_3d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    // New axis d is old axis perm[d]; false unless perm is a permutation of 0..R.
+    pub fn permute_axes(self: mut_view<TensorView3D<T>>, perm: [3]usize) -> bool {
+        if !tensor_is_permutation_3d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 3usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Same-rank reshape; succeeds iff the view is row-major contiguous and the element count is preserved.
+    pub fn reshape_contiguous(self: mut_view<TensorView3D<T>>, new_shape: [3]usize) -> bool {
+        if !tensor_is_row_major_3d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_3d(self.shape);
+        let (ok_b, nb) = tensor_numel_3d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_3d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 1); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_1d(self: view<TensorView3D<T>>, out: mut_view<TensorView1D<T>>, new_shape: [1]usize) -> bool {
+        if !tensor_is_row_major_3d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_3d(self.shape);
+        let (ok_b, nb) = tensor_numel_1d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_1d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 2); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_2d(self: view<TensorView3D<T>>, out: mut_view<TensorView2D<T>>, new_shape: [2]usize) -> bool {
+        if !tensor_is_row_major_3d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_3d(self.shape);
+        let (ok_b, nb) = tensor_numel_2d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_2d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 4); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_4d(self: view<TensorView3D<T>>, out: mut_view<TensorView4D<T>>, new_shape: [4]usize) -> bool {
+        if !tensor_is_row_major_3d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_3d(self.shape);
+        let (ok_b, nb) = tensor_numel_4d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_4d(new_shape);
+        true
+    }
+
+    // Read-only broadcast (ANUM-71, ASIMD-83): every axis keeps its extent or expands a singleton axis with
+    // stride 0. Validated before any field changes.
+    pub fn broadcast_to(self: mut_view<TensorView3D<T>>, shape: [3]usize) -> bool {
+        let mut d: usize = 0usize;
+        while d < 3usize {
+            if self.shape[d] != shape[d] && self.shape[d] != 1usize {
+                return false;
+            }
+            d = d + 1usize;
+        }
+        d = 0usize;
+        while d < 3usize {
+            if self.shape[d] != shape[d] {
+                self.shape[d] = shape[d];
+                self.strides[d] = 0isize;
+            }
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Copy the logical elements in row-major order into dst[0 .. numel]; returns numel.
+    pub fn copy_to_slice(self: view<TensorView3D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_3d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_3d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_3d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// TensorMutView3D<T> — exclusive mutable rank-3 view (move-only, CAP_MUT_VIEW; ANUM-70, 72)
+// ================================================================================================
+
+pub struct TensorMutView3D<T> {
+    pub data: mut_view<[T]>,
+    pub offset: usize,
+    pub shape: [3]usize,
+    pub strides: [3]isize,
+}
+
+impl<T: Copy> TensorMutView3D<T> {
+    pub fn rank() -> usize {
+        3usize
+    }
+
+    pub fn init_contiguous(self: mut_view<TensorMutView3D<T>>, shape: [3]usize) -> bool {
+        let (ok, n) = tensor_numel_3d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_3d(shape);
+        true
+    }
+
+    pub fn init_col_major(self: mut_view<TensorMutView3D<T>>, shape: [3]usize) -> bool {
+        let (ok, n) = tensor_numel_3d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_3d(shape);
+        true
+    }
+
+    // Like TensorView.init_strided, but additionally rejects zero strides on axes of extent > 1 and any
+    // self-overlapping stride combination (two multi-indices aliasing one element).
+    pub fn init_strided(self: mut_view<TensorMutView3D<T>>, offset: usize, shape: [3]usize, strides: [3]isize) -> bool {
+        if !tensor_layout_in_bounds_3d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        if !tensor_layout_non_overlapping_3d(shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorMutView3D<T>>) -> bool {
+        tensor_layout_in_bounds_3d(len(self.data), self.offset, self.shape, self.strides) && tensor_layout_non_overlapping_3d(self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorMutView3D<T>>) -> usize {
+        tensor_numel_or_panic_3d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorMutView3D<T>>) -> bool {
+        tensor_numel_or_panic_3d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorMutView3D<T>>, axis: usize) -> usize {
+        tensor_check_axis_3d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorMutView3D<T>>, axis: usize) -> isize {
+        tensor_check_axis_3d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorMutView3D<T>>) -> bool {
+        tensor_is_row_major_3d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorMutView3D<T>>) -> bool {
+        tensor_is_col_major_3d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorMutView3D<T>>) -> bool {
+        self.strides[3usize - 1usize] == 1isize || self.shape[3usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorMutView3D<T>>, idx: [3]usize) -> usize {
+        tensor_linear_index_3d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorMutView3D<T>>, idx: [3]usize) -> T {
+        self.data[tensor_linear_index_3d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    pub fn set(self: mut_view<TensorMutView3D<T>>, idx: [3]usize, val: T) {
+        let li = tensor_linear_index_3d(self.offset, self.shape, self.strides, idx);
+        self.data[li] = val;
+    }
+
+    pub fn fill(self: mut_view<TensorMutView3D<T>>, val: T) {
+        let p = unsafe { address_of(val) };
+        let n = tensor_numel_or_panic_3d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_3d(self.shape, k);
+            let li = tensor_linear_index_3d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = unsafe { *p };
+            k = k + 1usize;
+        }
+    }
+
+    // Element-wise copy from a read-only view of identical shape (panics "tensor shape mismatch"). The
+    // capability checker already rejects `src` overlapping this exclusive view at the call site.
+    pub fn copy_from(self: mut_view<TensorMutView3D<T>>, src: TensorView3D<T>) {
+        let mut d: usize = 0usize;
+        while d < 3usize {
+            if src.shape[d] != self.shape[d] {
+                panic("tensor shape mismatch");
+            }
+            d = d + 1usize;
+        }
+        let n = tensor_numel_or_panic_3d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_3d(self.shape, k);
+            let v = src.data[tensor_linear_index_3d(src.offset, src.shape, src.strides, idx)];
+            let li = tensor_linear_index_3d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = v;
+            k = k + 1usize;
+        }
+    }
+
+    pub fn subview(self: mut_view<TensorMutView3D<T>>, starts: [3]usize, lengths: [3]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_3d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    pub fn transpose(self: mut_view<TensorMutView3D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_3d(axis_a);
+        tensor_check_axis_3d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    pub fn permute_axes(self: mut_view<TensorMutView3D<T>>, perm: [3]usize) -> bool {
+        if !tensor_is_permutation_3d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 3usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    pub fn reshape_contiguous(self: mut_view<TensorMutView3D<T>>, new_shape: [3]usize) -> bool {
+        if !tensor_is_row_major_3d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_3d(self.shape);
+        let (ok_b, nb) = tensor_numel_3d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_3d(new_shape);
+        true
+    }
+
+    pub fn copy_to_slice(self: view<TensorMutView3D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_3d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_3d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_3d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// TensorView4D<T> — read-only rank-4 view (Copy, CAP_VIEW; SPEC-42 AXS-SIMD-051..053)
+// ================================================================================================
+
+@derive(Copy)
+pub struct TensorView4D<T> {
+    pub data: view<[T]>,
+    pub offset: usize,
+    pub shape: [4]usize,
+    pub strides: [4]isize,
+}
+
+impl<T: Copy> TensorView4D<T> {
+    pub fn rank() -> usize {
+        4usize
+    }
+
+    // Row-major (C-contiguous) layout over data[0 .. prod(shape)]; false on overflow or short slice.
+    pub fn init_contiguous(self: mut_view<TensorView4D<T>>, shape: [4]usize) -> bool {
+        let (ok, n) = tensor_numel_4d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_4d(shape);
+        true
+    }
+
+    // Column-major (Fortran) layout over data[0 .. prod(shape)].
+    pub fn init_col_major(self: mut_view<TensorView4D<T>>, shape: [4]usize) -> bool {
+        let (ok, n) = tensor_numel_4d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_4d(shape);
+        true
+    }
+
+    // Arbitrary strides (negative and zero strides allowed for read-only views); every reachable index must
+    // lie inside `data`.
+    pub fn init_strided(self: mut_view<TensorView4D<T>>, offset: usize, shape: [4]usize, strides: [4]isize) -> bool {
+        if !tensor_layout_in_bounds_4d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorView4D<T>>) -> bool {
+        tensor_layout_in_bounds_4d(len(self.data), self.offset, self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorView4D<T>>) -> usize {
+        tensor_numel_or_panic_4d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorView4D<T>>) -> bool {
+        tensor_numel_or_panic_4d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorView4D<T>>, axis: usize) -> usize {
+        tensor_check_axis_4d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorView4D<T>>, axis: usize) -> isize {
+        tensor_check_axis_4d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorView4D<T>>) -> bool {
+        tensor_is_row_major_4d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorView4D<T>>) -> bool {
+        tensor_is_col_major_4d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorView4D<T>>) -> bool {
+        self.strides[4usize - 1usize] == 1isize || self.shape[4usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorView4D<T>>, idx: [4]usize) -> usize {
+        tensor_linear_index_4d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorView4D<T>>, idx: [4]usize) -> T {
+        self.data[tensor_linear_index_4d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    // Narrow to [starts, starts + lengths) in O(1): advances offset, keeps strides.
+    pub fn subview(self: mut_view<TensorView4D<T>>, starts: [4]usize, lengths: [4]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_4d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    // Swap two axes in O(1) (panics "tensor axis out of range").
+    pub fn transpose(self: mut_view<TensorView4D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_4d(axis_a);
+        tensor_check_axis_4d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    // New axis d is old axis perm[d]; false unless perm is a permutation of 0..R.
+    pub fn permute_axes(self: mut_view<TensorView4D<T>>, perm: [4]usize) -> bool {
+        if !tensor_is_permutation_4d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 4usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Same-rank reshape; succeeds iff the view is row-major contiguous and the element count is preserved.
+    pub fn reshape_contiguous(self: mut_view<TensorView4D<T>>, new_shape: [4]usize) -> bool {
+        if !tensor_is_row_major_4d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_4d(self.shape);
+        let (ok_b, nb) = tensor_numel_4d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_4d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 1); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_1d(self: view<TensorView4D<T>>, out: mut_view<TensorView1D<T>>, new_shape: [1]usize) -> bool {
+        if !tensor_is_row_major_4d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_4d(self.shape);
+        let (ok_b, nb) = tensor_numel_1d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_1d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 2); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_2d(self: view<TensorView4D<T>>, out: mut_view<TensorView2D<T>>, new_shape: [2]usize) -> bool {
+        if !tensor_is_row_major_4d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_4d(self.shape);
+        let (ok_b, nb) = tensor_numel_2d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_2d(new_shape);
+        true
+    }
+
+    // Rank-changing reshape into `out` (rank 3); succeeds iff this view is row-major contiguous and the
+    // element count is preserved. `out` keeps its previous contents on failure.
+    pub fn reshape_into_3d(self: view<TensorView4D<T>>, out: mut_view<TensorView3D<T>>, new_shape: [3]usize) -> bool {
+        if !tensor_is_row_major_4d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_4d(self.shape);
+        let (ok_b, nb) = tensor_numel_3d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        out.data = self.data;
+        out.offset = self.offset;
+        out.shape = new_shape;
+        out.strides = tensor_row_major_strides_3d(new_shape);
+        true
+    }
+
+    // Read-only broadcast (ANUM-71, ASIMD-83): every axis keeps its extent or expands a singleton axis with
+    // stride 0. Validated before any field changes.
+    pub fn broadcast_to(self: mut_view<TensorView4D<T>>, shape: [4]usize) -> bool {
+        let mut d: usize = 0usize;
+        while d < 4usize {
+            if self.shape[d] != shape[d] && self.shape[d] != 1usize {
+                return false;
+            }
+            d = d + 1usize;
+        }
+        d = 0usize;
+        while d < 4usize {
+            if self.shape[d] != shape[d] {
+                self.shape[d] = shape[d];
+                self.strides[d] = 0isize;
+            }
+            d = d + 1usize;
+        }
+        true
+    }
+
+    // Copy the logical elements in row-major order into dst[0 .. numel]; returns numel.
+    pub fn copy_to_slice(self: view<TensorView4D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_4d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_4d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_4d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// TensorMutView4D<T> — exclusive mutable rank-4 view (move-only, CAP_MUT_VIEW; ANUM-70, 72)
+// ================================================================================================
+
+pub struct TensorMutView4D<T> {
+    pub data: mut_view<[T]>,
+    pub offset: usize,
+    pub shape: [4]usize,
+    pub strides: [4]isize,
+}
+
+impl<T: Copy> TensorMutView4D<T> {
+    pub fn rank() -> usize {
+        4usize
+    }
+
+    pub fn init_contiguous(self: mut_view<TensorMutView4D<T>>, shape: [4]usize) -> bool {
+        let (ok, n) = tensor_numel_4d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_row_major_strides_4d(shape);
+        true
+    }
+
+    pub fn init_col_major(self: mut_view<TensorMutView4D<T>>, shape: [4]usize) -> bool {
+        let (ok, n) = tensor_numel_4d(shape);
+        if !ok || n > len(self.data) {
+            return false;
+        }
+        self.offset = 0usize;
+        self.shape = shape;
+        self.strides = tensor_col_major_strides_4d(shape);
+        true
+    }
+
+    // Like TensorView.init_strided, but additionally rejects zero strides on axes of extent > 1 and any
+    // self-overlapping stride combination (two multi-indices aliasing one element).
+    pub fn init_strided(self: mut_view<TensorMutView4D<T>>, offset: usize, shape: [4]usize, strides: [4]isize) -> bool {
+        if !tensor_layout_in_bounds_4d(len(self.data), offset, shape, strides) {
+            return false;
+        }
+        if !tensor_layout_non_overlapping_4d(shape, strides) {
+            return false;
+        }
+        self.offset = offset;
+        self.shape = shape;
+        self.strides = strides;
+        true
+    }
+
+    pub fn is_valid(self: view<TensorMutView4D<T>>) -> bool {
+        tensor_layout_in_bounds_4d(len(self.data), self.offset, self.shape, self.strides) && tensor_layout_non_overlapping_4d(self.shape, self.strides)
+    }
+
+    pub fn numel(self: view<TensorMutView4D<T>>) -> usize {
+        tensor_numel_or_panic_4d(self.shape)
+    }
+
+    pub fn is_empty(self: view<TensorMutView4D<T>>) -> bool {
+        tensor_numel_or_panic_4d(self.shape) == 0usize
+    }
+
+    pub fn dim(self: view<TensorMutView4D<T>>, axis: usize) -> usize {
+        tensor_check_axis_4d(axis);
+        self.shape[axis]
+    }
+
+    pub fn stride(self: view<TensorMutView4D<T>>, axis: usize) -> isize {
+        tensor_check_axis_4d(axis);
+        self.strides[axis]
+    }
+
+    pub fn is_row_major_contiguous(self: view<TensorMutView4D<T>>) -> bool {
+        tensor_is_row_major_4d(self.shape, self.strides)
+    }
+
+    pub fn is_col_major_contiguous(self: view<TensorMutView4D<T>>) -> bool {
+        tensor_is_col_major_4d(self.shape, self.strides)
+    }
+
+    pub fn is_inner_contiguous(self: view<TensorMutView4D<T>>) -> bool {
+        self.strides[4usize - 1usize] == 1isize || self.shape[4usize - 1usize] <= 1usize
+    }
+
+    pub fn linear_index(self: view<TensorMutView4D<T>>, idx: [4]usize) -> usize {
+        tensor_linear_index_4d(self.offset, self.shape, self.strides, idx)
+    }
+
+    pub fn get(self: view<TensorMutView4D<T>>, idx: [4]usize) -> T {
+        self.data[tensor_linear_index_4d(self.offset, self.shape, self.strides, idx)]
+    }
+
+    pub fn set(self: mut_view<TensorMutView4D<T>>, idx: [4]usize, val: T) {
+        let li = tensor_linear_index_4d(self.offset, self.shape, self.strides, idx);
+        self.data[li] = val;
+    }
+
+    pub fn fill(self: mut_view<TensorMutView4D<T>>, val: T) {
+        let p = unsafe { address_of(val) };
+        let n = tensor_numel_or_panic_4d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_4d(self.shape, k);
+            let li = tensor_linear_index_4d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = unsafe { *p };
+            k = k + 1usize;
+        }
+    }
+
+    // Element-wise copy from a read-only view of identical shape (panics "tensor shape mismatch"). The
+    // capability checker already rejects `src` overlapping this exclusive view at the call site.
+    pub fn copy_from(self: mut_view<TensorMutView4D<T>>, src: TensorView4D<T>) {
+        let mut d: usize = 0usize;
+        while d < 4usize {
+            if src.shape[d] != self.shape[d] {
+                panic("tensor shape mismatch");
+            }
+            d = d + 1usize;
+        }
+        let n = tensor_numel_or_panic_4d(self.shape);
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_4d(self.shape, k);
+            let v = src.data[tensor_linear_index_4d(src.offset, src.shape, src.strides, idx)];
+            let li = tensor_linear_index_4d(self.offset, self.shape, self.strides, idx);
+            self.data[li] = v;
+            k = k + 1usize;
+        }
+    }
+
+    pub fn subview(self: mut_view<TensorMutView4D<T>>, starts: [4]usize, lengths: [4]usize) -> bool {
+        let (ok, off) = tensor_subview_offset_4d(self.offset, self.shape, self.strides, starts, lengths);
+        if !ok {
+            return false;
+        }
+        self.offset = off;
+        self.shape = lengths;
+        true
+    }
+
+    pub fn transpose(self: mut_view<TensorMutView4D<T>>, axis_a: usize, axis_b: usize) {
+        tensor_check_axis_4d(axis_a);
+        tensor_check_axis_4d(axis_b);
+        let s = self.shape[axis_a];
+        self.shape[axis_a] = self.shape[axis_b];
+        self.shape[axis_b] = s;
+        let t = self.strides[axis_a];
+        self.strides[axis_a] = self.strides[axis_b];
+        self.strides[axis_b] = t;
+    }
+
+    pub fn permute_axes(self: mut_view<TensorMutView4D<T>>, perm: [4]usize) -> bool {
+        if !tensor_is_permutation_4d(perm) {
+            return false;
+        }
+        let old_shape = self.shape;
+        let old_strides = self.strides;
+        let mut d: usize = 0usize;
+        while d < 4usize {
+            self.shape[d] = old_shape[perm[d]];
+            self.strides[d] = old_strides[perm[d]];
+            d = d + 1usize;
+        }
+        true
+    }
+
+    pub fn reshape_contiguous(self: mut_view<TensorMutView4D<T>>, new_shape: [4]usize) -> bool {
+        if !tensor_is_row_major_4d(self.shape, self.strides) {
+            return false;
+        }
+        let (ok_a, na) = tensor_numel_4d(self.shape);
+        let (ok_b, nb) = tensor_numel_4d(new_shape);
+        if !ok_a || !ok_b || na != nb {
+            return false;
+        }
+        self.shape = new_shape;
+        self.strides = tensor_row_major_strides_4d(new_shape);
+        true
+    }
+
+    pub fn copy_to_slice(self: view<TensorMutView4D<T>>, dst: mut_view<[T]>) -> usize {
+        let n = tensor_numel_or_panic_4d(self.shape);
+        if len(dst) < n {
+            panic("index out of bounds");
+        }
+        let mut k: usize = 0usize;
+        while k < n {
+            let idx = tensor_unravel_4d(self.shape, k);
+            dst[k] = self.data[tensor_linear_index_4d(self.offset, self.shape, self.strides, idx)];
+            k = k + 1usize;
+        }
+        n
+    }
+}
+
+// ================================================================================================
+// Structure-of-Arrays bundles (SPEC-42 AXS-SIMD-055.3, 0095 §24-27)
+// ================================================================================================
+//
+// Instead of a `soa struct` Core keyword, an SoA record is a bundle of equal-length field slices that is
+// iterated in lockstep N-lane chunks. Build one with a struct literal and call `validate()`.
+
+@derive(Copy)
+pub struct Soa2View<A, B> {
+    pub x: view<[A]>,
+    pub y: view<[B]>,
+    pub len: usize,
+}
+
+impl<A: Copy, B: Copy> Soa2View<A, B> {
+    // Validates that all 2 field slices have the same length and records it in `len`.
+    pub fn validate(self: mut_view<Soa2View<A, B>>) -> bool {
+        let n = len(self.x);
+        if len(self.y) != n {
+            return false;
+        }
+        self.len = n;
+        true
+    }
+
+    pub fn is_valid(self: view<Soa2View<A, B>>) -> bool {
+        len(self.x) == self.len && len(self.y) == self.len
+    }
+
+    // Number of full `lanes`-wide chunks and the index where the scalar tail starts.
+    pub fn chunks(self: view<Soa2View<A, B>>, lanes: usize) -> (usize, usize) {
+        if lanes == 0usize {
+            panic("soa: zero lanes");
+        }
+        let c = self.len / lanes;
+        (c, c * lanes)
+    }
+}
+
+pub struct Soa2MutView<A, B> {
+    pub x: mut_view<[A]>,
+    pub y: mut_view<[B]>,
+    pub len: usize,
+}
+
+impl<A: Copy, B: Copy> Soa2MutView<A, B> {
+    // Validates that all 2 field slices have the same length and records it in `len`.
+    pub fn validate(self: mut_view<Soa2MutView<A, B>>) -> bool {
+        let n = len(self.x);
+        if len(self.y) != n {
+            return false;
+        }
+        self.len = n;
+        true
+    }
+
+    pub fn is_valid(self: view<Soa2MutView<A, B>>) -> bool {
+        len(self.x) == self.len && len(self.y) == self.len
+    }
+
+    // Number of full `lanes`-wide chunks and the index where the scalar tail starts.
+    pub fn chunks(self: view<Soa2MutView<A, B>>, lanes: usize) -> (usize, usize) {
+        if lanes == 0usize {
+            panic("soa: zero lanes");
+        }
+        let c = self.len / lanes;
+        (c, c * lanes)
+    }
+}
+
+@derive(Copy)
+pub struct Soa3View<A, B, C> {
+    pub x: view<[A]>,
+    pub y: view<[B]>,
+    pub z: view<[C]>,
+    pub len: usize,
+}
+
+impl<A: Copy, B: Copy, C: Copy> Soa3View<A, B, C> {
+    // Validates that all 3 field slices have the same length and records it in `len`.
+    pub fn validate(self: mut_view<Soa3View<A, B, C>>) -> bool {
+        let n = len(self.x);
+        if len(self.y) != n {
+            return false;
+        }
+        if len(self.z) != n {
+            return false;
+        }
+        self.len = n;
+        true
+    }
+
+    pub fn is_valid(self: view<Soa3View<A, B, C>>) -> bool {
+        len(self.x) == self.len && len(self.y) == self.len && len(self.z) == self.len
+    }
+
+    // Number of full `lanes`-wide chunks and the index where the scalar tail starts.
+    pub fn chunks(self: view<Soa3View<A, B, C>>, lanes: usize) -> (usize, usize) {
+        if lanes == 0usize {
+            panic("soa: zero lanes");
+        }
+        let c = self.len / lanes;
+        (c, c * lanes)
+    }
+}
+
+pub struct Soa3MutView<A, B, C> {
+    pub x: mut_view<[A]>,
+    pub y: mut_view<[B]>,
+    pub z: mut_view<[C]>,
+    pub len: usize,
+}
+
+impl<A: Copy, B: Copy, C: Copy> Soa3MutView<A, B, C> {
+    // Validates that all 3 field slices have the same length and records it in `len`.
+    pub fn validate(self: mut_view<Soa3MutView<A, B, C>>) -> bool {
+        let n = len(self.x);
+        if len(self.y) != n {
+            return false;
+        }
+        if len(self.z) != n {
+            return false;
+        }
+        self.len = n;
+        true
+    }
+
+    pub fn is_valid(self: view<Soa3MutView<A, B, C>>) -> bool {
+        len(self.x) == self.len && len(self.y) == self.len && len(self.z) == self.len
+    }
+
+    // Number of full `lanes`-wide chunks and the index where the scalar tail starts.
+    pub fn chunks(self: view<Soa3MutView<A, B, C>>, lanes: usize) -> (usize, usize) {
+        if lanes == 0usize {
+            panic("soa: zero lanes");
+        }
+        let c = self.len / lanes;
+        (c, c * lanes)
+    }
+}
+
+@derive(Copy)
+pub struct Soa4View<A, B, C, D> {
+    pub x: view<[A]>,
+    pub y: view<[B]>,
+    pub z: view<[C]>,
+    pub w: view<[D]>,
+    pub len: usize,
+}
+
+impl<A: Copy, B: Copy, C: Copy, D: Copy> Soa4View<A, B, C, D> {
+    // Validates that all 4 field slices have the same length and records it in `len`.
+    pub fn validate(self: mut_view<Soa4View<A, B, C, D>>) -> bool {
+        let n = len(self.x);
+        if len(self.y) != n {
+            return false;
+        }
+        if len(self.z) != n {
+            return false;
+        }
+        if len(self.w) != n {
+            return false;
+        }
+        self.len = n;
+        true
+    }
+
+    pub fn is_valid(self: view<Soa4View<A, B, C, D>>) -> bool {
+        len(self.x) == self.len && len(self.y) == self.len && len(self.z) == self.len && len(self.w) == self.len
+    }
+
+    // Number of full `lanes`-wide chunks and the index where the scalar tail starts.
+    pub fn chunks(self: view<Soa4View<A, B, C, D>>, lanes: usize) -> (usize, usize) {
+        if lanes == 0usize {
+            panic("soa: zero lanes");
+        }
+        let c = self.len / lanes;
+        (c, c * lanes)
+    }
+}
+
+pub struct Soa4MutView<A, B, C, D> {
+    pub x: mut_view<[A]>,
+    pub y: mut_view<[B]>,
+    pub z: mut_view<[C]>,
+    pub w: mut_view<[D]>,
+    pub len: usize,
+}
+
+impl<A: Copy, B: Copy, C: Copy, D: Copy> Soa4MutView<A, B, C, D> {
+    // Validates that all 4 field slices have the same length and records it in `len`.
+    pub fn validate(self: mut_view<Soa4MutView<A, B, C, D>>) -> bool {
+        let n = len(self.x);
+        if len(self.y) != n {
+            return false;
+        }
+        if len(self.z) != n {
+            return false;
+        }
+        if len(self.w) != n {
+            return false;
+        }
+        self.len = n;
+        true
+    }
+
+    pub fn is_valid(self: view<Soa4MutView<A, B, C, D>>) -> bool {
+        len(self.x) == self.len && len(self.y) == self.len && len(self.z) == self.len && len(self.w) == self.len
+    }
+
+    // Number of full `lanes`-wide chunks and the index where the scalar tail starts.
+    pub fn chunks(self: view<Soa4MutView<A, B, C, D>>, lanes: usize) -> (usize, usize) {
+        if lanes == 0usize {
+            panic("soa: zero lanes");
+        }
+        let c = self.len / lanes;
+        (c, c * lanes)
+    }
+}
+
+// ================================================================================================
+// Lane-chunked SoA kernels (f32x4 / f64x4 with scalar tail)
+// ================================================================================================
+
+fn soa3_check_f32(src: Soa3View<f32, f32, f32>) {
+    if !src.is_valid() {
+        panic("soa: field length mismatch");
+    }
+}
+
+fn soa3_check_f64(src: Soa3View<f64, f64, f64>) {
+    if !src.is_valid() {
+        panic("soa: field length mismatch");
+    }
+}
+
+// out[i] = x[i]*x[i] + y[i]*y[i] + z[i]*z[i], evaluated as ((x*x + y*y) + z*z) in every lane and in the tail.
+pub fn soa3_length_sq_f32(src: Soa3View<f32, f32, f32>, out: mut_view<[f32]>) {
+    soa3_check_f32(src);
+    let n = src.len;
+    if len(out) < n {
+        panic("index out of bounds");
+    }
+    let (chunks, tail) = src.chunks(4usize);
+    let mut c: usize = 0usize;
+    while c < chunks {
+        let o = c * 4usize;
+        let x = f32x4.load_unaligned(src.x, o);
+        let y = f32x4.load_unaligned(src.y, o);
+        let z = f32x4.load_unaligned(src.z, o);
+        let r = x * x + y * y + z * z;
+        r.store_unaligned(mut_view(*out), o);
+        c = c + 1usize;
+    }
+    let mut i: usize = tail;
+    while i < n {
+        let x = src.x[i];
+        let y = src.y[i];
+        let z = src.z[i];
+        out[i] = x * x + y * y + z * z;
+        i = i + 1usize;
+    }
+}
+
+pub fn soa3_length_sq_f64(src: Soa3View<f64, f64, f64>, out: mut_view<[f64]>) {
+    soa3_check_f64(src);
+    let n = src.len;
+    if len(out) < n {
+        panic("index out of bounds");
+    }
+    let (chunks, tail) = src.chunks(4usize);
+    let mut c: usize = 0usize;
+    while c < chunks {
+        let o = c * 4usize;
+        let x = f64x4.load_unaligned(src.x, o);
+        let y = f64x4.load_unaligned(src.y, o);
+        let z = f64x4.load_unaligned(src.z, o);
+        let r = x * x + y * y + z * z;
+        r.store_unaligned(mut_view(*out), o);
+        c = c + 1usize;
+    }
+    let mut i: usize = tail;
+    while i < n {
+        let x = src.x[i];
+        let y = src.y[i];
+        let z = src.z[i];
+        out[i] = x * x + y * y + z * z;
+        i = i + 1usize;
+    }
+}
+
+// dst.f[i] = alpha * src.f[i] + dst.f[i] for every field f (two roundings, no FMA contraction).
+pub fn soa3_axpy_f32(alpha: f32, src: Soa3View<f32, f32, f32>, dst: mut_view<Soa3MutView<f32, f32, f32>>) {
+    soa3_check_f32(src);
+    if !dst.is_valid() || dst.len != src.len {
+        panic("soa: field length mismatch");
+    }
+    let n = src.len;
+    let a = f32x4.splat(alpha);
+    let (chunks, tail) = src.chunks(4usize);
+    let mut c: usize = 0usize;
+    while c < chunks {
+        let o = c * 4usize;
+        let rx = a * f32x4.load_unaligned(src.x, o) + f32x4.load_unaligned(view(*dst.x), o);
+        rx.store_unaligned(mut_view(*dst.x), o);
+        let ry = a * f32x4.load_unaligned(src.y, o) + f32x4.load_unaligned(view(*dst.y), o);
+        ry.store_unaligned(mut_view(*dst.y), o);
+        let rz = a * f32x4.load_unaligned(src.z, o) + f32x4.load_unaligned(view(*dst.z), o);
+        rz.store_unaligned(mut_view(*dst.z), o);
+        c = c + 1usize;
+    }
+    let mut i: usize = tail;
+    while i < n {
+        dst.x[i] = alpha * src.x[i] + dst.x[i];
+        dst.y[i] = alpha * src.y[i] + dst.y[i];
+        dst.z[i] = alpha * src.z[i] + dst.z[i];
+        i = i + 1usize;
+    }
+}
+
+pub fn soa3_axpy_f64(alpha: f64, src: Soa3View<f64, f64, f64>, dst: mut_view<Soa3MutView<f64, f64, f64>>) {
+    soa3_check_f64(src);
+    if !dst.is_valid() || dst.len != src.len {
+        panic("soa: field length mismatch");
+    }
+    let n = src.len;
+    let a = f64x4.splat(alpha);
+    let (chunks, tail) = src.chunks(4usize);
+    let mut c: usize = 0usize;
+    while c < chunks {
+        let o = c * 4usize;
+        let rx = a * f64x4.load_unaligned(src.x, o) + f64x4.load_unaligned(view(*dst.x), o);
+        rx.store_unaligned(mut_view(*dst.x), o);
+        let ry = a * f64x4.load_unaligned(src.y, o) + f64x4.load_unaligned(view(*dst.y), o);
+        ry.store_unaligned(mut_view(*dst.y), o);
+        let rz = a * f64x4.load_unaligned(src.z, o) + f64x4.load_unaligned(view(*dst.z), o);
+        rz.store_unaligned(mut_view(*dst.z), o);
+        c = c + 1usize;
+    }
+    let mut i: usize = tail;
+    while i < n {
+        dst.x[i] = alpha * src.x[i] + dst.x[i];
+        dst.y[i] = alpha * src.y[i] + dst.y[i];
+        dst.z[i] = alpha * src.z[i] + dst.z[i];
+        i = i + 1usize;
+    }
+}
+
+// Lane-strided AoS -> SoA transpose: src = [x0, y0, z0, x1, y1, z1, ...] (stride 3) is gathered 4 records at a
+// time into the three field slices of `dst`. Returns the number of records written.
+pub fn soa3_from_aos_f32(src: view<[f32]>, dst: mut_view<Soa3MutView<f32, f32, f32>>) -> usize {
+    if !dst.is_valid() {
+        panic("soa: field length mismatch");
+    }
+    let n = dst.len;
+    if len(src) / 3usize < n {
+        panic("index out of bounds");
+    }
+    let chunks = n / 4usize;
+    let mut c: usize = 0usize;
+    while c < chunks {
+        let base = c * 12usize;
+        let ix = usizex4.from_array([base, base + 3usize, base + 6usize, base + 9usize]);
+        let iy = usizex4.from_array([base + 1usize, base + 4usize, base + 7usize, base + 10usize]);
+        let iz = usizex4.from_array([base + 2usize, base + 5usize, base + 8usize, base + 11usize]);
+        f32x4.gather(src, ix).store_unaligned(mut_view(*dst.x), c * 4usize);
+        f32x4.gather(src, iy).store_unaligned(mut_view(*dst.y), c * 4usize);
+        f32x4.gather(src, iz).store_unaligned(mut_view(*dst.z), c * 4usize);
+        c = c + 1usize;
+    }
+    let mut i: usize = chunks * 4usize;
+    while i < n {
+        dst.x[i] = src[i * 3usize];
+        dst.y[i] = src[i * 3usize + 1usize];
+        dst.z[i] = src[i * 3usize + 2usize];
+        i = i + 1usize;
+    }
+    n
+}
+
+// Lane-strided SoA -> AoS: the inverse of soa3_from_aos_f32 using scatter with stride 3.
+pub fn soa3_to_aos_f32(src: Soa3View<f32, f32, f32>, dst: mut_view<[f32]>) -> usize {
+    soa3_check_f32(src);
+    let n = src.len;
+    if len(dst) / 3usize < n {
+        panic("index out of bounds");
+    }
+    let chunks = n / 4usize;
+    let mut c: usize = 0usize;
+    while c < chunks {
+        let base = c * 12usize;
+        let ix = usizex4.from_array([base, base + 3usize, base + 6usize, base + 9usize]);
+        let iy = usizex4.from_array([base + 1usize, base + 4usize, base + 7usize, base + 10usize]);
+        let iz = usizex4.from_array([base + 2usize, base + 5usize, base + 8usize, base + 11usize]);
+        f32x4.load_unaligned(src.x, c * 4usize).scatter(mut_view(*dst), ix);
+        f32x4.load_unaligned(src.y, c * 4usize).scatter(mut_view(*dst), iy);
+        f32x4.load_unaligned(src.z, c * 4usize).scatter(mut_view(*dst), iz);
+        c = c + 1usize;
+    }
+    let mut i: usize = chunks * 4usize;
+    while i < n {
+        dst[i * 3usize] = src.x[i];
+        dst[i * 3usize + 1usize] = src.y[i];
+        dst[i * 3usize + 2usize] = src.z[i];
+        i = i + 1usize;
+    }
+    n
+}
+
+// Sum of one f32 SoA field using 8-lane chunks reduced with the canonical tree reduce_add, plus an ordered
+// scalar tail (same accumulation contract as std.simd.matrix.dot_f32).
+pub fn soa_field_sum_f32(field: view<[f32]>) -> f32 {
+    let n = len(field);
+    let chunks = n / 8usize;
+    let mut acc = f32x8.splat(0.0f32);
+    let mut c: usize = 0usize;
+    while c < chunks {
+        acc = acc + f32x8.load_unaligned(field, c * 8usize);
+        c = c + 1usize;
+    }
+    let mut s = acc.reduce_add();
+    let mut i: usize = chunks * 8usize;
+    while i < n {
+        s = s + field[i];
+        i = i + 1usize;
+    }
+    s
+}
