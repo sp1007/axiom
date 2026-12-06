@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T463, T464, T465, T466, T467]
 priority: 158
-status: doing
+status: done
 attempts: 1
 paths: [tests/conformance/p12/e12_3_simd_vectors, tests/ui/simd/capability_bounds]
 spec: [spec/SPEC-42-simd.md, 0095, tasks/0337, tasks/0341, tasks/0344, tasks/0347]
 covers: [REQ-SIMD-044, REQ-SIMD-045, REQ-SIMD-078, REQ-SIMD-161, REQ-SIMD-162, REQ-SIMD-245, REQ-SIMD-246, REQ-SIMD-323, REQ-SIMD-324]
 started: 2026-12-06 14:07:59
-agent: t468-impl
+finished: 2026-12-06 15:46:29
 ---
 # T468 — E12.3 — Portable SIMD, mask, gather/scatter & tensor-view conformance suite
 
@@ -41,3 +41,4 @@ Certify the `E12.3` portable SIMD, mask, gather/scatter, and `TensorView`/`Matri
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
 - 2026-12-06 14:07:59 started (attempt 1) t468-impl
+- 2026-12-06 15:46:29 accepted by QA -> done
