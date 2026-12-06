@@ -570,6 +570,7 @@ pub struct MirBuilder {
     // T161: the impl whose instance of a trait default method is being built (null otherwise).
     pub self_impl: *const HirItem,
     pub self_ty_v: u32,
+    pub is_const_body: bool,
     pub suspend_point_count: u32,
     // T445a (ADR-0047): desugared `let P = e else { B };` match marker and guard/or-pattern tables.
     pub let_else_match: *const HirExpr,
@@ -10380,6 +10381,7 @@ pub fn mir_build_expr(
             }))
         };
         let mut is_enum_struct = false;
+        let mut is_union_struct = false;
         let mut v_idx: u32 = 0u32;
         let mut f_count: usize = 0;
         let mut def_item: *mut HirItem = 0 as *mut HirItem;
@@ -10406,7 +10408,51 @@ pub fn mir_build_expr(
                 f_count = unsafe {
                     (*ax).field_count
                 };
+                is_union_struct = unsafe { (*ax).is_union };
             }
+        }
+        // T507 (SPEC-51 AXS-MEM-012): union literal initializes zero-filled storage then assigns its single field.
+        if is_union_struct {
+            let tmp_loc = mb_new_temp(mut_view(*b), TypeId { v: e_ty.v }, view(sp));
+            let tmp_pl = mir_local_place(tmp_loc.v);
+            let u_sz = unsafe { type_size(TypeId { v: e_ty.v }, view((*b.thir).interner)) };
+            if u_sz > 0u32 {
+                mb_emit_zero_init_temp(mut_view(*b), view(tmp_pl), TypeId { v: e_ty.v }, u_sz, view(sp));
+            }
+            let fi: *mut HirFieldInit = unsafe { (*expr).fields };
+            if (fi as usize) != 0 {
+                let fi_sp = Span {
+                    file: FileId { v: unsafe { (*fi).span.file.v } },
+                    start: unsafe { (*fi).span.start },
+                    end: unsafe { (*fi).span.end },
+                };
+                let fi_name = StrId { v: unsafe { (*fi).name.v } };
+                let mut target_idx: usize = 0;
+                if (def_item as usize) != 0 {
+                    target_idx = mb_find_struct_field_index(view(*b), def_item, StrId { v: fi_name.v }, view(fi_sp)) as usize;
+                }
+                let mut op_f = mb_intr_copy_op(mir_local_place(0u32));
+                mb_build_expr_as_operand(mut_view(*b), unsafe { (*fi).expr }, mut_view(op_f));
+                let fproj = MirProjection {
+                    kind: MIR_PROJ_FIELD,
+                    field_idx: target_idx as u32,
+                    index_local: MirLocalId { v: 0u32 },
+                    from_local: MirLocalId { v: 0u32 },
+                    to_local: MirLocalId { v: 0u32 },
+                    has_from: false,
+                    has_to: false,
+                    variant_idx: 0u32,
+                };
+                let mut fpl = mir_local_place(0u32);
+                unsafe {
+                    mir_place_append_proj(mut_view(*b.arena), view(tmp_pl), view(fproj), mut_view(fpl));
+                }
+                mb_emit_assign_use(mut_view(*b), view(fpl), view(op_f), view(sp));
+            }
+            let mut mv_op = mb_intr_copy_op(tmp_pl);
+            mv_op.kind = MIR_OP_MOVE;
+            mb_emit_assign_use(mut_view(*b), view(*dest), view(mv_op), view(sp));
+            return;
         }
         if f_count == 0 {
             let mut fi: *mut HirFieldInit = unsafe {
@@ -10576,11 +10622,153 @@ pub fn mir_build_expr(
         rv.variant_idx = v_idx;
         rv.operands = ops;
         rv.operand_count = f_count;
-        mb_emit_assign(mut_view(*b), view(*dest), view(rv), view(sp));
+        // T507 (SPEC-51): deterministic zero-initialization of alignment padding bytes in `@repr(C)` / `@repr(packed)` structs.
+        let zero_pad = !b.is_const_body && !is_enum_struct && (ax as usize) != 0 && (unsafe { (*ax).kind }) == TY_STRUCT &&
+            ((unsafe { (*ax).is_repr_c }) || (unsafe { (*ax).packed_align }) > 0u32) &&
+            mb_struct_has_padding(view(*b), TypeId { v: e_ty.v }, ax as *const AxType);
+        if zero_pad {
+            let tmp_loc = mb_new_temp(mut_view(*b), TypeId { v: e_ty.v }, view(sp));
+            let tmp_pl = mir_local_place(tmp_loc.v);
+            let s_sz = unsafe { type_size(TypeId { v: e_ty.v }, view((*b.thir).interner)) };
+            mb_emit_zero_init_temp(mut_view(*b), view(tmp_pl), TypeId { v: e_ty.v }, s_sz, view(sp));
+            mb_emit_assign(mut_view(*b), view(tmp_pl), view(rv), view(sp));
+            let mut mv_op = mb_intr_copy_op(tmp_pl);
+            mv_op.kind = MIR_OP_MOVE;
+            mb_emit_assign_use(mut_view(*b), view(*dest), view(mv_op), view(sp));
+        } else {
+            mb_emit_assign(mut_view(*b), view(*dest), view(rv), view(sp));
+        }
         return;
     }
 
     mb_build_control_or_call_expr(mut_view(*b), expr, mut_view(*dest), has_dest);
+}
+
+// T507: true when a struct has internal or trailing alignment padding bytes.
+fn mb_struct_has_padding(b: view<MirBuilder>, ty_id: TypeId, ax: *const AxType) -> bool {
+    let total_sz = unsafe { type_size(ty_id, view((*b.thir).interner)) };
+    if total_sz == 0u32 {
+        return false;
+    }
+    let fc = unsafe { (*ax).field_count };
+    let flds = unsafe { (*ax).fields };
+    let mut sum_sz: u32 = 0u32;
+    let mut i: usize = 0;
+    while i < fc {
+        let fv = unsafe { (*typeid_at(flds, i)).v };
+        sum_sz = sum_sz + (unsafe { type_size(TypeId { v: fv }, view((*b.thir).interner)) });
+        i = i + 1;
+    }
+    sum_sz < total_sz
+}
+
+// T507: zero-fills `byte_sz` bytes of a mutable MIR temp `tmp_pl` via `TY_BUILTIN_PTR_WRITE_BYTES`.
+fn mb_emit_zero_init_temp(
+    b: mut_view<MirBuilder>,
+    tmp_pl: view<MirPlace>,
+    ty_id: TypeId,
+    byte_sz: u32,
+    sp: view<Span>
+) {
+    let t_u8 = unsafe { (*b.thir).interner.t_u8 };
+    let t_usize = unsafe { (*b.thir).interner.t_usize };
+    let t_unit = unsafe { (*b.thir).interner.t_unit };
+    let ptr_ty = unsafe { intern_ptr_ty(mut_view((*b.thir).interner), TypeId { v: ty_id.v }, true) };
+    let u8_ptr_ty = unsafe { intern_ptr_ty(mut_view((*b.thir).interner), TypeId { v: t_u8.v }, true) };
+
+    let p_loc = mb_new_temp(mut_view(*b), TypeId { v: ptr_ty.v }, sp);
+    let p_pl = mir_local_place(p_loc.v);
+    let mut ref_rv = MirRvalue {
+        kind: MIR_RVALUE_REF,
+        use_op: mb_intr_copy_op(mir_local_place(0u32)),
+        repeat_count: 0u64,
+        repeat_count_op: 0 as *mut MirOperand,
+        borrow_kind: MIR_BORROW_MUT,
+        place: mir_local_place(0u32),
+        cast_kind: MIR_CAST_INT_TO_INT,
+        target_ty: TypeId { v: 0u32 },
+        bin_op: MIR_BINOP_ADD,
+        lhs: mb_intr_copy_op(mir_local_place(0u32)),
+        rhs: mb_intr_copy_op(mir_local_place(0u32)),
+        un_op: MIR_UNOP_NOT,
+        variant_idx: 0u32,
+        operands: 0 as *mut MirOperand,
+        operand_count: 0,
+    };
+    mir_copy_place(mut_view(ref_rv.place), tmp_pl);
+    mb_emit_assign(mut_view(*b), view(p_pl), view(ref_rv), sp);
+
+    let u8p_loc = mb_new_temp(mut_view(*b), TypeId { v: u8_ptr_ty.v }, sp);
+    let u8p_pl = mir_local_place(u8p_loc.v);
+    let mut cast_rv = MirRvalue {
+        kind: MIR_RVALUE_CAST,
+        use_op: mb_intr_copy_op(p_pl),
+        repeat_count: 0u64,
+        repeat_count_op: 0 as *mut MirOperand,
+        borrow_kind: MIR_BORROW_SHARED,
+        place: mir_local_place(0u32),
+        cast_kind: MIR_CAST_PTR_TO_PTR,
+        target_ty: TypeId { v: u8_ptr_ty.v },
+        bin_op: MIR_BINOP_ADD,
+        lhs: mb_intr_copy_op(mir_local_place(0u32)),
+        rhs: mb_intr_copy_op(mir_local_place(0u32)),
+        un_op: MIR_UNOP_NOT,
+        variant_idx: 0u32,
+        operands: 0 as *mut MirOperand,
+        operand_count: 0,
+    };
+    mb_emit_assign(mut_view(*b), view(u8p_pl), view(cast_rv), sp);
+
+    let wb_fn_ty = unsafe { intern_singleton(mut_view((*b.thir).interner), TY_BUILTIN_PTR_WRITE_BYTES) };
+    let mut callee_op = mb_intr_copy_op(mir_local_place(0u32));
+    callee_op.kind = MIR_OP_CONST;
+    callee_op.constant.kind = MIR_CONST_INT;
+    callee_op.constant.ty.v = wb_fn_ty.v;
+    callee_op.constant.val = t_u8.v as u64;
+    callee_op.constant.sym.v = t_u8.v;
+
+    let args_bytes = mir_mul_usize(3, size_of<MirOperand>());
+    let args_arr = unsafe { arena_alloc_raw(mut_view(*b.arena), args_bytes, align_of<MirOperand>()) as *mut MirOperand };
+    let arg0_op = mb_intr_copy_op(u8p_pl);
+    let mut arg1_op = mb_intr_copy_op(mir_local_place(0u32));
+    arg1_op.kind = MIR_OP_CONST;
+    arg1_op.constant.kind = MIR_CONST_INT;
+    arg1_op.constant.ty.v = t_u8.v;
+    arg1_op.constant.val = 0u64;
+    let mut arg2_op = mb_intr_copy_op(mir_local_place(0u32));
+    arg2_op.kind = MIR_OP_CONST;
+    arg2_op.constant.kind = MIR_CONST_INT;
+    arg2_op.constant.ty.v = t_usize.v;
+    arg2_op.constant.val = byte_sz as u64;
+    let a0_dst = unsafe { mir_op_at(args_arr, 0) };
+    let a1_dst = unsafe { mir_op_at(args_arr, 1) };
+    let a2_dst = unsafe { mir_op_at(args_arr, 2) };
+    unsafe {
+        mir_copy_operand(mut_view(*a0_dst), view(arg0_op));
+        mir_copy_operand(mut_view(*a1_dst), view(arg1_op));
+        mir_copy_operand(mut_view(*a2_dst), view(arg2_op));
+    }
+
+    let unit_loc = mb_new_temp(mut_view(*b), TypeId { v: t_unit.v }, sp);
+    let unit_pl = mir_local_place(unit_loc.v);
+    let next_bb = mb_new_bb(mut_view(*b), false);
+    let bb = unsafe { mir_bb_at((*b.body).bbs, b.curr_bb.v as usize) };
+    unsafe {
+        mir_term_zero(mut_view((*bb).terminator), MIR_TERM_CALL);
+        (*bb).terminator.span.file.v = sp.file.v;
+        (*bb).terminator.span.start = sp.start;
+        (*bb).terminator.span.end = sp.end;
+        mir_copy_operand(mut_view((*bb).terminator.func), view(callee_op));
+        (*bb).terminator.args = args_arr;
+        (*bb).terminator.arg_count = 3;
+        mir_copy_place(mut_view((*bb).terminator.destination), view(unit_pl));
+        (*bb).terminator.has_destination = true;
+        (*bb).terminator.call_target.v = next_bb.v;
+        (*bb).terminator.call_unwind.v = 0u32;
+        (*bb).has_terminator = true;
+    }
+    b.curr_bb.v = next_bb.v;
+    b.is_diverged = false;
 }
 
 fn mb_intr_temp(b: mut_view<MirBuilder>, ty_v: u32, sp: view<Span>) -> MirPlace {
@@ -14837,6 +15025,7 @@ pub fn mir_build_closure(
         closure_tail: 0 as *mut MirClosureBodyEntry,
         self_impl: 0 as *const HirItem,
         self_ty_v: 0u32,
+        is_const_body: false,
         suspend_point_count: 0u32,
         let_else_match: 0 as *const HirExpr,
         guard_places: 0 as *mut MirGuardPlaceEntry,
@@ -15497,6 +15686,7 @@ pub fn mir_build_fn_subst(
         closure_tail: 0 as *mut MirClosureBodyEntry,
         self_impl: 0 as *const HirItem,
         self_ty_v: 0u32,
+        is_const_body: false,
         suspend_point_count: 0u32,
         let_else_match: 0 as *const HirExpr,
         guard_places: 0 as *mut MirGuardPlaceEntry,
@@ -17819,6 +18009,7 @@ pub fn mir_build_expr_body(
         closure_tail: 0 as *mut MirClosureBodyEntry,
         self_impl: 0 as *const HirItem,
         self_ty_v: 0u32,
+        is_const_body: true,
         suspend_point_count: 0u32,
         let_else_match: 0 as *const HirExpr,
         guard_places: 0 as *mut MirGuardPlaceEntry,

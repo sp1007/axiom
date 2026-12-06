@@ -94,6 +94,12 @@ use compiler.diag.code.AX_SEC_UNSAFE_FORBIDDEN
 use compiler.diag.code.AX_SEC_CONFLICTING_SAFETY_POLICY
 use compiler.diag.code.AX_SEC_AMBIENT_AUTHORITY_FORBIDDEN
 use compiler.diag.code.AX_SEC_CAPABILITY_FORGERY
+use compiler.diag.code.AX_TYPE_UNION_NON_COPY_FIELD
+use compiler.diag.code.AX_TYPE_UNION_INIT_FIELD_COUNT
+use compiler.diag.code.AX_TYPE_INVALID_ALIGN
+use compiler.diag.code.AX_TYPE_CONFLICTING_REPR
+use compiler.diag.code.AX_TYPE_UNALIGNED_PACKED_REF
+use compiler.diag.code.AX_TYPE_ADDR_SPACE_MISMATCH
 use compiler.diag.code.DiagCode
 use compiler.diag.code.DiagDataKind
 use compiler.diag.code.DiagSeverity
@@ -262,6 +268,7 @@ use compiler.hir.hir.hir_alloc_pat
 use compiler.hir.hir.hir_alloc_stmt
 use compiler.hir.hir.hir_set_span
 use compiler.types.layout.type_align
+use compiler.types.layout.type_field_offset
 use compiler.types.layout.type_size
 use compiler.types.types.AxType
 use compiler.types.types.CAP_COPY
@@ -429,6 +436,7 @@ use compiler.diag.code.AX_SIMD_BITCAST_SIZE_MISMATCH
 use compiler.types.types.intern_fn_ty
 use compiler.types.types.intern_param_ty
 use compiler.types.types.intern_ptr_ty
+use compiler.types.types.intern_ptr_ty_addr_space
 use compiler.types.types.intern_singleton
 use compiler.types.types.intern_slice_ty
 use compiler.types.types.intern_tuple_ty
@@ -1976,6 +1984,11 @@ pub fn coerce(cx: mut_view<TypeckCtx>, from: TypeId, to: TypeId, sp: view<Span>)
                 }
             }
             if k_f == TY_PTR && k_t == TY_PTR {
+                let as_f = unsafe { (*tf).addr_space };
+                let as_t = unsafe { (*tt).addr_space };
+                if as_f != as_t {
+                    return type_error(mut_view(*cx), sp, AX_TYPE_ADDR_SPACE_MISMATCH);
+                }
                 let m_f = unsafe { (*tf).is_mut };
                 let m_t = unsafe { (*tt).is_mut };
                 if m_f && !m_t {
@@ -4327,9 +4340,10 @@ pub fn hir_type_to_typeid(cx: mut_view<TypeckCtx>, ht: *const HirType) -> TypeId
     }
     if k == HIR_TYPE_PTR {
         let is_m = unsafe { (*ht).is_mut };
+        let aspace = unsafe { (*ht).addr_space };
         let elem_ptr: *mut HirType = unsafe { (*ht).elem };
         let pt = hir_type_to_typeid(mut_view(*cx), elem_ptr);
-        return unsafe { intern_ptr_ty(mut_view((*cx.thir).interner), (TypeId { v: pt.v }), is_m) };
+        return unsafe { intern_ptr_ty_addr_space(mut_view((*cx.thir).interner), (TypeId { v: pt.v }), is_m, aspace) };
     }
     unsafe { type_error(mut_view(*cx), view((*ht).span), AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP) }
 }
@@ -9034,6 +9048,9 @@ fn check_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
             let s0_v = unsafe { (*typeid_at((*substs).args, 0)).v };
             unify_ty(mut_view(*cx), (TypeId { v: s0_v }), (TypeId { v: arg_ty.v }));
         }
+        if tc_expr_is_unaligned_packed_field(mut_view(*cx), args_head as *const HirExpr) {
+            return unsafe { type_error(mut_view(*cx), view((*args_head).span), AX_TYPE_UNALIGNED_PACKED_REF) };
+        }
         return unsafe { intern_ptr_ty(mut_view((*cx.thir).interner), (TypeId { v: arg_ty.v }), ck == TY_BUILTIN_ADDRESS_OF_MUT) };
     }
     if ck == TY_BUILTIN_FN_ADDR || ck == TY_BUILTIN_STATIC_ADDR || ck == TY_BUILTIN_ADDR_OF {
@@ -10013,9 +10030,12 @@ fn check_expr_struct(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
                 return unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_MISMATCH) };
             } else {
                 let sdef: *mut HirItem = unsafe { (*t).def as *mut HirItem };
+                let is_u = (sdef as usize) != 0 && (unsafe { (*sdef).is_union });
                 let fptr = unsafe { (*t).fields };
+                let mut init_cnt: usize = 0;
                 let mut init: *mut HirFieldInit = unsafe { (*expr).fields };
                 while ((init as usize) != 0) {
+                    init_cnt = init_cnt + 1;
                     let iname = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*init).name.v })) };
                     let mut other: *mut HirFieldInit = unsafe { (*init).next };
                     while ((other as usize) != 0) {
@@ -10026,6 +10046,9 @@ fn check_expr_struct(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
                         other = unsafe { (*other).next };
                     }
                     init = unsafe { (*init).next };
+                }
+                if is_u && init_cnt != 1 {
+                    unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_UNION_INIT_FIELD_COUNT); }
                 }
                 init = unsafe { (*expr).fields };
                 while ((init as usize) != 0) {
@@ -10051,20 +10074,22 @@ fn check_expr_struct(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
                     }
                     init = unsafe { (*init).next };
                 }
-                let mut f: *mut HirFieldDecl = if (sdef as usize) != 0 { unsafe { (*sdef).struct_fields } } else { 0 as *mut HirFieldDecl };
-                while ((f as usize) != 0) {
-                    let fname = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*f).name.v })) };
-                    let mut found = false;
-                    init = unsafe { (*expr).fields };
-                    while ((init as usize) != 0) {
-                        let iname = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*init).name.v })) };
-                        if sv_eq(view(fname), view(iname)) { found = true; }
-                        init = unsafe { (*init).next };
+                if !is_u {
+                    let mut f: *mut HirFieldDecl = if (sdef as usize) != 0 { unsafe { (*sdef).struct_fields } } else { 0 as *mut HirFieldDecl };
+                    while ((f as usize) != 0) {
+                        let fname = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*f).name.v })) };
+                        let mut found = false;
+                        init = unsafe { (*expr).fields };
+                        while ((init as usize) != 0) {
+                            let iname = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*init).name.v })) };
+                            if sv_eq(view(fname), view(iname)) { found = true; }
+                            init = unsafe { (*init).next };
+                        }
+                        if !found {
+                            unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_MISSING_FIELD); }
+                        }
+                        f = unsafe { (*f).next };
                     }
-                    if !found {
-                        unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_MISSING_FIELD); }
-                    }
-                    f = unsafe { (*f).next };
                 }
                 if gargs.count > 0 {
                     let bytes = mul_usize(gargs.count, size_of<TypeId>());
@@ -10476,6 +10501,13 @@ fn check_expr_flow_or_cast(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expect
         } else if is_never(mut_view(*cx), (TypeId { v: src_ty.v })) {
             is_valid = true;
         } else if sk == TY_PTR && dk == TY_PTR {
+            let st_p = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: src_ty.v })) };
+            let dt_p = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: dest_ty.v })) };
+            let as_s = if (st_p as usize) != 0 { unsafe { (*st_p).addr_space } } else { 0u8 };
+            let as_d = if (dt_p as usize) != 0 { unsafe { (*dt_p).addr_space } } else { 0u8 };
+            if as_s != as_d {
+                return unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_ADDR_SPACE_MISMATCH) };
+            }
             is_valid = true;
         } else if sk == TY_PTR && (dest_ty.v == usize_v || dest_ty.v == isize_v || dest_is_int) {
             is_valid = true;
@@ -10701,6 +10733,14 @@ fn check_expr_match_or_view(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expec
         }
         let mut inner_ty = check_expr(mut_view(*cx), in_e, (TypeId { v: inner_ty_expected.v }));
         if is_error(mut_view(*cx), (TypeId { v: inner_ty.v })) { return (TypeId { v: err_v }); }
+        if (in_e as usize) != 0 {
+            if tc_expr_is_unaligned_packed_field(mut_view(*cx), in_e as *const HirExpr) {
+                return unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_UNALIGNED_PACKED_REF) };
+            }
+            if tc_expr_is_non_host_deref(mut_view(*cx), in_e as *const HirExpr) {
+                return unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_ADDR_SPACE_MISMATCH) };
+            }
+        }
         if is_m && (in_e as usize) != 0 {
             // T498f (SPEC-02 AXS-GRM-041, SPEC-03 AXS-SEM-047): `mut_view(a[i])` / `mut_view(s.f)`
             // needs a mutable place: an immutable binding is AX_TYPE_ASSIGN_IMMUTABLE, a read-only
@@ -11542,6 +11582,15 @@ fn check_expr_method_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
         if pass_receiver && expected_args > 0 {
             let rtop = resolve_ty(mut_view(*cx), (TypeId { v: receiver_ty.v }));
             let rtop_t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: rtop.v })) };
+            let p0_raw_v_chk = unsafe { (*typeid_at((*fn_ty).param_types, 0)).v };
+            let p0_chk = resolve_ty(mut_view(*cx), (TypeId { v: p0_raw_v_chk }));
+            let p0_t_chk = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: p0_chk.v })) };
+            if (p0_t_chk as usize) != 0 &&
+               ((unsafe { (*p0_t_chk).kind }) == TY_VIEW || (unsafe { (*p0_t_chk).kind }) == TY_MUT_VIEW) &&
+               ((rtop_t as usize) == 0 || ((unsafe { (*rtop_t).kind }) != TY_VIEW && (unsafe { (*rtop_t).kind }) != TY_MUT_VIEW)) &&
+               tc_expr_is_unaligned_packed_field(mut_view(*cx), recv as *const HirExpr) {
+                return unsafe { type_error(mut_view(*cx), view((*recv).span), AX_TYPE_UNALIGNED_PACKED_REF) };
+            }
             if (rtop_t as usize) != 0 && (unsafe { (*rtop_t).kind }) == TY_VIEW {
                 let p0_raw_v = unsafe { (*typeid_at((*fn_ty).param_types, 0)).v };
                 let p0 = resolve_ty(mut_view(*cx), (TypeId { v: p0_raw_v }));
@@ -15550,7 +15599,7 @@ fn tc_replace_trait_assoc_params(
         if pt.v == (unsafe { (*t).pointee.v }) {
             return TypeId { v: ty.v };
         }
-        return unsafe { intern_ptr_ty(mut_view((*cx.thir).interner), pt, (*t).is_mut) };
+        return unsafe { intern_ptr_ty_addr_space(mut_view((*cx.thir).interner), pt, (*t).is_mut, (*t).addr_space) };
     }
     if tk == TY_SLICE {
         let el = tc_replace_trait_assoc_params(mut_view(*cx), TypeId { v: unsafe { (*t).elem.v } }, assoc_names, assoc_vars, assoc_cnt, depth + 1);
@@ -15636,7 +15685,16 @@ fn tc_replace_trait_assoc_params(
             }
         }
         if !changed { return TypeId { v: ty.v }; }
-        return unsafe { intern_struct_ty(mut_view((*cx.thir).interner), (*t).is_repr_c, (*t).def, nf, fcnt, na, acnt) };
+        let new_st = unsafe { intern_struct_ty(mut_view((*cx.thir).interner), (*t).is_repr_c, (*t).def, nf, fcnt, na, acnt) };
+        let new_st_t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: new_st.v })) };
+        if (new_st_t as usize) != 0 {
+            unsafe {
+                (*new_st_t).is_union = (*t).is_union;
+                (*new_st_t).packed_align = (*t).packed_align;
+                (*new_st_t).explicit_align = (*t).explicit_align;
+            }
+        }
+        return new_st;
     }
     if tk == TY_ENUM {
         let acnt = unsafe { (*t).arg_count };
@@ -16430,10 +16488,16 @@ fn tc_register_single_struct(
     }
     let st_id = TypeId { v: shell_id.v };
     let st_t = unsafe { type_get(view((*thir_ptr).interner), (TypeId { v: st_id.v })) };
+    let mut pa: u32 = 0u32;
+    let mut ea: u32 = 0u32;
+    tc_parse_item_layout_attrs(mut_view(*cx), top_it as *const HirItem, false, mut_view(pa), mut_view(ea));
     unsafe {
         (*st_t).fields = flds;
         (*st_t).field_count = f_cnt;
         (*st_t).is_repr_c = is_rc;
+        (*st_t).is_union = (*top_it).is_union;
+        (*st_t).packed_align = pa;
+        (*st_t).explicit_align = ea;
     }
     let s_sym = unsafe { (*top_it).symbol };
     if s_sym.v != 0u32 && arg_cnt == 0 && (cx.str_in as usize) == 0 && (cx.db as usize) == 0 {
@@ -16540,9 +16604,13 @@ fn tc_register_single_enum(
     }
     let en_id = TypeId { v: shell_id.v };
     let en_t = unsafe { type_get(view((*thir_ptr).interner), (TypeId { v: en_id.v })) };
+    let mut en_pa: u32 = 0u32;
+    let mut en_ea: u32 = 0u32;
+    tc_parse_item_layout_attrs(mut_view(*cx), top_it as *const HirItem, false, mut_view(en_pa), mut_view(en_ea));
     unsafe {
         (*en_t).variant_fields = v_fields;
         (*en_t).variant_field_counts = v_counts;
+        (*en_t).explicit_align = en_ea;
         (*en_t).variant_count = v_cnt;
     }
     let e_sym = unsafe { (*top_it).symbol };
@@ -16614,6 +16682,9 @@ fn tc_refresh_adt_instances(cx: mut_view<TypeckCtx>) {
                     (*t).fields = tc_subst_ids(mut_view(*cx), (*bt).fields, (*bt).field_count, view(gargs));
                     (*t).field_count = (*bt).field_count;
                     (*t).is_repr_c = (*bt).is_repr_c;
+                    (*t).is_union = (*bt).is_union;
+                    (*t).packed_align = (*bt).packed_align;
+                    (*t).explicit_align = (*bt).explicit_align;
                 }
             } else if (unsafe { (*bt).variant_count }) > 0 && (unsafe { (*bt).variant_fields as usize }) != 0 {
                 let vfs = unsafe {
@@ -17069,6 +17140,7 @@ fn typeck_pass1b_and_2(
     verify_closures_and_spawns(mut_view(*cx));
     check_all_bounds(mut_view(*cx));
     check_atomic_struct_layouts(mut_view(*cx));
+    check_layout_and_union_items(mut_view(*cx));
     check_thread_local_items(mut_view(*cx));
     check_freestanding_attrs_and_interrupts(mut_view(*cx));
     if (thir_ptr as usize) != 0 && (sink_ptr as usize) != 0 && (str_ptr as usize) != 0 {
@@ -17162,6 +17234,285 @@ fn tc_max_atomic_align(ti: view<TypeInterner>, str_in: view<StrInterner>, ty: Ty
         return max_a;
     }
     0u64
+}
+
+fn tc_is_pow2_align(v: u64) -> bool {
+    v >= 1u64 && v <= 536870912u64 && (v & (v - 1u64)) == 0u64
+}
+
+fn tc_sv_is_transparent(sv: view<StrView>) -> bool {
+    if sv.len != 11 { return false; }
+    unsafe {
+        *(sv.ptr + 0) == 116u8 && *(sv.ptr + 1) == 114u8 && *(sv.ptr + 2) == 97u8 &&
+        *(sv.ptr + 3) == 110u8 && *(sv.ptr + 4) == 115u8 && *(sv.ptr + 5) == 112u8 &&
+        *(sv.ptr + 6) == 97u8 && *(sv.ptr + 7) == 114u8 && *(sv.ptr + 8) == 101u8 &&
+        *(sv.ptr + 9) == 110u8 && *(sv.ptr + 10) == 116u8
+    }
+}
+
+fn tc_sv_is_manually_drop(sv: view<StrView>) -> bool {
+    if sv.len != 12 { return false; }
+    unsafe {
+        *(sv.ptr + 0) == 77u8 && *(sv.ptr + 1) == 97u8 && *(sv.ptr + 2) == 110u8 &&
+        *(sv.ptr + 3) == 117u8 && *(sv.ptr + 4) == 97u8 && *(sv.ptr + 5) == 108u8 &&
+        *(sv.ptr + 6) == 108u8 && *(sv.ptr + 7) == 121u8 && *(sv.ptr + 8) == 68u8 &&
+        *(sv.ptr + 9) == 114u8 && *(sv.ptr + 10) == 111u8 && *(sv.ptr + 11) == 112u8
+    }
+}
+
+fn tc_type_is_manually_drop(cx: view<TypeckCtx>, id: TypeId) -> bool {
+    if id.v == 0u32 || (cx.thir as usize) == 0 || (cx.str_in as usize) == 0 {
+        return false;
+    }
+    let t = unsafe { type_get(view((*cx.thir).interner), id) };
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_STRUCT {
+        return false;
+    }
+    let def_it = unsafe { (*t).def };
+    if (def_it as usize) == 0 {
+        return false;
+    }
+    let nm_v = unsafe { (*def_it).name.v };
+    if nm_v == 0u32 {
+        return false;
+    }
+    let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: nm_v }) };
+    tc_sv_is_manually_drop(view(sv))
+}
+
+// T507 (SPEC-51 AXS-MEM-021/022): parses `@repr(packed)`, `@repr(packed(N))`, `@repr(transparent)`, and `@align(N)`.
+fn tc_parse_item_layout_attrs(
+    cx: mut_view<TypeckCtx>,
+    it: *const HirItem,
+    emit_diags: bool,
+    out_packed: mut_view<u32>,
+    out_align: mut_view<u32>
+) {
+    *out_packed = 0u32;
+    *out_align = 0u32;
+    if (it as usize) == 0 || (cx.str_in as usize) == 0 {
+        return;
+    }
+    let mut has_packed = false;
+    let mut has_align = false;
+    let mut has_transparent = false;
+    let mut packed_val: u32 = 0u32;
+    let mut align_val: u32 = 0u32;
+    let mut attr: *mut HirAttr = unsafe { (*it).attrs };
+    while (attr as usize) != 0 {
+        let aname_v = unsafe { (*attr).name.v };
+        if aname_v != 0u32 {
+            let sv = unsafe { interner_get(view(*cx.str_in), (StrId { v: aname_v })) };
+            if tc_sv_is_6(view(sv), 112u8, 97u8, 99u8, 107u8, 101u8, 100u8) { // packed
+                has_packed = true;
+                packed_val = 1u32;
+            } else if tc_sv_is_4(view(sv), 114u8, 101u8, 112u8, 114u8) { // repr
+                let mut arg: *mut HirAttrArg = unsafe { (*attr).args };
+                while (arg as usize) != 0 {
+                    let arg_name_v = unsafe { (*arg).name.v };
+                    if arg_name_v != 0u32 {
+                        let asv = unsafe { interner_get(view(*cx.str_in), (StrId { v: arg_name_v })) };
+                        if tc_sv_is_6(view(asv), 112u8, 97u8, 99u8, 107u8, 101u8, 100u8) {
+                            has_packed = true;
+                            packed_val = 1u32;
+                        } else if tc_sv_is_transparent(view(asv)) {
+                            has_transparent = true;
+                        }
+                    }
+                    let aexpr: *mut HirExpr = unsafe { (*arg).expr };
+                    if (aexpr as usize) != 0 {
+                        let aek = unsafe { (*aexpr).kind };
+                        if aek == HIR_EXPR_PATH {
+                            let p_sv = unsafe { tc_path_name_sv(view(*cx), view((*aexpr).path)) };
+                            if tc_sv_is_6(view(p_sv), 112u8, 97u8, 99u8, 107u8, 101u8, 100u8) {
+                                has_packed = true;
+                                packed_val = 1u32;
+                            } else if tc_sv_is_transparent(view(p_sv)) {
+                                has_transparent = true;
+                            }
+                        } else if aek == HIR_EXPR_CALL {
+                            let cal: *mut HirExpr = unsafe { (*aexpr).callee };
+                            if (cal as usize) != 0 && (unsafe { (*cal).kind }) == HIR_EXPR_PATH {
+                                let p_sv = unsafe { tc_path_name_sv(view(*cx), view((*cal).path)) };
+                                if tc_sv_is_6(view(p_sv), 112u8, 97u8, 99u8, 107u8, 101u8, 100u8) {
+                                    let pa_arg: *mut HirExpr = unsafe { (*aexpr).args };
+                                    let mut ok_p = false;
+                                    if (pa_arg as usize) != 0 {
+                                        let mut plo: u64 = 0u64;
+                                        let mut phi: u64 = 0u64;
+                                        let mut perr: u32 = 0u32;
+                                        let pa_ex: *const HirExpr = pa_arg as *const HirExpr;
+                                        let ev_p = eval_const_expr_u128(mut_view(*cx), pa_ex, mut_view(plo), mut_view(phi), mut_view(perr));
+                                        if ev_p && phi == 0u64 {
+                                            if tc_is_pow2_align(plo) {
+                                                has_packed = true;
+                                                packed_val = plo as u32;
+                                                ok_p = true;
+                                            }
+                                        }
+                                    }
+                                    if !ok_p && emit_diags {
+                                        let _ = unsafe { type_error(mut_view(*cx), view((*aexpr).span), AX_TYPE_INVALID_ALIGN) };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    arg = unsafe { (*arg).next };
+                }
+            } else if tc_sv_is_5(view(sv), 97u8, 108u8, 105u8, 103u8, 110u8) { // align
+                let arg: *mut HirAttrArg = unsafe { (*attr).args };
+                let mut ok_a = false;
+                if (arg as usize) != 0 && (unsafe { (*arg).expr as usize }) != 0 {
+                    let mut alo: u64 = 0u64;
+                    let mut ahi: u64 = 0u64;
+                    let mut aerr: u32 = 0u32;
+                    let a_ex: *const HirExpr = (unsafe { (*arg).expr }) as *const HirExpr;
+                    let ev_a = eval_const_expr_u128(mut_view(*cx), a_ex, mut_view(alo), mut_view(ahi), mut_view(aerr));
+                    if ev_a && ahi == 0u64 {
+                        if tc_is_pow2_align(alo) {
+                            has_align = true;
+                            let a_u32 = alo as u32;
+                            if a_u32 > align_val {
+                                align_val = a_u32;
+                            }
+                            ok_a = true;
+                        }
+                    }
+                }
+                if !ok_a && emit_diags {
+                    let _ = unsafe { type_error(mut_view(*cx), view((*attr).span), AX_TYPE_INVALID_ALIGN) };
+                }
+            }
+        }
+        attr = unsafe { (*attr).next };
+    }
+    if emit_diags && has_packed && (has_align || has_transparent) {
+        let _ = unsafe { type_error(mut_view(*cx), view((*it).span), AX_TYPE_CONFLICTING_REPR) };
+    }
+    *out_packed = packed_val;
+    *out_align = align_val;
+}
+
+// T507 (SPEC-51 AXS-MEM-023): true when `expr` projects a potentially unaligned field of a `@repr(packed)` struct.
+fn tc_expr_is_unaligned_packed_field(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> bool {
+    if (expr as usize) == 0 || (cx.thir as usize) == 0 || (cx.str_in as usize) == 0 {
+        return false;
+    }
+    if (unsafe { (*expr).kind }) != HIR_EXPR_FIELD {
+        return false;
+    }
+    let raw_fty = unsafe { thir_get_expr_type(view(*cx.thir), expr) };
+    let fty = resolve_ty(mut_view(*cx), (TypeId { v: raw_fty.v }));
+    if fty.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: fty.v })) {
+        return false;
+    }
+    let f_align = unsafe { type_align(TypeId { v: fty.v }, view((*cx.thir).interner)) };
+    if f_align <= 1u32 {
+        return false;
+    }
+    let mut cur: *const HirExpr = expr;
+    while (cur as usize) != 0 && (unsafe { (*cur).kind }) == HIR_EXPR_FIELD {
+        let base_e: *const HirExpr = unsafe { (*cur).base as *const HirExpr };
+        if (base_e as usize) == 0 {
+            break;
+        }
+        let raw_bt = unsafe { thir_get_expr_type(view(*cx.thir), base_e) };
+        let mut bt_id = resolve_ty(mut_view(*cx), TypeId { v: raw_bt.v });
+        let mut bt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: bt_id.v }) };
+        while (bt as usize) != 0 && ((unsafe { (*bt).kind }) == TY_VIEW || (unsafe { (*bt).kind }) == TY_MUT_VIEW || (unsafe { (*bt).kind }) == TY_PTR) {
+            let pt_v = unsafe { (*bt).pointee.v };
+            bt_id = resolve_ty(mut_view(*cx), TypeId { v: pt_v });
+            bt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: bt_id.v }) };
+        }
+        if (bt as usize) != 0 && (unsafe { (*bt).kind }) == TY_STRUCT && (unsafe { (*bt).packed_align }) > 0u32 {
+            let st_align = unsafe { type_align(TypeId { v: bt_id.v }, view((*cx.thir).interner)) };
+            if st_align < f_align {
+                return true;
+            }
+            let sdef = unsafe { (*bt).def };
+            if (sdef as usize) != 0 {
+                let target_nm = unsafe { interner_get(view(*cx.str_in), StrId { v: (*cur).name.v }) };
+                let mut fdecl = unsafe { (*sdef).struct_fields };
+                let mut fidx: usize = 0;
+                while (fdecl as usize) != 0 {
+                    let fnm = unsafe { interner_get(view(*cx.str_in), StrId { v: (*fdecl).name.v }) };
+                    if sv_eq(view(fnm), view(target_nm)) {
+                        let off = unsafe { type_field_offset(TypeId { v: bt_id.v }, fidx, view((*cx.thir).interner)) };
+                        if (off % f_align) != 0u32 {
+                            return true;
+                        }
+                        break;
+                    }
+                    fidx = fidx + 1;
+                    fdecl = unsafe { (*fdecl).next };
+                }
+            }
+        }
+        cur = base_e;
+    }
+    false
+}
+
+// T507 (SPEC-51 AXS-MEM-024): true when `expr` is `*p` where `p` has a non-host `@addr_space(N)` (`N != 0`).
+fn tc_expr_is_non_host_deref(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> bool {
+    if (expr as usize) == 0 || (cx.thir as usize) == 0 {
+        return false;
+    }
+    if (unsafe { (*expr).kind }) != HIR_EXPR_UNARY || (unsafe { (*expr).op }) != UNOP_DEREF {
+        return false;
+    }
+    let in_e = unsafe { (*expr).inner as *const HirExpr };
+    if (in_e as usize) == 0 {
+        return false;
+    }
+    let raw_ty = unsafe { thir_get_expr_type(view(*cx.thir), in_e) };
+    let r_ty = resolve_ty(mut_view(*cx), TypeId { v: raw_ty.v });
+    let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: r_ty.v }) };
+    (t as usize) != 0 && (unsafe { (*t).kind }) == TY_PTR && (unsafe { (*t).addr_space }) != 0u8
+}
+
+// T507 (SPEC-51 AXS-MEM-011/021/022): validate `@align(N)` / `@repr(packed(N))` / conflicting reprs and union fields.
+fn check_layout_and_union_items(cx: mut_view<TypeckCtx>) {
+    if (cx.hir as usize) == 0 || (cx.thir as usize) == 0 || (cx.str_in as usize) == 0 {
+        return;
+    }
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_STRUCT || ik == HIR_ITEM_ENUM {
+            let mut pa: u32 = 0u32;
+            let mut ea: u32 = 0u32;
+            tc_parse_item_layout_attrs(mut_view(*cx), it as *const HirItem, true, mut_view(pa), mut_view(ea));
+            if ik == HIR_ITEM_STRUCT && (unsafe { (*it).is_union }) {
+                let uty = unsafe { thir_get_item_type(view(*cx.thir), it) };
+                let ut = unsafe { type_get(view((*cx.thir).interner), TypeId { v: uty.v }) };
+                if (ut as usize) != 0 && (unsafe { (*ut).kind }) == TY_STRUCT {
+                    let fc = unsafe { (*ut).field_count };
+                    let flds = unsafe { (*ut).fields };
+                    let mut fdecl: *mut HirFieldDecl = unsafe { (*it).struct_fields };
+                    let mut fi: usize = 0;
+                    while fi < fc && (fdecl as usize) != 0 {
+                        let ft_v = unsafe { (*typeid_at(flds, fi)).v };
+                        let ft = resolve_ty(mut_view(*cx), (TypeId { v: ft_v }));
+                        if ft.v != 0u32 && !is_error(mut_view(*cx), (TypeId { v: ft.v })) {
+                            let fk = kind_of(mut_view(*cx), (TypeId { v: ft.v }));
+                            if fk != TY_PARAM {
+                                let is_cp = unsafe { type_is_copy((TypeId { v: ft.v }), view(*cx.thir), view(*cx.str_in)) };
+                                let is_md = tc_type_is_manually_drop(view(*cx), (TypeId { v: ft.v }));
+                                if !is_cp && !is_md {
+                                    unsafe { type_error(mut_view(*cx), view((*fdecl).span), AX_TYPE_UNION_NON_COPY_FIELD); }
+                                }
+                            }
+                        }
+                        fi = fi + 1;
+                        fdecl = unsafe { (*fdecl).next };
+                    }
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
 }
 
 fn check_atomic_struct_layouts(cx: mut_view<TypeckCtx>) {
