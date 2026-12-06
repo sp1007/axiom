@@ -8,11 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T507]
 priority: 157
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/mir, compiler/lir, compiler/target/x64, tests/lir/volatile, tests/run/volatile]
+locks: [compiler/verify, compiler/opt, compiler/interp, tests/encode/axiom/gnu_as_vectors.ax]
 spec: [spec/SPEC-51-raw-memory-volatile-mmio-layout.md, tasks/0328, tasks/0515]
 covers: [REQ-FFI-015, REQ-RES-173]
+started: 2026-12-07 04:23:00
+agent: t508-impl
 ---
 # T508 — E13.2 — MIR/LIR/x64 volatile load/store/fence lowering, non-tearing width guarantees & unaligned codegen
 
@@ -39,3 +42,5 @@ Lower volatile memory operations, `Volatile<T>`/`Mmio<T>` field accesses, and un
 
 ## Log
 - 2026-11-03 02:01:00 created by T213 (P13 phase planning)
+- 2026-12-07 04:28 coordinator: added `locks: [compiler/verify, compiler/opt, compiler/interp, tests/encode/axiom/gnu_as_vectors.ax]` (MIR verifier, `-O1` volatile non-elision barriers, `--interp` oracle execution, and encode test regeneration for `sfence`/`lfence`).
+- 2026-12-07 04:23:00 started (attempt 1) t508-impl

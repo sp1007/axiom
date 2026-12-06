@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: []
 priority: 160
-status: doing
+status: done
 attempts: 1
 paths: [tests/run/float_const_tls, tests/ui/float_const_tls]
 locks: [compiler/types/typeck.ax, compiler/interp_opt/session.ax, compiler/backend/session.ax, spec/SPEC-41-floating-point.md, compiler/types/check]
 spec: [spec/SPEC-41-floating-point.md, spec/SPEC-04-core-extensibility.md]
 covers: [REQ-OWNER-007, REQ-CORE-2278]
 started: 2026-12-07 01:56:21
-agent: t499d-impl
+finished: 2026-12-07 04:33:00
 ---
 # T499d — Float TLS initializer expressions & fieldless-enum float constants
 
@@ -51,3 +51,4 @@ T458b follow-ups (`_workspaces/reports/T458b-qa.md` "Follow-ups", `T458b-report.
 ## Log
 - 2026-11-25 created by architect (triage after T427/T458b accept, `_workspaces/reports/triage-2026-11-25-T427.md`)
 - 2026-12-07 01:56:21 started (attempt 1) t499d-impl
+- 2026-12-07 04:33:00 accepted by QA -> done
