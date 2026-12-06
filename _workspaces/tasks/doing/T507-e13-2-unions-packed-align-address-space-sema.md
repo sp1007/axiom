@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T506]
 priority: 156
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/syntax, compiler/hir, compiler/types, tests/ui/layout]
 locks: [compiler/lex, compiler/resolve, compiler/own, compiler/mir, compiler/diag/code.ax]
 spec: [spec/SPEC-51-raw-memory-volatile-mmio-layout.md, 0067, 0072, tasks/0328]
 covers: [REQ-ABI-036, REQ-ABI-041, REQ-FFI-097, REQ-FFI-098, REQ-RES-135]
+started: 2026-12-06 17:04:40
+agent: t507-impl
 ---
 # T507 — E13.2 — Unions, @repr(packed)/@align(N), unaligned field diagnostics & address-space type checking
 
@@ -41,3 +43,4 @@ Implement untagged `union` types, `@repr(packed)` / `@align(N)` layout computati
 
 ## Log
 - 2026-11-03 02:01:00 created by T213 (P13 phase planning)
+- 2026-12-06 17:04:40 started (attempt 1) t507-impl

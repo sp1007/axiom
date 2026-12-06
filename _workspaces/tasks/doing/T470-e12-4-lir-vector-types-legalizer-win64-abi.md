@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T469, T464, T459]
 priority: 160
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/lir, compiler/abi, tests/lir/simd, tests/abi/win64_simd]
 locks: [compiler/backend/session.ax]
 spec: [spec/SPEC-43-simd-backend.md, spec/SPEC-04-core-extensibility.md, 0162, 0181, tasks/0403, tasks/0407]
 covers: [REQ-SIMD-014, REQ-SIMD-015, REQ-SIMD-040, REQ-SIMD-157, REQ-SIMD-169, REQ-SIMD-170, REQ-SIMD-208, REQ-SIMD-209, REQ-SIMD-210, REQ-SIMD-244, REQ-SIMD-319]
+started: 2026-12-06 17:04:41
+agent: t470-impl
 ---
 # T470 — E12.4 — LIR vector types (v128/v256), legalizer splitting/scalarization & Windows x64 vector ABI
 
@@ -42,3 +44,4 @@ Implement LIR vector types (`v128`, `v256`, `v512`) and register classes (`Vec12
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-06 17:04:41 started (attempt 1) t470-impl

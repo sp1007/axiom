@@ -8,11 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T456, T457, T458, T458a, T458b, T459, T460, T461, T480]
 priority: 152
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/run/numeric/mixed_expr_matrix, tests/conformance/p12/e12_2_floating_point]
 spec: [spec/SPEC-41-floating-point.md, spec/requirements/OWNER.md, tasks/0331, tasks/0338, tasks/0345]
 covers: [REQ-OWNER-007, REQ-SIMD-164, REQ-SIMD-165, REQ-SIMD-326, REQ-SIMD-327]
+started: 2026-12-06 17:04:40
+finished: 2026-12-06 19:16:41
 ---
 # T462 — E12.2 — REQ-OWNER-007 complex mixed-type expression matrix & IEEE-754 conformance suite
 
@@ -44,3 +46,5 @@ Certify `REQ-OWNER-007` (Complex Mixed-Type Expression Matrix Patterns A, B, C, 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
 - 2026-11-24 depends += T458a, T458b (architect, unblock-T458, ADR-0049)
+- 2026-12-06 17:04:40 started (attempt 1) t462-impl
+- 2026-12-06 19:16:41 accepted by QA -> done
