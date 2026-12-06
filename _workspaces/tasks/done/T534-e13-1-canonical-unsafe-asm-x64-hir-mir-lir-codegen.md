@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T501, T504]
 priority: 164
-status: doing
+status: done
 attempts: 1
 paths: [compiler/syntax, compiler/hir, compiler/mir, compiler/target/x64, tests/run/inline_asm]
 locks: [compiler/verify/verifier.ax, compiler/interp/interp.ax, compiler/diag/codes/UNSAFE.def, compiler/diag/code.ax, compiler/opt, compiler/lir, compiler/interp/exec, tests/encode/axiom/gnu_as_vectors.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0039-p12-p22-systems-web-zeroday-opengl-expansion.md]
 covers: [REQ-OWNER-008, REQ-ABI-102]
 started: 2026-12-06 22:06:48
-agent: t534-impl
+finished: 2026-12-07 04:22:24
 ---
 # T534 — E13.1 Canonical unsafe asm(...) HIR/MIR/LIR representation, verification & x86-64 codegen
 
@@ -50,3 +50,4 @@ Implement canonical typed inline assembly `unsafe asm(...)` across the full comp
 - 2026-12-06 22:32 coordinator: `T470` landed (`c50b45d2`); widened `locks:` with `compiler/lir` for `LIR_INST_INLINE_ASM` and MIR->LIR lowering.
 - 2026-12-07 01:07 coordinator: QA round-0 FAIL — widened `locks:` with `tests/encode/axiom/gnu_as_vectors.ax` for `gen_encode_tests.py`.
 - 2026-12-06 22:06:48 started (attempt 1) t534-impl
+- 2026-12-07 04:22:24 accepted by QA -> done

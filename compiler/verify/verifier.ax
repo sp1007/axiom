@@ -41,6 +41,7 @@ use compiler.diag.code.AX_VERIFY_MISSING_DROP
 use compiler.diag.code.AX_VERIFY_DOUBLE_DROP
 use compiler.diag.code.AX_VERIFY_MIR_SYNTAX
 use compiler.diag.code.AX_CONC_INVALID_ATOMIC_ORDERING
+use compiler.diag.code.AX_VERIFY_INLINE_ASM
 use compiler.diag.code.AX_ASYNC_VIEW_ACROSS_AWAIT
 use compiler.diag.code.AX_ASYNC_GUARD_ACROSS_AWAIT
 use compiler.diag.emitter.Diagnostic
@@ -227,6 +228,13 @@ use compiler.mir.mir.MIR_STMT_DROP
 use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
 use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
 use compiler.mir.mir.MIR_STMT_ATOMIC
+use compiler.mir.mir.MIR_STMT_INLINE_ASM
+use compiler.mir.mir.MIR_ASM_OP_IN
+use compiler.mir.mir.MIR_ASM_OP_OUT
+use compiler.mir.mir.MIR_ASM_OP_INOUT
+use compiler.mir.mir.MIR_ASM_REG_INVALID
+use compiler.mir.mir.MirAsmOperand
+use compiler.mir.mir.MirInlineAsm
 use compiler.mir.mir.MIR_ATOMIC_LOAD
 use compiler.mir.mir.MIR_ATOMIC_STORE
 use compiler.mir.mir.MIR_ATOMIC_SWAP
@@ -545,6 +553,26 @@ fn verify_copy_span(sp: view<Span>) -> Span {
         start: sp.start,
         end: sp.end,
     }
+}
+
+fn verify_emit_asm_err(sink: mut_view<DiagSink>, span: view<Span>) {
+    let d = Diagnostic {
+        code: DiagCode { v: AX_VERIFY_INLINE_ASM },
+        severity: DiagSeverity.Error,
+        message: simd_lit_sv("invalid inline assembly constraint, clobber, or operand"),
+        primary: Span { file: FileId { v: span.file.v }, start: span.start, end: span.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(*sink), view(d));
 }
 
 fn verify_emit_diag(sink: mut_view<DiagSink>, code_v: u32, span: view<Span>, msg_idx: usize) {
@@ -1474,6 +1502,21 @@ fn verify_mir_init_pass(
                         let loc_v = (unsafe { (*stmt).place.local.v }) as usize;
                         verify_set_bit(cur, loc_v, local_count);
                     }
+                } else if (unsafe { (*stmt).kind }) == MIR_STMT_INLINE_ASM {
+                    let ia = unsafe { (*stmt).inline_asm };
+                    if (ia as usize) != 0 {
+                        let mut oi: usize = 0;
+                        let mut mop = unsafe { (*ia).operands };
+                        while oi < (unsafe { (*ia).operand_count }) {
+                            let mk = unsafe { (*mop).kind };
+                            if (mk == MIR_ASM_OP_OUT || mk == MIR_ASM_OP_INOUT) && (unsafe { (*mop).out_is_place }) {
+                                let loc_v = (unsafe { (*mop).out_place.local.v }) as usize;
+                                verify_set_bit(cur, loc_v, local_count);
+                            }
+                            mop = ((mop as usize) + size_of<MirAsmOperand>()) as *mut MirAsmOperand;
+                            oi = oi + 1;
+                        }
+                    }
                 }
                 j = j + 1;
             }
@@ -2104,6 +2147,92 @@ fn verify_mir_check_assign_rvalue(
     TypeId { v: dest_ty.v }
 }
 
+fn verify_asm_place_mutable(body: view<MirBody>, thir: *const Thir, place: view<MirPlace>) -> bool {
+    let loc_v = place.local.v as usize;
+    if loc_v >= body.local_count || (body.locals as usize) == 0 {
+        return true;
+    }
+    let decl = unsafe { mir_local_at(body.locals, loc_v) };
+    let mut can_mut = unsafe { (*decl).mut_flag };
+    if place.proj_count == 0 || (place.projs as usize) == 0 || (thir as usize) == 0 {
+        return can_mut;
+    }
+    let mut cur_ty = TypeId { v: unsafe { (*decl).ty.v } };
+    let mut view_ro = false;
+    let mut p_idx: usize = 0;
+    while p_idx < place.proj_count {
+        let t = verify_safe_type_get(unsafe { view((*thir).interner) }, TypeId { v: cur_ty.v });
+        if (t as usize) == 0 {
+            return can_mut;
+        }
+        let tk = unsafe { (*t).kind };
+        if tk == TY_ERROR {
+            return true;
+        }
+        if tk == TY_PARAM || tk == TY_INT_VAR || tk == TY_VAR {
+            return can_mut;
+        }
+        let proj = unsafe { mir_proj_at(place.projs, p_idx) };
+        let pk = unsafe { (*proj).kind };
+        if pk == MIR_PROJ_DEREF || (pk == MIR_PROJ_INDEX && (tk == TY_PTR || tk == TY_VIEW || tk == TY_MUT_VIEW)) {
+            if tk == TY_PTR {
+                can_mut = unsafe { (*t).is_mut };
+                view_ro = false;
+                cur_ty.v = unsafe { (*t).pointee.v };
+            } else if tk == TY_MUT_VIEW {
+                can_mut = !view_ro;
+                cur_ty.v = unsafe { (*t).pointee.v };
+            } else if tk == TY_VIEW {
+                can_mut = false;
+                view_ro = true;
+                cur_ty.v = unsafe { (*t).pointee.v };
+            } else if tk == TY_SLICE || tk == TY_ARRAY {
+                cur_ty.v = unsafe { (*t).elem.v };
+            } else {
+                return can_mut;
+            }
+        } else if pk == MIR_PROJ_FIELD {
+            let f_idx = (unsafe { (*proj).field_idx }) as usize;
+            if (tk == TY_TUPLE || tk == TY_STRUCT || tk == TY_COROUTINE) && f_idx < (unsafe { (*t).field_count }) {
+                cur_ty.v = unsafe { (*typeid_at((*t).fields, f_idx)).v };
+            } else if tk == TY_CLOSURE && f_idx >= 1 && (f_idx - 1) < (unsafe { (*t).capture_count }) {
+                let cap = unsafe { capture_at((*t).captures, f_idx - 1) };
+                cur_ty.v = unsafe { (*cap).ty.v };
+            } else {
+                return can_mut;
+            }
+        } else if pk == MIR_PROJ_DOWNCAST {
+            let v_idx = (unsafe { (*proj).variant_idx }) as usize;
+            let next_i = p_idx + 1;
+            if tk == TY_ENUM && next_i < place.proj_count {
+                let next_proj = unsafe { mir_proj_at(place.projs, next_i) };
+                if (unsafe { (*next_proj).kind }) == MIR_PROJ_FIELD {
+                    let f_idx = (unsafe { (*next_proj).field_idx }) as usize;
+                    let vf_counts = unsafe { (*t).variant_field_counts };
+                    let vf_ptrs = unsafe { (*t).variant_fields };
+                    if (vf_counts as usize) != 0 && (vf_ptrs as usize) != 0 && v_idx < (unsafe { (*t).variant_count }) && f_idx < (unsafe { *usize_at(vf_counts, v_idx) }) {
+                        let vf_arr = unsafe { *typeid_ptr_at(vf_ptrs, v_idx) };
+                        cur_ty.v = if (vf_arr as usize) != 0 { unsafe { (*typeid_at(vf_arr, f_idx)).v } } else { 0u32 };
+                        p_idx = next_i;
+                    } else {
+                        return can_mut;
+                    }
+                }
+            }
+        } else if pk == MIR_PROJ_INDEX {
+            if tk == TY_ARRAY || tk == TY_SLICE {
+                cur_ty.v = unsafe { (*t).elem.v };
+            } else {
+                return can_mut;
+            }
+        } else {
+            return can_mut;
+        }
+        p_idx = p_idx + 1;
+    }
+    can_mut
+}
+
 fn verify_mir_check_stmt(
     body: view<MirBody>,
     thir: *const Thir,
@@ -2191,6 +2320,78 @@ fn verify_mir_check_stmt(
                 let _ = verify_check_place_projections(body, thir, unsafe { view((*stmt).place) }, view(s_span), mut_view(*sink));
             }
             verify_set_bit(cur, dst_loc_v, local_count);
+        }
+    } else if sk == MIR_STMT_INLINE_ASM {
+        let ia = unsafe { (*stmt).inline_asm };
+        if (ia as usize) == 0 {
+            verify_emit_asm_err(mut_view(*sink), view(s_span));
+        } else {
+            if unsafe { (*ia).has_invalid_clobber } {
+                verify_emit_asm_err(mut_view(*sink), unsafe { view((*ia).invalid_clobber_span) });
+            }
+            let cl_gpr = unsafe { (*ia).clobber_gpr_mask };
+            let cl_xmm = unsafe { (*ia).clobber_xmm_mask };
+            let mut in_gpr: u16 = 0u16;
+            let mut in_xmm: u16 = 0u16;
+            let mut out_gpr: u16 = 0u16;
+            let mut out_xmm: u16 = 0u16;
+            let mut oi: usize = 0;
+            let mut mop = unsafe { (*ia).operands };
+            while oi < (unsafe { (*ia).operand_count }) {
+                let mk = unsafe { (*mop).kind };
+                let rc = unsafe { (*mop).reg_code };
+                let op_sp = Span { file: FileId { v: unsafe { (*mop).span.file.v } }, start: unsafe { (*mop).span.start }, end: unsafe { (*mop).span.end } };
+                let mut bad = false;
+                if rc == MIR_ASM_REG_INVALID || rc == 4u8 || rc == 5u8 || rc >= 32u8 {
+                    bad = true;
+                } else if rc < 16u8 {
+                    let bit: u16 = 1u16 << (rc as u16);
+                    if mk == MIR_ASM_OP_IN || mk == MIR_ASM_OP_INOUT {
+                        if (in_gpr & bit) != 0u16 { bad = true; }
+                        in_gpr = in_gpr | bit;
+                    }
+                    if mk == MIR_ASM_OP_OUT || mk == MIR_ASM_OP_INOUT {
+                        if (out_gpr & bit) != 0u16 || (cl_gpr & bit) != 0u16 { bad = true; }
+                        out_gpr = out_gpr | bit;
+                    }
+                } else {
+                    let bit: u16 = 1u16 << ((rc - 16u8) as u16);
+                    if mk == MIR_ASM_OP_IN || mk == MIR_ASM_OP_INOUT {
+                        if (in_xmm & bit) != 0u16 { bad = true; }
+                        in_xmm = in_xmm | bit;
+                    }
+                    if mk == MIR_ASM_OP_OUT || mk == MIR_ASM_OP_INOUT {
+                        if (out_xmm & bit) != 0u16 || (cl_xmm & bit) != 0u16 { bad = true; }
+                        out_xmm = out_xmm | bit;
+                    }
+                }
+                if bad {
+                    verify_emit_asm_err(mut_view(*sink), view(op_sp));
+                }
+                if mk == MIR_ASM_OP_IN || mk == MIR_ASM_OP_INOUT {
+                    verify_check_op(body, thir, cur as *const u64, unsafe { view((*mop).in_op) }, view(op_sp), mut_view(*sink), func);
+                }
+                if mk == MIR_ASM_OP_OUT || mk == MIR_ASM_OP_INOUT {
+                    if !(unsafe { (*mop).out_is_place }) {
+                        verify_emit_asm_err(mut_view(*sink), view(op_sp));
+                    } else {
+                        let dst_loc_v = (unsafe { (*mop).out_place.local.v }) as usize;
+                        if dst_loc_v >= local_count {
+                            verify_emit_diag(mut_view(*sink), AX_VERIFY_UNKNOWN_LOCAL, view(op_sp), 61);
+                        } else {
+                            if (unsafe { (*mop).out_place.proj_count }) > 0 {
+                                let _ = verify_check_place_projections(body, thir, unsafe { view((*mop).out_place) }, view(op_sp), mut_view(*sink));
+                            }
+                            if !verify_asm_place_mutable(body, thir, unsafe { view((*mop).out_place) }) {
+                                verify_emit_asm_err(mut_view(*sink), view(op_sp));
+                            }
+                        }
+                        verify_set_bit(cur, dst_loc_v, local_count);
+                    }
+                }
+                mop = ((mop as usize) + size_of<MirAsmOperand>()) as *mut MirAsmOperand;
+                oi = oi + 1;
+            }
         }
     }
 }
@@ -3072,6 +3273,36 @@ fn verify_own_step_bb(
                             *(cur + dst_loc) = VERIFY_ST_OWNED;
                         }
                     }
+                }
+            }
+        } else if sk == MIR_STMT_INLINE_ASM {
+            let ia = unsafe { (*stmt).inline_asm };
+            if (ia as usize) != 0 {
+                let mut oi: usize = 0;
+                let mut mop = unsafe { (*ia).operands };
+                while oi < (unsafe { (*ia).operand_count }) {
+                    let mk = unsafe { (*mop).kind };
+                    let op_sp = Span { file: FileId { v: unsafe { (*mop).span.file.v } }, start: unsafe { (*mop).span.start }, end: unsafe { (*mop).span.end } };
+                    if mk == MIR_ASM_OP_IN || mk == MIR_ASM_OP_INOUT {
+                        verify_own_apply_op(body, thir, thir_has_items, is_droppable, flag_of, lc, unsafe { view((*mop).in_op) }, cur, emit, mut_view(*sink), view(op_sp), 14, 44);
+                    }
+                    if (mk == MIR_ASM_OP_OUT || mk == MIR_ASM_OP_INOUT) && (unsafe { (*mop).out_is_place }) {
+                        let dst_loc = (unsafe { (*mop).out_place.local.v }) as usize;
+                        let dst_pc = unsafe { (*mop).out_place.proj_count };
+                        if dst_loc < lc {
+                            if dst_pc == 0 {
+                                if emit && check_drops && (unsafe { *(is_droppable + dst_loc) }) != 0u8 &&
+                                    ((unsafe { *(cur + dst_loc) }) & VERIFY_MASK_OWNED) != 0u8 {
+                                    verify_emit_diag(mut_view(*sink), AX_VERIFY_MISSING_DROP, view(op_sp), 45);
+                                }
+                                unsafe { *(cur + dst_loc) = VERIFY_ST_OWNED; }
+                            } else if !verify_own_place_has_deref(unsafe { view((*mop).out_place) }) {
+                                unsafe { *(cur + dst_loc) = VERIFY_ST_OWNED; }
+                            }
+                        }
+                    }
+                    mop = ((mop as usize) + size_of<MirAsmOperand>()) as *mut MirAsmOperand;
+                    oi = oi + 1;
                 }
             }
         }

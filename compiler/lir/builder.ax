@@ -240,6 +240,11 @@ use compiler.mir.mir.mir_simd_lanes
 use compiler.mir.mir.mir_simd_lanes_out
 use compiler.mir.mir.MIR_STMT_ASSIGN
 use compiler.mir.mir.MIR_STMT_ATOMIC
+use compiler.mir.mir.MIR_STMT_INLINE_ASM
+use compiler.mir.mir.MIR_ASM_OP_IN
+use compiler.mir.mir.MIR_ASM_OP_OUT
+use compiler.mir.mir.MIR_ASM_OP_INOUT
+use compiler.mir.mir.mir_asm_operand_at
 use compiler.mir.mir.MIR_STMT_DROP
 use compiler.mir.mir.MIR_ATOMIC_LOAD
 use compiler.mir.mir.MIR_ATOMIC_STORE
@@ -341,6 +346,13 @@ use compiler.lir.lir.LIR_INST_ATOMIC_RMW
 use compiler.lir.lir.LIR_INST_ATOMIC_CAS
 use compiler.lir.lir.LIR_INST_FENCE
 use compiler.lir.lir.LIR_INST_PAUSE
+use compiler.lir.lir.LIR_INST_INLINE_ASM
+use compiler.lir.lir.LIR_ASM_OP_IN
+use compiler.lir.lir.LIR_ASM_OP_OUT
+use compiler.lir.lir.LIR_ASM_OP_INOUT
+use compiler.lir.lir.LirAsmOperand
+use compiler.lir.lir.LirInlineAsm
+use compiler.lir.lir.lir_asm_operand_at
 use compiler.lir.lir.LIR_INST_CONST128
 use compiler.lir.lir.LIR_INST_PAIR_LO
 use compiler.lir.lir.LIR_INST_PAIR_HI
@@ -5625,6 +5637,64 @@ fn lower_assign_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>) {
     emit_store(mut_view(*b), addr, val);
 }
 
+fn lower_inline_asm_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>) {
+    let mia = stmt.inline_asm;
+    if (mia as usize) == 0 {
+        return;
+    }
+    let lia = arena_alloc_raw(unsafe { mut_view(*b.arena) }, size_of<LirInlineAsm>(), align_of<LirInlineAsm>()) as *mut LirInlineAsm;
+    unsafe {
+        (*lia).template_bytes = (*mia).template_bytes;
+        (*lia).template_len = (*mia).template_len;
+        (*lia).operands = 0 as *mut LirAsmOperand;
+        (*lia).operand_count = (*mia).operand_count;
+        (*lia).clobber_flags = (*mia).clobber_flags;
+        (*lia).clobber_gpr_mask = (*mia).clobber_gpr_mask;
+        (*lia).clobber_xmm_mask = (*mia).clobber_xmm_mask;
+        let op_cnt = (*mia).operand_count;
+        if op_cnt > 0 {
+            let nbytes = lir_mul_usize(op_cnt, size_of<LirAsmOperand>());
+            let lops = arena_alloc_raw(mut_view(*b.arena), nbytes, align_of<LirAsmOperand>()) as *mut LirAsmOperand;
+            (*lia).operands = lops;
+            let mut oi: usize = 0;
+            while oi < op_cnt {
+                let mop = mir_asm_operand_at((*mia).operands, oi);
+                let lop = lir_asm_operand_at(lops, oi);
+                let mk = (*mop).kind;
+                let rc = (*mop).reg_code;
+                let ty_v = (*mop).ty.v;
+                let raw_sz: u32 = if ty_v != 0u32 { type_size(TypeId { v: ty_v }, view(*b.interner)) } else { 8u32 };
+                let sz: u8 = if raw_sz == 1u32 { 1u8 } else if raw_sz == 2u32 { 2u8 } else if raw_sz == 4u32 { 4u8 } else if raw_sz == 16u32 { 16u8 } else { 8u8 };
+                (*lop).kind = mk;
+                (*lop).reg_code = rc;
+                (*lop).size = sz;
+                (*lop).is_xmm = rc >= 16u8 && rc < 32u8;
+                (*lop).in_vreg = LirVRegId { v: LIR_VREG_NONE };
+                (*lop).out_addr_vreg = LirVRegId { v: LIR_VREG_NONE };
+                (*lop).out_tmp_vreg = LirVRegId { v: LIR_VREG_NONE };
+                if mk == MIR_ASM_OP_IN || mk == MIR_ASM_OP_INOUT {
+                    let iv = lower_operand(mut_view(*b), view((*mop).in_op));
+                    (*lop).in_vreg.v = iv;
+                }
+                if (mk == MIR_ASM_OP_OUT || mk == MIR_ASM_OP_INOUT) && (*mop).out_is_place {
+                    let mut pty: u32 = ty_v;
+                    let av = lower_place_addr(mut_view(*b), view((*mop).out_place), address_of_mut(pty));
+                    (*lop).out_addr_vreg.v = av;
+                    let tmp_ty = if pty != 0u32 { pty } else { (*b.interner).t_u64.v };
+                    let tv = make_vreg(mut_view(*b), tmp_ty);
+                    (*lop).out_tmp_vreg.v = tv;
+                }
+                oi = oi + 1;
+            }
+        }
+    }
+    let inst = push_new_inst(mut_view(*b), LIR_INST_INLINE_ASM);
+    unsafe {
+        (*inst).dest.v = LIR_VREG_NONE;
+        (*inst).inline_asm = lia;
+    }
+}
+
 fn lower_atomic_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>) {
     let aop = stmt.rvalue.bin_op;
     let ord = stmt.rvalue.cast_kind;
@@ -6417,6 +6487,8 @@ fn lb_local_dead_after_call(b: mut_view<LirBuilder>, start_bb: u32, loc_v: u32, 
                    unsafe { lb_rvalue_mentions_local(view((*stmt).rvalue), loc_v) } {
                     return false;
                 }
+            } else if sk == MIR_STMT_INLINE_ASM {
+                return false;
             }
             j = j + 1;
         }
@@ -7464,6 +7536,22 @@ fn lb_compute_slot_remaps(b: mut_view<LirBuilder>) {
                     lb_count_place_mentions(view((*st).place), mention_cnt, lcnt);
                     lb_count_rv_mentions(view((*st).rvalue), mention_cnt, lcnt);
                 }
+            } else if sk == MIR_STMT_INLINE_ASM {
+                let ia = unsafe { (*st).inline_asm };
+                if (ia as usize) != 0 {
+                    let mut oi: usize = 0;
+                    while oi < (unsafe { (*ia).operand_count }) {
+                        let mop = unsafe { mir_asm_operand_at((*ia).operands, oi) };
+                        let mk = unsafe { (*mop).kind };
+                        if mk == MIR_ASM_OP_IN || mk == MIR_ASM_OP_INOUT {
+                            unsafe { lb_count_op_mentions(view((*mop).in_op), mention_cnt, lcnt); }
+                        }
+                        if (mk == MIR_ASM_OP_OUT || mk == MIR_ASM_OP_INOUT) && (unsafe { (*mop).out_is_place }) {
+                            unsafe { lb_count_place_mentions(view((*mop).out_place), mention_cnt, lcnt); }
+                        }
+                        oi = oi + 1;
+                    }
+                }
             }
             si = si + 1;
         }
@@ -7891,6 +7979,10 @@ pub fn lir_lower_ext_opt(
             } else if sk == MIR_STMT_ATOMIC {
                 unsafe {
                     lower_atomic_stmt(mut_view(b), view(*stmt));
+                }
+            } else if sk == MIR_STMT_INLINE_ASM {
+                unsafe {
+                    lower_inline_asm_stmt(mut_view(b), view(*stmt));
                 }
             }
             j = j + 1;
