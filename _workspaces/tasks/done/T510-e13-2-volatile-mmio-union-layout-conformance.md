@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T507, T508, T509]
 priority: 159
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p13/e13_2_volatile_mmio_layout]
 spec: [spec/SPEC-51-raw-memory-volatile-mmio-layout.md, 0067, 0072, tasks/0328, tasks/0515]
 covers: [REQ-ABI-012, REQ-ABI-044, REQ-FFI-013, REQ-ABI-052, REQ-FFI-018, REQ-ABI-061, REQ-ABI-064, REQ-ABI-065, REQ-FFI-029, REQ-FFI-043, REQ-FFI-078, REQ-RES-163, REQ-ABI-093, REQ-ABI-098, REQ-ABI-100, REQ-ABI-103]
+started: 2026-12-07 21:28:13
+finished: 2026-12-07 22:48:46
 ---
 # T510 — E13.2 — Raw memory, volatile, MMIO, union & layout-control conformance suite
 
@@ -37,3 +39,5 @@ Certify E13.2 exit criteria with a conformance suite covering volatile operation
 
 ## Log
 - 2026-11-03 02:01:00 created by T213 (P13 phase planning)
+- 2026-12-07 21:28:13 started (attempt 1) 
+- 2026-12-07 22:48:46 accepted by QA -> done
