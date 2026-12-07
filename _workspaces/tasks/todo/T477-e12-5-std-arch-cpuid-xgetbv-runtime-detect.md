@@ -6,7 +6,7 @@ owner: axiom-stdlib
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T476, T473]
+depends: [T476, T473c]
 priority: 167
 status: todo
 attempts: 0

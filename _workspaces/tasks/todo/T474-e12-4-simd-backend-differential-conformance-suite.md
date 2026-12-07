@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T469, T470, T471, T472, T473, T468]
+depends: [T469, T470, T471, T472, T473a, T473b, T473c, T468, T468a]
 priority: 164
 status: todo
 attempts: 0

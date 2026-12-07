@@ -8,12 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: [T472]
 priority: 163
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/target/x64/isel.ax, std/arch/x86_64.ax, tests/lir/simd_avx2, tests/run/simd/avx2_native]
 locks: [std/core/prelude.ax]
 spec: [spec/SPEC-43-simd-backend.md, 0095, tasks/0341, tasks/0344, tasks/0403, tasks/0407]
 covers: [REQ-SIMD-009, REQ-SIMD-010, REQ-SIMD-093, REQ-SIMD-117, REQ-SIMD-172, REQ-SIMD-173, REQ-SIMD-255, REQ-SIMD-279]
+started: 2026-12-08 02:16:15
+superseded_by: T473c
+finished: 2026-12-08 02:25:40
 ---
 # T473 — E12.4 — x86-64 SSE4.1/AVX2/FMA 256-bit vector instruction selection & std.arch.x86_64 intrinsics
 
@@ -42,3 +45,6 @@ Extend `compiler/target/x64/isel.ax` with target-feature-gated SSE4.1, AVX2 (256
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-08 02:16:15 started (attempt 1) T473-impl
+- 2026-12-08 02:19:49 block: paths too narrow: needs frame.ax encoder (VEX/YMM/SSE4.1), target/x64/mod.ax, lir feature plumbing, mir hooks for prefetch/NT stores; proposes split T473a/b/c
+- 2026-12-08 02:25:40 superseded by T473c -> done (no code of its own)

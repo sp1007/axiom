@@ -63,7 +63,7 @@
 | REQ-ABI-015 | ABI | v1-full | Trait dispatch representation is not stable ABI. | 0104 §54 | - | T500 |
 | REQ-ABI-016 | ABI | v1-full | Generic Axiom ABI is not stable by default. | 0104 §54 | - | T500 |
 | REQ-ABI-017 | ABI | v1-full | Stable ABI genericity requires explicit erased representation. | 0104 §54 | - | T500 |
-| REQ-ABI-018 | ABI | v1-full | Linker symbol names are separate from source symbol identity. | 0104 §54 | - | T504 |
+| REQ-ABI-018 | ABI | v1-full | Linker symbol names are separate from source symbol identity. | 0104 §54 | - | T504, T541a |
 | REQ-ABI-019 | ABI | v1-full | Explicit export names are stable only under their ABI contract. | 0104 §54 | - | T504 |
 | REQ-ABI-020 | ABI | v1-full | Stable ABI containers must define ownership and allocation. | 0104 §54 | - | T500 |
 | REQ-ABI-021 | ABI | v1-full | ABI struct evolution requires an explicit compatibility policy. | 0104 §54 | - | T500 |
@@ -3378,8 +3378,8 @@
 | REQ-SIMD-006 | simd | v1-full | Mask semantics are independent of physical mask representation. | tasks/0403 §82. Invariants đã khóa | - | T463 |
 | REQ-SIMD-007 | simd | v1-full | Vector operations preserve scalar semantic meaning. | tasks/0403 §82. Invariants đã khóa | - | T463 |
 | REQ-SIMD-008 | simd | v1-full | Explicit SIMD does not inherently imply a particular ISA. | tasks/0403 §82. Invariants đã khóa | - | T463 |
-| REQ-SIMD-009 | simd | v1-full | Target-specific intrinsics belong to architecture/system APIs. | tasks/0403 §82. Invariants đã khóa | - | T473 |
-| REQ-SIMD-010 | simd | v1-full | Target-specific intrinsics may require unsafe contracts. | tasks/0403 §82. Invariants đã khóa | - | T473 |
+| REQ-SIMD-009 | simd | v1-full | Target-specific intrinsics belong to architecture/system APIs. | tasks/0403 §82. Invariants đã khóa | - | T473c |
+| REQ-SIMD-010 | simd | v1-full | Target-specific intrinsics may require unsafe contracts. | tasks/0403 §82. Invariants đã khóa | - | T473c |
 | REQ-SIMD-011 | simd | v1-full | Unsupported target features cannot be emitted. | tasks/0403 §82. Invariants đã khóa | - | T475 |
 | REQ-SIMD-012 | simd | v1-full | `@target_feature` affects code generation legality. | tasks/0403 §82. Invariants đã khóa | - | T475 |
 | REQ-SIMD-013 | simd | v1-full | Runtime CPU dispatch remains outside Core semantics. | tasks/0403 §82. Invariants đã khóa | - | T475 |
@@ -3413,8 +3413,8 @@
 | REQ-SIMD-041 | simd | v1-full | Ordinary portable SIMD APIs do not require manual pointer manipulation. | tasks/0403 §82. Invariants đã khóa | - | T466 |
 | REQ-SIMD-042 | simd | v1-full | Compiler-generated SIMD may arise from scalar source. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-043 | simd | v1-full | Compiler-generated SIMD remains semantically equivalent to scalar execution. | tasks/0403 §82. Invariants đã khóa | - | T469 |
-| REQ-SIMD-044 | simd | v1-full | GPU execution is distinct from SIMD execution. | tasks/0403 §82. Invariants đã khóa | - | T468 |
-| REQ-SIMD-045 | simd | v1-full | Tensor abstractions are above the Core SIMD semantic layer. | tasks/0403 §82. Invariants đã khóa | - | T468 |
+| REQ-SIMD-044 | simd | v1-full | GPU execution is distinct from SIMD execution. | tasks/0403 §82. Invariants đã khóa | - | T468, T468a |
+| REQ-SIMD-045 | simd | v1-full | Tensor abstractions are above the Core SIMD semantic layer. | tasks/0403 §82. Invariants đã khóa | - | T468, T468a |
 | REQ-SIMD-046 | simd | v1-full | SIMD transformations preserve source provenance. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-047 | simd | v1-full | SIMD analyses are deterministic, incremental and parallelizable. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-048 | simd | v1-full | AI/compiler tooling can explain vectorization decisions. | tasks/0403 §82. Invariants đã khóa | - | T469 |
@@ -3831,7 +3831,7 @@
 | REQ-SIMD-090 | simd | v1-full | ANUM-25 â€” A SIMD vector does not require a native SIMD instruction set. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T463 |
 | REQ-SIMD-091 | simd | v1-full | ANUM-26 â€” Unsupported SIMD operations may be lowered to scalar or alternative target sequences. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T463 |
 | REQ-SIMD-092 | simd | v1-full | ANUM-27 â€” Portable SIMD does not require runtime dispatch. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T463 |
-| REQ-SIMD-093 | simd | v1-full | ANUM-28 â€” Target-specific SIMD is an explicit system/backend facility. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473 |
+| REQ-SIMD-093 | simd | v1-full | ANUM-28 â€” Target-specific SIMD is an explicit system/backend facility. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473a, T473b, T473c |
 | REQ-SIMD-094 | simd | v1-full | ANUM-29 â€” Target feature requirements are explicit contracts. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T475 |
 | REQ-SIMD-095 | simd | v1-full | ANUM-30 â€” CPU feature probing is not implicitly added to programs. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T477 |
 | REQ-SIMD-096 | simd | v1-full | ANUM-31 â€” SIMD masks are semantic predicate values. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T463 |
@@ -3855,7 +3855,7 @@
 | REQ-SIMD-114 | simd | v1-full | ANUM-49 â€” Volatile SIMD access remains volatile. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
 | REQ-SIMD-115 | simd | v1-full | ANUM-50 â€” Atomic SIMD access is supported only where an explicit target/library contract exists. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
 | REQ-SIMD-116 | simd | v1-full | ANUM-51 â€” Safe SIMD APIs must preserve capability rules. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
-| REQ-SIMD-117 | simd | v1-full | ANUM-52 â€” Unsafe target intrinsics may expose machine-specific preconditions. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473 |
+| REQ-SIMD-117 | simd | v1-full | ANUM-52 â€” Unsafe target intrinsics may expose machine-specific preconditions. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473c |
 | REQ-SIMD-118 | simd | v1-full | ANUM-53 â€” Auto-vectorization is an optimization. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T474 |
 | REQ-SIMD-119 | simd | v1-full | ANUM-54 â€” Auto-vectorization must preserve observable semantics. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T474 |
 | REQ-SIMD-120 | simd | v1-full | ANUM-55 â€” Auto-vectorization may use proven alias information. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T474 |
@@ -4072,8 +4072,8 @@
 | REQ-SIMD-169 | simd | v1-full | ASIMD-23 â€” Compiler may split a logical vector across multiple hardware registers. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T470 |
 | REQ-SIMD-170 | simd | v1-full | ASIMD-24 â€” Compiler may scalarize a vector when required by target or profitability. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T470 |
 | REQ-SIMD-171 | simd | v1-full | ASIMD-25 â€” Portable SIMD is the primary programmer-facing SIMD abstraction. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T463 |
-| REQ-SIMD-172 | simd | v1-full | ASIMD-26 â€” Target-specific SIMD intrinsics belong to system/compiler layers. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T473 |
-| REQ-SIMD-173 | simd | v1-full | ASIMD-27 â€” Native SIMD escape hatches must preserve Axiom semantic contracts. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T473 |
+| REQ-SIMD-172 | simd | v1-full | ASIMD-26 â€” Target-specific SIMD intrinsics belong to system/compiler layers. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T473c |
+| REQ-SIMD-173 | simd | v1-full | ASIMD-27 â€” Native SIMD escape hatches must preserve Axiom semantic contracts. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T473c |
 | REQ-SIMD-174 | simd | v1-full | ASIMD-28 â€” Vector operators preserve ordinary Axiom type semantics. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T457 |
 | REQ-SIMD-175 | simd | v1-full | ASIMD-29 â€” Vector arithmetic does not introduce an independent numeric semantics model. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T457 |
 | REQ-SIMD-176 | simd | v1-full | ASIMD-30 â€” Vector integer overflow follows Axiom integer overflow semantics. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T452 |
@@ -4671,7 +4671,7 @@
 | REQ-SIMD-252 | simd | v1-full | ANUM-25 — A SIMD vector does not require a native SIMD instruction set. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
 | REQ-SIMD-253 | simd | v1-full | ANUM-26 — Unsupported SIMD operations may be lowered to scalar or alternative target sequences. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
 | REQ-SIMD-254 | simd | v1-full | ANUM-27 — Portable SIMD does not require runtime dispatch. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
-| REQ-SIMD-255 | simd | v1-full | ANUM-28 — Target-specific SIMD is an explicit system/backend facility. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473 |
+| REQ-SIMD-255 | simd | v1-full | ANUM-28 — Target-specific SIMD is an explicit system/backend facility. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473b, T473c |
 | REQ-SIMD-256 | simd | v1-full | ANUM-29 — Target feature requirements are explicit contracts. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T476 |
 | REQ-SIMD-257 | simd | v1-full | ANUM-30 — CPU feature probing is not implicitly added to programs. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T477 |
 | REQ-SIMD-258 | simd | v1-full | ANUM-31 — SIMD masks are semantic predicate values. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T465 |
@@ -4695,7 +4695,7 @@
 | REQ-SIMD-276 | simd | v1-full | ANUM-49 — Volatile SIMD access remains volatile. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T465 |
 | REQ-SIMD-277 | simd | v1-full | ANUM-50 — Atomic SIMD access is supported only where an explicit target/library contract exists. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T465 |
 | REQ-SIMD-278 | simd | v1-full | ANUM-51 — Safe SIMD APIs must preserve capability rules. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T465 |
-| REQ-SIMD-279 | simd | v1-full | ANUM-52 — Unsafe target intrinsics may expose machine-specific preconditions. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473 |
+| REQ-SIMD-279 | simd | v1-full | ANUM-52 — Unsafe target intrinsics may expose machine-specific preconditions. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T473c |
 | REQ-SIMD-280 | simd | v1-full | ANUM-53 — Auto-vectorization is an optimization. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T474 |
 | REQ-SIMD-281 | simd | v1-full | ANUM-54 — Auto-vectorization must preserve observable semantics. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T474 |
 | REQ-SIMD-282 | simd | v1-full | ANUM-55 — Auto-vectorization may use proven alias information. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T474 |
