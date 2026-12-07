@@ -11,7 +11,7 @@ priority: 160
 status: doing
 attempts: 1
 paths: [tests/link/extern_method_name_clash]
-locks: [compiler/mir/builder.ax, compiler/lir/builder.ax, compiler/link/pe.ax, compiler/backend/session.ax, std/sys/windows/iocp.ax, compiler/mir/lower, tests/link/lib/coff_lib_oracle.py]
+locks: [compiler/mir/builder.ax, compiler/link/pe.ax, compiler/backend/session.ax, std/sys/windows/iocp.ax, compiler/mir/lower, tests/link/lib/coff_lib_oracle.py]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ABI-018]
 started: 2026-12-07 11:20:05
