@@ -448,6 +448,16 @@ use compiler.mir.mir.MIR_ATOMIC_CMPXCHG_WEAK
 use compiler.mir.mir.MIR_ATOMIC_FENCE
 use compiler.mir.mir.MIR_ATOMIC_COMPILER_FENCE
 use compiler.mir.mir.MIR_ATOMIC_SPIN_HINT
+use compiler.mir.mir.MIR_VOLATILE_LOAD
+use compiler.mir.mir.MIR_VOLATILE_STORE
+use compiler.mir.mir.MIR_VOLATILE_COPY
+use compiler.mir.mir.MIR_VOLATILE_SET
+use compiler.mir.mir.MIR_UNALIGNED_LOAD
+use compiler.mir.mir.MIR_UNALIGNED_STORE
+use compiler.mir.mir.MIR_HW_FENCE
+use compiler.mir.mir.MIR_HW_FENCE_MFENCE
+use compiler.mir.mir.MIR_HW_FENCE_LFENCE
+use compiler.mir.mir.MIR_HW_FENCE_SFENCE
 use compiler.mir.mir.MIR_ORDER_RELAXED
 use compiler.mir.mir.MIR_ORDER_ACQUIRE
 use compiler.mir.mir.MIR_ORDER_RELEASE
@@ -1167,13 +1177,13 @@ fn mb_emit_stmt(b: mut_view<MirBuilder>, stmt: view<MirStmt>) {
         }
     } else if stmt.kind == MIR_STMT_ATOMIC {
         let aop = stmt.rvalue.bin_op;
-        if aop <= MIR_ATOMIC_CMPXCHG_WEAK {
+        if aop <= MIR_ATOMIC_CMPXCHG_WEAK || (aop >= MIR_VOLATILE_LOAD && aop <= MIR_UNALIGNED_STORE) {
             mb_consume_op(mut_view(*b), view(stmt.rvalue.use_op));
         }
-        if aop >= MIR_ATOMIC_STORE && aop <= MIR_ATOMIC_CMPXCHG_WEAK {
+        if (aop >= MIR_ATOMIC_STORE && aop <= MIR_ATOMIC_CMPXCHG_WEAK) || (aop >= MIR_VOLATILE_STORE && aop <= MIR_VOLATILE_SET) || aop == MIR_UNALIGNED_STORE {
             mb_consume_op(mut_view(*b), view(stmt.rvalue.lhs));
         }
-        if aop == MIR_ATOMIC_CMPXCHG || aop == MIR_ATOMIC_CMPXCHG_WEAK {
+        if aop == MIR_ATOMIC_CMPXCHG || aop == MIR_ATOMIC_CMPXCHG_WEAK || aop == MIR_VOLATILE_COPY || aop == MIR_VOLATILE_SET {
             mb_consume_op(mut_view(*b), view(stmt.rvalue.rhs));
         }
     }
@@ -7922,6 +7932,15 @@ fn mb_build_expr_as_operand_raw(b: mut_view<MirBuilder>, expr: *mut HirExpr, out
         if (vp as usize) == 0 && (mp as usize) == 0 {
             let mut dummy_sl = false;
             let p = mir_build_lvalue(mut_view(*b), expr, mut_view(dummy_sl));
+            if ek == HIR_EXPR_FIELD && mb_field_is_volatile_access(mut_view(*b), expr) {
+                let tmp = mb_new_temp(mut_view(*b), (TypeId { v: e_ty.v }), view(sp));
+                let tmp_pl = mir_local_place(tmp.v);
+                let dummy_op = mb_intr_copy_op(mir_local_place(0u32));
+                mb_emit_volatile_place_op(mut_view(*b), view(p), e_ty.v, false, view(tmp_pl), view(dummy_op), view(sp));
+                out_op.kind = MIR_OP_MOVE;
+                mir_copy_place(mut_view(out_op.place), view(tmp_pl));
+                return;
+            }
             mb_operand_from_place(view(*b), view(p), (TypeId {
                 v: e_ty.v
             }), mut_view(*out_op));
@@ -10646,9 +10665,9 @@ pub fn mir_build_expr(
         rv.variant_idx = v_idx;
         rv.operands = ops;
         rv.operand_count = f_count;
-        // T507 (SPEC-51): deterministic zero-initialization of alignment padding bytes in `@repr(C)` / `@repr(packed)` structs.
+        // T507/T508 (SPEC-51): deterministic zero-initialization of alignment padding bytes in `@repr(C)` / `@repr(packed)` / `@align(N)` structs.
         let zero_pad = !b.is_const_body && !is_enum_struct && (ax as usize) != 0 && (unsafe { (*ax).kind }) == TY_STRUCT &&
-            ((unsafe { (*ax).is_repr_c }) || (unsafe { (*ax).packed_align }) > 0u32) &&
+            ((unsafe { (*ax).is_repr_c }) || (unsafe { (*ax).packed_align }) > 0u32 || (unsafe { (*ax).explicit_align }) > 0u32) &&
             mb_struct_has_padding(view(*b), TypeId { v: e_ty.v }, ax as *const AxType);
         if zero_pad {
             let tmp_loc = mb_new_temp(mut_view(*b), TypeId { v: e_ty.v }, view(sp));
@@ -11946,7 +11965,7 @@ fn mb_emit_atomic_stmt(
     des_op: view<MirOperand>,
     sp: view<Span>
 ) {
-    if aop <= MIR_ATOMIC_CMPXCHG_WEAK && aop != MIR_ATOMIC_STORE {
+    if (aop <= MIR_ATOMIC_CMPXCHG_WEAK && aop != MIR_ATOMIC_STORE) || aop == MIR_VOLATILE_LOAD || aop == MIR_UNALIGNED_LOAD {
         let mut dst_ty_v: u32 = 0u32;
         if (b.body as usize) != 0 && (dst.local.v as usize) < (unsafe { (*b.body).local_count }) && dst.proj_count == 0 {
             let ldecl = unsafe { mir_local_at((*b.body).locals, dst.local.v as usize) };
@@ -11985,6 +12004,191 @@ fn mb_emit_atomic_stmt(
     mir_copy_operand(mut_view(stmt.rvalue.lhs), val_op);
     mir_copy_operand(mut_view(stmt.rvalue.rhs), des_op);
     mb_emit_stmt(mut_view(*b), view(stmt));
+}
+
+// T508 (SPEC-51 AXS-MEM-002..005, AXS-MEM-023): compact volatile/MMIO wrapper detection,
+// field projection lowering, and volatile/unaligned/barrier call lowering.
+fn mb_is_volatile_wrapper_ty(b: view<MirBuilder>, ty_v: u32) -> bool {
+    if ty_v == 0u32 || (b.thir as usize) == 0 || (b.str_in as usize) == 0 {
+        return false;
+    }
+    let ax = unsafe { type_get(view((*b.thir).interner), TypeId { v: ty_v }) };
+    if (ax as usize) == 0 || (unsafe { (*ax).kind }) != TY_STRUCT {
+        return false;
+    }
+    let nv = unsafe { (*ax).name.v };
+    if nv == 0u32 {
+        return false;
+    }
+    let sv = unsafe { interner_get(view(*b.str_in), StrId { v: nv }) };
+    if (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let p = sv.ptr;
+    unsafe {
+        if sv.len == 8 && *p == 86u8 && *(p + 1) == 111u8 && *(p + 2) == 108u8 && *(p + 3) == 97u8 &&
+           *(p + 4) == 116u8 && *(p + 5) == 105u8 && *(p + 6) == 108u8 && *(p + 7) == 101u8 {
+            return true;
+        }
+        if (sv.len == 4 || sv.len == 6) && *p == 77u8 && *(p + 1) == 109u8 && *(p + 2) == 105u8 && *(p + 3) == 111u8 {
+            if sv.len == 4 { return true; }
+            if (*(p + 4) == 82u8 || *(p + 4) == 87u8) && *(p + 5) == 79u8 { return true; }
+        }
+    }
+    false
+}
+
+fn mb_field_is_volatile_access(b: mut_view<MirBuilder>, expr: *mut HirExpr) -> bool {
+    if (expr as usize) == 0 || (unsafe { (*expr).kind }) != HIR_EXPR_FIELD {
+        return false;
+    }
+    let fty = mb_expr_ty(mut_view(*b), expr);
+    if mb_is_volatile_wrapper_ty(view(*b), fty.v) {
+        return true;
+    }
+    let base_e: *mut HirExpr = unsafe { (*expr).base };
+    if (base_e as usize) == 0 {
+        return false;
+    }
+    let mut bty_v = mb_expr_ty(mut_view(*b), base_e).v;
+    let mut depth: u32 = 0u32;
+    while bty_v != 0u32 && depth < 4u32 {
+        let bx = unsafe { type_get(view((*b.thir).interner), TypeId { v: bty_v }) };
+        if (bx as usize) == 0 { break; }
+        let bk = unsafe { (*bx).kind };
+        if bk == TY_VIEW || bk == TY_MUT_VIEW || bk == TY_PTR {
+            bty_v = unsafe { (*bx).pointee.v };
+            depth = depth + 1u32;
+        } else {
+            break;
+        }
+    }
+    mb_is_volatile_wrapper_ty(view(*b), bty_v)
+}
+
+fn mb_emit_volatile_place_op(
+    b: mut_view<MirBuilder>,
+    pl: view<MirPlace>,
+    ty_v: u32,
+    is_store: bool,
+    dest: view<MirPlace>,
+    val_op: view<MirOperand>,
+    sp: view<Span>
+) {
+    let view_ty = unsafe { intern_view_ty(mut_view((*b.thir).interner), TypeId { v: ty_v }, is_store) };
+    let ptr_loc = mb_new_temp(mut_view(*b), TypeId { v: view_ty.v }, sp);
+    let ptr_pl = MirPlace { local: MirLocalId { v: ptr_loc.v }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE };
+    let lp0 = MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE };
+    let op0 = MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE }, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } };
+    let mut ref_rv = MirRvalue {
+        kind: MIR_RVALUE_REF,
+        use_op: MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE }, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } },
+        repeat_count: 0u64,
+        repeat_count_op: 0 as *mut MirOperand,
+        borrow_kind: if is_store { MIR_BORROW_MUT } else { MIR_BORROW_SHARED },
+        place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE },
+        cast_kind: MIR_CAST_INT_TO_INT,
+        target_ty: TypeId { v: 0u32 },
+        bin_op: MIR_BINOP_ADD,
+        lhs: MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE }, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } },
+        rhs: MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE }, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } },
+        un_op: MIR_UNOP_NOT,
+        variant_idx: 0u32,
+        operands: 0 as *mut MirOperand,
+        operand_count: 0,
+    };
+    mir_copy_place(mut_view(ref_rv.place), pl);
+    mb_emit_assign(mut_view(*b), view(ptr_pl), view(ref_rv), sp);
+    let ptr_op = MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: ptr_pl, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } };
+    let aop = if is_store { MIR_VOLATILE_STORE } else { MIR_VOLATILE_LOAD };
+    mb_emit_atomic_stmt(mut_view(*b), aop, 0u8, 0u8, if is_store { view(lp0) } else { dest }, view(ptr_op), if is_store { val_op } else { view(op0) }, view(op0), sp);
+}
+
+fn mb_try_build_volatile_call(
+    b: mut_view<MirBuilder>,
+    expr: *mut HirExpr,
+    dest: mut_view<MirPlace>,
+    has_dest: bool,
+    sp: view<Span>
+) -> bool {
+    let callee_expr: *mut HirExpr = unsafe { (*expr).callee };
+    if (callee_expr as usize) == 0 || (unsafe { (*callee_expr).kind }) != HIR_EXPR_PATH {
+        return false;
+    }
+    let sym_v = unsafe { (*callee_expr).path.symbol.v };
+    if sym_v == 0u32 || (b.hir as usize) == 0 {
+        return false;
+    }
+    let fn_item = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, SymbolId { v: sym_v });
+    if (fn_item as usize) == 0 || (unsafe { (*fn_item).kind }) != HIR_ITEM_FN {
+        return false;
+    }
+    let sv = mb_item_name_sv(view(*b), fn_item);
+    let sl = sv.len;
+    if (sv.ptr as usize) == 0 || sl < 12 || sl > 19 {
+        return false;
+    }
+    let p = sv.ptr;
+    let mut aop: u8 = 0u8;
+    let mut ord: u8 = 0u8;
+    unsafe {
+        let c0 = *p;
+        if c0 == 118u8 && *(p + 1) == 111u8 && *(p + 2) == 108u8 && *(p + 8) == 95u8 {
+            let c9 = *(p + 9);
+            if sl == 13 && c9 == 108u8 && *(p + 12) == 100u8 { aop = MIR_VOLATILE_LOAD; }
+            else if sl == 14 && c9 == 115u8 && *(p + 13) == 101u8 { aop = MIR_VOLATILE_STORE; }
+            else if sl == 13 && c9 == 99u8 && *(p + 12) == 121u8 { aop = MIR_VOLATILE_COPY; }
+            else if sl == 19 && c9 == 115u8 && *(p + 18) == 121u8 { aop = MIR_VOLATILE_SET; }
+        } else if sl == 14 && c0 == 114u8 && *(p + 4) == 95u8 && *(p + 5) == 117u8 && *(p + 13) == 100u8 {
+            aop = MIR_UNALIGNED_LOAD;
+        } else if sl == 15 && c0 == 119u8 && *(p + 5) == 95u8 && *(p + 6) == 117u8 && *(p + 14) == 100u8 {
+            aop = MIR_UNALIGNED_STORE;
+        } else if sl == 14 && c0 == 109u8 && *(p + 6) == 95u8 && *(p + 7) == 98u8 && *(p + 13) == 114u8 {
+            aop = MIR_HW_FENCE; ord = MIR_HW_FENCE_MFENCE;
+        } else if sl == 12 && c0 == 114u8 && *(p + 4) == 95u8 && *(p + 5) == 98u8 && *(p + 11) == 114u8 {
+            aop = MIR_HW_FENCE; ord = MIR_HW_FENCE_LFENCE;
+        } else if sl == 13 && c0 == 119u8 && *(p + 5) == 95u8 && *(p + 6) == 98u8 && *(p + 12) == 114u8 {
+            aop = MIR_HW_FENCE; ord = MIR_HW_FENCE_SFENCE;
+        } else if sl == 14 && c0 == 99u8 && *(p + 8) == 95u8 && *(p + 9) == 102u8 && *(p + 13) == 101u8 {
+            aop = MIR_ATOMIC_COMPILER_FENCE;
+        }
+    }
+    if aop == 0u8 { return false; }
+
+    let arg0: *mut HirExpr = unsafe { (*expr).args };
+    let arg1: *mut HirExpr = if (arg0 as usize) != 0 { unsafe { (*arg0).next } } else { 0 as *mut HirExpr };
+    let arg2: *mut HirExpr = if (arg1 as usize) != 0 { unsafe { (*arg1).next } } else { 0 as *mut HirExpr };
+    let mut dst_pl = MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE };
+    let mut op0 = MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE }, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } };
+    let mut op1 = MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE }, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } };
+    let mut op2 = MirOperand { kind: MIR_OP_COPY, location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }, place: MirPlace { local: MirLocalId { v: 0u32 }, region: 0u8, view_kind: 0u8, projs: 0 as *mut MirProjection, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE }, constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } } };
+
+    if aop == MIR_ATOMIC_COMPILER_FENCE {
+        ord = if (arg0 as usize) != 0 { mb_get_ordering(view(*b), arg0 as *const HirExpr) } else { MIR_ORDER_SEQ_CST };
+    } else if aop != MIR_HW_FENCE {
+        if (arg0 as usize) == 0 { return false; }
+        mb_build_expr_as_operand(mut_view(*b), arg0, mut_view(op0));
+        if b.is_diverged { return true; }
+        if aop == MIR_VOLATILE_LOAD || aop == MIR_UNALIGNED_LOAD {
+            if has_dest {
+                mir_copy_place(mut_view(dst_pl), view(*dest));
+            } else {
+                let e_ty = mb_expr_ty(mut_view(*b), expr);
+                dst_pl.local.v = mb_new_temp(mut_view(*b), TypeId { v: e_ty.v }, sp).v;
+            }
+        } else {
+            if (arg1 as usize) == 0 { return false; }
+            mb_build_expr_as_operand(mut_view(*b), arg1, mut_view(op1));
+            if b.is_diverged { return true; }
+            if aop == MIR_VOLATILE_COPY || aop == MIR_VOLATILE_SET {
+                if (arg2 as usize) == 0 { return false; }
+                mb_build_expr_as_operand(mut_view(*b), arg2, mut_view(op2));
+                if b.is_diverged { return true; }
+            }
+        }
+    }
+    mb_emit_atomic_stmt(mut_view(*b), aop, ord, 0u8, view(dst_pl), view(op0), view(op1), view(op2), sp);
+    true
 }
 
 fn mb_build_inline_asm(
@@ -12595,6 +12799,9 @@ fn mb_build_control_or_call_expr(
                 return;
             }
             if mb_try_build_atomic_call(mut_view(*b), expr, mut_view(*dest), has_dest, view(sp)) {
+                return;
+            }
+            if mb_try_build_volatile_call(mut_view(*b), expr, mut_view(*dest), has_dest, view(sp)) {
                 return;
             }
             let c_ty = mb_expr_ty(mut_view(*b), callee_expr);
@@ -14887,7 +15094,39 @@ pub fn mir_build_stmt(b: mut_view<MirBuilder>, stmt: *mut HirStmt) {
                 is_compound_assign = true;
             }
         }
-        if is_compound_assign {
+        let is_vol_lhs = (st_l as usize) != 0 && (unsafe { (*st_l).kind }) == HIR_EXPR_FIELD && mb_field_is_volatile_access(mut_view(*b), st_l);
+        if is_vol_lhs {
+            if is_compound_assign {
+                let rhs_e: *mut HirExpr = unsafe { (*st_r).right };
+                let bin_op_k: u8 = unsafe { (*st_r).op };
+                let mut rhs_op = mb_zero_operand(MIR_OP_COPY);
+                mb_build_expr_as_operand(mut_view(*b), rhs_e, mut_view(rhs_op));
+                let rhs_ty = mb_expr_ty(mut_view(*b), rhs_e);
+                let mut dummy_sl = false;
+                let lhs_pl = mir_build_lvalue(mut_view(*b), st_l, mut_view(dummy_sl));
+                if !b.is_diverged {
+                    let old_loc = mb_new_temp(mut_view(*b), TypeId { v: lhs_ty.v }, view(sp));
+                    let old_pl = mir_local_place(old_loc.v);
+                    mb_emit_volatile_place_op(mut_view(*b), view(lhs_pl), lhs_ty.v, false, view(old_pl), view(rhs_op), view(sp));
+                    let old_op = mb_intr_copy_op(old_pl);
+                    let new_loc = mb_new_temp(mut_view(*b), TypeId { v: lhs_ty.v }, view(sp));
+                    let mut new_pl = mir_local_place(new_loc.v);
+                    mb_finish_binary_operands(mut_view(*b), st_r, bin_op_k, view(old_op), TypeId { v: lhs_ty.v }, view(rhs_op), TypeId { v: rhs_ty.v }, mut_view(new_pl), view(sp));
+                    let new_op = mb_intr_copy_op(new_pl);
+                    mb_emit_volatile_place_op(mut_view(*b), view(lhs_pl), lhs_ty.v, true, view(lhs_pl), view(new_op), view(sp));
+                }
+            } else {
+                let mut rhs_op = mb_zero_operand(MIR_OP_COPY);
+                mb_build_expr_as_operand(mut_view(*b), st_r, mut_view(rhs_op));
+                if !b.is_diverged {
+                    let mut dummy_sl = false;
+                    let lhs_pl = mir_build_lvalue(mut_view(*b), st_l, mut_view(dummy_sl));
+                    if !b.is_diverged {
+                        mb_emit_volatile_place_op(mut_view(*b), view(lhs_pl), lhs_ty.v, true, view(lhs_pl), view(rhs_op), view(sp));
+                    }
+                }
+            }
+        } else if is_compound_assign {
             // SPEC-03 AXS-SEM-044: (1) evaluate rhs, (2) evaluate place once left to right with
             // bounds checks, (3) read place and compute `old op rhs`, (4) store into place.
             let rhs_e: *mut HirExpr = unsafe { (*st_r).right };

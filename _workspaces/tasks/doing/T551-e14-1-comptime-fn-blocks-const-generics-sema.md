@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T550]
 priority: 171
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/syntax, compiler/hir, compiler/types, tests/ui/comptime]
-locks: [compiler/lex, compiler/resolve, compiler/own, compiler/diag/code.ax]
+locks: [compiler/lex, compiler/resolve, compiler/own, compiler/diag/code.ax, tests/selfhost/parse/qa_parse_qa_edge.ax.in]
 spec: [spec/SPEC-60-comptime-2-0.md, 0102, 0140, tasks/0340, tasks/0346, tasks/0509]
 covers: [REQ-CTM-008, REQ-CTM-009, REQ-CTM-010, REQ-CTM-011, REQ-CTM-044, REQ-CTM-046, REQ-CTM-047, REQ-CORE-698, REQ-CORE-699, REQ-CORE-700, REQ-CORE-701, REQ-CORE-702, REQ-CORE-703, REQ-CORE-704, REQ-CORE-705, REQ-CORE-706, REQ-CORE-707, REQ-CORE-708, REQ-CORE-709, REQ-CORE-710, REQ-CORE-711, REQ-CORE-712, REQ-CORE-2150, REQ-CORE-2151, REQ-CORE-2152, REQ-CORE-2153, REQ-CORE-2154, REQ-CORE-2155, REQ-CORE-2156, REQ-CORE-2157, REQ-CORE-2158, REQ-CORE-2159, REQ-CORE-2160, REQ-CORE-2161, REQ-CORE-2162, REQ-CORE-2163, REQ-CORE-2164, REQ-CORE-2165, REQ-CORE-2166, REQ-CORE-2167, REQ-CORE-2168, REQ-CORE-2169]
+started: 2026-12-07 04:33:25
+agent: t551-impl
 ---
 # T551 — E14.1 — Comptime functions, blocks, const generics & comptime capability checking
 
@@ -41,3 +43,4 @@ Implement surface parsing, HIR lowering, and semantic/capability verification fo
 
 ## Log
 - 2026-11-03 02:20:00 created by T214 (P14 phase planning)
+- 2026-12-07 04:33:25 started (attempt 1) t551-impl
