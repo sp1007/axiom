@@ -374,16 +374,29 @@ bool ax_pe_link(const char *const *input_paths, size_t input_count, const char *
         // Relocations
         for (uint16_t s = 0; s < hdr.NumberOfSections; s++) {
             if (shdrs[s].NumberOfRelocations == 0) continue;
-            IMAGE_RELOCATION *rels = ax_xmalloc(shdrs[s].NumberOfRelocations * sizeof(IMAGE_RELOCATION));
+            uint32_t num_rels = shdrs[s].NumberOfRelocations;
             long pos = ftell(f);
             fseek(f, shdrs[s].PointerToRelocations, SEEK_SET);
-            fread(rels, sizeof(IMAGE_RELOCATION), shdrs[s].NumberOfRelocations, f);
+            if ((shdrs[s].Characteristics & IMAGE_SCN_LNK_NRELOC_OVFL) && shdrs[s].NumberOfRelocations == 0xFFFF) {
+                IMAGE_RELOCATION ovfl;
+                if (fread(&ovfl, sizeof(IMAGE_RELOCATION), 1, f) != 1 || ovfl.VirtualAddress == 0) {
+                    fseek(f, pos, SEEK_SET);
+                    continue;
+                }
+                num_rels = ovfl.VirtualAddress - 1;
+            }
+            if (num_rels == 0) {
+                fseek(f, pos, SEEK_SET);
+                continue;
+            }
+            IMAGE_RELOCATION *rels = ax_xmalloc((size_t)num_rels * sizeof(IMAGE_RELOCATION));
+            fread(rels, sizeof(IMAGE_RELOCATION), num_rels, f);
             fseek(f, pos, SEEK_SET);
             
             MergedSection *msec = obj_merged_secs[s + 1];
             uint32_t msec_base = obj_sec_offsets[s + 1];
             
-            for (uint16_t r = 0; r < shdrs[s].NumberOfRelocations; r++) {
+            for (uint32_t r = 0; r < num_rels; r++) {
                 uint32_t off = msec_base + rels[r].VirtualAddress;
                 int64_t addend = 0;
                 if (rels[r].Type == IMAGE_REL_AMD64_ADDR64) {

@@ -55,6 +55,7 @@ typedef struct {
 #define IMAGE_SCN_MEM_EXECUTE 0x20000000
 #define IMAGE_SCN_MEM_READ 0x40000000
 #define IMAGE_SCN_MEM_WRITE 0x80000000
+#define IMAGE_SCN_LNK_NRELOC_OVFL 0x01000000
 
 #define IMAGE_SYM_CLASS_EXTERNAL 2
 #define IMAGE_SYM_CLASS_STATIC 3
@@ -101,7 +102,8 @@ bool ax_coff_write(ax_objmodel_t *obj, const char *path) {
         }
         if (sec->relocs_len > 0) {
             section_reloc_offsets[i] = current_offset;
-            current_offset += sec->relocs_len * 10;
+            size_t reloc_entries = sec->relocs_len >= 0xFFFF ? (sec->relocs_len + 1) : sec->relocs_len;
+            current_offset += (uint32_t)(reloc_entries * 10);
         }
     }
 
@@ -163,7 +165,8 @@ bool ax_coff_write(ax_objmodel_t *obj, const char *path) {
         }
         shdr.PointerToRawData = section_data_offsets[i];
         shdr.PointerToRelocations = section_reloc_offsets[i];
-        shdr.NumberOfRelocations = sec->relocs_len;
+        bool reloc_ovfl = sec->relocs_len >= 0xFFFF;
+        shdr.NumberOfRelocations = reloc_ovfl ? 0xFFFF : (uint16_t)sec->relocs_len;
         
         uint32_t chars = get_align_flag(sec->align);
         if (sec->kind == AX_SEC_CODE) chars |= IMAGE_SCN_CNT_CODE;
@@ -173,6 +176,7 @@ bool ax_coff_write(ax_objmodel_t *obj, const char *path) {
         if (sec->flags & AX_SEC_FLAG_EXEC) chars |= IMAGE_SCN_MEM_EXECUTE;
         if (sec->flags & AX_SEC_FLAG_READ) chars |= IMAGE_SCN_MEM_READ;
         if (sec->flags & AX_SEC_FLAG_WRITE) chars |= IMAGE_SCN_MEM_WRITE;
+        if (reloc_ovfl) chars |= IMAGE_SCN_LNK_NRELOC_OVFL;
         
         shdr.Characteristics = chars;
         
@@ -215,6 +219,15 @@ bool ax_coff_write(ax_objmodel_t *obj, const char *path) {
         }
         
         if (sec->relocs_len > 0) {
+            if (sec->relocs_len >= 0xFFFF) {
+                IMAGE_RELOCATION ovfl = {0};
+                ovfl.VirtualAddress = (uint32_t)(sec->relocs_len + 1);
+                ovfl.SymbolTableIndex = 0;
+                ovfl.Type = 0;
+                fwrite(&ovfl.VirtualAddress, 4, 1, f);
+                fwrite(&ovfl.SymbolTableIndex, 4, 1, f);
+                fwrite(&ovfl.Type, 2, 1, f);
+            }
             for (size_t r = 0; r < sec->relocs_len; r++) {
                 ax_reloc_t *rel = &sec->relocs[r];
                 IMAGE_RELOCATION coff_rel = {0};
