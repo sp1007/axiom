@@ -8,11 +8,12 @@ model: sonnet
 gate_model: sonnet
 depends: [T508]
 priority: 158
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/mem, tests/std/mem_volatile_mmio]
 spec: [spec/SPEC-51-raw-memory-volatile-mmio-layout.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0067, 0072, tasks/0328]
 covers: [REQ-FFI-031, REQ-RES-137, REQ-RES-160, REQ-RES-161]
+started: 2026-12-07 09:44:30
 ---
 # T509 — E13.2 — std.mem.volatile, Mmio<T>/MmioRO<T>/MmioWO<T>, MaybeUninit<T>, bitfields & layout API
 
@@ -39,3 +40,4 @@ Implement the standard library raw memory, volatile, MMIO register (`Volatile<T>
 
 ## Log
 - 2026-11-03 02:01:00 created by T213 (P13 phase planning)
+- 2026-12-07 09:44:30 started (attempt 1) 
