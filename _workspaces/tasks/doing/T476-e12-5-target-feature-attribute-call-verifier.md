@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T475, T464]
 priority: 166
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/hir, compiler/types, compiler/verify, compiler/driver, tests/ui/simd/target_feature]
 locks: [compiler/diag/code.ax]
 spec: [spec/SPEC-44-cpu-features-multiversioning.md, spec/SPEC-04-core-extensibility.md, 0095, tasks/0344, tasks/0453]
 covers: [REQ-SIMD-051, REQ-SIMD-079, REQ-SIMD-243, REQ-SIMD-256]
+started: 2026-12-07 23:18:51
+agent: T476-impl
 ---
 # T476 — E12.5 — TargetDesc feature hierarchy, @target_feature attribute checking & call-site legality verifier
 
@@ -41,3 +43,6 @@ Implement the x86-64 `TargetDesc` feature implication DAG, `--target-feature` CL
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-07 23:00:21 started (attempt 1) 
+- 2026-12-07 23:17:26 requeue: restart (not charged: attempt refunded)
+- 2026-12-07 23:18:51 started (attempt 1) T476-impl

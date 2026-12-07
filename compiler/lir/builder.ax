@@ -4606,6 +4606,67 @@ fn lb_place_addr_at(b: mut_view<LirBuilder>, ops: *mut MirOperand, idx: usize) -
     unsafe { lower_place_addr(mut_view(*b), view((*op).place), 0 as *mut u32) }
 }
 
+fn lb_emit_simd_assert(b: mut_view<LirBuilder>, cond_ok: u32, msg: Str) {
+    let next_bb = add_lir_bb(mut_view(*b));
+    let bb_ptr = finish_bb_insts(mut_view(*b), b.cur_bb);
+    let msv = lb_str_view(msg);
+    unsafe {
+        lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_ASSERT);
+        (*bb_ptr).term.cond.v = cond_ok;
+        (*bb_ptr).term.assert_target.v = next_bb as u32;
+        (*bb_ptr).term.msg_ptr = msv.ptr;
+        (*bb_ptr).term.msg_len = msv.len;
+    }
+    b.cur_bb = next_bb;
+    b.cur_inst_count = 0;
+}
+
+fn lb_emit_vec_load_mask_slice(
+    b: mut_view<LirBuilder>,
+    mask_addr: u32,
+    mask_ty_v: u32,
+    lane_offset: u32,
+    lanes: u32
+) -> u32 {
+    let addr = lb_chunk_addr(mut_view(*b), mask_addr, lane_offset);
+    let dst = make_vec_vreg(mut_view(*b), mask_ty_v, LIR_TYPE_V128, LIR_REG_CLASS_MASK, LIR_ELEM_BOOL, lanes as u8);
+    let inst = push_new_inst(mut_view(*b), LIR_INST_VLOAD);
+    unsafe {
+        (*inst).dest.v = dst;
+        (*inst).ptr.v = addr;
+        (*inst).ty.v = mask_ty_v;
+        (*inst).bit_width = 128u32;
+        (*inst).vec_elem_kind = LIR_ELEM_BOOL;
+        (*inst).vec_lanes = lanes as u8;
+        (*inst).mem_align = lanes;
+        (*inst).mem_flags = LIR_MEM_FLAG_NONE;
+    }
+    dst
+}
+
+fn lb_emit_vec_store_mask_slice(
+    b: mut_view<LirBuilder>,
+    mask_addr: u32,
+    mask_ty_v: u32,
+    lane_offset: u32,
+    lanes: u32,
+    val_v: u32
+) {
+    let addr = lb_chunk_addr(mut_view(*b), mask_addr, lane_offset);
+    let inst = push_new_inst(mut_view(*b), LIR_INST_VSTORE);
+    unsafe {
+        (*inst).dest.v = LIR_VREG_NONE;
+        (*inst).ptr.v = addr;
+        (*inst).val.v = val_v;
+        (*inst).ty.v = mask_ty_v;
+        (*inst).bit_width = 128u32;
+        (*inst).vec_elem_kind = LIR_ELEM_BOOL;
+        (*inst).vec_lanes = lanes as u8;
+        (*inst).mem_align = lanes;
+        (*inst).mem_flags = LIR_MEM_FLAG_NONE;
+    }
+}
+
 fn lb_scalarize_int_vec_binop(
     b: mut_view<LirBuilder>,
     vop: u8,
@@ -4615,6 +4676,8 @@ fn lb_scalarize_int_vec_binop(
     lay: view<LirVecLayout>
 ) {
     let bool_ty = unsafe { (*b.interner).t_bool.v };
+    let u64_ty = unsafe { (*b.interner).t_u64.v };
+    let i64_ty = unsafe { (*b.interner).t_i64.v };
     let ety = lay.elem_ty_v;
     let ebytes = lay.elem_bytes;
     let ebits = ebytes * 8u32;
@@ -4629,7 +4692,13 @@ fn lb_scalarize_int_vec_binop(
         let lv = emit_load(mut_view(*b), la, ety);
         let rv = emit_load(mut_view(*b), ra, ety);
 
-        // Emit checked overflow detection for checked integer vector ops & div/rem (SPEC-43 AXS-SBE-013)
+        // Emit checked overflow detection & panic trap for checked integer vector ops & div/rem (SPEC-43 AXS-SBE-013)
+        if vop == SIMD_VOP_DIV || vop == SIMD_VOP_REM {
+            let zero_c = emit_const(mut_view(*b), 0u64, ety);
+            let nz_v = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_NE, nz_v, rv, zero_c);
+            lb_emit_simd_assert(mut_view(*b), nz_v, "division by zero");
+        }
         if vop == SIMD_VOP_ADD || vop == SIMD_VOP_SUB || vop == SIMD_VOP_MUL ||
            vop == SIMD_VOP_DIV || vop == SIMD_VOP_REM {
             let mut ovf_k: u8 = LIR_INST_SADD_OVERFLOW;
@@ -4652,6 +4721,58 @@ fn lb_scalarize_int_vec_binop(
                 (*oinst).rhs.v = rv;
                 (*oinst).bit_width = ebits;
             }
+            let one_b = emit_const(mut_view(*b), 1u64, bool_ty);
+            let ok_v = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_BIT_XOR, ok_v, ovf_v, one_b);
+            lb_emit_simd_assert(mut_view(*b), ok_v, "arithmetic overflow");
+        }
+
+        if vop == SIMD_VOP_SAT_MUL {
+            // Saturating multiply per lane: wrap = lv * rv, ovf = smul/umul_overflow(lv, rv), clamp on overflow.
+            let wrap_v = make_vreg(mut_view(*b), ety);
+            emit_bin_inst(mut_view(*b), LIR_INST_MUL, wrap_v, lv, rv);
+            let ovf_k: u8 = if is_signed { LIR_INST_SMUL_OVERFLOW } else { LIR_INST_UMUL_OVERFLOW };
+            let ovf_v = make_vreg(mut_view(*b), bool_ty);
+            let oinst = push_new_inst(mut_view(*b), ovf_k);
+            unsafe {
+                (*oinst).dest.v = ovf_v;
+                (*oinst).lhs.v = lv;
+                (*oinst).rhs.v = rv;
+                (*oinst).bit_width = ebits;
+            }
+            let mut sat_v: u32 = 0u32;
+            if !is_signed {
+                let umax: u64 = if ebits == 8u32 { 0xFFu64 }
+                    else if ebits == 16u32 { 0xFFFFu64 }
+                    else if ebits == 32u32 { 0xFFFFFFFFu64 }
+                    else { 0xFFFFFFFFFFFFFFFFu64 };
+                sat_v = emit_const(mut_view(*b), umax, ety);
+            } else {
+                let smax: u64 = if ebits == 8u32 { 0x7Fu64 }
+                    else if ebits == 16u32 { 0x7FFFu64 }
+                    else if ebits == 32u32 { 0x7FFFFFFFu64 }
+                    else { 0x7FFFFFFFFFFFFFFFu64 };
+                let xor_s = make_vreg(mut_view(*b), i64_ty);
+                emit_bin_inst(mut_view(*b), LIR_INST_BIT_XOR, xor_s, lv, rv);
+                let c63 = emit_const(mut_view(*b), 63u64, u64_ty);
+                let sign_m = make_vreg(mut_view(*b), i64_ty);
+                emit_bin_inst(mut_view(*b), LIR_INST_SAR, sign_m, xor_s, c63);
+                let smax_v = emit_const(mut_view(*b), smax, i64_ty);
+                sat_v = make_vreg(mut_view(*b), ety);
+                emit_bin_inst(mut_view(*b), LIR_INST_BIT_XOR, sat_v, smax_v, sign_m);
+            }
+            let zero64 = emit_const(mut_view(*b), 0u64, u64_ty);
+            let mask_ovf = make_vreg(mut_view(*b), u64_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_SUB, mask_ovf, zero64, ovf_v);
+            let diff_v = make_vreg(mut_view(*b), u64_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_BIT_XOR, diff_v, sat_v, wrap_v);
+            let masked_v = make_vreg(mut_view(*b), u64_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_BIT_AND, masked_v, diff_v, mask_ovf);
+            let res_v = make_vreg(mut_view(*b), ety);
+            emit_bin_inst(mut_view(*b), LIR_INST_BIT_XOR, res_v, wrap_v, masked_v);
+            emit_store(mut_view(*b), da, res_v);
+            lane = lane + 1u32;
+            continue;
         }
 
         let mut op_k: u8 = LIR_INST_ADD;
@@ -4659,7 +4780,7 @@ fn lb_scalarize_int_vec_binop(
             op_k = LIR_INST_ADD;
         } else if vop == SIMD_VOP_SUB {
             op_k = LIR_INST_SUB;
-        } else if vop == SIMD_VOP_MUL || vop == SIMD_VOP_SAT_MUL {
+        } else if vop == SIMD_VOP_MUL {
             op_k = LIR_INST_MUL;
         } else if vop == SIMD_VOP_DIV {
             op_k = if is_signed { LIR_INST_DIV } else { LIR_INST_UDIV };
@@ -4669,6 +4790,156 @@ fn lb_scalarize_int_vec_binop(
         let res_v = make_vreg(mut_view(*b), ety);
         emit_bin_inst(mut_view(*b), op_k, res_v, lv, rv);
         emit_store(mut_view(*b), da, res_v);
+        lane = lane + 1u32;
+    }
+}
+
+fn lb_scalarize_float_vec_rem(
+    b: mut_view<LirBuilder>,
+    dst_addr: u32,
+    lhs_addr: u32,
+    rhs_addr: u32,
+    lay: view<LirVecLayout>
+) {
+    let ety = lay.elem_ty_v;
+    let ebytes = lay.elem_bytes;
+    let mut lane: u32 = 0u32;
+    while lane < lay.total_lanes {
+        let off = lane * ebytes;
+        let la = lb_chunk_addr(mut_view(*b), lhs_addr, off);
+        let ra = lb_chunk_addr(mut_view(*b), rhs_addr, off);
+        let da = lb_chunk_addr(mut_view(*b), dst_addr, off);
+        let lv = emit_load(mut_view(*b), la, ety);
+        let rv = emit_load(mut_view(*b), ra, ety);
+        let res_v = make_vreg(mut_view(*b), ety);
+        let inst = push_new_inst(mut_view(*b), LIR_INST_FREM);
+        unsafe {
+            (*inst).dest.v = res_v;
+            (*inst).lhs.v = lv;
+            (*inst).rhs.v = rv;
+            (*inst).bit_width = ebytes * 8u32;
+        }
+        emit_store(mut_view(*b), da, res_v);
+        lane = lane + 1u32;
+    }
+}
+
+fn lb_check_vec_shift_bounds(
+    b: mut_view<LirBuilder>,
+    rhs_addr: u32,
+    lay: view<LirVecLayout>
+) {
+    let bool_ty = unsafe { (*b.interner).t_bool.v };
+    let ety = lay.elem_ty_v;
+    let ebytes = lay.elem_bytes;
+    let ebits = ebytes * 8u32;
+    let lim = emit_const(mut_view(*b), ebits as u64, ety);
+    let mut lane: u32 = 0u32;
+    while lane < lay.total_lanes {
+        let ra = lb_chunk_addr(mut_view(*b), rhs_addr, lane * ebytes);
+        let rv = emit_load(mut_view(*b), ra, ety);
+        let ok_v = make_vreg(mut_view(*b), bool_ty);
+        emit_bin_inst(mut_view(*b), LIR_INST_ICMP_ULT, ok_v, rv, lim);
+        lb_emit_simd_assert(mut_view(*b), ok_v, "shift amount out of range");
+        lane = lane + 1u32;
+    }
+}
+
+fn lb_check_vec_int_neg_abs_bounds(
+    b: mut_view<LirBuilder>,
+    src_addr: u32,
+    lay: view<LirVecLayout>,
+    is_neg: bool
+) {
+    let bool_ty = unsafe { (*b.interner).t_bool.v };
+    let ety = lay.elem_ty_v;
+    let ebytes = lay.elem_bytes;
+    let ebits = ebytes * 8u32;
+    let bad_val: u64 = if lay.is_signed {
+        if ebits == 8u32 { 0xFFFFFFFFFFFFFF80u64 }
+        else if ebits == 16u32 { 0xFFFFFFFFFFFF8000u64 }
+        else if ebits == 32u32 { 0xFFFFFFFF80000000u64 }
+        else { 0x8000000000000000u64 }
+    } else {
+        0u64
+    };
+    if !lay.is_signed && !is_neg {
+        return;
+    }
+    let bad_c = emit_const(mut_view(*b), bad_val, ety);
+    let mut lane: u32 = 0u32;
+    while lane < lay.total_lanes {
+        let sa = lb_chunk_addr(mut_view(*b), src_addr, lane * ebytes);
+        let sv = emit_load(mut_view(*b), sa, ety);
+        let ok_v = make_vreg(mut_view(*b), bool_ty);
+        if lay.is_signed {
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_NE, ok_v, sv, bad_c);
+        } else {
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_EQ, ok_v, sv, bad_c);
+        }
+        lb_emit_simd_assert(mut_view(*b), ok_v, "arithmetic overflow");
+        lane = lane + 1u32;
+    }
+}
+
+fn lb_scalarize_vec_cast(
+    b: mut_view<LirBuilder>,
+    dst_addr: u32,
+    src_addr: u32,
+    src_lay: view<LirVecLayout>,
+    dst_lay: view<LirVecLayout>
+) {
+    let mut lane: u32 = 0u32;
+    while lane < dst_lay.total_lanes {
+        let sa = lb_chunk_addr(mut_view(*b), src_addr, lane * src_lay.elem_bytes);
+        let da = lb_chunk_addr(mut_view(*b), dst_addr, lane * dst_lay.elem_bytes);
+        let sv = emit_load(mut_view(*b), sa, src_lay.elem_ty_v);
+        if src_lay.is_float && dst_lay.is_float {
+            if src_lay.elem_bytes == dst_lay.elem_bytes {
+                emit_store(mut_view(*b), da, sv);
+            } else {
+                let dv = make_vreg(mut_view(*b), dst_lay.elem_ty_v);
+                let fk: u8 = if (dst_lay.elem_bytes) > (src_lay.elem_bytes) { LIR_INST_FPEXT } else { LIR_INST_FPTRUNC };
+                let inst = push_new_inst(mut_view(*b), fk);
+                unsafe {
+                    (*inst).dest.v = dv;
+                    (*inst).operand.v = sv;
+                    (*inst).ty.v = dst_lay.elem_ty_v;
+                    (*inst).bit_width = dst_lay.elem_bytes * 8u32;
+                }
+                emit_store(mut_view(*b), da, dv);
+            }
+        } else if src_lay.is_float && !dst_lay.is_float {
+            let dv = make_vreg(mut_view(*b), dst_lay.elem_ty_v);
+            let fk: u8 = if dst_lay.is_signed { LIR_INST_FPTOSI } else { LIR_INST_FPTOUI };
+            let inst = push_new_inst(mut_view(*b), fk);
+            unsafe {
+                (*inst).dest.v = dv;
+                (*inst).operand.v = sv;
+                (*inst).ty.v = dst_lay.elem_ty_v;
+                (*inst).bit_width = dst_lay.elem_bytes * 8u32;
+            }
+            emit_store(mut_view(*b), da, dv);
+        } else if !src_lay.is_float && dst_lay.is_float {
+            let dv = make_vreg(mut_view(*b), dst_lay.elem_ty_v);
+            let fk: u8 = if src_lay.is_signed { LIR_INST_SITOFP } else { LIR_INST_UITOFP };
+            let inst = push_new_inst(mut_view(*b), fk);
+            unsafe {
+                (*inst).dest.v = dv;
+                (*inst).operand.v = sv;
+                (*inst).ty.v = dst_lay.elem_ty_v;
+                (*inst).bit_width = src_lay.elem_bytes * 8u32;
+            }
+            emit_store(mut_view(*b), da, dv);
+        } else {
+            // Integer-to-integer: emit_load already sign/zero-extended sv to 64 bits; storing into dst_lay.elem_ty_v truncates.
+            let vp = unsafe { lir_vreg_at(b.vregs, sv as usize) };
+            let dv = make_vreg(mut_view(*b), dst_lay.elem_ty_v);
+            let zero = emit_const(mut_view(*b), 0u64, dst_lay.elem_ty_v);
+            emit_bin_inst(mut_view(*b), LIR_INST_BIT_OR, dv, sv, zero);
+            let _ = vp;
+            emit_store(mut_view(*b), da, dv);
+        }
         lane = lane + 1u32;
     }
 }
@@ -4712,10 +4983,53 @@ fn lb_rop_to_fold_inst(rop: u8) -> u8 {
     if rop == SIMD_ROP_MUL { return LIR_INST_VMUL; }
     if rop == SIMD_ROP_MIN { return LIR_INST_VMIN; }
     if rop == SIMD_ROP_MAX { return LIR_INST_VMAX; }
-    if rop == SIMD_ROP_AND { return LIR_INST_VAND; }
-    if rop == SIMD_ROP_OR { return LIR_INST_VOR; }
+    if rop == SIMD_ROP_AND || rop == SIMD_ROP_MASK_ALL { return LIR_INST_VAND; }
+    if rop == SIMD_ROP_OR || rop == SIMD_ROP_MASK_ANY || rop == SIMD_ROP_MASK_NONE { return LIR_INST_VOR; }
     if rop == SIMD_ROP_XOR { return LIR_INST_VXOR; }
     LIR_INST_VADD
+}
+
+fn lb_check_masked_mem_bounds(
+    b: mut_view<LirBuilder>,
+    slice_len: u32,
+    off_or_idx_addr: u32,
+    mask_addr: u32,
+    total_lanes: u32,
+    is_gather_scatter: bool
+) {
+    let bool_ty = unsafe { (*b.interner).t_bool.v };
+    let usize_ty = unsafe { (*b.interner).t_usize.v };
+    let mut lane: u32 = 0u32;
+    while lane < total_lanes {
+        let ma = lb_chunk_addr(mut_view(*b), mask_addr, lane);
+        let mv = emit_load(mut_view(*b), ma, bool_ty);
+        let chk_bb = add_lir_bb(mut_view(*b));
+        let next_bb = add_lir_bb(mut_view(*b));
+        finish_switch1_bb(mut_view(*b), b.cur_bb, mv, 1u64, chk_bb as u32, next_bb as u32);
+        b.cur_bb = chk_bb;
+        b.cur_inst_count = 0;
+        if is_gather_scatter {
+            let ia = lb_chunk_addr(mut_view(*b), off_or_idx_addr, lane * 8u32);
+            let iv = emit_load(mut_view(*b), ia, usize_ty);
+            let ok = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_ULT, ok, iv, slice_len);
+            lb_emit_simd_assert(mut_view(*b), ok, "index out of bounds");
+        } else {
+            let ok1 = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_ULE, ok1, off_or_idx_addr, slice_len);
+            lb_emit_simd_assert(mut_view(*b), ok1, "index out of bounds");
+            let rem = make_vreg(mut_view(*b), usize_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_SUB, rem, slice_len, off_or_idx_addr);
+            let lc = emit_const(mut_view(*b), lane as u64, usize_ty);
+            let ok2 = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_UGT, ok2, rem, lc);
+            lb_emit_simd_assert(mut_view(*b), ok2, "index out of bounds");
+        }
+        finish_jmp_bb(mut_view(*b), b.cur_bb, next_bb as u32);
+        b.cur_bb = next_bb;
+        b.cur_inst_count = 0;
+        lane = lane + 1u32;
+    }
 }
 
 fn lower_simd_vector_op(
@@ -4730,28 +5044,39 @@ fn lower_simd_vector_op(
 
     // Side-effecting masked store / scatter (dest is unit)
     if vop == SIMD_VOP_STORE_MASKED && op_cnt >= 4 {
+        let usize_ty = unsafe { (*b.interner).t_usize.v };
         let mut vec_ty_v: u32 = 0u32;
         let vec_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 0, mut_view(vec_ty_v));
         let lay = lb_legalize_vec_type(view(*b), vec_ty_v);
         let slice_addr = lb_place_addr_at(mut_view(*b), ops, 1);
-        let base_ptr = emit_load(mut_view(*b), slice_addr, unsafe { (*b.interner).t_usize.v });
+        let base_ptr = emit_load(mut_view(*b), slice_addr, usize_ty);
+        let len_ptr = lb_chunk_addr(mut_view(*b), slice_addr, 8u32);
+        let slice_len = emit_load(mut_view(*b), len_ptr, usize_ty);
         let off_v = lb_lower_op_at(mut_view(*b), ops, 2);
         let mut mask_ty_v: u32 = 0u32;
         let mask_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 3, mut_view(mask_ty_v));
-        let mlay = lb_legalize_vec_type(view(*b), mask_ty_v);
+        lb_check_masked_mem_bounds(mut_view(*b), slice_len, off_v, mask_addr, lay.total_lanes, false);
         let flags: u8 = if lay.chunk_bytes >= 16u32 { LIR_MEM_FLAG_ALIGNED } else { LIR_MEM_FLAG_NONE };
         let mut k: u32 = 0u32;
         while k < lay.chunk_count {
             let v = lb_emit_vec_load_chunk(mut_view(*b), vec_addr, vec_ty_v, view(lay), k, flags);
-            let m = lb_emit_vec_load_chunk(mut_view(*b), mask_addr, mask_ty_v, view(mlay), if k < mlay.chunk_count { k } else { 0u32 }, LIR_MEM_FLAG_NONE);
-            let ptr_k = lb_chunk_addr(mut_view(*b), base_ptr, k * lay.chunk_bytes);
+            let m = lb_emit_vec_load_mask_slice(mut_view(*b), mask_addr, mask_ty_v, k * lay.chunk_lanes, lay.chunk_lanes);
+            let off_k = if k == 0u32 {
+                off_v
+            } else {
+                let kc = emit_const(mut_view(*b), (k * lay.chunk_lanes) as u64, usize_ty);
+                let ok = make_vreg(mut_view(*b), usize_ty);
+                emit_bin_inst(mut_view(*b), LIR_INST_ADD, ok, off_v, kc);
+                ok
+            };
             let inst = push_new_inst(mut_view(*b), LIR_INST_VSTORE_MASKED);
             unsafe {
                 (*inst).dest.v = LIR_VREG_NONE;
-                (*inst).ptr.v = ptr_k;
+                (*inst).ptr.v = base_ptr;
                 (*inst).val.v = v;
-                (*inst).lhs.v = off_v;
+                (*inst).lhs.v = off_k;
                 (*inst).third.v = m;
+                (*inst).fourth.v = slice_len;
                 (*inst).ty.v = vec_ty_v;
                 (*inst).bit_width = lay.chunk_bits;
                 (*inst).vec_elem_kind = lay.elem_kind;
@@ -4763,30 +5088,36 @@ fn lower_simd_vector_op(
     }
 
     if vop == SIMD_VOP_SCATTER && op_cnt >= 4 {
+        let usize_ty = unsafe { (*b.interner).t_usize.v };
         let mut vec_ty_v: u32 = 0u32;
         let vec_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 0, mut_view(vec_ty_v));
         let lay = lb_legalize_vec_type(view(*b), vec_ty_v);
         let slice_addr = lb_place_addr_at(mut_view(*b), ops, 1);
-        let base_ptr = emit_load(mut_view(*b), slice_addr, unsafe { (*b.interner).t_usize.v });
+        let base_ptr = emit_load(mut_view(*b), slice_addr, usize_ty);
+        let len_ptr = lb_chunk_addr(mut_view(*b), slice_addr, 8u32);
+        let slice_len = emit_load(mut_view(*b), len_ptr, usize_ty);
         let mut idx_ty_v: u32 = 0u32;
         let idx_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 2, mut_view(idx_ty_v));
         let ilay = lb_legalize_vec_type(view(*b), idx_ty_v);
         let mut mask_ty_v: u32 = 0u32;
         let mask_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 3, mut_view(mask_ty_v));
-        let mlay = lb_legalize_vec_type(view(*b), mask_ty_v);
+        lb_check_masked_mem_bounds(mut_view(*b), slice_len, idx_addr, mask_addr, lay.total_lanes, true);
         let flags: u8 = if lay.chunk_bytes >= 16u32 { LIR_MEM_FLAG_ALIGNED } else { LIR_MEM_FLAG_NONE };
         let mut k: u32 = 0u32;
         while k < lay.chunk_count {
             let v = lb_emit_vec_load_chunk(mut_view(*b), vec_addr, vec_ty_v, view(lay), k, flags);
             let idx_v = lb_emit_vec_load_chunk(mut_view(*b), idx_addr, idx_ty_v, view(ilay), if k < ilay.chunk_count { k } else { 0u32 }, LIR_MEM_FLAG_NONE);
-            let m = lb_emit_vec_load_chunk(mut_view(*b), mask_addr, mask_ty_v, view(mlay), if k < mlay.chunk_count { k } else { 0u32 }, LIR_MEM_FLAG_NONE);
+            let idx_addr_k = lb_chunk_addr(mut_view(*b), idx_addr, k * lay.chunk_lanes * 8u32);
+            let m = lb_emit_vec_load_mask_slice(mut_view(*b), mask_addr, mask_ty_v, k * lay.chunk_lanes, lay.chunk_lanes);
             let inst = push_new_inst(mut_view(*b), LIR_INST_VSCATTER);
             unsafe {
                 (*inst).dest.v = LIR_VREG_NONE;
                 (*inst).ptr.v = base_ptr;
                 (*inst).lhs.v = idx_v;
                 (*inst).val.v = v;
+                (*inst).offset.v = idx_addr_k;
                 (*inst).third.v = m;
+                (*inst).fourth.v = slice_len;
                 (*inst).ty.v = vec_ty_v;
                 (*inst).bit_width = lay.chunk_bits;
                 (*inst).vec_elem_kind = lay.elem_kind;
@@ -4802,26 +5133,38 @@ fn lower_simd_vector_op(
 
     // Masked load / gather
     if vop == SIMD_VOP_LOAD_MASKED && op_cnt >= 4 {
+        let usize_ty = unsafe { (*b.interner).t_usize.v };
         let slice_addr = lb_place_addr_at(mut_view(*b), ops, 0);
-        let base_ptr = emit_load(mut_view(*b), slice_addr, unsafe { (*b.interner).t_usize.v });
-        let _off_v = lb_lower_op_at(mut_view(*b), ops, 1);
+        let base_ptr = emit_load(mut_view(*b), slice_addr, usize_ty);
+        let len_ptr = lb_chunk_addr(mut_view(*b), slice_addr, 8u32);
+        let slice_len = emit_load(mut_view(*b), len_ptr, usize_ty);
+        let off_v = lb_lower_op_at(mut_view(*b), ops, 1);
         let mut mask_ty_v: u32 = 0u32;
         let mask_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 2, mut_view(mask_ty_v));
-        let mlay = lb_legalize_vec_type(view(*b), mask_ty_v);
         let mut pt_ty_v: u32 = 0u32;
         let pt_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 3, mut_view(pt_ty_v));
+        lb_check_masked_mem_bounds(mut_view(*b), slice_len, off_v, mask_addr, dst_lay.total_lanes, false);
         let mut k: u32 = 0u32;
         while k < dst_lay.chunk_count {
-            let m = lb_emit_vec_load_chunk(mut_view(*b), mask_addr, mask_ty_v, view(mlay), if k < mlay.chunk_count { k } else { 0u32 }, LIR_MEM_FLAG_NONE);
+            let m = lb_emit_vec_load_mask_slice(mut_view(*b), mask_addr, mask_ty_v, k * dst_lay.chunk_lanes, dst_lay.chunk_lanes);
             let pt = lb_emit_vec_load_chunk(mut_view(*b), pt_addr, dest_ty_v, view(dst_lay), k, dst_flags);
-            let ptr_k = lb_chunk_addr(mut_view(*b), base_ptr, k * dst_lay.chunk_bytes);
+            let off_k = if k == 0u32 {
+                off_v
+            } else {
+                let kc = emit_const(mut_view(*b), (k * dst_lay.chunk_lanes) as u64, usize_ty);
+                let ok = make_vreg(mut_view(*b), usize_ty);
+                emit_bin_inst(mut_view(*b), LIR_INST_ADD, ok, off_v, kc);
+                ok
+            };
             let res = make_vec_vreg(mut_view(*b), dest_ty_v, dst_lay.lir_type, dst_lay.reg_class, dst_lay.elem_kind, dst_lay.chunk_lanes as u8);
             let inst = push_new_inst(mut_view(*b), LIR_INST_VLOAD_MASKED);
             unsafe {
                 (*inst).dest.v = res;
-                (*inst).ptr.v = ptr_k;
+                (*inst).ptr.v = base_ptr;
                 (*inst).lhs.v = m;
                 (*inst).rhs.v = pt;
+                (*inst).offset.v = off_k;
+                (*inst).fourth.v = slice_len;
                 (*inst).ty.v = dest_ty_v;
                 (*inst).bit_width = dst_lay.chunk_bits;
                 (*inst).vec_elem_kind = dst_lay.elem_kind;
@@ -4834,20 +5177,24 @@ fn lower_simd_vector_op(
     }
 
     if vop == SIMD_VOP_GATHER && op_cnt >= 4 {
+        let usize_ty = unsafe { (*b.interner).t_usize.v };
         let slice_addr = lb_place_addr_at(mut_view(*b), ops, 0);
-        let base_ptr = emit_load(mut_view(*b), slice_addr, unsafe { (*b.interner).t_usize.v });
+        let base_ptr = emit_load(mut_view(*b), slice_addr, usize_ty);
+        let len_ptr = lb_chunk_addr(mut_view(*b), slice_addr, 8u32);
+        let slice_len = emit_load(mut_view(*b), len_ptr, usize_ty);
         let mut idx_ty_v: u32 = 0u32;
         let idx_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 1, mut_view(idx_ty_v));
         let ilay = lb_legalize_vec_type(view(*b), idx_ty_v);
         let mut mask_ty_v: u32 = 0u32;
         let mask_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 2, mut_view(mask_ty_v));
-        let mlay = lb_legalize_vec_type(view(*b), mask_ty_v);
         let mut pt_ty_v: u32 = 0u32;
         let pt_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 3, mut_view(pt_ty_v));
+        lb_check_masked_mem_bounds(mut_view(*b), slice_len, idx_addr, mask_addr, dst_lay.total_lanes, true);
         let mut k: u32 = 0u32;
         while k < dst_lay.chunk_count {
             let idx_v = lb_emit_vec_load_chunk(mut_view(*b), idx_addr, idx_ty_v, view(ilay), if k < ilay.chunk_count { k } else { 0u32 }, LIR_MEM_FLAG_NONE);
-            let m = lb_emit_vec_load_chunk(mut_view(*b), mask_addr, mask_ty_v, view(mlay), if k < mlay.chunk_count { k } else { 0u32 }, LIR_MEM_FLAG_NONE);
+            let idx_addr_k = lb_chunk_addr(mut_view(*b), idx_addr, k * dst_lay.chunk_lanes * 8u32);
+            let m = lb_emit_vec_load_mask_slice(mut_view(*b), mask_addr, mask_ty_v, k * dst_lay.chunk_lanes, dst_lay.chunk_lanes);
             let pt = lb_emit_vec_load_chunk(mut_view(*b), pt_addr, dest_ty_v, view(dst_lay), k, dst_flags);
             let res = make_vec_vreg(mut_view(*b), dest_ty_v, dst_lay.lir_type, dst_lay.reg_class, dst_lay.elem_kind, dst_lay.chunk_lanes as u8);
             let inst = push_new_inst(mut_view(*b), LIR_INST_VGATHER);
@@ -4856,7 +5203,9 @@ fn lower_simd_vector_op(
                 (*inst).ptr.v = base_ptr;
                 (*inst).lhs.v = idx_v;
                 (*inst).rhs.v = m;
+                (*inst).offset.v = idx_addr_k;
                 (*inst).third.v = pt;
+                (*inst).fourth.v = slice_len;
                 (*inst).ty.v = dest_ty_v;
                 (*inst).bit_width = dst_lay.chunk_bits;
                 (*inst).vec_elem_kind = dst_lay.elem_kind;
@@ -4886,7 +5235,7 @@ fn lower_simd_vector_op(
         while k < in_lay.chunk_count {
             let lv = lb_emit_vec_load_chunk(mut_view(*b), lhs_addr, lhs_ty_v, view(in_lay), k, in_flags);
             let rv = lb_emit_vec_load_chunk(mut_view(*b), rhs_addr, rhs_ty_v, view(in_lay), k, in_flags);
-            let res = make_vec_vreg(mut_view(*b), dest_ty_v, in_lay.lir_type, LIR_REG_CLASS_MASK, in_lay.elem_kind, in_lay.chunk_lanes as u8);
+            let res = make_vec_vreg(mut_view(*b), dest_ty_v, in_lay.lir_type, LIR_REG_CLASS_MASK, LIR_ELEM_BOOL, in_lay.chunk_lanes as u8);
             let inst = push_new_inst(mut_view(*b), LIR_INST_VCMP);
             unsafe {
                 (*inst).dest.v = res;
@@ -4898,9 +5247,7 @@ fn lower_simd_vector_op(
                 (*inst).vec_lanes = in_lay.chunk_lanes as u8;
                 (*inst).vec_op_sub = pred;
             }
-            if k < dst_lay.chunk_count {
-                lb_emit_vec_store_chunk(mut_view(*b), dst_addr, dest_ty_v, view(dst_lay), k, res, dst_flags);
-            }
+            lb_emit_vec_store_mask_slice(mut_view(*b), dst_addr, dest_ty_v, k * in_lay.chunk_lanes, in_lay.chunk_lanes, res);
             k = k + 1u32;
         }
         return;
@@ -4914,10 +5261,9 @@ fn lower_simd_vector_op(
         let m_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 0, mut_view(m_ty_v));
         let t_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 1, mut_view(t_ty_v));
         let f_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 2, mut_view(f_ty_v));
-        let mlay = lb_legalize_vec_type(view(*b), m_ty_v);
         let mut k: u32 = 0u32;
         while k < dst_lay.chunk_count {
-            let mv = lb_emit_vec_load_chunk(mut_view(*b), m_addr, m_ty_v, view(mlay), if k < mlay.chunk_count { k } else { 0u32 }, LIR_MEM_FLAG_NONE);
+            let mv = lb_emit_vec_load_mask_slice(mut_view(*b), m_addr, m_ty_v, k * dst_lay.chunk_lanes, dst_lay.chunk_lanes);
             let tv = lb_emit_vec_load_chunk(mut_view(*b), t_addr, dest_ty_v, view(dst_lay), k, dst_flags);
             let fv = lb_emit_vec_load_chunk(mut_view(*b), f_addr, dest_ty_v, view(dst_lay), k, dst_flags);
             let res = make_vec_vreg(mut_view(*b), dest_ty_v, dst_lay.lir_type, dst_lay.reg_class, dst_lay.elem_kind, dst_lay.chunk_lanes as u8);
@@ -4976,6 +5322,13 @@ fn lower_simd_vector_op(
         let mut src_ty_v: u32 = 0u32;
         let src_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 0, mut_view(src_ty_v));
         let src_lay = lb_legalize_vec_type(view(*b), src_ty_v);
+        if vop == SIMD_VOP_CAST && (src_lay.chunk_lanes != dst_lay.chunk_lanes || src_lay.chunk_count != dst_lay.chunk_count) {
+            lb_scalarize_vec_cast(mut_view(*b), dst_addr, src_addr, view(src_lay), view(dst_lay));
+            return;
+        }
+        if (vop == SIMD_VOP_NEG || vop == SIMD_VOP_ABS) && !dst_lay.is_float && !dst_lay.is_mask {
+            lb_check_vec_int_neg_abs_bounds(mut_view(*b), src_addr, view(dst_lay), vop == SIMD_VOP_NEG);
+        }
         let src_flags: u8 = if src_lay.chunk_bytes >= 16u32 { LIR_MEM_FLAG_ALIGNED } else { LIR_MEM_FLAG_NONE };
         let mut uk: u8 = LIR_INST_VNEG;
         let mut sub: u8 = 0u8;
@@ -4986,7 +5339,7 @@ fn lower_simd_vector_op(
         else if vop == SIMD_VOP_CEIL { uk = LIR_INST_VROUND; sub = LIR_VROUND_CEIL; }
         else if vop == SIMD_VOP_TRUNC { uk = LIR_INST_VROUND; sub = LIR_VROUND_TRUNC; }
         else if vop == SIMD_VOP_ROUND { uk = LIR_INST_VROUND; sub = LIR_VROUND_NEAREST_EVEN; }
-        else if vop == SIMD_VOP_CAST { uk = LIR_INST_VCAST; }
+        else if vop == SIMD_VOP_CAST { uk = LIR_INST_VCAST; sub = src_lay.elem_kind; }
         else if vop == SIMD_VOP_BITCAST { uk = LIR_INST_VBITCAST; }
 
         let mut k: u32 = 0u32;
@@ -5016,6 +5369,11 @@ fn lower_simd_vector_op(
         let lhs_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 0, mut_view(lhs_ty_v));
         let rhs_addr = lb_vec_operand_addr_at(mut_view(*b), ops, 1, mut_view(rhs_ty_v));
 
+        if dst_lay.is_float && vop == SIMD_VOP_REM {
+            lb_scalarize_float_vec_rem(mut_view(*b), dst_addr, lhs_addr, rhs_addr, view(dst_lay));
+            return;
+        }
+
         // Scalarized integer vector ops without direct hardware instructions (SPEC-43 AXS-SBE-013):
         // integer `/`, `%`, checked `+`, `-`, `*`, and `sat_mul`.
         if !dst_lay.is_float && !dst_lay.is_mask &&
@@ -5023,6 +5381,10 @@ fn lower_simd_vector_op(
             vop == SIMD_VOP_ADD || vop == SIMD_VOP_SUB || vop == SIMD_VOP_MUL) {
             lb_scalarize_int_vec_binop(mut_view(*b), vop, dst_addr, lhs_addr, rhs_addr, view(dst_lay));
             return;
+        }
+
+        if !dst_lay.is_float && !dst_lay.is_mask && (vop == SIMD_VOP_SHL || vop == SIMD_VOP_SHR) {
+            lb_check_vec_shift_bounds(mut_view(*b), rhs_addr, view(dst_lay));
         }
 
         let bk = lb_vop_to_lir_bin_kind(vop, dst_lay.is_float, dst_lay.is_signed);
@@ -5102,7 +5464,12 @@ fn lower_simd_assign_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>, target_t
             emit_store(mut_view(*b), dst_addr, res);
         } else {
             let usize_ty = unsafe { (*b.interner).t_usize.v };
+            let bool_ty = unsafe { (*b.interner).t_bool.v };
             let idx_v = unsafe { lower_operand(mut_view(*b), view(*idx_op)) };
+            let lim_v = emit_const(mut_view(*b), lay.total_lanes as u64, usize_ty);
+            let ok_v = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_ULT, ok_v, idx_v, lim_v);
+            lb_emit_simd_assert(mut_view(*b), ok_v, "index out of bounds");
             let stride_v = emit_const(mut_view(*b), lay.elem_bytes as u64, usize_ty);
             let off_v = make_vreg(mut_view(*b), usize_ty);
             emit_bin_inst(mut_view(*b), LIR_INST_MUL, off_v, idx_v, stride_v);
@@ -5147,9 +5514,14 @@ fn lower_simd_assign_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>, target_t
                 k = k + 1u32;
             }
         } else {
-            lb_emit_vec_copy(mut_view(*b), dst_addr, vec_addr, target_ty_v);
             let usize_ty = unsafe { (*b.interner).t_usize.v };
+            let bool_ty = unsafe { (*b.interner).t_bool.v };
             let idx_v = unsafe { lower_operand(mut_view(*b), view(*idx_op)) };
+            let lim_v = emit_const(mut_view(*b), lay.total_lanes as u64, usize_ty);
+            let ok_v = make_vreg(mut_view(*b), bool_ty);
+            emit_bin_inst(mut_view(*b), LIR_INST_ICMP_ULT, ok_v, idx_v, lim_v);
+            lb_emit_simd_assert(mut_view(*b), ok_v, "index out of bounds");
+            lb_emit_vec_copy(mut_view(*b), dst_addr, vec_addr, target_ty_v);
             let stride_v = emit_const(mut_view(*b), lay.elem_bytes as u64, usize_ty);
             let off_v = make_vreg(mut_view(*b), usize_ty);
             emit_bin_inst(mut_view(*b), LIR_INST_MUL, off_v, idx_v, stride_v);
@@ -5194,6 +5566,7 @@ fn lower_simd_assign_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>, target_t
                 (*inst).bit_width = out_lay.chunk_bits;
                 (*inst).vec_elem_kind = out_lay.elem_kind;
                 (*inst).vec_lanes = out_lay.chunk_lanes as u8;
+                (*inst).vec_op_sub = in_lay.chunk_lanes as u8;
                 (*inst).shuffle_indices = idx_buf as *const u32;
                 (*inst).shuffle_count = sel_count;
             }
@@ -5225,42 +5598,128 @@ fn lower_simd_assign_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>, target_t
         let lrop = lb_rop_to_lir_reduce(rop);
 
         if rop == SIMD_ROP_MASK_BITMASK {
+            let u64_ty = unsafe { (*b.interner).t_u64.v };
             let chunk0 = lb_emit_vec_load_chunk(mut_view(*b), vec_addr, vec_ty_v, view(lay), 0u32, flags);
-            let res = make_vreg(mut_view(*b), target_ty_v);
-            let inst = push_new_inst(mut_view(*b), LIR_INST_VBITMASK);
+            let mut acc_bm = make_vreg(mut_view(*b), target_ty_v);
+            let inst0 = push_new_inst(mut_view(*b), LIR_INST_VBITMASK);
             unsafe {
-                (*inst).dest.v = res;
-                (*inst).operand.v = chunk0;
-                (*inst).ty.v = target_ty_v;
-                (*inst).bit_width = lay.chunk_bits;
-                (*inst).vec_elem_kind = lay.elem_kind;
-                (*inst).vec_lanes = lay.chunk_lanes as u8;
+                (*inst0).dest.v = acc_bm;
+                (*inst0).operand.v = chunk0;
+                (*inst0).ty.v = target_ty_v;
+                (*inst0).bit_width = lay.chunk_bits;
+                (*inst0).vec_elem_kind = lay.elem_kind;
+                (*inst0).vec_lanes = lay.chunk_lanes as u8;
             }
-            emit_store(mut_view(*b), dst_addr, res);
-            return;
-        }
-
-        // Pairwise chunk folding when split across K > 1 chunks (SPEC-43 AXS-SBE-011 rule 5)
-        let mut acc = lb_emit_vec_load_chunk(mut_view(*b), vec_addr, vec_ty_v, view(lay), 0u32, flags);
-        if lay.chunk_count > 1u32 && rop != SIMD_ROP_ADD_ORDERED && rop != SIMD_ROP_MUL_ORDERED && rop != SIMD_ROP_ADD_CHECKED {
-            let fold_k = lb_rop_to_fold_inst(rop);
             let mut k: u32 = 1u32;
             while k < lay.chunk_count {
                 let ck = lb_emit_vec_load_chunk(mut_view(*b), vec_addr, vec_ty_v, view(lay), k, flags);
-                let next_acc = make_vec_vreg(mut_view(*b), vec_ty_v, lay.lir_type, lay.reg_class, lay.elem_kind, lay.chunk_lanes as u8);
-                let finst = push_new_inst(mut_view(*b), fold_k);
+                let bm_k = make_vreg(mut_view(*b), u64_ty);
+                let ik = push_new_inst(mut_view(*b), LIR_INST_VBITMASK);
                 unsafe {
-                    (*finst).dest.v = next_acc;
-                    (*finst).lhs.v = acc;
-                    (*finst).rhs.v = ck;
-                    (*finst).ty.v = vec_ty_v;
-                    (*finst).bit_width = lay.chunk_bits;
-                    (*finst).vec_elem_kind = lay.elem_kind;
-                    (*finst).vec_lanes = lay.chunk_lanes as u8;
+                    (*ik).dest.v = bm_k;
+                    (*ik).operand.v = ck;
+                    (*ik).ty.v = u64_ty;
+                    (*ik).bit_width = lay.chunk_bits;
+                    (*ik).vec_elem_kind = lay.elem_kind;
+                    (*ik).vec_lanes = lay.chunk_lanes as u8;
                 }
-                acc = next_acc;
+                let sh_c = emit_const(mut_view(*b), (k * lay.chunk_lanes) as u64, u64_ty);
+                let sh_v = make_vreg(mut_view(*b), u64_ty);
+                emit_bin_inst(mut_view(*b), LIR_INST_SHL, sh_v, bm_k, sh_c);
+                let next_bm = make_vreg(mut_view(*b), target_ty_v);
+                emit_bin_inst(mut_view(*b), LIR_INST_BIT_OR, next_bm, acc_bm, sh_v);
+                acc_bm = next_bm;
                 k = k + 1u32;
             }
+            emit_store(mut_view(*b), dst_addr, acc_bm);
+            return;
+        }
+
+        if rop == SIMD_ROP_ADD_CHECKED ||
+           (lay.chunk_count > 1u32 && (rop == SIMD_ROP_ADD_ORDERED || rop == SIMD_ROP_MUL_ORDERED)) {
+            let bool_ty = unsafe { (*b.interner).t_bool.v };
+            let ety = lay.elem_ty_v;
+            let ebytes = lay.elem_bytes;
+            let ebits = ebytes * 8u32;
+            let mut acc_s = emit_load(mut_view(*b), vec_addr, ety);
+            let mut lane: u32 = 1u32;
+            while lane < lay.total_lanes {
+                let la = lb_chunk_addr(mut_view(*b), vec_addr, lane * ebytes);
+                let lv = emit_load(mut_view(*b), la, ety);
+                if rop == SIMD_ROP_ADD_CHECKED {
+                    let ovf_k: u8 = if lay.is_signed { LIR_INST_SADD_OVERFLOW } else { LIR_INST_UADD_OVERFLOW };
+                    let ovf_v = make_vreg(mut_view(*b), bool_ty);
+                    let oinst = push_new_inst(mut_view(*b), ovf_k);
+                    unsafe {
+                        (*oinst).dest.v = ovf_v;
+                        (*oinst).lhs.v = acc_s;
+                        (*oinst).rhs.v = lv;
+                        (*oinst).bit_width = ebits;
+                    }
+                    let one_b = emit_const(mut_view(*b), 1u64, bool_ty);
+                    let ok_v = make_vreg(mut_view(*b), bool_ty);
+                    emit_bin_inst(mut_view(*b), LIR_INST_BIT_XOR, ok_v, ovf_v, one_b);
+                    lb_emit_simd_assert(mut_view(*b), ok_v, "arithmetic overflow");
+                    let next_s = make_vreg(mut_view(*b), ety);
+                    emit_bin_inst(mut_view(*b), LIR_INST_ADD, next_s, acc_s, lv);
+                    acc_s = next_s;
+                } else {
+                    let fk: u8 = if rop == SIMD_ROP_MUL_ORDERED { LIR_INST_FMUL } else { LIR_INST_FADD };
+                    let next_s = make_vreg(mut_view(*b), ety);
+                    let finst = push_new_inst(mut_view(*b), fk);
+                    unsafe {
+                        (*finst).dest.v = next_s;
+                        (*finst).lhs.v = acc_s;
+                        (*finst).rhs.v = lv;
+                        (*finst).bit_width = ebits;
+                    }
+                    acc_s = next_s;
+                }
+                lane = lane + 1u32;
+            }
+            emit_store(mut_view(*b), dst_addr, acc_s);
+            return;
+        }
+
+        // Pairwise halving-tree chunk folding when split across K > 1 chunks (SPEC-43 AXS-SBE-011 rule 5)
+        let mut acc: u32 = 0u32;
+        if lay.chunk_count <= 1u32 {
+            acc = lb_emit_vec_load_chunk(mut_view(*b), vec_addr, vec_ty_v, view(lay), 0u32, flags);
+        } else {
+            let fold_k = lb_rop_to_fold_inst(rop);
+            let kcnt = lay.chunk_count;
+            let cbuf = unsafe {
+                arena_alloc_raw(mut_view(*b.arena), lir_mul_usize(kcnt as usize, 4), 4) as *mut u32
+            };
+            let mut k: u32 = 0u32;
+            while k < kcnt {
+                let cv = lb_emit_vec_load_chunk(mut_view(*b), vec_addr, vec_ty_v, view(lay), k, flags);
+                unsafe { *(((cbuf as usize) + ((k as usize) << 2)) as *mut u32) = cv; }
+                k = k + 1u32;
+            }
+            let mut half: u32 = kcnt >> 1u32;
+            while half > 0u32 {
+                let mut j: u32 = 0u32;
+                while j < half {
+                    let lv = unsafe { *(((cbuf as usize) + ((j as usize) << 2)) as *const u32) };
+                    let rv = unsafe { *(((cbuf as usize) + (((j + half) as usize) << 2)) as *const u32) };
+                    let next_v = make_vec_vreg(mut_view(*b), vec_ty_v, lay.lir_type, lay.reg_class, lay.elem_kind, lay.chunk_lanes as u8);
+                    let finst = push_new_inst(mut_view(*b), fold_k);
+                    unsafe {
+                        (*finst).dest.v = next_v;
+                        (*finst).lhs.v = lv;
+                        (*finst).rhs.v = rv;
+                        (*finst).ty.v = vec_ty_v;
+                        (*finst).bit_width = lay.chunk_bits;
+                        (*finst).vec_elem_kind = lay.elem_kind;
+                        (*finst).vec_lanes = lay.chunk_lanes as u8;
+                    }
+                    unsafe { *(((cbuf as usize) + ((j as usize) << 2)) as *mut u32) = next_v; }
+                    j = j + 1u32;
+                }
+                half = half >> 1u32;
+            }
+            acc = unsafe { *(cbuf as *const u32) };
         }
         let res = make_vreg(mut_view(*b), target_ty_v);
         let rinst = push_new_inst(mut_view(*b), LIR_INST_VREDUCE);
@@ -5586,7 +6045,22 @@ fn lower_assign_stmt(b: mut_view<LirBuilder>, stmt: view<MirStmt>) {
                         } else if (src_t as usize) != 0 && (unsafe { (*src_t).kind }) == TY_ARRAY {
                             len_reg = emit_const(mut_view(*b), unsafe { (*src_t).array_len }, usize_ty);
                         } else if (src_t as usize) != 0 && ((unsafe { (*src_t).kind }) == TY_VIEW || (unsafe { (*src_t).kind }) == TY_MUT_VIEW || (unsafe { (*src_t).kind }) == TY_STR || (unsafe { (*src_t).kind }) == TY_SLICE) {
-                            let src_addr = lower_place_addr(mut_view(*b), view(stmt.rvalue.place), 0 as *mut u32);
+                            let mut len_place = MirPlace {
+                                local: MirLocalId { v: 0u32 },
+                                region: 0u8,
+                                view_kind: 0u8,
+                                projs: 0 as *mut MirProjection,
+                                proj_count: 0,
+                                drop_flag: 0u32,
+                            };
+                            mir_copy_place(mut_view(len_place), view(stmt.rvalue.place));
+                            if len_place.proj_count > 0 {
+                                let last_p = unsafe { mir_proj_at(len_place.projs, len_place.proj_count - 1) };
+                                if (unsafe { (*last_p).kind }) == MIR_PROJ_DEREF {
+                                    len_place.proj_count = len_place.proj_count - 1;
+                                }
+                            }
+                            let src_addr = lower_place_addr(mut_view(*b), view(len_place), 0 as *mut u32);
                             let off8 = emit_const(mut_view(*b), 8u64, usize_ty);
                             let len_addr = emit_offset(mut_view(*b), src_addr, off8);
                             len_reg = emit_load(mut_view(*b), len_addr, usize_ty);

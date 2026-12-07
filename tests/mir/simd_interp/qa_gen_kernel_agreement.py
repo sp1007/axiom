@@ -119,7 +119,7 @@ CMPS = {
 def gen(t, bits, signed, vals, o1):
     out = []
     flags = "// flags: -O1\n" if o1 else ""
-    out.append("// test: run\n// exit: 0\n// stdout: ok\\n\n// native-after: T472\n// timeout: 600\n" + flags)
+    out.append("// test: run\n// exit: 0\n// stdout: ok\\n\n// timeout: 600\n" + flags)
     out.append("// QA T465: integer lane kernel agreement (%s) on all %d x %d boundary pairs, %s; reference = Python ints."
                % (t, N, N, "-O1 constant folding (const_fold.ax)" if o1 else "-O0 oracle (interp.ax)"))
     out.append("")
@@ -314,7 +314,7 @@ fn main() -> i32 {
 
 
 def gen_mem_edges():
-    head = ["// test: run", "// exit: 0", "// stdout: ok\\n", "// native-after: T472", "// timeout: 120", "",
+    head = ["// test: run", "// exit: 0", "// stdout: ok\\n", "// timeout: 120", "",
             "// QA T465: masked load / store / gather / scatter edges: empty slice, exact fit, offset == len,",
             "// usize::MAX indices on inactive lanes.", ""]
     text = chr(10).join(head) + chr(10) + g.INTRINSICS + MEM_BODY

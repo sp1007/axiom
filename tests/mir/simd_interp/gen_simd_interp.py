@@ -96,7 +96,6 @@ def header(desc, exit_code=0, stdout="ok\\n", extra=()):
     lines = ["// test: run", "// exit: %d" % exit_code]
     if stdout is not None:
         lines.append("// stdout: %s" % stdout)
-    lines.append("// native-after: T472")
     lines.append("// timeout: 120")
     for e in extra:
         lines.append(e)

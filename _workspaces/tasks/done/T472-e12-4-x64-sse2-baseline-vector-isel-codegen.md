@@ -8,13 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T470, T471, T466, T467]
 priority: 162
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/run/simd/sse2_native]
 locks: [compiler/target/x64/mod.ax, compiler/lir/builder.ax, tests/std/simd, tests/std/tensor_matrix, tests/mir/simd_interp, tests/opt/simd_const]
 spec: [spec/SPEC-43-simd-backend.md, 0095, 0179, tasks/0403, tasks/0407]
 covers: [REQ-SIMD-058, REQ-SIMD-059, REQ-SIMD-060, REQ-SIMD-061, REQ-SIMD-062, REQ-SIMD-063, REQ-SIMD-068, REQ-SIMD-069, REQ-SIMD-070, REQ-SIMD-071, REQ-SIMD-072, REQ-SIMD-073, REQ-SIMD-074, REQ-SIMD-075, REQ-SIMD-076, REQ-SIMD-077, REQ-SIMD-080, REQ-SIMD-081, REQ-SIMD-082, REQ-SIMD-083, REQ-SIMD-084]
 started: 2026-12-07 15:02:31
+finished: 2026-12-08 02:15:31
 ---
 # T472 — E12.4 — x86-64 SSE2 baseline 128-bit vector instruction selection & native lowering
 
@@ -45,3 +46,4 @@ Implement x86-64 SSE2 baseline instruction selection in `compiler/target/x64/ise
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
 - 2026-12-03 locks += tests/mir/simd_interp, tests/opt/simd_const; acceptance: remove T465 native-after markers (architect, T311 gate review; T465 report note)
 - 2026-12-07 15:02:31 started (attempt 1) 
+- 2026-12-08 02:15:31 accepted by QA -> done
