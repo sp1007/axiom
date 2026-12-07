@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T470]
 priority: 161
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/target/x64/encode.ax, tests/encode/simd_vex]
-locks: [compiler/target/x64/mod.ax]
+locks: [compiler/target/x64/mod.ax, tests/encode/axiom/gnu_as_vectors.ax]
 spec: [spec/SPEC-43-simd-backend.md, spec/SPEC-04-core-extensibility.md, 0179, tasks/0403]
 covers: [REQ-SIMD-064, REQ-SIMD-065, REQ-SIMD-066, REQ-SIMD-067, REQ-SIMD-213, REQ-SIMD-214, REQ-SIMD-215, REQ-SIMD-216]
+started: 2026-12-07 11:20:26
+finished: 2026-12-07 15:02:01
 ---
 # T471 — E12.4 — x86-64 0F38/0F3A opcode maps & 2-byte/3-byte VEX machine encoder
 
@@ -41,3 +43,5 @@ Extend the x86-64 machine encoder (`compiler/target/x64/encode.ax`) with `0F 38`
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-07 11:20:26 started (attempt 1) 
+- 2026-12-07 15:02:01 accepted by QA -> done
