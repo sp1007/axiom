@@ -182,10 +182,18 @@ IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 PUB_USE_RE = re.compile(r"^pub[ \t]+use[ \t]+[A-Za-z_][A-Za-z0-9_.]*?\.?([A-Za-z_][A-Za-z0-9_]*)[ \t]*;?[ \t]*$")
 
 
+PRIMITIVE_TYPES = frozenset({
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "i8", "i16", "i32", "i64", "i128", "isize",
+    "f16", "bf16", "f32", "f64",
+    "bool", "char", "str",
+})
+
+
 def _header_names(ctx):
     """Names from git's hunk-header context (the enclosing column-0 declaration): the implemented type of an
     `impl [<..>] [Trait for] Type` line, a type/trait declaration, or a public top-level item."""
-    names = set(IMPL_RE.findall(ctx))
+    names = {x for x in IMPL_RE.findall(ctx) if x not in PRIMITIVE_TYPES}
     names.update(TYPE_DECL_RE.findall(ctx))
     names.update(top_level_pub(ctx))
     return names
@@ -448,7 +456,7 @@ class Decls:
         top = self.top(it)
         out = set()
         if top.kind == "impl":
-            out.update(x for x in (top.impl_type, top.impl_trait) if x)
+            out.update(x for x in (top.impl_type, top.impl_trait) if x and x not in PRIMITIVE_TYPES)
         elif top.kind == "trait":
             if top.name:
                 out.add(top.name)
@@ -465,7 +473,8 @@ class Decls:
         return out
 
     def implementers(self, trait):
-        return {it.impl_type for it in self.items if it.kind == "impl" and it.impl_trait == trait and it.impl_type}
+        return {it.impl_type for it in self.items
+                if it.kind == "impl" and it.impl_trait == trait and it.impl_type and it.impl_type not in PRIMITIVE_TYPES}
 
     def users_closure(self, seeds):
         """Seed items plus every item that (transitively) mentions the name of one of them (in-file callers)."""
@@ -582,7 +591,7 @@ def derive_names(diff_text, file_text, old_text=None, rel=None):
                 per_side.append((new_d, sorted(set(max(1, p) for p in h["pos_new"])), {}, "~"))
                 for t in h["text_old"].values():
                     names.update(top_level_pub(t))
-                    names.update(IMPL_RE.findall(t))
+                    names.update(x for x in IMPL_RE.findall(t) if x not in PRIMITIVE_TYPES)
                     names.update(TYPE_DECL_RE.findall(t))
         hunk_unres = []
         for d, lines, texts, side in per_side:
@@ -668,7 +677,7 @@ def _derive_names_headers(diff_text):
         got |= _header_names(ctx)
         for text in h["lines"]:
             got.update(top_level_pub(text))
-            got.update(IMPL_RE.findall(text))
+            got.update(x for x in IMPL_RE.findall(text) if x not in PRIMITIVE_TYPES)
             got.update(TYPE_DECL_RE.findall(text))
             if declared:
                 got.update(x for x in IDENT_RE.findall(text) if x in declared)

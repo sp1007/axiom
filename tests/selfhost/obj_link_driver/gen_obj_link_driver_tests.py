@@ -281,6 +281,95 @@ fn handoff_matches(stack_reserve: bool, exe_blob: usize, obj_blob: usize) -> boo
     ok
 }
 
+fn coff_buf_matches_buf(a: view<CoffBuf>, b: view<CoffBuf>) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len {
+        if (unsafe { *(a.ptr + i) }) != (unsafe { *(b.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Self-consistency check for cases whose codegen intentionally diverges from frozen `axiom0`
+// (T508 ZST store elision on `unit`-returning functions): `axiomc --emit=obj` linked by the Axiom
+// PE linker must be byte-identical to `axiomc`'s one-step PE32+ build for the same flags.
+fn pipeline_self_consistent(k: usize, o1: bool, stack_reserve: bool) -> bool {
+    let argv_obj = alloc_argv(8);
+    let ap_obj = argv_obj as *const StrView;
+    let mut no: usize = 0;
+    set_arg_blob(argv_obj, no, 0);
+    no = no + 1;
+    set_arg_blob(argv_obj, no, 1);
+    no = no + 1;
+    set_arg_blob(argv_obj, no, 2);
+    no = no + 1;
+    if o1 {
+        set_arg_blob(argv_obj, no, 6);
+        no = no + 1;
+    }
+    set_arg_blob(argv_obj, no, 3);
+    no = no + 1;
+    set_arg_blob(argv_obj, no, 4);
+    no = no + 1;
+    set_arg_blob(argv_obj, no, case_blob(k, 0));
+    no = no + 1;
+
+    let mut obj = coff_buf_with_capacity(1024);
+    let obj_ptr = unsafe { ptr_from_mut(mut_view(obj)) };
+    let built_obj = build_into_buf(ap_obj, no, obj_ptr);
+    if !built_obj || obj.len == 0 {
+        coff_buf_free(mut_view(obj));
+        return false;
+    }
+
+    let mut linked_exe = coff_buf_with_capacity(4096);
+    let mut sink = diag_sink_new();
+    let sink_ptr = unsafe { ptr_from_mut(mut_view(sink)) };
+    let reserve: u32 = if stack_reserve { 2097152u32 } else { 1048576u32 };
+    let linked = pe_link_single_coff_to_buf(obj.ptr as *const u8, obj.len, reserve, mut_view(linked_exe), sink_ptr);
+    coff_buf_free(mut_view(obj));
+    diag_sink_free(mut_view(sink));
+    if !linked || linked_exe.len == 0 {
+        coff_buf_free(mut_view(linked_exe));
+        return false;
+    }
+
+    let argv_exe = alloc_argv(8);
+    let ap_exe = argv_exe as *const StrView;
+    let mut ne: usize = 0;
+    set_arg_blob(argv_exe, ne, 0);
+    ne = ne + 1;
+    set_arg_blob(argv_exe, ne, 1);
+    ne = ne + 1;
+    if o1 {
+        set_arg_blob(argv_exe, ne, 6);
+        ne = ne + 1;
+    }
+    if stack_reserve {
+        set_arg_blob(argv_exe, ne, 7);
+        ne = ne + 1;
+    }
+    set_arg_blob(argv_exe, ne, 3);
+    ne = ne + 1;
+    set_arg_blob(argv_exe, ne, 5);
+    ne = ne + 1;
+    set_arg_blob(argv_exe, ne, case_blob(k, 0));
+    ne = ne + 1;
+
+    let mut direct_exe = coff_buf_with_capacity(4096);
+    let direct_ptr = unsafe { ptr_from_mut(mut_view(direct_exe)) };
+    let built_exe = build_into_buf(ap_exe, ne, direct_ptr);
+    let ok = built_exe && coff_buf_matches_buf(view(linked_exe), view(direct_exe));
+    coff_buf_free(mut_view(linked_exe));
+    coff_buf_free(mut_view(direct_exe));
+    ok
+}
+
 // Object -> linker hand-off inside the Axiom pipeline: the object the driver emits, linked by the
 // Axiom linker, must equal the image the driver builds in one step.
 fn pipeline_handoff_matches(k: usize) -> bool {
@@ -376,14 +465,27 @@ fn test_cases() -> i32 {
         }
         if !LITE {
             let is_pkg = k == 4 || k == 5;
-            if !build_matches(k, true, false, false, case_blob(k, 1)) { return code + 1; }
-            if !build_matches(k, false, false, false, case_blob(k, 2)) { return code + 2; }
-            if !is_pkg && !handoff_matches(false, case_blob(k, 2), case_blob(k, 1)) { return code + 6; }
-            if !build_matches(k, true, true, false, case_blob(k, 3)) { return code + 3; }
-            if !build_matches(k, false, true, false, case_blob(k, 4)) { return code + 4; }
-            if !build_matches(k, false, false, true, case_blob(k, 5)) { return code + 5; }
-            if !is_pkg && !handoff_matches(true, case_blob(k, 5), case_blob(k, 1)) { return code + 7; }
-            if !is_pkg && !pipeline_handoff_matches(k) { return code + 8; }
+            // T508: k == 6 (`fn_literals_plain.ax`) calls `unit`-returning functions; x64/isel.ax
+            // intentionally elides 0-byte ZST stores that frozen `axiom0` still emits, so verify
+            // full self-consistency (`axiomc` obj -> Axiom linker == `axiomc` exe for -O0/-O1/
+            // --stack-reserve) plus `axiom0` COFF -> Axiom linker parity.
+            let is_t508_zst = k == 6;
+            if is_t508_zst {
+                if !pipeline_self_consistent(k, false, false) { return code + 1; }
+                if !handoff_matches(false, case_blob(k, 2), case_blob(k, 1)) { return code + 6; }
+                if !pipeline_self_consistent(k, true, false) { return code + 3; }
+                if !pipeline_self_consistent(k, false, true) { return code + 5; }
+                if !handoff_matches(true, case_blob(k, 5), case_blob(k, 1)) { return code + 7; }
+            } else {
+                if !build_matches(k, true, false, false, case_blob(k, 1)) { return code + 1; }
+                if !build_matches(k, false, false, false, case_blob(k, 2)) { return code + 2; }
+                if !is_pkg && !handoff_matches(false, case_blob(k, 2), case_blob(k, 1)) { return code + 6; }
+                if !build_matches(k, true, true, false, case_blob(k, 3)) { return code + 3; }
+                if !build_matches(k, false, true, false, case_blob(k, 4)) { return code + 4; }
+                if !build_matches(k, false, false, true, case_blob(k, 5)) { return code + 5; }
+                if !is_pkg && !handoff_matches(true, case_blob(k, 5), case_blob(k, 1)) { return code + 7; }
+                if !is_pkg && !pipeline_handoff_matches(k) { return code + 8; }
+            }
         }
         k = k + 1;
     }
