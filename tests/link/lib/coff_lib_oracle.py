@@ -622,6 +622,7 @@ pub fn unused_entry() -> i32 {
         """\
 module m1_helper
 
+@no_mangle
 pub fn helper_compute(x: i32) -> i32 {
     x * 3 + 7
 }
@@ -637,6 +638,7 @@ extern "C" {
     fn helper_compute(x: i32) -> i32;
 }
 
+@no_mangle
 pub fn entry_compute(x: i32) -> i32 {
     unsafe { helper_compute(x) }
 }

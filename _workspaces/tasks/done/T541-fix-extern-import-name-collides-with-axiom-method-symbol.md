@@ -8,7 +8,7 @@ model: sonnet
 gate_model: sonnet
 depends: [T464]
 priority: 160
-status: doing
+status: done
 attempts: 1
 paths: [tests/link/extern_method_name_clash]
 locks: [compiler/mir/builder.ax, compiler/link/pe.ax, compiler/backend/session.ax, std/sys/windows/iocp.ax, compiler/mir/lower, tests/link/lib/coff_lib_oracle.py]
@@ -16,6 +16,7 @@ spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ABI-018]
 started: 2026-12-07 11:20:05
 unblocks: 1
+finished: 2026-12-07 22:50:45
 ---
 # T541 — Extern import names must not collide with Axiom method symbols
 
@@ -72,3 +73,4 @@ turns out to be needed; leave them untouched otherwise.
 - 2026-12-02 15:26:03 block: fix belongs in compiler/mir/builder.ax (mb_dedup_mono_names must count extern imports); add to locks, serialise after T464; verified patch in report
 - 2026-12-02 15:26:45 unblocked (cycle 1) 
 - 2026-12-07 11:20:05 started (attempt 1) 
+- 2026-12-07 22:50:45 accepted by QA -> done
