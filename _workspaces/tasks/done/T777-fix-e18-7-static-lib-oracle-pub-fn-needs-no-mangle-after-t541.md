@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T541, T773]
 priority: 20
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p18/e18_7_windows_artifacts/e18_7_static_lib_oracle.py, _workspaces/baseline-failures.txt]
 locks: []
 spec: [spec/SPEC-26-windows-artifact-kinds.md, spec/SPEC-50-unsafe-ub-ffi.md, tasks/0369]
 covers: [REQ-LNK-113, REQ-ABI-018]
+started: 2026-12-08 22:00:58
+finished: 2026-12-08 23:21:12
 ---
 # T777 — Fix the e18_7 static-lib oracle for the T541 verbatim-symbol rule
 
@@ -71,3 +73,5 @@ The compiler behaviour is the specified one (T541 rule); the oracle must state t
 
 ## Log
 - 2026-12-08 created by axiom-architect (T513 QA finding N1; triage `_workspaces/reports/fix-e18-7-triage.md`)
+- 2026-12-08 22:00:58 started (attempt 1) 
+- 2026-12-08 23:21:12 accepted by QA -> done

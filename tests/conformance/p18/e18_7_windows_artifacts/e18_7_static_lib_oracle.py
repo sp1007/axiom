@@ -288,6 +288,7 @@ fn private_leaf_bias() -> i32 {
     9
 }
 
+@no_mangle
 pub fn leaf_affine(x: i32, y: i32) -> i32 {
     x * 5 + y + private_leaf_bias()
 }
