@@ -10,7 +10,7 @@ depends: [T541, T773]
 priority: 20
 status: todo
 attempts: 0
-paths: [tests/conformance/p18/e18_7_windows_artifacts/e18_7_static_lib_oracle.py]
+paths: [tests/conformance/p18/e18_7_windows_artifacts/e18_7_static_lib_oracle.py, _workspaces/baseline-failures.txt]
 locks: []
 spec: [spec/SPEC-26-windows-artifact-kinds.md, spec/SPEC-50-unsafe-ub-ffi.md, tasks/0369]
 covers: [REQ-LNK-113, REQ-ABI-018]
