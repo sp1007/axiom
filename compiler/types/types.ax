@@ -25,6 +25,7 @@ use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirExpr
 use compiler.hir.hir.HirPat
 use compiler.hir.hir.HirParam
+use compiler.hir.hir.X64_FEATURE_BASELINE
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -176,6 +177,8 @@ pub struct AxType {
     pub variant_count: usize,
     pub captures: *mut ClosureCapture,
     pub capture_count: usize,
+    // T476 (SPEC-04 AXS-EXT-022, SPEC-44 AXS-CPU-010): forward-closed target feature mask on TY_FN.
+    pub target_features: u64,
 }
 
 pub struct ConstValue {
@@ -313,6 +316,14 @@ pub struct PtrTryMap {
     pub cap: usize,
 }
 
+pub struct PtrU64Map {
+    pub keys: *mut usize,
+    pub vals: *mut u64,
+    pub states: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+}
+
 pub struct Thir {
     pub interner: TypeInterner,
     pub expr_types: PtrTypeMap,
@@ -327,6 +338,12 @@ pub struct Thir {
     pub expr_substs: PtrSubstMap,
     pub pat_substs: PtrSubstMap,
     pub expr_try_info: PtrTryMap,
+    // T476 (SPEC-04 AXS-EXT-032, SPEC-44 AXS-CPU-010): TargetFeature attribute side table & session mask.
+    pub item_target_features: PtrU64Map,
+    pub session_target_features: u64,
+    pub tf_allowed_spans: *mut Span,
+    pub tf_allowed_span_count: usize,
+    pub tf_allowed_span_cap: usize,
 }
 
 fn types_zero_bytes(ptr: *mut u8, n: usize) {
@@ -376,6 +393,16 @@ pub unsafe fn usize_at(base: *mut usize, idx: usize) -> *mut usize {
 pub unsafe fn u32_at(base: *mut u32, idx: usize) -> *mut u32 {
     let off = ((idx as isize) * (size_of<u32>() as isize)) as usize;
     ((base as usize) + off) as *mut u32
+}
+
+pub unsafe fn u64_at(base: *mut u64, idx: usize) -> *mut u64 {
+    let off = ((idx as isize) * (size_of<u64>() as isize)) as usize;
+    ((base as usize) + off) as *mut u64
+}
+
+unsafe fn span_at(base: *mut Span, idx: usize) -> *mut Span {
+    let off = ((idx as isize) * (size_of<Span>() as isize)) as usize;
+    ((base as usize) + off) as *mut Span
 }
 
 pub unsafe fn capture_at(base: *mut ClosureCapture, idx: usize) -> *mut ClosureCapture {
@@ -445,6 +472,7 @@ pub fn ax_type_reset(t: mut_view<AxType>, kind: u8) {
     t.variant_count = 0;
     t.captures = 0 as *mut ClosureCapture;
     t.capture_count = 0;
+    t.target_features = 0u64;
 }
 
 pub fn copy_ax_type_into(dst: mut_view<AxType>, src: view<AxType>) {
@@ -479,6 +507,7 @@ pub fn copy_ax_type_into(dst: mut_view<AxType>, src: view<AxType>) {
     dst.variant_count = src.variant_count;
     dst.captures = src.captures;
     dst.capture_count = src.capture_count;
+    dst.target_features = src.target_features;
 }
 
 pub fn copy_const_value_into(dst: mut_view<ConstValue>, src: view<ConstValue>) {
@@ -507,6 +536,9 @@ pub fn key_hash_type(k: view<AxType>) -> u64 {
         let u_flag: u32 = if k.is_unsafe { 1u32 } else { 0u32 };
         h = hash_combine(h, hash_u32(u_flag));
         h = hash_combine(h, hash_u32(k.abi.v));
+        if k.target_features != 0u64 {
+            h = hash_combine(h, hash_u64(k.target_features));
+        }
         h = hash_combine(h, hash_u32(k.ret_type.v));
         h = hash_combine(h, hash_u64(k.param_count as u64));
         let mut i: usize = 0;
@@ -569,7 +601,7 @@ pub fn key_eq_type(a: view<AxType>, b: view<AxType>) -> bool {
         return false;
     }
     if a.kind == TY_FN {
-        if a.is_unsafe != b.is_unsafe || a.abi.v != b.abi.v {
+        if a.is_unsafe != b.is_unsafe || a.abi.v != b.abi.v || a.target_features != b.target_features {
             return false;
         }
         if a.ret_type.v != b.ret_type.v || a.param_count != b.param_count {
@@ -2250,6 +2282,113 @@ pub fn ptr_trymap_get(m: view<PtrTryMap>, key: usize) -> *mut TryExprInfo {
     0 as *mut TryExprInfo
 }
 
+pub fn ptr_u64map_init(m: mut_view<PtrU64Map>) {
+    m.keys = 0 as *mut usize;
+    m.vals = 0 as *mut u64;
+    m.states = 0 as *mut u8;
+    m.len = 0;
+    m.cap = 0;
+}
+
+pub fn ptr_u64map_free(m: mut_view<PtrU64Map>) {
+    if m.cap > 0 {
+        unsafe {
+            heap_free(m.keys as *mut u8, mul_usize(m.cap, size_of<usize>()), align_of<usize>());
+            heap_free(m.vals as *mut u8, mul_usize(m.cap, size_of<u64>()), align_of<u64>());
+            heap_free(m.states, m.cap, 1);
+        }
+    }
+    ptr_u64map_init(m);
+}
+
+fn ptr_u64map_grow(m: mut_view<PtrU64Map>) {
+    let new_cap: usize = if m.cap == 0 { MAP_INIT_CAP } else { mul_usize(m.cap, 2) };
+    let new_keys = unsafe { heap_alloc(mul_usize(new_cap, size_of<usize>()), align_of<usize>()) as *mut usize };
+    let new_vals = unsafe { heap_alloc(mul_usize(new_cap, size_of<u64>()), align_of<u64>()) as *mut u64 };
+    let new_states = unsafe { heap_alloc(new_cap, 1) };
+    types_zero_bytes(new_states, new_cap);
+
+    let old_keys = m.keys;
+    let old_vals = m.vals;
+    let old_states = m.states;
+    let old_cap = m.cap;
+
+    m.keys = new_keys;
+    m.vals = new_vals;
+    m.states = new_states;
+    m.len = 0;
+    m.cap = new_cap;
+
+    let mut i: usize = 0;
+    while (i < old_cap) {
+        let st = unsafe { *(old_states + i) };
+        if st == SLOT_OCCUPIED {
+            let k = unsafe { *usize_at(old_keys, i) };
+            let v = unsafe { *u64_at(old_vals, i) };
+            ptr_u64map_insert(mut_view(*m), k, v);
+        }
+        i = i + 1;
+    }
+
+    if old_cap > 0 {
+        unsafe {
+            heap_free(old_keys as *mut u8, mul_usize(old_cap, size_of<usize>()), align_of<usize>());
+            heap_free(old_vals as *mut u8, mul_usize(old_cap, size_of<u64>()), align_of<u64>());
+            heap_free(old_states, old_cap, 1);
+        }
+    }
+}
+
+pub fn ptr_u64map_insert(m: mut_view<PtrU64Map>, key: usize, val: u64) {
+    if m.cap == 0 || mul_usize(m.len + 1, MAP_LOAD_DEN) > mul_usize(m.cap, MAP_LOAD_NUM) {
+        ptr_u64map_grow(mut_view(*m));
+    }
+    let mask = m.cap - 1;
+    let mut idx = (hash_u64(key as u64) as usize) & mask;
+    while true {
+        let st = unsafe { *(m.states + idx) };
+        if st == SLOT_EMPTY {
+            unsafe {
+                *usize_at(m.keys, idx) = key;
+                *u64_at(m.vals, idx) = val;
+                *(m.states + idx) = SLOT_OCCUPIED;
+            }
+            m.len = m.len + 1;
+            return;
+        }
+        let k = unsafe { *usize_at(m.keys, idx) };
+        if k == key {
+            unsafe { *u64_at(m.vals, idx) = val; }
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+pub fn ptr_u64map_get(m: view<PtrU64Map>, key: usize) -> u64 {
+    if m.cap == 0 {
+        return 0u64;
+    }
+    let mask = m.cap - 1;
+    let mut idx = (hash_u64(key as u64) as usize) & mask;
+    let mut probes: usize = 0;
+    while (probes < m.cap) {
+        let st = unsafe { *(m.states + idx) };
+        if st == SLOT_EMPTY {
+            return 0u64;
+        }
+        if st == SLOT_OCCUPIED {
+            let k = unsafe { *usize_at(m.keys, idx) };
+            if k == key {
+                return unsafe { *u64_at(m.vals, idx) };
+            }
+        }
+        idx = (idx + 1) & mask;
+        probes = probes + 1;
+    }
+    0u64
+}
+
 pub fn thir_init(thir: mut_view<Thir>) {
     type_interner_init(mut_view(thir.interner));
     ptr_typemap_init(mut_view(thir.expr_types));
@@ -2264,9 +2403,27 @@ pub fn thir_init(thir: mut_view<Thir>) {
     ptr_substmap_init(mut_view(thir.expr_substs));
     ptr_substmap_init(mut_view(thir.pat_substs));
     ptr_trymap_init(mut_view(thir.expr_try_info));
+    ptr_u64map_init(mut_view(thir.item_target_features));
+    thir.session_target_features = X64_FEATURE_BASELINE;
+    thir.tf_allowed_spans = 0 as *mut Span;
+    thir.tf_allowed_span_count = 0;
+    thir.tf_allowed_span_cap = 0;
 }
 
 pub fn thir_free(thir: mut_view<Thir>) {
+    if thir.tf_allowed_span_cap > 0 && (thir.tf_allowed_spans as usize) != 0 {
+        unsafe {
+            heap_free(
+                thir.tf_allowed_spans as *mut u8,
+                mul_usize(thir.tf_allowed_span_cap, size_of<Span>()),
+                align_of<Span>()
+            );
+        }
+    }
+    thir.tf_allowed_spans = 0 as *mut Span;
+    thir.tf_allowed_span_count = 0;
+    thir.tf_allowed_span_cap = 0;
+    ptr_u64map_free(mut_view(thir.item_target_features));
     ptr_trymap_free(mut_view(thir.expr_try_info));
     ptr_substmap_free(mut_view(thir.pat_substs));
     ptr_substmap_free(mut_view(thir.expr_substs));
@@ -2300,6 +2457,62 @@ pub fn thir_get_pat_type(thir: view<Thir>, pat: *const HirPat) -> *mut TypeId {
 
 pub fn thir_set_item_type(thir: mut_view<Thir>, item: *const HirItem, ty: TypeId) {
     ptr_typemap_insert(mut_view(thir.item_types), item as usize, ty);
+}
+
+pub fn thir_set_item_target_features(thir: mut_view<Thir>, item: *const HirItem, features: u64) {
+    ptr_u64map_insert(mut_view(thir.item_target_features), item as usize, features);
+}
+
+pub fn thir_get_item_target_features(thir: view<Thir>, item: *const HirItem) -> u64 {
+    if (item as usize) == 0 {
+        return 0u64;
+    }
+    let v = ptr_u64map_get(view(thir.item_target_features), item as usize);
+    if v != 0u64 {
+        return v;
+    }
+    unsafe { (*item).target_features }
+}
+
+pub fn thir_record_tf_allowed_span(thir: mut_view<Thir>, sp: view<Span>) {
+    if thir.tf_allowed_span_count >= thir.tf_allowed_span_cap {
+        let new_cap: usize = if thir.tf_allowed_span_cap == 0 { 16 } else { mul_usize(thir.tf_allowed_span_cap, 2) };
+        let new_buf = unsafe { heap_alloc(mul_usize(new_cap, size_of<Span>()), align_of<Span>()) as *mut Span };
+        if thir.tf_allowed_span_count > 0 && (thir.tf_allowed_spans as usize) != 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<Span>(thir.tf_allowed_spans as *const Span, new_buf, thir.tf_allowed_span_count);
+                heap_free(
+                    thir.tf_allowed_spans as *mut u8,
+                    mul_usize(thir.tf_allowed_span_cap, size_of<Span>()),
+                    align_of<Span>()
+                );
+            }
+        }
+        thir.tf_allowed_spans = new_buf;
+        thir.tf_allowed_span_cap = new_cap;
+    }
+    let dst = unsafe { span_at(thir.tf_allowed_spans, thir.tf_allowed_span_count) };
+    unsafe {
+        (*dst).file.v = sp.file.v;
+        (*dst).start = sp.start;
+        (*dst).end = sp.end;
+    }
+    thir.tf_allowed_span_count = thir.tf_allowed_span_count + 1;
+}
+
+pub fn thir_is_tf_span_allowed(thir: view<Thir>, sp: view<Span>) -> bool {
+    if (thir.tf_allowed_spans as usize) == 0 || thir.tf_allowed_span_count == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < thir.tf_allowed_span_count {
+        let p = unsafe { span_at(thir.tf_allowed_spans, i) };
+        if unsafe { (*p).file.v == sp.file.v && (*p).start == sp.start && (*p).end == sp.end } {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
 }
 
 pub fn thir_get_item_type(thir: view<Thir>, item: *const HirItem) -> *mut TypeId {

@@ -83,6 +83,7 @@ use compiler.diag.code.AX_CTM_CAPABILITY_DENIED
 use compiler.diag.code.AX_TYPE_UNION_INIT_FIELD_COUNT
 use compiler.diag.code.AX_TYPE_UNALIGNED_PACKED_REF
 use compiler.diag.code.AX_TYPE_ADDR_SPACE_MISMATCH
+use compiler.diag.code.AX_TARGET_FEATURE_MISMATCH
 use compiler.diag.code.DiagCode
 use compiler.diag.code.DiagDataKind
 use compiler.diag.code.diag_code_default_message
@@ -221,6 +222,13 @@ use compiler.hir.hir.HirVariantDecl
 use compiler.hir.hir.HirVis
 use compiler.hir.hir.HirWhereClause
 use compiler.hir.hir.HirWherePred
+use compiler.hir.hir.X64_FEAT_SSE4_1
+use compiler.hir.hir.X64_FEAT_SSE4_2
+use compiler.hir.hir.X64_FEATURE_BASELINE
+use compiler.hir.hir.x64_feature_bit_from_bytes
+use compiler.hir.hir.x64_expand_implied_features
+use compiler.hir.hir.x64_effective_features
+use compiler.hir.hir.x64_intrinsic_required_features
 use compiler.types.layout.type_align
 use compiler.types.layout.type_size
 use compiler.types.types.AxType
@@ -384,6 +392,8 @@ use compiler.types.types.thir_set_expr_variant
 use compiler.types.types.thir_set_item_type
 use compiler.types.types.thir_set_param_type
 use compiler.types.types.thir_set_sym_type
+use compiler.types.types.thir_get_item_target_features
+use compiler.types.types.thir_record_tf_allowed_span
 use compiler.types.types.type_get
 use compiler.types.types.type_is_copy
 use compiler.types.types.type_is_int
@@ -878,6 +888,9 @@ pub fn intern_fn_ty_full(
         (*sp).param_count = param_count;
         (*sp).ret_type.v = ret_type.v;
         (*sp).def = def;
+        if (def as usize) != 0 {
+            (*sp).target_features = (*def).target_features;
+        }
     }
     intern_type(mut_view(*ti), unsafe { view(*sp) })
 }
@@ -16721,5 +16734,493 @@ pub fn typeck_dedup_unsafe_diags_under_forbid(
             continue;
         }
         i = i + 1;
+    }
+}
+
+// =============================================================================
+// T476 (SPEC-44 AXS-CPU-011..012):
+// Target-Feature Call-Site & Function-Pointer Coercion Legality Checker
+// =============================================================================
+
+struct TargetFeatureCheckCtx {
+    hir: *const HirFile,
+    thir: *mut Thir,
+    sink: *mut DiagSink,
+    interner: *const StrInterner,
+    session_features: u64,
+    fn_features: u64,
+    guarded_features: u64,
+    in_unsafe: bool,
+}
+
+fn tf_sv_eq_is_x86_feature_detected(ptr: *const u8, len: usize) -> bool {
+    if len != 23 || (ptr as usize) == 0 {
+        return false;
+    }
+    unsafe {
+        *(ptr + 0) == 105u8 && *(ptr + 1) == 115u8 && *(ptr + 2) == 95u8 &&
+        *(ptr + 3) == 120u8 && *(ptr + 4) == 56u8 && *(ptr + 5) == 54u8 &&
+        *(ptr + 6) == 95u8 && *(ptr + 7) == 102u8 && *(ptr + 8) == 101u8 &&
+        *(ptr + 9) == 97u8 && *(ptr + 10) == 116u8 && *(ptr + 11) == 117u8 &&
+        *(ptr + 12) == 114u8 && *(ptr + 13) == 101u8 && *(ptr + 14) == 95u8 &&
+        *(ptr + 15) == 100u8 && *(ptr + 16) == 101u8 && *(ptr + 17) == 116u8 &&
+        *(ptr + 18) == 101u8 && *(ptr + 19) == 99u8 && *(ptr + 20) == 116u8 &&
+        *(ptr + 21) == 101u8 && *(ptr + 22) == 100u8
+    }
+}
+
+fn tf_has_feature_fn_bit(ptr: *const u8, len: usize) -> u64 {
+    if (ptr as usize) == 0 || len < 7 {
+        return 0u64;
+    }
+    // prefix "has_"
+    if !(unsafe { *(ptr + 0) == 104u8 && *(ptr + 1) == 97u8 && *(ptr + 2) == 115u8 && *(ptr + 3) == 95u8 }) {
+        return 0u64;
+    }
+    let sub_ptr = unsafe { ptr + 4 };
+    let sub_len = len - 4;
+    // "sse41" / "sse42" aliases used by std.arch.detect.has_sse41 / has_sse42
+    if sub_len == 5 && (unsafe { *(sub_ptr + 0) == 115u8 && *(sub_ptr + 1) == 115u8 && *(sub_ptr + 2) == 101u8 && *(sub_ptr + 3) == 52u8 }) {
+        let last = unsafe { *(sub_ptr + 4) };
+        if last == 49u8 { return X64_FEAT_SSE4_1; }
+        if last == 50u8 { return X64_FEAT_SSE4_2; }
+    }
+    x64_feature_bit_from_bytes(sub_ptr, sub_len)
+}
+
+fn tf_callee_name_sv(cx: view<TargetFeatureCheckCtx>, callee: *mut HirExpr) -> StrView {
+    if (callee as usize) == 0 {
+        return StrView { ptr: 0 as *const u8, len: 0 };
+    }
+    let ck: u8 = unsafe { (*callee).kind };
+    if ck != HIR_EXPR_PATH {
+        return StrView { ptr: 0 as *const u8, len: 0 };
+    }
+    let dn_ptr: *const u8 = unsafe { (*callee).path.def_name.ptr };
+    let dn_len: usize = unsafe { (*callee).path.def_name.len };
+    if dn_len > 0 && (dn_ptr as usize) != 0 {
+        return StrView { ptr: dn_ptr, len: dn_len };
+    }
+    let nv: u32 = unsafe { (*callee).path.name.v };
+    if nv != 0u32 && (cx.interner as usize) != 0 {
+        return unsafe { interner_get(view(*cx.interner), StrId { v: nv }) };
+    }
+    StrView { ptr: 0 as *const u8, len: 0 }
+}
+
+// Feature bits proven by a string-literal argument of `is_x86_feature_detected("<feat>")`.
+fn tf_detect_call_arg_features(arg: *mut HirExpr) -> u64 {
+    if (arg as usize) == 0 {
+        return 0u64;
+    }
+    let ak: u8 = unsafe { (*arg).kind };
+    if ak != HIR_EXPR_LITERAL {
+        return 0u64;
+    }
+    let lit_kind = unsafe { (*arg).literal.kind };
+    if lit_kind != TOK_STR {
+        return 0u64;
+    }
+    let sptr: *const u8 = unsafe { (*arg).literal.str_ptr };
+    let slen: usize = unsafe { (*arg).literal.str_len };
+    let bit: u64 = x64_feature_bit_from_bytes(sptr, slen);
+    if bit == 0u64 {
+        return 0u64;
+    }
+    x64_expand_implied_features(bit)
+}
+
+fn tf_extract_detected_features(cx: view<TargetFeatureCheckCtx>, cond: *mut HirExpr) -> u64 {
+    if (cond as usize) == 0 {
+        return 0u64;
+    }
+    let k: u8 = unsafe { (*cond).kind };
+    if k == HIR_EXPR_BINARY {
+        let op: u8 = unsafe { (*cond).op };
+        if op != BINOP_LOGAND {
+            return 0u64;
+        }
+        let lhs: *mut HirExpr = unsafe { (*cond).left };
+        let rhs: *mut HirExpr = unsafe { (*cond).right };
+        let l: u64 = tf_extract_detected_features(view(*cx), lhs);
+        let r: u64 = tf_extract_detected_features(view(*cx), rhs);
+        return l | r;
+    }
+    if k != HIR_EXPR_CALL {
+        return 0u64;
+    }
+    let callee: *mut HirExpr = unsafe { (*cond).callee };
+    let name_sv = tf_callee_name_sv(view(*cx), callee);
+    let n_ptr: *const u8 = name_sv.ptr;
+    let n_len: usize = name_sv.len;
+    if tf_sv_eq_is_x86_feature_detected(n_ptr, n_len) {
+        let first_arg: *mut HirExpr = unsafe { (*cond).args };
+        return tf_detect_call_arg_features(first_arg);
+    }
+    let hbit: u64 = tf_has_feature_fn_bit(n_ptr, n_len);
+    if hbit == 0u64 {
+        return 0u64;
+    }
+    x64_expand_implied_features(hbit)
+}
+
+fn tf_block_diverges(blk: *mut HirBlock) -> bool {
+    if (blk as usize) == 0 {
+        return false;
+    }
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    let mut last: *mut HirStmt = 0 as *mut HirStmt;
+    while (st as usize) != 0 {
+        last = st;
+        st = unsafe { (*st).next };
+    }
+    if (last as usize) == 0 {
+        return false;
+    }
+    if (unsafe { (*last).kind }) == HIR_STMT_EXPR {
+        let ex = unsafe { (*last).expr };
+        if (ex as usize) != 0 && (unsafe { (*ex).kind }) == HIR_EXPR_JUMP {
+            return true;
+        }
+    }
+    false
+}
+
+fn tf_item_required_features(cx: view<TargetFeatureCheckCtx>, it: *const HirItem) -> u64 {
+    if (it as usize) == 0 {
+        return 0u64;
+    }
+    let explicit = unsafe { thir_get_item_target_features(view(*cx.thir), it) };
+    if explicit != 0u64 {
+        return explicit;
+    }
+    // Check target-specific `std.arch.x86_64` intrinsics declared with `@intrinsic` (SPEC-44 AXS-CPU-011).
+    if (cx.interner as usize) != 0 && (unsafe { (*it).kind }) == HIR_ITEM_FN {
+        let mut is_intr = false;
+        let mut a: *mut HirAttr = unsafe { (*it).attrs };
+        while (a as usize) != 0 {
+            let asv = unsafe { interner_get(view(*cx.interner), StrId { v: (*a).name.v }) };
+            if asv.len == 9 && (asv.ptr as usize) != 0 && (unsafe {
+                *(asv.ptr + 0) == 105u8 && *(asv.ptr + 1) == 110u8 && *(asv.ptr + 2) == 116u8 &&
+                *(asv.ptr + 3) == 114u8 && *(asv.ptr + 4) == 105u8 && *(asv.ptr + 5) == 110u8 &&
+                *(asv.ptr + 6) == 115u8 && *(asv.ptr + 7) == 105u8 && *(asv.ptr + 8) == 99u8
+            }) {
+                is_intr = true;
+                break;
+            }
+            a = unsafe { (*a).next };
+        }
+        if is_intr {
+            let nsv = unsafe { interner_get(view(*cx.interner), StrId { v: (*it).name.v }) };
+            return x64_intrinsic_required_features(nsv.ptr, nsv.len);
+        }
+    }
+    0u64
+}
+
+fn tf_item_by_sym(cx: view<TargetFeatureCheckCtx>, sym_v: u32) -> *const HirItem {
+    unsafe_find_item_by_sym(cx.hir, cx.thir as *const Thir, SymbolId { v: sym_v })
+}
+
+// Features required by the callee of a direct call: the item's `@target_feature` / intrinsic mask, plus the
+// mask carried on the callee's fn type.
+fn tf_call_required_features(cx: view<TargetFeatureCheckCtx>, callee: *mut HirExpr) -> u64 {
+    if (callee as usize) == 0 {
+        return 0u64;
+    }
+    let mut req: u64 = 0u64;
+    if (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+        let csym_v: u32 = unsafe { (*callee).path.symbol.v };
+        if csym_v != 0u32 {
+            let it = tf_item_by_sym(cx, csym_v);
+            req = tf_item_required_features(cx, it);
+        }
+    }
+    let cty_id = unsafe { thir_get_expr_type(view(*cx.thir), callee) };
+    let cty_v: u32 = cty_id.v;
+    if cty_v != 0u32 {
+        let ct = unsafe { type_get(view((*cx.thir).interner), TypeId { v: cty_v }) };
+        if (ct as usize) != 0 && (unsafe { (*ct).kind }) == TY_FN {
+            req = req | (unsafe { (*ct).target_features });
+        }
+    }
+    req
+}
+
+fn tf_check_call_req(cx: mut_view<TargetFeatureCheckCtx>, req: u64, sp: Span) {
+    if req == 0u64 {
+        return;
+    }
+    let static_avail = cx.fn_features;
+    let missing_static = req & (static_avail ^ 0xFFFFFFFFFFFFFFFFu64);
+    if missing_static == 0u64 {
+        // Recorded so the MIR verifier, which sees closure bodies without their enclosing fn's features,
+        // agrees with this check.
+        unsafe { thir_record_tf_allowed_span(mut_view(*cx.thir), view(sp)); }
+        return;
+    }
+    let guarded_avail = cx.fn_features | cx.guarded_features;
+    let missing_guarded = req & (guarded_avail ^ 0xFFFFFFFFFFFFFFFFu64);
+    if cx.in_unsafe || missing_guarded == 0u64 {
+        unsafe { thir_record_tf_allowed_span(mut_view(*cx.thir), view(sp)); }
+        return;
+    }
+    // Also recorded: the call site is already diagnosed, the MIR verifier must not report it a second time.
+    unsafe { thir_record_tf_allowed_span(mut_view(*cx.thir), view(sp)); }
+    report_typeck_diag(unsafe { mut_view(*cx.sink) }, AX_TARGET_FEATURE_MISMATCH, sp.file.v, sp.start, sp.end);
+}
+
+// Features established by an early-return guard statement `if !is_x86_feature_detected("f") { return ...; }`:
+// every statement after it in the same block runs only when the feature was detected.
+fn tf_early_return_guard_features(cx: view<TargetFeatureCheckCtx>, ex: *mut HirExpr) -> u64 {
+    if (ex as usize) == 0 {
+        return 0u64;
+    }
+    let ek: u8 = unsafe { (*ex).kind };
+    if ek != HIR_EXPR_IF {
+        return 0u64;
+    }
+    let else_b: *mut HirExpr = unsafe { (*ex).else_branch };
+    if (else_b as usize) != 0 {
+        return 0u64;
+    }
+    let then_b: *mut HirBlock = unsafe { (*ex).block };
+    if !tf_block_diverges(then_b) {
+        return 0u64;
+    }
+    let cond: *mut HirExpr = unsafe { (*ex).cond };
+    if (cond as usize) == 0 {
+        return 0u64;
+    }
+    let ck: u8 = unsafe { (*cond).kind };
+    let cop: u8 = unsafe { (*cond).op };
+    if ck != HIR_EXPR_UNARY || cop != UNOP_NOT {
+        return 0u64;
+    }
+    let inner: *mut HirExpr = unsafe { (*cond).inner };
+    tf_extract_detected_features(cx, inner)
+}
+
+fn tf_check_block(cx: mut_view<TargetFeatureCheckCtx>, blk: *mut HirBlock) {
+    if (blk as usize) == 0 {
+        return;
+    }
+    let saved_guard = cx.guarded_features;
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        let sk = unsafe { (*st).kind };
+        if sk == HIR_STMT_LET {
+            tf_check_expr(mut_view(*cx), unsafe { (*st).expr }, false);
+            tf_check_block(mut_view(*cx), unsafe { (*st).else_block });
+        } else if sk == HIR_STMT_ASSIGN {
+            tf_check_expr(mut_view(*cx), unsafe { (*st).left }, false);
+            tf_check_expr(mut_view(*cx), unsafe { (*st).right }, false);
+        } else if sk == HIR_STMT_EXPR {
+            let ex = unsafe { (*st).expr };
+            tf_check_expr(mut_view(*cx), ex, false);
+            // Early-return guard: `if !is_x86_feature_detected("avx2") { return ...; }`
+            let added: u64 = tf_early_return_guard_features(view(*cx), ex);
+            if added != 0u64 {
+                cx.guarded_features = cx.guarded_features | added;
+            }
+        }
+        st = unsafe { (*st).next };
+    }
+    cx.guarded_features = saved_guard;
+}
+
+fn tf_check_expr_list(cx: mut_view<TargetFeatureCheckCtx>, head: *mut HirExpr) {
+    let mut cur = head;
+    while (cur as usize) != 0 {
+        tf_check_expr(mut_view(*cx), cur, false);
+        cur = unsafe { (*cur).next };
+    }
+}
+
+fn tf_check_expr(cx: mut_view<TargetFeatureCheckCtx>, cur: *mut HirExpr, in_callee_pos: bool) {
+    if (cur as usize) == 0 {
+        return;
+    }
+    let k = unsafe { (*cur).kind };
+    if k == HIR_EXPR_BLOCK {
+        tf_check_block(mut_view(*cx), unsafe { (*cur).block });
+    } else if k == HIR_EXPR_UNSAFE {
+        let saved = cx.in_unsafe;
+        cx.in_unsafe = true;
+        tf_check_block(mut_view(*cx), unsafe { (*cur).block });
+        cx.in_unsafe = saved;
+    } else if k == HIR_EXPR_IF {
+        let cond = unsafe { (*cur).cond };
+        tf_check_expr(mut_view(*cx), cond, false);
+        let added = tf_extract_detected_features(view(*cx), cond);
+        let saved_g = cx.guarded_features;
+        cx.guarded_features = saved_g | added;
+        tf_check_block(mut_view(*cx), unsafe { (*cur).block });
+        cx.guarded_features = saved_g;
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).else_branch }, false);
+    } else if k == HIR_EXPR_MATCH {
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).inner }, false);
+        let mut arm: *mut HirMatchArm = unsafe { (*cur).arms };
+        while (arm as usize) != 0 {
+            tf_check_expr(mut_view(*cx), unsafe { (*arm).guard }, false);
+            tf_check_expr(mut_view(*cx), unsafe { (*arm).body }, false);
+            arm = unsafe { (*arm).next };
+        }
+    } else if k == HIR_EXPR_LOOP {
+        tf_check_block(mut_view(*cx), unsafe { (*cur).block });
+    } else if k == HIR_EXPR_WHILE {
+        let cond = unsafe { (*cur).cond };
+        tf_check_expr(mut_view(*cx), cond, false);
+        let added = tf_extract_detected_features(view(*cx), cond);
+        let saved_g = cx.guarded_features;
+        cx.guarded_features = saved_g | added;
+        tf_check_block(mut_view(*cx), unsafe { (*cur).block });
+        cx.guarded_features = saved_g;
+    } else if k == HIR_EXPR_FOR {
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).iter }, false);
+        tf_check_block(mut_view(*cx), unsafe { (*cur).block });
+    } else if k == HIR_EXPR_CALL {
+        let callee = unsafe { (*cur).callee };
+        let args = unsafe { (*cur).args };
+        let req = tf_call_required_features(view(*cx), callee);
+        tf_check_call_req(mut_view(*cx), req, unsafe { (*cur).span });
+        if req != 0u64 && (callee as usize) != 0 {
+            // Closure bodies lower the call terminator with the callee's span: this site is decided here too.
+            unsafe { thir_record_tf_allowed_span(mut_view(*cx.thir), view((*callee).span)); }
+        }
+        tf_check_expr(mut_view(*cx), callee, true);
+        tf_check_expr_list(mut_view(*cx), args);
+    } else if k == HIR_EXPR_METHOD_CALL {
+        let recv = unsafe { (*cur).receiver };
+        let args = unsafe { (*cur).args };
+        let m_slot = unsafe { thir_get_expr_method(view(*cx.thir), cur) };
+        let m_it: *const HirItem = if (m_slot as usize) != 0 { unsafe { *m_slot } } else { 0 as *const HirItem };
+        let req = tf_item_required_features(view(*cx), m_it);
+        tf_check_call_req(mut_view(*cx), req, unsafe { (*cur).span });
+        tf_check_expr(mut_view(*cx), recv, false);
+        tf_check_expr_list(mut_view(*cx), args);
+    } else if k == HIR_EXPR_PATH {
+        // SPEC-44 AXS-CPU-012: coercing/taking a `@target_feature` fn as a first-class fn pointer
+        // outside `unsafe` is rejected with `AX_TARGET_FEATURE_MISMATCH`.
+        if !in_callee_pos && !cx.in_unsafe {
+            let psym_v = unsafe { (*cur).path.symbol.v };
+            if psym_v != 0u32 {
+                let it = tf_item_by_sym(view(*cx), psym_v);
+                if (it as usize) != 0 && (unsafe { (*it).kind }) == HIR_ITEM_FN {
+                    let req = tf_item_required_features(view(*cx), it);
+                    let missing = req & (cx.session_features ^ 0xFFFFFFFFFFFFFFFFu64);
+                    if missing != 0u64 {
+                        let sp = unsafe { (*cur).span };
+                        report_typeck_diag(unsafe { mut_view(*cx.sink) }, AX_TARGET_FEATURE_MISMATCH, sp.file.v, sp.start, sp.end);
+                    }
+                }
+            }
+        }
+    } else if k == HIR_EXPR_BINARY {
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).left }, false);
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).right }, false);
+    } else if k == HIR_EXPR_UNARY || k == HIR_EXPR_VIEW || k == HIR_EXPR_JUMP || k == HIR_EXPR_CAST || k == HIR_EXPR_TRY || k == HIR_EXPR_AWAIT || k == HIR_EXPR_COMPTIME {
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).inner }, false);
+        if k == HIR_EXPR_COMPTIME {
+            tf_check_block(mut_view(*cx), unsafe { (*cur).block });
+        }
+    } else if k == HIR_EXPR_ARRAY {
+        tf_check_expr_list(mut_view(*cx), unsafe { (*cur).elems });
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).count_expr }, false);
+    } else if k == HIR_EXPR_TUPLE {
+        tf_check_expr_list(mut_view(*cx), unsafe { (*cur).elems });
+    } else if k == HIR_EXPR_STRUCT {
+        let mut f: *mut HirFieldInit = unsafe { (*cur).fields };
+        while (f as usize) != 0 {
+            tf_check_expr(mut_view(*cx), unsafe { (*f).expr }, false);
+            f = unsafe { (*f).next };
+        }
+    } else if k == HIR_EXPR_CLOSURE {
+        // A closure body may run outside the guarded region it is written in, so detection guards do not
+        // carry into it; an enclosing `unsafe` scope and the enclosing fn's own features do (lexical).
+        let saved_g = cx.guarded_features;
+        cx.guarded_features = 0u64;
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).body }, false);
+        cx.guarded_features = saved_g;
+    } else if k == HIR_EXPR_RANGE {
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).start_expr }, false);
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).end_expr }, false);
+    } else if k == HIR_EXPR_FIELD || k == HIR_EXPR_TUPLE_INDEX {
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).base }, false);
+    } else if k == HIR_EXPR_INDEX {
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).base }, false);
+        tf_check_expr(mut_view(*cx), unsafe { (*cur).index_arg }, false);
+    }
+}
+
+pub fn typeck_check_target_features(
+    hir_file: view<HirFile>,
+    thir: mut_view<Thir>,
+    sink: mut_view<DiagSink>,
+    interner: view<StrInterner>,
+    session_features: u64
+) {
+    let eff_sess = x64_expand_implied_features(session_features | X64_FEATURE_BASELINE);
+    thir.session_target_features = eff_sess;
+
+    let hir_ptr = unsafe { address_of(hir_file.items) as *const HirFile };
+    let thir_ptr = unsafe { address_of_mut(thir.interner.arena.head) as *mut Thir };
+    let sink_ptr = unsafe { address_of_mut(sink.arena.head) as *mut DiagSink };
+    let int_ptr = unsafe { address_of(interner.bytes.head) as *const StrInterner };
+    let mut cx = TargetFeatureCheckCtx {
+        hir: hir_ptr,
+        thir: thir_ptr,
+        sink: sink_ptr,
+        interner: int_ptr,
+        session_features: eff_sess,
+        fn_features: eff_sess,
+        guarded_features: 0u64,
+        in_unsafe: false,
+    };
+
+    let mut top_it: *mut HirItem = hir_file.items;
+    while (top_it as usize) != 0 {
+        let tk = unsafe { (*top_it).kind };
+        // Closure items lifted by `finish_closure_item` (symbols 0x40000000..0x50000000) share their body with
+        // the closure expression, which is checked lexically inside its enclosing fn (unsafe scope, features).
+        let top_sym_v: u32 = unsafe { (*top_it).symbol.v };
+        let is_lifted_closure = top_sym_v >= 0x40000000u32 && top_sym_v < 0x50000000u32;
+        // Trait default-method instances (`tc_is_default_inst`) clone the trait's default body per implementing
+        // type; the body is checked once, as a member of the `HIR_ITEM_TRAIT` below.
+        if tk == HIR_ITEM_FN && !is_lifted_closure && !tc_is_default_inst(top_it as *const HirItem) {
+            let orig_m = find_orig_impl_member_with_thir(hir_file, thir_ptr as *const Thir, top_it);
+            if (orig_m as usize) == 0 {
+                let body_blk: *mut HirBlock = unsafe { (*top_it).body };
+                if (body_blk as usize) != 0 {
+                    cx.fn_features = x64_effective_features(eff_sess, unsafe { (*top_it).target_features });
+                    cx.guarded_features = 0u64;
+                    cx.in_unsafe = unsafe { (*top_it).is_unsafe };
+                    tf_check_block(mut_view(cx), body_blk);
+                }
+            }
+        } else if tk == HIR_ITEM_IMPL || tk == HIR_ITEM_TRAIT {
+            let mut m: *mut HirItem = unsafe { (*top_it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN && !tc_is_default_inst(m as *const HirItem) {
+                    let body_blk: *mut HirBlock = unsafe { (*m).body };
+                    if (body_blk as usize) != 0 {
+                        cx.fn_features = x64_effective_features(eff_sess, unsafe { (*m).target_features });
+                        cx.guarded_features = 0u64;
+                        cx.in_unsafe = unsafe { (*m).is_unsafe };
+                        tf_check_block(mut_view(cx), body_blk);
+                    }
+                }
+                m = unsafe { (*m).next };
+            }
+        } else if tk == HIR_ITEM_CONST || tk == HIR_ITEM_STATIC {
+            let ex: *mut HirExpr = unsafe { (*top_it).expr };
+            if (ex as usize) != 0 {
+                cx.fn_features = eff_sess;
+                cx.guarded_features = 0u64;
+                cx.in_unsafe = false;
+                tf_check_expr(mut_view(cx), ex, false);
+            }
+        }
+        top_it = unsafe { (*top_it).next };
     }
 }
