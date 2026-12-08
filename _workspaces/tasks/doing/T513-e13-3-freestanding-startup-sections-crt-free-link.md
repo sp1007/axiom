@@ -8,15 +8,16 @@ model: sonnet
 gate_model: sonnet
 depends: [T512, T537]
 priority: 162
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 timeout_min: 480
 paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/freestanding]
 locks: [compiler/driver/pipeline.ax, compiler/backend/session.ax, compiler/types/typeck.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/abi/win64.ax, compiler/interp_opt/session.ax, compiler/interp/interp.ax, compiler/interp/frame.ax, compiler/types/check, compiler/mir/lower, compiler/interp/exec, compiler/driver/stages]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, 0143, 0097, tasks/0370, tasks/0455]
 covers: [REQ-ABI-055, REQ-ABI-056, REQ-ABI-083, REQ-RES-145, REQ-CAP-140, REQ-CAP-143]
-started: 2026-11-23 09:11:08
+started: 2026-12-08 12:55:38
 unblocks: 1
+agent: T513-impl
 ---
 # T513 — E13.3 — Freestanding startup, static init order, custom section layout & CRT-free native image emission
 
@@ -50,3 +51,4 @@ Emit CRT-free and `kernel32.dll`-free native binaries in `--profile freestanding
 - 2026-11-23 09:31:00 architect (T513-unblock): verified E13.3 seams against SPEC-52 and INV-LAYER-002; widened locks to the exact 9 upstream/interp files (incl. interp/frame.ax) and added timeout_min 480
 - 2026-11-23 09:34:01 unblocked (cycle 1) 
 - 2026-11-23 17:35:00 architect (T537-unblock): depends += T537 so freestanding static sections/hooks build directly on T537's MIR_LOCAL_STATIC pipeline
+- 2026-12-08 12:55:38 started (attempt 1) T513-impl

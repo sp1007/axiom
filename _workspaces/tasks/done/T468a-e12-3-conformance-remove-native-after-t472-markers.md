@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T468, T472]
 priority: 150
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p12/e12_3_simd_vectors]
 spec: [spec/SPEC-42-simd.md, spec/SPEC-43-simd-backend.md, spec/decisions/ADR-0005-plan-structure-corrections.md]
 covers: [REQ-SIMD-044, REQ-SIMD-045]
+started: 2026-12-08 12:55:37
+finished: 2026-12-08 15:25:17
 ---
 # T468a — Remove stale `native-after: T472` markers (E12.3 conformance)
 
@@ -43,3 +45,5 @@ markers stripped the directory gives `TOTAL 27 PASS 27 FAIL 0 SKIP 0` natively
 
 ## Log
 - 2026-12-08 created by architect (unblock-T473 pass): follow-up from the T472 gate, finding 2
+- 2026-12-08 12:55:37 started (attempt 1) T468a-impl
+- 2026-12-08 15:25:17 accepted by QA -> done
