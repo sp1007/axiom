@@ -1,0 +1,169 @@
+module std.core.dma
+
+// DMA buffer ownership (SPEC-52 AXS-FRE-005.2; REQ-CAP-140, REQ-CAP-143, AXS-FRE-050 `AX_CAP_DMA_ACTIVE_CONFLICT`).
+//
+//     let buf = unsafe { DmaBuffer.from_raw(region, 64) }       // CPU owns the buffer: get / set are available
+//     let xfer = buf.start_transfer(phys)                       // `buf` is MOVED into the transfer token
+//     // buf.get(0)                                             // rejected: use of moved value (device owns it)
+//     let buf = xfer.wait_complete()                            // barriers issued, CPU owns the buffer again
+//
+// The exclusion is structural. A `DmaBuffer<T>` is a move-only value; `start_transfer` consumes it and the only way to
+// get it back is `DmaTransfer.wait_complete` / `try_wait`, which return it after the completion barrier. While the
+// device owns the memory there is no value through which safe code could read or write it, so no CPU `view` or
+// `mut_view` access can be expressed (the compiler reports the access as a use after move). The pointer a transfer
+// carries is raw and unsafe to dereference.
+//
+// Physical addresses stay plain `usize` values handed to the device; they never become Axiom pointers (REQ-CAP-143).
+// The buffer memory itself is NOT owned by `DmaBuffer`: it is a pinned region provided by the caller (static pool,
+// allocator block, firmware mapping) and stays valid while the buffer or the transfer exists.
+
+use std.core.option.Option
+use std.core.result.Result
+use std.mem.mmio.volatile_load
+use std.mem.mmio.read_barrier
+use std.mem.mmio.write_barrier
+use std.mem.mmio.memory_barrier
+
+/// `len` consecutive `T` slots at `ptr` that the CPU currently owns.
+pub struct DmaBuffer<T> {
+    pub ptr: *mut T,
+    pub len: usize,
+}
+
+/// A buffer lent to a device. `status` (nullable) points at a device-updated completion word; the transfer is complete
+/// when `*status == done`. A null `status` means the engine completes synchronously (`start_transfer`).
+pub struct DmaTransfer<T> {
+    pub ptr: *mut T,
+    pub len: usize,
+    pub phys: usize,
+    pub status: *const u32,
+    pub done: u32,
+}
+
+impl<T> DmaBuffer<T> {
+    /// Wraps `len` pinned slots at `ptr`. The caller guarantees validity, alignment and exclusivity of the region.
+    pub unsafe fn from_raw(ptr: *mut T, count: usize) -> DmaBuffer<T> {
+        DmaBuffer<T> { ptr: ptr, len: count }
+    }
+
+    pub fn len(self: view<DmaBuffer<T>>) -> usize {
+        self.len
+    }
+
+    pub fn as_ptr(self: view<DmaBuffer<T>>) -> *const T {
+        self.ptr as *const T
+    }
+
+    pub fn as_mut_ptr(self: mut_view<DmaBuffer<T>>) -> *mut T {
+        self.ptr
+    }
+
+    /// Copies slot `i` out; `None` when out of range.
+    pub fn get(self: view<DmaBuffer<T>>, i: usize) -> Option<T> {
+        if i >= self.len {
+            return Option.None;
+        }
+        Option.Some(unsafe { *(self.ptr + i) })
+    }
+
+    /// Overwrites slot `i`; `false` when out of range.
+    pub fn set(self: mut_view<DmaBuffer<T>>, i: usize, v: T) -> bool {
+        if i >= self.len {
+            return false;
+        }
+        unsafe {
+            *(self.ptr + i) = v;
+        }
+        true
+    }
+
+    /// Releases the region pointer (the caller takes the buffer back from the DMA discipline).
+    pub fn into_raw(self: DmaBuffer<T>) -> *mut T {
+        self.ptr
+    }
+
+    /// Hands the buffer to a device that completes synchronously. CPU stores are made visible first
+    /// (`write_barrier`). `phys` is the bus/physical address the device is programmed with.
+    pub fn start_transfer(self: DmaBuffer<T>, phys: usize) -> DmaTransfer<T> {
+        write_barrier();
+        DmaTransfer<T> {
+            ptr: self.ptr,
+            len: self.len,
+            phys: phys,
+            status: 0 as *const u32,
+            done: 0u32,
+        }
+    }
+
+    /// Hands the buffer to a device that reports completion by writing `done_value` into `*status`.
+    pub fn start_transfer_polled(self: DmaBuffer<T>, phys: usize, status: *const u32, done_value: u32) -> DmaTransfer<T> {
+        write_barrier();
+        DmaTransfer<T> {
+            ptr: self.ptr,
+            len: self.len,
+            phys: phys,
+            status: status,
+            done: done_value,
+        }
+    }
+}
+
+impl<T> DmaTransfer<T> {
+    /// Physical address the device was programmed with.
+    pub fn phys_addr(self: view<DmaTransfer<T>>) -> usize {
+        self.phys
+    }
+
+    pub fn len(self: view<DmaTransfer<T>>) -> usize {
+        self.len
+    }
+
+    /// Device-owned region pointer (for programming descriptors); dereferencing it while the transfer is in flight is
+    /// the caller's `unsafe` responsibility.
+    pub fn as_mut_ptr(self: view<DmaTransfer<T>>) -> *mut T {
+        self.ptr
+    }
+
+    /// One volatile poll of the completion word.
+    pub fn is_complete(self: view<DmaTransfer<T>>) -> bool {
+        if self.status as usize == 0 {
+            return true;
+        }
+        let v = unsafe { volatile_load<u32>(self.status) };
+        v == self.done
+    }
+
+    /// Returns the buffer to the CPU when the transfer is complete, otherwise gives the transfer back unchanged.
+    /// Completion issues the read and full barriers before the CPU may observe device writes.
+    pub fn try_wait(self: DmaTransfer<T>) -> Result<DmaBuffer<T>, DmaTransfer<T>> {
+        if self.is_complete() {
+            read_barrier();
+            memory_barrier();
+            return Result.Ok(DmaBuffer<T> { ptr: self.ptr, len: self.len });
+        }
+        Result.Err(self)
+    }
+
+    /// Spins until the device reports completion, then returns the buffer to the CPU.
+    pub fn wait_complete(self: DmaTransfer<T>) -> DmaBuffer<T> {
+        while !self.is_complete() {
+        }
+        read_barrier();
+        memory_barrier();
+        DmaBuffer<T> { ptr: self.ptr, len: self.len }
+    }
+
+    /// Polls at most `max_polls` times; on timeout the still-active transfer is returned in `Err`.
+    pub fn wait_bounded(self: DmaTransfer<T>, max_polls: usize) -> Result<DmaBuffer<T>, DmaTransfer<T>> {
+        let mut polls: usize = 0;
+        while polls < max_polls {
+            if self.is_complete() {
+                read_barrier();
+                memory_barrier();
+                return Result.Ok(DmaBuffer<T> { ptr: self.ptr, len: self.len });
+            }
+            polls = polls + 1;
+        }
+        Result.Err(self)
+    }
+}

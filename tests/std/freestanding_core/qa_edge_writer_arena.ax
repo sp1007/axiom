@@ -1,0 +1,157 @@
+// test: run
+// modes: interp native
+// flags: --profile freestanding
+// exit: 42
+// covers: REQ-FFI-006 REQ-FFI-058 REQ-RES-170
+//
+// QA (T514 gate) boundary cross-check: edge values the engineer's tests do not hit. `BufWriter` must never write past
+// its capacity (guard bytes around the window stay untouched), must format `u64::MAX`, `i64::MIN` and the largest hex
+// value exactly, and a zero-capacity writer must truncate without touching memory. `FixedBufAllocator` must return
+// null (never panic on overflow) for `usize::MAX` sizes and absurd alignments, honour zero-size requests, and keep a
+// non-top block reserved until the top block goes away. Exit 42 = all checks held; every failure has its own code.
+module qa_edge_writer_arena
+
+use std.core.mem.address_of
+use std.core.mem.address_of_mut
+use std.core.alloc.layout.Layout
+use std.core.alloc.alloc.Allocator
+use std.core.fmt.BufWriter
+use std.alloc.FixedBufAllocator
+
+static mut WIN: [16]u8 = [0u8; 16];
+static mut POOL: [64]u8 = [0u8; 64];
+
+fn eq(w: view<BufWriter>, expect: Str) -> bool {
+    let n = len(expect);
+    if w.len() != n {
+        return false;
+    }
+    let p = unsafe { *(address_of(expect) as *const *const u8) };
+    let mut i: usize = 0;
+    while i < n {
+        if w.byte_at(i) != unsafe { *(p + i) } {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn guards_intact(lo: usize, hi: usize) -> bool {
+    // WIN[0..lo) and WIN[hi..16) must still hold the 0xEE fill.
+    let mut i: usize = 0;
+    while i < lo {
+        if unsafe { WIN[i] } != 238u8 { return false; }
+        i = i + 1;
+    }
+    let mut j: usize = hi;
+    while j < 16 {
+        if unsafe { WIN[j] } != 238u8 { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+fn fill() {
+    let mut i: usize = 0;
+    while i < 16 {
+        unsafe { WIN[i] = 238u8; }
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    // u64::MAX / i64::MIN / i64::MAX / hex extremes into an exactly sized window (4..4+20).
+    fill();
+    let base = unsafe { address_of_mut(WIN[0]) };
+    let mut w = BufWriter.new(base, 16usize);
+    let umax: u64 = ~0u64;
+    if w.write_u64(umax) { return 1i32; }
+    // 20 digits do not fit in 16 bytes: truncated to the first 16 digits, overflow flag set, no write past cap.
+    if !w.overflowed() { return 3i32; }
+    if w.len() != 16usize { return 4i32; }
+    if w.byte_at(0usize) != 49u8 { return 5i32; }
+    if w.byte_at(15usize) != 53u8 { return 6i32; }
+
+    w.clear();
+    fill();
+    let imin: i64 = (~0i64) << 63u32;
+    if w.write_i64(imin) { return 7i32; }
+    // "-9223372036854775808" is 20 bytes: truncated to "-922337203685477" (16).
+    if !eq(view(w), "-922337203685477") {
+        // 16 bytes expected
+        if w.len() != 16usize { return 8i32; }
+        return 9i32;
+    }
+
+    // Exactly-fitting hex: u64::MAX is 16 digits -> fills the window completely, flag stays clear.
+    w.clear();
+    fill();
+    if !w.write_hex_u64(umax, 1usize) { return 10i32; }
+    if !eq(view(w), "ffffffffffffffff") { return 11i32; }
+    if w.overflowed() { return 12i32; }
+    // One more byte must be refused and must not land in memory beyond the window.
+    if w.write_byte(65u8) { return 13i32; }
+    if !w.overflowed() { return 14i32; }
+
+    // Window in the middle of the buffer: writer over WIN[4..8) never touches the guards.
+    fill();
+    let mid = unsafe { address_of_mut(WIN[4]) };
+    let mut m = BufWriter.new(mid, 4usize);
+    if m.write_u64(123456u64) { return 15i32; }
+    if !eq(view(m), "1234") { return 16i32; }
+    if !guards_intact(4usize, 8usize) { return 17i32; }
+
+    // Zero capacity: every write truncates, nothing is stored.
+    fill();
+    let mut z = BufWriter.new(base, 0usize);
+    if z.write_byte(1u8) { return 18i32; }
+    if z.write_u64(5u64) { return 19i32; }
+    if z.write_str("abc") { return 20i32; }
+    if z.len() != 0usize { return 21i32; }
+    if !guards_intact(0usize, 0usize) { return 22i32; }
+
+    // FixedBufAllocator edge cases.
+    let pbase = unsafe { address_of_mut(POOL[0]) };
+    let mut a = FixedBufAllocator.new(pbase, 64usize);
+    let huge = unsafe { a.alloc(Layout { size: ~(0 as usize), align: 1usize }) };
+    if huge as usize != 0usize { return 23i32; }
+    let huge_align = unsafe { a.alloc(Layout { size: 1usize, align: 1usize << 62u32 }) };
+    if huge_align as usize != 0usize { return 24i32; }
+    if a.used() != 0usize { return 25i32; }
+    if a.live() != 0usize { return 26i32; }
+
+    // Zero-size request: succeeds, consumes nothing, counts as live.
+    let zs = unsafe { a.alloc(Layout { size: 0usize, align: 1usize }) };
+    if zs as usize == 0usize { return 27i32; }
+    if a.used() != 0usize { return 28i32; }
+
+    // Non-top deallocation keeps the space reserved; freeing the top block then only gives back the top.
+    let p1 = unsafe { a.alloc(Layout { size: 8usize, align: 1usize }) };
+    let p2 = unsafe { a.alloc(Layout { size: 8usize, align: 1usize }) };
+    if p1 as usize == 0usize { return 29i32; }
+    if p2 as usize != (p1 as usize) + 8usize { return 30i32; }
+    unsafe { a.dealloc(p1, Layout { size: 8usize, align: 1usize }); }
+    if a.used() != 16usize { return 31i32; }
+    unsafe { a.dealloc(p2, Layout { size: 8usize, align: 1usize }); }
+    if a.used() != 8usize { return 32i32; }
+
+    // A pointer the allocator does not own is ignored by dealloc.
+    let live_before = a.live();
+    unsafe { a.dealloc(address_of_mut(WIN[0]), Layout { size: 1usize, align: 1usize }); }
+    if a.live() != live_before { return 33i32; }
+    if a.used() != 8usize { return 34i32; }
+
+    // Exact exhaustion boundary: remaining bytes are allocatable, one more is not.
+    let rest = a.remaining();
+    let last = unsafe { a.alloc(Layout { size: rest, align: 1usize }) };
+    if last as usize == 0usize { return 35i32; }
+    let over = unsafe { a.alloc(Layout { size: 1usize, align: 1usize }) };
+    if over as usize != 0usize { return 36i32; }
+    return 42i32;
+}
+
+@entry
+pub fn _start() -> i32 {
+    main()
+}

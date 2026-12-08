@@ -1,0 +1,134 @@
+// test: run
+// modes: interp native
+// flags: --profile freestanding
+// exit: 42
+// covers: REQ-FFI-005 REQ-FFI-058 REQ-FFI-080 REQ-FFI-121 REQ-RES-170 REQ-CAP-140 REQ-CAP-143
+//
+// T514: `ForeignBox<T, A>` releases through its own foreign domain `A` only (never through an Axiom allocator), a
+// null pointer is never freed and `into_raw` disowns the block; `DmaBuffer` / `DmaTransfer` hand the buffer to a
+// (simulated) device and give it back after the completion word is observed. Exit 42 means every check passed.
+module t514_foreign_dma
+
+use std.core.option.Option
+use std.core.result.Result
+use std.core.mem.address_of_mut
+use std.alloc.ForeignBox
+use std.alloc.ForeignDeleter
+use std.core.dma.DmaBuffer
+use std.core.dma.DmaTransfer
+use std.mem.mmio.volatile_store
+
+static mut POOL_FREES: u32 = 0u32;
+static mut POOL_LAST: usize = 0usize;
+static mut FW_FREES: u32 = 0u32;
+static mut CELL: u64 = 77u64;
+static mut OTHER: u64 = 99u64;
+static mut DMA_REGION: [8]u32 = [0u32; 8];
+static mut DEV_STATUS: u32 = 0u32;
+
+struct PoolDeleter {}
+struct FirmwareDeleter {}
+
+impl ForeignDeleter for PoolDeleter {
+    unsafe fn free(ptr: *mut u8) {
+        POOL_FREES = POOL_FREES + 1u32;
+        POOL_LAST = ptr as usize;
+    }
+}
+
+impl ForeignDeleter for FirmwareDeleter {
+    unsafe fn free(ptr: *mut u8) {
+        FW_FREES = FW_FREES + 1u32;
+    }
+}
+
+@entry
+pub fn _start() -> i32 {
+    let cell = unsafe { address_of_mut(CELL) };
+    let other = unsafe { address_of_mut(OTHER) };
+
+    // Each box frees through ITS domain, exactly once, with its own pointer.
+    {
+        let fb = unsafe { ForeignBox<u64, PoolDeleter>.from_raw(cell, PoolDeleter {}) };
+        if fb.is_null() { return 1i32; }
+        if fb.read() != 77u64 { return 2i32; }
+    }
+    if unsafe { POOL_FREES } != 1u32 { return 3i32; }
+    if unsafe { POOL_LAST } != cell as usize { return 4i32; }
+    if unsafe { FW_FREES } != 0u32 { return 5i32; }
+
+    {
+        let mut fw = unsafe { ForeignBox<u64, FirmwareDeleter>.from_raw(other, FirmwareDeleter {}) };
+        fw.write(123u64);
+    }
+    if unsafe { FW_FREES } != 1u32 { return 6i32; }
+    if unsafe { POOL_FREES } != 1u32 { return 7i32; }
+    if unsafe { OTHER } != 123u64 { return 8i32; }
+
+    // `into_raw` gives ownership back: nothing is freed. A null pointer is never freed either.
+    {
+        let mut fb2 = unsafe { ForeignBox<u64, PoolDeleter>.from_raw(cell, PoolDeleter {}) };
+        let raw = fb2.into_raw();
+        if raw as usize != cell as usize { return 9i32; }
+        if !fb2.is_null() { return 10i32; }
+    }
+    if unsafe { POOL_FREES } != 1u32 { return 11i32; }
+    {
+        let nb = unsafe { ForeignBox<u64, PoolDeleter>.from_raw(0 as *mut u64, PoolDeleter {}) };
+        if !nb.is_null() { return 12i32; }
+    }
+    if unsafe { POOL_FREES } != 1u32 { return 13i32; }
+
+    // DMA: CPU fills the buffer, lends it to the device, takes it back after the status word says "done".
+    let region = unsafe { address_of_mut(DMA_REGION[0]) };
+    let mut buf = unsafe { DmaBuffer<u32>.from_raw(region, 8usize) };
+    if buf.len() != 8usize { return 20i32; }
+    let mut i: usize = 0;
+    while i < 8 {
+        if !buf.set(i, (i as u32) + 100u32) { return 21i32; }
+        i = i + 1;
+    }
+    if buf.set(8usize, 1u32) { return 22i32; }
+    match buf.get(8usize) {
+        Option.Some(x) => { return 23i32; },
+        Option.None => {},
+    }
+
+    let status = unsafe { address_of_mut(DEV_STATUS) };
+    let xfer = buf.start_transfer_polled(0x8000_0000usize, status as *const u32, 1u32);
+    // `buf` is moved: from here on only `xfer` exists. The device is still working, so the first wait gives it back.
+    if xfer.phys_addr() != 0x8000_0000usize { return 24i32; }
+    if xfer.is_complete() { return 25i32; }
+    let pending = xfer.try_wait();
+    let xfer2 = match pending {
+        Result.Ok(b) => { return 26i32; },
+        Result.Err(t) => t,
+    };
+    let bounded = xfer2.wait_bounded(5usize);
+    let xfer3 = match bounded {
+        Result.Ok(b) => { return 27i32; },
+        Result.Err(t) => t,
+    };
+
+    // The simulated device writes the memory it owns and then signals completion.
+    unsafe {
+        *(region + 3) = 4242u32;
+        volatile_store<u32>(status, 1u32);
+    }
+    let back = xfer3.wait_complete();
+    match back.get(3usize) {
+        Option.Some(x) => { if x != 4242u32 { return 28i32; } },
+        Option.None => { return 29i32; },
+    }
+    match back.get(7usize) {
+        Option.Some(x) => { if x != 107u32 { return 30i32; } },
+        Option.None => { return 31i32; },
+    }
+
+    // A synchronous engine (no status word) completes immediately.
+    let sync_xfer = back.start_transfer(0x9000usize);
+    if !sync_xfer.is_complete() { return 32i32; }
+    let again = sync_xfer.wait_complete();
+    if again.len() != 8usize { return 33i32; }
+    return 42i32;
+}
