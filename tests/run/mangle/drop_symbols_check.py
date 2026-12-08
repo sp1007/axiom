@@ -22,7 +22,15 @@ EXPECTED = {
     "tests/run/mangle/drop_cross_module_same_name.ax": ["Helper$drop", "Helper$drop$2"],
     "tests/run/mangle/qa_t141_same_name_drop_second_module.ax": ["Res$drop"],
     "tests/run/mangle/widget_drop_user_fn.ax": ["Widget$drop", "Widget_drop"],
+    "tests/run/mangle/drop_vs_extern_method.ax": ["Gate$drop"],
 }
+
+# program -> symbols that must NOT be defined (T541a: `bind` is the extern import, never the method;
+# `Gate$drop_<id>` is the T541 regression spelling)
+FORBIDDEN = {
+    "tests/run/mangle/drop_vs_extern_method.ax": ["bind"],
+}
+FORBIDDEN_PREFIX = ["%s$drop_" % n for n in ("Gate", "Foo", "Alpha", "Beta", "Helper", "Res", "Widget")]
 
 IMAGE_SYM_CLASS_EXTERNAL = 2
 
@@ -74,7 +82,11 @@ def main():
         if missing:
             print("FAIL %s: missing defined symbols: %s (defined: %s)" % (rel, ", ".join(missing), ", ".join(sorted(set(defined)))))
             failures += 1
-        if not dups and not missing:
+        bad = [n for n in defined if n in FORBIDDEN.get(rel, []) or any(n.startswith(p) for p in FORBIDDEN_PREFIX)]
+        if bad:
+            print("FAIL %s: forbidden defined symbols: %s" % (rel, ", ".join(sorted(bad))))
+            failures += 1
+        if not dups and not missing and not bad:
             print("ok %s" % rel)
     if failures:
         print("DROP-SYMBOLS FAIL %d" % failures)

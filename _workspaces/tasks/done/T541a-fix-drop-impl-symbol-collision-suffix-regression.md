@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T541]
 priority: 0
-status: todo
-attempts: 0
-paths: [tests/run/mangle]
+status: done
+attempts: 1
+paths: [tests/run/mangle, compiler/mir/builder.ax, _workspaces/baseline-failures.txt]
 locks: [compiler/mir/builder.ax, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/SPEC-35-async-io.md]
 covers: [REQ-ABI-018]
+started: 2026-12-08 07:31:04
+finished: 2026-12-08 12:55:22
 ---
 # T541a — Fix: Drop impl symbols suffixed since T541
 
@@ -57,3 +59,5 @@ symbol clash.
 
 ## Log
 - 2026-12-08 created by architect (unblock-T473 pass): follow-up from the T472 gate, finding 1
+- 2026-12-08 07:31:04 started (attempt 1) T541a-impl
+- 2026-12-08 12:55:22 accepted by QA -> done
