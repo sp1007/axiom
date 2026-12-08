@@ -3,6 +3,7 @@
 ## Tóm tắt
 Đặc tả này quy định hệ thống Capability (`view<T>` và `mut_view<T>`). Axiom không đòi hỏi lập trình viên viết lifetime annotation, compiler sẽ tự động kiểm tra owner-outlives. Chấp nhận *implicit temporary views* cho biểu thức và method receiver (chỉ sống đến hết statement). Cho phép *stored views* (view nằm trong struct) với điều kiện struct không outlive owner và cấm self-reference. Capability có tính chất độc quyền rạch ròi: `view` chỉ được đọc, `mut_view` đọc/ghi độc quyền.
 Con trỏ thô từ `address_of`/`address_of_mut` không phải capability (AXS-CAP-008); local kiểu view khai báo sau owner chết trước khi owner bị drop ở cuối scope (AXS-CAP-009) — ADR-0036.
+Hàm được trả về `view`/`mut_view` nếu có đúng một tham số gốc (ưu tiên `self`); view trả về giữ khoản mượn của đối số gốc ở chỗ gọi (AXS-CAP-010) — ADR-0058.
 
 ## 1. Capability Semantics
 
@@ -52,6 +53,18 @@ drop of an owner conflicts only with a view that is still used afterwards or tha
 owner (stored in a longer-lived place, returned): that is AXS-CAP-004 / `AX_CAP_OUTLIVES_OWNER`.
 [ADR-0036 §3; T141 QA round 0 note]
 
+### AXS-CAP-010: Returned Views (Single-Root Elision)
+A function may return a type containing `view<T>` / `mut_view<T>` (directly or in an aggregate,
+`Option`, tuple) iff it has a *root parameter*: the receiver if it is `self: view<Self>` or
+`self: mut_view<Self>`, otherwise the only parameter whose type contains a view. A `mut_view` return
+needs a `mut_view` root. No root, several non-receiver roots, or `mut_view` from a `view` root:
+`AX_TYPE_STORED_VIEW_ESCAPE`. In the callee every returned view must be derived from the root
+(projection, reborrow, call of a root-returning function); a view of a local or by-value parameter is
+`AX_CAP_OUTLIVES_OWNER`. At the call site the returned value is a reborrow of the root argument: its
+owner holds a read/exclusive capability for the returned value's whole live range (AXS-CAP-003/004).
+The rule reads only the signature, so it holds across modules and libraries. `Str`/slice returns are
+unchanged. [ADR-0058 D1; T514d]
+
 ## 2. Requirements for MIR
 
 The MIR must carry:
@@ -71,7 +84,13 @@ The MIR must carry:
 | AXS-CAP-008 | `let mut b = D {}; let p: *mut D = unsafe { address_of_mut(b) };` (`impl Drop for D`) | Yes (raw pointer holds no capability) | T157 |
 | AXS-CAP-009 | `let a = D {}; let va: view<D> = view(a);` (`impl Drop for D`), end of function | Yes (`va` dies before `a` is dropped) | T157 |
 | AXS-CAP-009 | `let mut keep: view<D> = view(x0); { let a = D {}; keep = view(a); } use(keep);` | No (`AX_CAP_OUTLIVES_OWNER`) | T157 |
+| AXS-CAP-010 | `fn first(self: mut_view<Buf>) -> mut_view<u32> { return mut_view(self.data[0]) }` then `let m = b.first(); m = 1u32;` | Yes (root `self`) | T514d |
+| AXS-CAP-010 | `let m = b.first(); let r = view(b); use(m);` | No (`AX_CAP_CONFLICT_READ`: `b` exclusively borrowed while `m` lives) | T514d |
+| AXS-CAP-010 | `fn pick(a: view<u32>, b: view<u32>) -> view<u32>` | No (`AX_TYPE_STORED_VIEW_ESCAPE`: two roots) | T514d |
+| AXS-CAP-010 | `fn bad(x: u32) -> view<u32> { return view(x) }` | No (`AX_TYPE_STORED_VIEW_ESCAPE`: no root) | T514d |
+| AXS-CAP-010 | `fn bad2(self: view<Buf>) -> view<u32> { let t = 1u32; return view(t) }` | No (`AX_CAP_OUTLIVES_OWNER`) | T514d |
 
 ## References
 - `docs/base/specs/0177`, `docs/base/tasks/0541`, `docs/base/tasks/0270`
 - [ADR-0014](../decisions/ADR-0014-ownership-capabilities-drop-semantics.md)
+- [ADR-0058](../decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md) (AXS-CAP-010)

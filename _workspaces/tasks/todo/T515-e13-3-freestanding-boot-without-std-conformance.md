@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T512, T513, T514]
+depends: [T512, T513, T514, T514a, T514b, T514c, T514d, T514e]
 priority: 164
 status: todo
 attempts: 0
@@ -37,3 +37,4 @@ Certify the E13.3 and P13 exit criterion ("freestanding program boots without st
 
 ## Log
 - 2026-11-03 02:02:00 created by T213 (P13 phase planning)
+- 2026-12-09 depends += T514a–T514e (architect, triage of T514 follow-ups, ADR-0058)
