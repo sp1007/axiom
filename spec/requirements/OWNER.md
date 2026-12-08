@@ -17,6 +17,8 @@ New owner requirements are appended here with the next id.
 
 | REQ-OWNER-009 | gpu | v1-full | On machines where RAM and VRAM are one physical pool (Apple Silicon, APU/iGPU, Grace/MI300A, Snapdragon/Mali), Axiom GPU programs use the shared memory without redundant copies, with the same program valid on discrete GPUs | owner 2026-11-10; ADR-0040 | T954, T955, T956, T957, T962, T963, T969, T989, T990, T991, T992 |
 
+| REQ-OWNER-011 | targets | post-v1 | Axiom can be used to write UEFI and legacy BIOS bootloaders and OS kernels, as Rust, C and Zig can: the language and compiler provide the necessary low-level primitives (freestanding and UEFI `.efi` images, raw binaries, 16/32-bit boot-stub encoding in `unsafe asm`, a higher-half kernel code model, a no-SIMD kernel feature set, privileged instructions, interrupt handlers with optional SIMD-state saving, an OS-free `core` layer with `@global_allocator` and `@panic_handler` hooks); OS-specific support (UEFI bindings, kernel helpers, demo kernel) lives in optional libraries/examples outside core/std; the capability is proven by building and booting under QEMU (REQ-OWNER-010). Tier post-v1 = not a P23 prerequisite, scheduled in P16 at normal priority | owner 2026-12-08; ADR-0057 | T514, T528, T699a, T699b, T699c, T699d, T699e, T699f, T699g, T699h, T699i, T699j, T699k |
+
 Note: rows referencing tasks will be completed with `covers:` entries by T111.
 
 Status note 2026-10-01 (audit 2026-09-30, ADR-0002..0006): no owner requirement was dropped,

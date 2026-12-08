@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_9_linux_x64_static]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, 0053, 0192, 0255, 0256]
-covers: [REQ-TGT-102, REQ-TGT-105, REQ-TGT-106, REQ-TGT-111, REQ-TGT-112]
+covers: [REQ-TGT-102, REQ-TGT-105, REQ-TGT-106, REQ-TGT-111, REQ-TGT-112, REQ-OWNER-010]
 ---
 # T652 — E16.9 — Linux x86-64 static ELF64, SysV ABI & WSL execution conformance suite
 
@@ -39,3 +39,4 @@ Certify the E16.9 exit criterion (`ROADMAP.md` §3): static Linux x86-64 ELF64 o
 
 ## Log
 - 2026-11-03 08:35:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:16 covers += REQ-OWNER-010 (metadata only)

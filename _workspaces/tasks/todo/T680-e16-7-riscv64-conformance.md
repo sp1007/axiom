@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_7_riscv64]
 spec: [spec/SPEC-87-riscv64-linux.md, 0152, tasks/0522, tasks/0784]
-covers: [REQ-TGT-197, REQ-TGT-198, REQ-TGT-199, REQ-TGT-200, REQ-TGT-201, REQ-TGT-202, REQ-TGT-203, REQ-TGT-204, REQ-TGT-205, REQ-TGT-206]
+covers: [REQ-TGT-197, REQ-TGT-198, REQ-TGT-199, REQ-TGT-200, REQ-TGT-201, REQ-TGT-202, REQ-TGT-203, REQ-TGT-204, REQ-TGT-205, REQ-TGT-206, REQ-OWNER-010]
 ---
 # T680 — E16.7 — RISC-V 64 RV64GC encoding, LP64D ABI, PCREL hi20/lo12 linking & conformance suite
 
@@ -40,3 +40,4 @@ Certify the E16.7 exit criterion (`ROADMAP.md` §3): `riscv64-linux` tier-2 targ
 
 ## Log
 - 2026-11-03 08:42:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:19 covers += REQ-OWNER-010 (metadata only)

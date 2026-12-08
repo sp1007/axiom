@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_2_linux_elf_dyn]
 spec: [spec/SPEC-82-linux-elf-dynamic.md, 0197, tasks/0563]
-covers: [REQ-TGT-305, REQ-TGT-306, REQ-TGT-309, REQ-TGT-310]
+covers: [REQ-TGT-305, REQ-TGT-306, REQ-TGT-309, REQ-TGT-310, REQ-OWNER-010]
 ---
 # T660 — E16.2 — Linux ELF PIE, GOT/PLT, shared object (.so) & libc interop conformance suite
 
@@ -40,3 +40,4 @@ Certify the E16.2 exit criterion (`ROADMAP.md` §3): Linux ELF64 Position-Indepe
 
 ## Log
 - 2026-11-03 08:37:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:16 covers += REQ-OWNER-010 (metadata only)

@@ -44,3 +44,4 @@ Implement the `x86_64-linux` System V AMD64 ABI pass, ELF64 relocatable object w
 
 ## Log
 - 2026-11-03 08:35:00 refined by T216 (added T313, T650 depends, narrow paths, covers)
+- 2026-12-08 17:02:22 architect (plan-bootloader, ADR-0057 D8): under --profile kernel the SysV lowering must never use memory below rsp (no red zone) - SPEC-92 rule

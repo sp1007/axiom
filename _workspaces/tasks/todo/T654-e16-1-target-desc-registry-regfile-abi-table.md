@@ -42,3 +42,4 @@ Implement the data-driven `TargetDesc` registry, hierarchical `RegisterFile` (re
 
 ## Log
 - 2026-11-03 08:36:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:21 architect (plan-bootloader, ADR-0057 D3): the TargetDesc registry must carry x86_64-uefi (efiapi = Win64, PE32+ EFI_APPLICATION) and x86_64-none (kernel/freestanding, code-model kernel) delivered by T699f/T699g if they landed first

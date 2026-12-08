@@ -12,7 +12,7 @@ attempts: 0
 depends: [T313, T687]
 paths: [tests/conformance/p16/e16_10_artifact_matrix]
 spec: [spec/SPEC-89-artifact-library-matrix.md, 0164, 0197, 0217, tasks/0369, tasks/0453, tasks/0563]
-covers: [REQ-TGT-106, REQ-TGT-307, REQ-TGT-308, REQ-TGT-318, REQ-TGT-320]
+covers: [REQ-TGT-106, REQ-TGT-307, REQ-TGT-308, REQ-TGT-318, REQ-TGT-320, REQ-OWNER-010]
 ---
 # T688 — E16.10 — Artifact & library matrix conformance suite
 
@@ -41,3 +41,4 @@ Build the end-to-end conformance suite (`tests/conformance/p16/e16_10_artifact_m
 
 ## Log
 - 2026-11-03 08:50:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:20 covers += REQ-OWNER-010 (metadata only)

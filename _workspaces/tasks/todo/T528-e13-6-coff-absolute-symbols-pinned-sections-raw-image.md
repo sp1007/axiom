@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/fixed_addr]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0071, 0097, tasks/0328]
-covers: [REQ-OWNER-008, REQ-OWNER-003]
+covers: [REQ-OWNER-008, REQ-OWNER-003, REQ-OWNER-011]
 ---
 # T528 — E13.6 — COFF/PE absolute symbols, pinned VMA sections & freestanding raw-binary image writer for @at / @addr
 
@@ -39,3 +39,4 @@ Emit COFF absolute symbols (`IMAGE_SYM_ABSOLUTE`) for `@at`/`@addr` overlays, pi
 
 ## Log
 - 2026-11-03 02:05:00 created by T213 (P13 phase planning)
+- 2026-12-08 17:02:21 covers += REQ-OWNER-011 (metadata only)

@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_4_macos_aarch64]
 spec: [spec/SPEC-84-macos-aarch64-macho.md, 0196, tasks/0563]
-covers: [REQ-TGT-314, REQ-TGT-315, REQ-TGT-316, REQ-TGT-317]
+covers: [REQ-TGT-314, REQ-TGT-315, REQ-TGT-316, REQ-TGT-317, REQ-OWNER-010]
 ---
 # T668 — E16.4 — macOS AArch64 ABI, Mach-O 64 container, chained fixups & ad-hoc codesign conformance suite
 
@@ -39,3 +39,4 @@ Certify the E16.4 exit criterion (`ROADMAP.md` §3): Apple ARM64 ABI compliance,
 
 ## Log
 - 2026-11-03 08:39:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:17 covers += REQ-OWNER-010 (metadata only)

@@ -13,7 +13,7 @@ attempts: 0
 paths: [tests/ci-hosted-qemu.list]
 locks: [.github/workflows/ci.yml, tools/ci_hosted.py]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
-covers: []
+covers: [REQ-OWNER-010]
 ---
 # T680a — qemu-user hosted CI jobs (ADR-0054 D1 item 8, REQ-OWNER-010)
 
@@ -34,3 +34,4 @@ way they run locally (REQ-OWNER-010).
 Full-system QEMU, freestanding images, other architectures.
 
 ## Log
+- 2026-12-08 17:02:27 covers += REQ-OWNER-010 (metadata only)

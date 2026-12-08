@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_5_android_aarch64_jni]
 spec: [spec/SPEC-85-android-aarch64-jni.md, 0198, 0200]
-covers: [REQ-TGT-270, REQ-TGT-272, REQ-TGT-273, REQ-TGT-282]
+covers: [REQ-TGT-270, REQ-TGT-272, REQ-TGT-273, REQ-TGT-282, REQ-OWNER-010]
 ---
 # T672 — E16.5 — Android AArch64 Bionic ELF (.so/PIE) & JNI ownership/exception bridge conformance suite
 
@@ -40,3 +40,4 @@ Certify the E16.5 exit criterion (`ROADMAP.md` §3): `aarch64-android` Bionic EL
 
 ## Log
 - 2026-11-03 08:40:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:18 covers += REQ-OWNER-010 (metadata only)

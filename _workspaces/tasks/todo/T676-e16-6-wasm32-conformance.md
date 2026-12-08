@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_6_wasm32]
 spec: [spec/SPEC-86-wasm32-backend.md, tasks/0523, tasks/0784]
-covers: [REQ-TGT-264, REQ-TGT-265, REQ-TGT-274, REQ-TGT-275, REQ-TGT-276, REQ-TGT-277, REQ-TGT-278, REQ-TGT-279, REQ-TGT-280, REQ-TGT-281, REQ-TGT-283, REQ-TGT-284]
+covers: [REQ-TGT-264, REQ-TGT-265, REQ-TGT-274, REQ-TGT-275, REQ-TGT-276, REQ-TGT-277, REQ-TGT-278, REQ-TGT-279, REQ-TGT-280, REQ-TGT-281, REQ-TGT-283, REQ-TGT-284, REQ-OWNER-010]
 ---
 # T676 — E16.6 — WASM32 structured CFG, linear memory ownership, .wasm validator & WASI conformance suite
 
@@ -40,3 +40,4 @@ Certify the E16.6 exit criterion (`ROADMAP.md` §3): `wasm32` tier-2 target back
 
 ## Log
 - 2026-11-03 08:41:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:18 covers += REQ-OWNER-010 (metadata only)

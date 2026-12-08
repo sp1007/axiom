@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_8_cross_compile]
 spec: [spec/SPEC-88-cross-compilation-platform-layer.md, 0097, 0220, tasks/0336, tasks/0453, tasks/0587]
-covers: [REQ-TOOL-001, REQ-TGT-318, REQ-TGT-326]
+covers: [REQ-TOOL-001, REQ-TGT-318, REQ-TGT-326, REQ-OWNER-010]
 ---
 # T684 — E16.8 — Any-host-to-any-target cross-compilation, @cfg matrix & OS platform layer conformance suite
 
@@ -40,3 +40,4 @@ Certify the E16.8 exit criterion (`ROADMAP.md` §3): any host builds for any sup
 
 ## Log
 - 2026-11-03 08:43:00 created by T216 (P16 phase planning)
+- 2026-12-08 17:02:19 covers += REQ-OWNER-010 (metadata only)
