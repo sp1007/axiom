@@ -8,11 +8,12 @@ model: sonnet
 gate_model: sonnet
 depends: [T512, T513]
 priority: 163
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/core, std/alloc, tests/std/freestanding_core]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, 0143, 0097, tasks/0358, tasks/0359]
 covers: [REQ-FFI-006, REQ-FFI-009, REQ-FFI-020, REQ-FFI-024, REQ-FFI-058, REQ-ABI-078, REQ-FFI-080, REQ-RES-170, REQ-FFI-121, REQ-OWNER-011]
+started: 2026-12-08 23:21:32
 ---
 # T514 — E13.3 — Freestanding std.core subset, explicit panic/alloc/DMA hooks & zero-OS runtime layer
 
@@ -40,3 +41,4 @@ Ensure `std/core` (and optional `std/alloc` with a user-supplied allocator) comp
 ## Log
 - 2026-11-03 02:02:00 created by T213 (P13 phase planning)
 - 2026-12-08 17:02:20 covers += REQ-OWNER-011 (metadata only)
+- 2026-12-08 23:21:32 started (attempt 1) 

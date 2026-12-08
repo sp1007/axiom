@@ -8,13 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T472, T476]
 priority: 163
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/lir/lir.ax, compiler/lir/builder.ax, tests/lir/simd_sse41, tests/run/simd/sse41_native, tests/run/simd/v256_split]
 locks: [compiler/target/x64/mod.ax]
 spec: [spec/SPEC-43-simd-backend.md, spec/SPEC-44-cpu-features-multiversioning.md, spec/decisions/ADR-0056-simd-x64-feature-gated-backend-split.md, tasks/0403, tasks/0407]
 covers: [REQ-SIMD-093]
 started: 2026-12-08 22:00:58
+finished: 2026-12-09 01:28:16
 ---
 # T473a — E12.4 — x86-64 per-body target-feature mask, SSE4.1 selection & correct V256 via halves
 
@@ -74,3 +75,4 @@ isel/frame: a miscompile). First of three parts of the former T473 (ADR-0056).
 ## Log
 - 2026-12-08 created by architect (unblock-T473, ADR-0056): split of T473
 - 2026-12-08 22:00:58 started (attempt 1) 
+- 2026-12-09 01:28:16 accepted by QA -> done

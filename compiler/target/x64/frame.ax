@@ -64,6 +64,8 @@ use compiler.lir.lir.lir_kind_is_float_binary
 use compiler.lir.lir.lir_kind_is_float_unary
 use compiler.lir.lir.lir_kind_is_vector
 use compiler.lir.lir.LIR_TYPE_V128
+use compiler.lir.lir.LIR_TYPE_V256
+use compiler.lir.lir.LIR_REG_CLASS_VEC256
 use compiler.lir.lir.LIR_REG_CLASS_VEC128
 use compiler.lir.lir.LIR_REG_CLASS_MASK
 use compiler.lir.lir.LIR_MEM_FLAG_NONTEMPORAL
@@ -452,6 +454,8 @@ use compiler.target.x64.encode.X64_PFX_66
 use compiler.target.x64.encode.X64_PFX_F2
 use compiler.target.x64.encode.X64_PFX_F3
 use compiler.target.x64.encode.X64_MAP_0F
+use compiler.target.x64.encode.X64_MAP_0F38
+use compiler.target.x64.encode.X64_MAP_0F3A
 use compiler.target.x64.encode.x64_simd_emit_rr
 use compiler.target.x64.encode.x64_simd_emit_rri
 use compiler.target.x64.encode.x64_simd_emit_rm
@@ -489,6 +493,9 @@ use compiler.target.x64.isel.X64_MI_VEC_SHUFFLE
 use compiler.target.x64.isel.X64_MI_VEC_BITMASK
 use compiler.target.x64.isel.X64_MI_VEC_REDUCE
 use compiler.target.x64.isel.X64_MI_VEC_MEM_MASKED
+use compiler.target.x64.isel.X64_VEC_FLAG_SSE41
+use compiler.target.x64.isel.X64_VEC_PSEUDO_MERGE
+use compiler.target.x64.isel.X64_VEC_PSEUDO_SHR_BYTES
 use compiler.target.x64.isel.X64FrameOp
 use compiler.target.x64.isel.X64Op
 use compiler.target.x64.isel.X64MI
@@ -2789,8 +2796,6 @@ pub fn x64_regalloc_with_pgo_in_arena(
         while v < vreg_count {
             let vrp = vr_addr as *const LirVReg;
             let vty_v: u32 = unsafe { (*vrp).ty.v };
-            let vlir_ty: u8 = unsafe { (*vrp).lir_type };
-            let vreg_cls: u8 = unsafe { (*vrp).reg_class };
             let mut rclass: u8 = if vty_v == prev_ty_v {
                 prev_rclass
             } else {
@@ -2800,10 +2805,15 @@ pub fn x64_regalloc_with_pgo_in_arena(
                 prev_ty_v = vty_v;
                 rc_tmp
             };
-            if vlir_ty == LIR_TYPE_V128 || vreg_cls == LIR_REG_CLASS_VEC128 || vreg_cls == LIR_REG_CLASS_MASK {
+            let vslot_b = unsafe { x64_vreg_vec_slot_bytes(vrp) };
+            let mut vsize: u32 = prev_vsize;
+            if vslot_b == 16u32 {
                 rclass = REG_CLASS_VEC128;
+            } else if vslot_b == 32u32 {
+                // T473a: a value wider than an XMM register lives in its 32-byte stack slot (no YMM yet).
+                rclass = REG_CLASS_GPR;
+                vsize = 32u32;
             }
-            let vsize: u32 = prev_vsize;
             let iv = iv_addr as *mut X64LiveInterval;
             unsafe {
                 (*iv).vreg = v as u32;
@@ -3816,12 +3826,11 @@ pub fn x64_regalloc_with_pgo_in_arena(
                     spilled_cnt = spilled_cnt + 1u32;
                     let vrp2 = fv_vr_addr as *const LirVReg;
                     let vty_v: u32 = unsafe { (*vrp2).ty.v };
-                    let vlir_ty2: u8 = unsafe { (*vrp2).lir_type };
-                    let vreg_cls2: u8 = unsafe { (*vrp2).reg_class };
                     let mut sz = x64_cached_type_size(TypeId { v: vty_v }, interner);
                     let mut al = x64_cached_type_align(TypeId { v: vty_v }, interner);
-                    if vlir_ty2 == LIR_TYPE_V128 || vreg_cls2 == LIR_REG_CLASS_VEC128 || vreg_cls2 == LIR_REG_CLASS_MASK {
-                        sz = 16u32;
+                    let vslot_b2 = unsafe { x64_vreg_vec_slot_bytes(vrp2) };
+                    if vslot_b2 != 0u32 {
+                        sz = vslot_b2;
                         al = 16u32;
                     }
                     let cslot = unsafe {
@@ -4132,12 +4141,11 @@ pub fn x64_frame_lower_baseline_in_arena(
     while v < lir.vreg_count {
         let vreg = unsafe { lir_vreg_at(lir.vregs, v) };
         let vty_v = unsafe { (*vreg).ty.v };
-        let vlir_ty = unsafe { (*vreg).lir_type };
-        let vreg_cls = unsafe { (*vreg).reg_class };
         let mut size = x64_cached_type_size(TypeId { v: vty_v }, interner);
         let mut align = x64_cached_type_align(TypeId { v: vty_v }, interner);
-        if vlir_ty == LIR_TYPE_V128 || vreg_cls == LIR_REG_CLASS_VEC128 || vreg_cls == LIR_REG_CLASS_MASK {
-            size = 16u32;
+        let vslot_b = unsafe { x64_vreg_vec_slot_bytes(vreg) };
+        if vslot_b != 0u32 {
+            size = vslot_b;
             align = 16u32;
         }
         if size < 8u32 { size = 8u32; }
@@ -6997,6 +7005,27 @@ fn vec_elem_bytes(ek: u8) -> u32 {
     else { 8u32 }
 }
 
+// Frame-slot bytes of a vector / mask vreg: 0 (not a vector), 16 (one XMM register) or 32 (T473a: a
+// `LIR_TYPE_V256` chunk or a mask slice of more than 16 lanes, kept as two halves at +0 / +16).
+unsafe fn x64_vreg_vec_slot_bytes(vr: *const LirVReg) -> u32 {
+    let lt = (*vr).lir_type;
+    let cls = (*vr).reg_class;
+    let lanes = (*vr).lanes as u32;
+    if lt == LIR_TYPE_V256 || cls == LIR_REG_CLASS_VEC256 {
+        return 32u32;
+    }
+    if cls == LIR_REG_CLASS_MASK {
+        return if lanes > 16u32 { 32u32 } else { 16u32 };
+    }
+    if lt == LIR_TYPE_V128 || cls == LIR_REG_CLASS_VEC128 {
+        if lanes * vec_elem_bytes((*vr).elem_kind) > 16u32 {
+            return 32u32;
+        }
+        return 16u32;
+    }
+    0u32
+}
+
 fn vec_elem_is_signed(ek: u8) -> bool {
     ek == LIR_ELEM_I8 || ek == LIR_ELEM_I16 || ek == LIR_ELEM_I32 || ek == LIR_ELEM_I64
 }
@@ -7884,6 +7913,241 @@ fn x64_encode_mi_vec_mem_masked(
     frame_patch_rel32_here(mut_view(*sec), j_ok_end);
 }
 
+// =============================================================================
+// 11b. SSE4.1 forms and the V256 two-halves helpers (SPEC-43 AXS-SBE-011/042, ADR-0056, T473a)
+// =============================================================================
+// A vector MI whose packed immediate carries `X64_VEC_FLAG_SSE41` belongs to a body compiled with
+// `sse4.1` in its effective feature mask; the SSE2 sequences above are used otherwise (byte-identical
+// to T472). Every SSE4.1 opcode lives in the 66-prefixed 0F38 / 0F3A maps.
+
+fn vec_packed_sse41(packed: i64) -> bool {
+    (packed & X64_VEC_FLAG_SSE41) != 0i64
+}
+
+fn sse41_rr(sec: mut_view<Section>, op: u8, dst: i32, src: i32) {
+    x64_simd_emit_rr(mut_view(*sec), X64_PFX_66, X64_MAP_0F38, false, op, dst, src);
+}
+
+fn sse41_rri(sec: mut_view<Section>, w: bool, op: u8, reg: i32, rm: i32, imm: u8) {
+    x64_simd_emit_rri(mut_view(*sec), X64_PFX_66, X64_MAP_0F3A, w, op, reg, rm, imm);
+}
+
+// PSLLDQ xmm, imm8 (66 0F 73 /7 ib).
+fn sse2_pslldq_imm(sec: mut_view<Section>, dst: i32, imm: u8) {
+    x64_simd_emit_rri(mut_view(*sec), X64_PFX_66, X64_MAP_0F, false, 0x73u8, 7, dst, imm);
+}
+
+// PMOVSX* / PMOVZX* (66 0F38 20..25 / 30..35): widen the low lanes of `src` into `dst`.
+fn sse41_pmovx(sec: mut_view<Section>, src_esz: u32, dst_esz: u32, signed: bool, dst: i32, src: i32) {
+    let idx: u8 = if src_esz == 1u32 {
+        if dst_esz == 2u32 { 0u8 } else if dst_esz == 4u32 { 1u8 } else { 2u8 }
+    } else if src_esz == 2u32 {
+        if dst_esz == 4u32 { 3u8 } else { 4u8 }
+    } else {
+        5u8
+    };
+    let base: u8 = if signed { 0x20u8 } else { 0x30u8 };
+    sse41_rr(mut_view(*sec), base + idx, dst, src);
+}
+
+// Integer min/max forms added by SSE4.1 (PMINSB/SD, PMINUW/UD, PMAXSB/SD, PMAXUW/UD); 0 = none.
+fn sse41_minmax_op(ek: u8, is_max: bool) -> u8 {
+    if ek == LIR_ELEM_I8 { return if is_max { 0x3Cu8 } else { 0x38u8 }; }
+    if ek == LIR_ELEM_I32 { return if is_max { 0x3Du8 } else { 0x39u8 }; }
+    if ek == LIR_ELEM_U16 { return if is_max { 0x3Eu8 } else { 0x3Au8 }; }
+    if ek == LIR_ELEM_U32 { return if is_max { 0x3Fu8 } else { 0x3Bu8 }; }
+    0u8
+}
+
+// XMM0 = op(XMM0, XMM1) for a vector BINOP MI: the T473a pseudo kinds, the SSE4.1 forms when the body
+// has `sse4.1`, and the SSE2 core otherwise.
+fn x64_emit_vec_binop(sec: mut_view<Section>, kind: u8, ek: u8, sub: u8, lanes: u8, sse41: bool) {
+    if kind == X64_VEC_PSEUDO_MERGE {
+        // XMM0 = XMM0[0, sub) ++ XMM1[0, sub): PUNPCKLWD / PUNPCKLDQ / PUNPCKLQDQ.
+        sse2_punpckl(mut_view(*sec), sub as u32, REG_XMM0, REG_XMM1);
+        return;
+    }
+    if sse41 {
+        let esz = vec_elem_bytes(ek);
+        if kind == LIR_INST_VMUL && esz == 4u32 && !vec_elem_is_float(ek) {
+            sse41_rr(mut_view(*sec), 0x40u8, REG_XMM0, REG_XMM1); // PMULLD
+            return;
+        }
+        if kind == LIR_INST_VMIN || kind == LIR_INST_VMAX {
+            let op = sse41_minmax_op(ek, kind == LIR_INST_VMAX);
+            if op != 0u8 {
+                sse41_rr(mut_view(*sec), op, REG_XMM0, REG_XMM1);
+                return;
+            }
+        }
+        if kind == LIR_INST_VCMP && esz == 8u32 && !vec_elem_is_float(ek) &&
+           (sub == LIR_VCMP_EQ || sub == LIR_VCMP_NE) {
+            sse41_rr(mut_view(*sec), 0x29u8, REG_XMM0, REG_XMM1); // PCMPEQQ
+            if sub == LIR_VCMP_NE {
+                sse2_pcmpeq(mut_view(*sec), 4u32, REG_XMM2, REG_XMM2);
+                sse2_pxor(mut_view(*sec), REG_XMM0, REG_XMM2);
+            }
+            sse2_pshufd(mut_view(*sec), REG_XMM0, REG_XMM0, 0x08u8);
+            sse2_packssdw(mut_view(*sec), REG_XMM0, REG_XMM0);
+            sse2_packsswb(mut_view(*sec), REG_XMM0, REG_XMM0);
+            sse2_broadcast_u64(mut_view(*sec), REG_XMM2, REG_RAX, 0x0101010101010101i64);
+            sse2_pand(mut_view(*sec), REG_XMM0, REG_XMM2);
+            return;
+        }
+    }
+    sse2_emit_vec_binop_core(mut_view(*sec), kind, ek, sub, lanes);
+}
+
+// SSE4.1 lane extract (PEXTRB / PEXTRD / PEXTRQ; floats keep the SSE2 shuffles): XMM0 -> RAX / XMM0.
+fn sse41_emit_vextract(sec: mut_view<Section>, ek: u8, lane_idx: u8) {
+    let esz = vec_elem_bytes(ek);
+    if vec_elem_is_float(ek) || esz == 2u32 {
+        sse2_emit_vextract(mut_view(*sec), ek, lane_idx);
+        return;
+    }
+    if esz == 8u32 {
+        sse41_rri(mut_view(*sec), true, 0x16u8, REG_XMM0, REG_RAX, lane_idx & 1u8); // PEXTRQ
+    } else if esz == 4u32 {
+        sse41_rri(mut_view(*sec), false, 0x16u8, REG_XMM0, REG_RAX, lane_idx & 3u8); // PEXTRD
+        if ek == LIR_ELEM_I32 {
+            x64_emit8(mut_view(*sec), 0x48u8);
+            x64_emit8(mut_view(*sec), 0x63u8);
+            x64_emit8(mut_view(*sec), 0xC0u8); // movsxd rax, eax
+        }
+    } else {
+        sse41_rri(mut_view(*sec), false, 0x14u8, REG_XMM0, REG_RAX, lane_idx & 15u8); // PEXTRB (zero-extends)
+        if ek == LIR_ELEM_I8 {
+            x64_movsx_rr(mut_view(*sec), 8u8, 1u8, REG_RAX, REG_RAX);
+        } else if ek == LIR_ELEM_BOOL {
+            x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
+        }
+    }
+}
+
+// SSE4.1 lane insert (PINSRB / PINSRD / PINSRQ): XMM0[lane] = RAX (floats arrive in XMM1).
+fn sse41_emit_vinsert(sec: mut_view<Section>, ek: u8, lane_idx: u8) {
+    let esz = vec_elem_bytes(ek);
+    if ek == LIR_ELEM_F32 {
+        x64_movdq_rx(mut_view(*sec), 4u8, REG_RAX, REG_XMM1);
+    } else if ek == LIR_ELEM_F64 {
+        x64_movdq_rx(mut_view(*sec), 8u8, REG_RAX, REG_XMM1);
+    }
+    if esz == 8u32 {
+        sse41_rri(mut_view(*sec), true, 0x22u8, REG_XMM0, REG_RAX, lane_idx & 1u8); // PINSRQ
+    } else if esz == 4u32 {
+        sse41_rri(mut_view(*sec), false, 0x22u8, REG_XMM0, REG_RAX, lane_idx & 3u8); // PINSRD
+    } else if esz == 2u32 {
+        sse2_pinsrw(mut_view(*sec), REG_XMM0, REG_RAX, lane_idx & 7u8);
+    } else {
+        if ek == LIR_ELEM_BOOL {
+            x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
+        }
+        sse41_rri(mut_view(*sec), false, 0x20u8, REG_XMM0, REG_RAX, lane_idx & 15u8); // PINSRB
+    }
+}
+
+// SSE4.1 rounding (ROUNDPS / ROUNDPD). `LIR_VROUND_NEAREST_EVEN` is the `round` of std.simd, which rounds
+// half away from zero (SPEC-42; the oracle's SF_I_ROUND): trunc(x + copysign(pred(0.5), x)).
+fn sse41_emit_vround(sec: mut_view<Section>, is_f64: bool, mode: u8) {
+    let op: u8 = if is_f64 { 0x09u8 } else { 0x08u8 };
+    if mode == LIR_VROUND_FLOOR {
+        sse41_rri(mut_view(*sec), false, op, REG_XMM0, REG_XMM0, 0x09u8);
+        return;
+    }
+    if mode == LIR_VROUND_CEIL {
+        sse41_rri(mut_view(*sec), false, op, REG_XMM0, REG_XMM0, 0x0Au8);
+        return;
+    }
+    if mode == LIR_VROUND_TRUNC {
+        sse41_rri(mut_view(*sec), false, op, REG_XMM0, REG_XMM0, 0x0Bu8);
+        return;
+    }
+    let sign: i64 = if is_f64 { (0x8000000000000000u64) as i64 } else { (0x8000000080000000u64) as i64 };
+    let half_pred: i64 = if is_f64 { 0x3FDFFFFFFFFFFFFFi64 } else { 0x3EFFFFFF3EFFFFFFi64 };
+    sse2_broadcast_u64(mut_view(*sec), REG_XMM1, REG_RAX, sign);
+    sse2_pand(mut_view(*sec), REG_XMM1, REG_XMM0);
+    sse2_broadcast_u64(mut_view(*sec), REG_XMM2, REG_RAX, half_pred);
+    sse2_por(mut_view(*sec), REG_XMM1, REG_XMM2);
+    sse2_fp_rr(mut_view(*sec), is_f64, 0x58u8, REG_XMM0, REG_XMM1);
+    sse41_rri(mut_view(*sec), false, op, REG_XMM0, REG_XMM0, 0x0Bu8);
+}
+
+// SSE4.1 select: XMM0 = 0/1 mask bytes, XMM1 = on_true, XMM2 = on_false. The byte mask is widened with
+// PMOVSX* and fed to PBLENDVB / BLENDVPS / BLENDVPD (implicit XMM0 selector).
+fn sse41_emit_vselect(sec: mut_view<Section>, ek: u8) {
+    let esz = vec_elem_bytes(ek);
+    sse2_pxor(mut_view(*sec), REG_XMM3, REG_XMM3);
+    sse2_pcmpgt(mut_view(*sec), 1u32, REG_XMM0, REG_XMM3); // 0x00 / 0xFF per byte
+    if esz > 1u32 {
+        sse41_pmovx(mut_view(*sec), 1u32, esz, true, REG_XMM0, REG_XMM0);
+    }
+    let op: u8 = if ek == LIR_ELEM_F32 { 0x14u8 } else if ek == LIR_ELEM_F64 { 0x15u8 } else { 0x10u8 };
+    sse41_rr(mut_view(*sec), op, REG_XMM2, REG_XMM1);
+    x64_movdqa_rr(mut_view(*sec), REG_XMM0, REG_XMM2);
+}
+
+// Mask reductions. `lanes` <= 16: the 0/1 mask bytes are in XMM0 (bytes past `lanes` are junk);
+// `lanes` > 16 (a 32-lane mask of a V256): lanes 0..15 in XMM0 and 16..31 in XMM1. Result in RAX.
+fn x64_emit_vec_mask_reduce(sec: mut_view<Section>, rop: u8, lanes: u32, sse41: bool) {
+    let wide = lanes > 16u32;
+    if sse41 && rop != LIR_VREDUCE_MASK_BITMASK {
+        // PTEST (66 0F38 17): shift the active bytes to the top so the junk bytes drop out.
+        if wide {
+            if rop == LIR_VREDUCE_MASK_ALL {
+                sse2_pand(mut_view(*sec), REG_XMM0, REG_XMM1);
+            } else {
+                sse2_por(mut_view(*sec), REG_XMM0, REG_XMM1);
+            }
+        } else if lanes < 16u32 {
+            sse2_pslldq_imm(mut_view(*sec), REG_XMM0, (16u32 - lanes) as u8);
+        }
+        if rop == LIR_VREDUCE_MASK_ALL {
+            sse2_broadcast_u64(mut_view(*sec), REG_XMM1, REG_RAX, 0x0101010101010101i64);
+            if !wide && lanes < 16u32 {
+                sse2_pslldq_imm(mut_view(*sec), REG_XMM1, (16u32 - lanes) as u8);
+            }
+            sse41_rr(mut_view(*sec), 0x17u8, REG_XMM0, REG_XMM1); // CF = (~mask & ones) == 0
+            x64_setcc_r(mut_view(*sec), CC_B, REG_RAX);
+        } else {
+            sse41_rr(mut_view(*sec), 0x17u8, REG_XMM0, REG_XMM0); // ZF = mask == 0
+            x64_setcc_r(mut_view(*sec), if rop == LIR_VREDUCE_MASK_ANY { CC_NE } else { CC_E }, REG_RAX);
+        }
+        x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
+        return;
+    }
+    // PMOVMSKB of (mask > 0), both halves for a 32-lane mask.
+    let zr: i32 = if wide { REG_XMM2 } else { REG_XMM1 };
+    sse2_pxor(mut_view(*sec), zr, zr);
+    sse2_pcmpgt(mut_view(*sec), 1u32, REG_XMM0, zr);
+    sse2_pmovmskb(mut_view(*sec), REG_RAX, REG_XMM0);
+    let mut lmask: i32 = 0xFFFF;
+    if wide {
+        sse2_pcmpgt(mut_view(*sec), 1u32, REG_XMM1, zr);
+        sse2_pmovmskb(mut_view(*sec), REG_RCX, REG_XMM1);
+        x64_shl_ri(mut_view(*sec), 4u8, REG_RCX, 16u8);
+        x64_or_rr(mut_view(*sec), 4u8, REG_RAX, REG_RCX);
+        lmask = -1;
+    } else if lanes < 16u32 {
+        lmask = ((1u32 << lanes) - 1u32) as i32;
+    }
+    if !wide {
+        x64_and_ri(mut_view(*sec), 4u8, REG_RAX, lmask);
+    }
+    if rop == LIR_VREDUCE_MASK_ALL {
+        x64_cmp_ri(mut_view(*sec), 4u8, REG_RAX, lmask);
+        x64_setcc_r(mut_view(*sec), CC_E, REG_RAX);
+        x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
+    } else if rop == LIR_VREDUCE_MASK_ANY {
+        x64_test_rr(mut_view(*sec), 4u8, REG_RAX, REG_RAX);
+        x64_setcc_r(mut_view(*sec), CC_NE, REG_RAX);
+        x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
+    } else if rop == LIR_VREDUCE_MASK_NONE {
+        x64_test_rr(mut_view(*sec), 4u8, REG_RAX, REG_RAX);
+        x64_setcc_r(mut_view(*sec), CC_E, REG_RAX);
+        x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
+    }
+}
+
 fn x64_encode_mi_vec_inst(
     sec: mut_view<Section>,
     inst: view<X64MI>
@@ -8008,7 +8272,11 @@ fn x64_encode_mi_vec_inst(
         let packed = inst.ops[2usize].imm;
         let ek = (packed & 0xFFi64) as u8;
         let lane_idx = ((packed >> 8) & 0xFFi64) as u8;
-        sse2_emit_vextract(mut_view(*sec), ek, lane_idx);
+        if vec_packed_sse41(packed) {
+            sse41_emit_vextract(mut_view(*sec), ek, lane_idx);
+        } else {
+            sse2_emit_vextract(mut_view(*sec), ek, lane_idx);
+        }
         return;
     }
 
@@ -8016,6 +8284,10 @@ fn x64_encode_mi_vec_inst(
         let packed = inst.ops[2usize].imm;
         let ek = (packed & 0xFFi64) as u8;
         let lane_idx = ((packed >> 8) & 0xFFi64) as u8;
+        if vec_packed_sse41(packed) {
+            sse41_emit_vinsert(mut_view(*sec), ek, lane_idx);
+            return;
+        }
         let esz = vec_elem_bytes(ek);
         if ek == LIR_ELEM_F32 {
             x64_movdq_rx(mut_view(*sec), 4u8, REG_RAX, REG_XMM1);
@@ -8064,7 +8336,7 @@ fn x64_encode_mi_vec_inst(
         let ek = ((packed >> 8) & 0xFFi64) as u8;
         let sub = ((packed >> 16) & 0xFFi64) as u8;
         let lanes = ((packed >> 24) & 0xFFi64) as u8;
-        sse2_emit_vec_binop_core(mut_view(*sec), kind, ek, sub, lanes);
+        x64_emit_vec_binop(mut_view(*sec), kind, ek, sub, lanes, vec_packed_sse41(packed));
         return;
     }
 
@@ -8077,7 +8349,21 @@ fn x64_encode_mi_vec_inst(
         let esz = vec_elem_bytes(ek);
         let is_flt = vec_elem_is_float(ek);
         let is_f64 = ek == LIR_ELEM_F64;
+        let sse41 = vec_packed_sse41(packed);
 
+        if kind == X64_VEC_PSEUDO_SHR_BYTES {
+            sse2_psrldq_imm(mut_view(*sec), REG_XMM0, sub);
+            return;
+        }
+        if sse41 && kind == LIR_INST_VROUND {
+            sse41_emit_vround(mut_view(*sec), is_f64, sub);
+            return;
+        }
+        if sse41 && kind == LIR_INST_VCAST && !is_flt && !vec_elem_is_float(sub) &&
+           vec_elem_bytes(sub) < esz {
+            sse41_pmovx(mut_view(*sec), vec_elem_bytes(sub), esz, vec_elem_is_signed(sub), REG_XMM0, REG_XMM0);
+            return;
+        }
         if kind == LIR_INST_VSQRT {
             sse2_fp_rr(mut_view(*sec), is_f64, 0x51u8, REG_XMM0, REG_XMM0);
             return;
@@ -8225,6 +8511,10 @@ fn x64_encode_mi_vec_inst(
         // XMM0 = mask bytes (0/1), XMM1 = on_true, XMM2 = on_false
         let packed = inst.ops[2usize].imm;
         let ek = (packed & 0xFFi64) as u8;
+        if vec_packed_sse41(packed) {
+            sse41_emit_vselect(mut_view(*sec), ek);
+            return;
+        }
         let esz = vec_elem_bytes(ek);
         // Expand 0/1 byte mask to full-width 0x00..00 / 0xFF..FF lane masks
         sse2_pxor(mut_view(*sec), REG_XMM3, REG_XMM3);
@@ -8352,11 +8642,7 @@ fn x64_encode_mi_vec_inst(
 
     if opc == X64_MI_VEC_BITMASK {
         let lanes = (inst.ops[2usize].imm & 0xFFi64) as u32;
-        sse2_pxor(mut_view(*sec), REG_XMM1, REG_XMM1);
-        sse2_pcmpgt(mut_view(*sec), 1u32, REG_XMM0, REG_XMM1);
-        sse2_pmovmskb(mut_view(*sec), REG_RAX, REG_XMM0);
-        let lmask: i32 = if lanes >= 16u32 { 0xFFFF } else { ((1u32 << lanes) - 1u32) as i32 };
-        x64_and_ri(mut_view(*sec), 4u8, REG_RAX, lmask);
+        x64_emit_vec_mask_reduce(mut_view(*sec), LIR_VREDUCE_MASK_BITMASK, lanes, false);
         return;
     }
 
@@ -8367,26 +8653,10 @@ fn x64_encode_mi_vec_inst(
         let lanes = ((packed >> 16) & 0xFFi64) as u32;
         let esz = vec_elem_bytes(ek);
 
+        let sse41 = vec_packed_sse41(packed);
         if rop == LIR_VREDUCE_MASK_ALL || rop == LIR_VREDUCE_MASK_ANY ||
            rop == LIR_VREDUCE_MASK_NONE || rop == LIR_VREDUCE_MASK_BITMASK {
-            sse2_pxor(mut_view(*sec), REG_XMM1, REG_XMM1);
-            sse2_pcmpgt(mut_view(*sec), 1u32, REG_XMM0, REG_XMM1);
-            sse2_pmovmskb(mut_view(*sec), REG_RAX, REG_XMM0);
-            let lmask: i32 = if lanes >= 16u32 { 0xFFFF } else { ((1u32 << lanes) - 1u32) as i32 };
-            x64_and_ri(mut_view(*sec), 4u8, REG_RAX, lmask);
-            if rop == LIR_VREDUCE_MASK_ALL {
-                x64_cmp_ri(mut_view(*sec), 4u8, REG_RAX, lmask);
-                x64_setcc_r(mut_view(*sec), CC_E, REG_RAX);
-                x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
-            } else if rop == LIR_VREDUCE_MASK_ANY {
-                x64_test_rr(mut_view(*sec), 4u8, REG_RAX, REG_RAX);
-                x64_setcc_r(mut_view(*sec), CC_NE, REG_RAX);
-                x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
-            } else if rop == LIR_VREDUCE_MASK_NONE {
-                x64_test_rr(mut_view(*sec), 4u8, REG_RAX, REG_RAX);
-                x64_setcc_r(mut_view(*sec), CC_E, REG_RAX);
-                x64_and_ri(mut_view(*sec), 4u8, REG_RAX, 1);
-            }
+            x64_emit_vec_mask_reduce(mut_view(*sec), rop, lanes, sse41);
             return;
         }
 
@@ -8433,7 +8703,7 @@ fn x64_encode_mi_vec_inst(
             } else {
                 x64_movdqa_rr(mut_view(*sec), REG_XMM1, REG_XMM0);
                 sse2_psrldq_imm(mut_view(*sec), REG_XMM1, shift_bytes);
-                sse2_emit_vec_binop_core(mut_view(*sec), bin_k, ek, 0u8, half as u8);
+                x64_emit_vec_binop(mut_view(*sec), bin_k, ek, 0u8, half as u8, sse41);
             }
             half = half >> 1u32;
         }
