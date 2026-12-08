@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T476]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [tests/abi/win64_simd/win64_vec_abi_lir.ax, _workspaces/baseline-failures.txt]
 locks: []
 spec: [spec/SPEC-44-cpu-features-multiversioning.md, spec/SPEC-43-simd-backend.md]
 covers: [REQ-SIMD-051]
 started: 2026-12-09 01:28:43
+finished: 2026-12-09 03:15:35
 ---
 # T476a — Fix the T470 vector-ABI LIR test for the T476 call-site feature rule
 
@@ -39,3 +40,4 @@ the T476 gate's affected set missed it and no periodic full run has happened sin
 ## Log
 - 2026-12-08 23:40 created by orchestrator after the owner reported CI failures (CI logs of runs 2b0872ef..df8c364b inspected; earlier float_const/drop_symbols failures were already fixed).
 - 2026-12-09 01:28:43 started (attempt 1) 
+- 2026-12-09 03:15:35 accepted by QA -> done
