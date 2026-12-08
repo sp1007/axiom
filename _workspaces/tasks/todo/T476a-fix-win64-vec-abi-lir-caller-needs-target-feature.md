@@ -10,7 +10,7 @@ depends: [T476]
 priority: 10
 status: todo
 attempts: 0
-paths: [tests/abi/win64_simd/win64_vec_abi_lir.ax]
+paths: [tests/abi/win64_simd/win64_vec_abi_lir.ax, _workspaces/baseline-failures.txt]
 locks: []
 spec: [spec/SPEC-44-cpu-features-multiversioning.md, spec/SPEC-43-simd-backend.md]
 covers: [REQ-SIMD-051]
@@ -31,6 +31,7 @@ the T476 gate's affected set missed it and no periodic full run has happened sin
 
 ## Acceptance
 - [ ] `python tools/axtest.py --compiler <snapshot>/axiomc2.exe abi/win64_simd` all PASS.
+- [ ] Remove the `abi/win64_simd/win64_vec_abi_lir.test` baseline entry (admitted 2026-12-09).
 - [ ] `python tools/ci_hosted.py --check` OK; smoke + archcheck clean.
 - [ ] Report `_workspaces/reports/T476a-report.md` with exact `## Files changed`.
 
