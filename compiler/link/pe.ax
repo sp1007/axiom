@@ -599,6 +599,10 @@ pub struct MergedSection {
     pub cap: u32,
     pub rva: u32,
     pub raw_ptr: u32,
+    // T513 (F1): full NUL-terminated name of a section whose name is longer than the 8 bytes of a PE section header
+    // (`@section` names are 1..=64 bytes, SPEC-52 AXS-FRE-014.1); null for names of at most 8 bytes. Sections are merged by
+    // their FULL name; the image header carries the first 8 bytes, so two distinct long names stay two image sections.
+    pub long_name: *const u8,
 }
 
 pub struct GlobalSymbol {
@@ -643,6 +647,9 @@ pub struct LinkerContext {
     // T486: name -> global index for `linker_find_global*` (null: linear search). Global names are
     // unique (`linker_add_global` dedups) and never change once added.
     pub gindex: *mut LinkerGlobalIndex,
+    // T513 (SPEC-52 AXS-FRE-010 / AXS-FRE-023): NUL-terminated name of the `@entry` symbol of a freestanding / kernel
+    // image (null: hosted image with the `axiom_start` stub, runtime stubs and the base `KERNEL32.dll` imports).
+    pub entry_name: *const u8,
 }
 
 fn lgi_alloc() -> *mut LinkerGlobalIndex {
@@ -809,6 +816,7 @@ pub fn linker_context_init(ctx: mut_view<LinkerContext>) {
     ctx.tls_dir_rva = 0u32;
     ctx.tls_dir_size = 0u32;
     ctx.gindex = lgi_alloc();
+    ctx.entry_name = 0 as *const u8;
 }
 
 pub unsafe fn merged_sec_slot_ptr(base: *mut *mut MergedSection, idx: usize) -> *mut *mut MergedSection {
@@ -968,14 +976,47 @@ pub fn linker_get_or_create_section(ctx: mut_view<LinkerContext>, name: *const u
         norm_name[4] = 0u8;
     }
     let p_norm = unsafe { address_of(norm_name[0]) };
-    let existing = linker_find_section(view(*ctx), p_norm);
+    // A name of at most 8 bytes only merges with a section that has exactly that name (never with a long-named one that
+    // merely shares the first 8 bytes).
+    let mut existing: *mut MergedSection = 0 as *mut MergedSection;
+    {
+        let mut ei: usize = 0;
+        while ei < ctx.num_sections {
+            let cand = unsafe { *(merged_sec_slot_ptr(ctx.sections, ei)) };
+            if (cand as usize) != 0 && (unsafe { (*cand).long_name as usize }) == 0 {
+                let mut same = true;
+                let mut ek: usize = 0;
+                while ek < 8 {
+                    let ca = unsafe { (*cand).name[ek] };
+                    let cb = norm_name[ek];
+                    if ca != cb {
+                        same = false;
+                        break;
+                    }
+                    if ca == 0u8 {
+                        break;
+                    }
+                    ek = ek + 1;
+                }
+                if same {
+                    existing = cand;
+                    break;
+                }
+            }
+            ei = ei + 1;
+        }
+    }
     if (existing as usize) != 0 {
         unsafe {
             (*existing).characteristics = (*existing).characteristics | chars;
         }
         return existing;
     }
+    linker_new_section(mut_view(*ctx), p_norm, chars)
+}
 
+// Appends a new, empty merged section named by the first 8 bytes of `p_norm`.
+fn linker_new_section(ctx: mut_view<LinkerContext>, p_norm: *const u8, chars: u32) -> *mut MergedSection {
     if ctx.num_sections == ctx.cap_sections {
         let new_cap = if ctx.cap_sections == 0 { 16 } else { ctx.cap_sections + ctx.cap_sections };
         let new_bytes = coff_mul_usize(new_cap, size_of<*mut MergedSection>());
@@ -1016,10 +1057,64 @@ pub fn linker_get_or_create_section(ctx: mut_view<LinkerContext>, name: *const u
             cap: 0u32,
             rva: 0u32,
             raw_ptr: 0u32,
+            long_name: 0 as *const u8,
         };
         *(merged_sec_slot_ptr(ctx.sections, ctx.num_sections)) = sec;
     }
     ctx.num_sections = ctx.num_sections + 1;
+    sec
+}
+
+// T513 (F1): section lookup/creation by the FULL name `name` (`len` bytes, NUL-terminated). Names of at most 8 bytes, and
+// the legacy grouped / debug names (`.debug*`, names containing `$`), keep the historical 8-byte merge. Any other long
+// name gets its own section per distinct full name; the image header keeps the first 8 bytes.
+pub fn linker_get_or_create_section_full(ctx: mut_view<LinkerContext>, name: *const u8, len: usize, chars: u32) -> *mut MergedSection {
+    let mut legacy = len <= 8;
+    if !legacy && len >= 6 {
+        // ".debug"
+        legacy = (unsafe { *name }) == 46u8 && (unsafe { *(name + 1) }) == 100u8 && (unsafe { *(name + 2) }) == 101u8 &&
+            (unsafe { *(name + 3) }) == 98u8 && (unsafe { *(name + 4) }) == 117u8 && (unsafe { *(name + 5) }) == 103u8;
+    }
+    let mut dk: usize = 0;
+    while !legacy && dk < len {
+        if (unsafe { *(name + dk) }) == 36u8 {
+            legacy = true;
+        }
+        dk = dk + 1;
+    }
+    if legacy {
+        return linker_get_or_create_section(mut_view(*ctx), name, chars);
+    }
+    let mut ei: usize = 0;
+    while ei < ctx.num_sections {
+        let cand = unsafe { *(merged_sec_slot_ptr(ctx.sections, ei)) };
+        if (cand as usize) != 0 && (unsafe { (*cand).long_name as usize }) != 0 {
+            let other: *const u8 = unsafe { (*cand).long_name };
+            if cstr_len(other) == len {
+                let mut same = true;
+                let mut k: usize = 0;
+                while k < len {
+                    if (unsafe { *(other + k) }) != (unsafe { *(name + k) }) {
+                        same = false;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if same {
+                    unsafe {
+                        (*cand).characteristics = (*cand).characteristics | chars;
+                    }
+                    return cand;
+                }
+            }
+        }
+        ei = ei + 1;
+    }
+    let sec = linker_new_section(mut_view(*ctx), name, chars);
+    let dup = linker_dup_bytes(mut_view(*ctx), name, len);
+    unsafe {
+        (*sec).long_name = dup;
+    }
     sec
 }
 

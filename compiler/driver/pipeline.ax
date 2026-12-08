@@ -124,6 +124,7 @@ use compiler.hir.hir.HIR_ITEM_STATIC
 use compiler.hir.hir.HIR_ITEM_TRAIT
 use compiler.hir.hir.HirAttr
 use compiler.hir.hir.HirAttrArg
+use compiler.hir.hir.HirParam
 use compiler.hir.hir.HirBlock
 use compiler.hir.hir.HirExpr
 use compiler.hir.hir.HirItem
@@ -261,6 +262,7 @@ use compiler.backend.session.backend_emit_fn_strings_rdata
 use compiler.backend.session.backend_format_const_sym_name
 use compiler.backend.session.backend_format_static_sym_name
 use compiler.backend.session.backend_emit_one_static_item
+use compiler.backend.session.backend_emit_one_static_item_ex
 use compiler.backend.session.session_emit_lir_mir_text_opt
 use compiler.backend.session.session_emit_mi_mir_text_opt
 use compiler.backend.session.session_emit_mc_mir_text_opt
@@ -278,6 +280,8 @@ use compiler.obj.coff.coff_buf_put_u8
 use compiler.obj.coff.coff_buf_put_bytes
 use compiler.obj.coff.SectionId
 use compiler.obj.coff.SEC_CODE
+use compiler.obj.coff.objmodel_find_section_bytes
+use compiler.obj.coff.objmodel_get_symbol_mut
 use compiler.obj.coff.SEC_RODATA
 use compiler.obj.coff.SEC_DIRECTIVE
 use compiler.obj.coff.SEC_TLS
@@ -323,11 +327,16 @@ use compiler.target.x64.encode.x64_jcc
 use compiler.target.x64.encode.x64_nop
 use compiler.target.x64.encode.x64_patch_rel32
 use compiler.target.x64.encode.x64_emit_panic_sequence
+use compiler.target.x64.encode.x64_emit_panic_handler_thunk
 use compiler.target.x64.isel.X64MIBody
 use compiler.target.x64.isel.x64_mi_bb_at
 use compiler.target.x64.frame.X64_VERIFY_OK
 use compiler.target.x64.frame.X64FrameLayout
 use compiler.target.x64.frame.x64_frame_emit_prologue
+use compiler.target.x64.frame.x64_frame_set_kind
+use compiler.target.x64.frame.X64_FRAME_KIND_NAKED
+use compiler.target.x64.frame.X64_FRAME_KIND_INTERRUPT
+use compiler.target.x64.frame.X64_FRAME_KIND_INTERRUPT_ERR
 use compiler.target.x64.frame.x64_encode_mi_inst_obj
 use compiler.link.pe.AX_LINK_BAD_ARCHIVE
 use compiler.link.pe.AX_LINK_LIBRARY_NOT_FOUND
@@ -352,6 +361,7 @@ use compiler.link.linker.pe_link_objmodel_to_buf
 use compiler.link.linker.pe_link_obj_and_libs_to_buf
 use compiler.link.linker.pe_link_dll_obj_and_libs_to_buf
 use compiler.link.linker.pe_link_multi_objs_and_libs_to_buf
+use compiler.link.linker.pe_link_multi_objs_and_libs_to_buf_ex
 use compiler.link.linker.pe_link_dll_multi_objs_and_libs_to_buf
 use compiler.link.linker.pe_link_with_libs_to_buf
 use compiler.link.linker.pe_write_buf_to_path_bytes
@@ -5153,6 +5163,144 @@ fn pipe_item_has_entry_attr(it: *const HirItem, interner: view<StrInterner>) -> 
     false
 }
 
+// --- T513 (SPEC-52 AXS-FRE-010..015): freestanding / kernel image support ---
+
+// True when `sv` equals the string literal `lit`.
+fn pipe_sv_eq_lit(sv: view<StrView>, lit: str) -> bool {
+    let raw: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if sv.len != raw.len || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let bytes: view<[u8]> = unsafe { *(address_of(lit) as *const view<[u8]>) };
+    let mut i: usize = 0;
+    while i < raw.len {
+        if (unsafe { *(sv.ptr + i) }) != bytes[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The string literal argument of the item attribute `@<attr_name>("...")`; empty when the attribute (or its argument) is absent.
+fn pipe_item_get_str_attr(it: *const HirItem, interner: view<StrInterner>, attr_name: str) -> StrView {
+    let want: StrView = unsafe { *(address_of(attr_name) as *const StrView) };
+    let want_bytes: view<[u8]> = unsafe { *(address_of(attr_name) as *const view<[u8]>) };
+    let mut attr: *mut HirAttr = unsafe { (*it).attrs };
+    while (attr as usize) != 0 {
+        let an = interner_get(interner, unsafe { (*attr).name });
+        let mut name_eq = an.len == want.len && (an.ptr as usize) != 0;
+        let mut ni: usize = 0;
+        while name_eq && ni < want.len {
+            if (unsafe { *(an.ptr + ni) }) != want_bytes[ni] {
+                name_eq = false;
+            }
+            ni = ni + 1;
+        }
+        if name_eq {
+            let args: *mut HirAttrArg = unsafe { (*attr).args };
+            if (args as usize) != 0 {
+                let expr: *mut HirExpr = unsafe { (*args).expr };
+                if (expr as usize) != 0 && (unsafe { (*expr).kind }) == HIR_EXPR_LITERAL {
+                    let lptr = unsafe { (*expr).literal.str_ptr };
+                    let llen = unsafe { (*expr).literal.str_len };
+                    if llen > 0 && (lptr as usize) != 0 {
+                        return StrView { ptr: lptr, len: llen };
+                    }
+                }
+            }
+        }
+        attr = unsafe { (*attr).next };
+    }
+    sv_empty()
+}
+
+// True when the item is declared with the `"interrupt"` ABI string (`extern "interrupt" fn`).
+fn pipe_item_is_interrupt_abi(it: *const HirItem, interner: view<StrInterner>) -> bool {
+    let abi_v = unsafe { (*it).abi.v };
+    if abi_v == 0u32 {
+        return false;
+    }
+    let sv = interner_get(interner, StrId { v: abi_v });
+    pipe_sv_eq_lit(view(sv), "interrupt")
+}
+
+// Marks the frame of a `@naked` / `extern "interrupt"` function (no prologue/epilogue; all-GPR save + `IRETQ`).
+fn pipe_apply_frame_kind(
+    arena: mut_view<Arena>,
+    it: *const HirItem,
+    interner: view<StrInterner>,
+    layout: mut_view<X64FrameLayout>
+) {
+    if unsafe { (*it).is_naked } {
+        x64_frame_set_kind(mut_view(*arena), mut_view(*layout), X64_FRAME_KIND_NAKED);
+    } else if pipe_item_is_interrupt_abi(it, interner) {
+        let mut pc: usize = 0;
+        let mut p: *mut HirParam = unsafe { (*it).params };
+        while (p as usize) != 0 {
+            pc = pc + 1;
+            p = unsafe { (*p).next };
+        }
+        let kind: u32 = if pc >= 2 { X64_FRAME_KIND_INTERRUPT_ERR } else { X64_FRAME_KIND_INTERRUPT };
+        x64_frame_set_kind(mut_view(*arena), mut_view(*layout), kind);
+    }
+}
+
+// The object section a function is emitted into: `text_id_v` (`.text`) or the section named by `@section("...")`.
+fn pipe_fn_section_id_v(
+    arena: mut_view<Arena>,
+    obj: mut_view<ObjModel>,
+    it: *const HirItem,
+    interner: view<StrInterner>,
+    text_id_v: u32
+) -> u32 {
+    let name = pipe_item_get_str_attr(it, interner, "section");
+    if name.len == 0 {
+        return text_id_v;
+    }
+    let found = objmodel_find_section_bytes(view(*obj), name.ptr, name.len);
+    if found.v != 0u32 {
+        return found.v;
+    }
+    objmodel_add_section_bytes(
+        mut_view(*obj),
+        name.ptr,
+        name.len,
+        SEC_CODE,
+        SEC_FLAG_EXEC | SEC_FLAG_READ,
+        16u32
+    ).v
+}
+
+// NUL-terminated symbol name of the program's `@entry` function (first non-`<std>` item), or null when there is none.
+fn pipe_find_entry_cname(ctx: mut_view<PipelineCtx>) -> *const u8 {
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN &&
+           (unsafe { (*it).name.v }) != 0u32 &&
+           ((unsafe { (*it).is_entry }) || pipe_item_has_entry_attr(it as *const HirItem, view(ctx.sess.interner))) &&
+           !pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unsafe { (*it).span.file.v }) {
+            let nm = interner_get(view(ctx.sess.interner), unsafe { (*it).name });
+            return pipe_sv_to_cstr_in_arena(mut_view(ctx.backend_arena), view(nm));
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *const u8
+}
+
+// The user's `@panic_handler` function item, or null.
+fn pipe_find_panic_handler(ctx: view<PipelineCtx>) -> *mut HirItem {
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).is_panic_handler }) &&
+           !pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unsafe { (*it).span.file.v }) {
+            return it;
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *mut HirItem
+}
+
 fn pipe_is_mono_clone(head: *mut MonoInstance, target: *const HirItem) -> bool {
     if (target as usize) == 0 ||
        (unsafe { (*target).generic_params as usize }) != 0 ||
@@ -5864,7 +6012,8 @@ fn pipe_emit_statics(
                 let mut out_sec_v: u32 = 0u32;
                 let mut out_off: u64 = 0u64;
                 let mut out_sz: u64 = 0u64;
-                let _ = backend_emit_one_static_item(
+                let static_sec_name = pipe_item_get_str_attr(sit as *const HirItem, view(ctx.sess.interner), "section");
+                let _ = backend_emit_one_static_item_ex(
                     mut_view(ctx.backend_arena),
                     sit as *const HirItem,
                     view(ctx.hir),
@@ -5880,7 +6029,9 @@ fn pipe_emit_statics(
                     mut_view(out_sec_v),
                     mut_view(out_off),
                     mut_view(out_sz),
-                    mut_view(*placed_slots)
+                    mut_view(*placed_slots),
+                    static_sec_name.ptr,
+                    static_sec_name.len
                 );
                 if is_build_mode && has_export {
                     let sname_sv = interner_get(view(ctx.sess.interner), unsafe { (*sit).name });
@@ -8173,6 +8324,15 @@ fn driver_emit_objmodel_filtered_ex(
             coff_buf_free(mut_view(drectve_buf));
             return false;
         }
+        // T513: `@section("...")` places the function in a custom code section; `@naked` / `extern "interrupt"` select the frame kind.
+        let fn_sec_v: u32 = pipe_fn_section_id_v(
+            mut_view(ctx.backend_arena),
+            mut_view(*obj),
+            fn_item as *const HirItem,
+            view(ctx.sess.interner),
+            text_id_v
+        );
+        pipe_apply_frame_kind(mut_view(ctx.backend_arena), fn_item as *const HirItem, view(ctx.sess.interner), mut_view(layout));
 
         backend_emit_fn_strings_rdata(
             mut_view(ctx.backend_arena),
@@ -8182,7 +8342,7 @@ fn driver_emit_objmodel_filtered_ex(
             fi as u32
         );
 
-        let text_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+        let text_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: fn_sec_v });
         unsafe {
             while ((*text_sec).bytes_len % 16) != 0 {
                 x64_nop(mut_view(*text_sec));
@@ -8193,7 +8353,7 @@ fn driver_emit_objmodel_filtered_ex(
         if is_build_mode {
             driver_emit_build_mi_body_obj(
                 mut_view(ctx.backend_arena),
-                SectionId { v: text_id_v },
+                SectionId { v: fn_sec_v },
                 SectionId { v: rdata_id_v },
                 unsafe { view(*mi_body) },
                 view(layout),
@@ -8223,7 +8383,7 @@ fn driver_emit_objmodel_filtered_ex(
             }
         }
 
-        let text_sec_end = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+        let text_sec_end = objmodel_get_section_mut(mut_view(*obj), SectionId { v: fn_sec_v });
         let func_end = unsafe { (*text_sec_end).bytes_len as u64 };
         let func_size = func_end - func_start;
         let fname_id_v = unsafe { (*fn_item).name.v };
@@ -8260,7 +8420,7 @@ fn driver_emit_objmodel_filtered_ex(
             mut_view(*obj),
             fname_sv.ptr,
             fname_sv.len,
-            SectionId { v: text_id_v },
+            SectionId { v: fn_sec_v },
             func_start,
             func_size,
             sym_bind
@@ -8279,7 +8439,7 @@ fn driver_emit_objmodel_filtered_ex(
                     mut_view(*obj),
                     exp_fn_sv.ptr,
                     exp_fn_sv.len,
-                    SectionId { v: text_id_v },
+                    SectionId { v: fn_sec_v },
                     func_start,
                     func_size,
                     SYM_GLOBAL
@@ -8297,7 +8457,7 @@ fn driver_emit_objmodel_filtered_ex(
                 fn_ty,
                 view(ctx.thir.interner),
                 mut_view(*obj),
-                SectionId { v: text_id_v },
+                SectionId { v: fn_sec_v },
                 func_start,
                 func_size
             );
@@ -8308,7 +8468,7 @@ fn driver_emit_objmodel_filtered_ex(
                 mut_view(*obj),
                 ax_main_sv.ptr,
                 ax_main_sv.len,
-                SectionId { v: text_id_v },
+                SectionId { v: fn_sec_v },
                 func_start,
                 func_size,
                 SYM_GLOBAL
@@ -8316,6 +8476,44 @@ fn driver_emit_objmodel_filtered_ex(
         }
 
         fi = fi + 1;
+    }
+
+    // T513 (SPEC-52 AXS-FRE-011): a freestanding / kernel image with a `@panic_handler` defines `axiom_panic(ptr, len)` as
+    // a thunk that builds the `PanicInfo` descriptor and calls the user handler (without it the linker defines the `ud2` trap).
+    if is_build_mode && !for_lib && !for_obj && (ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL) {
+        let ph = pipe_find_panic_handler(view(*ctx));
+        if (ph as usize) != 0 {
+            let ph_name = interner_get(view(ctx.sess.interner), unsafe { (*ph).name });
+            let ph_sym = objmodel_find_symbol_bytes(view(*obj), ph_name.ptr, ph_name.len);
+            if ph_sym.v != 0u32 {
+                let pn: [11]u8 = [97u8, 120u8, 105u8, 111u8, 109u8, 95u8, 112u8, 97u8, 110u8, 105u8, 99u8];
+                let pn_sv = StrView { ptr: unsafe { address_of(pn[0]) }, len: 11 };
+                let pn_ptr = pipe_sv_to_cstr_in_arena(mut_view(ctx.backend_arena), view(pn_sv));
+                let th_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+                let th_start = x64_emit_panic_handler_thunk(unsafe { mut_view(*th_sec) }, ph_sym);
+                let th_end = unsafe { (*th_sec).bytes_len as u64 };
+                let ex_sym = objmodel_find_symbol_bytes(view(*obj), pn_ptr, 11);
+                let ex_ptr = if ex_sym.v != 0u32 { objmodel_get_symbol_mut(mut_view(*obj), ex_sym) } else { 0 as *mut ObjSymbol };
+                if (ex_ptr as usize) != 0 && (unsafe { (*ex_ptr).section_id.v }) == 0u32 {
+                    unsafe {
+                        (*ex_ptr).section_id = SectionId { v: text_id_v };
+                        (*ex_ptr).value = th_start;
+                        (*ex_ptr).size = th_end - th_start;
+                        (*ex_ptr).linkage = SYM_GLOBAL;
+                    }
+                } else if (ex_ptr as usize) == 0 {
+                    let _ = objmodel_add_symbol_bytes(
+                        mut_view(*obj),
+                        pn_ptr,
+                        11,
+                        SectionId { v: text_id_v },
+                        th_start,
+                        th_end - th_start,
+                        SYM_GLOBAL
+                    );
+                }
+            }
+        }
     }
 
     let mut rh_layout = X64FrameLayout {
@@ -9461,7 +9659,13 @@ fn driver_execute_build_into_ctx(
                     0 as *mut *const u8
                 };
 
-                if !use_multi_mod_objs && eff_kind == ARTIFACT_EXE && has_ax_sources && extra_input_count == 0 && dopts.lib_dir_count == 0 && dopts.lib_name_count == 0 && attr_lib_count == 0 {
+                // T513 (SPEC-52 AXS-FRE-010, AXS-FRE-023): a freestanding / kernel executable is linked CRT-free (no
+                // `axiom_start`, no runtime stubs, no `KERNEL32.dll` imports) with `AddressOfEntryPoint` = the `@entry` symbol.
+                let fs_exe: bool = eff_kind == ARTIFACT_EXE && has_ax_sources &&
+                    (ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL);
+                let entry_cname: *const u8 = if fs_exe { pipe_find_entry_cname(mut_view(*ctx)) } else { 0 as *const u8 };
+
+                if !fs_exe && !use_multi_mod_objs && eff_kind == ARTIFACT_EXE && has_ax_sources && extra_input_count == 0 && dopts.lib_dir_count == 0 && dopts.lib_name_count == 0 && attr_lib_count == 0 {
                     if !pe_link_objmodel_to_buf(view(obj), stack_res, mut_view(pe_buf), sink_ptr) {
                         rc = AX_EXIT_DIAG;
                     } else {
@@ -9605,7 +9809,7 @@ fn driver_execute_build_into_ctx(
                             }
                             coff_buf_free(mut_view(implib_buf));
                         } else {
-                            if !pe_link_multi_objs_and_libs_to_buf(
+                            if !pe_link_multi_objs_and_libs_to_buf_ex(
                                 obj_datas as *const *const u8,
                                 obj_lens as *const usize,
                                 obj_names as *const *const u8,
@@ -9618,6 +9822,7 @@ fn driver_execute_build_into_ctx(
                                 dopts.lib_name_count,
                                 attr_ptrs as *const *const u8,
                                 attr_lib_count,
+                                entry_cname,
                                 stack_res,
                                 mut_view(pe_buf),
                                 sink_ptr

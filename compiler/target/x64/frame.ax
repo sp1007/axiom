@@ -472,6 +472,8 @@ use compiler.target.x64.encode.x64_cvtsd2ss_rr
 use compiler.target.x64.encode.x64_emit_prologue_size
 use compiler.target.x64.encode.x64_emit_epilogue_size
 use compiler.target.x64.encode.x64_emit_prologue_masked
+use compiler.target.x64.encode.x64_emit_interrupt_prologue_head
+use compiler.target.x64.encode.x64_emit_interrupt_epilogue_tail
 use compiler.target.x64.encode.x64_emit_epilogue_masked
 use compiler.target.x64.isel.X64_MI_VEC_LOAD
 use compiler.target.x64.isel.X64_MI_VEC_STORE
@@ -544,7 +546,15 @@ pub const X64_ALL_CALLEE_SAVED_MASK: u32 = 0xFFC0F0C8u32;
 pub const X64_FRAME_META_MAGIC: i32 = 0x58363446;
 // ADR-0052 / SPEC-77 AXS-RA-026 item 4: a non-null `X64FrameLayout.slot_offsets` holds `slot_count + X64_FRAME_META_WORDS` words; the
 // last `X64_FRAME_META_WORDS` are a trailer written by `frame_write_meta` or all zeros ("no metadata").
-pub const X64_FRAME_META_WORDS: usize = 5;
+pub const X64_FRAME_META_WORDS: usize = 6;
+
+// T513 (SPEC-52 AXS-FRE-013, AXS-FRE-015): frame kind stored in the last trailer word (`slot_offsets[slot_count + 5]`,
+// 0 = ordinary function). `@naked`: no prologue and no epilogue. `extern "interrupt"`: every general-purpose register
+// is preserved and the epilogue terminates with `IRETQ`; `INTERRUPT_ERR` additionally binds the CPU error code.
+pub const X64_FRAME_KIND_NORMAL: u32 = 0u32;
+pub const X64_FRAME_KIND_NAKED: u32 = 1u32;
+pub const X64_FRAME_KIND_INTERRUPT: u32 = 2u32;
+pub const X64_FRAME_KIND_INTERRUPT_ERR: u32 = 3u32;
 
 // Rematerialization kinds (SPEC-77 §3.5, AXS-RA-022).
 pub const X64_REMAT_NONE: u8 = 0u8;
@@ -3900,6 +3910,42 @@ pub fn x64_frame_has_meta(layout: view<X64FrameLayout>) -> bool {
     m0 == X64_FRAME_META_MAGIC && m4 == expected
 }
 
+pub fn x64_frame_kind(layout: view<X64FrameLayout>) -> u32 {
+    if x64_frame_has_meta(layout) {
+        let sc = layout.slot_count as usize;
+        unsafe { (*(((layout.slot_offsets as usize) + ((sc + 5) << 2)) as *mut i32)) as u32 }
+    } else {
+        X64_FRAME_KIND_NORMAL
+    }
+}
+
+// Marks `layout` as a `@naked` / `extern "interrupt"` frame. A layout without a metadata trailer (null or all-zero
+// `slot_offsets`) gets a fresh one carrying the default callee-saved set (the semantics of "no metadata").
+pub fn x64_frame_set_kind(arena: mut_view<Arena>, layout: mut_view<X64FrameLayout>, kind: u32) {
+    if kind == X64_FRAME_KIND_NORMAL {
+        return;
+    }
+    if !x64_frame_has_meta(view(*layout)) {
+        let sc = layout.slot_count as usize;
+        let p = frame_alloc_slot_offsets(mut_view(*arena), sc);
+        if (layout.slot_offsets as usize) != 0 {
+            let mut i: usize = 0;
+            while i < sc {
+                unsafe {
+                    *(((p as usize) + (i << 2)) as *mut i32) = *(((layout.slot_offsets as usize) + (i << 2)) as *mut i32);
+                }
+                i = i + 1;
+            }
+        }
+        frame_write_meta(p, layout.slot_count, layout.frame_size, X64_GPR_CALLEE_SAVED_MASK, X64_CALLEE_SAVED_BYTES, 0);
+        layout.slot_offsets = p;
+    }
+    let sc2 = layout.slot_count as usize;
+    unsafe {
+        *(((layout.slot_offsets as usize) + ((sc2 + 5) << 2)) as *mut i32) = kind as i32;
+    }
+}
+
 pub fn x64_frame_callee_saved_mask(layout: view<X64FrameLayout>) -> u32 {
     if x64_frame_has_meta(layout) {
         let sc = layout.slot_count as usize;
@@ -5465,6 +5511,13 @@ pub fn x64_frame_lower_raw(
 // =============================================================================
 
 pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayout>) {
+    let kind = x64_frame_kind(layout);
+    if kind == X64_FRAME_KIND_NAKED {
+        return;
+    }
+    if kind >= X64_FRAME_KIND_INTERRUPT {
+        x64_emit_interrupt_prologue_head(mut_view(*sec), kind == X64_FRAME_KIND_INTERRUPT_ERR);
+    }
     if x64_frame_has_meta(layout) {
         let mask = x64_frame_callee_saved_mask(layout);
         let xmm_off = x64_frame_xmm_save_offset(layout);
@@ -5478,13 +5531,31 @@ pub fn ax_x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameL
     x64_frame_emit_prologue(mut_view(*sec), layout);
 }
 
+// For an `extern "interrupt"` frame the epilogue includes the register restore and the terminating `IRETQ`
+// (AXS-FRE-015.2): the caller must not append `RET` (see `x64_frame_emit_return`).
 pub fn x64_frame_emit_epilogue(sec: mut_view<Section>, layout: view<X64FrameLayout>) {
+    let kind = x64_frame_kind(layout);
+    if kind == X64_FRAME_KIND_NAKED {
+        return;
+    }
     if x64_frame_has_meta(layout) {
         let mask = x64_frame_callee_saved_mask(layout);
         let xmm_off = x64_frame_xmm_save_offset(layout);
         x64_emit_epilogue_masked(mut_view(*sec), layout.frame_size, mask, xmm_off);
     } else {
         x64_emit_epilogue_size(mut_view(*sec), layout.frame_size);
+    }
+    if kind >= X64_FRAME_KIND_INTERRUPT {
+        x64_emit_interrupt_epilogue_tail(mut_view(*sec), kind == X64_FRAME_KIND_INTERRUPT_ERR);
+    }
+}
+
+// Function return: epilogue + `RET` (`IRETQ` for `extern "interrupt"`, already part of the epilogue).
+pub fn x64_frame_emit_return(sec: mut_view<Section>, layout: view<X64FrameLayout>) {
+    x64_frame_emit_epilogue(mut_view(*sec), layout);
+    let k = x64_frame_kind(layout);
+    if k == X64_FRAME_KIND_NORMAL {
+        x64_ret(mut_view(*sec));
     }
 }
 
@@ -5668,6 +5739,20 @@ pub fn x64_encode_mi_inst(
     let k0 = inst.ops[0usize].kind;
     let k1 = inst.ops[1usize].kind;
 
+    // `@naked` (AXS-FRE-013): no frame exists, so neither frame-slot (RBP-based) accesses nor the return sequence of the
+    // unreachable return block are emitted; the body is exactly what the author wrote.
+    if x64_frame_kind(layout) == X64_FRAME_KIND_NAKED {
+        if opc == X64_MI_RET {
+            return;
+        }
+        if k0 == X64_OP_MEM && inst.ops[0usize].mem.base == REG_RBP {
+            return;
+        }
+        if k1 == X64_OP_MEM && inst.ops[1usize].mem.base == REG_RBP {
+            return;
+        }
+    }
+
     if opc == X64_MI_MOV {
         if k0 == X64_OP_REG && k1 == X64_OP_REG {
             let r0 = inst.ops[0usize].reg;
@@ -5818,8 +5903,7 @@ pub fn x64_encode_mi_inst(
             x64_cmovcc_rm(mut_view(*sec), sz, inst.ops[0usize].imm as u8, inst.ops[1usize].reg, inst.ops[2usize].mem);
         }
     } else if opc == X64_MI_RET {
-        x64_frame_emit_epilogue(mut_view(*sec), layout);
-        x64_ret(mut_view(*sec));
+        x64_frame_emit_return(mut_view(*sec), layout);
     } else if opc == X64_MI_JMP {
         if k0 == X64_OP_IMM {
             x64_jmp(mut_view(*sec), inst.ops[0usize].imm as i32);
