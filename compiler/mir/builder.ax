@@ -12771,6 +12771,553 @@ fn mb_try_build_drop_in_place(
     true
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// T514b (ADR-0058 D2, SPEC-52 AXS-FRE-012 item 3): `@global_allocator` dispatch. In a program that defines
+// `@global_allocator static A: G` with a non-generic `impl GlobalAlloc for G`, a call of a host heap intrinsic is built as
+// calls of the registered allocator instead of the host heap:
+//   heap_alloc(size, align)         -> G.alloc(view(A), Layout { size, align })
+//   heap_free(p, size, align)       -> if p != null { G.dealloc(view(A), p, Layout { size, align }) }
+//   heap_realloc(p, old, new, al)   -> fresh = G.alloc(view(A), Layout { new, al });
+//                                      if fresh != null && p != null { copy min(old, new) bytes p -> fresh;
+//                                                                      G.dealloc(view(A), p, Layout { old, al }) }
+//                                      result fresh (a null result leaves `p` untouched)
+// The rewrite is part of MIR construction (every body: user code and the std `Box`/`Vec`/`String` instances), so the
+// MIR verifier, the interpreter (the oracle) and the native backend all see the same calls and the image no longer
+// references `__ax_host_heap_*`. Bodies of `G.alloc` / `G.dealloc` themselves keep the host intrinsics (an allocator
+// layered on the host heap would otherwise call itself). Without a usable `@global_allocator` nothing changes.
+// ---------------------------------------------------------------------------------------------------------------
+
+const MB_GA_NONE: u8 = 0u8;
+const MB_GA_ALLOC: u8 = 1u8;
+const MB_GA_REALLOC: u8 = 2u8;
+const MB_GA_FREE: u8 = 3u8;
+
+struct MbGlobalAlloc {
+    stat: *mut HirItem,
+    alloc_fn: *mut HirItem,
+    dealloc_fn: *mut HirItem,
+}
+
+fn mb_ga_sv_is(sv: view<StrView>, lit: str) -> bool {
+    let raw: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if sv.len != raw.len || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < raw.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(raw.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The host heap intrinsic `func` is (matched by name, as the backends match host intrinsics), or MB_GA_NONE.
+fn mb_ga_heap_kind(b: view<MirBuilder>, func: *mut HirItem) -> u8 {
+    if (func as usize) == 0 || (unsafe { (*func).kind }) != HIR_ITEM_FN || !mb_has_intrinsic_attr(b.str_in, b.db, func) {
+        return MB_GA_NONE;
+    }
+    let name = mb_item_name_sv(view(*b), func);
+    if mb_ga_sv_is(view(name), "heap_alloc") {
+        return MB_GA_ALLOC;
+    }
+    if mb_ga_sv_is(view(name), "heap_realloc") {
+        return MB_GA_REALLOC;
+    }
+    if mb_ga_sv_is(view(name), "heap_free") {
+        return MB_GA_FREE;
+    }
+    MB_GA_NONE
+}
+
+fn mb_ga_impl_is_global_alloc(b: view<MirBuilder>, imp: *mut HirItem) -> bool {
+    let tp: *mut HirType = unsafe { (*imp).trait_path };
+    if (tp as usize) == 0 || (unsafe { (*tp).kind }) != HIR_TYPE_PATH || (b.str_in as usize) == 0 {
+        return false;
+    }
+    let mut name_v = 0u32;
+    let tsym = unsafe { (*tp).path.symbol.v };
+    if tsym != 0u32 {
+        let tr = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, SymbolId { v: tsym });
+        if (tr as usize) != 0 {
+            name_v = unsafe { (*tr).name.v };
+        }
+    }
+    if name_v == 0u32 {
+        name_v = unsafe { (*tp).path.name.v };
+    }
+    if name_v == 0u32 {
+        return false;
+    }
+    let s = unsafe { interner_get(view(*b.str_in), StrId { v: name_v }) };
+    mb_ga_sv_is(view(s), "GlobalAlloc")
+}
+
+// The method part of a member name: impl members are renamed `Type$method` once hoisted (`Counting$alloc`).
+fn mb_ga_method_name(sv: StrView) -> StrView {
+    let mut i: usize = sv.len;
+    while i > 0 {
+        if (unsafe { *(sv.ptr + (i - 1)) }) == 36u8 {
+            return mb_ga_strip_dup_suffix(StrView { ptr: unsafe { sv.ptr + i }, len: sv.len - i });
+        }
+        i = i - 1;
+    }
+    mb_ga_strip_dup_suffix(sv)
+}
+
+// Impl members re-registered for a later pass carry a `_<id>` suffix (e.g. `alloc_2147483648`, id >= 2^31,
+// so 10 digits); drop it so the method is recognised by its source name in every pass.
+fn mb_ga_strip_dup_suffix(sv: StrView) -> StrView {
+    let mut i: usize = sv.len;
+    let mut digits: usize = 0;
+    while i > 0 {
+        let c: u8 = unsafe { *(sv.ptr + (i - 1)) };
+        if c >= 48u8 && c <= 57u8 {
+            digits = digits + 1;
+            i = i - 1;
+        } else {
+            if c == 95u8 && digits >= 10 && i > 1 {
+                return StrView { ptr: sv.ptr, len: i - 1 };
+            }
+            return sv;
+        }
+    }
+    sv
+}
+
+// The registered `@global_allocator` static and the `alloc` / `dealloc` members of its non-generic `GlobalAlloc` impl;
+// `stat` is null when the program has no usable registration (typeck reports the invalid ones).
+fn mb_ga_lookup(b: mut_view<MirBuilder>) -> MbGlobalAlloc {
+    let mut r = MbGlobalAlloc {
+        stat: 0 as *mut HirItem,
+        alloc_fn: 0 as *mut HirItem,
+        dealloc_fn: 0 as *mut HirItem,
+    };
+    if (b.hir as usize) == 0 || (b.thir as usize) == 0 || (b.str_in as usize) == 0 {
+        return r;
+    }
+    let mut stat: *mut HirItem = 0 as *mut HirItem;
+    let mut it: *mut HirItem = unsafe { (*b.hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_STATIC && (unsafe { (*it).is_global_allocator }) {
+            stat = it;
+            break;
+        }
+        it = unsafe { (*it).next };
+    }
+    if (stat as usize) == 0 || (unsafe { (*stat).is_tls }) {
+        return r;
+    }
+    let st_ty = mb_item_ty(mut_view(*b), stat);
+    if st_ty.v == 0u32 {
+        return r;
+    }
+    let st_ax = unsafe { type_get(view((*b.thir).interner), TypeId { v: st_ty.v }) };
+    let mut st_def_sym = 0u32;
+    if (st_ax as usize) != 0 && (unsafe { (*st_ax).def as usize }) != 0 {
+        st_def_sym = unsafe { (*(*st_ax).def).symbol.v };
+    }
+    it = unsafe { (*b.hir).items };
+    while (it as usize) != 0 {
+        let is_generic = (unsafe { (*it).generic_params as usize }) != 0 &&
+            (unsafe { (*(*it).generic_params).params as usize }) != 0;
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && !(unsafe { (*it).is_negative }) && !is_generic &&
+           mb_ga_impl_is_global_alloc(view(*b), it) {
+            let mut same = false;
+            let ipty = unsafe { thir_get_item_type(view(*b.thir), it as *const HirItem) };
+            if (ipty as usize) != 0 && (unsafe { (*ipty).v }) != 0u32 && (unsafe { (*ipty).v }) == st_ty.v {
+                same = true;
+            }
+            let st: *mut HirType = unsafe { (*it).self_type };
+            if !same && (st as usize) != 0 && (unsafe { (*st).kind }) == HIR_TYPE_PATH && st_def_sym != 0u32 &&
+               (unsafe { (*st).path.symbol.v }) == st_def_sym {
+                same = true;
+            }
+            if same {
+                let mut m: *mut HirItem = unsafe { (*it).members };
+                while (m as usize) != 0 {
+                    if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).body as usize }) != 0 {
+                        let mn = mb_ga_method_name(mb_item_name_sv(view(*b), m));
+                        if mb_ga_sv_is(view(mn), "alloc") {
+                            r.alloc_fn = m;
+                        } else if mb_ga_sv_is(view(mn), "dealloc") {
+                            r.dealloc_fn = m;
+                        }
+                    }
+                    m = unsafe { (*m).next };
+                }
+                if (r.alloc_fn as usize) != 0 && (r.dealloc_fn as usize) != 0 {
+                    r.stat = stat;
+                    return r;
+                }
+                r.alloc_fn = 0 as *mut HirItem;
+                r.dealloc_fn = 0 as *mut HirItem;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    r
+}
+
+// The resolved type of parameter `idx` of `func` (0 when unknown).
+fn mb_ga_param_ty(b: mut_view<MirBuilder>, func: *mut HirItem, idx: usize) -> TypeId {
+    let fty = mb_item_ty(mut_view(*b), func);
+    let fax = unsafe { type_get(view((*b.thir).interner), TypeId { v: fty.v }) };
+    if (fax as usize) == 0 || (unsafe { (*fax).kind }) != TY_FN || idx >= (unsafe { (*fax).param_count }) {
+        return TypeId { v: 0u32 };
+    }
+    let raw = unsafe { (*typeid_at((*fax).param_types, idx)).v };
+    mb_resolve_ty(mut_view(*b), TypeId { v: raw })
+}
+
+// `move tmp` where `tmp = &A` (`view<G>`, the receiver type of `G.alloc`).
+fn mb_ga_view_static(b: mut_view<MirBuilder>, ga: view<MbGlobalAlloc>, recv_ty: TypeId, sp: view<Span>) -> MirOperand {
+    let st_ty = mb_item_ty(mut_view(*b), ga.stat);
+    let mut st_pl = mir_local_place(0u32);
+    if (unsafe { (*ga.stat).addr_src } as usize) != 0 {
+        st_pl = mb_build_overlay_static_place(mut_view(*b), ga.stat, TypeId { v: st_ty.v }, sp);
+    } else {
+        st_pl = mb_build_static_local(
+            mut_view(*b),
+            SymbolId { v: unsafe { (*ga.stat).symbol.v } },
+            TypeId { v: st_ty.v },
+            unsafe { (*ga.stat).is_mut },
+            sp
+        );
+    }
+    let mut vty = TypeId { v: recv_ty.v };
+    if vty.v == 0u32 {
+        vty = unsafe { intern_view_ty(mut_view((*b.thir).interner), TypeId { v: st_ty.v }, false) };
+    }
+    let tmp = mb_new_temp(mut_view(*b), vty, sp);
+    let tmp_pl = mir_local_place(tmp.v);
+    let mut rv = mb_zero_rvalue();
+    rv.kind = MIR_RVALUE_REF;
+    rv.borrow_kind = MIR_BORROW_SHARED;
+    mir_copy_place(mut_view(rv.place), view(st_pl));
+    mb_emit_assign(mut_view(*b), view(tmp_pl), view(rv), sp);
+    let mut op = mb_intr_copy_op(tmp_pl);
+    op.kind = MIR_OP_MOVE;
+    op
+}
+
+// `Layout { size, align }` in a fresh temp (field 0 `size`, field 1 `align`, `std.core.alloc.layout.Layout`).
+fn mb_ga_layout(
+    b: mut_view<MirBuilder>,
+    lay_ty: TypeId,
+    size_op: view<MirOperand>,
+    align_op: view<MirOperand>,
+    sp: view<Span>
+) -> MirOperand {
+    let ops = unsafe {
+        arena_alloc_raw(mut_view(*b.arena), mir_mul_usize(2, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand
+    };
+    mb_ga_set_arg(ops, 0, size_op);
+    mb_ga_set_arg(ops, 1, align_op);
+    let tmp = mb_new_temp(mut_view(*b), TypeId { v: lay_ty.v }, sp);
+    let tmp_pl = mir_local_place(tmp.v);
+    let mut rv = mb_zero_rvalue();
+    rv.kind = MIR_RVALUE_AGGREGATE;
+    rv.variant_idx = 0u32;
+    rv.operands = ops;
+    rv.operand_count = 2;
+    mb_emit_assign(mut_view(*b), view(tmp_pl), view(rv), sp);
+    let mut op = mb_intr_copy_op(tmp_pl);
+    let lay_copy = mb_type_is_copy(view(*b), TypeId { v: lay_ty.v });
+    if !lay_copy {
+        op.kind = MIR_OP_MOVE;
+    }
+    op
+}
+
+// `dest = callee(args...)`; continues in a fresh block.
+fn mb_ga_emit_call(
+    b: mut_view<MirBuilder>,
+    callee: *mut HirItem,
+    args: *mut MirOperand,
+    argc: usize,
+    dest: view<MirPlace>,
+    sp: view<Span>
+) {
+    let fn_ty = mb_item_ty(mut_view(*b), callee);
+    let callee_op = MirOperand {
+        kind: MIR_OP_CONST,
+        location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        place: mir_local_place(0u32),
+        constant: MirConst {
+            ty: TypeId { v: fn_ty.v },
+            kind: MIR_CONST_FN,
+            val: (unsafe { (*callee).symbol.v }) as u64,
+            str_bytes: 0 as *const u8,
+            str_len: 0,
+            sym: SymbolId { v: unsafe { (*callee).symbol.v } },
+        },
+    };
+    mb_ga_emit_call_op(mut_view(*b), view(callee_op), args, argc, dest, sp);
+}
+
+fn mb_ga_emit_call_op(
+    b: mut_view<MirBuilder>,
+    callee_op: view<MirOperand>,
+    args: *mut MirOperand,
+    argc: usize,
+    dest: view<MirPlace>,
+    sp: view<Span>
+) {
+    mb_consume_op(mut_view(*b), callee_op);
+    let mut i: usize = 0;
+    while i < argc {
+        let mut ci = mb_zero_operand(MIR_OP_COPY);
+        mb_ga_get_arg(args, i, mut_view(ci));
+        mb_consume_op(mut_view(*b), view(ci));
+        i = i + 1;
+    }
+    let next_bb = mb_new_bb(mut_view(*b), false);
+    let bb = unsafe { mir_bb_at((*b.body).bbs, b.curr_bb.v as usize) };
+    unsafe {
+        mir_term_zero(mut_view((*bb).terminator), MIR_TERM_CALL);
+        (*bb).terminator.span.file.v = sp.file.v;
+        (*bb).terminator.span.start = sp.start;
+        (*bb).terminator.span.end = sp.end;
+        mir_copy_operand(mut_view((*bb).terminator.func), callee_op);
+        (*bb).terminator.args = args;
+        (*bb).terminator.arg_count = argc;
+        mir_copy_place(mut_view((*bb).terminator.destination), dest);
+        (*bb).terminator.has_destination = true;
+        (*bb).terminator.call_target.v = next_bb.v;
+        (*bb).terminator.call_unwind.v = 0u32;
+        (*bb).has_terminator = true;
+    }
+    b.curr_bb.v = next_bb.v;
+    b.is_diverged = false;
+}
+
+fn mb_ga_set_arg(arr: *mut MirOperand, i: usize, op: view<MirOperand>) {
+    let dst = unsafe { mir_op_at(arr, i) };
+    unsafe { mir_copy_operand(mut_view(*dst), op); }
+}
+
+fn mb_ga_get_arg(arr: *mut MirOperand, i: usize, out: mut_view<MirOperand>) {
+    let src = unsafe { mir_op_at(arr, i) };
+    unsafe { mir_copy_operand(mut_view(*out), view(*src)); }
+}
+
+fn mb_ga_args(b: mut_view<MirBuilder>, n: usize) -> *mut MirOperand {
+    let arr = unsafe {
+        arena_alloc_raw(mut_view(*b.arena), mir_mul_usize(n, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand
+    };
+    let z = mb_zero_operand(MIR_OP_COPY);
+    let mut i: usize = 0;
+    while i < n {
+        mb_ga_set_arg(arr, i, view(z));
+        i = i + 1;
+    }
+    arr
+}
+
+// `if op == 0 { goto zero_bb } else { goto nz_bb }` for a pointer operand `op` (cast to usize first).
+fn mb_ga_branch_null(b: mut_view<MirBuilder>, ptr_op: view<MirOperand>, zero_bb: MirBbId, nz_bb: MirBbId, sp: view<Span>) {
+    let usize_v = unsafe { (*b.thir).interner.t_usize.v };
+    let int_pl = mb_intr_temp(mut_view(*b), usize_v, sp);
+    mb_emit_cast_kind(mut_view(*b), view(int_pl), ptr_op, MIR_CAST_PTR_TO_INT, usize_v, sp);
+    let int_op = mb_intr_copy_op(int_pl);
+    mb_emit_switch_single(mut_view(*b), view(int_op), 0u64, zero_bb, nz_bb, sp);
+}
+
+fn mb_ga_enter(b: mut_view<MirBuilder>, bb: MirBbId) {
+    b.curr_bb.v = bb.v;
+    b.is_diverged = false;
+}
+
+fn mb_ga_unit_into(b: mut_view<MirBuilder>, dest: view<MirPlace>, sp: view<Span>) {
+    let mut rv = mb_zero_rvalue();
+    rv.kind = MIR_RVALUE_AGGREGATE;
+    mb_emit_assign(mut_view(*b), dest, view(rv), sp);
+}
+
+fn mb_try_build_global_alloc_call(
+    b: mut_view<MirBuilder>,
+    expr: *mut HirExpr,
+    dest: mut_view<MirPlace>,
+    has_dest: bool,
+    sp: view<Span>
+) -> bool {
+    if b.is_diverged || (b.thir as usize) == 0 {
+        return false;
+    }
+    let callee_expr: *mut HirExpr = unsafe { (*expr).callee };
+    let csym = unsafe { (*callee_expr).path.symbol.v };
+    if csym == 0u32 {
+        return false;
+    }
+    let func = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, SymbolId { v: csym });
+    let kind = mb_ga_heap_kind(view(*b), func);
+    if kind == MB_GA_NONE {
+        return false;
+    }
+    let ga = mb_ga_lookup(mut_view(*b));
+    if (ga.stat as usize) == 0 {
+        return false;
+    }
+    let cur_sym = unsafe { (*b.body).sym.v };
+    if cur_sym != 0u32 && (cur_sym == (unsafe { (*ga.alloc_fn).symbol.v }) || cur_sym == (unsafe { (*ga.dealloc_fn).symbol.v })) {
+        return false;
+    }
+    let want: usize = if kind == MB_GA_ALLOC { 2 } else if kind == MB_GA_FREE { 3 } else { 4 };
+    let mut argc: usize = 0;
+    let mut cur_a: *mut HirExpr = unsafe { (*expr).args };
+    while (cur_a as usize) != 0 {
+        argc = argc + 1;
+        cur_a = unsafe { (*cur_a).next };
+    }
+    if argc != want {
+        return false;
+    }
+    let recv_ty = mb_ga_param_ty(mut_view(*b), ga.alloc_fn, 0);
+    let lay_ty = mb_ga_param_ty(mut_view(*b), ga.alloc_fn, 1);
+    let lay_ax = unsafe { type_get(view((*b.thir).interner), TypeId { v: lay_ty.v }) };
+    if (lay_ax as usize) == 0 || (unsafe { (*lay_ax).kind }) != TY_STRUCT || (unsafe { (*lay_ax).field_count }) != 2 {
+        return false;
+    }
+    let afty = mb_item_ty(mut_view(*b), ga.alloc_fn);
+    let afax = unsafe { type_get(view((*b.thir).interner), TypeId { v: afty.v }) };
+    if (afax as usize) == 0 || (unsafe { (*afax).kind }) != TY_FN {
+        return false;
+    }
+    let ret_ty = mb_resolve_ty(mut_view(*b), TypeId { v: unsafe { (*afax).ret_type.v } });
+    let unit_v = unsafe { (*b.thir).interner.t_unit.v };
+
+    // Arguments, left to right, each in a temp (they are read on several paths).
+    let vals = mb_ga_args(mut_view(*b), 4);
+    let mut ai: usize = 0;
+    cur_a = unsafe { (*expr).args };
+    while (cur_a as usize) != 0 && ai < 4 {
+        let mut op = mb_intr_copy_op(mir_local_place(0u32));
+        mb_build_expr_as_operand(mut_view(*b), cur_a, mut_view(op));
+        let aty = mb_expr_ty(mut_view(*b), cur_a);
+        let mat = mb_intr_materialize(mut_view(*b), view(op), aty.v, sp);
+        mb_ga_set_arg(vals, ai, view(mat));
+        ai = ai + 1;
+        cur_a = unsafe { (*cur_a).next };
+    }
+    if b.is_diverged {
+        return true;
+    }
+    let mut v0 = mb_zero_operand(MIR_OP_COPY);
+    let mut v1 = mb_zero_operand(MIR_OP_COPY);
+    let mut v2 = mb_zero_operand(MIR_OP_COPY);
+    let mut v3 = mb_zero_operand(MIR_OP_COPY);
+    mb_ga_get_arg(vals, 0, mut_view(v0));
+    mb_ga_get_arg(vals, 1, mut_view(v1));
+    mb_ga_get_arg(vals, 2, mut_view(v2));
+    mb_ga_get_arg(vals, 3, mut_view(v3));
+
+    if kind == MB_GA_ALLOC {
+        let lay = mb_ga_layout(mut_view(*b), TypeId { v: lay_ty.v }, view(v0), view(v1), sp);
+        let vw = mb_ga_view_static(mut_view(*b), view(ga), TypeId { v: recv_ty.v }, sp);
+        let args = mb_ga_args(mut_view(*b), 2);
+        mb_ga_set_arg(args, 0, view(vw));
+        mb_ga_set_arg(args, 1, view(lay));
+        if has_dest {
+            mb_ga_emit_call(mut_view(*b), ga.alloc_fn, args, 2, view(*dest), sp);
+        } else {
+            let t = mb_intr_temp(mut_view(*b), ret_ty.v, sp);
+            mb_ga_emit_call(mut_view(*b), ga.alloc_fn, args, 2, view(t), sp);
+        }
+        return true;
+    }
+
+    if kind == MB_GA_FREE {
+        let bb_call = mb_new_bb(mut_view(*b), false);
+        let bb_done = mb_new_bb(mut_view(*b), false);
+        mb_ga_branch_null(mut_view(*b), view(v0), MirBbId { v: bb_done.v }, MirBbId { v: bb_call.v }, sp);
+        mb_ga_enter(mut_view(*b), MirBbId { v: bb_call.v });
+        let lay = mb_ga_layout(mut_view(*b), TypeId { v: lay_ty.v }, view(v1), view(v2), sp);
+        let vw = mb_ga_view_static(mut_view(*b), view(ga), TypeId { v: recv_ty.v }, sp);
+        let args = mb_ga_args(mut_view(*b), 3);
+        mb_ga_set_arg(args, 0, view(vw));
+        mb_ga_set_arg(args, 1, view(v0));
+        mb_ga_set_arg(args, 2, view(lay));
+        let ut = mb_intr_temp(mut_view(*b), unit_v, sp);
+        mb_ga_emit_call(mut_view(*b), ga.dealloc_fn, args, 3, view(ut), sp);
+        mb_terminate_goto(mut_view(*b), MirBbId { v: bb_done.v }, sp);
+        mb_ga_enter(mut_view(*b), MirBbId { v: bb_done.v });
+        if has_dest {
+            mb_ga_unit_into(mut_view(*b), view(*dest), sp);
+        }
+        return true;
+    }
+
+    // heap_realloc(p, old, new, align)
+    let lay_new = mb_ga_layout(mut_view(*b), TypeId { v: lay_ty.v }, view(v2), view(v3), sp);
+    let vw1 = mb_ga_view_static(mut_view(*b), view(ga), TypeId { v: recv_ty.v }, sp);
+    let args1 = mb_ga_args(mut_view(*b), 2);
+    mb_ga_set_arg(args1, 0, view(vw1));
+    mb_ga_set_arg(args1, 1, view(lay_new));
+    let fresh_pl = mb_intr_temp(mut_view(*b), ret_ty.v, sp);
+    mb_ga_emit_call(mut_view(*b), ga.alloc_fn, args1, 2, view(fresh_pl), sp);
+    let fresh_op = mb_intr_copy_op(fresh_pl);
+    let bb_done = mb_new_bb(mut_view(*b), false);
+    let bb_has_new = mb_new_bb(mut_view(*b), false);
+    mb_ga_branch_null(mut_view(*b), view(fresh_op), MirBbId { v: bb_done.v }, MirBbId { v: bb_has_new.v }, sp);
+    mb_ga_enter(mut_view(*b), MirBbId { v: bb_has_new.v });
+    let bb_move = mb_new_bb(mut_view(*b), false);
+    mb_ga_branch_null(mut_view(*b), view(v0), MirBbId { v: bb_done.v }, MirBbId { v: bb_move.v }, sp);
+    mb_ga_enter(mut_view(*b), MirBbId { v: bb_move.v });
+    // n = min(old, new)
+    let usize_v = unsafe { (*b.thir).interner.t_usize.v };
+    let bool_v = unsafe { (*b.thir).interner.t_bool.v };
+    let lt_op = mb_intr_binop(mut_view(*b), MIR_BINOP_LT, bool_v, view(v1), view(v2), sp);
+    let n_pl = mb_intr_temp(mut_view(*b), usize_v, sp);
+    let bb_old = mb_new_bb(mut_view(*b), false);
+    let bb_new = mb_new_bb(mut_view(*b), false);
+    let bb_copy = mb_new_bb(mut_view(*b), false);
+    mb_emit_switch_single(mut_view(*b), view(lt_op), 0u64, MirBbId { v: bb_new.v }, MirBbId { v: bb_old.v }, sp);
+    mb_ga_enter(mut_view(*b), MirBbId { v: bb_old.v });
+    mb_intr_emit_assign_use(mut_view(*b), view(n_pl), view(v1), sp);
+    mb_terminate_goto(mut_view(*b), MirBbId { v: bb_copy.v }, sp);
+    mb_ga_enter(mut_view(*b), MirBbId { v: bb_new.v });
+    mb_intr_emit_assign_use(mut_view(*b), view(n_pl), view(v2), sp);
+    mb_terminate_goto(mut_view(*b), MirBbId { v: bb_copy.v }, sp);
+    mb_ga_enter(mut_view(*b), MirBbId { v: bb_copy.v });
+    // ptr_copy_nonoverlapping<u8>(p as *const u8, fresh, n)
+    let u8_v = unsafe { (*b.thir).interner.t_u8.v };
+    let cptr_ty = unsafe { intern_ptr_ty(mut_view((*b.thir).interner), TypeId { v: u8_v }, false) };
+    let src_pl = mb_intr_temp(mut_view(*b), cptr_ty.v, sp);
+    mb_emit_cast_kind(mut_view(*b), view(src_pl), view(v0), MIR_CAST_PTR_TO_PTR, cptr_ty.v, sp);
+    let cp_fn_ty = unsafe { intern_singleton(mut_view((*b.thir).interner), TY_BUILTIN_PTR_COPY_NONOVERLAPPING) };
+    let mut cp_op = mb_intr_copy_op(mir_local_place(0u32));
+    cp_op.kind = MIR_OP_CONST;
+    cp_op.constant.kind = MIR_CONST_INT;
+    cp_op.constant.ty.v = cp_fn_ty.v;
+    cp_op.constant.val = u8_v as u64;
+    cp_op.constant.sym.v = u8_v;
+    let cargs = mb_ga_args(mut_view(*b), 3);
+    let src_op = mb_intr_copy_op(src_pl);
+    let n_op = mb_intr_copy_op(n_pl);
+    mb_ga_set_arg(cargs, 0, view(src_op));
+    mb_ga_set_arg(cargs, 1, view(fresh_op));
+    mb_ga_set_arg(cargs, 2, view(n_op));
+    let ut1 = mb_intr_temp(mut_view(*b), unit_v, sp);
+    mb_ga_emit_call_op(mut_view(*b), view(cp_op), cargs, 3, view(ut1), sp);
+    // G.dealloc(view(A), p, Layout { old, align })
+    let lay_old = mb_ga_layout(mut_view(*b), TypeId { v: lay_ty.v }, view(v1), view(v3), sp);
+    let vw2 = mb_ga_view_static(mut_view(*b), view(ga), TypeId { v: recv_ty.v }, sp);
+    let args2 = mb_ga_args(mut_view(*b), 3);
+    mb_ga_set_arg(args2, 0, view(vw2));
+    mb_ga_set_arg(args2, 1, view(v0));
+    mb_ga_set_arg(args2, 2, view(lay_old));
+    let ut2 = mb_intr_temp(mut_view(*b), unit_v, sp);
+    mb_ga_emit_call(mut_view(*b), ga.dealloc_fn, args2, 3, view(ut2), sp);
+    mb_terminate_goto(mut_view(*b), MirBbId { v: bb_done.v }, sp);
+    mb_ga_enter(mut_view(*b), MirBbId { v: bb_done.v });
+    if has_dest {
+        mb_intr_emit_assign_use(mut_view(*b), view(*dest), view(fresh_op), sp);
+    }
+    true
+}
+
 fn mb_build_control_or_call_expr(
     b: mut_view<MirBuilder>,
     expr: *mut HirExpr,
@@ -12792,6 +13339,9 @@ fn mb_build_control_or_call_expr(
             (*expr).callee
         };
         if (callee_expr as usize) != 0 && (unsafe { (*callee_expr).kind }) == HIR_EXPR_PATH {
+            if mb_try_build_global_alloc_call(mut_view(*b), expr, mut_view(*dest), has_dest, view(sp)) {
+                return;
+            }
             if mb_try_build_intrinsic_call(mut_view(*b), expr, mut_view(*dest), has_dest, view(sp)) {
                 return;
             }
