@@ -303,6 +303,7 @@ def gate(opts, root):
                     c[st] += 1
                 if r.get("cached"):
                     c["CACHED"] += 1
+        c["skipped"] = skipped_records(by_id, ids)
         return c
 
     groups = {}
@@ -380,6 +381,37 @@ def failure_records(results):
                     "tail": r.get("tail", ""), "cached": bool(r.get("cached"))})
     out.sort(key=lambda f: (f["id"], f["mode"] or ""))
     return out
+
+
+SKIPPED_LINES_MAX = 50
+
+
+def skipped_records(by_id, ids):
+    """T449g: one `{"id", "mode", "reason"}` record per SKIP result of `ids` (the runner's skip reason is the
+    result `message`), deduplicated and sorted by (id, mode, reason) so the output is deterministic."""
+    seen = set()
+    for i in ids:
+        for r in by_id.get(i, []):
+            if r.get("state") == "SKIP":
+                seen.add((r["id"], r.get("mode") or "", r.get("message") or ""))
+    return [{"id": i, "mode": m, "reason": why} for i, m, why in sorted(seen)]
+
+
+def skipped_lines(skipped, limit=SKIPPED_LINES_MAX):
+    """The markdown "Skipped" section: ids grouped by reason, at most `limit` entries, then a count of the rest."""
+    if not skipped:
+        return []
+    L = ["Skipped (%d):" % len(skipped)]
+    by_reason = {}
+    shown = skipped[:limit]
+    for e in shown:
+        by_reason.setdefault(e["reason"], []).append("`%s` [%s]" % (e["id"], e["mode"]))
+    for why in sorted(by_reason):
+        L.append("- %s: %s" % (why or "(no reason)", ", ".join(by_reason[why])))
+    if len(skipped) > limit:
+        L.append("- ... %d more skipped (JSON `total.skipped`)" % (len(skipped) - limit))
+    L.append("")
+    return L
 
 
 def failure_lines(f):
@@ -472,6 +504,7 @@ def markdown(s):
     c = s["total"]
     L.append("| **total (dedup)** | %d | %d | %d | %d | %d | %d | %d |" % (c["ids"], c["results"], c["PASS"], c["FAIL"], c["SKIP"], c["XFAIL"], c["CACHED"]))
     L.append("")
+    L.extend(skipped_lines(c["skipped"]))
     L.append("Counts per group:")
     L.append("")
     L.append("| group | ids | failing | parts |")

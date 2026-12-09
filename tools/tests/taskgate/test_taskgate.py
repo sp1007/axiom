@@ -550,6 +550,101 @@ class TaskgateTests(Fixture):
         both = axtest.failure_tail(b"err1\r\nerr2\r\n", b"out1\n")
         self.assertEqual(both, "err1\nerr2\n--- stdout ---\nout1")
 
+    # -- T449g: the SKIP ids are itemised -------------------------------------------------------
+
+    def test_skipped_records_two_parts_sorted_dedup_counts_unchanged(self):
+        """A fake result set with SKIPs in two parts: sorted records, dedup total, unchanged counts."""
+        import taskgate
+        res = [
+            {"id": "run/b.ax", "mode": "native", "state": "SKIP", "message": "tool gcc not found"},
+            {"id": "run/b.ax", "mode": "interp", "state": "PASS", "message": ""},
+            {"id": "run/a.ax", "mode": "native", "state": "SKIP", "message": "native after T033"},
+            {"id": "run/a.ax", "mode": "interp", "state": "SKIP", "message": "requires axiom0-internal (excluded for this compiler)"},
+            {"id": "ui/c.ax", "mode": "", "state": "PASS", "message": ""},
+            {"id": "ui/d.ax", "mode": "", "state": "SKIP", "message": "compiler lacks feature x"},
+        ]
+        by_id = {}
+        for r in res:
+            by_id.setdefault(r["id"], []).append(r)
+        own = ["run/b.ax", "run/a.ax", "ui/c.ax"]
+        smoke = ["run/a.ax", "ui/d.ax"]               # run/a.ax is in both parts
+        so = taskgate.skipped_records(by_id, own)
+        self.assertEqual(so, [
+            {"id": "run/a.ax", "mode": "interp", "reason": "requires axiom0-internal (excluded for this compiler)"},
+            {"id": "run/a.ax", "mode": "native", "reason": "native after T033"},
+            {"id": "run/b.ax", "mode": "native", "reason": "tool gcc not found"}])
+        ss = taskgate.skipped_records(by_id, smoke)
+        self.assertEqual([(e["id"], e["mode"]) for e in ss], [("run/a.ax", "interp"), ("run/a.ax", "native"),
+                                                              ("ui/d.ax", "")])
+        total = taskgate.skipped_records(by_id, sorted(set(own) | set(smoke)))
+        self.assertEqual(len(total), 4)                # run/a.ax counted once, not twice
+        self.assertEqual(total, sorted(total, key=lambda e: (e["id"], e["mode"], e["reason"])))
+        self.assertEqual(taskgate.skipped_records(by_id, list(reversed(own))), so)   # input order is irrelevant
+        # markdown: grouped by reason, truncated with a count of the rest
+        lines = taskgate.skipped_lines(total)
+        self.assertEqual(lines[0], "Skipped (4):")
+        self.assertIn("- tool gcc not found: `run/b.ax` [native]", lines)
+        self.assertIn("- native after T033: `run/a.ax` [native]", lines)
+        cut = taskgate.skipped_lines(total, limit=3)
+        self.assertEqual(cut[0], "Skipped (4):")
+        self.assertIn("- ... 1 more skipped (JSON `total.skipped`)", cut)
+        self.assertEqual(sum(1 for l in cut if l.startswith("- ") and "more skipped" not in l), 3)
+        many = [{"id": "run/t%03d.ax" % i, "mode": "native", "reason": "r"} for i in range(60)]
+        ml = taskgate.skipped_lines(many)
+        self.assertIn("- ... 10 more skipped (JSON `total.skipped`)", ml)
+        self.assertEqual(ml[1].count("`run/t"), 50)
+
+    def test_gate_json_and_markdown_list_skipped_ids(self):
+        self.write("tests/run/io/skip_b.ax", hdr("test: run", "skip-unless: tool no-such-tool-t449g") + "//@ exit 0\n")
+        self.write("tests/run/io/skip_a.ax", hdr("test: run", "skip-unless: tool no-such-tool-t449g") + "//@ exit 0\n")
+        self.assertEqual(self.gate(), 0, self.out)
+        s = self.json
+        want = [{"id": i, "mode": m, "reason": "tool no-such-tool-t449g not found"}
+                for i in ("run/io/skip_a.ax", "run/io/skip_b.ax") for m in ("interp", "native")]
+        self.assertEqual(s["parts"]["own"]["skipped"], want)
+        self.assertEqual([e for e in s["total"]["skipped"] if e["id"].startswith("run/io/skip_")], want)
+        self.assertEqual(s["total"]["skipped"], sorted(s["total"]["skipped"],
+                                                       key=lambda e: (e["id"], e["mode"], e["reason"])))
+        # the counts keep their names and values (4 SKIP results among the own ids' results)
+        self.assertEqual(s["parts"]["own"]["SKIP"], 4)
+        self.assertEqual(s["parts"]["own"]["ids"], len(s["ids"]["own"]))
+        for part in ("affected", "smoke"):
+            for e in s["parts"][part]["skipped"]:
+                self.assertEqual(set(e), {"id", "mode", "reason"})
+        self.assertIn("Skipped (", self.out)
+        self.assertIn("- tool no-such-tool-t449g not found: `run/io/skip_a.ax` [interp], `run/io/skip_a.ax` [native], "
+                      "`run/io/skip_b.ax` [interp], `run/io/skip_b.ax` [native]", self.out)
+        self.assertIn("| own | ", self.out)
+
+    def test_gate_without_skips_has_empty_skipped_lists(self):
+        self.assertEqual(self.gate(), 0, self.out)
+        s = self.json
+        self.assertEqual(s["total"]["skipped"], [])
+        for pn in ("own", "affected", "smoke"):
+            self.assertEqual(s["parts"][pn]["skipped"], [])
+            self.assertEqual(s["parts"][pn]["SKIP"], 0)
+        self.assertEqual(s["total"]["SKIP"], 0)
+        self.assertNotIn("Skipped (", self.out)
+
+    def test_skipped_records_edge_cases_qa(self):
+        """QA (T449g): missing mode/message keys, ids without results, XFAIL/FAIL are not skips, exact duplicates
+        collapse, and a SKIP result is never a FAIL count."""
+        import taskgate
+        by_id = {
+            "a.ax": [{"id": "a.ax", "state": "SKIP"},                                   # no mode, no message
+                     {"id": "a.ax", "state": "SKIP", "mode": None, "message": None}],   # same record once normalised
+            "b.ax": [{"id": "b.ax", "state": "XFAIL", "mode": "native", "message": "xfail: T1"},
+                     {"id": "b.ax", "state": "FAIL", "mode": "interp", "message": "boom"}],
+            "c.ax": [{"id": "c.ax", "state": "SKIP", "mode": "native", "message": "r"},
+                     {"id": "c.ax", "state": "SKIP", "mode": "native", "message": "r"}],
+        }
+        got = taskgate.skipped_records(by_id, ["a.ax", "b.ax", "c.ax", "missing.ax"])
+        self.assertEqual(got, [{"id": "a.ax", "mode": "", "reason": ""},
+                               {"id": "c.ax", "mode": "native", "reason": "r"}])
+        self.assertEqual(taskgate.skipped_records(by_id, []), [])
+        self.assertEqual(taskgate.skipped_lines([]), [])
+        self.assertIn("- (no reason): `a.ax` []", taskgate.skipped_lines(got))
+
     def test_unknown_task_is_a_usage_error(self):
         rc = self.tool("taskgate.py", "--task", "T000", "--compiler", str(STUB))
         self.assertEqual(rc, 2)

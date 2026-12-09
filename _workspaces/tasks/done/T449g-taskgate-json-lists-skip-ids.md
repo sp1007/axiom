@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 30
-status: todo
-attempts: 0
-paths: [tools/tests/taskgate]
-locks: [tools/taskgate.py]
+status: done
+attempts: 1
+paths: [tools/tests/taskgate, tools/taskgate.py]
+locks: []
 spec: [tasks/0361]
 covers: [REQ-TST-056, REQ-TST-057]
+started: 2026-12-09 15:44:29
+finished: 2026-12-09 16:18:32
 ---
 # T449g — taskgate itemises SKIP ids
 
@@ -46,3 +48,5 @@ A QA gate file can name every test that was skipped. Today `tools/taskgate.py` o
 
 ## Log
 - 2026-12-09 created by architect (T473b QA follow-up 3, optional)
+- 2026-12-09 15:44:29 started (attempt 1) 
+- 2026-12-09 16:18:32 accepted by QA -> done
