@@ -8,12 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T473a]
 priority: 163
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/lir/simd_avx2, tests/run/simd/avx2_native]
 locks: [compiler/target/x64/mod.ax, compiler/lir/lir.ax, compiler/lir/builder.ax]
 spec: [spec/SPEC-43-simd-backend.md, spec/decisions/ADR-0056-simd-x64-feature-gated-backend-split.md, 0095, tasks/0341, tasks/0344, tasks/0403, tasks/0407]
 covers: [REQ-SIMD-093, REQ-SIMD-255]
+started: 2026-12-09 09:39:11
 ---
 # T473b — E12.4 — AVX2/FMA3 native YMM/VEX selection, 32-byte frames & VZEROUPPER
 
@@ -64,3 +65,4 @@ AVX function obeys the `VZEROUPPER` hygiene of AXS-SBE-022. Second part of the f
 
 ## Log
 - 2026-12-08 created by architect (unblock-T473, ADR-0056): split of T473
+- 2026-12-09 09:39:11 started (attempt 1) 

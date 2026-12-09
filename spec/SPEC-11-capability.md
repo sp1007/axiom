@@ -4,6 +4,7 @@
 Đặc tả này quy định hệ thống Capability (`view<T>` và `mut_view<T>`). Axiom không đòi hỏi lập trình viên viết lifetime annotation, compiler sẽ tự động kiểm tra owner-outlives. Chấp nhận *implicit temporary views* cho biểu thức và method receiver (chỉ sống đến hết statement). Cho phép *stored views* (view nằm trong struct) với điều kiện struct không outlive owner và cấm self-reference. Capability có tính chất độc quyền rạch ròi: `view` chỉ được đọc, `mut_view` đọc/ghi độc quyền.
 Con trỏ thô từ `address_of`/`address_of_mut` không phải capability (AXS-CAP-008); local kiểu view khai báo sau owner chết trước khi owner bị drop ở cuối scope (AXS-CAP-009) — ADR-0036.
 Hàm được trả về `view`/`mut_view` nếu có đúng một tham số gốc (ưu tiên `self`); view trả về giữ khoản mượn của đối số gốc ở chỗ gọi (AXS-CAP-010) — ADR-0058.
+Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059.
 
 ## 1. Capability Semantics
 
@@ -65,6 +66,27 @@ owner holds a read/exclusive capability for the returned value's whole live rang
 The rule reads only the signature, so it holds across modules and libraries. `Str`/slice returns are
 unchanged. [ADR-0058 D1; T514d]
 
+**Call-site root set** (generic instances, function values, closures). For a call whose result type after
+substitution contains a view: (1) a resolved fn item whose *declared* return type contains a view uses its single
+declared root; (2) a resolved fn item whose declared return type contains no view but whose instantiated return
+type does (a type parameter instantiated with a view-containing type) roots the result in **every** argument whose
+instantiated type contains a view; (3) a function value (`fn(..)` pointer, `dyn` call, closure) roots it in the
+only view-containing argument if there is exactly one, otherwise in every view-containing argument — there is no
+"first parameter is the receiver" guess. The result is a reborrow of each root (read or exclusive by the root's
+view kind) and must not outlive any root owner. Closures are exempt from the definition-site single-root rule;
+in a closure body every view parameter and captured view is a root, and a closure whose environment holds a view
+is itself one more root at its call sites. [ADR-0059 D1, D2; T514f, T514g]
+
+### AXS-CAP-011: Owner Access While a Capability Is Live
+A direct use of an owner place or of a projection of it is an access of that region: a read (load, copy,
+by-value pass of a `Copy` value, comparison, `match` scrutinee read) is READ; an assignment, compound assignment
+or write through a field/index projection is WRITE. While a capability on an overlapping region is live (its
+AXS-CAP-009 live range, including returned views), READ against a live `mut_view` is `AX_CAP_CONFLICT_READ` and
+WRITE against a live `view` or `mut_view` is `AX_CAP_CONFLICT_MUT`; READ against live `view`s only is allowed.
+Overlap follows AXS-CAP-003 (disjoint fields allowed, unknown overlap conflicts). Moves and drops stay
+AXS-CAP-004 (`AX_CAP_OUTLIVES_OWNER`). Accesses through the capability itself (`*m = 7u32`) and through raw
+pointers (AXS-CAP-008) are not owner accesses. [ADR-0059 D3; T514h; REQ-CAP-034, REQ-CAP-035]
+
 ## 2. Requirements for MIR
 
 The MIR must carry:
@@ -89,8 +111,16 @@ The MIR must carry:
 | AXS-CAP-010 | `fn pick(a: view<u32>, b: view<u32>) -> view<u32>` | No (`AX_TYPE_STORED_VIEW_ESCAPE`: two roots) | T514d |
 | AXS-CAP-010 | `fn bad(x: u32) -> view<u32> { return view(x) }` | No (`AX_TYPE_STORED_VIEW_ESCAPE`: no root) | T514d |
 | AXS-CAP-010 | `fn bad2(self: view<Buf>) -> view<u32> { let t = 1u32; return view(t) }` | No (`AX_CAP_OUTLIVES_OWNER`) | T514d |
+| AXS-CAP-010 | `fn pick<T>(a: T, b: T) -> T { b }`; `let mut keep = view(x); { let y = 2u32; keep = pick(view(x), view(y)) } use(keep)` | No (`AX_CAP_OUTLIVES_OWNER`: every view argument of a generic instance is a root) | T514f |
+| AXS-CAP-010 | `let r = pick(view(x), view(y)); use(r);` with `x`, `y` alive | Yes | T514f |
+| AXS-CAP-010 | `let f = \|b: mut_view<u32>\| -> mut_view<u32> { b }; let m = f(mut_view(x)); let r = view(x); *m = 2u32;` | No (`AX_CAP_CONFLICT_READ`) | T514g |
+| AXS-CAP-011 | `let m = mut_view(a); a = 9u32; *m = 7u32;` | No (`AX_CAP_CONFLICT_MUT`) | T514h |
+| AXS-CAP-011 | `let m = mut_view(a); let y = a; *m = 7u32;` | No (`AX_CAP_CONFLICT_READ`) | T514h |
+| AXS-CAP-011 | `let v = view(a); a = 9u32; use(v);` | No (`AX_CAP_CONFLICT_MUT`) | T514h |
+| AXS-CAP-011 | `let m = mut_view(s.x); s.y = 1u32; *m = 2u32;` | Yes (disjoint fields) | T514h |
 
 ## References
 - `docs/base/specs/0177`, `docs/base/tasks/0541`, `docs/base/tasks/0270`
 - [ADR-0014](../decisions/ADR-0014-ownership-capabilities-drop-semantics.md)
 - [ADR-0058](../decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md) (AXS-CAP-010)
+- [ADR-0059](../decisions/ADR-0059-view-roots-generic-closure-owner-access.md) (AXS-CAP-010 call-site roots, AXS-CAP-011)
