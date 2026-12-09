@@ -8,12 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T473b]
 priority: 162
-status: todo
-attempts: 0
-paths: [tests/run/simd/overaligned_frame, tests/lir/overaligned_frame]
-locks: [compiler/target/x64/encode.ax, compiler/target/x64/frame.ax, compiler/target/x64/isel.ax]
+status: doing
+attempts: 1
+paths: [tests/run/simd/overaligned_frame, tests/lir/overaligned_frame, compiler/target/x64/encode.ax, compiler/target/x64/frame.ax, compiler/target/x64/isel.ax]
+locks: []
 spec: [spec/SPEC-43-simd-backend.md, spec/decisions/ADR-0060-simd-fma-software-fallback-and-overaligned-frames.md, spec/decisions/ADR-0056-simd-x64-feature-gated-backend-split.md, tasks/0344, tasks/0403]
 covers: [REQ-SIMD-040, REQ-SIMD-191]
+started: 2026-12-10 01:48:51
 ---
 # T473d — Over-aligned x86-64 frames (AXS-SBE-021 rule 1)
 
@@ -74,3 +75,4 @@ must land before T473c selects aligned or non-temporal 256-bit stores.
 
 ## Log
 - 2026-12-09 created by architect (T473b QA follow-up 1, ADR-0060 D2)
+- 2026-12-10 01:48:51 started (attempt 1) 

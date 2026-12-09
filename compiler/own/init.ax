@@ -124,6 +124,15 @@ use compiler.kernel.id.StrId
 use compiler.kernel.interner.interner_get
 use compiler.mir.mir.MIR_VIEW_UNKNOWN
 use compiler.types.types.TY_FN
+use compiler.types.types.ptr_itemmap_get
+use compiler.types.types.thir_get_item_type
+use compiler.types.types.thir_get_mono_engine
+use compiler.types.types.thir_is_mono_prepared
+use compiler.traits.mono.MonoEngine
+use compiler.traits.mono.MonoInstance
+use compiler.traits.mono.type_contains_param
+use compiler.mir.mir.MIR_CONST_FN
+use compiler.mir.mir.MIR_OP_CONST
 use compiler.types.types.TY_MUT_VIEW
 use compiler.types.types.TY_VIEW
 
@@ -1272,7 +1281,7 @@ pub fn own_check_init_only(
         return;
     }
     // T514d (SPEC-11 AXS-CAP-010): every view written into the return place derives from the root parameter.
-    own_returned_view_check(view(*body), thir, own_body_returned_view_root(view(*body), thir), mut_view(*sink));
+    own_returned_view_check(view(*body), thir, own_body_returned_view_roots(view(*body), thir, it), mut_view(*sink));
 
     let ctx = unsafe { heap_alloc(size_of<PathCtx>(), align_of<PathCtx>()) } as *mut PathCtx;
     unsafe {
@@ -1507,12 +1516,14 @@ pub fn own_check(
 // holds the typed pieces of the rule that need no HIR names (the definition-site signature check is in
 // `compiler.own_mir_verify.session`):
 // - `own_type_has_view`: does a type contain a view (any, or only `mut_view`);
-// - `own_fn_returned_view_root`: the root parameter of a callee, read from its fn type only (so it holds across
-//   modules and libraries; the definition site already rejected signatures without a valid root);
-// - `own_mark_returned_view_calls`: annotates every call whose callee returns a view: the destination place and the
-//   root argument operand get the root's view kind (`MirPlace.view_kind`), so the untyped capability checker
-//   (`compiler.own.cap`) can treat the call result as a reborrow of the root argument;
-// - `own_returned_view_check`: the callee rule: every view stored into the return place derives from the root;
+// - `rv_call_roots`: the root *set* of a call (T514f, ADR-0059 D1): the declared single root of a fn item whose
+//   declared return type has a view, else every view-containing argument (generic instances, fn values); read
+//   from signatures only (so it holds across modules and libraries; the definition site already rejected
+//   signatures without a valid root);
+// - `own_mark_returned_view_calls`: annotates every call whose result borrows from its arguments: the destination
+//   place and each root argument operand get a view kind (`MirPlace.view_kind`), so the untyped capability checker
+//   (`compiler.own.cap`) can treat the call result as a reborrow of every root argument;
+// - `own_returned_view_check`: the callee rule: every view stored into the return place derives from a root;
 //   a view of a local, of a by-value parameter or of another view parameter is `AX_CAP_OUTLIVES_OWNER`.
 
 // Provenance bits of a local in the callee rule.
@@ -1608,23 +1619,29 @@ pub fn own_type_is_direct_view(thir: view<Thir>, id_v: u32) -> bool {
     k == TY_VIEW || k == TY_MUT_VIEW
 }
 
-// The root parameter of a function type that returns a view (AXS-CAP-010): 0 when the type does not return a view
-// or has no root, else the root parameter index + 1. With several view parameters the root is the receiver, which
-// is the first parameter (the definition site checked that it is `self: view<Self>` / `self: mut_view<Self>`).
-pub fn own_fn_returned_view_root(thir: view<Thir>, fn_ty_v: u32) -> usize {
-    if fn_ty_v == 0u32 {
-        return 0;
+// T514f (SPEC-11 AXS-CAP-010 "Call-site root set", ADR-0059 D1): roots are a *set* of parameters, as a bit mask
+// (bit `i` = parameter / argument `i`; parameters past 63 are never roots — no Axiom signature comes near that).
+const RV_MAX_ROOT_PARAMS: usize = 64;
+
+fn rv_bit(i: usize) -> u64 {
+    if i >= RV_MAX_ROOT_PARAMS {
+        return 0u64;
     }
-    let ft = type_get(view(thir.interner), TypeId { v: fn_ty_v });
-    if (ft as usize) == 0 || (unsafe { (*ft).kind }) != TY_FN {
-        return 0;
+    1u64 << (i as u64)
+}
+
+// True when `id_v` mentions a generic type parameter (`T`, `view<T>`, `Vec2<T>`, ...). Unknown (0) is not a param.
+fn rv_type_has_param(thir: view<Thir>, id_v: u32) -> bool {
+    if id_v == 0u32 {
+        return false;
     }
-    let ret_v = unsafe { (*ft).ret_type.v };
-    if !own_type_has_view(thir, ret_v, false) {
-        return 0;
-    }
-    let pc = unsafe { (*ft).param_count };
-    let pts = unsafe { (*ft).param_types };
+    type_contains_param(view(thir.interner), TypeId { v: id_v })
+}
+
+// The declared single root of a fn type whose return type contains a view (AXS-CAP-010, checked at the
+// definition): the only parameter whose type contains a view, or with several the receiver, which is the first
+// parameter (the definition site rejected every other shape). Returns the root index + 1, or 0 (no root).
+fn rv_declared_single_root(thir: view<Thir>, pts: *mut TypeId, pc: usize) -> usize {
     if pc == 0 || (pts as usize) == 0 {
         return 0;
     }
@@ -1650,36 +1667,107 @@ pub fn own_fn_returned_view_root(thir: view<Thir>, fn_ty_v: u32) -> usize {
     0
 }
 
-// The root of the function a body was built from, read from its local types (return place `_0`, parameters
-// `_1..=_arg_count`), with the rule of `own_fn_returned_view_root`: root parameter index + 1, or 0.
-pub fn own_body_returned_view_root(body: view<MirBody>, thir: view<Thir>) -> usize {
-    if body.local_count == 0 || body.arg_count == 0 || body.arg_count >= body.local_count {
-        return 0;
+// The declared (pre-substitution) fn type of the item a MIR call constant names: the THIR symbol index of source
+// items (`(sym << 3) | 4` in `expr_methods`, built by typeck pass 1a), else — for a monomorphized instance symbol —
+// the type of the instance's generic origin, when the mono engine is published in the THIR. 0 when unknown.
+fn rv_declared_fn_type(thir: view<Thir>, sym_v: u32) -> u32 {
+    if sym_v == 0u32 {
+        return 0u32;
     }
-    let ret_v = unsafe { (*mir_local_at(body.locals, 0)).ty.v };
-    if !own_type_has_view(thir, ret_v, false) {
-        return 0;
-    }
-    let mut found: usize = 0;
-    let mut count: usize = 0;
-    let mut i: usize = 1;
-    while i <= body.arg_count {
-        let pv = unsafe { (*mir_local_at(body.locals, i)).ty.v };
-        if own_type_has_view(thir, pv, false) {
-            if count == 0 {
-                found = i;
+    let mut item: *const HirItem = 0 as *const HirItem;
+    // An instance clone is indexed under its mangled symbol too (with its instantiated type): look the generic
+    // origin up first.
+    if thir_is_mono_prepared(thir) {
+        let eng = thir_get_mono_engine(thir) as *const MonoEngine;
+        if (eng as usize) != 0 {
+            let mut cur: *mut MonoInstance = unsafe { (*eng).instances_head };
+            while (cur as usize) != 0 {
+                if (unsafe { (*cur).mangled_sym.v }) == sym_v {
+                    item = unsafe { (*cur).orig_item as *const HirItem };
+                    break;
+                }
+                cur = unsafe { (*cur).next };
             }
-            count = count + 1;
+        }
+    }
+    if (item as usize) == 0 {
+        let key: usize = ((sym_v as usize) << 3) | 4usize;
+        let mp: *mut *const HirItem = ptr_itemmap_get(view(thir.expr_methods), key);
+        if (mp as usize) != 0 && (unsafe { *mp as usize }) != 0 {
+            item = unsafe { *mp };
+        }
+    }
+    if (item as usize) == 0 || (unsafe { (*item).kind }) != HIR_ITEM_FN {
+        return 0u32;
+    }
+    let tp = thir_get_item_type(thir, item);
+    if (tp as usize) == 0 {
+        return 0u32;
+    }
+    unsafe { (*tp).v }
+}
+
+// The root set of a call (SPEC-11 AXS-CAP-010 "Call-site root set", ADR-0059 D1) as a parameter bit mask; 0 when the
+// instantiated return type has no view. `inst` is the callee's instantiated fn type (from the MIR operand),
+// `decl_v` its declared fn type (0: not a resolved fn item, or unknown).
+// 1. declared return type contains a view: the declared single root; in addition every parameter whose declared
+//    type mentions a type parameter and whose instantiated type contains a view (a `T` instantiated with a view can
+//    carry that argument's view into the result, directly or through a trait bound — the caller-side twin of the
+//    callee rule that counts such parameters as roots, so both sides use the same set);
+// 2. declared return type without a view (a type parameter instantiated with a view), and
+// 3. function values or an unknown declaration: every argument whose instantiated type contains a view (with
+//    exactly one such argument, that one). There is no "first parameter is the receiver" guess.
+fn rv_call_roots(thir: view<Thir>, inst_v: u32, decl_v: u32) -> u64 {
+    if inst_v == 0u32 {
+        return 0u64;
+    }
+    let ft = type_get(view(thir.interner), TypeId { v: inst_v });
+    if (ft as usize) == 0 || (unsafe { (*ft).kind }) != TY_FN {
+        return 0u64;
+    }
+    if !own_type_has_view(thir, unsafe { (*ft).ret_type.v }, false) {
+        return 0u64;
+    }
+    let pc = unsafe { (*ft).param_count };
+    let pts = unsafe { (*ft).param_types };
+    if pc == 0 || (pts as usize) == 0 {
+        return 0u64;
+    }
+    if decl_v != 0u32 {
+        let dt = type_get(view(thir.interner), TypeId { v: decl_v });
+        if (dt as usize) != 0 && (unsafe { (*dt).kind }) == TY_FN && (unsafe { (*dt).param_count }) == pc {
+            let d_ret_v = unsafe { (*dt).ret_type.v };
+            let d_pts = unsafe { (*dt).param_types };
+            if own_type_has_view(thir, d_ret_v, false) {
+                let mut mask: u64 = 0u64;
+                let r = rv_declared_single_root(thir, d_pts, pc);
+                if r > 0 {
+                    mask = rv_bit(r - 1);
+                }
+                // T514f round 1 (QA F1): independent of the return type, exactly the callee-side set of
+                // `own_body_returned_view_roots` (a type-parameter argument can reach a `view<u32>` result through
+                // a trait bound, `t.get()`).
+                let mut i: usize = 0;
+                while i < pc {
+                    if rv_type_has_param(thir, unsafe { (*typeid_at(d_pts, i)).v }) &&
+                       own_type_has_view(thir, unsafe { (*typeid_at(pts, i)).v }, false) {
+                        mask = mask | rv_bit(i);
+                    }
+                    i = i + 1;
+                }
+                return mask;
+            }
+        }
+    }
+    let mut mask: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < pc {
+        if own_type_has_view(thir, unsafe { (*typeid_at(pts, i)).v }, false) {
+            mask = mask | rv_bit(i);
         }
         i = i + 1;
     }
-    if count == 1 {
-        return found;
-    }
-    if count > 1 && own_type_is_direct_view(thir, unsafe { (*mir_local_at(body.locals, 1)).ty.v }) {
-        return 1;
-    }
-    0
+    mask
 }
 
 fn rv_operand_fn_type(body: view<MirBody>, op: view<MirOperand>) -> u32 {
@@ -1696,32 +1784,190 @@ fn rv_operand_fn_type(body: view<MirBody>, op: view<MirOperand>) -> u32 {
     op.constant.ty.v
 }
 
-// Annotates every call whose callee returns a view (AXS-CAP-010 caller side, consumed by `compiler.own.cap`): the
-// destination place and the root argument operand carry the root's view kind. Idempotent.
+// The type of a call argument operand: the local's type for a whole-local copy/move, the constant's type, else 0.
+fn rv_operand_type(body: view<MirBody>, op: view<MirOperand>) -> u32 {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        if op.place.proj_count != 0 {
+            return 0u32;
+        }
+        let lv = op.place.local.v as usize;
+        if lv >= body.local_count {
+            return 0u32;
+        }
+        return unsafe { (*mir_local_at(body.locals, lv)).ty.v };
+    }
+    op.constant.ty.v
+}
+
+// The instantiated type of root argument `a`: the callee's parameter type when its fn type is known, else the
+// argument operand's own type.
+fn rv_root_arg_type(body: view<MirBody>, thir: view<Thir>, t: view<MirTerminator>, a: usize) -> u32 {
+    let fn_ty_v = rv_operand_fn_type(body, view(t.func));
+    if fn_ty_v != 0u32 {
+        let ft = type_get(view(thir.interner), TypeId { v: fn_ty_v });
+        if (ft as usize) != 0 && (unsafe { (*ft).kind }) == TY_FN && a < (unsafe { (*ft).param_count }) {
+            return unsafe { (*typeid_at((*ft).param_types, a)).v };
+        }
+    }
+    if a >= t.arg_count {
+        return 0u32;
+    }
+    let aop = unsafe { mir_op_at(t.args, a) };
+    unsafe { rv_operand_type(body, view(*aop)) }
+}
+
+// The root set of a MIR call terminator: a call constant naming a fn item reads the item's declared type; a call
+// through a local (fn pointer value) has no declaration (rule 3). A call through a projected place (a fn pointer
+// in a struct field, `(ops.f)(..)`) has no callee type here: when its result (the destination local) contains a
+// view, rule 3 applies over the argument operand types (T514f round 1, QA F3).
+fn rv_term_call_roots(body: view<MirBody>, thir: view<Thir>, t: view<MirTerminator>) -> u64 {
+    let inst_v = rv_operand_fn_type(body, view(t.func));
+    if inst_v == 0u32 && (t.func.kind == MIR_OP_COPY || t.func.kind == MIR_OP_MOVE) && t.func.place.proj_count != 0 {
+        let dl = t.destination.local.v as usize;
+        if t.destination.proj_count != 0 || dl >= body.local_count {
+            return 0u64;
+        }
+        if !own_type_has_view(thir, unsafe { (*mir_local_at(body.locals, dl)).ty.v }, false) {
+            return 0u64;
+        }
+        let mut mask: u64 = 0u64;
+        let mut a: usize = 0;
+        while a < t.arg_count {
+            let aop = unsafe { mir_op_at(t.args, a) };
+            if own_type_has_view(thir, unsafe { rv_operand_type(body, view(*aop)) }, false) {
+                mask = mask | rv_bit(a);
+            }
+            a = a + 1;
+        }
+        return mask;
+    }
+    let mut decl_v: u32 = 0u32;
+    if t.func.kind == MIR_OP_CONST && t.func.constant.kind == MIR_CONST_FN {
+        decl_v = rv_declared_fn_type(thir, t.func.constant.sym.v);
+    }
+    rv_call_roots(thir, inst_v, decl_v)
+}
+
+// The root parameter set of the function a body was built from (callee side of AXS-CAP-010), as a mask over the
+// parameters `_1..=_arg_count` (bit `i` = local `_{i+1}`). The declared signature of `it` gives the single root;
+// every parameter whose declared type mentions a type parameter is a root as well (ADR-0059 D1: a generic body may
+// return any value derived from such a parameter, and its callers keep that argument borrowed, see `rv_call_roots`).
+// Without a usable declaration (closures, synthesized bodies) the local types give the single root.
+pub fn own_body_returned_view_roots(body: view<MirBody>, thir: view<Thir>, it: *const HirItem) -> u64 {
+    if body.local_count == 0 || body.arg_count == 0 || body.arg_count >= body.local_count {
+        return 0u64;
+    }
+    let ret_v = unsafe { (*mir_local_at(body.locals, 0)).ty.v };
+    if !own_type_has_view(thir, ret_v, false) {
+        return 0u64;
+    }
+    let ac = body.arg_count;
+    if (it as usize) != 0 && (unsafe { (*it).kind }) == HIR_ITEM_FN {
+        // A monomorphized instance body is checked against its generic origin's declaration.
+        let mut decl_v = rv_declared_fn_type(thir, unsafe { (*it).symbol.v });
+        if decl_v == 0u32 {
+            let tp = thir_get_item_type(thir, it);
+            if (tp as usize) != 0 {
+                decl_v = unsafe { (*tp).v };
+            }
+        }
+        if decl_v != 0u32 {
+            let dt = type_get(view(thir.interner), TypeId { v: decl_v });
+            if (dt as usize) != 0 && (unsafe { (*dt).kind }) == TY_FN && (unsafe { (*dt).param_count }) == ac {
+                let d_pts = unsafe { (*dt).param_types };
+                let mut mask: u64 = 0u64;
+                let r = rv_declared_single_root(thir, d_pts, ac);
+                if r > 0 {
+                    mask = rv_bit(r - 1);
+                }
+                let mut i: usize = 0;
+                while i < ac {
+                    if rv_type_has_param(thir, unsafe { (*typeid_at(d_pts, i)).v }) {
+                        mask = mask | rv_bit(i);
+                    }
+                    i = i + 1;
+                }
+                return mask;
+            }
+        }
+    }
+    let mut found: usize = 0;
+    let mut count: usize = 0;
+    let mut i: usize = 1;
+    while i <= ac {
+        let pv = unsafe { (*mir_local_at(body.locals, i)).ty.v };
+        if own_type_has_view(thir, pv, false) {
+            if count == 0 {
+                found = i;
+            }
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    if count == 1 {
+        return rv_bit(found - 1);
+    }
+    if count > 1 && own_type_is_direct_view(thir, unsafe { (*mir_local_at(body.locals, 1)).ty.v }) {
+        return 1u64;
+    }
+    0u64
+}
+
+// Annotates every call whose result borrows from its arguments (AXS-CAP-010 caller side, consumed by
+// `compiler.own.cap`): every root argument operand carries its view kind (`MIR_VIEW_MUT` when its instantiated type
+// contains a `mut_view`, else `MIR_VIEW_READ`) and the destination is marked (`MIR_VIEW_MUT` if some root is
+// exclusive). Only whole-local argument operands can be roots. Idempotent.
 pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
     let mut b: usize = 0;
     while b < body.bb_count {
         let bb = unsafe { mir_bb_at(body.bbs, b) };
-        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
-            let fn_ty_v = unsafe { rv_operand_fn_type(view(*body), view((*bb).terminator.func)) };
-            let root = own_fn_returned_view_root(thir, fn_ty_v);
-            let ac = unsafe { (*bb).terminator.arg_count };
-            if root > 0 && root <= ac && (unsafe { (*bb).terminator.destination.proj_count }) == 0 {
-                let aop = unsafe { mir_op_at((*bb).terminator.args, root - 1) };
-                let ak = unsafe { (*aop).kind };
-                if (ak == MIR_OP_COPY || ak == MIR_OP_MOVE) && (unsafe { (*aop).place.proj_count }) == 0 {
-                    let ft = type_get(view(thir.interner), TypeId { v: fn_ty_v });
-                    let root_ty_v = unsafe { (*typeid_at((*ft).param_types, root - 1)).v };
-                    let vk = if own_type_has_view(thir, root_ty_v, true) { MIR_VIEW_MUT } else { MIR_VIEW_READ };
-                    unsafe {
-                        (*aop).place.view_kind = vk;
-                        (*bb).terminator.destination.view_kind = vk;
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+           (unsafe { (*bb).terminator.destination.proj_count }) == 0 {
+            let roots = unsafe { rv_term_call_roots(view(*body), thir, view((*bb).terminator)) };
+            if roots != 0u64 {
+                let ac = unsafe { (*bb).terminator.arg_count };
+                let mut dest_vk: u8 = MIR_VIEW_UNKNOWN;
+                let mut a: usize = 0;
+                while a < ac {
+                    if (roots & rv_bit(a)) != 0u64 {
+                        let aop = unsafe { mir_op_at((*bb).terminator.args, a) };
+                        let ak = unsafe { (*aop).kind };
+                        if (ak == MIR_OP_COPY || ak == MIR_OP_MOVE) && (unsafe { (*aop).place.proj_count }) == 0 {
+                            let root_ty_v = unsafe { rv_root_arg_type(view(*body), thir, view((*bb).terminator), a) };
+                            let vk = if own_type_has_view(thir, root_ty_v, true) { MIR_VIEW_MUT } else { MIR_VIEW_READ };
+                            unsafe { (*aop).place.view_kind = vk; }
+                            if dest_vk != MIR_VIEW_MUT {
+                                dest_vk = vk;
+                            }
+                        }
                     }
+                    a = a + 1;
+                }
+                if dest_vk != MIR_VIEW_UNKNOWN {
+                    unsafe { (*bb).terminator.destination.view_kind = dest_vk; }
                 }
             }
         }
         b = b + 1;
     }
+}
+
+// The provenance a call result takes in the callee rule: the union of its root arguments' provenance.
+fn rv_call_result_prov(body: view<MirBody>, thir: view<Thir>, prov: *mut u8, lc: usize, t: view<MirTerminator>) -> u8 {
+    let roots = rv_term_call_roots(body, thir, t);
+    if roots == 0u64 {
+        return 0u8;
+    }
+    let mut acc: u8 = 0u8;
+    let mut a: usize = 0;
+    while a < t.arg_count && a < RV_MAX_ROOT_PARAMS {
+        if (roots & rv_bit(a)) != 0u64 {
+            let aop = unsafe { mir_op_at(t.args, a) };
+            acc = acc | (unsafe { rv_operand_prov(prov, lc, view(*aop)) });
+        }
+        a = a + 1;
+    }
+    acc
 }
 
 fn rv_emit(sink: mut_view<DiagSink>, loc: Span) {
@@ -1815,10 +2061,10 @@ fn rv_stmt_prov(body: view<MirBody>, prov: *mut u8, lc: usize, rk: u8, st_rv_pla
     0u8
 }
 
-// The callee rule of AXS-CAP-010. `root` is the root parameter index + 1 (0: the signature has no root, already
-// reported at the definition). Flow-insensitive union of provenance bits, then every write into the return place
-// whose source carries a non-root provenance is reported once (`AX_CAP_OUTLIVES_OWNER`).
-pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, root: usize, sink: mut_view<DiagSink>) {
+// The callee rule of AXS-CAP-010. `roots` is the root parameter set (`own_body_returned_view_roots`; empty: the
+// signature has no root, already reported at the definition). Flow-insensitive union of provenance bits, then every
+// write into the return place whose source carries a non-root provenance is reported once (`AX_CAP_OUTLIVES_OWNER`).
+pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, roots: u64, sink: mut_view<DiagSink>) {
     let lc = body.local_count;
     if lc == 0 || body.bb_count == 0 || sink.errors > 0 {
         return;
@@ -1832,7 +2078,7 @@ pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, root: usiz
     while li < lc {
         let mut pv: u8 = 0u8;
         if li >= 1 && li <= body.arg_count {
-            if li == root {
+            if (roots & rv_bit(li - 1)) != 0u64 {
                 pv = RV_ROOT;
             } else {
                 let lty = unsafe { (*mir_local_at(body.locals, li)).ty.v };
@@ -1876,17 +2122,11 @@ pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, root: usiz
             if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
                 let dl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
                 if dl < lc {
-                    let fn_ty_v = unsafe { rv_operand_fn_type(body, view((*bb).terminator.func)) };
-                    let croot = own_fn_returned_view_root(thir, fn_ty_v);
-                    let ac = unsafe { (*bb).terminator.arg_count };
-                    if croot > 0 && croot <= ac {
-                        let aop = unsafe { mir_op_at((*bb).terminator.args, croot - 1) };
-                        let np = unsafe { rv_operand_prov(prov, lc, view(*aop)) };
-                        let old = unsafe { *(prov + dl) };
-                        if (old | np) != old {
-                            unsafe { *(prov + dl) = old | np; }
-                            changed = true;
-                        }
+                    let np = unsafe { rv_call_result_prov(body, thir, prov, lc, view((*bb).terminator)) };
+                    let old = unsafe { *(prov + dl) };
+                    if (old | np) != old {
+                        unsafe { *(prov + dl) = old | np; }
+                        changed = true;
                     }
                 }
             }
@@ -1919,23 +2159,17 @@ pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, root: usiz
             }
             if !done && (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
                (unsafe { (*bb).terminator.destination.local.v }) == 0u32 {
-                let fn_ty_v = unsafe { rv_operand_fn_type(body, view((*bb).terminator.func)) };
-                let croot = own_fn_returned_view_root(thir, fn_ty_v);
-                let ac = unsafe { (*bb).terminator.arg_count };
-                if croot > 0 && croot <= ac {
-                    let aop = unsafe { mir_op_at((*bb).terminator.args, croot - 1) };
-                    let np = unsafe { rv_operand_prov(prov, lc, view(*aop)) };
-                    if (np & RV_BAD) != 0u8 {
-                        let loc = unsafe {
-                            Span {
-                                file: FileId { v: (*bb).terminator.location.file.v },
-                                start: (*bb).terminator.location.start,
-                                end: (*bb).terminator.location.end,
-                            }
-                        };
-                        rv_emit(mut_view(*sink), loc);
-                        done = true;
-                    }
+                let np = unsafe { rv_call_result_prov(body, thir, prov, lc, view((*bb).terminator)) };
+                if (np & RV_BAD) != 0u8 {
+                    let loc = unsafe {
+                        Span {
+                            file: FileId { v: (*bb).terminator.location.file.v },
+                            start: (*bb).terminator.location.start,
+                            end: (*bb).terminator.location.end,
+                        }
+                    };
+                    rv_emit(mut_view(*sink), loc);
+                    done = true;
                 }
             }
             b = b + 1;

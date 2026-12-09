@@ -8,13 +8,14 @@ model: opus
 gate_model: opus
 depends: [T514d]
 priority: 162
-status: doing
+status: done
 attempts: 1
 paths: [compiler/own, compiler/own_mir_verify, tests/ui/cap_return_view_generic, tests/run/cap_return_view_generic]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, 0124, tasks/0486]
 covers: [REQ-CAP-145, REQ-CAP-026, REQ-CAP-019]
 started: 2026-12-09 19:08:11
+finished: 2026-12-10 04:22:24
 ---
 # T514f — Call-site roots of returned views for generic instances and function values
 
@@ -80,3 +81,4 @@ accepted and dangles (T514d QA Follow-up 1).
 ## Log
 - 2026-12-09 created by architect (triage of T514d QA follow-ups, ADR-0059 D1)
 - 2026-12-09 19:08:11 started (attempt 1) 
+- 2026-12-10 04:22:24 accepted by QA -> done

@@ -82,7 +82,6 @@ use compiler.mir.mir.mir_bb_id_at
 use compiler.mir.mir.mir_copy_place
 use compiler.mir.mir.mir_copy_proj
 use compiler.mir.mir.mir_op_at
-use compiler.mir.mir.mir_place_local
 use compiler.mir.mir.mir_place_reset
 use compiler.mir.mir.mir_proj_at
 use compiler.mir.mir.mir_stmt_at
@@ -1316,12 +1315,25 @@ unsafe fn cap_u64_at_mut(base: *mut u64, idx: usize) -> *mut u64 {
     ((base as usize) + (idx << 3usize)) as *mut u64
 }
 
+// T514f (SPEC-11 AXS-CAP-010 call-site root set, ADR-0059 D1): every local that can hold a capability owns `width`
+// consecutive slots (`local_to_slot` gives the first, `slot_to_local` maps each slot back to its holder). The result
+// of a call with several roots holds one capability per root; a copy, move or aggregate carries all of them. A body
+// without multi-root calls uses width 1, i.e. one capability per local exactly as before. `scratch` holds the
+// resolved root capabilities of one call (`width` entries, duplicates merged) while its arguments are visited.
+// A root is never dropped (T514f round 1, QA F2): when a call has more distinct root capabilities than slots,
+// `overflowed` is set and `own_cap_check` reruns the analysis with a wider slot row. Every capability is a copy
+// of the place of one whole-local `Ref` statement, so `ref_count` slots always suffice.
+const CAP_START_WIDTH_MAX: usize = 8;
+
 struct FastCapCtx {
     local_count: usize,
     slot_count: usize,
     words: usize,
+    width: usize,
     local_to_slot: *mut u32,
     slot_to_local: *mut u32,
+    scratch: *mut MirCap,
+    overflowed: bool,
     dropped_ready: bool,
     dropped_words: usize,
     dropped_bits: *mut u64,
@@ -1340,6 +1352,39 @@ fn cap_bit_set(bits: *mut u64, slot: usize) {
 fn cap_bit_clear(bits: *mut u64, slot: usize) {
     let wp = unsafe { cap_u64_at_mut(bits, slot >> 6usize) };
     unsafe { *wp = (*wp) & (~(1u64 << ((slot & 63usize) as u64))); }
+}
+
+// First slot of local `l`, or CAP_SLOT_NONE when it can never hold a capability.
+fn cap_fast_base(fctx: view<FastCapCtx>, l: usize) -> u32 {
+    if l >= fctx.local_count {
+        return CAP_SLOT_NONE;
+    }
+    unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, l) }
+}
+
+fn cap_fast_clear_local(bits: *mut u64, fctx: view<FastCapCtx>, base: u32) {
+    if base == CAP_SLOT_NONE {
+        return;
+    }
+    let mut k: usize = 0;
+    while k < fctx.width {
+        cap_bit_clear(bits, (base as usize) + k);
+        k = k + 1;
+    }
+}
+
+fn cap_fast_any_active(bits: *const u64, fctx: view<FastCapCtx>, base: u32) -> bool {
+    if base == CAP_SLOT_NONE {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < fctx.width {
+        if cap_bit_test(bits, (base as usize) + k) {
+            return true;
+        }
+        k = k + 1;
+    }
+    false
 }
 
 fn cap_fast_local_is_dropped(body: view<MirBody>, fctx: mut_view<FastCapCtx>, l: u32) -> bool {
@@ -1603,6 +1648,7 @@ fn cap_fast_visit_stmt(
                 let ds = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, dest_idx) };
                 if ds != CAP_SLOT_NONE {
                     let v = if stmt.rvalue.borrow_kind == MIR_BORROW_MUT { MIR_VIEW_MUT } else { MIR_VIEW_READ };
+                    cap_fast_clear_local(bits, view(*fctx), ds);
                     let dst_cap = unsafe { mir_cap_at_mut(caps, ds as usize) };
                     unsafe {
                         mir_copy_place(mut_view((*dst_cap).place), view(stmt.rvalue.place));
@@ -1623,19 +1669,26 @@ fn cap_fast_visit_stmt(
                 let ds = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, dest_idx) };
                 if ds != CAP_SLOT_NONE {
                     let ss = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, src_idx) };
-                    if ss != CAP_SLOT_NONE && cap_bit_test(bits as *const u64, ss as usize) {
-                        let src_cap = unsafe { mir_cap_at(caps as *const MirCap, ss as usize) };
-                        let dst_cap = unsafe { mir_cap_at_mut(caps, ds as usize) };
-                        unsafe { mir_copy_cap(mut_view(*dst_cap), view(*src_cap)); }
-                        cap_bit_set(bits, ds as usize);
-                        if report {
-                            let dest_v = stmt.place.local.v;
-                            if unsafe { cap_store_outlives(dest_v, view((*dst_cap).place)) } {
-                                emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                    let mut reported = false;
+                    let mut k: usize = 0;
+                    while k < fctx.width {
+                        let dk = (ds as usize) + k;
+                        if ss != CAP_SLOT_NONE && cap_bit_test(bits as *const u64, (ss as usize) + k) {
+                            let src_cap = unsafe { mir_cap_at(caps as *const MirCap, (ss as usize) + k) };
+                            let dst_cap = unsafe { mir_cap_at_mut(caps, dk) };
+                            unsafe { mir_copy_cap(mut_view(*dst_cap), view(*src_cap)); }
+                            cap_bit_set(bits, dk);
+                            if report && !reported {
+                                let dest_v = stmt.place.local.v;
+                                if unsafe { cap_store_outlives(dest_v, view((*dst_cap).place)) } {
+                                    emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                    reported = true;
+                                }
                             }
+                        } else {
+                            cap_bit_clear(bits, dk);
                         }
-                    } else {
-                        cap_bit_clear(bits, ds as usize);
+                        k = k + 1;
                     }
                 }
             }
@@ -1652,7 +1705,7 @@ fn cap_fast_visit_stmt(
                             let ol = (unsafe { (*op).place.local.v }) as usize;
                             if ol < local_count {
                                 let os = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, ol) };
-                                if os != CAP_SLOT_NONE && cap_bit_test(bits as *const u64, os as usize) {
+                                if cap_fast_any_active(bits as *const u64, view(*fctx), os) {
                                     any_active = true;
                                     break;
                                 }
@@ -1661,6 +1714,10 @@ fn cap_fast_visit_stmt(
                         ai = ai + 1;
                     }
                     if any_active && !cap_is_inline_call_arg_closure(view(*body), bb_idx, stmt_idx, stmt.place.local.v, view(stmt.rvalue)) {
+                        // The aggregate holds the capabilities of its operands, filling its slots in operand order;
+                        // with more capabilities than slots the last slot keeps the latest one (width 1: the last
+                        // active operand, as before T514f).
+                        let mut n: usize = 0;
                         let mut i: usize = 0;
                         while i < stmt.rvalue.operand_count {
                             let op = unsafe { mir_op_at(stmt.rvalue.operands, i) };
@@ -1669,21 +1726,37 @@ fn cap_fast_visit_stmt(
                                 let op_lidx = (unsafe { (*op).place.local.v }) as usize;
                                 if op_lidx < local_count {
                                     let os = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, op_lidx) };
-                                    if os != CAP_SLOT_NONE && cap_bit_test(bits as *const u64, os as usize) {
-                                        let src_cap = unsafe { mir_cap_at(caps as *const MirCap, os as usize) };
-                                        let dst_cap = unsafe { mir_cap_at_mut(caps, ds as usize) };
-                                        unsafe { mir_copy_cap(mut_view(*dst_cap), view(*src_cap)); }
-                                        cap_bit_set(bits, ds as usize);
-                                        if report {
-                                            let dest_v = stmt.place.local.v;
-                                            if unsafe { cap_store_outlives(dest_v, view((*dst_cap).place)) } {
-                                                emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                    let mut op_reported = false;
+                                    let mut k: usize = 0;
+                                    while os != CAP_SLOT_NONE && k < fctx.width {
+                                        if cap_bit_test(bits as *const u64, (os as usize) + k) {
+                                            let fill = if n < fctx.width { n } else { fctx.width - 1 };
+                                            let dk = (ds as usize) + fill;
+                                            n = n + 1;
+                                            if dk != (os as usize) + k {
+                                                let src_cap = unsafe { mir_cap_at(caps as *const MirCap, (os as usize) + k) };
+                                                let dst_cap = unsafe { mir_cap_at_mut(caps, dk) };
+                                                unsafe { mir_copy_cap(mut_view(*dst_cap), view(*src_cap)); }
+                                            }
+                                            cap_bit_set(bits, dk);
+                                            if report && !op_reported {
+                                                let dest_v = stmt.place.local.v;
+                                                let dst_cap = unsafe { mir_cap_at(caps as *const MirCap, dk) };
+                                                if unsafe { cap_store_outlives(dest_v, view((*dst_cap).place)) } {
+                                                    emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                                    op_reported = true;
+                                                }
                                             }
                                         }
+                                        k = k + 1;
                                     }
                                 }
                             }
                             i = i + 1;
+                        }
+                        while n < fctx.width {
+                            cap_bit_clear(bits, (ds as usize) + n);
+                            n = n + 1;
                         }
                     }
                 }
@@ -1694,9 +1767,9 @@ fn cap_fast_visit_stmt(
             let c_lidx = stmt.rvalue.use_op.place.local.v as usize;
             if (cop == MIR_OP_COPY || cop == MIR_OP_MOVE) && c_pcount == 0 && c_lidx < local_count {
                 let cs = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, c_lidx) };
-                if cs != CAP_SLOT_NONE && cap_bit_test(bits as *const u64, cs as usize) {
+                if cap_fast_any_active(bits as *const u64, view(*fctx), cs) {
                     if !cap_local_used_from(view(*body), bb_idx, stmt_idx + 1, c_lidx as u32) {
-                        cap_bit_clear(bits, cs as usize);
+                        cap_fast_clear_local(bits, view(*fctx), cs);
                     }
                 }
             }
@@ -1706,9 +1779,7 @@ fn cap_fast_visit_stmt(
             let src_idx = stmt.rvalue.use_op.place.local.v as usize;
             if stmt.rvalue.use_op.place.proj_count == 0 && src_idx < local_count && src_idx != dest_idx {
                 let ss = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, src_idx) };
-                if ss != CAP_SLOT_NONE {
-                    cap_bit_clear(bits, ss as usize);
-                }
+                cap_fast_clear_local(bits, view(*fctx), ss);
             }
         } else if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
             let mut i: usize = 0;
@@ -1719,9 +1790,7 @@ fn cap_fast_visit_stmt(
                 let op_lidx = (unsafe { (*op).place.local.v }) as usize;
                 if opk == MIR_OP_MOVE && op_pcount == 0 && op_lidx < local_count && op_lidx != dest_idx {
                     let os = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, op_lidx) };
-                    if os != CAP_SLOT_NONE {
-                        cap_bit_clear(bits, os as usize);
-                    }
+                    cap_fast_clear_local(bits, view(*fctx), os);
                 }
                 i = i + 1;
             }
@@ -1730,9 +1799,7 @@ fn cap_fast_visit_stmt(
         let lidx = stmt.storage_local.v as usize;
         if lidx < local_count {
             let ls = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, lidx) };
-            if ls != CAP_SLOT_NONE {
-                cap_bit_clear(bits, ls as usize);
-            }
+            cap_fast_clear_local(bits, view(*fctx), ls);
         }
     } else if sk == MIR_STMT_DROP {
         if report {
@@ -1742,24 +1809,37 @@ fn cap_fast_visit_stmt(
     }
 }
 
-// T514d (SPEC-11 AXS-CAP-010): the root argument local of a call to a view-returning function, as annotated by
-// `compiler.own.init.own_mark_returned_view_calls` (destination and root argument carry the root's view kind),
-// or CAP_SLOT_NONE.
-fn cap_call_root_local(t: view<MirTerminator>) -> u32 {
+// T514d / T514f (SPEC-11 AXS-CAP-010 call-site root set): the `idx`-th root argument local of a call whose result
+// borrows from its arguments, as annotated by `compiler.own.init.own_mark_returned_view_calls` (the destination and
+// every root argument carry a view kind), or CAP_SLOT_NONE.
+fn cap_call_root_local_at(t: view<MirTerminator>, idx: usize) -> u32 {
     if t.kind != MIR_TERM_CALL || t.destination.view_kind == MIR_VIEW_UNKNOWN || t.destination.proj_count != 0 {
         return CAP_SLOT_NONE;
     }
+    let mut seen: usize = 0;
     let mut a: usize = 0;
     while a < t.arg_count {
         let op = unsafe { mir_op_at(t.args, a) };
         let ok = unsafe { (*op).kind };
         if (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) && (unsafe { (*op).place.proj_count }) == 0 &&
            (unsafe { (*op).place.view_kind }) != MIR_VIEW_UNKNOWN {
-            return unsafe { (*op).place.local.v };
+            if seen == idx {
+                return unsafe { (*op).place.local.v };
+            }
+            seen = seen + 1;
         }
         a = a + 1;
     }
     CAP_SLOT_NONE
+}
+
+// Number of root arguments of a call (see `cap_call_root_local_at`).
+fn cap_call_root_count(t: view<MirTerminator>) -> usize {
+    let mut n: usize = 0;
+    while cap_call_root_local_at(t, n) != CAP_SLOT_NONE {
+        n = n + 1;
+    }
+    n
 }
 
 fn cap_place_has_deref(p: view<MirPlace>) -> bool {
@@ -1822,18 +1902,26 @@ fn cap_fast_visit_bb(
             start: bb.terminator.location.start,
             end: bb.terminator.location.end,
         };
-        // T514d (AXS-CAP-010): the result of a view-returning call is a reborrow of its root argument; take the
-        // root's capability before the argument moves clear it. A root that is itself a reborrow through a returned
-        // view (`a.inner().first()`) carries the capability of that view's owner.
-        let mut root_cap = MirCap { place: mir_place_local(MirLocalId { v: 0u32 }), view_kind: MIR_VIEW_UNKNOWN };
-        let root_l = cap_call_root_local(view(bb.terminator));
-        if root_l != CAP_SLOT_NONE && (root_l as usize) < local_count {
-            let rs = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, root_l as usize) };
-            if rs != CAP_SLOT_NONE && cap_bit_test(bits as *const u64, rs as usize) {
-                let rc = unsafe { mir_cap_at(caps as *const MirCap, rs as usize) };
-                unsafe { mir_copy_cap(mut_view(root_cap), view(*rc)); }
-                cap_fast_resolve_reborrow_owner(bits as *const u64, caps as *const MirCap, view(*fctx), mut_view(root_cap));
+        // T514d / T514f (AXS-CAP-010 call-site root set): the result of such a call is a reborrow of each of its
+        // root arguments; take the roots' capabilities before the argument moves clear them. A root that is itself
+        // a reborrow through a returned view (`a.inner().first()`) carries the capabilities of that view's owners.
+        let rcount = cap_call_root_count(view(bb.terminator));
+        let mut n: usize = 0;
+        let mut r: usize = 0;
+        while r < rcount {
+            let root_l = cap_call_root_local_at(view(bb.terminator), r);
+            let rs = cap_fast_base(view(*fctx), root_l as usize);
+            let mut k: usize = 0;
+            while rs != CAP_SLOT_NONE && k < fctx.width {
+                if cap_bit_test(bits as *const u64, (rs as usize) + k) {
+                    let rc = unsafe { mir_cap_at(caps as *const MirCap, (rs as usize) + k) };
+                    n = unsafe {
+                        cap_fast_push_root(bits as *const u64, caps as *const MirCap, mut_view(*fctx), view(*rc), (*rc).view_kind, n, 0)
+                    };
+                }
+                k = k + 1;
             }
+            r = r + 1;
         }
         let mut a: usize = 0;
         while a < bb.terminator.arg_count {
@@ -1848,9 +1936,7 @@ fn cap_fast_visit_bb(
             let op_lidx = (unsafe { (*op).place.local.v }) as usize;
             if opk == MIR_OP_MOVE && op_pcount == 0 && op_lidx < local_count {
                 let os = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, op_lidx) };
-                if os != CAP_SLOT_NONE {
-                    cap_bit_clear(bits, os as usize);
-                }
+                cap_fast_clear_local(bits, view(*fctx), os);
             }
             a = a + 1;
         }
@@ -1858,49 +1944,81 @@ fn cap_fast_visit_bb(
         if bb.terminator.destination.proj_count == 0 && dl < local_count {
             let ds = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, dl) };
             if ds != CAP_SLOT_NONE {
-                if root_cap.view_kind != MIR_VIEW_UNKNOWN {
-                    root_cap.view_kind = (root_cap.view_kind & CAP_VK_KIND_MASK) | CAP_VK_RETURNED;
-                    let dst_cap = unsafe { mir_cap_at_mut(caps, ds as usize) };
-                    unsafe { mir_copy_cap(mut_view(*dst_cap), view(root_cap)); }
-                    cap_bit_set(bits, ds as usize);
-                    if report && cap_store_outlives(dl as u32, view(root_cap.place)) {
-                        emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                let m = if n < fctx.width { n } else { fctx.width };
+                let mut reported = false;
+                let mut k: usize = 0;
+                while k < fctx.width {
+                    let dk = (ds as usize) + k;
+                    if k < m {
+                        let sc = unsafe { mir_cap_at_mut(fctx.scratch, k) };
+                        let dst_cap = unsafe { mir_cap_at_mut(caps, dk) };
+                        unsafe {
+                            mir_copy_cap(mut_view(*dst_cap), view(*sc));
+                            (*dst_cap).view_kind = ((*sc).view_kind & CAP_VK_KIND_MASK) | CAP_VK_RETURNED;
+                        }
+                        cap_bit_set(bits, dk);
+                        if report && !reported && (unsafe { cap_store_outlives(dl as u32, view((*dst_cap).place)) }) {
+                            emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                            reported = true;
+                        }
+                    } else {
+                        cap_bit_clear(bits, dk);
                     }
-                } else {
-                    cap_bit_clear(bits, ds as usize);
+                    k = k + 1;
                 }
             }
         }
     }
 }
 
-// `cap` is the capability of a call's root argument. While its place is a reborrow through a dereference of a local
-// that itself holds an active capability (`_t = &(*_v)` with `_v` a returned view), the call result borrows from
-// `_v`'s owner: follow the chain (bounded) so the conflict and outlives checks see the real owner.
-fn cap_fast_resolve_reborrow_owner(bits: *const u64, caps: *const MirCap, fctx: view<FastCapCtx>, cap: mut_view<MirCap>) {
-    let mut steps: usize = 0;
-    while steps < 16 {
-        if cap.place.proj_count == 0 || (cap.place.projs as usize) == 0 {
-            return;
+// Appends the capability `c` of a call's root argument to the call's root list (`fctx.scratch`) and returns the new
+// count. While its place is a reborrow through a dereference of a local that itself holds active capabilities
+// (`_t = &(*_v)` with `_v` a returned view), the call result borrows from `_v`'s owners: follow the chain (bounded)
+// so the conflict and outlives checks see the real owners. The root argument's view kind `vk` is kept. A capability
+// already in the list (same `Ref` place) is merged (exclusive wins). With more distinct capabilities than slots
+// nothing is dropped silently: `fctx.overflowed` is set and the caller reruns the analysis wider.
+fn cap_fast_push_root(bits: *const u64, caps: *const MirCap, fctx: mut_view<FastCapCtx>, c: view<MirCap>, vk: u8, n: usize, depth: usize) -> usize {
+    if depth < 16 && c.place.proj_count != 0 && (c.place.projs as usize) != 0 {
+        let pr0 = unsafe { mir_proj_at(c.place.projs, 0) };
+        if (unsafe { (*pr0).kind }) == MIR_PROJ_DEREF {
+            let s = cap_fast_base(view(*fctx), c.place.local.v as usize);
+            if cap_fast_any_active(bits, view(*fctx), s) {
+                let mut m = n;
+                let mut k: usize = 0;
+                while k < fctx.width {
+                    if cap_bit_test(bits, (s as usize) + k) {
+                        let inner = unsafe { mir_cap_at(caps, (s as usize) + k) };
+                        m = unsafe { cap_fast_push_root(bits, caps, mut_view(*fctx), view(*inner), vk, m, depth + 1) };
+                    }
+                    k = k + 1;
+                }
+                return m;
+            }
         }
-        let pr0 = unsafe { mir_proj_at(cap.place.projs, 0) };
-        if (unsafe { (*pr0).kind }) != MIR_PROJ_DEREF {
-            return;
-        }
-        let l = cap.place.local.v as usize;
-        if l >= fctx.local_count {
-            return;
-        }
-        let s = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, l) };
-        if s == CAP_SLOT_NONE || !cap_bit_test(bits, s as usize) {
-            return;
-        }
-        let inner = unsafe { mir_cap_at(caps, s as usize) };
-        let vk = cap.view_kind;
-        unsafe { mir_copy_cap(mut_view(*cap), view(*inner)); }
-        cap.view_kind = vk;
-        steps = steps + 1;
     }
+    let stored = if n < fctx.width { n } else { fctx.width };
+    let mut i: usize = 0;
+    while i < stored {
+        let e = unsafe { mir_cap_at_mut(fctx.scratch, i) };
+        if (unsafe { (*e).place.local.v }) == c.place.local.v && (unsafe { (*e).place.proj_count }) == c.place.proj_count &&
+           (unsafe { (*e).place.projs as usize }) == (c.place.projs as usize) {
+            if (vk & CAP_VK_KIND_MASK) == MIR_VIEW_MUT {
+                unsafe { (*e).view_kind = vk; }
+            }
+            return n;
+        }
+        i = i + 1;
+    }
+    if n >= fctx.width {
+        fctx.overflowed = true;
+        return n + 1;
+    }
+    let dst = unsafe { mir_cap_at_mut(fctx.scratch, n) };
+    unsafe {
+        mir_copy_cap(mut_view(*dst), c);
+        (*dst).view_kind = vk;
+    }
+    n + 1
 }
 
 fn cap_compute_rpo(body: view<MirBody>, rpo_post: *mut u32, rpo_pos: *mut u32) -> usize {
@@ -1976,6 +2094,7 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
     // become active, so no borrow conflict or outlives-owner diagnostic can ever be emitted.
     let mut ref_count: usize = 0;
     let mut edge_cap: usize = 0;
+    let mut multi_roots: usize = 0;
     let mut bi: usize = 0;
     while bi < bb_count {
         let bb_p = unsafe { mir_bb_at(body.bbs, bi) };
@@ -1998,14 +2117,26 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
             }
             si = si + 1;
         }
-        if (unsafe { (*bb_p).has_terminator }) && (unsafe { cap_call_root_local(view((*bb_p).terminator)) }) != CAP_SLOT_NONE {
-            edge_cap = edge_cap + 1;
+        if unsafe { (*bb_p).has_terminator } {
+            let rc = unsafe { cap_call_root_count(view((*bb_p).terminator)) };
+            edge_cap = edge_cap + rc;
+            if rc > 1 {
+                multi_roots = multi_roots + rc;
+            }
         }
         bi = bi + 1;
     }
     if ref_count == 0 {
         return;
     }
+    // T514f: one slot per capability a local can hold at once (see `FastCapCtx`).
+    // The first run uses the multi-root argument count (at most `CAP_START_WIDTH_MAX`); on overflow the analysis is
+    // rerun wider, up to `ref_count`, which no call can exceed (T514f round 1, QA F2).
+    let mut width: usize = 1;
+    if multi_roots > 0 {
+        width = if multi_roots < CAP_START_WIDTH_MAX { multi_roots } else { CAP_START_WIDTH_MAX };
+    }
+    let max_width = if ref_count > width { ref_count } else { width };
 
     // Compute the exact transitive closure of locals that can ever hold a capability.
     let can_cap = unsafe { heap_alloc(local_count, 1) };
@@ -2085,15 +2216,21 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
             si = si + 1;
         }
         if unsafe { (*bb_p).has_terminator } {
-            let src = (unsafe { cap_call_root_local(view((*bb_p).terminator)) }) as usize;
             let dst = (unsafe { (*bb_p).terminator.destination.local.v }) as usize;
-            if src < local_count && dst < local_count && src != dst && e_len < e_alloc {
-                unsafe {
-                    *cap_u32_at_mut(edge_to, e_len) = dst as u32;
-                    *cap_u32_at_mut(edge_next, e_len) = *cap_u32_at(edge_head as *const u32, src);
-                    *cap_u32_at_mut(edge_head, src) = e_len as u32;
+            let mut r: usize = 0;
+            let mut src_v = unsafe { cap_call_root_local_at(view((*bb_p).terminator), 0) };
+            while src_v != CAP_SLOT_NONE {
+                let src = src_v as usize;
+                if src < local_count && dst < local_count && src != dst && e_len < e_alloc {
+                    unsafe {
+                        *cap_u32_at_mut(edge_to, e_len) = dst as u32;
+                        *cap_u32_at_mut(edge_next, e_len) = *cap_u32_at(edge_head as *const u32, src);
+                        *cap_u32_at_mut(edge_head, src) = e_len as u32;
+                    }
+                    e_len = e_len + 1;
                 }
-                e_len = e_len + 1;
+                r = r + 1;
+                src_v = unsafe { cap_call_root_local_at(view((*bb_p).terminator), r) };
             }
         }
         bi = bi + 1;
@@ -2124,11 +2261,26 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
         heap_free(edge_next as *mut u8, e4, 4);
     }
 
-    let slot_count = q_tail;
-    if slot_count == 0 {
+    if q_tail == 0 {
         unsafe { heap_free(can_cap, local_count, 1); }
         return;
     }
+    let mut w = width;
+    while cap_fast_run(body, mut_view(*sink), can_cap, q_tail, w, w >= max_width) {
+        w = if w * 2 < max_width { w * 2 } else { max_width };
+    }
+    unsafe { heap_free(can_cap, local_count, 1); }
+}
+
+// One run of the slot dataflow of `own_cap_check` with `width` slots per candidate holder (`can_cap`, `q_tail` of
+// them). Returns true when a call had more distinct root capabilities than slots and `last` is false: nothing was
+// reported, and the caller reruns wider. Otherwise reports and returns false.
+fn cap_fast_run(body: view<MirBody>, sink: mut_view<DiagSink>, can_cap: *mut u8, q_tail: usize, width: usize, last: bool) -> bool {
+    let local_count = body.local_count;
+    let bb_count = body.bb_count;
+    let lc4 = local_count << 2usize;
+    let mut li: usize = 0;
+    let slot_count = mul_usize(q_tail, width);
 
     let local_to_slot = unsafe { heap_alloc(lc4, 4) } as *mut u32;
     let sc4 = slot_count << 2usize;
@@ -2137,25 +2289,31 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
     li = 0;
     while li < local_count {
         if (unsafe { *(can_cap + li) }) != 0u8 {
-            unsafe {
-                *cap_u32_at_mut(local_to_slot, li) = s_next as u32;
-                *cap_u32_at_mut(slot_to_local, s_next) = li as u32;
+            unsafe { *cap_u32_at_mut(local_to_slot, li) = s_next as u32; }
+            let mut k: usize = 0;
+            while k < width {
+                unsafe { *cap_u32_at_mut(slot_to_local, s_next) = li as u32; }
+                s_next = s_next + 1;
+                k = k + 1;
             }
-            s_next = s_next + 1;
         } else {
             unsafe { *cap_u32_at_mut(local_to_slot, li) = CAP_SLOT_NONE; }
         }
         li = li + 1;
     }
-    unsafe { heap_free(can_cap, local_count, 1); }
 
+    let scratch_bytes = mul_usize(width, size_of<MirCap>());
+    let scratch = unsafe { heap_alloc(scratch_bytes, align_of<MirCap>()) } as *mut MirCap;
     let words = (slot_count + 63) >> 6usize;
     let mut fctx = FastCapCtx {
         local_count: local_count,
         slot_count: slot_count,
         words: words,
+        width: width,
         local_to_slot: local_to_slot,
         slot_to_local: slot_to_local,
+        scratch: scratch,
+        overflowed: false,
         dropped_ready: false,
         dropped_words: 0,
         dropped_bits: 0 as *mut u64,
@@ -2243,8 +2401,10 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
         }
     }
 
-    // Reporting pass in canonical block order `0..bb_count` (exact diagnostic order).
-    let mut rb: usize = 0;
+    // Reporting pass in canonical block order `0..bb_count` (exact diagnostic order); skipped when a call overflowed
+    // the slot row and a wider run follows.
+    let retry = fctx.overflowed && !last;
+    let mut rb: usize = if retry { bb_count } else { 0 };
     while rb < bb_count {
         if (unsafe { *(visited + rb) }) != 0u8 {
             let in_bits = unsafe { cap_u64_at(all_bits as *const u64, mul_usize(rb, words)) };
@@ -2262,6 +2422,7 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
         if fctx.dropped_ready {
             heap_free(fctx.dropped_bits as *mut u8, fctx.dropped_words << 3usize, 8);
         }
+        heap_free(scratch as *mut u8, scratch_bytes, align_of<MirCap>());
         heap_free(rpo_post as *mut u8, bb4, 4);
         heap_free(rpo_pos as *mut u8, bb4, 4);
         heap_free(visited, bb_count, 1);
@@ -2270,6 +2431,7 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
         heap_free(local_to_slot as *mut u8, lc4, 4);
         heap_free(slot_to_local as *mut u8, sc4, 4);
     }
+    retry
 }
 
 // =================================================================================================
