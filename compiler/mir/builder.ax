@@ -409,6 +409,15 @@ use compiler.types.types.SIMD_VOP_NE
 use compiler.types.types.SIMD_ROP_MASK_ALL
 use compiler.types.types.SIMD_ROP_MASK_ANY
 use compiler.types.types.SIMD_ROP_MASK_NONE
+use compiler.types.types.SIMD_VOP_FMA
+use compiler.types.types.SIMD_SHAPE_TERN
+use compiler.types.types.TY_VECTOR
+use compiler.types.types.simd_sv_is
+use compiler.hir.hir.X64_FEAT_FMA
+use compiler.hir.hir.X64_FEATURE_BASELINE
+use compiler.hir.hir.x64_effective_features
+use compiler.hir.hir.x64_expand_implied_features
+use compiler.hir.hir.x64_parse_attr_target_features
 use compiler.mir.mir.MIR_RVALUE_BINARY_OP
 use compiler.mir.mir.MIR_RVALUE_CAST
 use compiler.mir.mir.MIR_RVALUE_DISCRIMINANT
@@ -11424,6 +11433,293 @@ fn mb_simd_unwrap_block(e: *mut HirExpr) -> *mut HirExpr {
     cur
 }
 
+// T472a (ADR-0060 D1, SPEC-41 AXS-FLT-014 rule 3): the x86-64 feature set of the body being built, computed
+// exactly as the LIR builder computes it (`lb_scan_target_features`): the session `--target-feature` mask
+// (`Thir.session_target_features`, ignored unless it is a closed set containing the baseline) and the fn item's
+// own `@target_feature` mask (item field, plus a scan of its attributes), joined by `x64_effective_features`.
+// MIR and LIR therefore agree on whether the body has `fma`.
+fn mb_scan_attrs_target_features(b: view<MirBuilder>, attrs: *mut HirAttr) -> u64 {
+    let mut mask: u64 = 0u64;
+    if (b.str_in as usize) == 0 {
+        return mask;
+    }
+    let mut cur = attrs;
+    while (cur as usize) != 0 {
+        let nv = unsafe { (*cur).name.v };
+        if nv != 0u32 {
+            let sv = unsafe { interner_get(view(*b.str_in), StrId { v: nv }) };
+            if simd_sv_is(view(sv), "target_feature") {
+                let mut arg: *mut HirAttrArg = unsafe { (*cur).args };
+                while (arg as usize) != 0 {
+                    let expr: *mut HirExpr = unsafe { (*arg).expr };
+                    if (expr as usize) != 0 && (unsafe { (*expr).kind }) == HIR_EXPR_LITERAL {
+                        let sptr = unsafe { (*expr).literal.str_ptr };
+                        let slen = unsafe { (*expr).literal.str_len };
+                        if slen > 0 && (sptr as usize) != 0 {
+                            let mut m: u64 = 0u64;
+                            let ok = x64_parse_attr_target_features(sptr, slen, mut_view(m));
+                            if ok {
+                                mask = mask | m;
+                            }
+                        }
+                    }
+                    arg = unsafe { (*arg).next };
+                }
+            }
+        }
+        cur = unsafe { (*cur).next };
+    }
+    mask
+}
+
+fn mb_session_target_features(b: view<MirBuilder>) -> u64 {
+    if (b.hir as usize) == 0 || (b.thir as usize) == 0 {
+        return X64_FEATURE_BASELINE;
+    }
+    let m: u64 = unsafe { (*b.thir).session_target_features };
+    if (m & X64_FEATURE_BASELINE) != X64_FEATURE_BASELINE || m >= 16384u64 {
+        return X64_FEATURE_BASELINE;
+    }
+    if x64_expand_implied_features(m) != m {
+        return X64_FEATURE_BASELINE;
+    }
+    m
+}
+
+fn mb_fn_item_target_features(b: view<MirBuilder>) -> u64 {
+    if (b.body as usize) == 0 || (b.hir as usize) == 0 {
+        return 0u64;
+    }
+    let fn_sym_v = unsafe { (*b.body).fn_sym.v };
+    let sym_v = unsafe { (*b.body).sym.v };
+    let target_sym = if fn_sym_v != 0u32 { fn_sym_v } else { sym_v };
+    let fn_name_v = unsafe { (*b.body).fn_name.v };
+    let mut it: *mut HirItem = unsafe { (*b.hir).items };
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN {
+            let isv = unsafe { (*it).symbol.v };
+            let inv = unsafe { (*it).name.v };
+            if (target_sym != 0u32 && isv == target_sym) || (target_sym == 0u32 && fn_name_v != 0u32 && inv == fn_name_v) {
+                let own: u64 = unsafe { (*it).target_features };
+                return own | mb_scan_attrs_target_features(b, unsafe { (*it).attrs });
+            }
+        } else if ik == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN {
+                    let msv = unsafe { (*m).symbol.v };
+                    if target_sym != 0u32 && msv == target_sym {
+                        let own: u64 = unsafe { (*m).target_features };
+                        return own | mb_scan_attrs_target_features(b, unsafe { (*m).attrs });
+                    }
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0u64
+}
+
+fn mb_body_has_fma(b: view<MirBuilder>) -> bool {
+    let eff = x64_effective_features(mb_session_target_features(b), mb_fn_item_target_features(b));
+    (eff & X64_FEAT_FMA) != 0u64
+}
+
+// The exact scalar fma of `std.core.float` (`fma_f32` when `is32`, else `fma_f64`), or null when that module is
+// not loaded. Matched by name and by the item's module path `std.core.float`, so a user fn of the same name is
+// never taken.
+fn mb_find_std_float_fma(b: view<MirBuilder>, is32: bool) -> *mut HirItem {
+    if (b.hir as usize) == 0 || (b.str_in as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let mut it: *mut HirItem = unsafe { (*b.hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN {
+            let nv = unsafe { (*it).name.v };
+            if nv != 0u32 {
+                let nsv = unsafe { interner_get(view(*b.str_in), StrId { v: nv }) };
+                let hit = if is32 { simd_sv_is(view(nsv), "fma_f32") } else { simd_sv_is(view(nsv), "fma_f64") };
+                if hit && mb_dotted_is_std_core_float(b.str_in, unsafe { view((*it).module_path) }) {
+                    return it;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *mut HirItem
+}
+
+fn mb_dotted_is_std_core_float(str_in: *const StrInterner, d: view<AstDottedName>) -> bool {
+    if (str_in as usize) == 0 || d.count != 3 || (d.segments as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 3 {
+        let sp = ((d.segments as usize) + mir_mul_usize(i, size_of<StrId>())) as *const StrId;
+        let v = unsafe { (*sp).v };
+        if v == 0u32 {
+            return false;
+        }
+        let sv = unsafe { interner_get(view(*str_in), StrId { v: v }) };
+        let ok = if i == 0 { simd_sv_is(view(sv), "std") } else if i == 1 { simd_sv_is(view(sv), "core") } else { simd_sv_is(view(sv), "float") };
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// T472a: `MirRvalue.variant_idx` mark of a VectorOp(Fma) left without its exact callee (see
+// `mb_try_build_simd_fma_soft`); the MIR verifier reads the same value (`VERIFY_FMA_NO_STD_MARK`, "FMNS").
+const MB_FMA_NO_STD_MARK: u32 = 0x464D4E53u32;
+
+// Marks the last statement of the current block (the VectorOp(Fma) just emitted) with MB_FMA_NO_STD_MARK.
+fn mb_simd_mark_fma_no_std(b: mut_view<MirBuilder>, sp: view<Span>) {
+    if b.is_diverged || (b.body as usize) == 0 {
+        return;
+    }
+    let bb = unsafe { mir_bb_at((*b.body).bbs, b.curr_bb.v as usize) };
+    let cnt = unsafe { (*bb).stmt_count };
+    if cnt == 0 {
+        return;
+    }
+    let st = unsafe { mir_stmt_at((*bb).stmts, cnt - 1) };
+    if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_VECTOR_OP && (unsafe { (*st).rvalue.bin_op }) == SIMD_VOP_FMA {
+        unsafe { (*st).rvalue.variant_idx = MB_FMA_NO_STD_MARK; }
+    }
+}
+
+fn mb_fma_soft_temp(b: mut_view<MirBuilder>, ty_v: u32, sp: view<Span>) -> u32 {
+    let loc = mb_new_temp(mut_view(*b), (TypeId { v: ty_v }), sp);
+    loc.v
+}
+
+// T472a (ADR-0060 D1): `simd_fma(a, b, c)` on a float vector in a body without the `fma` feature is lowered to
+// per-lane calls of the exact scalar `std.core.float.fma_f32` / `fma_f64`, then the vector is rebuilt:
+//   ta = a; tb = b; tc = c; acc = tc
+//   for i in 0..N: ea = Extract(N; ta, i); eb = ...; ec = ...; r = fma_fXX(ea, eb, ec); acc = Insert(N; acc, i, r)
+//   target = acc
+// The native code and the oracle then run the same single-rounding algorithm, and the callee is a MIR fn
+// constant, so the emission marker emits it (also freestanding). Returns false (nothing emitted) when the call
+// is not such an fma, the body has `fma`, or `std.core.float` is not loaded.
+fn mb_try_build_simd_fma_soft(
+    b: mut_view<MirBuilder>,
+    si: view<SimdIntrinsic>,
+    args: *mut HirExpr,
+    target: view<MirPlace>,
+    rinfo: view<SimdTypeInfo>,
+    vty: u32,
+    sp: view<Span>
+) -> bool {
+    if si.op != SIMD_VOP_FMA || si.shape != SIMD_SHAPE_TERN || rinfo.kind != TY_VECTOR {
+        return false;
+    }
+    if rinfo.elem_kind != TY_F32 && rinfo.elem_kind != TY_F64 {
+        return false;
+    }
+    let lanes = rinfo.lanes;
+    if lanes == 0u64 || lanes > 64u64 {
+        return false;
+    }
+    let mut argc: usize = 0;
+    let mut cur: *mut HirExpr = args;
+    while (cur as usize) != 0 {
+        argc = argc + 1;
+        cur = unsafe { (*cur).next };
+    }
+    if argc != 3 {
+        return false;
+    }
+    if mb_body_has_fma(view(*b)) {
+        return false;
+    }
+    let is32 = rinfo.elem_kind == TY_F32;
+    let callee = mb_find_std_float_fma(view(*b), is32);
+    let ops = mb_simd_alloc_ops(mut_view(*b), 3);
+    let n = mb_simd_build_args(mut_view(*b), args, ops, 3, sp);
+    if n != 3 || b.is_diverged {
+        return true;
+    }
+    if (callee as usize) == 0 {
+        // `std.core.float` is not loaded (a program that declares its own `@intrinsic fn simd_fma` and imports no
+        // std module): there is no exact lowering. Keep the VectorOp, marked, so the MIR verifier reports
+        // AX_SIMD_FMA_NEEDS_STD_FLOAT instead of the backend reaching an fma without the `fma` feature.
+        mb_simd_emit(mut_view(*b), target, MIR_RVALUE_VECTOR_OP, SIMD_VOP_FMA, lanes, ops, 3, sp);
+        mb_simd_mark_fma_no_std(mut_view(*b), sp);
+        return true;
+    }
+    let elem_v = rinfo.elem.v;
+    let usize_v = unsafe { (*b.thir).interner.t_usize.v };
+    // Materialise the three vectors once: every lane reads them again. Temporaries are whole locals (no
+    // projection), so every use builds a fresh `mir_local_place` from the local id.
+    let ta = mb_fma_soft_temp(mut_view(*b), vty, sp);
+    let tb = mb_fma_soft_temp(mut_view(*b), vty, sp);
+    let tc = mb_fma_soft_temp(mut_view(*b), vty, sp);
+    let pa = mir_local_place(ta);
+    let pb = mir_local_place(tb);
+    let pc = mir_local_place(tc);
+    let o0 = unsafe { mir_op_at(ops, 0) };
+    let o1 = unsafe { mir_op_at(ops, 1) };
+    let o2 = unsafe { mir_op_at(ops, 2) };
+    unsafe {
+        mb_intr_emit_assign_use(mut_view(*b), view(pa), view(*o0), sp);
+        mb_intr_emit_assign_use(mut_view(*b), view(pb), view(*o1), sp);
+        mb_intr_emit_assign_use(mut_view(*b), view(pc), view(*o2), sp);
+    }
+    let acc = mb_fma_soft_temp(mut_view(*b), vty, sp);
+    let pacc0 = mir_local_place(acc);
+    let tc_op = mb_intr_copy_op(mir_local_place(tc));
+    mb_intr_emit_assign_use(mut_view(*b), view(pacc0), view(tc_op), sp);
+    let mut i: u64 = 0u64;
+    while i < lanes {
+        let cargs = mb_simd_alloc_ops(mut_view(*b), 3);
+        let mut k: usize = 0;
+        while k < 3 {
+            let e = mb_fma_soft_temp(mut_view(*b), elem_v, sp);
+            let pe = mir_local_place(e);
+            let xops = mb_simd_alloc_ops(mut_view(*b), 2);
+            let src_l: u32 = if k == 0 { ta } else if k == 1 { tb } else { tc };
+            let src_op = mb_intr_copy_op(mir_local_place(src_l));
+            let idx_op = mb_intr_const_op(usize_v, i);
+            let x0 = unsafe { mir_op_at(xops, 0) };
+            let x1 = unsafe { mir_op_at(xops, 1) };
+            unsafe {
+                mir_copy_operand(mut_view(*x0), view(src_op));
+                mir_copy_operand(mut_view(*x1), view(idx_op));
+            }
+            mb_simd_emit(mut_view(*b), view(pe), MIR_RVALUE_EXTRACT, 0u8, lanes, xops, 2, sp);
+            let e_op = mb_intr_copy_op(mir_local_place(e));
+            let ck = unsafe { mir_op_at(cargs, k) };
+            unsafe { mir_copy_operand(mut_view(*ck), view(e_op)); }
+            k = k + 1;
+        }
+        let r = mb_fma_soft_temp(mut_view(*b), elem_v, sp);
+        let pr = mir_local_place(r);
+        mb_ga_emit_call(mut_view(*b), callee, cargs, 3, view(pr), sp);
+        let iops = mb_simd_alloc_ops(mut_view(*b), 3);
+        let acc_op = mb_intr_copy_op(mir_local_place(acc));
+        let idx2 = mb_intr_const_op(usize_v, i);
+        let r_op = mb_intr_copy_op(mir_local_place(r));
+        let i0 = unsafe { mir_op_at(iops, 0) };
+        let i1 = unsafe { mir_op_at(iops, 1) };
+        let i2 = unsafe { mir_op_at(iops, 2) };
+        unsafe {
+            mir_copy_operand(mut_view(*i0), view(acc_op));
+            mir_copy_operand(mut_view(*i1), view(idx2));
+            mir_copy_operand(mut_view(*i2), view(r_op));
+        }
+        let pacc = mir_local_place(acc);
+        mb_simd_emit(mut_view(*b), view(pacc), MIR_RVALUE_INSERT, 0u8, lanes, iops, 3, sp);
+        i = i + 1u64;
+    }
+    let acc_final = mb_intr_copy_op(mir_local_place(acc));
+    mb_intr_emit_assign_use(mut_view(*b), target, view(acc_final), sp);
+    true
+}
+
 fn mb_try_build_simd_call(
     b: mut_view<MirBuilder>,
     expr: *mut HirExpr,
@@ -11446,6 +11742,9 @@ fn mb_try_build_simd_call(
     let rinfo = mb_simd_info(view(*b), TypeId { v: res_ty.v });
     let arg0_ty = if (args as usize) != 0 { mb_expr_ty(mut_view(*b), args) } else { TypeId { v: 0u32 } };
     let a0info = mb_simd_info(view(*b), TypeId { v: arg0_ty.v });
+    if mb_try_build_simd_fma_soft(mut_view(*b), view(si), args, view(target), view(rinfo), res_ty.v, sp) {
+        return true;
+    }
     if si.shape == SIMD_SHAPE_SHUFFLE {
         // Operands: lhs, rhs, then the M constant `u32` selectors (validated & recorded by typeck).
         let a1: *mut HirExpr = if (args as usize) != 0 { unsafe { (*args).next } } else { 0 as *mut HirExpr };

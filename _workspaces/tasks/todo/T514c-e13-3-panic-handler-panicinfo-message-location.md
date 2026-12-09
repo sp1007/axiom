@@ -4,16 +4,17 @@ title: E13.3 — Forward panic message and file/line/col to @panic_handler throu
 phase: P13-low-level-systems-unsafe-frees
 owner: axiom-backend
 reviewer: axiom-qa
-model: sonnet
+model: opus
 gate_model: sonnet
 depends: [T513, T514, T538, T514a]
 priority: 162
 status: todo
 attempts: 0
-paths: [compiler/lir, compiler/target/x64/encode.ax, tests/link/freestanding_panic_info]
-locks: [compiler/driver/pipeline.ax]
+paths: [compiler/lir, compiler/target/x64/encode.ax, tests/link/freestanding_panic_info, compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/target/x64/isel.ax, compiler/backend/session.ax, compiler/driver/pipeline.ax, tests/link/freestanding]
+locks: []
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, spec/decisions/ADR-0004-self-host-subset-additions.md, 0143, tasks/0359, tasks/0471]
 covers: [REQ-OWNER-011, REQ-RT-018]
+started: 2026-12-09 19:05:50
 ---
 # T514c — E13.3: `PanicInfo` forwarding to `@panic_handler`
 
@@ -55,3 +56,8 @@ REQ-OWNER-011 (a kernel's panic screen).
 
 ## Log
 - 2026-12-09 created by architect (triage of T514 follow-ups, ADR-0058 D3)
+- 2026-12-09 19:05:50 started (attempt 1) 
+- 2026-12-09 19:08:04 requeue: needs-paths: MIR/isel/backend/driver; widened, waits for T472a (mir/builder.ax) (not charged: attempt refunded)
+
+## Note (2026-12-09, orchestrator)
+First attempt reported needs-paths without writing code (see `_workspaces/reports/T514c-report.md`): the panic message is dropped in MIR (`compiler/mir/builder.ax`), the location needs the source DB (driver), and passing a `PanicInfo` pointer touches isel/backend session/pipeline. Paths widened accordingly; the hosted `axiom_panic(ptr, len)` path must stay unchanged; update the T513 fixture `tests/link/freestanding/fixtures/fs_panic_handler.ax` (expects `info.line == 0`) and its oracle.

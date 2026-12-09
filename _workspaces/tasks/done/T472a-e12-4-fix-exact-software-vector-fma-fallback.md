@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T473b, T476]
 priority: 161
-status: todo
-attempts: 0
-paths: [tests/run/simd/fma_fallback]
-locks: [compiler/mir/builder.ax, compiler/mir/lower, compiler/target/x64/frame.ax, std/core/float.ax, std/simd/mod.ax, tests/run/simd/avx2_native/avx2_fma.ax]
+status: done
+attempts: 1
+paths: [tests/run/simd/fma_fallback, tests/std/simd/gen_simd.py, tests/typeck/simd/simd_ops_pos.ax, compiler/verify/verifier.ax, compiler/diag/code.ax, spec/diagnostics.md, tests/mir/simd_interp/gen_simd_interp.py, tests/mir/simd_interp/float_lanes_f64.ax, tests/mir/simd_interp/float_lanes_f32.ax, tests/lir/simd/vec_ops_baseline.test, compiler/mir/builder.ax, compiler/mir/lower, compiler/target/x64/frame.ax, std/core/float.ax, std/simd/mod.ax, tests/run/simd/avx2_native/avx2_fma.ax]
+locks: []
 spec: [spec/SPEC-41-floating-point.md, spec/SPEC-43-simd-backend.md, spec/decisions/ADR-0060-simd-fma-software-fallback-and-overaligned-frames.md, tasks/0341, tasks/0344]
 covers: [REQ-SIMD-110, REQ-SIMD-188]
+started: 2026-12-09 17:00:39
+finished: 2026-12-10 01:48:15
 ---
 # T472a — Exact vector `fma` without the `fma` target feature
 
@@ -71,3 +73,5 @@ violates SPEC-41 AXS-FLT-014 rule 3. Follow-up 2 of the T473b QA gate; the mecha
 
 ## Log
 - 2026-12-09 created by architect (T473b QA follow-up 2, ADR-0060 D1)
+- 2026-12-09 17:00:39 started (attempt 1) 
+- 2026-12-10 01:48:15 accepted by QA -> done

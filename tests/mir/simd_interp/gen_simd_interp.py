@@ -568,6 +568,9 @@ def gen_float_file(t):
 
     out = [header(["T465 (SPEC-41, SPEC-42 AXS-SIMD-022, 030): IEEE-754 %s lane arithmetic on the oracle." % t,
                    "Expected bit patterns come from numpy %s hardware arithmetic (gen_simd_interp.py); NaN lanes are compared by position." % t]),
+           "// T472a (ADR-0060 D1): a baseline `simd_fma` is lowered to per-lane calls of std.core.float.fma_%s;\n"
+           "// this file declares its own intrinsics, so it loads that module explicitly.\n"
+           "use std.core.float.fma_%s\n" % (t, t),
            INTRINSICS, "\n".join(mk_def), ""]
 
     def expect(vals):

@@ -1,0 +1,114 @@
+// test: run
+// exit: 0
+// stdout: seams ok\n
+// timeout: 300
+
+// T472a QA (boundary cross-check, not by the implementer). Seams of the MIR-level vector fma lowering that the
+// generated corpus does not reach:
+//  1. operand evaluation: each operand expression of `.fma()` / `simd_fma` is evaluated exactly once, in order;
+//  2. aliasing: `x = x.fma(x, x)` (target == all operands) and an accumulator chain `acc = a.fma(b, acc)`;
+//  3. impl members: a baseline method and an `@target_feature("fma")` method of the same impl are told apart;
+//  4. the fused (`fma` feature) path next to the lowered path give the same lanes (no unfused anywhere);
+//  5. results go through memory (array element) and a loop with a lane that needs a single rounding.
+// Every check compares bit patterns (the oracle value -2^-60 = 0xBC30000000000000), natively and in the oracle.
+
+use std.io.print
+use std.core.float.to_bits_f64
+use std.core.float.from_bits_f64
+use std.simd.f64x2
+use std.simd.f64x4
+use std.simd.simd_fma
+
+static mut LOG: u64 = 0u64;
+
+fn tick(id: u64, v: f64x2) -> f64x2 {
+    unsafe { LOG = LOG * 10u64 + id; }
+    v
+}
+
+fn tick4(id: u64, v: f64x4) -> f64x4 {
+    unsafe { LOG = LOG * 10u64 + id; }
+    v
+}
+
+struct K { z: i32 }
+
+impl K {
+    fn base(self: view<Self>, a: f64x2, b: f64x2, c: f64x2) -> f64x2 { a.fma(b, c) }
+    @target_feature("fma")
+    fn fused(self: view<Self>, a: f64x2, b: f64x2, c: f64x2) -> f64x2 { a.fma(b, c) }
+}
+
+fn chk(ok: bool, name: Str) -> u32 {
+    if ok {
+        return 0u32
+    }
+    print(name)
+    1u32
+}
+
+fn main() -> i32 {
+    let mut fails: u32 = 0u32
+    let e30 = from_bits_f64(0x3FF0000000400000u64)   // 1 + 2^-30
+    let m30 = from_bits_f64(0x3FEFFFFFFF800000u64)   // 1 - 2^-30
+    let want: u64 = 0xBC30000000000000u64            // -2^-60
+    let va = f64x2.from_array([e30, 3.0f64])
+    let vb = f64x2.from_array([m30, 0.1f64])
+    let vc = f64x2.from_array([-1.0f64, -0.3f64])
+    let want_l1 = 3.0f64.mul_add(0.1f64, -0.3f64)
+
+    // 1. evaluation order and count, f64x2 method form and f64x4 intrinsic form.
+    unsafe { LOG = 0u64; }
+    let r1 = tick(1u64, va).fma(tick(2u64, vb), tick(3u64, vc))
+    fails = fails + chk(unsafe { LOG } == 123u64, "FAIL eval order f64x2\n")
+    fails = fails + chk(to_bits_f64(r1.extract(0usize)) == want, "FAIL eval f64x2 lane 0\n")
+    fails = fails + chk(to_bits_f64(r1.extract(1usize)) == to_bits_f64(want_l1), "FAIL eval f64x2 lane 1\n")
+    unsafe { LOG = 0u64; }
+    let w4 = f64x4.from_array([e30, 3.0f64, e30, 3.0f64])
+    let x4 = f64x4.from_array([m30, 0.1f64, m30, 0.1f64])
+    let y4 = f64x4.from_array([-1.0f64, -0.3f64, -1.0f64, -0.3f64])
+    let r4 = simd_fma(tick4(1u64, w4), tick4(2u64, x4), tick4(3u64, y4))
+    fails = fails + chk(unsafe { LOG } == 123u64, "FAIL eval order f64x4\n")
+    fails = fails + chk(to_bits_f64(r4.extract(2usize)) == want, "FAIL eval f64x4 lane 2\n")
+    fails = fails + chk(to_bits_f64(r4.extract(3usize)) == to_bits_f64(want_l1), "FAIL eval f64x4 lane 3\n")
+
+    // 2. aliasing: x = x.fma(x, x) (the destination is also all three operands); each lane must equal the
+    //    scalar mul_add on the same input.
+    let mut x = f64x2.from_array([e30, m30])
+    x = x.fma(x, x)
+    fails = fails + chk(to_bits_f64(x.extract(0usize)) == to_bits_f64(e30.mul_add(e30, e30)), "FAIL alias lane 0\n")
+    fails = fails + chk(to_bits_f64(x.extract(1usize)) == to_bits_f64(m30.mul_add(m30, m30)), "FAIL alias lane 1\n")
+    // accumulator chain: acc = a.fma(b, acc) eight times with a = 1+2^-30, b = 1-2^-30, acc0 = -1.
+    let mut acc = f64x2.from_array([-1.0f64, -1.0f64])
+    let aa = f64x2.from_array([e30, e30])
+    let bb = f64x2.from_array([m30, m30])
+    let mut s0: f64 = -1.0f64
+    let mut i: usize = 0usize
+    while i < 8usize {
+        acc = aa.fma(bb, acc)
+        s0 = e30.mul_add(m30, s0)
+        i = i + 1usize
+    }
+    fails = fails + chk(to_bits_f64(acc.extract(0usize)) == to_bits_f64(s0), "FAIL acc chain lane 0\n")
+    fails = fails + chk(to_bits_f64(acc.extract(1usize)) == to_bits_f64(s0), "FAIL acc chain lane 1\n")
+
+    // 3. impl members: baseline (lowered) and `fma` feature (VFMADD213PD) agree bit for bit with the oracle value.
+    let k = K { z: 1 }
+    let rb = k.base(va, vb, vc)
+    let rf = unsafe { k.fused(va, vb, vc) }
+    fails = fails + chk(to_bits_f64(rb.extract(0usize)) == want, "FAIL impl base lane 0\n")
+    fails = fails + chk(to_bits_f64(rf.extract(0usize)) == want, "FAIL impl fused lane 0\n")
+    fails = fails + chk(to_bits_f64(rb.extract(1usize)) == to_bits_f64(rf.extract(1usize)), "FAIL impl lane 1\n")
+
+    // 4. through memory: store the vectors' lanes into an array and read back.
+    let mut mem: [2]f64 = [0.0f64; 2]
+    mem[0] = rb.extract(0usize)
+    mem[1] = rb.extract(1usize)
+    fails = fails + chk(to_bits_f64(mem[0]) == want, "FAIL memory lane 0\n")
+
+    if fails == 0u32 {
+        print("seams ok\n")
+        return 0
+    }
+    1
+}

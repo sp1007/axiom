@@ -83,6 +83,10 @@ use std.core.ops.Rem
 use std.core.ops.BitAnd
 use std.core.ops.BitOr
 use std.core.ops.BitXor
+// T472a (ADR-0060 D1): `simd_fma` in a body without `fma` is lowered (MIR) to per-lane calls of these exact
+// routines; the import makes the std loader load `std.core.float` with `std.simd`.
+use std.core.float.fma_f64
+use std.core.float.fma_f32
 
 @intrinsic fn panic(msg: str) {}
 
