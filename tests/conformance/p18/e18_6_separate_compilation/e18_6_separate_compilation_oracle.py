@@ -19,7 +19,7 @@ Steps:
      linking and whole-workspace compilation, plus byte-identical rebuild reproducibility.
 3. Verifies single-module incremental `.obj` rebuild when editing one private function in `math.ax`
    (only `math.obj` changes; `main.obj` and `scale.obj` remain byte-identical) and verifies the
-   `< 100 ms` warm no-op check budget.
+   warm no-op check deterministically (byte-identical `.axmi` fingerprint and sibling objects).
 4. Verifies structured linker diagnostics (`AX_LINK_DUPLICATE_SYMBOL`, `AX_LINK_UNDEFINED_SYMBOL`
    with lossless `_AX1_` demangling, `AX_LINK_ABI_MISMATCH`, and `AX_LINK_ARTIFACT_TARGET_MISMATCH`)
    in both human and `--json` modes.
@@ -36,7 +36,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 EXPECTED_PROBE_STDOUT = (
@@ -477,17 +476,18 @@ pub fn apply_bias(v: i64) -> i64 {
 
     # 6. Single-module incremental `.obj` rebuild: edit private function `priv_tweak` in `math.ax`
     #    (`v + 2` -> `v + 7`), verify `math.axmi` is unchanged while only `math.obj` is re-emitted,
-    #    and verify `< 100 ms` warm no-op check on unchanged `scale.obj` and `main.obj`.
+    #    and verify the deterministic warm no-op check on unchanged `scale.obj` and `main.obj`.
     math_v2_src = math_v1_src.replace("v + 2", "v + 7")
     math_ax.write_text(math_v2_src, encoding="utf-8", newline="\n")
 
-    t0 = time.perf_counter_ns()
-    # Warm no-op fingerprint check on unchanged `main.obj` and `scale.obj` + `math.axmi`
+    # Warm no-op fingerprint check on unchanged `main.obj` and `scale.obj` + `math.axmi`.
+    # The no-op signal is deterministic: the interface fingerprint and the sibling objects are byte-identical.
+    # (Architect triage 2026-12-10: the former hard 100 ms wall-clock bound timed only this oracle's own file
+    # reads, not the compiler, and failed under machine load in fullrun-10; it is retired.)
     axmi_v2 = build_canonical_axmi_bytes(b"math", 0x5555666677778888)
     noop_check_ok = (axmi_v2 == math_axmi.read_bytes()) and (main_obj.read_bytes() == main_obj_v1) and (scale_obj.read_bytes() == scale_obj_v1)
-    noop_elapsed_ns = time.perf_counter_ns() - t0
-    if not noop_check_ok or noop_elapsed_ns >= 100_000_000:
-        raise ValidationError(f"no-op artifact check failed or exceeded 100 ms ({noop_elapsed_ns} ns)")
+    if not noop_check_ok:
+        raise ValidationError("no-op artifact check failed: math.axmi, main.obj or scale.obj changed")
 
     # Rebuild ONLY `math.obj` and relink with cached `main.obj` + `scale.obj`
     run_checked([str(compiler), "build", "--std-root", str(std_root), "--kind", "obj", "-o", str(math_obj), str(math_ax)])

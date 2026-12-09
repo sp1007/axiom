@@ -337,14 +337,14 @@
 | REQ-CAP-016 | capability | v1-full | ACAP-30: Capability duplication is not value Copy and shall be an intrinsic property of view<T>. | 0124 §35. view có thể duplicate | - | T500 |
 | REQ-CAP-017 | capability | v1-full | ACAP-34: A view<T> capability may be duplicated to create multiple read capabilities. | 0124 §35. view có thể duplicate | - | T500 |
 | REQ-CAP-018 | capability | v1-full | ACAP-35: A mut_view<T> capability shall be non-duplicable and move-only. | 0124 §36. mut_view không duplicate | - | T501 |
-| REQ-CAP-019 | capability | v1-full | ACAP-37: The compiler shall track capability provenance comprising owner, target region, access mode, and validity during verification. | 0124 §37. Capability provenance | - | T502, T514f |
+| REQ-CAP-019 | capability | v1-full | ACAP-37: The compiler shall track capability provenance comprising owner, target region, access mode, and validity during verification. | 0124 §37. Capability provenance | - | T502, T514f, T514l |
 | REQ-CAP-020 | capability | v1-full | A capability region shall support addressing a single value, array, subarray, struct field, nested field, external buffer, or device memory. | 0124 §38. Capability region | - | T500 |
 | REQ-CAP-021 | capability | v1-full | The compiler may choose any internal representation for view<T> unless a specific ABI contract requires otherwise. | 0124 §39. View representation | - | T500 |
 | REQ-CAP-022 | capability | v1-full | A view capability may address an entire singular object as its target region rather than being restricted to sequential buffers. | 0124 §40. View của single value | - | T500 |
 | REQ-CAP-023 | capability | v1-full | Projecting a field through a capability shall derive a sub-capability referencing that field region without creating new ownership. | 0124 §41. View field projection | - | T500 |
 | REQ-CAP-024 | capability | v1-full | Implicit conversion from view<T> to owned T shall be forbidden, requiring either T: Copy or an explicit clone invocation. | 0124 §42. View → owned value | - | T500 |
 | REQ-CAP-025 | capability | v1-full | ACAP-38: Capability lifetime shall span its semantic last-use interval rather than being bound to lexical scope. | 0124 §43. View lifetime | - | T501 |
-| REQ-CAP-026 | capability | v1-full | ACAP-39: An owner value shall not be destroyed while any dependent capability remains live. | 0124 §44. Owner destruction constraint | - | T501, T514f |
+| REQ-CAP-026 | capability | v1-full | ACAP-39: An owner value shall not be destroyed while any dependent capability remains live. | 0124 §44. Owner destruction constraint | - | T501, T514f, T514l |
 | REQ-CAP-027 | capability | v1-full | A capability shall not extend the semantic resource lifetime of its underlying owner. | 0124 §45. View không tự kéo dài owner | - | T501 |
 | REQ-CAP-028 | capability | v1-full | ACAP-42: Safe code shall not assume two regions are disjoint when their aliasing relationship is unknown. | 0124 §46. Unknown aliasing | - | T500 |
 | REQ-CAP-029 | capability | v1-full | The compiler shall classify region relations into DISJOINT, SAME, CONTAINS, OVERLAPS, CONTAINED_BY, or UNKNOWN. | 0124 §47. Region relations | - | T500 |
@@ -3382,7 +3382,7 @@
 | REQ-SIMD-008 | simd | v1-full | Explicit SIMD does not inherently imply a particular ISA. | tasks/0403 §82. Invariants đã khóa | - | T463 |
 | REQ-SIMD-009 | simd | v1-full | Target-specific intrinsics belong to architecture/system APIs. | tasks/0403 §82. Invariants đã khóa | - | T473c |
 | REQ-SIMD-010 | simd | v1-full | Target-specific intrinsics may require unsafe contracts. | tasks/0403 §82. Invariants đã khóa | - | T473c |
-| REQ-SIMD-011 | simd | v1-full | Unsupported target features cannot be emitted. | tasks/0403 §82. Invariants đã khóa | - | T475 |
+| REQ-SIMD-011 | simd | v1-full | Unsupported target features cannot be emitted. | tasks/0403 §82. Invariants đã khóa | - | T475, T472c |
 | REQ-SIMD-012 | simd | v1-full | `@target_feature` affects code generation legality. | tasks/0403 §82. Invariants đã khóa | - | T475 |
 | REQ-SIMD-013 | simd | v1-full | Runtime CPU dispatch remains outside Core semantics. | tasks/0403 §82. Invariants đã khóa | - | T475 |
 | REQ-SIMD-014 | simd | v1-full | Vector ABI is target-specific. | tasks/0403 §82. Invariants đã khóa | - | T470 |
@@ -3422,7 +3422,7 @@
 | REQ-SIMD-048 | simd | v1-full | AI/compiler tooling can explain vectorization decisions. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-049 | simd | v1-full | Failed vectorization proofs reduce optimization opportunity only. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-050 | simd | v1-full | Vector optimization cannot weaken Verified MIR guarantees. | tasks/0403 §82. Invariants đã khóa | - | T469 |
-| REQ-SIMD-051 | simd | v1-full | Optimized vector code must remain within target feature legality. | tasks/0403 §82. Invariants đã khóa | - | T476 |
+| REQ-SIMD-051 | simd | v1-full | Optimized vector code must remain within target feature legality. | tasks/0403 §82. Invariants đã khóa | - | T476, T472c |
 | REQ-SIMD-052 | simd | v1-full | No mandatory SIMD runtime is introduced for scalar programs. | tasks/0403 §82. Invariants đã khóa | - | T466 |
 | REQ-SIMD-053 | simd | v1-full | Portable SIMD abstractions do not require a monolithic runtime. | tasks/0403 §82. Invariants đã khóa | - | T466 |
 | REQ-SIMD-054 | simd | v1-full | Explicit SIMD does not imply heap allocation. | tasks/0403 §82. Invariants đã khóa | - | T464 |
@@ -3724,7 +3724,7 @@
 | REQ-TOOL-042 | drv | v1-full | Build events are machine-readable. | tasks/0411 §47. Invariants | - | T753 |
 | REQ-TOOL-043 | drv | v1-full | Diagnostics have stable machine-readable identity. | tasks/0411 §47. Invariants | - | T753 |
 | REQ-TOOL-044 | drv | v1-full | Compiler errors are distinguishable from user errors. | tasks/0411 §47. Invariants | - | T753 |
-| REQ-TOOL-045 | drv | v1-full | Internal compiler failures carry reproducible context. | tasks/0411 §47. Invariants | - | T753 |
+| REQ-TOOL-045 | drv | v1-full | Internal compiler failures carry reproducible context. | tasks/0411 §47. Invariants | - | T753, T472b |
 | REQ-TOOL-046 | drv | v1-full | Artifact publication is atomic. | tasks/0411 §47. Invariants | - | T753 |
 | REQ-TOOL-047 | drv | v1-full | Concurrent builds cannot corrupt shared caches. | tasks/0411 §47. Invariants | - | T753 |
 | REQ-TOOL-048 | drv | v1-full | Remote cache artifacts require identity/content validation. | tasks/0411 §47. Invariants | - | T753 |
@@ -4120,7 +4120,7 @@
 | REQ-SIMD-215 | simd | v1-full | ASIMD-69 â€” Cache hints do not alter ordinary Axiom memory semantics. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T471 |
 | REQ-SIMD-216 | simd | v1-full | ASIMD-70 â€” Non-temporal memory operations require explicit system/compiler semantics. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T471 |
 | REQ-SIMD-217 | simd | v1-full | ASIMD-71 â€” Target feature requirements are explicit compiler contracts. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T475 |
-| REQ-SIMD-218 | simd | v1-full | ASIMD-72 â€” Code requiring unavailable target features cannot execute through an incompatible target path. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T479 |
+| REQ-SIMD-218 | simd | v1-full | ASIMD-72 â€” Code requiring unavailable target features cannot execute through an incompatible target path. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T479, T472c |
 | REQ-SIMD-219 | simd | v1-full | ASIMD-73 â€” Runtime CPU dispatch is a library/compiler mechanism. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T475 |
 | REQ-SIMD-220 | simd | v1-full | ASIMD-74 â€” Target multiversioning must preserve a common semantic contract. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T479 |
 | REQ-SIMD-221 | simd | v1-full | ASIMD-75 â€” Target-specialized implementations may be selected at compile time or runtime. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T478 |
@@ -6318,7 +6318,7 @@
 | REQ-RT-151 | runtime | v1-full | Monotonic clocks must never move backward, and wall-clock adjustments (NTP, leap seconds) do not alter monotonic time measurements. | 0440 §152 ATIME-22, ATIME-23 | - | T916, T917, T919 |
 | REQ-RT-152 | runtime | v1-full | Time arithmetic (`Instant - Instant` yielding `Duration`, or `Instant + Duration` yielding `Instant`) is restricted to identical clock domains and rejects inter-domain arithmetic. | 0440 §129, §130, 0440 §152 ATIME-24, ATIME-30, ATIME-31 | - | T916, T917, T919 |
 | REQ-RT-153 | runtime | v1-full | The passage of time or `sleep` calls cannot serve as a substitute for memory synchronization or establish happens-before ordering. | 0440 §110, §111, §151, §152 ATIME-25, ATIMER-23 | - | T916, T917, T918, T919 |
-| REQ-ASY-153 | async | v1-full | `Deadline` represents an absolute temporal point, and deadlines are propagated to manage nested timeout budgets without implicit task cancellation. | 0440 §152 ATIME-32, ATIME-33, ATIMEOUT-20, ATIMEOUT-21 | - | T426 |
+| REQ-ASY-153 | async | v1-full | `Deadline` represents an absolute temporal point, and deadlines are propagated to manage nested timeout budgets without implicit task cancellation. | 0440 §152 ATIME-32, ATIME-33, ATIMEOUT-20, ATIMEOUT-21 | - | T426, T426a |
 | REQ-ASY-154 | async | v1-full | Async timers do not allocate dedicated OS threads per timer and use timer wheels or reactor backends. | 0440 §152 ATIMER-27 | - | T426 |
 | REQ-TST-104 | testing | post-v1 | Real clock dependencies can be replaced with deterministic virtual clocks that advance without consuming real elapsed time for reproducible testing. | 0440 §103, §106, 0440 §152 ATIMETEST-20, ATIMETEST-21, ATIMETEST-22 | - | EPIC(E24.0) |
 | REQ-RT-154 | runtime | v1-full | Socket handles are owned move-only resources that close deterministically upon `Drop` and are non-Copy. | 0441 §201 ANET-20, ANET-21, ANET-23 | - | T912, T913, T915 |
@@ -6440,7 +6440,7 @@
 | REQ-ASY-157 | async | v1-full | Asynchronous network I/O shall preserve buffer validity until operation completion without requiring programmer-written lifetime annotations, permitting either owned buffer moves into pending operations or borrow capabilities proven safe by the compiler. | tasks/0461 §202.23-26, ANET-23-26 | - | T427 |
 | REQ-CAP-135 | capability | v1-full | Zero-copy network I/O and scatter/gather operations shall enforce capability non-overlap rules and shall never silently alter buffer ownership semantics. | tasks/0461 §202.27-29, ANET-27-29 | - | T519 |
 | REQ-LAY-294 | layout | post-v1 | Network wire representation shall remain distinct from memory representation, requiring explicit wire endianness and framing; raw network bytes shall be validated before creating safe typed values. | tasks/0461 §202.30-34, ANET-30-34 | - | EPIC(E24.0) |
-| REQ-ASY-158 | async | v1-full | Network Future cancellation shall be semantically distinct from dropping a Future; platform completion backends (`io_uring`, `IOCP`, `epoll`, `kqueue`) shall be hidden beneath portable asynchronous I/O abstractions. | tasks/0461 §202.37-38, §202.43-44, ANET-37-38, ANET-43-44 | - | T426 |
+| REQ-ASY-158 | async | v1-full | Network Future cancellation shall be semantically distinct from dropping a Future; platform completion backends (`io_uring`, `IOCP`, `epoll`, `kqueue`) shall be hidden beneath portable asynchronous I/O abstractions. | tasks/0461 §202.37-38, §202.43-44, ANET-37-38, ANET-43-44 | - | T426, T426a |
 | REQ-RT-173 | runtime | v1-full | High-performance networking runtimes shall be optional, tree-shakeable, and free of mandatory garbage collection, providing bounded worker scheduling without requiring a thread-per-connection architecture. | tasks/0461 §202.57-58, §202.63-64, §202.70-71, ANET-57-58, ANET-63-64, ANET-70-71 | - | T912, T913, T914, T915 |
 | REQ-STD-162 | std-lib | v1-core | Filesystem APIs shall model files and directories as owned OS resources, maintaining a semantic distinction between `Path` data, `FileId`, and `FileHandle`. | tasks/0462 §203.1-3, ASTORE-20-22 | - | T113 | 
 | REQ-CAP-136 | capability | v1-full | Memory mappings shall have explicit ownership and lifetime; mapped views shall not outlive their backing mapping, and writable mappings shall obey exclusive mutable capability rules. | tasks/0462 §203.23-25, ASTORE-23-25 | - | T519 |
@@ -6597,7 +6597,7 @@
 | REQ-DRP-064 | drop | v1-core | The Drop destructor shall be infallible (returning no `Result`) and strictly synchronous (cannot await). | tasks/0485 79, 80, ADROP-28, ADROP-29 | REQ-DRP-062 | T113 | 
 | REQ-DRP-065 | drop | v1-core | Dynamic drop flags shall be eliminated by static analysis whenever compile-time control flow proves the initialization state at exit. | tasks/0485 56, 57, 58, ADROP-31 | REQ-DRP-062 | T113 | 
 | REQ-OWN-251 | ownership | v1-core | Returning an owned value from a function shall transfer ownership to the caller return place without executing local drop cleanup on that value. | tasks/0485 42, AOWN-30 | REQ-DRP-062 | T113 | 
-|REQ-CAP-145|capability|v1-full|Every safe capability (`view<T>`, `mut_view<T>`) shall have explicit compiler-tracked storage provenance and cannot outlive the lifetime of its underlying owner.|tasks/0486 4, 30, ACAP-20, ACAP-30|-| T502, T514f, T514g |
+|REQ-CAP-145|capability|v1-full|Every safe capability (`view<T>`, `mut_view<T>`) shall have explicit compiler-tracked storage provenance and cannot outlive the lifetime of its underlying owner.|tasks/0486 4, 30, ACAP-20, ACAP-30|-| T502, T514f, T514g, T514l |
 |REQ-CAP-146|capability|v1-full|Multiple active capabilities over overlapping regions shall be rejected if any capability has WRITE access mode (`mut_view<T>`).|tasks/0486 10, 11, 13, ACAP-24, ACAP-25, ACAP-26|-| T501, T514h |
 |REQ-CAP-147|capability|v1-full|Multiple read capabilities (`view<T>`) over the same region may coexist concurrently provided no mutable capability overlaps that region.|tasks/0486 9, 12, ACAP-23|-|T500|
 |REQ-CAP-148|capability|v1-full|Independent mutable capabilities (`mut_view<T>`) shall be permitted concurrently over disjoint fields or disjoint slice ranges of the same parent aggregate.|tasks/0486 14, 15, 17, ACAP-33, ACAP-34, ACAP-35|-|T501|
@@ -13571,7 +13571,7 @@
 | REQ-LNK-3420 | linker | v1-full | User-space default: Native user-space profile sử dụng platform ABI mặc định. | 0801 §579.187 | - | T771 |
 | REQ-LNK-3421 | linker | v1-full | Artifact metadata: Final object phải ghi đủ metadata cần cho linker/unwind/debug/security. | 0801 §579.188 | - | T771 |
 | REQ-LNK-3422 | linker | v1-full | Final semantic boundary: Sau finalization, mọi transformation tiếp theo chỉ được phép là byte/encoding/layout transformations đã được contract định nghĩa. | 0801 §579.189 | - | T771 |
-| REQ-LNK-3423 | linker | v1-full | Machine verifier failure: Verifier failure là compiler-internal error, không được emit executable artifact. | 0801 §579.190 | - | T771 |
+| REQ-LNK-3423 | linker | v1-full | Machine verifier failure: Verifier failure là compiler-internal error, không được emit executable artifact. | 0801 §579.190 | - | T771, T472b |
 | REQ-LNK-3424 | linker | v1-full | Diagnostic: Compiler phải báo: function instruction frame state expected invariant actual state khi internal verification thất bại. | 0801 §579.191 | - | T771 |
 | REQ-LNK-3425 | linker | v1-full | Regression capture: Mọi finalization verifier failure phải có thể serialize thành reduced Machine IR test case. | 0801 §579.192 | - | T771 |
 | REQ-LNK-3426 | linker | v1-full | Optimization trace: Finalization trace phải ghi các quyết định frame/security chính. | 0801 §579.193 | - | T771 |

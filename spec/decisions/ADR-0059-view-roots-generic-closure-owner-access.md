@@ -21,6 +21,12 @@ gán phức hợp / ghi qua projection là truy cập WRITE; chúng xung đột 
 sống chồng vùng (READ khi `mut_view` sống → `AX_CAP_CONFLICT_READ`; WRITE khi `view`/`mut_view` sống →
 `AX_CAP_CONFLICT_MUT`), vùng rời nhau (trường khác) được phép. Thêm luật AXS-CAP-011 vào SPEC-11.
 Mỗi điểm có task riêng: T514f (D1), T514g (D2), T514h (D3); T514i thêm mục `--explain` cho mã 324.
+Bổ sung 2026-12-10 (A1, A2, theo T514f): với hàm generic, gốc gồm gốc khai báo cộng mọi tham số có kiểu khai báo
+nhắc tới tham số kiểu và kiểu sau thế chứa view, áp dụng cả hai phía, bất kể kiểu trả về (do view có thể tới qua
+trait bound); khi số gốc vượt số slot capability thì phân tích mở rộng, không bao giờ bỏ gốc.
+A3: kết quả ghi vào projection (`h.v = f(view(y))`) được local gốc của đích giữ (cập nhật yếu); aggregate dựng từ
+nhiều view giữ capability của mọi thành phần (task T514l). Giá trị phương thức `Type.method` chưa được hỗ trợ;
+khi có, nó theo quy tắc 3 và task đó phải kèm test view trả về.
 
 ## Context
 
@@ -96,6 +102,43 @@ Moves and drops keep `AX_CAP_OUTLIVES_OWNER` (AXS-CAP-004). Accesses performed *
 (`*m = 7u32`) are not owner accesses. Raw-pointer access (AXS-CAP-008) and `unsafe` reads through raw pointers are
 not owner accesses either.
 
+### Amendments (2026-12-10, architect, triage of T514f QA/report)
+
+**A1 — Rule 1 for generic fn items.** When the callee of D1 rule 1 is a *generic* fn item, its root set is the
+declared single root **plus** every parameter whose declared type mentions a type parameter and whose
+instantiated type contains a view. This applies on both sides — the callee-side provenance pass
+(`own_body_returned_view_roots`) treats those parameters as ROOT and the call site roots the result in the
+corresponding arguments — and **regardless of the return type**. Reason: a type-parameter value can reach a
+declared `view<u32>` return through a trait bound (`fn f<T: Get>(a: view<u32>, t: T) -> view<u32> { t.get() }`),
+and `first_and<T>(a: view<u32>, t: T) -> (view<u32>, T)` with `T = view<u32>` would otherwise launder `t`. The
+rule only adds roots (parametricity), so no program admitted at the definition changes meaning. Options
+considered: (a) as written (declared root only) — unsound, rejected; (b) add type-param parameters only when the
+return mentions a type parameter (T514f round 0) — still unsound through trait bounds (QA F1), rejected;
+(c) A1 — chosen. Implemented by T514f (`qa_generic_method_trait_param_outlives`).
+
+**A2 — Capability width.** Roots are never dropped. An implementation that tracks a bounded number of capability
+slots per local must, on overflow, widen (T514f: rerun without reporting, doubling the width up to the number of
+whole-local `Ref` statements, which always suffices because every capability copies one such place) or treat the
+overflow conservatively; overwriting or discarding a root is a soundness bug. Duplicate capabilities on the same
+place are merged, exclusive wins. Implemented by T514f (`qa_nine_roots_outlives`).
+
+**A3 — Projected destinations and multi-view aggregates (TYPE B, closes two pre-existing gaps found by the T514f
+gate).** (i) When a call result (or any view-containing value) is written into a projection (`h.v = f(view(y))`),
+its capabilities are held by the destination's base local as a *weak update*: the local keeps what it held and
+gains the new capabilities. Today `own_mark_returned_view_calls` / `cap_call_root_local_at` skip
+`destination.proj_count != 0`, so the result is never rooted, also for non-generic rule-1 calls. (ii) An aggregate
+built from several view-containing operands holds every operand's capability (today only the last one survives,
+at width 1); copies, moves, argument passing and projections carry all of them, widening per A2. Options: (a) reject
+writing a returned view into a projection — breaks ordinary struct-of-views code, rejected; (b) per-field
+capability tracking — precise but a large change to the slot model, deferred; (c) weak update on the base local
+and union for aggregates — sound, small, conservative (it may keep a sibling field's owner borrowed longer),
+chosen. Revisit together with D1 if real code hits the conservatism. Task: T514l.
+
+**Method values.** `Type.method` used as a function value is not supported by the front end today
+(`AX_TYPE_UNKNOWN_FIELD`) and no requirement or task introduces it. If a later task adds it, a call through such a
+value is a function-value call under D1 rule 3, and that task must include a rule-3 returned-view test (two view
+arguments, one owner dying, expected `AX_CAP_OUTLIVES_OWNER`).
+
 ## Consequences
 
 - SPEC-11: AXS-CAP-010 gains the call-site root-set text (D1, D2); new AXS-CAP-011 (D3); test-matrix rows.
@@ -113,7 +156,8 @@ not owner accesses either.
 
 Yes. D1's multi-root rule is deliberately conservative. If real code (std iterators, compiler ports) hits it often,
 refine it — for example, restrict roots to arguments whose declared parameter type mentions a type parameter that
-occurs in the declared return type — by a new ADR; the refinement only accepts more programs.
+occurs in the declared return type — by a new ADR; the refinement only accepts more programs. Any such refinement
+must keep amendment A1's trait-bound case sound (a type parameter need not occur in the return type to reach it).
 
 ## Sources
 

@@ -4,7 +4,7 @@
 Đặc tả này quy định hệ thống Capability (`view<T>` và `mut_view<T>`). Axiom không đòi hỏi lập trình viên viết lifetime annotation, compiler sẽ tự động kiểm tra owner-outlives. Chấp nhận *implicit temporary views* cho biểu thức và method receiver (chỉ sống đến hết statement). Cho phép *stored views* (view nằm trong struct) với điều kiện struct không outlive owner và cấm self-reference. Capability có tính chất độc quyền rạch ròi: `view` chỉ được đọc, `mut_view` đọc/ghi độc quyền.
 Con trỏ thô từ `address_of`/`address_of_mut` không phải capability (AXS-CAP-008); local kiểu view khai báo sau owner chết trước khi owner bị drop ở cuối scope (AXS-CAP-009) — ADR-0036.
 Hàm được trả về `view`/`mut_view` nếu có đúng một tham số gốc (ưu tiên `self`); view trả về giữ khoản mượn của đối số gốc ở chỗ gọi (AXS-CAP-010) — ADR-0058.
-Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059.
+Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059. Với hàm generic, mọi tham số có kiểu khai báo nhắc tới tham số kiểu và kiểu sau thế chứa view cũng là gốc (cả hai phía, bất kể kiểu trả về); phân tích không bao giờ bỏ gốc khi tràn số slot mà mở rộng (ADR-0059 A1, A2); kết quả ghi vào projection (`h.v = f(..)`) do local gốc giữ (cập nhật yếu), aggregate nhiều view giữ capability của mọi thành phần (A3).
 
 ## 1. Capability Semantics
 
@@ -70,12 +70,35 @@ unchanged. [ADR-0058 D1; T514d]
 substitution contains a view: (1) a resolved fn item whose *declared* return type contains a view uses its single
 declared root; (2) a resolved fn item whose declared return type contains no view but whose instantiated return
 type does (a type parameter instantiated with a view-containing type) roots the result in **every** argument whose
-instantiated type contains a view; (3) a function value (`fn(..)` pointer, `dyn` call, closure) roots it in the
+instantiated type contains a view; (3) a function value (`fn(..)` pointer, `dyn` call, closure, and a method value `Type.method` once the front end supports it) roots it in the
 only view-containing argument if there is exactly one, otherwise in every view-containing argument — there is no
 "first parameter is the receiver" guess. The result is a reborrow of each root (read or exclusive by the root's
 view kind) and must not outlive any root owner. Closures are exempt from the definition-site single-root rule;
 in a closure body every view parameter and captured view is a root, and a closure whose environment holds a view
 is itself one more root at its call sites. [ADR-0059 D1, D2; T514f, T514g]
+
+**Generic fn items under rule (1).** When the callee of rule (1) is a *generic* fn item (it has type parameters),
+its root set is the declared single root **plus** every parameter whose declared type mentions a type parameter
+and whose instantiated type contains a view. The same set is used on both sides: the callee-side provenance pass
+treats those parameters as ROOT, and the call site roots the result in each of the corresponding arguments. This
+holds regardless of the declared return type (a type-parameter value can reach a `view<u32>` return through a
+trait bound, e.g. `t.get()`), so `first_and<T>(a: view<u32>, t: T) -> (view<u32>, T)` with `T = view<u32>` roots
+the result in both arguments. Parametricity guarantees the extra roots only add borrows; no program admitted at
+the definition changes. [ADR-0059 D1 amendment A1; T514f]
+
+**No root is ever dropped.** An implementation may bound the number of capability slots it tracks per local, but
+when a call (or a nested multi-root result, or an aggregate) has more distinct roots than the current width it
+must widen the analysis (rerun with a larger width; the number of whole-local `Ref` statements of the body is
+always enough) or treat the overflow conservatively — it must never discard or overwrite a root. Duplicate
+capabilities on the same place are merged (exclusive wins). [ADR-0059 D1 amendment A2; T514f]
+
+**Projected destinations and multi-view aggregates.** The capabilities of a call result (or of any
+view-containing value) are held by the destination's *base local* also when the destination is a projection
+(`h.v = f(view(y))`, `t.0 = view(y)`): this is a weak update — the local keeps the capabilities it already held
+and gains the new ones. An aggregate (tuple, struct, array, enum variant, closure environment) built from several
+view-containing operands holds the capabilities of **every** operand; copying or moving it (`keep = t`), passing
+it as an argument (`keep = id(t)`) or projecting a view out of it carries all of them (widening per A2). [ADR-0059
+D1 amendment A3; T514l]
 
 ### AXS-CAP-011: Owner Access While a Capability Is Live
 A direct use of an owner place or of a projection of it is an access of that region: a read (load, copy,
@@ -113,6 +136,10 @@ The MIR must carry:
 | AXS-CAP-010 | `fn bad2(self: view<Buf>) -> view<u32> { let t = 1u32; return view(t) }` | No (`AX_CAP_OUTLIVES_OWNER`) | T514d |
 | AXS-CAP-010 | `fn pick<T>(a: T, b: T) -> T { b }`; `let mut keep = view(x); { let y = 2u32; keep = pick(view(x), view(y)) } use(keep)` | No (`AX_CAP_OUTLIVES_OWNER`: every view argument of a generic instance is a root) | T514f |
 | AXS-CAP-010 | `let r = pick(view(x), view(y)); use(r);` with `x`, `y` alive | Yes | T514f |
+| AXS-CAP-010 | `fn get_first<T: Get>(a: view<u32>, t: T) -> view<u32> { t.get() }` called with `t` a view of a dying `y`, result kept | No (`AX_CAP_OUTLIVES_OWNER`: type-parameter parameter is a root, amendment A1) | T514f |
+| AXS-CAP-010 | `{ let y = 2u32; h.v = first(view(y)) } use(h.v)` (`first(a: view<u32>) -> view<u32>`) | No (`AX_CAP_OUTLIVES_OWNER`: projected destination, amendment A3) | T514l |
+| AXS-CAP-010 | `{ let y = 2u32; let t = (view(y), view(x)); keep = t } use(keep)` | No (`AX_CAP_OUTLIVES_OWNER`: aggregate holds every operand's capability, amendment A3) | T514l |
+| AXS-CAP-010 | `pick9<T>(a..i: T) -> T` with `view(y)` as the 8th of 9 view arguments, `y` dying | No (`AX_CAP_OUTLIVES_OWNER`: roots past the slot width are not dropped, amendment A2) | T514f |
 | AXS-CAP-010 | `let f = \|b: mut_view<u32>\| -> mut_view<u32> { b }; let m = f(mut_view(x)); let r = view(x); *m = 2u32;` | No (`AX_CAP_CONFLICT_READ`) | T514g |
 | AXS-CAP-011 | `let m = mut_view(a); a = 9u32; *m = 7u32;` | No (`AX_CAP_CONFLICT_MUT`) | T514h |
 | AXS-CAP-011 | `let m = mut_view(a); let y = a; *m = 7u32;` | No (`AX_CAP_CONFLICT_READ`) | T514h |
