@@ -696,6 +696,9 @@ pub struct X64MIBody {
     pub is_opt: bool,
     // T473a (ADR-0056): the body's x86-64 feature mask (`LirBody.frame_req.target_features`).
     pub target_features: u64,
+    // T473b (SPEC-43 AXS-SBE-022): some MI of the body operates on a whole YMM register (VEX.256), so
+    // `frame.ax` emits VZEROUPPER before every RET and CALL of the body.
+    pub touches_ymm: bool,
 }
 
 pub unsafe fn x64_mi_bb_at(base: *mut X64MIBb, idx: usize) -> *mut X64MIBb {
@@ -770,6 +773,7 @@ pub fn x64_mi_body_reset(body: mut_view<X64MIBody>, arena_ptr: *mut Arena) {
     body.string_cap = 0;
     body.is_opt = false;
     body.target_features = 3u64;
+    body.touches_ymm = false;
 }
 
 pub fn x64_mi_body_new(arena: mut_view<Arena>, bb_count: usize) -> *mut X64MIBody {
@@ -3948,6 +3952,432 @@ fn isel_lower_vec_wide_shuffle(
     }
 }
 
+// --- T473b (ADR-0056, SPEC-43 AXS-SBE-022/042): native 256-bit YMM / VEX selection under `avx2` ---
+//
+// In a body whose feature mask has `avx2`, a V256 operation with a native AVX2 form is selected as ONE
+// vector MI on whole YMM registers instead of the T473a halves: the operands are loaded from their 32-byte
+// frame slots with `MOV size 32` (VMOVDQU ymm), the MI carries `X64_VEC_FLAG_YMM` and `frame.ax` emits the
+// VEX.256 form, and the result is stored back with `MOV size 32`. The MI names XMM0..XMM3 (the YMM
+// registers share the physical register and its liveness bit), so the -O1 allocator and peephole see the
+// same clobber set as for the 128-bit MIs. Wide values stay in their 32-byte stack slots (slot model of
+// T472/T473a), so no YMM value is ever live across a call. An op without a native form returns `false`
+// and keeps the T473a halves lowering.
+
+// X64_FEAT_AVX2 / X64_FEAT_FMA of `compiler/hir/hir.ax` (bits 11 / 12).
+pub const X64_FEAT_BIT_AVX2: u64 = 2048u64;
+pub const X64_FEAT_BIT_FMA: u64 = 4096u64;
+// Packed-imm flag of a vector MI: whole-YMM operation (VEX.256 forms in `frame.ax`).
+pub const X64_VEC_FLAG_YMM: i64 = 2199023255552i64; // 1 << 41
+// Packed-imm flag of X64_MI_VEC_FMA: the body has `fma`, select VFMADD213PS/PD (VEX.128 or VEX.256).
+pub const X64_VEC_FLAG_FMA3: i64 = 4398046511104i64; // 1 << 42
+// X64_MI_VEC_UNOP pseudo kind: XMM0 = bits [128, 256) of YMM0 (VEXTRACTI128 xmm0, ymm0, 1).
+pub const X64_VEC_PSEUDO_YMM_HI: u8 = 0xF2u8;
+// X64_MI_VEC_BINOP pseudo kind: YMM0 = YMM1 with its 128-bit half `sub` replaced by XMM0 (VINSERTI128).
+pub const X64_VEC_PSEUDO_YMM_SET_HALF: u8 = 0xF3u8;
+// X64_MI_VEC_UNOP pseudo kind: VZEROUPPER (C5 F8 77). Inserted before every CALL and RET of a body that
+// touches YMM (AXS-SBE-022); it defines and uses no allocatable register as far as the MI passes see.
+pub const X64_VEC_PSEUDO_VZEROUPPER: u8 = 0xF4u8;
+
+// SPEC-43 AXS-SBE-022: a body that dirtied the upper YMM halves clears them before every RET and before
+// every CALL. The callee of a CALL MI is a symbol or a register; no callee is statically known to be
+// AVX-enabled at this level, so every call is treated as a call into legacy-SSE code.
+// An ASSERT MI ends in a call of the panic routine on its failure path, so it gets one too (VZEROUPPER
+// leaves the flags of the preceding compare intact, and no YMM value is live in a register between MIs).
+fn isel_insert_vzeroupper(mi: mut_view<X64MIBody>) {
+    if !mi.touches_ymm {
+        return;
+    }
+    let mut b: usize = 0;
+    while b < mi.bb_count {
+        let mbb = unsafe { x64_mi_bb_at(mi.bbs, b) };
+        let mut prev: *mut X64MI = 0 as *mut X64MI;
+        let mut cur: *mut X64MI = unsafe { (*mbb).first_inst };
+        while (cur as usize) != 0 {
+            let opc = unsafe { (*cur).opcode };
+            if opc == X64_MI_CALL || opc == X64_MI_RET || opc == X64_MI_ASSERT {
+                let vz = unsafe { arena_alloc_raw(mut_view(*mi.arena), size_of<X64MI>(), align_of<X64MI>()) as *mut X64MI };
+                unsafe {
+                    (*vz).opcode = X64_MI_VEC_UNOP;
+                    (*vz).op_count = 2u8;
+                    (*vz).size = 16u8;
+                    (*vz).sz = 16u8;
+                    (*vz).origin_vreg = LIR_VREG_NONE;
+                    (*vz).msg = 0 as *const u8;
+                    (*vz).msg_len = 0;
+                    (*vz).ops[0usize] = x64_op_none();
+                    (*vz).ops[1usize] = x64_op_none();
+                    (*vz).ops[2usize] = x64_op_none();
+                    (*vz).ops[0usize].kind = X64_OP_REG;
+                    (*vz).ops[0usize].reg = REG_XMM0;
+                    (*vz).ops[1usize].kind = X64_OP_IMM;
+                    (*vz).ops[1usize].imm = (X64_VEC_PSEUDO_VZEROUPPER as i64) | X64_VEC_FLAG_YMM;
+                    (*vz).next = cur;
+                    if (prev as usize) != 0 {
+                        (*prev).next = vz;
+                    } else {
+                        (*mbb).first_inst = vz;
+                    }
+                }
+            }
+            prev = cur;
+            cur = unsafe { (*cur).next };
+        }
+        b = b + 1;
+    }
+}
+
+// Native YMM shuffle forms (`x64_ymm_shuffle_form`), carried in bits 24..31 of the shuffle MI packed imm.
+pub const X64_YMM_SHUF_NONE: u8 = 0u8;
+pub const X64_YMM_SHUF_PERMD_A: u8 = 1u8;     // VPERMD over the lhs (all selectors < in_lanes)
+pub const X64_YMM_SHUF_PERMD_B: u8 = 2u8;     // VPERMD over the rhs
+pub const X64_YMM_SHUF_PERMQ_A: u8 = 3u8;     // VPERMQ imm over the lhs
+pub const X64_YMM_SHUF_PERMQ_B: u8 = 4u8;     // VPERMQ imm over the rhs
+pub const X64_YMM_SHUF_PERM2I128: u8 = 5u8;   // VPERM2I128: each 128-bit output half is one input half
+
+// V256 binary op with a native AVX2 form (lane-wise, every operand and the result 32 bytes).
+pub fn x64_ymm_binop_native(kind: u8, ek: u8) -> bool {
+    let esz = isel_vec_esz(ek);
+    let is_flt = ek == LIR_ELEM_F32 || ek == LIR_ELEM_F64;
+    if esz == 0u32 {
+        return false;
+    }
+    if kind == LIR_INST_VAND || kind == LIR_INST_VOR || kind == LIR_INST_VXOR || kind == LIR_INST_VANDN {
+        return true;
+    }
+    if kind == LIR_INST_VADD || kind == LIR_INST_VSUB {
+        return true;
+    }
+    if kind == LIR_INST_VDIV {
+        return is_flt;
+    }
+    if kind == LIR_INST_VMUL {
+        return is_flt || esz == 2u32 || esz == 4u32; // VMULPS/PD, VPMULLW, VPMULLD
+    }
+    if kind == LIR_INST_VSHL || kind == LIR_INST_VSHR {
+        return !is_flt && esz >= 4u32; // VPSLLVD/Q, VPSRLVD/Q
+    }
+    if kind == LIR_INST_VSAR {
+        return !is_flt && esz == 4u32; // VPSRAVD (no VPSRAVQ before AVX-512)
+    }
+    if kind == LIR_INST_VMIN || kind == LIR_INST_VMAX {
+        return !is_flt && esz <= 4u32 && ek != LIR_ELEM_BOOL; // VPMIN/VPMAX S/U B/W/D
+    }
+    if kind == LIR_INST_VSAT_ADD || kind == LIR_INST_VSAT_SUB {
+        return !is_flt && esz <= 2u32 && ek != LIR_ELEM_BOOL; // VPADDS/VPADDUS/VPSUBS/VPSUBUS B/W
+    }
+    false
+}
+
+// V256 unary op with a native AVX / AVX2 form.
+pub fn x64_ymm_unop_native(kind: u8, ek: u8) -> bool {
+    let esz = isel_vec_esz(ek);
+    let is_flt = ek == LIR_ELEM_F32 || ek == LIR_ELEM_F64;
+    if esz == 0u32 {
+        return false;
+    }
+    if kind == LIR_INST_VSQRT || kind == LIR_INST_VROUND {
+        return is_flt;
+    }
+    if kind == LIR_INST_VNOT || kind == LIR_INST_VNEG {
+        return true;
+    }
+    if kind == LIR_INST_VABS {
+        return is_flt || ek == LIR_ELEM_I8 || ek == LIR_ELEM_I16 || ek == LIR_ELEM_I32; // VANDPS/PD, VPABSB/W/D
+    }
+    false
+}
+
+// The native YMM form of a V256 -> V256 shuffle with `cnt` selectors over two `in_lanes`-lane inputs
+// (selector s < in_lanes reads lhs[s], otherwise rhs[s - in_lanes]); X64_YMM_SHUF_NONE when none applies.
+pub fn x64_ymm_shuffle_form(ek: u8, idx: *const u32, cnt: u32, in_lanes: u32) -> u8 {
+    let esz = isel_vec_esz(ek);
+    if esz == 0u32 || (idx as usize) == 0 || cnt * esz != 32u32 || in_lanes * esz != 32u32 {
+        return X64_YMM_SHUF_NONE;
+    }
+    // 128-bit granular: output half j is a whole input half (VPERM2I128).
+    let g: u32 = 16u32 / esz;
+    let mut gran = true;
+    let mut j: u32 = 0u32;
+    while j < 2u32 && gran {
+        let s0 = isel_vec_idx_at(idx, j * g);
+        if s0 % g != 0u32 || s0 >= 2u32 * in_lanes {
+            gran = false;
+        }
+        let mut k: u32 = 1u32;
+        while k < g && gran {
+            if isel_vec_idx_at(idx, j * g + k) != s0 + k {
+                gran = false;
+            }
+            k = k + 1u32;
+        }
+        j = j + 1u32;
+    }
+    if gran {
+        return X64_YMM_SHUF_PERM2I128;
+    }
+    let mut all_a = true;
+    let mut all_b = true;
+    let mut i: u32 = 0u32;
+    while i < cnt {
+        let s = isel_vec_idx_at(idx, i);
+        if s >= in_lanes { all_a = false; }
+        if s < in_lanes || s >= 2u32 * in_lanes { all_b = false; }
+        i = i + 1u32;
+    }
+    if esz == 4u32 {
+        if all_a { return X64_YMM_SHUF_PERMD_A; }
+        if all_b { return X64_YMM_SHUF_PERMD_B; }
+    } else if esz == 8u32 {
+        if all_a { return X64_YMM_SHUF_PERMQ_A; }
+        if all_b { return X64_YMM_SHUF_PERMQ_B; }
+    }
+    X64_YMM_SHUF_NONE
+}
+
+// XMM register `xmm` (as YMM) = the 32-byte value of vreg `v`.
+fn isel_y_load(mi: mut_view<X64MIBody>, mbb: mut_view<X64MIBb>, slot_offset: u32, ctxp: *const IselOptCtx, xmm: i32, v: u32) {
+    let rv = isel_f_resolve(ctxp, v);
+    isel_mi_rf_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, 32u8, xmm, slot_offset + rv, 0);
+}
+
+fn isel_y_store(mi: mut_view<X64MIBody>, mbb: mut_view<X64MIBb>, slot_offset: u32, dest_v: u32, xmm: i32) {
+    isel_mi_fr_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, 32u8, slot_offset + dest_v, 0, xmm);
+}
+
+// Selects `inst` (a wide vector instruction of an `avx2` body) as native YMM MIs; `false` = no native form.
+fn isel_lower_vec_ymm(
+    mi: mut_view<X64MIBody>,
+    mbb: mut_view<X64MIBb>,
+    lir: view<LirBody>,
+    interner: view<TypeInterner>,
+    slot_offset: u32,
+    ctxp: *const IselOptCtx,
+    inst: *const LirInst,
+    vflag: i64
+) -> bool {
+    let kind = unsafe { (*inst).kind };
+    let dest_v = unsafe { (*inst).dest.v };
+    let ek = unsafe { (*inst).vec_elem_kind };
+    let lanes = unsafe { (*inst).vec_lanes } as u32;
+    let sub = unsafe { (*inst).vec_op_sub };
+    let flags = unsafe { (*inst).mem_flags };
+    let is_flt = ek == LIR_ELEM_F32 || ek == LIR_ELEM_F64;
+    let esz = isel_vec_esz(ek);
+    let data_ymm = esz != 0u32 && lanes * esz == 32u32;
+    let feats = lir.frame_req.target_features;
+    let yf = X64_VEC_FLAG_YMM;
+
+    if kind == LIR_INST_VLOAD || kind == LIR_INST_VSTORE {
+        if !data_ymm {
+            return false;
+        }
+        let ptr_v = unsafe { (*inst).ptr.v };
+        let packed = (ek as i64) | ((lanes as i64) << 8) | ((flags as i64) << 16) | yf;
+        isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, ptr_v);
+        if kind == LIR_INST_VLOAD {
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_LOAD, REG_XMM0, REG_RAX, packed);
+            isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        } else {
+            let val_v = unsafe { (*inst).val.v };
+            isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, val_v);
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_STORE, REG_RAX, REG_XMM0, packed);
+        }
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VSPLAT {
+        if !data_ymm {
+            return false;
+        }
+        let op_v = unsafe { (*inst).operand.v };
+        // VBROADCASTSS/SD from XMM0, VPBROADCASTB/W/D/Q from RAX (via VMOVD/VMOVQ), see frame.ax.
+        if is_flt {
+            let fsz: u8 = if ek == LIR_ELEM_F32 { 4u8 } else { 8u8 };
+            isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM0, op_v, fsz);
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_SPLAT, REG_XMM0, REG_XMM0, (ek as i64) | yf);
+        } else {
+            isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, op_v);
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_SPLAT, REG_XMM0, REG_RAX, (ek as i64) | yf);
+        }
+        isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VEXTRACT {
+        // A lane of the high half: VEXTRACTI128 xmm0, ymm0, 1, then the 128-bit extract.
+        let lane_idx = unsafe { (*inst).index };
+        let h = lanes / 2u32;
+        if !data_ymm || lane_idx < h {
+            return false;
+        }
+        let op_v = unsafe { (*inst).operand.v };
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, op_v);
+        isel_vmi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_UNOP, REG_XMM0, (X64_VEC_PSEUDO_YMM_HI as i64) | yf);
+        let packed = (ek as i64) | (((lane_idx - h) as i64) << 8) | vflag;
+        if is_flt {
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_EXTRACT, REG_XMM0, REG_XMM0, packed);
+            isel_f_store_x(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        } else {
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_EXTRACT, REG_RAX, REG_XMM0, packed);
+            isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
+        }
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VINSERT {
+        // The 128-bit insert on the half holding the lane, then VINSERTI128 ymm0, ymm1(lhs), xmm0, q.
+        if !data_ymm {
+            return false;
+        }
+        let lhs_v = unsafe { (*inst).lhs.v };
+        let rhs_v = unsafe { (*inst).rhs.v };
+        let lane_idx = unsafe { (*inst).index };
+        let h = lanes / 2u32;
+        let q: u32 = if lane_idx >= h { 1u32 } else { 0u32 };
+        let r = (lane_idx - q * h) as i64;
+        isel_v_load_xo(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, lhs_v, (q * 16u32) as i32);
+        let packed = (ek as i64) | (r << 8) | vflag;
+        if is_flt {
+            let fsz: u8 = if ek == LIR_ELEM_F32 { 4u8 } else { 8u8 };
+            isel_f_load_x(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_XMM1, rhs_v, fsz);
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_INSERT, REG_XMM0, REG_XMM1, packed);
+        } else {
+            isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RAX, rhs_v);
+            isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_INSERT, REG_XMM0, REG_RAX, packed);
+        }
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM1, lhs_v);
+        let spacked = (X64_VEC_PSEUDO_YMM_SET_HALF as i64) | ((q as i64) << 16) | yf;
+        isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_BINOP, REG_XMM0, REG_XMM1, spacked);
+        isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VSHUFFLE {
+        let out_lanes = lanes;
+        let raw_in = sub as u32;
+        let in_lanes: u32 = if raw_in > 0u32 { raw_in } else { out_lanes };
+        let sel = unsafe { (*inst).shuffle_indices };
+        let sel_cnt = unsafe { (*inst).shuffle_count };
+        if sel_cnt != out_lanes {
+            return false;
+        }
+        let form = x64_ymm_shuffle_form(ek, sel as *const u32, sel_cnt, in_lanes);
+        if form == X64_YMM_SHUF_NONE {
+            return false;
+        }
+        let lhs_v = unsafe { (*inst).lhs.v };
+        let rhs_v = unsafe { (*inst).rhs.v };
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, lhs_v);
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM1, rhs_v);
+        let packed = (ek as i64) | ((sel_cnt as i64) << 8) | ((in_lanes as i64) << 16) | ((form as i64) << 24) | yf;
+        let smi = isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_SHUFFLE, REG_XMM0, REG_XMM1, packed);
+        unsafe {
+            (*smi).msg = sel as *const u8;
+            (*smi).msg_len = sel_cnt as usize;
+        }
+        isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VSELECT {
+        if !data_ymm {
+            return false;
+        }
+        let m_v = unsafe { (*inst).lhs.v };
+        let t_v = unsafe { (*inst).rhs.v };
+        let f_v = unsafe { (*inst).third.v };
+        // One 0/1 byte per lane: a 32-lane mask is itself a 32-byte value, a smaller one an XMM value.
+        if lanes > 16u32 {
+            isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, m_v);
+        } else {
+            isel_v_load_x(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, m_v);
+        }
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM1, t_v);
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM2, f_v);
+        let packed = (ek as i64) | ((lanes as i64) << 8) | yf;
+        isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_SELECT, REG_XMM0, REG_XMM1, packed);
+        isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VFMA {
+        // FMA3 needs `fma` (not implied by `avx2`); without it the halves keep the T472 sequence.
+        if !data_ymm || !is_flt || (feats & X64_FEAT_BIT_FMA) == 0u64 {
+            return false;
+        }
+        let a_v = unsafe { (*inst).lhs.v };
+        let b_v = unsafe { (*inst).rhs.v };
+        let c_v = unsafe { (*inst).third.v };
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, a_v);
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM1, b_v);
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM2, c_v);
+        let packed = (ek as i64) | ((lanes as i64) << 8) | yf | X64_VEC_FLAG_FMA3;
+        isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_FMA, REG_XMM0, REG_XMM1, packed);
+        isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VGATHER {
+        // VGATHERDPS (f32 x 8) / VGATHERDPD (f64 x 4) after the active-lane bounds check (frame.ax).
+        let ok = (ek == LIR_ELEM_F32 && lanes == 8u32) || (ek == LIR_ELEM_F64 && lanes == 4u32);
+        if !ok {
+            return false;
+        }
+        if 32u32 > mi.shadow_space {
+            mi.shadow_space = 32u32;
+        }
+        let ptr_v = unsafe { (*inst).ptr.v };
+        let len_v = unsafe { (*inst).fourth.v };
+        let m_v = unsafe { (*inst).rhs.v };
+        let pt_v = unsafe { (*inst).third.v };
+        let idx_addr_v = unsafe { (*inst).offset.v };
+        isel_v_load_x(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, m_v);
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM1, pt_v);
+        isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RDI, ptr_v);
+        isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_RSI, len_v);
+        isel_f_load_r(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, REG_R8, idx_addr_v);
+        let packed = (kind as i64) | ((ek as i64) << 8) | ((lanes as i64) << 16) | yf;
+        isel_vmi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_MEM_MASKED, REG_XMM0, packed);
+        isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if kind == LIR_INST_VNEG || kind == LIR_INST_VABS || kind == LIR_INST_VSQRT ||
+       kind == LIR_INST_VROUND || kind == LIR_INST_VNOT {
+        if !data_ymm || !x64_ymm_unop_native(kind, ek) {
+            return false;
+        }
+        let op_v = unsafe { (*inst).operand.v };
+        isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, op_v);
+        let packed = (kind as i64) | ((ek as i64) << 8) | ((sub as i64) << 16) | ((lanes as i64) << 24) | yf;
+        isel_vmi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_UNOP, REG_XMM0, packed);
+        isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+        mi.touches_ymm = true;
+        return true;
+    }
+
+    if !data_ymm || !x64_ymm_binop_native(kind, ek) {
+        return false;
+    }
+    let lhs_v = unsafe { (*inst).lhs.v };
+    let rhs_v = unsafe { (*inst).rhs.v };
+    isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, lhs_v);
+    isel_y_load(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM1, rhs_v);
+    let packed = (kind as i64) | ((ek as i64) << 8) | ((sub as i64) << 16) | ((lanes as i64) << 24) | yf;
+    isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_BINOP, REG_XMM0, REG_XMM1, packed);
+    isel_y_store(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
+    mi.touches_ymm = true;
+    true
+}
+
 fn isel_lower_vec_wide(
     mi: mut_view<X64MIBody>,
     mbb: mut_view<X64MIBb>,
@@ -3968,6 +4398,15 @@ fn isel_lower_vec_wide(
     let esz = isel_vec_esz(ek);
     let h: u32 = lanes / 2u32;
     let data_wide = lanes * esz > 16u32;
+    // T473b: FMA3 for the 128-bit halves when the body has `fma`.
+    let fflag: i64 = if (lir.frame_req.target_features & X64_FEAT_BIT_FMA) != 0u64 { X64_VEC_FLAG_FMA3 } else { 0i64 };
+
+    // T473b: native YMM / VEX.256 forms under `avx2`; the halves below are the fallback.
+    if (lir.frame_req.target_features & X64_FEAT_BIT_AVX2) != 0u64 {
+        if isel_lower_vec_ymm(mut_view(*mi), mut_view(*mbb), lir, interner, slot_offset, ctxp, inst, vflag) {
+            return true;
+        }
+    }
 
     if kind == LIR_INST_VSHUFFLE {
         isel_lower_vec_wide_shuffle(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, inst);
@@ -4074,7 +4513,7 @@ fn isel_lower_vec_wide(
         let a_v = unsafe { (*inst).lhs.v };
         let b_v = unsafe { (*inst).rhs.v };
         let c_v = unsafe { (*inst).third.v };
-        let packed = (ek as i64) | ((h as i64) << 8);
+        let packed = (ek as i64) | ((h as i64) << 8) | fflag;
         let mut half: u32 = 0u32;
         while half < 2u32 {
             let off = (half * 16u32) as i32;
@@ -4363,7 +4802,9 @@ fn isel_lower_vec_inst(
         isel_v_load_x(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM0, a_v);
         isel_v_load_x(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM1, b_v);
         isel_v_load_x(mut_view(*mi), mut_view(*mbb), slot_offset, ctxp, REG_XMM2, c_v);
-        let packed = (ek as i64) | ((lanes as i64) << 8);
+        // T473b: VFMADD213PS/PD (VEX.128) when the body has `fma`.
+        let fflag: i64 = if (lir.frame_req.target_features & X64_FEAT_BIT_FMA) != 0u64 { X64_VEC_FLAG_FMA3 } else { 0i64 };
+        let packed = (ek as i64) | ((lanes as i64) << 8) | fflag;
         isel_vmi_rri(mut_view(*mi), mut_view(*mbb), X64_MI_VEC_FMA, REG_XMM0, REG_XMM1, packed);
         isel_v_store_x(mut_view(*mi), mut_view(*mbb), slot_offset, dest_v, REG_XMM0);
         return true;
@@ -5125,6 +5566,9 @@ pub fn x64_isel_raw_in_arena(
         }
 
         b = b + 1;
+    }
+    unsafe {
+        isel_insert_vzeroupper(mut_view(*mi));
     }
 
     mi
@@ -8010,6 +8454,7 @@ pub fn x64_isel_opt_in_arena(
 
     unsafe {
         isel_sweep_dead_vregs(mut_view(*arena), view(ctx), mut_view(*mi));
+        isel_insert_vzeroupper(mut_view(*mi));
     }
 
     mi

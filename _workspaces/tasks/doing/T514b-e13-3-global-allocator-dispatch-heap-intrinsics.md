@@ -8,12 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T512, T513, T514, T514a]
 priority: 161
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/mir, compiler/interp, tests/run/global_allocator, tests/std/global_alloc_dispatch]
 locks: [compiler/driver/pipeline.ax]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, 0143, tasks/0359, tasks/0455, tasks/0471]
 covers: [REQ-OWNER-011, REQ-FFI-005]
+started: 2026-12-09 10:42:51
 ---
 # T514b — E13.3: `@global_allocator` dispatch
 
@@ -64,3 +65,4 @@ imports (REQ-OWNER-011: "an OS-free core layer with `@global_allocator` ... hook
 
 ## Log
 - 2026-12-09 created by architect (triage of T514 follow-ups, ADR-0058 D2)
+- 2026-12-09 10:42:51 started (attempt 1) 
