@@ -144,7 +144,7 @@
 | REQ-DRP-007 | drop | v1-core | User drop types forbid partial move. | 0110 §13 | - | T113 | 
 | REQ-DRP-008 | drop | v1-core | Compiler-derived drop types may support partial move. | 0110 §13 | - | T113 | 
 | REQ-DRP-009 | drop | v1-core | Moved fields are never dropped. | 0110 §13 | - | T113 | 
-| REQ-FFI-005 | ffi | v1-full | FFI allocation ownership must be explicit. | 0111 §47 | - | T515, T514b |
+| REQ-FFI-005 | ffi | v1-full | FFI allocation ownership must be explicit. | 0111 §47 | - | T515, T514b, T514k |
 | REQ-FFI-006 | ffi | v1-full | FFI must not guess allocation domains. | 0111 §47 | - | T514 |
 | REQ-CTM-001 | comptime | v1-full | Comptime uses the same ownership semantics. | 0111 §47 | - | T550 |
 | REQ-CTM-002 | comptime | v1-full | Comptime resources cannot escape into runtime. | 0111 §47 | - | T550 |
@@ -3028,7 +3028,7 @@
 | REQ-DRV-009 | driver | v1-full | Runtime components and system SDK dependencies must be explicit and demand-driven rather than implicitly linked. | 0257 §34 | - | T753 |
 | REQ-DRV-010 | driver | v1-full | Cross compilation must be a first-class operation leveraging centralized target configurations. | 0257 §34 | - | T753 |
 | REQ-DRV-011 | driver | v1-full | The final toolchain must be capable of bootstrapping and producing freestanding native executables without external compilers, assemblers, or linkers. | 0257 §34 | - | T753 |
-| REQ-DRV-012 | driver | v1-full | Build outputs must be bit-for-bit reproducible when reproducible configuration mode is active. | 0257 §34 | - | T753 |
+| REQ-DRV-012 | driver | v1-full | Build outputs must be bit-for-bit reproducible when reproducible configuration mode is active. | 0257 §34 | - | T753, T514j |
 | REQ-DRV-013 | driver | v1-full | Intermediate representations must be stable and inspectable for tooling and AI agent integration. | 0257 §34 | - | T753 |
 | REQ-ABI-086 | abi | v1-full | Function identity is semantic. | 0266 §1 | - | T500 |
 |REQ-ABI-087|abi|v1-full|Function declarations resolve before body analysis .|0266 §1|-|T500|
@@ -3411,7 +3411,7 @@
 | REQ-SIMD-037 | simd | v1-full | Performance characteristics are not normally language semantics. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-038 | simd | v1-full | Exact representation contracts prevent invalid scalarization. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-039 | simd | v1-full | FFI vector representations require explicit ABI contracts. | tasks/0403 §82. Invariants đã khóa | - | T469 |
-| REQ-SIMD-040 | simd | v1-full | Alignment requirements are explicit representation/system contracts. | tasks/0403 §82. Invariants đã khóa | - | T470 |
+| REQ-SIMD-040 | simd | v1-full | Alignment requirements are explicit representation/system contracts. | tasks/0403 §82. Invariants đã khóa | - | T470, T473d |
 | REQ-SIMD-041 | simd | v1-full | Ordinary portable SIMD APIs do not require manual pointer manipulation. | tasks/0403 §82. Invariants đã khóa | - | T466 |
 | REQ-SIMD-042 | simd | v1-full | Compiler-generated SIMD may arise from scalar source. | tasks/0403 §82. Invariants đã khóa | - | T469 |
 | REQ-SIMD-043 | simd | v1-full | Compiler-generated SIMD remains semantically equivalent to scalar execution. | tasks/0403 §82. Invariants đã khóa | - | T469 |
@@ -3850,7 +3850,7 @@
 | REQ-SIMD-107 | simd | v1-full | ANUM-42 â€” SIMD bitcast requires valid representation constraints. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
 | REQ-SIMD-108 | simd | v1-full | ANUM-43 â€” Floating-point reassociation is not implicitly permitted. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T456 |
 | REQ-SIMD-109 | simd | v1-full | ANUM-44 â€” Fast-math behavior requires an explicit semantic or compilation contract. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T456 |
-| REQ-SIMD-110 | simd | v1-full | ANUM-45 â€” FMA contraction must respect floating-point semantics. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T456 |
+| REQ-SIMD-110 | simd | v1-full | ANUM-45 â€” FMA contraction must respect floating-point semantics. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T456, T472a |
 | REQ-SIMD-111 | simd | v1-full | ANUM-46 â€” SIMD memory operations obey the ordinary Axiom memory model unless explicitly atomic/volatile. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
 | REQ-SIMD-112 | simd | v1-full | ANUM-47 â€” SIMD operations do not imply synchronization. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
 | REQ-SIMD-113 | simd | v1-full | ANUM-48 â€” SIMD operations do not imply atomicity. | tasks/0341 §100. Frozen Invariants — `ANUM-20..100`; tasks/0345 §100. Frozen Invariants — `ANUM-20..100` | - | T464 |
@@ -4090,10 +4090,10 @@
 | REQ-SIMD-185 | simd | v1-full | ASIMD-39 â€” Horizontal reductions have explicitly defined ordering semantics. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T465 |
 | REQ-SIMD-186 | simd | v1-full | ASIMD-40 â€” Floating-point reductions may not arbitrarily reassociate operations. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T456 |
 | REQ-SIMD-187 | simd | v1-full | ASIMD-41 â€” Fast-math or relaxed floating-point transformations require explicit semantic permission. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T456 |
-| REQ-SIMD-188 | simd | v1-full | ASIMD-42 â€” FMA contraction must preserve the defined floating-point semantic contract. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T456 |
+| REQ-SIMD-188 | simd | v1-full | ASIMD-42 â€” FMA contraction must preserve the defined floating-point semantic contract. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T456, T472a |
 | REQ-SIMD-189 | simd | v1-full | ASIMD-43 â€” Vectorization must preserve observable floating-point behavior under the active profile. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T456 |
 | REQ-SIMD-190 | simd | v1-full | ASIMD-44 â€” SIMD alignment is not implicitly a universal storage requirement. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T466 |
-| REQ-SIMD-191 | simd | v1-full | ASIMD-45 â€” Explicit alignment is a representation/storage contract. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T466 |
+| REQ-SIMD-191 | simd | v1-full | ASIMD-45 â€” Explicit alignment is a representation/storage contract. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T466, T473d |
 | REQ-SIMD-192 | simd | v1-full | ASIMD-46 â€” SIMD loads/stores may use unaligned access when target semantics permit. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T466 |
 | REQ-SIMD-193 | simd | v1-full | ASIMD-47 â€” Unsafe unchecked SIMD memory access remains explicitly unsafe. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T466 |
 | REQ-SIMD-194 | simd | v1-full | ASIMD-48 â€” SIMD optimization may consume compiler-proven capability facts. | tasks/0344 §100. Frozen Invariants — `ASIMD-20..100`; tasks/0347 §100. Frozen Invariants — `ASIMD-20..100` | - | T474 |
@@ -6008,7 +6008,7 @@
 | REQ-RES-167 | ABI & Representation | v1-full | `pub` visibility does not automatically export a binary symbol. | tasks/0367 §82. Invariants — `AABI-20..` | - | T504 |
 | REQ-RES-168 | ABI & Representation | v1-full | Binary exports require explicit export semantics. | tasks/0367 §82. Invariants — `AABI-20..` | - | T504 |
 | REQ-RES-169 | ABI & Representation | v1-full | Generic functions cannot be directly exported through an ABI requiring a concrete signature without specialization. | tasks/0367 §82. Invariants — `AABI-20..` | - | T504 |
-| REQ-RES-170 | ABI & Representation | v1-full | Foreign allocator ownership is explicit. | tasks/0367 §82. Invariants — `AABI-20..` | - | T514 |
+| REQ-RES-170 | ABI & Representation | v1-full | Foreign allocator ownership is explicit. | tasks/0367 §82. Invariants — `AABI-20..` | - | T514, T514k |
 | REQ-RES-171 | ABI & Representation | v1-full | Foreign pointers do not automatically establish safe ownership or capability validity. | tasks/0367 §82. Invariants — `AABI-20..` | - | T500 |
 | REQ-RES-172 | ABI & Representation | v1-full | Foreign calls are conservatively modeled unless an explicit contract provides stronger facts. | tasks/0367 §82. Invariants — `AABI-20..` | - | T500 |
 | REQ-RES-173 | ABI & Representation | v1-full | ABI lowering must preserve ownership, Drop, synchronization, atomic, volatile, FFI, async, and GPU semantics. | tasks/0367 §82. Invariants — `AABI-20..` | - | T508 |
@@ -10827,7 +10827,7 @@
 | REQ-LNK-676 | linker | v1-full | Snapshot isolation: Compilation đang chạy không được thấy source state thay đổi giữa chừng. | 0788 §566.43 | - | T756 |
 | REQ-LNK-677 | linker | v1-full | File watcher: Daemon nhận file changes từ `555`. | 0788 §566.44 | - | T756 |
 | REQ-LNK-678 | linker | v1-full | Change classification: File change được phân loại: Unchanged TextChanged SemanticallyUnchanged APIChanged ABIChanged ImplementationChanged BuildChanged | 0788 §566.45 | - | T756 |
-| REQ-LNK-679 | linker | v1-full | Semantic normalization: Whitespace/comments không được gây semantic invalidation. | 0788 §566.46 | - | T756 |
+| REQ-LNK-679 | linker | v1-full | Semantic normalization: Whitespace/comments không được gây semantic invalidation. | 0788 §566.46 | - | T756, T514j |
 | REQ-LNK-680 | linker | v1-full | Formatter invariance: Formatter chạy trên source không nên tạo compiler cache miss nếu AST semantics không đổi và policy cho phép semantic reuse. | 0788 §566.47 | - | T756 |
 | REQ-LNK-681 | linker | v1-full | Comment changes: Comment-only change không invalidate semantic/codegen cache. | 0788 §566.48 | - | T756 |
 | REQ-LNK-682 | linker | v1-full | Documentation changes: Documentation-only changes không invalidate code artifacts. | 0788 §566.49 | - | T756 |

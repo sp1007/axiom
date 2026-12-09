@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
 gate_model: sonnet
-depends: [T473b, T476]
+depends: [T473b, T476, T473d]
 priority: 163
 status: todo
 attempts: 0
@@ -60,6 +60,10 @@ interpreter gives the same observable results and traps on misuse. Third part of
 - `bootstrap/axiom0` is frozen (ROADMAP R3); changes stay within the `SPEC-00 §9` self-host subset.
 - Build and test inside the task snapshot (`build-snap-T473c`).
 - Canonical syntax (`axiom-syntax`): `=` only, `.` paths.
+- ADR-0060: 32-byte aligned frames come from T473d (dependency). `store_nontemporal256_*` may emit
+  `VMOVNTDQ`/`VMOVNTPS ymm` only on the caller's stated alignment (`unsafe` contract); stack destination buffers
+  in tests rely on T473d's realignment. Do not change frame layout here.
 
 ## Log
 - 2026-12-08 created by architect (unblock-T473, ADR-0056): split of T473
+- 2026-12-09 architect: depends on T473d (aligned frames, ADR-0060 D2; T473b QA follow-up 1)

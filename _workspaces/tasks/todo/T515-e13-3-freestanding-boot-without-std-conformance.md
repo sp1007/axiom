@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T512, T513, T514, T514a, T514b, T514c, T514d, T514e, T514f, T514g, T514h, T514i]
+depends: [T512, T513, T514, T514a, T514b, T514c, T514d, T514e, T514f, T514g, T514h, T514i, T514j, T514k]
 priority: 164
 status: todo
 attempts: 0
