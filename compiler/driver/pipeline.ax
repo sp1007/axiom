@@ -162,6 +162,15 @@ use compiler.types.types.TY_STRUCT
 use compiler.types.types.TY_ENUM
 use compiler.types.types.TY_VIEW
 use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_BUILTIN_NEEDS_DROP
+use compiler.types.types.TY_BUILTIN_DROP_IN_PLACE
+use compiler.types.types.TY_BUILTIN_SIZE_OF
+use compiler.types.types.TY_BUILTIN_ALIGN_OF
+use compiler.types.types.TY_BUILTIN_PTR_ADD
+use compiler.types.types.TY_BUILTIN_PTR_SUB
+use compiler.types.types.TY_BUILTIN_PTR_COPY
+use compiler.types.types.TY_BUILTIN_PTR_COPY_NONOVERLAPPING
+use compiler.types.types.TY_BUILTIN_PTR_WRITE_BYTES
 use compiler.types.types.CONST_INT
 use compiler.types.types.CONST_FLOAT
 use compiler.types.types.CONST_STR
@@ -193,6 +202,7 @@ use compiler.traits.mono.mono_engine_init
 use compiler.typeck_traits.session.session_typeck_and_seed_mono
 use compiler.mir.mir.MirBody
 use compiler.mir.mir.MirOperand
+use compiler.mir.mir.MirConst
 use compiler.mir.mir.MIR_LOCAL_CONST
 use compiler.mir.mir.MIR_LOCAL_STATIC
 use compiler.mir.mir.MIR_LOCAL_TLS
@@ -7803,8 +7813,31 @@ fn pipe_std_sym_mark_val(cap: usize, keys: *mut u32, hit: *mut u8, sym_v: u32) {
     }
 }
 
-fn pipe_std_sym_mark_op(cap: usize, keys: *mut u32, hit: *mut u8, op: view<MirOperand>) {
+// T514a (SPEC-52 AXS-FRE-021 item 4, ADR-0058 D4): true when the constant `c` is the callee of a type-argument
+// builtin (`needs_drop<T>`, `drop_in_place<T>`, `size_of<T>`, `align_of<T>`, `ptr_add/ptr_sub/ptr_copy*/
+// ptr_write_bytes<T>`). The MIR builder stores the TypeId of `T` in `c.sym`/`c.val` of such a callee (the LIR builder
+// reads it back with `const_sym_v`), so `c.sym` is not a SymbolId: treating it as one marked an unrelated std
+// function whose symbol number equals the TypeId reachable (e.g. `std.future.trace_poll` in a freestanding image
+// that drops a `ForeignBox<T, A>`, whose drop glue calls `needs_drop<T>()` / `drop_in_place<T>()`).
+fn pipe_const_is_type_arg_builtin(ti: *const TypeInterner, c: view<MirConst>) -> bool {
+    if (ti as usize) == 0 || c.ty.v == 0u32 {
+        return false;
+    }
+    let t = unsafe { type_get(view(*ti), TypeId { v: c.ty.v }) };
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    k == TY_BUILTIN_NEEDS_DROP || k == TY_BUILTIN_DROP_IN_PLACE || k == TY_BUILTIN_SIZE_OF ||
+        k == TY_BUILTIN_ALIGN_OF || k == TY_BUILTIN_PTR_ADD || k == TY_BUILTIN_PTR_SUB ||
+        k == TY_BUILTIN_PTR_COPY || k == TY_BUILTIN_PTR_COPY_NONOVERLAPPING || k == TY_BUILTIN_PTR_WRITE_BYTES
+}
+
+fn pipe_std_sym_mark_op(cap: usize, keys: *mut u32, hit: *mut u8, ti: *const TypeInterner, op: view<MirOperand>) {
     if op.kind != MIR_OP_CONST {
+        return;
+    }
+    if pipe_const_is_type_arg_builtin(ti, view(op.constant)) {
         return;
     }
     pipe_std_sym_mark_val(cap, keys, hit, op.constant.sym.v);
@@ -7829,7 +7862,7 @@ fn pipe_std_sym_is_hit(cap: usize, keys: *mut u32, hit: *mut u8, sym_v: u32) -> 
     false
 }
 
-fn pipe_mark_body_std_refs(cap: usize, keys: *mut u32, hit: *mut u8, body: *const MirBody) {
+fn pipe_mark_body_std_refs(cap: usize, keys: *mut u32, hit: *mut u8, ti: *const TypeInterner, body: *const MirBody) {
     if (body as usize) == 0 || cap == 0 {
         return;
     }
@@ -7857,17 +7890,17 @@ fn pipe_mark_body_std_refs(cap: usize, keys: *mut u32, hit: *mut u8, body: *cons
             if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
                 let rvk = unsafe { (*st).rvalue.kind };
                 if rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_CAST || rvk == MIR_RVALUE_UNARY_OP {
-                    pipe_std_sym_mark_op(cap, keys, hit, unsafe { view((*st).rvalue.use_op) });
+                    pipe_std_sym_mark_op(cap, keys, hit, ti, unsafe { view((*st).rvalue.use_op) });
                 } else if rvk == MIR_RVALUE_BINARY_OP {
-                    pipe_std_sym_mark_op(cap, keys, hit, unsafe { view((*st).rvalue.lhs) });
-                    pipe_std_sym_mark_op(cap, keys, hit, unsafe { view((*st).rvalue.rhs) });
+                    pipe_std_sym_mark_op(cap, keys, hit, ti, unsafe { view((*st).rvalue.lhs) });
+                    pipe_std_sym_mark_op(cap, keys, hit, ti, unsafe { view((*st).rvalue.rhs) });
                 } else if rvk == MIR_RVALUE_AGGREGATE {
                     let ops = unsafe { (*st).rvalue.operands };
                     let oc = unsafe { (*st).rvalue.operand_count };
                     let mut oi: usize = 0;
                     while oi < oc && (ops as usize) != 0 {
                         let op = unsafe { mir_op_at(ops, oi) };
-                        pipe_std_sym_mark_op(cap, keys, hit, unsafe { view(*op) });
+                        pipe_std_sym_mark_op(cap, keys, hit, ti, unsafe { view(*op) });
                         oi = oi + 1;
                     }
                 }
@@ -7875,13 +7908,13 @@ fn pipe_mark_body_std_refs(cap: usize, keys: *mut u32, hit: *mut u8, body: *cons
             s = s + 1;
         }
         if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
-            pipe_std_sym_mark_op(cap, keys, hit, unsafe { view((*bb).terminator.func) });
+            pipe_std_sym_mark_op(cap, keys, hit, ti, unsafe { view((*bb).terminator.func) });
             let args = unsafe { (*bb).terminator.args };
             let ac = unsafe { (*bb).terminator.arg_count };
             let mut ai: usize = 0;
             while ai < ac && (args as usize) != 0 {
                 let aop = unsafe { mir_op_at(args, ai) };
-                pipe_std_sym_mark_op(cap, keys, hit, unsafe { view(*aop) });
+                pipe_std_sym_mark_op(cap, keys, hit, ti, unsafe { view(*aop) });
                 ai = ai + 1;
             }
         }
@@ -8157,10 +8190,11 @@ fn driver_emit_objmodel_filtered_ex(
                 pipe_std_sym_insert(std_sym_cap, std_sym_keys, unsafe { (*sc_it).symbol.v });
                 sci = sci + 1;
             }
+            let std_ti = unsafe { ptr_from_mut(mut_view(ctx.thir.interner)) as *const TypeInterner };
             let mut bi: usize = 0;
             while bi < fn_count {
                 let b_ptr = unsafe { *pipe_mir_body_ptr_at(bodies_buf, bi) };
-                pipe_mark_body_std_refs(std_sym_cap, std_sym_keys, std_sym_hit, b_ptr as *const MirBody);
+                pipe_mark_body_std_refs(std_sym_cap, std_sym_keys, std_sym_hit, std_ti, b_ptr as *const MirBody);
                 bi = bi + 1;
             }
             // ADR-0048 / ADR-0002 §3 (T423h): a call of the host intrinsic `X` (a `std.core.host` item, its body
@@ -8196,7 +8230,7 @@ fn driver_emit_objmodel_filtered_ex(
                                 *pipe_mir_body_ptr_at(bodies_buf, fn_count) = sbody;
                             }
                             pipe_items_tab_insert(items_tab_cap, items_tab_keys, items_tab_vals, sit as *const HirItem, fn_count);
-                            pipe_mark_body_std_refs(std_sym_cap, std_sym_keys, std_sym_hit, sbody as *const MirBody);
+                            pipe_mark_body_std_refs(std_sym_cap, std_sym_keys, std_sym_hit, std_ti, sbody as *const MirBody);
                             fn_count = fn_count + 1;
                             added_std = true;
                         }

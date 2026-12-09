@@ -8,13 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T513, T514]
 priority: 20
-status: doing
+status: done
 attempts: 1
 paths: [compiler/link/gc, compiler/driver/pipeline.ax, compiler/link/linker.ax, tests/link/freestanding_reachability]
 locks: []
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, tasks/0359, tasks/0455]
 covers: [REQ-OWNER-011, REQ-LNK-231]
 started: 2026-12-09 03:11:28
+finished: 2026-12-09 10:42:27
 ---
 # T514a — E13.3 fix: freestanding image emits unreachable `std.future.trace_poll`
 
@@ -66,3 +67,4 @@ item 4, ADR-0058 D4). This breaks REQ-OWNER-011 kernel use (every kernel owns Dr
 ## Log
 - 2026-12-09 created by architect (triage of T514 follow-ups, ADR-0058 D4)
 - 2026-12-09 03:11:28 started (attempt 1) 
+- 2026-12-09 10:42:27 accepted by QA -> done
