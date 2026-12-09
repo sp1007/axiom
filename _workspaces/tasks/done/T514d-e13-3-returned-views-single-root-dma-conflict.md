@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T514]
 priority: 162
-status: todo
-attempts: 0
-paths: [compiler/own, compiler/own_mir_verify, compiler/verify/verifier.ax, tests/ui/cap_return_view, tests/run/cap_return_view, tests/std/freestanding_core/ui_dma_write_while_active.ax, tests/std/freestanding_core/ui_dma_read_while_active.ax]
-locks: [compiler/diag/code.ax]
+status: done
+attempts: 1
+paths: [compiler/own, compiler/diag/code.ax, compiler/diag/explain, compiler/own_mir_verify, compiler/verify/verifier.ax, tests/ui/cap_return_view, tests/run/cap_return_view, tests/std/freestanding_core/ui_dma_write_while_active.ax, tests/std/freestanding_core/ui_dma_read_while_active.ax]
+locks: []
 spec: [spec/SPEC-11-capability.md, spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, spec/decisions/ADR-0014-ownership-capabilities-drop-semantics.md, 0246, tasks/0380]
 covers: [REQ-OWNER-011, REQ-CAP-140, REQ-CAP-143]
+started: 2026-12-09 03:16:02
+finished: 2026-12-09 09:36:54
 ---
 # T514d — Returned views (AXS-CAP-010) and the DMA conflict diagnostic
 
@@ -63,3 +65,5 @@ CPU access to a `DmaBuffer` during a transfer reports `AX_CAP_DMA_ACTIVE_CONFLIC
 
 ## Log
 - 2026-12-09 created by architect (triage of T514 follow-ups, ADR-0058 D1, D5)
+- 2026-12-09 03:16:02 started (attempt 1) 
+- 2026-12-09 09:36:54 accepted by QA -> done

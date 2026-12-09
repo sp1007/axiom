@@ -82,6 +82,7 @@ use compiler.mir.mir.mir_bb_id_at
 use compiler.mir.mir.mir_copy_place
 use compiler.mir.mir.mir_copy_proj
 use compiler.mir.mir.mir_op_at
+use compiler.mir.mir.mir_place_local
 use compiler.mir.mir.mir_place_reset
 use compiler.mir.mir.mir_proj_at
 use compiler.mir.mir.mir_stmt_at
@@ -1428,17 +1429,26 @@ fn cap_fast_merge(dst_bits: *mut u64, dst_caps: *mut MirCap, src_bits: *const u6
     changed
 }
 
+// T514d (SPEC-11 AXS-CAP-010): a capability held by the result of a view-returning call carries this flag in its
+// `view_kind`. It is active for the returned value's live range (AXS-CAP-009: until its last use), not until the
+// holder's scope ends, so a conflicting borrow of the owner is reported only while some holder is still used.
+const CAP_VK_RETURNED: u8 = 128u8;
+const CAP_VK_KIND_MASK: u8 = 127u8;
+
 fn cap_fast_check_conflict(
     bits: *const u64,
     caps: *const MirCap,
-    words: usize,
+    fctx: view<FastCapCtx>,
     place: view<MirPlace>,
     view_kind: u8,
     loc: Span,
     body: view<MirBody>,
+    bb_idx: usize,
+    stmt_idx: usize,
     sink: mut_view<DiagSink>
 ) {
     let target_l = place.local.v;
+    let words = fctx.words;
     let mut w: usize = 0;
     while w < words {
         let mut mask = unsafe { *cap_u64_at(bits, w) };
@@ -1450,14 +1460,22 @@ fn cap_fast_check_conflict(
             if (unsafe { (*ci).place.local.v }) == target_l {
                 let rel = unsafe { own_region_relate_in_body(body, view((*ci).place), place) };
                 if rel != MIR_REGION_DISJOINT {
-                    let cv = unsafe { (*ci).view_kind };
+                    let cv_raw = unsafe { (*ci).view_kind };
+                    let cv = cv_raw & CAP_VK_KIND_MASK;
                     if view_kind == MIR_VIEW_MUT || cv == MIR_VIEW_MUT {
-                        if view_kind == MIR_VIEW_MUT {
-                            emit_cap_diag(sink, AX_CAP_CONFLICT_MUT, loc);
-                        } else {
-                            emit_cap_diag(sink, AX_CAP_CONFLICT_READ, loc);
+                        let mut live = true;
+                        if (cv_raw & CAP_VK_RETURNED) != 0u8 {
+                            let holder_v = unsafe { *cap_u32_at(fctx.slot_to_local as *const u32, s) };
+                            live = cap_local_used_from(body, bb_idx, stmt_idx, holder_v);
                         }
-                        return;
+                        if live {
+                            if view_kind == MIR_VIEW_MUT {
+                                emit_cap_diag(sink, AX_CAP_CONFLICT_MUT, loc);
+                            } else {
+                                emit_cap_diag(sink, AX_CAP_CONFLICT_READ, loc);
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -1544,7 +1562,7 @@ fn cap_fast_visit_rvalue(
         cap_fast_visit_operand(bits, caps, fctx, view(rv.use_op), loc, body, bb_idx, stmt_idx, sink);
     } else if k == MIR_RVALUE_REF {
         let v = if rv.borrow_kind == MIR_BORROW_MUT { MIR_VIEW_MUT } else { MIR_VIEW_READ };
-        cap_fast_check_conflict(bits, caps, fctx.words, view(rv.place), v, loc, body, sink);
+        cap_fast_check_conflict(bits, caps, view(*fctx), view(rv.place), v, loc, body, bb_idx, stmt_idx, sink);
     } else if k == MIR_RVALUE_BINARY_OP || k == MIR_RVALUE_OVERFLOWS_BINARY_OP {
         cap_fast_visit_operand(bits, caps, mut_view(*fctx), view(rv.lhs), cap_span_copy(view(loc)), view(*body), bb_idx, stmt_idx, mut_view(*sink));
         cap_fast_visit_operand(bits, caps, fctx, view(rv.rhs), loc, body, bb_idx, stmt_idx, sink);
@@ -1594,8 +1612,7 @@ fn cap_fast_visit_stmt(
                 }
                 if report {
                     let dest_v = stmt.place.local.v;
-                    let src_v = stmt.rvalue.place.local.v;
-                    if dest_v < src_v {
+                    if cap_store_outlives(dest_v, view(stmt.rvalue.place)) {
                         emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
                     }
                 }
@@ -1613,8 +1630,7 @@ fn cap_fast_visit_stmt(
                         cap_bit_set(bits, ds as usize);
                         if report {
                             let dest_v = stmt.place.local.v;
-                            let owner_v = unsafe { (*dst_cap).place.local.v };
-                            if dest_v < owner_v {
+                            if unsafe { cap_store_outlives(dest_v, view((*dst_cap).place)) } {
                                 emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
                             }
                         }
@@ -1660,8 +1676,7 @@ fn cap_fast_visit_stmt(
                                         cap_bit_set(bits, ds as usize);
                                         if report {
                                             let dest_v = stmt.place.local.v;
-                                            let owner_v = unsafe { (*dst_cap).place.local.v };
-                                            if dest_v < owner_v {
+                                            if unsafe { cap_store_outlives(dest_v, view((*dst_cap).place)) } {
                                                 emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
                                             }
                                         }
@@ -1727,6 +1742,48 @@ fn cap_fast_visit_stmt(
     }
 }
 
+// T514d (SPEC-11 AXS-CAP-010): the root argument local of a call to a view-returning function, as annotated by
+// `compiler.own.init.own_mark_returned_view_calls` (destination and root argument carry the root's view kind),
+// or CAP_SLOT_NONE.
+fn cap_call_root_local(t: view<MirTerminator>) -> u32 {
+    if t.kind != MIR_TERM_CALL || t.destination.view_kind == MIR_VIEW_UNKNOWN || t.destination.proj_count != 0 {
+        return CAP_SLOT_NONE;
+    }
+    let mut a: usize = 0;
+    while a < t.arg_count {
+        let op = unsafe { mir_op_at(t.args, a) };
+        let ok = unsafe { (*op).kind };
+        if (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) && (unsafe { (*op).place.proj_count }) == 0 &&
+           (unsafe { (*op).place.view_kind }) != MIR_VIEW_UNKNOWN {
+            return unsafe { (*op).place.local.v };
+        }
+        a = a + 1;
+    }
+    CAP_SLOT_NONE
+}
+
+fn cap_place_has_deref(p: view<MirPlace>) -> bool {
+    let mut i: usize = 0;
+    while i < p.proj_count {
+        let pr = unsafe { mir_proj_at(p.projs, i) };
+        if (unsafe { (*pr).kind }) == MIR_PROJ_DEREF {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// A capability stored into a lower-numbered local than its owner outlives the owner (`AX_CAP_OUTLIVES_OWNER`),
+// except a reborrow through a dereference stored into the return place `_0`: the borrowed data belongs to the
+// caller, and `compiler.own.init.own_returned_view_check` checks that it derives from the root parameter (T514d, AXS-CAP-010).
+fn cap_store_outlives(dest_v: u32, owner: view<MirPlace>) -> bool {
+    if dest_v >= owner.local.v {
+        return false;
+    }
+    !(dest_v == 0u32 && cap_place_has_deref(owner))
+}
+
 fn cap_fast_visit_bb(
     bits: *mut u64,
     caps: *mut MirCap,
@@ -1765,6 +1822,19 @@ fn cap_fast_visit_bb(
             start: bb.terminator.location.start,
             end: bb.terminator.location.end,
         };
+        // T514d (AXS-CAP-010): the result of a view-returning call is a reborrow of its root argument; take the
+        // root's capability before the argument moves clear it. A root that is itself a reborrow through a returned
+        // view (`a.inner().first()`) carries the capability of that view's owner.
+        let mut root_cap = MirCap { place: mir_place_local(MirLocalId { v: 0u32 }), view_kind: MIR_VIEW_UNKNOWN };
+        let root_l = cap_call_root_local(view(bb.terminator));
+        if root_l != CAP_SLOT_NONE && (root_l as usize) < local_count {
+            let rs = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, root_l as usize) };
+            if rs != CAP_SLOT_NONE && cap_bit_test(bits as *const u64, rs as usize) {
+                let rc = unsafe { mir_cap_at(caps as *const MirCap, rs as usize) };
+                unsafe { mir_copy_cap(mut_view(root_cap), view(*rc)); }
+                cap_fast_resolve_reborrow_owner(bits as *const u64, caps as *const MirCap, view(*fctx), mut_view(root_cap));
+            }
+        }
         let mut a: usize = 0;
         while a < bb.terminator.arg_count {
             let op = unsafe { mir_op_at(bb.terminator.args, a) };
@@ -1784,6 +1854,52 @@ fn cap_fast_visit_bb(
             }
             a = a + 1;
         }
+        let dl = bb.terminator.destination.local.v as usize;
+        if bb.terminator.destination.proj_count == 0 && dl < local_count {
+            let ds = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, dl) };
+            if ds != CAP_SLOT_NONE {
+                if root_cap.view_kind != MIR_VIEW_UNKNOWN {
+                    root_cap.view_kind = (root_cap.view_kind & CAP_VK_KIND_MASK) | CAP_VK_RETURNED;
+                    let dst_cap = unsafe { mir_cap_at_mut(caps, ds as usize) };
+                    unsafe { mir_copy_cap(mut_view(*dst_cap), view(root_cap)); }
+                    cap_bit_set(bits, ds as usize);
+                    if report && cap_store_outlives(dl as u32, view(root_cap.place)) {
+                        emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                    }
+                } else {
+                    cap_bit_clear(bits, ds as usize);
+                }
+            }
+        }
+    }
+}
+
+// `cap` is the capability of a call's root argument. While its place is a reborrow through a dereference of a local
+// that itself holds an active capability (`_t = &(*_v)` with `_v` a returned view), the call result borrows from
+// `_v`'s owner: follow the chain (bounded) so the conflict and outlives checks see the real owner.
+fn cap_fast_resolve_reborrow_owner(bits: *const u64, caps: *const MirCap, fctx: view<FastCapCtx>, cap: mut_view<MirCap>) {
+    let mut steps: usize = 0;
+    while steps < 16 {
+        if cap.place.proj_count == 0 || (cap.place.projs as usize) == 0 {
+            return;
+        }
+        let pr0 = unsafe { mir_proj_at(cap.place.projs, 0) };
+        if (unsafe { (*pr0).kind }) != MIR_PROJ_DEREF {
+            return;
+        }
+        let l = cap.place.local.v as usize;
+        if l >= fctx.local_count {
+            return;
+        }
+        let s = unsafe { *cap_u32_at(fctx.local_to_slot as *const u32, l) };
+        if s == CAP_SLOT_NONE || !cap_bit_test(bits, s as usize) {
+            return;
+        }
+        let inner = unsafe { mir_cap_at(caps, s as usize) };
+        let vk = cap.view_kind;
+        unsafe { mir_copy_cap(mut_view(*cap), view(*inner)); }
+        cap.view_kind = vk;
+        steps = steps + 1;
     }
 }
 
@@ -1882,6 +1998,9 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
             }
             si = si + 1;
         }
+        if (unsafe { (*bb_p).has_terminator }) && (unsafe { cap_call_root_local(view((*bb_p).terminator)) }) != CAP_SLOT_NONE {
+            edge_cap = edge_cap + 1;
+        }
         bi = bi + 1;
     }
     if ref_count == 0 {
@@ -1964,6 +2083,18 @@ pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
                 }
             }
             si = si + 1;
+        }
+        if unsafe { (*bb_p).has_terminator } {
+            let src = (unsafe { cap_call_root_local(view((*bb_p).terminator)) }) as usize;
+            let dst = (unsafe { (*bb_p).terminator.destination.local.v }) as usize;
+            if src < local_count && dst < local_count && src != dst && e_len < e_alloc {
+                unsafe {
+                    *cap_u32_at_mut(edge_to, e_len) = dst as u32;
+                    *cap_u32_at_mut(edge_next, e_len) = *cap_u32_at(edge_head as *const u32, src);
+                    *cap_u32_at_mut(edge_head, src) = e_len as u32;
+                }
+                e_len = e_len + 1;
+            }
         }
         bi = bi + 1;
     }

@@ -13,6 +13,7 @@ use compiler.kernel.interner.StrView
 use compiler.source.span.Span
 use compiler.diag.code.AX_INIT_USE_UNINIT
 use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
+use compiler.diag.code.AX_CAP_DMA_ACTIVE_CONFLICT
 use compiler.diag.code.DiagCode
 use compiler.diag.code.DiagSeverity
 use compiler.diag.emitter.DiagDataEntry
@@ -118,6 +119,13 @@ use compiler.own.move.path_child
 use compiler.own.move.path_node_at
 use compiler.own.move.ptr_copy_nonoverlapping
 use compiler.own.move.update_parent
+use compiler.diag.code.AX_CAP_OUTLIVES_OWNER
+use compiler.kernel.id.StrId
+use compiler.kernel.interner.interner_get
+use compiler.mir.mir.MIR_VIEW_UNKNOWN
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_VIEW
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -135,6 +143,14 @@ const OWN_MSG_UNINIT: [35]u8 = [
     117u8, 115u8, 101u8, 32u8, 111u8, 102u8, 32u8, 112u8, 111u8, 115u8, 115u8, 105u8, 98u8, 108u8, 121u8, 32u8,
     117u8, 110u8, 105u8, 110u8, 105u8, 116u8, 105u8, 97u8, 108u8, 105u8, 122u8, 101u8, 100u8, 32u8, 118u8, 97u8,
     108u8, 117u8, 101u8
+];
+
+// "CPU access to a DmaBuffer while a DmaTransfer owns the buffer" (61 bytes)
+const OWN_MSG_DMA_ACTIVE: [61]u8 = [
+    67u8, 80u8, 85u8, 32u8, 97u8, 99u8, 99u8, 101u8, 115u8, 115u8, 32u8, 116u8, 111u8, 32u8, 97u8, 32u8,
+    68u8, 109u8, 97u8, 66u8, 117u8, 102u8, 102u8, 101u8, 114u8, 32u8, 119u8, 104u8, 105u8, 108u8, 101u8, 32u8,
+    97u8, 32u8, 68u8, 109u8, 97u8, 84u8, 114u8, 97u8, 110u8, 115u8, 102u8, 101u8, 114u8, 32u8, 111u8, 119u8,
+    110u8, 115u8, 32u8, 116u8, 104u8, 101u8, 32u8, 98u8, 117u8, 102u8, 102u8, 101u8, 114u8
 ];
 
 // "moved here" (10 bytes)
@@ -179,14 +195,25 @@ fn truncate_at_deref(place: view<MirPlace>, out: mut_view<MirPlace>) -> bool {
 }
 
 fn emit_own_diag(sink: mut_view<DiagSink>, is_uninit: bool, loc: Span, has_move_lbl: bool, move_loc: Span) {
+    emit_own_diag_dma(sink, is_uninit, false, loc, has_move_lbl, move_loc);
+}
+
+// `is_dma`: the use after move is a CPU access to a `DmaBuffer<T>` consumed by an active `DmaTransfer<T>`
+// (T514d, ADR-0058 D5): `AX_CAP_DMA_ACTIVE_CONFLICT` instead of `AX_MOVE_USE_AFTER_MOVE`.
+fn emit_own_diag_dma(sink: mut_view<DiagSink>, is_uninit: bool, is_dma: bool, loc: Span, has_move_lbl: bool, move_loc: Span) {
     if sink.errors > 0 {
         return;
     }
-    let code_v = if is_uninit { AX_INIT_USE_UNINIT } else { AX_MOVE_USE_AFTER_MOVE };
-    let msg_len: usize = if is_uninit { 35 } else { 18 };
+    let code_v = if is_uninit { AX_INIT_USE_UNINIT } else if is_dma { AX_CAP_DMA_ACTIVE_CONFLICT } else { AX_MOVE_USE_AFTER_MOVE };
+    let msg_len: usize = if is_uninit { 35 } else if is_dma { 61 } else { 18 };
     let buf = arena_alloc_raw(mut_view(sink.arena), msg_len + 1, 1);
     let mut i: usize = 0;
-    if is_uninit {
+    if is_dma {
+        while (i < 61) {
+            unsafe { *(buf + i) = OWN_MSG_DMA_ACTIVE[i]; }
+            i = i + 1;
+        }
+    } else if is_uninit {
         while (i < 35) {
             unsafe { *(buf + i) = OWN_MSG_UNINIT[i]; }
             i = i + 1;
@@ -379,8 +406,10 @@ pub fn own_check_use(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) 
         let is_uninit = (st == OWN_UNINIT) || (st == OWN_PARTIAL && m_fv == 0u32);
         let has_lbl = (st == OWN_MOVED || (st == OWN_PARTIAL && m_fv != 0u32)) && !is_uninit;
         let mloc = Span { file: FileId { v: m_fv }, start: m_st, end: m_en };
+        let is_dma = st == OWN_MOVED && !is_uninit &&
+            own_dma_active_conflict(v.body, v.thir, v.str_in, base.local.v, Span { file: FileId { v: m_fv }, start: m_st, end: m_en });
         unsafe {
-            emit_own_diag(mut_view(*v.sink), is_uninit, loc, has_lbl, mloc);
+            emit_own_diag_dma(mut_view(*v.sink), is_uninit, is_dma, loc, has_lbl, mloc);
         }
     }
 }
@@ -1242,6 +1271,8 @@ pub fn own_check_init_only(
     if body.bb_count == 0 || sink.errors > 0 {
         return;
     }
+    // T514d (SPEC-11 AXS-CAP-010): every view written into the return place derives from the root parameter.
+    own_returned_view_check(view(*body), thir, own_body_returned_view_root(view(*body), thir), mut_view(*sink));
 
     let ctx = unsafe { heap_alloc(size_of<PathCtx>(), align_of<PathCtx>()) } as *mut PathCtx;
     unsafe {
@@ -1466,4 +1497,604 @@ pub fn own_check(
 ) {
     own_cap_check(view(*body), mut_view(*sink));
     own_check_init_only(it, body, thir, sink, str_in);
+}
+
+// ============================================================================================
+// T514d (SPEC-11 AXS-CAP-010, ADR-0058 D1): returned views with single-root elision.
+//
+// A function may return a type containing `view<T>` / `mut_view<T>` iff it has a root parameter: the receiver
+// `self: view<Self>` / `self: mut_view<Self>`, otherwise the only parameter whose type contains a view. This section
+// holds the typed pieces of the rule that need no HIR names (the definition-site signature check is in
+// `compiler.own_mir_verify.session`):
+// - `own_type_has_view`: does a type contain a view (any, or only `mut_view`);
+// - `own_fn_returned_view_root`: the root parameter of a callee, read from its fn type only (so it holds across
+//   modules and libraries; the definition site already rejected signatures without a valid root);
+// - `own_mark_returned_view_calls`: annotates every call whose callee returns a view: the destination place and the
+//   root argument operand get the root's view kind (`MirPlace.view_kind`), so the untyped capability checker
+//   (`compiler.own.cap`) can treat the call result as a reborrow of the root argument;
+// - `own_returned_view_check`: the callee rule: every view stored into the return place derives from the root;
+//   a view of a local, of a by-value parameter or of another view parameter is `AX_CAP_OUTLIVES_OWNER`.
+
+// Provenance bits of a local in the callee rule.
+const RV_ROOT: u8 = 1u8;
+const RV_FOREIGN: u8 = 2u8;
+const RV_LOCAL: u8 = 4u8;
+const RV_BAD: u8 = 6u8;
+
+// "returned view is not derived from the root parameter" (52 bytes)
+const RV_MSG_NOT_ROOT: [52]u8 = [
+    114u8, 101u8, 116u8, 117u8, 114u8, 110u8, 101u8, 100u8, 32u8, 118u8, 105u8, 101u8, 119u8, 32u8, 105u8, 115u8,
+    32u8, 110u8, 111u8, 116u8, 32u8, 100u8, 101u8, 114u8, 105u8, 118u8, 101u8, 100u8, 32u8, 102u8, 114u8, 111u8,
+    109u8, 32u8, 116u8, 104u8, 101u8, 32u8, 114u8, 111u8, 111u8, 116u8, 32u8, 112u8, 97u8, 114u8, 97u8, 109u8,
+    101u8, 116u8, 101u8, 114u8
+];
+
+fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: usize) -> bool {
+    if id_v == 0u32 || depth > 32 {
+        return false;
+    }
+    let ty = type_get(view(thir.interner), TypeId { v: id_v });
+    if (ty as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*ty).kind };
+    if k == TY_MUT_VIEW {
+        return true;
+    }
+    if k == TY_VIEW {
+        if !mut_only {
+            return true;
+        }
+        return rv_type_has_view_depth(thir, unsafe { (*ty).pointee.v }, mut_only, depth + 1);
+    }
+    if k == TY_ARRAY {
+        return rv_type_has_view_depth(thir, unsafe { (*ty).elem.v }, mut_only, depth + 1);
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fcnt = unsafe { (*ty).field_count };
+        let flds = unsafe { (*ty).fields };
+        let mut i: usize = 0;
+        while i < fcnt {
+            let f_ptr = ((flds as usize) + mul_usize(i, size_of<TypeId>())) as *const TypeId;
+            let fid_v = unsafe { (*f_ptr).v };
+            if fid_v != id_v && rv_type_has_view_depth(thir, fid_v, mut_only, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if k == TY_ENUM {
+        let vcnt = unsafe { (*ty).variant_count };
+        let vflds = unsafe { (*ty).variant_fields };
+        let vfcnts = unsafe { (*ty).variant_field_counts };
+        let mut i: usize = 0;
+        while i < vcnt {
+            let fc_ptr = ((vfcnts as usize) + mul_usize(i, size_of<usize>())) as *const usize;
+            let fc = unsafe { *fc_ptr };
+            let vf_ptr = ((vflds as usize) + mul_usize(i, size_of<*mut TypeId>())) as *const *mut TypeId;
+            let vf = unsafe { *vf_ptr };
+            let mut j: usize = 0;
+            while j < fc {
+                let f_ptr = ((vf as usize) + mul_usize(j, size_of<TypeId>())) as *const TypeId;
+                let fid_v = unsafe { (*f_ptr).v };
+                if fid_v != id_v && rv_type_has_view_depth(thir, fid_v, mut_only, depth + 1) {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+// True when the type `id_v` contains a `view` / `mut_view` (`mut_only`: a `mut_view`) directly or inside an array,
+// tuple, struct or enum payload.
+pub fn own_type_has_view(thir: view<Thir>, id_v: u32, mut_only: bool) -> bool {
+    rv_type_has_view_depth(thir, id_v, mut_only, 0)
+}
+
+// True when `id_v` is directly `view<T>` / `mut_view<T>`.
+pub fn own_type_is_direct_view(thir: view<Thir>, id_v: u32) -> bool {
+    if id_v == 0u32 {
+        return false;
+    }
+    let ty = type_get(view(thir.interner), TypeId { v: id_v });
+    if (ty as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*ty).kind };
+    k == TY_VIEW || k == TY_MUT_VIEW
+}
+
+// The root parameter of a function type that returns a view (AXS-CAP-010): 0 when the type does not return a view
+// or has no root, else the root parameter index + 1. With several view parameters the root is the receiver, which
+// is the first parameter (the definition site checked that it is `self: view<Self>` / `self: mut_view<Self>`).
+pub fn own_fn_returned_view_root(thir: view<Thir>, fn_ty_v: u32) -> usize {
+    if fn_ty_v == 0u32 {
+        return 0;
+    }
+    let ft = type_get(view(thir.interner), TypeId { v: fn_ty_v });
+    if (ft as usize) == 0 || (unsafe { (*ft).kind }) != TY_FN {
+        return 0;
+    }
+    let ret_v = unsafe { (*ft).ret_type.v };
+    if !own_type_has_view(thir, ret_v, false) {
+        return 0;
+    }
+    let pc = unsafe { (*ft).param_count };
+    let pts = unsafe { (*ft).param_types };
+    if pc == 0 || (pts as usize) == 0 {
+        return 0;
+    }
+    let mut found: usize = 0;
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < pc {
+        let pv = unsafe { (*typeid_at(pts, i)).v };
+        if own_type_has_view(thir, pv, false) {
+            if count == 0 {
+                found = i + 1;
+            }
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    if count == 1 {
+        return found;
+    }
+    if count > 1 && own_type_is_direct_view(thir, unsafe { (*typeid_at(pts, 0)).v }) {
+        return 1;
+    }
+    0
+}
+
+// The root of the function a body was built from, read from its local types (return place `_0`, parameters
+// `_1..=_arg_count`), with the rule of `own_fn_returned_view_root`: root parameter index + 1, or 0.
+pub fn own_body_returned_view_root(body: view<MirBody>, thir: view<Thir>) -> usize {
+    if body.local_count == 0 || body.arg_count == 0 || body.arg_count >= body.local_count {
+        return 0;
+    }
+    let ret_v = unsafe { (*mir_local_at(body.locals, 0)).ty.v };
+    if !own_type_has_view(thir, ret_v, false) {
+        return 0;
+    }
+    let mut found: usize = 0;
+    let mut count: usize = 0;
+    let mut i: usize = 1;
+    while i <= body.arg_count {
+        let pv = unsafe { (*mir_local_at(body.locals, i)).ty.v };
+        if own_type_has_view(thir, pv, false) {
+            if count == 0 {
+                found = i;
+            }
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    if count == 1 {
+        return found;
+    }
+    if count > 1 && own_type_is_direct_view(thir, unsafe { (*mir_local_at(body.locals, 1)).ty.v }) {
+        return 1;
+    }
+    0
+}
+
+fn rv_operand_fn_type(body: view<MirBody>, op: view<MirOperand>) -> u32 {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        if op.place.proj_count != 0 {
+            return 0u32;
+        }
+        let lv = op.place.local.v as usize;
+        if lv >= body.local_count {
+            return 0u32;
+        }
+        return unsafe { (*mir_local_at(body.locals, lv)).ty.v };
+    }
+    op.constant.ty.v
+}
+
+// Annotates every call whose callee returns a view (AXS-CAP-010 caller side, consumed by `compiler.own.cap`): the
+// destination place and the root argument operand carry the root's view kind. Idempotent.
+pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            let fn_ty_v = unsafe { rv_operand_fn_type(view(*body), view((*bb).terminator.func)) };
+            let root = own_fn_returned_view_root(thir, fn_ty_v);
+            let ac = unsafe { (*bb).terminator.arg_count };
+            if root > 0 && root <= ac && (unsafe { (*bb).terminator.destination.proj_count }) == 0 {
+                let aop = unsafe { mir_op_at((*bb).terminator.args, root - 1) };
+                let ak = unsafe { (*aop).kind };
+                if (ak == MIR_OP_COPY || ak == MIR_OP_MOVE) && (unsafe { (*aop).place.proj_count }) == 0 {
+                    let ft = type_get(view(thir.interner), TypeId { v: fn_ty_v });
+                    let root_ty_v = unsafe { (*typeid_at((*ft).param_types, root - 1)).v };
+                    let vk = if own_type_has_view(thir, root_ty_v, true) { MIR_VIEW_MUT } else { MIR_VIEW_READ };
+                    unsafe {
+                        (*aop).place.view_kind = vk;
+                        (*bb).terminator.destination.view_kind = vk;
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+}
+
+fn rv_emit(sink: mut_view<DiagSink>, loc: Span) {
+    let buf = arena_alloc_raw(mut_view(sink.arena), 53, 1);
+    let mut i: usize = 0;
+    while i < 52 {
+        unsafe { *(buf + i) = RV_MSG_NOT_ROOT[i]; }
+        i = i + 1;
+    }
+    unsafe { *(buf + 52) = 0u8; }
+    let d = Diagnostic {
+        code: DiagCode { v: AX_CAP_OUTLIVES_OWNER },
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: buf as *const u8, len: 52 },
+        primary: Span { file: FileId { v: loc.file.v }, start: loc.start, end: loc.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(sink, view(d));
+}
+
+fn rv_get(prov: *mut u8, lc: usize, l: u32) -> u8 {
+    let lu = l as usize;
+    if lu >= lc {
+        return 0u8;
+    }
+    unsafe { *(prov + lu) }
+}
+
+fn rv_place_has_deref(p: view<MirPlace>) -> bool {
+    let mut i: usize = 0;
+    while i < p.proj_count {
+        let pr = unsafe { mir_proj_at(p.projs, i) };
+        if (unsafe { (*pr).kind }) == MIR_PROJ_DEREF {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn rv_operand_prov(prov: *mut u8, lc: usize, op: view<MirOperand>) -> u8 {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        return rv_get(prov, lc, op.place.local.v);
+    }
+    0u8
+}
+
+// Provenance of a `view(place)` / `mut_view(place)`: a reborrow through a deref keeps the provenance of the local
+// it dereferences (a raw pointer has none: building a view from `*p` is the unsafe author's obligation,
+// AXS-CAP-008); a view of a place owned by this frame is local (statics and constants are not).
+fn rv_ref_prov(body: view<MirBody>, prov: *mut u8, lc: usize, p: view<MirPlace>) -> u8 {
+    if rv_place_has_deref(p) {
+        return rv_get(prov, lc, p.local.v);
+    }
+    let lv = p.local.v as usize;
+    if lv < body.local_count {
+        let lk = unsafe { (*mir_local_at(body.locals, lv)).kind };
+        if lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS || lk == MIR_LOCAL_CONST {
+            return 0u8;
+        }
+    }
+    RV_LOCAL
+}
+
+fn rv_stmt_prov(body: view<MirBody>, prov: *mut u8, lc: usize, rk: u8, st_rv_place: view<MirPlace>, use_op: view<MirOperand>, ops: *mut MirOperand, opc: usize) -> u8 {
+    if rk == MIR_RVALUE_REF {
+        return rv_ref_prov(body, prov, lc, st_rv_place);
+    }
+    if rk == MIR_RVALUE_USE {
+        return rv_operand_prov(prov, lc, use_op);
+    }
+    if rk == MIR_RVALUE_AGGREGATE {
+        let mut acc: u8 = 0u8;
+        let mut i: usize = 0;
+        while i < opc {
+            let op = unsafe { mir_op_at(ops, i) };
+            acc = acc | (unsafe { rv_operand_prov(prov, lc, view(*op)) });
+            i = i + 1;
+        }
+        return acc;
+    }
+    0u8
+}
+
+// The callee rule of AXS-CAP-010. `root` is the root parameter index + 1 (0: the signature has no root, already
+// reported at the definition). Flow-insensitive union of provenance bits, then every write into the return place
+// whose source carries a non-root provenance is reported once (`AX_CAP_OUTLIVES_OWNER`).
+pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, root: usize, sink: mut_view<DiagSink>) {
+    let lc = body.local_count;
+    if lc == 0 || body.bb_count == 0 || sink.errors > 0 {
+        return;
+    }
+    let ret_v = unsafe { (*mir_local_at(body.locals, 0)).ty.v };
+    if !own_type_has_view(thir, ret_v, false) {
+        return;
+    }
+    let prov = unsafe { heap_alloc(lc, 1) };
+    let mut li: usize = 0;
+    while li < lc {
+        let mut pv: u8 = 0u8;
+        if li >= 1 && li <= body.arg_count {
+            if li == root {
+                pv = RV_ROOT;
+            } else {
+                let lty = unsafe { (*mir_local_at(body.locals, li)).ty.v };
+                if own_type_has_view(thir, lty, false) {
+                    pv = RV_FOREIGN;
+                }
+            }
+        }
+        unsafe { *(prov + li) = pv; }
+        li = li + 1;
+    }
+
+    let mut changed = true;
+    let mut rounds: usize = 0;
+    while changed && rounds < 64 {
+        changed = false;
+        rounds = rounds + 1;
+        let mut b: usize = 0;
+        while b < body.bb_count {
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let sc = unsafe { (*bb).stmt_count };
+            let mut s: usize = 0;
+            while s < sc {
+                let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+                if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                    let dl = (unsafe { (*st).place.local.v }) as usize;
+                    if dl < lc {
+                        let rk = unsafe { (*st).rvalue.kind };
+                        let np = unsafe {
+                            rv_stmt_prov(body, prov, lc, rk, view((*st).rvalue.place), view((*st).rvalue.use_op), (*st).rvalue.operands, (*st).rvalue.operand_count)
+                        };
+                        let old = unsafe { *(prov + dl) };
+                        if (old | np) != old {
+                            unsafe { *(prov + dl) = old | np; }
+                            changed = true;
+                        }
+                    }
+                }
+                s = s + 1;
+            }
+            if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+                let dl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+                if dl < lc {
+                    let fn_ty_v = unsafe { rv_operand_fn_type(body, view((*bb).terminator.func)) };
+                    let croot = own_fn_returned_view_root(thir, fn_ty_v);
+                    let ac = unsafe { (*bb).terminator.arg_count };
+                    if croot > 0 && croot <= ac {
+                        let aop = unsafe { mir_op_at((*bb).terminator.args, croot - 1) };
+                        let np = unsafe { rv_operand_prov(prov, lc, view(*aop)) };
+                        let old = unsafe { *(prov + dl) };
+                        if (old | np) != old {
+                            unsafe { *(prov + dl) = old | np; }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            b = b + 1;
+        }
+    }
+
+    if (rv_get(prov, lc, 0u32) & RV_BAD) != 0u8 {
+        // Report at the first write into the return place that carries a non-root provenance.
+        let mut done = false;
+        let mut b: usize = 0;
+        while b < body.bb_count && !done {
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let sc = unsafe { (*bb).stmt_count };
+            let mut s: usize = 0;
+            while s < sc && !done {
+                let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+                if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).place.local.v }) == 0u32 {
+                    let rk = unsafe { (*st).rvalue.kind };
+                    let np = unsafe {
+                        rv_stmt_prov(body, prov, lc, rk, view((*st).rvalue.place), view((*st).rvalue.use_op), (*st).rvalue.operands, (*st).rvalue.operand_count)
+                    };
+                    if (np & RV_BAD) != 0u8 {
+                        let loc = unsafe { Span { file: FileId { v: (*st).location.file.v }, start: (*st).location.start, end: (*st).location.end } };
+                        rv_emit(mut_view(*sink), loc);
+                        done = true;
+                    }
+                }
+                s = s + 1;
+            }
+            if !done && (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+               (unsafe { (*bb).terminator.destination.local.v }) == 0u32 {
+                let fn_ty_v = unsafe { rv_operand_fn_type(body, view((*bb).terminator.func)) };
+                let croot = own_fn_returned_view_root(thir, fn_ty_v);
+                let ac = unsafe { (*bb).terminator.arg_count };
+                if croot > 0 && croot <= ac {
+                    let aop = unsafe { mir_op_at((*bb).terminator.args, croot - 1) };
+                    let np = unsafe { rv_operand_prov(prov, lc, view(*aop)) };
+                    if (np & RV_BAD) != 0u8 {
+                        let loc = unsafe {
+                            Span {
+                                file: FileId { v: (*bb).terminator.location.file.v },
+                                start: (*bb).terminator.location.start,
+                                end: (*bb).terminator.location.end,
+                            }
+                        };
+                        rv_emit(mut_view(*sink), loc);
+                        done = true;
+                    }
+                }
+            }
+            b = b + 1;
+        }
+    }
+    unsafe { heap_free(prov, lc, 1); }
+}
+
+// ============================================================================================
+// T514d (ADR-0058 D5, SPEC-52 AXS-FRE-005 / AXS-FRE-050): `AX_CAP_DMA_ACTIVE_CONFLICT`.
+// The DMA exclusion is structural: `DmaBuffer<T>.start_transfer` consumes the buffer into a `DmaTransfer<T>`, so a CPU
+// access through the old binding is a use after move. The move checker reports it with the DMA code instead of
+// `AX_MOVE_USE_AFTER_MOVE` when the moved-from local has type `std.core.dma.DmaBuffer<T>` and the move that consumed
+// it wrote a `std.core.dma.DmaTransfer<T>` (a call or aggregate whose span covers the move and whose destination
+// has that type). Both types are matched by canonical path (module `std.core.dma` + name), as T512 matches
+// `PanicInfo`.
+
+const DMA_SEG_STD: [3]u8 = [115u8, 116u8, 100u8];
+const DMA_SEG_CORE: [4]u8 = [99u8, 111u8, 114u8, 101u8];
+const DMA_SEG_DMA: [3]u8 = [100u8, 109u8, 97u8];
+// "DmaBuffer"
+const DMA_NAME_BUFFER: [9]u8 = [68u8, 109u8, 97u8, 66u8, 117u8, 102u8, 102u8, 101u8, 114u8];
+// "DmaTransfer"
+const DMA_NAME_TRANSFER: [11]u8 = [68u8, 109u8, 97u8, 84u8, 114u8, 97u8, 110u8, 115u8, 102u8, 101u8, 114u8];
+
+const DMA_LIT_STD: u8 = 0u8;
+const DMA_LIT_CORE: u8 = 1u8;
+const DMA_LIT_DMA: u8 = 2u8;
+const DMA_LIT_BUFFER: u8 = 3u8;
+const DMA_LIT_TRANSFER: u8 = 4u8;
+
+fn dma_lit_len(which: u8) -> usize {
+    if which == DMA_LIT_STD || which == DMA_LIT_DMA {
+        return 3;
+    }
+    if which == DMA_LIT_CORE {
+        return 4;
+    }
+    if which == DMA_LIT_BUFFER {
+        return 9;
+    }
+    11
+}
+
+fn dma_lit_byte(which: u8, i: usize) -> u8 {
+    if which == DMA_LIT_STD {
+        return DMA_SEG_STD[i];
+    }
+    if which == DMA_LIT_CORE {
+        return DMA_SEG_CORE[i];
+    }
+    if which == DMA_LIT_DMA {
+        return DMA_SEG_DMA[i];
+    }
+    if which == DMA_LIT_BUFFER {
+        return DMA_NAME_BUFFER[i];
+    }
+    DMA_NAME_TRANSFER[i]
+}
+
+fn dma_sv_eq(sv: view<StrView>, which: u8) -> bool {
+    let n = dma_lit_len(which);
+    if sv.len != n || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *(sv.ptr + i) }) != dma_lit_byte(which, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn dma_seg_eq(str_in: view<StrInterner>, segs: *mut StrId, i: usize, which: u8) -> bool {
+    let sp = ((segs as usize) + mul_usize(i, size_of<StrId>())) as *const StrId;
+    let sv = interner_get(str_in, StrId { v: unsafe { (*sp).v } });
+    dma_sv_eq(view(sv), which)
+}
+
+// True when `tid` is the struct `std.core.dma.<name>` (any type arguments).
+fn dma_type_is(thir: view<Thir>, str_in: view<StrInterner>, tid_v: u32, want_buffer: bool) -> bool {
+    if tid_v == 0u32 {
+        return false;
+    }
+    let t = type_get(view(thir.interner), TypeId { v: tid_v });
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_STRUCT {
+        return false;
+    }
+    let def: *const HirItem = unsafe { (*t).def };
+    if (def as usize) == 0 {
+        return false;
+    }
+    let nm = interner_get(str_in, StrId { v: unsafe { (*def).name.v } });
+    let name_ok = dma_sv_eq(view(nm), if want_buffer { DMA_LIT_BUFFER } else { DMA_LIT_TRANSFER });
+    if !name_ok {
+        return false;
+    }
+    let cnt = unsafe { (*def).module_path.count };
+    let segs = unsafe { (*def).module_path.segments };
+    if cnt != 3 || (segs as usize) == 0 {
+        return false;
+    }
+    dma_seg_eq(str_in, segs, 0, DMA_LIT_STD) && dma_seg_eq(str_in, segs, 1, DMA_LIT_CORE) &&
+        dma_seg_eq(str_in, segs, 2, DMA_LIT_DMA)
+}
+
+fn dma_covers(outer: view<Span>, inner: view<Span>) -> bool {
+    outer.file.v == inner.file.v && outer.file.v != 0u32 && outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn dma_local_ty(body: view<MirBody>, l: u32) -> u32 {
+    if (l as usize) >= body.local_count {
+        return 0u32;
+    }
+    unsafe { (*mir_local_at(body.locals, l as usize)).ty.v }
+}
+
+// ADR-0058 D5: the use after move of local `local_v` (moved at `move_loc`) is a CPU access to a `DmaBuffer<T>`
+// owned by an active `DmaTransfer<T>`.
+pub fn own_dma_active_conflict(
+    body: *const MirBody,
+    thir: *const Thir,
+    str_in: *const StrInterner,
+    local_v: u32,
+    move_loc: Span
+) -> bool {
+    if (body as usize) == 0 || (thir as usize) == 0 || (str_in as usize) == 0 || move_loc.file.v == 0u32 {
+        return false;
+    }
+    let b = unsafe { view(*body) };
+    let th = unsafe { view(*thir) };
+    let si = unsafe { view(*str_in) };
+    if !dma_type_is(th, si, dma_local_ty(b, local_v), true) {
+        return false;
+    }
+    let mut bi: usize = 0;
+    while bi < b.bb_count {
+        let bb = unsafe { mir_bb_at(b.bbs, bi) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE &&
+               (unsafe { (*st).place.proj_count }) == 0 &&
+               (unsafe { dma_covers(view((*st).location), view(move_loc)) }) &&
+               dma_type_is(th, si, dma_local_ty(b, unsafe { (*st).place.local.v }), false) {
+                return true;
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+           (unsafe { (*bb).terminator.destination.proj_count }) == 0 &&
+           (unsafe { dma_covers(view((*bb).terminator.location), view(move_loc)) }) &&
+           dma_type_is(th, si, dma_local_ty(b, unsafe { (*bb).terminator.destination.local.v }), false) {
+            return true;
+        }
+        bi = bi + 1;
+    }
+    false
 }

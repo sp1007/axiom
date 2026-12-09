@@ -10,8 +10,8 @@ depends: [T513, T514]
 priority: 20
 status: doing
 attempts: 1
-paths: [compiler/link/gc, compiler/link/linker.ax, tests/link/freestanding_reachability]
-locks: [compiler/driver/pipeline.ax]
+paths: [compiler/link/gc, compiler/driver/pipeline.ax, compiler/link/linker.ax, tests/link/freestanding_reachability]
+locks: []
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, tasks/0359, tasks/0455]
 covers: [REQ-OWNER-011, REQ-LNK-231]
 started: 2026-12-09 03:11:28

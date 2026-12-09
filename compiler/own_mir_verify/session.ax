@@ -37,6 +37,7 @@ use compiler.hir.hir.HIR_ITEM_TRAIT
 use compiler.hir.hir.HIR_TYPE_VIEW
 use compiler.hir.hir.HIR_TYPE_PATH
 use compiler.hir.hir.HirFieldDecl
+use compiler.hir.hir.HirParam
 use compiler.hir.hir.HirType
 use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirFile
@@ -54,6 +55,7 @@ use compiler.types.types.TY_COROUTINE
 use compiler.types.types.Thir
 use compiler.types.types.type_get
 use compiler.types.types.thir_get_item_type
+use compiler.types.types.typeid_at
 use compiler.traits.mono.MonoEngine
 use compiler.traits.mono.MonoInstance
 use compiler.mir.mir.MirBody
@@ -75,6 +77,9 @@ use compiler.mir.async_lower.mir_prebuilt_get
 use compiler.mir.async_lower.async_resolve_poll_calls_mono
 use compiler.own.move.own_type_is_copy
 use compiler.own.cap.own_cap_check
+use compiler.own.init.own_mark_returned_view_calls
+use compiler.own.init.own_type_has_view
+use compiler.own.init.own_type_is_direct_view
 use compiler.own.init.own_check
 use compiler.own.unsafe.unsafe_check
 use compiler.verify.verifier.verify_mir
@@ -245,25 +250,97 @@ fn type_contains_view(thir: view<Thir>, id_v: u32, target_v: u32) -> bool {
     false
 }
 
+// "self" (4 bytes)
+const SELF_NAME: [4]u8 = [115u8, 101u8, 108u8, 102u8];
+
+fn param_is_self(sess: view<CompilerSession>, p: *const HirParam) -> bool {
+    let sv = interner_get(view(sess.interner), StrId { v: unsafe { (*p).name.v } });
+    if sv.len != 4 || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 4 {
+        if (unsafe { *(sv.ptr + i) }) != SELF_NAME[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// T514d (SPEC-11 AXS-CAP-010, ADR-0058 D1): a return type containing `view` / `mut_view` needs a root parameter:
+// the receiver `self: view<Self>` / `self: mut_view<Self>`, else the only parameter whose type contains a view;
+// a returned `mut_view` needs a `mut_view` root. No root, several non-receiver roots, or `mut_view` from a `view`
+// root: `AX_TYPE_STORED_VIEW_ESCAPE` on the return type.
 fn check_fn_stored_view_escape(sess: mut_view<CompilerSession>, thir: view<Thir>, it: *const HirItem) {
     let rty_node = unsafe { (*it).ret_type };
     if (rty_node as usize) == 0 {
         return;
     }
+    if !fn_returned_view_signature_ok(view(*sess), thir, it) {
+        let sp = unsafe { (*rty_node).span };
+        if !sink_has_diag_at(view(sess.diag_sink), AX_TYPE_STORED_VIEW_ESCAPE, view(sp)) {
+            emit_stored_view_diag(mut_view(sess.diag_sink), AX_TYPE_STORED_VIEW_ESCAPE, view(sp));
+        }
+    }
+}
+
+// The same fn can be reached both as an impl/trait member and as a top-level item: report its return type once.
+fn sink_has_diag_at(sink: view<DiagSink>, code_v: u32, sp: view<Span>) -> bool {
+    let mut i: usize = 0;
+    while i < sink.len {
+        let d = ((sink.diags as usize) + i * size_of<Diagnostic>()) as *const Diagnostic;
+        if (unsafe { (*d).code.v }) == code_v && (unsafe { (*d).primary.file.v }) == sp.file.v &&
+           (unsafe { (*d).primary.start }) == sp.start && (unsafe { (*d).primary.end }) == sp.end {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn fn_returned_view_signature_ok(sess: view<CompilerSession>, thir: view<Thir>, it: *const HirItem) -> bool {
     let fn_ty_ptr = thir_get_item_type(thir, it);
     if (fn_ty_ptr as usize) == 0 {
-        return;
+        return true;
     }
     let fn_ty_v = unsafe { (*fn_ty_ptr).v };
     let fn_ty = type_get(view(thir.interner), (TypeId { v: fn_ty_v }));
-    if (fn_ty as usize) == 0 {
-        return;
+    if (fn_ty as usize) == 0 || (unsafe { (*fn_ty).kind }) != TY_FN {
+        return true;
     }
     let ret_ty_v = unsafe { (*fn_ty).ret_type.v };
-    if type_contains_view(thir, ret_ty_v, 0u32) {
-        let sp = unsafe { (*rty_node).span };
-        emit_stored_view_diag(mut_view(sess.diag_sink), AX_TYPE_STORED_VIEW_ESCAPE, view(sp));
+    if !type_contains_view(thir, ret_ty_v, 0u32) {
+        return true;
     }
+    let pc = unsafe { (*fn_ty).param_count };
+    let pts = unsafe { (*fn_ty).param_types };
+    let mut root_ty_v: u32 = 0u32;
+    let mut valid = false;
+    let first: *const HirParam = unsafe { (*it).params as *const HirParam };
+    if pc > 0 && (first as usize) != 0 && param_is_self(sess, first) &&
+       own_type_is_direct_view(thir, unsafe { (*typeid_at(pts, 0)).v }) {
+        root_ty_v = unsafe { (*typeid_at(pts, 0)).v };
+        valid = true;
+    } else {
+        let mut count: usize = 0;
+        let mut i: usize = 0;
+        while i < pc {
+            let pv = unsafe { (*typeid_at(pts, i)).v };
+            if own_type_has_view(thir, pv, false) {
+                if count == 0 {
+                    root_ty_v = pv;
+                }
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        valid = count == 1;
+    }
+    if valid && own_type_has_view(thir, ret_ty_v, true) && !own_type_has_view(thir, root_ty_v, true) {
+        valid = false;
+    }
+    valid
 }
 
 fn session_stored_view_check(
@@ -344,6 +421,8 @@ pub fn session_mark_body_copy_locals(
     body: mut_view<MirBody>,
     thir: view<Thir>
 ) {
+    // T514d (AXS-CAP-010): calls of view-returning functions carry their root argument for the capability checker.
+    own_mark_returned_view_calls(mut_view(*body), thir);
     let mut l: usize = 0;
     while l < body.local_count {
         let ldecl = unsafe { mir_local_at(body.locals, l) };
