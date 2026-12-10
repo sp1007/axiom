@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 121
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/opt/const_fold_run.ax, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/opt/harness_opt_pipeline.ax.in, tests/selfhost/opt/harness_opt_unit.ax.in, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/goldens]
 locks: []
 spec: [spec/ROADMAP.md, tasks/0361]
 covers: [REQ-TST-072]
+started: 2026-12-10 15:35:27
+finished: 2026-12-10 20:43:30
 ---
 # T473f — Native evidence for `opt/const_fold_run.ax`
 
@@ -56,3 +58,5 @@ while it keeps testing constant folding at `-O1` (T473d QA §Follow-ups 3).
 
 ## Log
 - 2026-12-10 created by architect (triage of T473d QA follow-ups)
+- 2026-12-10 15:35:27 started (attempt 1) 
+- 2026-12-10 20:43:30 accepted by QA -> done

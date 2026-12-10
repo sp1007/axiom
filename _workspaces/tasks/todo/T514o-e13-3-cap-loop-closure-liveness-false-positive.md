@@ -63,3 +63,6 @@ while i < 3u32 { let mut g = || { x = x + 10u32 }; g(); let r = view(x); acc = a
 
 ## Log
 - 2026-12-10 created by architect (triage of T514g QA Follow-up 6)
+
+## Note (2026-12-10, from T514m report)
+Also covers: in one function, a closure that reads an owner followed by a closure that writes the same owner is wrongly rejected with AX_CAP_CONFLICT_MUT (pre-existing; repro in `_workspaces/reports/T514m-report.md`).

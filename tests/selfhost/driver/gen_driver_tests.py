@@ -1555,7 +1555,7 @@ fn test_packages_and_mir_errors() -> i32 {
     diag_buf_free(mut_view(err_cm));
     if !okcm { return 16; }
 
-    // Full-std run --interp -O1 tests/opt/const_fold_run.ax
+    // Full-std run --interp -O1 tests/opt/const_fold_run.ax (`main` returns 42, which `run` forwards as the exit code)
     set_arg_blob(argv, 0, 0);
     set_arg_blob(argv, 1, 2);
     set_arg_blob(argv, 2, 22);
@@ -1564,7 +1564,7 @@ fn test_packages_and_mir_errors() -> i32 {
     let mut out_cf = diag_buf_new();
     let mut err_cf = diag_buf_new();
     let rccf = driver_run_args(ap, 5, mut_view(out_cf), mut_view(err_cf));
-    let okcf = rccf == AX_EXIT_OK && err_cf.len == 0;
+    let okcf = rccf == 42 && err_cf.len == 0;
     diag_buf_free(mut_view(out_cf));
     diag_buf_free(mut_view(err_cf));
     if !okcf { return 17; }
