@@ -16,6 +16,8 @@ use compiler.kernel.interner.interner_get
 use compiler.source.span.Span
 use compiler.source.manager.SourceDatabase
 use compiler.source.manager.source_db_span_text
+use compiler.source.manager.source_db_line_col
+use compiler.source.manager.source_db_path
 use compiler.lex.token.Token
 use compiler.lex.token.TOK_BYTE_STR
 use compiler.lex.token.TOK_CHAR
@@ -619,6 +621,10 @@ pub struct MirBuilder {
     pub or_choices: *mut MirOrChoiceEntry,
     pub or_choice_count: usize,
     pub or_choice_cap: usize,
+    // T514c (ADR-0058 D3): PanicInfo forwarding state (0 = not resolved yet, 1 = off, 2 = on) and the user
+    // `@panic_handler` item of a freestanding / kernel image.
+    pub pi_state: u8,
+    pub pi_handler: *mut HirItem,
 }
 
 unsafe fn mb_guard_place_at(base: *mut MirGuardPlaceEntry, idx: usize) -> *mut MirGuardPlaceEntry {
@@ -4644,6 +4650,303 @@ fn mb_append_proj_sub_slice(
     dst
 }
 
+// T514c (ADR-0058 D3, SPEC-52 AXS-FRE-011 item 3): `PanicInfo` forwarding to a user `@panic_handler`.
+//
+// In a freestanding / kernel image (`fixed_unhosted`) that defines a `@panic_handler`, every assert built here
+// (explicit `panic(msg)` / `unreachable()` / `assert(c)` and the compiler-inserted overflow, bounds, division and
+// char checks) becomes
+//
+//     switch cond { expected => ok, otherwise => fail }
+//     fail: info = PanicInfo { message, file, line, col }; v = view(info); call handler(v) -> unreachable
+//
+// with `file` the source path as given to the compiler (`\` rewritten to `/`) and `line` / `col` 1-based of the panic
+// expression (`col` in Unicode scalar values). The descriptor is an ordinary stack local (a non-constant message is
+// just an operand of the aggregate; constant fields are `.rdata` string literals), so every MIR pass, the verifiers and
+// both executors see ordinary MIR and no heap is used (REQ-RT-018). A `fn() -> never` handler is called without
+// arguments. Hosted images (and images without a handler) keep the `MIR_TERM_ASSERT` -> `axiom_panic(ptr, len)` path
+// unchanged; the T513 `axiom_panic` thunk still serves panics raised below MIR (SIMD LIR checks, drop/async glue).
+
+fn mb_pi_zero_op() -> MirOperand {
+    MirOperand {
+        kind: MIR_OP_COPY,
+        location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        place: mir_local_place(0u32),
+        constant: MirConst { ty: TypeId { v: 0u32 }, kind: MIR_CONST_INT, val: 0u64, str_bytes: 0 as *const u8, str_len: 0, sym: SymbolId { v: 0u32 } },
+    }
+}
+
+fn mb_pi_rvalue(kind: u8) -> MirRvalue {
+    MirRvalue {
+        kind: kind,
+        use_op: mb_pi_zero_op(),
+        repeat_count: 0u64,
+        repeat_count_op: 0 as *mut MirOperand,
+        borrow_kind: MIR_BORROW_SHARED,
+        place: mir_local_place(0u32),
+        cast_kind: MIR_CAST_INT_TO_INT,
+        target_ty: TypeId { v: 0u32 },
+        bin_op: MIR_BINOP_ADD,
+        lhs: mb_pi_zero_op(),
+        rhs: mb_pi_zero_op(),
+        un_op: MIR_UNOP_NOT,
+        variant_idx: 0u32,
+        operands: 0 as *mut MirOperand,
+        operand_count: 0,
+    }
+}
+
+fn mb_pi_const_str(str_ty_v: u32, ptr: *const u8, n: usize) -> MirOperand {
+    let mut op = mb_pi_zero_op();
+    mir_operand_zero(mut_view(op), MIR_OP_CONST);
+    op.constant.ty.v = str_ty_v;
+    op.constant.kind = MIR_CONST_STR;
+    op.constant.str_bytes = ptr;
+    op.constant.str_len = n;
+    op
+}
+
+fn mb_pi_const_u32(u32_ty_v: u32, val: u32) -> MirOperand {
+    let mut op = mb_pi_zero_op();
+    mir_operand_zero(mut_view(op), MIR_OP_CONST);
+    op.constant.ty.v = u32_ty_v;
+    op.constant.kind = MIR_CONST_INT;
+    op.constant.val = val as u64;
+    op
+}
+
+// True when `h` is a usable handler: `fn() -> never`, or `fn(view<S>) -> never` with a 40-byte `S` (`PanicInfo`,
+// validated by name in typeck, AX_TYPE_INVALID_PANIC_HANDLER).
+fn mb_pi_handler_ok(b: mut_view<MirBuilder>, h: *mut HirItem) -> bool {
+    let fn_ty_id = mb_item_ty(mut_view(*b), h);
+    let fn_ax = unsafe { type_get(view((*b.thir).interner), TypeId { v: fn_ty_id.v }) };
+    if (fn_ax as usize) == 0 {
+        return false;
+    }
+    let pc = unsafe { (*fn_ax).param_count };
+    if pc == 0 {
+        return true;
+    }
+    if pc != 1 {
+        return false;
+    }
+    let vt = unsafe { type_get(view((*b.thir).interner), TypeId { v: (*typeid_at((*fn_ax).param_types, 0)).v }) };
+    if (vt as usize) == 0 || (unsafe { (*vt).kind }) != TY_VIEW {
+        return false;
+    }
+    let lay = unsafe { type_layout(TypeId { v: (*vt).pointee.v }, view((*b.thir).interner)) };
+    lay.size == 40u32
+}
+
+// Whether panics of this body are forwarded to a user `@panic_handler` (resolved once per builder).
+fn mb_pi_enabled(b: mut_view<MirBuilder>) -> bool {
+    if b.pi_state == 0u8 {
+        b.pi_state = 1u8;
+        if (b.thir as usize) != 0 && (b.hir as usize) != 0 && (unsafe { (*b.thir).interner.fixed_unhosted }) {
+            let mut it: *mut HirItem = unsafe { (*b.hir).items };
+            while (it as usize) != 0 {
+                if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).is_panic_handler }) {
+                    if mb_pi_handler_ok(mut_view(*b), it) {
+                        b.pi_handler = it;
+                        b.pi_state = 2u8;
+                    }
+                    break;
+                }
+                it = unsafe { (*it).next };
+            }
+        }
+    }
+    b.pi_state == 2u8
+}
+
+// `fail` block body: builds the `PanicInfo` local, calls the handler and ends in an unreachable block.
+fn mb_pi_call_handler(b: mut_view<MirBuilder>, msg_op: view<MirOperand>, sp: view<Span>) {
+    let h = b.pi_handler;
+    let fn_ty_id = mb_item_ty(mut_view(*b), h);
+    let fn_ax = unsafe { type_get(view((*b.thir).interner), TypeId { v: fn_ty_id.v }) };
+    let callee_op = MirOperand {
+        kind: MIR_OP_CONST,
+        location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        place: mir_local_place(0u32),
+        constant: MirConst {
+            ty: TypeId { v: fn_ty_id.v },
+            kind: MIR_CONST_FN,
+            val: (unsafe { (*h).symbol.v }) as u64,
+            str_bytes: 0 as *const u8,
+            str_len: 0,
+            sym: SymbolId { v: unsafe { (*h).symbol.v } },
+        },
+    };
+    let mut args_arr = 0 as *mut MirOperand;
+    let mut nargs: usize = 0;
+    if (unsafe { (*fn_ax).param_count }) == 1 {
+        let view_ty_v = unsafe { (*typeid_at((*fn_ax).param_types, 0)).v };
+        let vt = unsafe { type_get(view((*b.thir).interner), TypeId { v: view_ty_v }) };
+        let info_ty_v = unsafe { (*vt).pointee.v };
+        let str_ty_v = unsafe { (*b.thir).interner.t_str.v };
+        let u32_ty_v = unsafe { (*b.thir).interner.t_u32.v };
+        let mut line: u32 = 0u32;
+        let mut col: u32 = 0u32;
+        let mut file_ptr = 0 as *const u8;
+        let mut file_len: usize = 0;
+        if (b.db as usize) != 0 && sp.file.v != 0u32 {
+            let lsp = Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end };
+            let lc = unsafe { source_db_line_col(view(*b.db), lsp) };
+            line = lc.line;
+            col = lc.col_chars;
+            let pth = unsafe { source_db_path(view(*b.db), FileId { v: sp.file.v }) };
+            if pth.len > 0 && (pth.ptr as usize) != 0 {
+                let buf = unsafe { arena_alloc_raw(mut_view(*b.arena), pth.len + 1, 1) };
+                let mut i: usize = 0;
+                while i < pth.len {
+                    let mut ch = unsafe { *(pth.ptr + i) };
+                    if ch == 92u8 {
+                        ch = 47u8;
+                    }
+                    unsafe {
+                        *(buf + i) = ch;
+                    }
+                    i = i + 1;
+                }
+                unsafe {
+                    *(buf + pth.len) = 0u8;
+                }
+                file_ptr = buf as *const u8;
+                file_len = pth.len;
+            }
+        }
+        let ops = unsafe {
+            arena_alloc_raw(mut_view(*b.arena), mir_mul_usize(4, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand
+        };
+        let f_op = mb_pi_const_str(str_ty_v, file_ptr, file_len);
+        let l_op = mb_pi_const_u32(u32_ty_v, line);
+        let c_op = mb_pi_const_u32(u32_ty_v, col);
+        let d0 = unsafe { mir_op_at(ops, 0) };
+        let d1 = unsafe { mir_op_at(ops, 1) };
+        let d2 = unsafe { mir_op_at(ops, 2) };
+        let d3 = unsafe { mir_op_at(ops, 3) };
+        unsafe {
+            mir_copy_operand(mut_view(*d0), msg_op);
+            mir_copy_operand(mut_view(*d1), view(f_op));
+            mir_copy_operand(mut_view(*d2), view(l_op));
+            mir_copy_operand(mut_view(*d3), view(c_op));
+        }
+        let info_pl = mb_intr_temp(mut_view(*b), info_ty_v, sp);
+        let mut agg = mb_pi_rvalue(MIR_RVALUE_AGGREGATE);
+        agg.operands = ops;
+        agg.operand_count = 4;
+        mb_emit_assign(mut_view(*b), view(info_pl), view(agg), sp);
+        let v_pl = mb_intr_temp(mut_view(*b), view_ty_v, sp);
+        let mut rf = mb_pi_rvalue(MIR_RVALUE_REF);
+        rf.borrow_kind = MIR_BORROW_SHARED;
+        mir_copy_place(mut_view(rf.place), view(info_pl));
+        mb_emit_assign(mut_view(*b), view(v_pl), view(rf), sp);
+        args_arr = unsafe {
+            arena_alloc_raw(mut_view(*b.arena), size_of<MirOperand>(), align_of<MirOperand>()) as *mut MirOperand
+        };
+        let a_op = mb_intr_copy_op(v_pl);
+        let da = unsafe { mir_op_at(args_arr, 0) };
+        unsafe {
+            mir_copy_operand(mut_view(*da), view(a_op));
+        }
+        mb_consume_op(mut_view(*b), view(a_op));
+        nargs = 1;
+    }
+    if b.is_diverged {
+        return;
+    }
+    // The destination is a temporary of the handler's return type (`never`), as for any call of a `-> never` function
+    // (the MIR verifier checks the destination type of every call).
+    let ret_pl = mb_intr_temp(mut_view(*b), unsafe { (*fn_ax).ret_type.v }, sp);
+    let ubb = mb_new_bb(mut_view(*b), false);
+    let ubb_ptr = unsafe { mir_bb_at((*b.body).bbs, ubb.v as usize) };
+    unsafe {
+        mir_term_zero(mut_view((*ubb_ptr).terminator), MIR_TERM_UNREACHABLE);
+        (*ubb_ptr).has_terminator = true;
+    }
+    let bb = unsafe { mir_bb_at((*b.body).bbs, b.curr_bb.v as usize) };
+    unsafe {
+        mir_term_zero(mut_view((*bb).terminator), MIR_TERM_CALL);
+        (*bb).terminator.span.file.v = sp.file.v;
+        (*bb).terminator.span.start = sp.start;
+        (*bb).terminator.span.end = sp.end;
+        mir_copy_operand(mut_view((*bb).terminator.func), view(callee_op));
+        (*bb).terminator.args = args_arr;
+        (*bb).terminator.arg_count = nargs;
+        mir_copy_place(mut_view((*bb).terminator.destination), view(ret_pl));
+        (*bb).terminator.has_destination = true;
+        (*bb).terminator.call_target.v = ubb.v;
+        (*bb).terminator.call_unwind.v = 0u32;
+        (*bb).has_terminator = true;
+    }
+    b.is_diverged = true;
+}
+
+// The forwarding form of `mb_emit_assert` (see above). `pi_text` overrides the fixed message of `msg_kind` (e.g.
+// `attempt to add with overflow`); `pi_msg_op`, when non-null, is the `Str` operand of an explicit `panic(msg)`.
+fn mb_pi_emit_checked(
+    b: mut_view<MirBuilder>,
+    cond: view<MirOperand>,
+    expected: bool,
+    msg_kind: u8,
+    pi_text: Str,
+    pi_msg_op: *const MirOperand,
+    sp: view<Span>
+) {
+    let next_bb = mb_new_bb(mut_view(*b), false);
+    let fail_bb = mb_new_bb(mut_view(*b), false);
+    let ok_val: u64 = if expected { 1u64 } else { 0u64 };
+    mb_emit_switch_single(mut_view(*b), cond, ok_val, MirBbId { v: next_bb.v }, MirBbId { v: fail_bb.v }, sp);
+    b.curr_bb.v = fail_bb.v;
+    b.is_diverged = false;
+    let mut msg_op = mb_pi_zero_op();
+    if (pi_msg_op as usize) != 0 {
+        unsafe {
+            mir_copy_operand(mut_view(msg_op), view(*pi_msg_op));
+        }
+    } else {
+        let str_ty_v = unsafe { (*b.thir).interner.t_str.v };
+        let tv = mb_pi_str_view(pi_text);
+        if tv.len > 0 {
+            msg_op = mb_pi_const_str(str_ty_v, tv.ptr, tv.len);
+        } else {
+            let mut msg_len: usize = 0;
+            let msg_ptr = unsafe { mb_alloc_msg_kind(mut_view(*b.arena), msg_kind, mut_view(msg_len)) };
+            msg_op = mb_pi_const_str(str_ty_v, msg_ptr, msg_len);
+        }
+    }
+    mb_pi_call_handler(mut_view(*b), view(msg_op), sp);
+    b.curr_bb.v = next_bb.v;
+    b.is_diverged = false;
+}
+
+fn mb_pi_str_view(s: Str) -> StrView {
+    StrView { ptr: unsafe { *(address_of(s) as *const *const u8) }, len: len(s) }
+}
+
+// PanicInfo message of an overflow check of `binop` (`MIR_BINOP_*`; `MIR_UNOP_NEG` sites pass `pi_neg = true`).
+fn mb_pi_ov_text(binop: u8, pi_neg: bool) -> Str {
+    if pi_neg {
+        return "attempt to negate with overflow";
+    }
+    if binop == MIR_BINOP_ADD {
+        "attempt to add with overflow"
+    } else if binop == MIR_BINOP_SUB {
+        "attempt to subtract with overflow"
+    } else if binop == MIR_BINOP_MUL {
+        "attempt to multiply with overflow"
+    } else if binop == MIR_BINOP_DIV {
+        "attempt to divide with overflow"
+    } else if binop == MIR_BINOP_REM {
+        "attempt to calculate the remainder with overflow"
+    } else if binop == MIR_BINOP_SHL {
+        "attempt to shift left with overflow"
+    } else if binop == MIR_BINOP_SHR {
+        "attempt to shift right with overflow"
+    } else {
+        ""
+    }
+}
+
 fn mb_emit_assert(
     b: mut_view<MirBuilder>,
     cond: view<MirOperand>,
@@ -4651,7 +4954,23 @@ fn mb_emit_assert(
     msg_kind: u8,
     sp: view<Span>
 ) {
+    mb_emit_assert_pi(mut_view(*b), cond, expected, msg_kind, "", 0 as *const MirOperand, sp);
+}
+
+fn mb_emit_assert_pi(
+    b: mut_view<MirBuilder>,
+    cond: view<MirOperand>,
+    expected: bool,
+    msg_kind: u8,
+    pi_text: Str,
+    pi_msg_op: *const MirOperand,
+    sp: view<Span>
+) {
     if b.is_diverged {
+        return;
+    }
+    if mb_pi_enabled(mut_view(*b)) {
+        mb_pi_emit_checked(mut_view(*b), cond, expected, msg_kind, pi_text, pi_msg_op, sp);
         return;
     }
     mb_consume_op(mut_view(*b), cond);
@@ -8915,7 +9234,7 @@ fn mb_finish_binary_operands(
                     }
                 }
             };
-            mb_emit_assert(mut_view(*b), view(not_ov_op), true, MB_ASSERT_MSG_ARITH_OV, view(sp));
+            mb_emit_assert_pi(mut_view(*b), view(not_ov_op), true, MB_ASSERT_MSG_ARITH_OV, mb_pi_ov_text(binop, false), 0 as *const MirOperand, view(sp));
         } else if binop == MIR_BINOP_SHL || binop == MIR_BINOP_SHR {
             let cond_ge = mb_new_temp(mut_view(*b), (TypeId {
                 v: bool_ty.v
@@ -8992,7 +9311,7 @@ fn mb_finish_binary_operands(
                     }
                 }
             };
-            mb_emit_assert(mut_view(*b), view(ge_op), true, MB_ASSERT_MSG_SHIFT_RANGE, view(sp));
+            mb_emit_assert_pi(mut_view(*b), view(ge_op), true, MB_ASSERT_MSG_SHIFT_RANGE, mb_pi_ov_text(binop, false), 0 as *const MirOperand, view(sp));
 
             let cond_lt = mb_new_temp(mut_view(*b), (TypeId {
                 v: bool_ty.v
@@ -9085,7 +9404,7 @@ fn mb_finish_binary_operands(
                     }
                 }
             };
-            mb_emit_assert(mut_view(*b), view(lt_op), true, MB_ASSERT_MSG_SHIFT_RANGE, view(sp));
+            mb_emit_assert_pi(mut_view(*b), view(lt_op), true, MB_ASSERT_MSG_SHIFT_RANGE, mb_pi_ov_text(binop, false), 0 as *const MirOperand, view(sp));
         } else {
             let temp_ov = mb_new_temp(mut_view(*b), (TypeId {
                 v: bool_ty.v
@@ -9202,7 +9521,7 @@ fn mb_finish_binary_operands(
                     }
                 }
             };
-            mb_emit_assert(mut_view(*b), view(not_ov_op), true, MB_ASSERT_MSG_ARITH_OV, view(sp));
+            mb_emit_assert_pi(mut_view(*b), view(not_ov_op), true, MB_ASSERT_MSG_ARITH_OV, mb_pi_ov_text(binop, false), 0 as *const MirOperand, view(sp));
         }
     }
 
@@ -9922,7 +10241,7 @@ pub fn mir_build_expr(
                     }
                 }
             };
-            mb_emit_assert(mut_view(*b), view(not_ov_op), true, MB_ASSERT_MSG_ARITH_OV, view(sp));
+            mb_emit_assert_pi(mut_view(*b), view(not_ov_op), true, MB_ASSERT_MSG_ARITH_OV, mb_pi_ov_text(0u8, true), 0 as *const MirOperand, view(sp));
         }
         let mut rv = MirRvalue {
         kind: MIR_RVALUE_USE,
@@ -11298,7 +11617,15 @@ fn mb_try_build_intrinsic_call(
             };
             let bool_ty_v = unsafe { (*b.thir).interner.t_bool.v };
             let false_op = mb_intr_const_op(bool_ty_v, 0u64);
-            mb_intr_assert(mut_view(*b), view(false_op), msg_kind, sp);
+            if argc == 1 && iref.desc.op != INTR_OP_UNREACHABLE && mb_pi_enabled(mut_view(*b)) {
+                // T514c: the `Str` message of `panic(msg)` reaches the `@panic_handler` through `PanicInfo.message`.
+                let c = mb_intr_temp(mut_view(*b), bool_ty_v, sp);
+                mb_emit_assign_use(mut_view(*b), view(c), view(false_op), sp);
+                let c_op = mb_intr_copy_op(c);
+                mb_emit_assert_pi(mut_view(*b), view(c_op), true, msg_kind, "", unsafe { address_of(arg_op) }, sp);
+            } else {
+                mb_intr_assert(mut_view(*b), view(false_op), msg_kind, sp);
+            }
         }
         return true;
     }
@@ -16262,6 +16589,8 @@ pub fn mir_build_closure(
         or_choices: 0 as *mut MirOrChoiceEntry,
         or_choice_count: 0,
         or_choice_cap: 0,
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
     };
     let sp = Span {
         file: FileId { v: unsafe { (*closure_expr).span.file.v } },
@@ -16939,6 +17268,8 @@ pub fn mir_build_fn_subst(
         or_choices: 0 as *mut MirOrChoiceEntry,
         or_choice_count: 0,
         or_choice_cap: 0,
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
     };
     // T161: typeck records the impl of a default-method instance under the instance item's address tagged
     // with 2 (items are 8-aligned; the drop-impl keys use tag 1).
@@ -19350,6 +19681,8 @@ pub fn mir_build_expr_body(
         or_choices: 0 as *mut MirOrChoiceEntry,
         or_choice_count: 0,
         or_choice_cap: 0,
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
     };
     let sp = Span {
         file: FileId { v: unsafe { (*expr).span.file.v } },

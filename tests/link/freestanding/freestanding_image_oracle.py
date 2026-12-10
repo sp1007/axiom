@@ -17,8 +17,9 @@ parser and GNU `objdump`:
      (object-level `objdump -d`), and the freestanding executable still links without imports.
   4. `fs_panic_trap`: a panic without `@panic_handler` lowers to the hardware trap `ud2` (no `KERNEL32.dll`): the
      process dies with STATUS_ILLEGAL_INSTRUCTION.
-  5. `fs_panic_handler`: `@panic_handler` is called with a `PanicInfo` whose message is non-empty; the only import is
-     the explicit `@link("kernel32")` `ExitProcess` (exit code 77).
+  5. `fs_panic_handler`: `@panic_handler` is called with a `PanicInfo` carrying the fixed message `index out of bounds`
+     and the real 1-based line/col of the indexing expression (T514c, ADR-0058 D3); the only import is the explicit
+     `@link("kernel32")` `ExitProcess` (exit code 77; 66..69 name the mismatching field).
   6. `--interp` runs `@entry` and returns the same observable exit code as the native image.
 
 Python 3 standard library only. A missing `objdump` is a FAIL.
@@ -260,7 +261,7 @@ def test_panics(compiler, std_args, tmp, objdump, fixtures):
     dlls = re.findall(r"DLL Name:\s*(\S+)", out)
     expect([d.lower() for d in dlls] == ["kernel32.dll"], "fs_panic_handler: expected only the explicit kernel32 import, got %s" % dlls)
     rc, _o, _e = run([str(exe)], expect_rc=None)
-    expect(rc == 77, "fs_panic_handler: exit code %d, expected 77 (handler ran with a non-empty message)" % rc)
+    expect(rc == 77, "fs_panic_handler: exit code %d, expected 77 (handler got message, file, line and col; 66 line, 67 col, 68 message, 69 file)" % rc)
 
 
 def main(argv):
