@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T426]
 priority: 150
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/std/async/reactor]
 locks: []
 spec: [spec/SPEC-35-async-io.md, tasks/0361]
 covers: [REQ-ASY-153, REQ-ASY-158]
+started: 2026-12-10 04:32:34
+finished: 2026-12-10 08:01:49
 ---
 # T426a — Reactor tests that pass only on an idle machine
 
@@ -58,3 +60,5 @@ Find the real dependency first and record it in the report. Known suspects:
 
 ## Log
 - 2026-12-10 created by architect (T514b QA §Follow-ups 2)
+- 2026-12-10 04:32:34 started (attempt 1) 
+- 2026-12-10 08:01:49 accepted by QA -> done

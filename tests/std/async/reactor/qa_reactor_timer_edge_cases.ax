@@ -31,8 +31,6 @@ use std.asyn.timer.sleep_ns
 use std.asyn.timer.Interval
 use std.asyn.timer.MissedTickBehavior
 
-@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
-
 pub struct TieLog {
     pub ids: *mut u64,
     pub len: usize,
@@ -92,14 +90,19 @@ impl Drop for QaIoFuture {
     }
 }
 
-pub fn main() -> i32 {
-    let mut exec = LocalExecutor.new();
-    let r_ptr = exec.reactor;
-    let r_handle = unsafe { view(*r_ptr).os_handle() };
+pub struct TieOutcome {
+    pub setup_ok: bool,
+    pub tie_ok: bool,
+}
 
-    // -------------------------------------------------------------------------
-    // 1. TimerWheel tie-breaking: 10 timers with identical deadline fire in FIFO timer_id order
-    // -------------------------------------------------------------------------
+// One run of the tie-breaking scenario: 10 timers with an identical deadline must fire in FIFO timer_id order.
+// The ordering property only holds when every task has registered its timer before the shared deadline, so the
+// setup is verified explicitly instead of being assumed from a wall-clock margin: the executor is driven by hand
+// until its ready queue is empty (every task polled once and parked on the wheel), then `setup_ok` records that
+// all 10 timers are registered and none has fired. A run whose setup was disturbed (a stalled machine) is still
+// run to completion and reported with `setup_ok = false` so the caller repeats it with a longer lead time; its
+// ordering result is never used.
+fn run_tie_scenario(exec: mut_view<LocalExecutor>, lead_ns: u64) -> TieOutcome {
     let tie_n: usize = 10;
     let tie_buf = unsafe { heap_alloc(tie_n * 8usize, 8usize) as *mut u64 };
     let tie_log = unsafe { heap_alloc(16usize, 8usize) as *mut TieLog };
@@ -108,7 +111,7 @@ pub fn main() -> i32 {
         (*tie_log).len = 0;
     }
 
-    let same_dl = Deadline.at_ns(monotonic_ns() + 500_000_000u64); // 500ms lead so all 10 register before firing in MIR interp
+    let same_dl = Deadline.at_ns(monotonic_ns() + lead_ns);
     let mut i: usize = 0;
     while i < tie_n {
         let t = TieTask {
@@ -116,11 +119,19 @@ pub fn main() -> i32 {
             fut: sleep_until(same_dl),
             log: tie_log,
         };
-        let h = mut_view(exec).spawn_local(t);
+        let h = exec.spawn_local(t);
         h.detach();
         i = i + 1;
     }
-    mut_view(exec).run();
+
+    // Registration sweep: poll every task once (each registers on the wheel and returns Pending).
+    while exec.try_tick() {
+    }
+    let registered = unsafe { view((*exec.reactor).timers).active_count() };
+    let fired_early = unsafe { (*tie_log).len };
+    let setup_ok = registered == tie_n && fired_early == 0;
+
+    exec.run();
 
     let mut tie_ok = unsafe { (*tie_log).len } == tie_n;
     i = 0;
@@ -134,6 +145,65 @@ pub fn main() -> i32 {
         heap_free(tie_buf as *mut u8, tie_n * 8usize, 8usize);
         heap_free(tie_log as *mut u8, 16usize, 8usize);
     }
+    TieOutcome { setup_ok: setup_ok, tie_ok: tie_ok }
+}
+
+// Writes a scratch file name that is unique per run into `buf` (at least 40 bytes) and returns its length:
+// "build/t426_qa_edge_<16 hex digits>.bin". The test runner executes the interp / native / native-O1 variants (and
+// possibly several runner invocations) concurrently with the same working directory, so a fixed name let the
+// runs open, truncate and delete each other's file. The 16 digits come from the monotonic clock mixed with the
+// buffer address, so two runs never share a name.
+fn make_unique_path(buf: *mut u8) -> usize {
+    // "build/t426_qa_edge_" (19 bytes)
+    let prefix: [19]u8 = [
+        98u8, 117u8, 105u8, 108u8, 100u8, 47u8,
+        116u8, 52u8, 50u8, 54u8, 95u8,
+        113u8, 97u8, 95u8, 101u8, 100u8, 103u8, 101u8, 95u8
+    ];
+    let mut n: usize = 0;
+    while n < 19 {
+        unsafe { *(buf + n) = prefix[n]; }
+        n = n + 1;
+    }
+    let seed: u64 = monotonic_ns() ^ (((buf as usize) as u64) << 24u32);
+    let mut d: usize = 0;
+    while d < 16 {
+        let shift: u32 = (60 - 4 * d) as u32;
+        let nibble: u64 = (seed >> shift) & 15u64;
+        let ch: u64 = if nibble < 10u64 { 48u64 + nibble } else { 87u64 + nibble };
+        unsafe { *(buf + n) = ch as u8; }
+        n = n + 1;
+        d = d + 1;
+    }
+    // ".bin"
+    unsafe {
+        *(buf + n) = 46u8;
+        *(buf + n + 1) = 98u8;
+        *(buf + n + 2) = 105u8;
+        *(buf + n + 3) = 110u8;
+    }
+    n + 4
+}
+
+pub fn main() -> i32 {
+    let mut exec = LocalExecutor.new();
+    let r_ptr = exec.reactor;
+    let r_handle = unsafe { view(*r_ptr).os_handle() };
+
+    // -------------------------------------------------------------------------
+    // 1. TimerWheel tie-breaking: 10 timers with identical deadline fire in FIFO timer_id order
+    // -------------------------------------------------------------------------
+    // Lead time 500 ms, doubled after every disturbed setup (up to 0.5+1+2+4+8 s).
+    let mut lead_ns: u64 = 500_000_000u64;
+    let mut attempt: usize = 0;
+    let mut tie_out = run_tie_scenario(mut_view(exec), lead_ns);
+    while !tie_out.setup_ok && attempt < 4 {
+        lead_ns = lead_ns * 2u64;
+        attempt = attempt + 1;
+        tie_out = run_tie_scenario(mut_view(exec), lead_ns);
+    }
+    let tie_ok = tie_out.setup_ok && tie_out.tie_ok;
+    let mut i: usize = 0;
 
     // -------------------------------------------------------------------------
     // 2. TimerWheel mid-heap cancellation via SleepFuture Drop
@@ -174,15 +244,11 @@ pub fn main() -> i32 {
     // -------------------------------------------------------------------------
     // 4. Overlapped file write + non-zero offset read (offset 7 -> "PAYLOAD!")
     // -------------------------------------------------------------------------
-    // "build/t426_qa_edge.bin" (22 bytes)
-    let path_bytes: [22]u8 = [
-        98u8, 117u8, 105u8, 108u8, 100u8, 47u8,
-        116u8, 52u8, 50u8, 54u8, 95u8,
-        113u8, 97u8, 95u8, 101u8, 100u8, 103u8, 101u8, 46u8,
-        98u8, 105u8, 110u8
-    ];
-    let path_ptr = unsafe { address_of(path_bytes[0]) };
-    let fw = unsafe { aio_file_open(r_handle, path_ptr, 22usize, 1u32) };
+    // Per-run scratch file (never shared with a concurrently running variant of this test)
+    let path_buf = unsafe { heap_alloc(64usize, 8usize) };
+    let path_len: usize = make_unique_path(path_buf);
+    let path_ptr = path_buf as *const u8;
+    let fw = unsafe { aio_file_open(r_handle, path_ptr, path_len, 1u32) };
     let mut file_offset_ok = fw > 0i64;
     if file_offset_ok {
         // "HEADER:PAYLOAD!" (15 bytes)
@@ -209,7 +275,7 @@ pub fn main() -> i32 {
         unsafe { heap_free(wbuf, 16usize, 8usize); }
         let _ = aio_close(r_handle, fw);
 
-        let fr = unsafe { aio_file_open(r_handle, path_ptr, 22usize, 0u32) };
+        let fr = unsafe { aio_file_open(r_handle, path_ptr, path_len, 0u32) };
         if fr > 0i64 {
             let rbuf = unsafe { heap_alloc(16usize, 8usize) };
             let rop = unsafe { aio_submit_read_at(r_handle, fr, 7u64, rbuf, 8usize) };
@@ -235,8 +301,10 @@ pub fn main() -> i32 {
         } else {
             file_offset_ok = false;
         }
-        let _ = unsafe { remove(path_ptr, 22usize) };
     }
+    // Remove the scratch file even when an earlier step failed (a failed open leaves nothing to remove)
+    let _ = unsafe { remove(path_ptr, path_len) };
+    unsafe { heap_free(path_buf, 64usize, 8usize); }
 
     // -------------------------------------------------------------------------
     // 5. CancellingZombie slot reclamation + subsequent slot reuse
@@ -252,7 +320,8 @@ pub fn main() -> i32 {
                 let _abandoned1 = QaIoFuture { reactor: r_ptr, op_id: zid1, completed: false };
             }
             let mut it: usize = 0;
-            while unsafe { view(*r_ptr).in_flight_count() } > 0 && it < 64 {
+            // The cancellation completion arrives from the OS; the bound (about 10 s) only guards against a hang.
+            while unsafe { view(*r_ptr).in_flight_count() } > 0 && it < 2000 {
                 let _ = unsafe { mut_view(*r_ptr).turn(Option.Some(5_000_000u64)) };
                 it = it + 1;
             }
@@ -269,7 +338,7 @@ pub fn main() -> i32 {
                 let _abandoned2 = QaIoFuture { reactor: r_ptr, op_id: zid2, completed: false };
             }
             let mut it2: usize = 0;
-            while unsafe { view(*r_ptr).in_flight_count() } > 0 && it2 < 64 {
+            while unsafe { view(*r_ptr).in_flight_count() } > 0 && it2 < 2000 {
                 let _ = unsafe { mut_view(*r_ptr).turn(Option.Some(5_000_000u64)) };
                 it2 = it2 + 1;
             }

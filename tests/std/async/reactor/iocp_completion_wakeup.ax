@@ -14,6 +14,7 @@ use std.core.option.Option
 use std.core.host.heap_alloc
 use std.core.host.heap_free
 use std.core.host.remove
+use std.core.host.monotonic_ns
 use std.core.host.aio_file_open
 use std.core.host.aio_submit_write_at
 use std.core.host.aio_submit_read_at
@@ -23,8 +24,6 @@ use std.asyn.executor.LocalExecutor
 use std.asyn.reactor.Reactor
 use std.asyn.reactor.IoOpId
 use std.asyn.reactor.IoCompletion
-
-@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
 
 pub struct AioOpFuture {
     pub reactor: *mut Reactor,
@@ -56,6 +55,43 @@ impl Drop for AioOpFuture {
     }
 }
 
+// Writes a scratch file name that is unique per run into `buf` (at least 40 bytes) and returns its length:
+// "build/t426_iocp_<16 hex digits>.bin". The test runner executes the interp / native / native-O1 variants (and
+// possibly several runner invocations) concurrently with the same working directory, so a fixed name let the
+// runs open, truncate and delete each other's file. The 16 digits come from the monotonic clock mixed with the
+// buffer address, so two runs never share a name.
+fn make_unique_path(buf: *mut u8) -> usize {
+    // "build/t426_iocp_" (16 bytes)
+    let prefix: [16]u8 = [
+        98u8, 117u8, 105u8, 108u8, 100u8, 47u8,
+        116u8, 52u8, 50u8, 54u8, 95u8,
+        105u8, 111u8, 99u8, 112u8, 95u8
+    ];
+    let mut n: usize = 0;
+    while n < 16 {
+        unsafe { *(buf + n) = prefix[n]; }
+        n = n + 1;
+    }
+    let seed: u64 = monotonic_ns() ^ (((buf as usize) as u64) << 24u32);
+    let mut d: usize = 0;
+    while d < 16 {
+        let shift: u32 = (60 - 4 * d) as u32;
+        let nibble: u64 = (seed >> shift) & 15u64;
+        let ch: u64 = if nibble < 10u64 { 48u64 + nibble } else { 87u64 + nibble };
+        unsafe { *(buf + n) = ch as u8; }
+        n = n + 1;
+        d = d + 1;
+    }
+    // ".bin"
+    unsafe {
+        *(buf + n) = 46u8;
+        *(buf + n + 1) = 98u8;
+        *(buf + n + 2) = 105u8;
+        *(buf + n + 3) = 110u8;
+    }
+    n + 4
+}
+
 pub fn main() -> i32 {
     let mut exec = LocalExecutor.new();
     let r_ptr = exec.reactor;
@@ -69,16 +105,10 @@ pub fn main() -> i32 {
     unsafe { view(*r_ptr).wake(); }
     let _ = unsafe { mut_view(*r_ptr).poll_nonblocking() };
 
-    // "build/t426_iocp_test.bin" (24 bytes)
-    let path_bytes: [24]u8 = [
-        98u8, 117u8, 105u8, 108u8, 100u8, 47u8,
-        116u8, 52u8, 50u8, 54u8, 95u8,
-        105u8, 111u8, 99u8, 112u8, 95u8,
-        116u8, 101u8, 115u8, 116u8, 46u8,
-        98u8, 105u8, 110u8
-    ];
-    let path_len: usize = 24;
-    let path_ptr = unsafe { address_of(path_bytes[0]) };
+    // Per-run scratch file (never shared with a concurrently running variant of this test)
+    let path_buf = unsafe { heap_alloc(64usize, 8usize) };
+    let path_len: usize = make_unique_path(path_buf);
+    let path_ptr = path_buf as *const u8;
 
     // 1. Open file with FILE_FLAG_OVERLAPPED and bind to IOCP reactor
     let fw = unsafe { aio_file_open(r_handle, path_ptr, path_len, 1u32) };
@@ -102,6 +132,8 @@ pub fn main() -> i32 {
     let wop = unsafe { aio_submit_write_at(r_handle, fw, 0u64, wbuf as *const u8, msg_len) };
     if wop <= 0i64 {
         print("ERR submit_write\n");
+        let _ = aio_close(r_handle, fw);
+        let _ = unsafe { remove(path_ptr, path_len) };
         return 3i32;
     }
     let w_id = unsafe { mut_view(*r_ptr).register_op(wop as u64, fw, wbuf, 16usize, 0 as *mut u8, 0usize, true) };
@@ -110,6 +142,8 @@ pub fn main() -> i32 {
     unsafe { heap_free(wbuf, 16usize, 8usize); }
     if w_comp.result != 11i64 {
         print("ERR write_len\n");
+        let _ = aio_close(r_handle, fw);
+        let _ = unsafe { remove(path_ptr, path_len) };
         return 4i32;
     }
 
@@ -125,18 +159,22 @@ pub fn main() -> i32 {
     let fr = unsafe { aio_file_open(r_handle, path_ptr, path_len, 0u32) };
     if fr <= 0i64 {
         print("ERR open_read\n");
+        let _ = unsafe { remove(path_ptr, path_len) };
         return 5i32;
     }
     let rbuf = unsafe { heap_alloc(16usize, 8usize) };
     let rop = unsafe { aio_submit_read_at(r_handle, fr, 0u64, rbuf, 16usize) };
     if rop <= 0i64 {
         print("ERR submit_read\n");
+        let _ = aio_close(r_handle, fr);
+        let _ = unsafe { remove(path_ptr, path_len) };
         return 6i32;
     }
     let r_id = unsafe { mut_view(*r_ptr).register_op(rop as u64, fr, rbuf, 16usize, 0 as *mut u8, 0usize, true) };
     let r_comp = mut_view(exec).block_on(AioOpFuture { reactor: r_ptr, op_id: r_id, completed: false });
     let _ = aio_close(r_handle, fr);
     let _ = unsafe { remove(path_ptr, path_len) };
+    unsafe { heap_free(path_buf, 64usize, 8usize); }
 
     if r_comp.result != 11i64 {
         unsafe { heap_free(rbuf, 16usize, 8usize); }

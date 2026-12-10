@@ -10,8 +10,8 @@ depends: [T514a, T514b]
 priority: 162
 status: todo
 attempts: 0
-paths: [tests/driver/std_loader_determinism]
-locks: [compiler/driver/pipeline.ax, compiler/driver/stages, tests/link/freestanding_reachability]
+paths: [tests/driver/std_loader_determinism, compiler/driver/pipeline.ax, compiler/driver/stages, tests/link/freestanding_reachability]
+locks: []
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/SPEC-01-lexical.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, tasks/0788, 0257]
 covers: [REQ-LNK-679, REQ-DRV-012]
 ---
