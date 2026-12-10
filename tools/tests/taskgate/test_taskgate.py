@@ -645,6 +645,66 @@ class TaskgateTests(Fixture):
         self.assertEqual(taskgate.skipped_lines([]), [])
         self.assertIn("- (no reason): `a.ax` []", taskgate.skipped_lines(got))
 
+    def test_live_progress_planned_line_and_per_test_lines(self):
+        """T473e: the planned set + ETA is printed to stderr before the run, one `[k/N]` line per test id follows
+        in completion order, the JSON/markdown keep their shape (plus `planned`), and stdout carries no progress."""
+        self.write("tests/run/io/uses_io.ax", FIXTURE["tests/run/io/uses_io.ax"] + "// edited by the task\n")
+        self.assertEqual(self.gate(), 0, self.out + self.err)
+        s = self.json
+        n = s["total"]["ids"]
+        err = self.err.splitlines()
+        planned = [l for l in err if l.startswith("taskgate T900: planned:")]
+        self.assertEqual(len(planned), 1, err)
+        self.assertIn("planned: %d ids (own %d, affected %d, smoke %d; deduplicated)" % (
+            n, s["parts"]["own"]["ids"], s["parts"]["affected"]["ids"], s["parts"]["smoke"]["ids"]), planned[0])
+        self.assertIn("under selfhost/", planned[0])
+        self.assertIn("ETA unknown", planned[0])                       # fresh cache dir: no duration history
+        self.assertEqual(s["planned"]["line"], planned[0].split(": ", 1)[1])
+        self.assertIsNone(s["planned"]["eta_s"])
+        self.assertIn("- " + s["planned"]["line"], self.out)
+        self.assertEqual(err.index(planned[0]), 0)                     # printed before any progress line
+        prog = [l for l in err if l.startswith("[")]
+        self.assertEqual(len(prog), n, err)
+        self.assertEqual([l.split("]")[0] for l in prog], ["[%d/%d" % (k, n) for k in range(1, n + 1)])
+        self.assertEqual({l.split()[2] for l in prog}, set(s["ids"]["own"]) | set(s["ids"]["affected"])
+                         | set(s["ids"]["smoke"]))
+        self.assertTrue(all(" PASS " in l for l in prog), prog)
+        self.assertNotIn("[1/", self.out)                              # stdout is the markdown block only
+        self.assertTrue(self.out.rstrip().splitlines()[-1].startswith("TASKGATE T900 exit=0"))
+        # the same keys as before plus `planned`; the second run has duration history, so an ETA is printed
+        self.assertEqual(self.gate(), 0, self.out + self.err)
+        self.assertIsNotNone(self.json["planned"]["eta_s"])
+        self.assertRegex(self.err, r"planned: \d+ ids .*ETA <= \d+s")
+        self.assertEqual(sorted(k for k in self.json if k not in ("planned",)), sorted(k for k in s if k != "planned"))
+
+    def test_heartbeat_names_the_ids_in_flight_when_a_test_is_slow(self):
+        self.write("tests/run/io/slow.ax", hdr("test: run", "modes: interp", "stdout: s\\n", "timeout: 30")
+                   + "//@ sleep 6\n//@ out s\\n\n")        # outlasts the other tests of the gate
+        self.assertEqual(self.gate("--heartbeat-s", "0.6", "--extra", "run/io/slow.ax"), 0, self.out + self.err)
+        beats = [l for l in self.err.splitlines() if l.startswith("still running:")]
+        self.assertGreaterEqual(len(beats), 1, self.err)
+        self.assertIn("run/io/slow.ax", beats[0])
+        self.assertNotIn("still running", self.out)
+        done = [l for l in self.err.splitlines() if l.startswith("[") and "run/io/slow.ax" in l]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(self.json["exit"], 0)
+        # the heartbeat is only an stderr line: without the slow test no heartbeat appears
+        os.remove(self.root / "tests/run/io/slow.ax")
+        self.assertEqual(self.gate("--heartbeat-s", "60"), 0, self.out + self.err)
+        self.assertNotIn("still running", self.err)
+
+    def test_planned_set_pure_function(self):
+        import taskgate
+        parts = {"own": ["a", "selfhost/x"], "affected": ["selfhost/x", "b"], "smoke": ["c"]}
+        ids = ["a", "b", "c", "selfhost/x"]
+        d = taskgate.planned_set(parts, ids, {"a": {"interp": 4000, "native": 2000}, "selfhost/x": {"-": 90000}}, 2)
+        self.assertEqual((d["ids"], d["selfhost"], d["history"]), (4, 1, 2))
+        self.assertEqual(d["eta_s"], 90.0)                              # the longest id bounds the ETA
+        self.assertIn("ETA <= 1m30s at -j 2 (history for 2 of 4 ids)", d["line"])
+        self.assertIsNone(taskgate.planned_set(parts, ids, {}, 2)["eta_s"])
+        self.assertEqual(taskgate.fmt_duration(3 * 3600 + 5 * 60), "3h05m")
+        self.assertEqual(taskgate.planned_set({"own": [], "affected": [], "smoke": []}, [], {}, 2)["ids"], 0)
+
     def test_unknown_task_is_a_usage_error(self):
         rc = self.tool("taskgate.py", "--task", "T000", "--compiler", str(STUB))
         self.assertEqual(rc, 2)

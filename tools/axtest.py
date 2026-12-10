@@ -1174,6 +1174,73 @@ def execute_group(group):
     return [execute_entry(e) for e in group]
 
 
+class Progress:
+    """`--progress` (T473e): one stderr line per completed test id, `[k/N] STATE id (secs)`, in completion order,
+    plus a heartbeat `still running: <ids in flight>` after `heartbeat_s` seconds without a completion.
+    Never touches stdout. Thread-safe: `begin`/`done` are called from the worker threads."""
+
+    def __init__(self, total, heartbeat_s=300.0, stream=None):
+        self.total = total
+        self.heartbeat_s = heartbeat_s
+        self.stream = stream if stream is not None else sys.stderr
+        self.k = 0
+        self.inflight = {}
+        self.lock = threading.Lock()
+        self.last = time.time()
+        self.stop_ev = threading.Event()
+        self.thread = None
+
+    def _write(self, text):
+        try:
+            self.stream.write(text + "\n")
+            self.stream.flush()
+        except Exception:
+            pass
+
+    @staticmethod
+    def state_of(group_results):
+        states = [o.state for _e, o, _ms in group_results]
+        for s in ("CRASH", "TIMEOUT", "XPASS", "FAIL"):
+            if s in states:
+                return s
+        if "XFAIL" in states:
+            return "XFAIL"
+        if states and all(s == "SKIP" for s in states):
+            return "SKIP"
+        return "PASS"
+
+    def begin(self, test_id):
+        with self.lock:
+            self.inflight[test_id] = time.time()
+
+    def done(self, test_id, group_results):
+        secs = sum(ms for _e, _o, ms in group_results) / 1000.0
+        with self.lock:
+            self.inflight.pop(test_id, None)
+            self.k += 1
+            self.last = time.time()
+            self._write("[%d/%d] %s %s (%.1fs)" % (self.k, self.total, self.state_of(group_results), test_id, secs))
+
+    def start(self):
+        if self.heartbeat_s and self.heartbeat_s > 0:
+            self.thread = threading.Thread(target=self._beat, daemon=True)
+            self.thread.start()
+
+    def _beat(self):
+        step = min(1.0, max(0.05, self.heartbeat_s / 4.0))
+        while not self.stop_ev.wait(step):
+            with self.lock:
+                if time.time() - self.last < self.heartbeat_s or not self.inflight:
+                    continue
+                ids = sorted(self.inflight, key=lambda i: self.inflight[i])
+                shown = ids[:10] + (["... +%d more" % (len(ids) - 10)] if len(ids) > 10 else [])
+                self.last = time.time()
+                self._write("still running: %s" % " ".join(shown))
+
+    def stop(self):
+        self.stop_ev.set()
+
+
 def is_weak_native_evidence(entry, out):
     t = entry.test
     if t.kind != "run" or entry.label not in ("native", "native-O1"):
@@ -1241,6 +1308,11 @@ def build_parser():
                     help="list files that carry the directive (e.g. native-after:T033) and exit")
     ap.add_argument("--exe-suffix", default=".exe" if os.name == "nt" else "",
                     help=argparse.SUPPRESS)  # self-test hook: stub compilers write .py "executables"
+    ap.add_argument("--progress", action="store_true",
+                    help="stream one stderr line per completed test id, `[k/N] STATE id (secs)`, and a "
+                         "`still running: <ids>` heartbeat after 300 s without a completion (stdout unchanged)")
+    ap.add_argument("--heartbeat-s", type=float, default=300.0, metavar="S",
+                    help=argparse.SUPPRESS)  # self-test hook: heartbeat interval of --progress
     # -- T437a: result cache (ADR-0041 section 4) -------------------------------------------------
     g = ap.add_argument_group("result cache (ADR-0041 S1-S8)")
     g.add_argument("--cache-dir", default=None, metavar="DIR",
@@ -1762,18 +1834,34 @@ def main(argv=None):
         p.estimate = 0 if (p.rec is not None and not p.verify) else estimate_ms(p.test, p.grp, durations)
     order = sorted(plans, key=lambda p: (-p.estimate, p.test.id))   # longest first
 
-    def run_plan(p):
+    progress = Progress(len(plans), opts.heartbeat_s) if opts.progress else None
+
+    def run_plan_inner(p):
         if glue is None:
             return execute_group(p.grp)
         if p.rec is not None and not p.verify:
             return hit_results(p)
         return glue.run_fresh(p, store=not p.verify)
 
+    def run_plan(p):
+        if progress is None:
+            return run_plan_inner(p)
+        progress.begin(p.test.id)
+        res = run_plan_inner(p)
+        progress.done(p.test.id, res)
+        return res
+
     results = []
     plan_results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
-        for p, grp_res in zip(order, pool.map(run_plan, order)):
-            plan_results[id(p)] = grp_res
+    if progress is not None:
+        progress.start()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
+            for p, grp_res in zip(order, pool.map(run_plan, order)):
+                plan_results[id(p)] = grp_res
+    finally:
+        if progress is not None:
+            progress.stop()
 
     mismatch = []
     if cache is not None:

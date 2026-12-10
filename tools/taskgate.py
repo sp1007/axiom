@@ -17,6 +17,11 @@ Runs, deduplicated and in one `axtest.py` invocation with `--gate --baseline <fi
 The change set defaults to the working-tree changes of the root against its HEAD (inside a QA snapshot
 `build-snap-<ID>` that is exactly the task's change set); `--range` or `--changed` override it.
 
+Live progress (T473e): before the run it prints `planned: N ids (...), K under selfhost/; ETA <= Xm at -j J` to
+stderr (the ETA is an upper bound from the axtest duration store; `unknown` without history), streams axtest's
+`--progress` lines `[k/N] STATE id (secs)` as tests complete and a `still running: <ids>` heartbeat after 300 s
+without a completion. stdout (the Markdown block) and the JSON are unchanged apart from a `planned` entry.
+
 Prints a Markdown block for the QA file (counts per part and per group, affected-set derivation,
 CACHED/miss/sample counts and seed, WEAK-NATIVE, NEW/BASELINE failures, tool self-tests, archcheck, wall time)
 and writes the same as JSON with `--json-out`.
@@ -94,6 +99,54 @@ def run_cmd(cmd, cwd, timeout=None):
     return p.returncode, p.stdout, p.stderr, time.time() - t0
 
 
+def run_streaming(cmd, cwd, echo):
+    """Like run_cmd without a timeout, but every stderr line of the child is passed to `echo(text)` as soon as it
+    arrives (T473e). Returns the same (rc, stdout bytes, stderr bytes, seconds); stdout is read on a thread."""
+    import threading
+    t0 = time.time()
+    p = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_parts = []
+    reader = threading.Thread(target=lambda: out_parts.append(p.stdout.read()), daemon=True)
+    reader.start()
+    err_parts = []
+    for raw in iter(p.stderr.readline, b""):
+        err_parts.append(raw)
+        echo(raw.decode("utf-8", "replace").rstrip("\r\n"))
+    p.wait()
+    reader.join()
+    return p.returncode, b"".join(out_parts), b"".join(err_parts), time.time() - t0
+
+
+def fmt_duration(secs):
+    secs = int(round(secs))
+    if secs >= 3600:
+        return "%dh%02dm" % (secs // 3600, (secs % 3600) // 60)
+    if secs >= 60:
+        return "%dm%02ds" % (secs // 60, secs % 60)
+    return "%ds" % secs
+
+
+def planned_set(parts, all_ids, durations, jobs):
+    """The planned set of the gate (T473e): counts per part, selfhost ids and an ETA from the axtest duration
+    store (`durations`: id -> {mode: ms}). The ETA is an upper bound: max(sum/jobs, longest id) over the ids with
+    history; cached hits finish faster. `eta_s` is None (printed `unknown`) when no id has history."""
+    known = []
+    for i in all_ids:
+        d = durations.get(i) or {}
+        if d:
+            known.append(sum(int(v) for v in d.values()) / 1000.0)
+    eta = max(sum(known) / max(1, jobs), max(known)) if known else None
+    selfhost = sum(1 for i in all_ids if i.startswith("selfhost/"))
+    line = "planned: %d ids (own %d, affected %d, smoke %d; deduplicated), %d under selfhost/; ETA %s at -j %d" % (
+        len(all_ids), len(parts["own"]), len(parts["affected"]), len(parts["smoke"]), selfhost,
+        ("<= %s" % fmt_duration(eta)) if eta is not None else "unknown", jobs)
+    if eta is not None and len(known) < len(all_ids):
+        line += " (history for %d of %d ids)" % (len(known), len(all_ids))
+    return {"line": line, "ids": len(all_ids), "own": len(parts["own"]), "affected": len(parts["affected"]),
+            "smoke": len(parts["smoke"]), "selfhost": selfhost, "history": len(known),
+            "eta_s": None if eta is None else round(eta, 1)}
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -118,6 +171,7 @@ def main(argv=None):
     ap.add_argument("--exclude-requires", action="append", default=[])
     ap.add_argument("--build-dir", default=None, help="the {build} placeholder of exec manifests (axtest --build-dir)")
     ap.add_argument("--exe-suffix", default=None, help=argparse.SUPPRESS)   # self-test hook (stub compiler)
+    ap.add_argument("--heartbeat-s", default=None, help=argparse.SUPPRESS)  # self-test hook: heartbeat interval
     opts = ap.parse_args(argv)
     t_start = time.time()
     root = Path(axtest.native_path(opts.root)).resolve()
@@ -198,6 +252,10 @@ def gate(opts, root):
     if not baseline.is_file():
         raise GateError("baseline file %s does not exist" % baseline)
 
+    # planned set + ETA (T473e), printed before anything long runs
+    planned = planned_set(parts, all_ids, axtest_cache.load_durations(cache_dir), opts.jobs)
+    print("taskgate %s: %s" % (opts.task, planned["line"]), file=sys.stderr, flush=True)
+
     # (1)-(3): one axtest run
     doc = None
     ax_lines = []
@@ -208,7 +266,9 @@ def gate(opts, root):
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(all_ids) + "\n")
         cmd = [sys.executable, str(root / "tools" / "axtest.py"), "--root", str(root), "--id-file", idf,
-               "--gate", "--baseline", str(baseline), "--json", "-j", str(opts.jobs)]
+               "--gate", "--baseline", str(baseline), "--json", "-j", str(opts.jobs), "--progress"]
+        if opts.heartbeat_s is not None:
+            cmd += ["--heartbeat-s", str(opts.heartbeat_s)]
         if opts.compiler:
             cmd += ["--compiler", opts.compiler]
         if opts.no_cache:
@@ -223,7 +283,7 @@ def gate(opts, root):
             cmd += ["--exe-suffix", opts.exe_suffix]
         for r in opts.exclude_requires:
             cmd += ["--exclude-requires", r]
-        ax_rc, out, err, ax_wall = run_cmd(cmd, root)
+        ax_rc, out, err, ax_wall = run_streaming(cmd, root, lambda s: print(s, file=sys.stderr, flush=True))
         ax_lines = err.decode("utf-8", "replace").splitlines()
         try:
             doc = json.loads(out.decode("utf-8"))
@@ -343,6 +403,7 @@ def gate(opts, root):
         "jobs": opts.jobs,
         "change_source": change_src,
         "changed": aff.changed,
+        "planned": planned,
         "parts": {pn: part_counts(ids) for pn, ids in parts.items()},
         "total": part_counts(all_ids),
         "ids": {"own": parts["own"], "affected": parts["affected"], "smoke": parts["smoke"]},
@@ -494,6 +555,8 @@ def markdown(s):
         L.append("  - `%s`" % f)
     if len(s["changed"]) > 60:
         L.append("  - ... %d more (JSON)" % (len(s["changed"]) - 60))
+    if s.get("planned"):
+        L.append("- %s" % s["planned"]["line"])
     L.append("- wall time: %.1f s (axtest %.1f s)" % (s.get("wall_s", 0), s["axtest"]["wall_s"]))
     L.append("")
     L.append("| part | ids | results | PASS | FAIL | SKIP | XFAIL | CACHED |")

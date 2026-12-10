@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 120
-status: doing
+status: done
 attempts: 1
 paths: [tools/taskgate.py, tools/axtest.py, tools/tests/taskgate, tools/tests/axtest]
 locks: []
 spec: [spec/ROADMAP.md, tasks/0361]
 covers: [REQ-TST-072]
 started: 2026-12-10 14:44:58
+finished: 2026-12-10 15:35:09
 ---
 # T473e — Live progress for `taskgate`
 
@@ -59,3 +60,4 @@ set, was fixed in 3737aadc. This task makes the remaining long gates observable.
 ## Log
 - 2026-12-10 created by architect (triage of T473d QA follow-ups)
 - 2026-12-10 14:44:58 started (attempt 1) 
+- 2026-12-10 15:35:09 accepted by QA -> done

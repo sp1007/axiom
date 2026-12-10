@@ -8,12 +8,13 @@ model: opus
 gate_model: opus
 depends: [T514c, T514g]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/mir/builder.ax, compiler/own/cap.ax, compiler/own/init.ax, compiler/types/typeck.ax, tests/run/closure_nested_capture, tests/ui/closure_nested_capture]
 locks: []
 spec: [spec/SPEC-71-alias-escape-promotion.md, spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, tasks/0615]
 covers: [REQ-CORE-3026, REQ-OPT-386]
+started: 2026-12-10 15:31:22
 ---
 # T514m — Nested closure re-capture miscompile
 
@@ -77,3 +78,4 @@ and 7).
 
 ## Log
 - 2026-12-10 created by architect (triage of T514g QA Follow-ups 1 and 7)
+- 2026-12-10 15:31:22 started (attempt 1) 

@@ -781,6 +781,48 @@ class OutputTests(Case):
         self.run_axtest("--list", json_mode=False)
         self.assertEqual(self.proc.stdout.decode().split("\n")[:2], ["run/a.ax [interp]", "run/a.ax [native]"])
 
+    def test_progress_lines_on_stderr_leave_stdout_unchanged(self):
+        """T473e: `--progress` writes one `[k/N] STATE id (secs)` line per test id to stderr; without it the
+        stdout and stderr of the same run are byte-identical to what they were, and stdout is unchanged with it."""
+        self.put("run/a.ax", hdr("test: run", "stdout: a\\n") + "//@ out a\\n\n")
+        self.put("run/b.ax", hdr("test: run", "exit: 1") + "\n")                      # FAIL: expects exit 1 got 0
+        self.put("run/c.ax", hdr("test: run", "skip-unless: tool definitely-missing-tool") + "\n")
+        self.put("run/d.ax", hdr("test: run", "xfail: T9 gap", "exit: 1") + "\n")
+        for jm in (False, True):
+            self.run_axtest("-j", "2", "--no-cache", json_mode=jm)
+            plain_out, plain_err, plain_rc = self.proc.stdout, self.proc.stderr, self.rc
+            self.assertNotIn(b"[1/", plain_err)
+            self.run_axtest("-j", "2", "--no-cache", "--progress", json_mode=jm)
+            self.assertEqual(self.rc, plain_rc)
+            if not jm:
+                self.assertEqual(self.proc.stdout, plain_out)          # byte-identical stdout
+            else:
+                self.assertEqual(json.loads(self.proc.stdout)["total_line"], json.loads(plain_out)["total_line"])
+            err = self.proc.stderr.decode("utf-8").splitlines()
+            prog = [l for l in err if l.startswith("[")]
+            self.assertEqual(len(prog), 4, err)
+            self.assertEqual([l.split("]")[0] for l in prog], ["[%d/4" % k for k in range(1, 5)])
+            states = {l.split()[2]: l.split()[1] for l in prog}
+            self.assertEqual(states, {"run/a.ax": "PASS", "run/b.ax": "FAIL", "run/c.ax": "SKIP",
+                                      "run/d.ax": "XFAIL"})
+            for l in prog:
+                self.assertRegex(l, r"^\[\d+/4\] [A-Z]+ \S+ \(\d+\.\ds\)$")
+            self.assertEqual([l for l in err if not l.startswith("[")],
+                             plain_err.decode("utf-8").splitlines())   # every other stderr line is unchanged
+
+    def test_progress_heartbeat_names_the_ids_in_flight(self):
+        self.put("run/slow.ax", hdr("test: run", "modes: interp", "stdout: s\\n", "timeout: 30")
+                 + "//@ sleep 2.5\n//@ out s\\n\n")
+        self.run_axtest("-j", "1", "--no-cache", "--progress", "--heartbeat-s", "0.6")
+        err = self.proc.stderr.decode("utf-8").splitlines()
+        beats = [l for l in err if l.startswith("still running:")]
+        self.assertGreaterEqual(len(beats), 1, err)
+        self.assertEqual(beats[0], "still running: run/slow.ax")
+        self.assertEqual([l for l in err if l.startswith("[")][0].split()[:3], ["[1/1]", "PASS", "run/slow.ax"])
+        # no heartbeat without --progress, and none when the run is faster than the interval
+        self.run_axtest("-j", "1", "--no-cache")
+        self.assertNotIn(b"still running", self.proc.stderr)
+
     def test_cleanup_of_temp_dirs(self):
         before = set(os.listdir(tempfile.gettempdir()))
         self.put("run/a.ax", hdr("test: run") + "\n")
