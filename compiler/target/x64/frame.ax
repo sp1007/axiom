@@ -479,6 +479,9 @@ use compiler.target.x64.encode.x64_emit_prologue_masked
 use compiler.target.x64.encode.x64_emit_interrupt_prologue_head
 use compiler.target.x64.encode.x64_emit_interrupt_epilogue_tail
 use compiler.target.x64.encode.x64_emit_epilogue_masked
+use compiler.target.x64.encode.x64_mem_frame_rbp
+use compiler.target.x64.encode.x64_vmovdqa_rm
+use compiler.target.x64.encode.x64_vmovdqa_mr
 use compiler.target.x64.isel.X64_MI_VEC_LOAD
 use compiler.target.x64.isel.X64_MI_VEC_STORE
 use compiler.target.x64.isel.X64_MI_PREFETCH
@@ -604,7 +607,21 @@ pub const X64_ALL_CALLEE_SAVED_MASK: u32 = 0xFFC0F0C8u32;
 pub const X64_FRAME_META_MAGIC: i32 = 0x58363446;
 // ADR-0052 / SPEC-77 AXS-RA-026 item 4: a non-null `X64FrameLayout.slot_offsets` holds `slot_count + X64_FRAME_META_WORDS` words; the
 // last `X64_FRAME_META_WORDS` are a trailer written by `frame_write_meta` or all zeros ("no metadata").
-pub const X64_FRAME_META_WORDS: usize = 6;
+pub const X64_FRAME_META_WORDS: usize = 7;
+
+// T473d (SPEC-43 AXS-SBE-021 rule 1, ADR-0060 D2): over-aligned frames. Trailer word `slot_offsets[slot_count + 6]`
+// holds the realignment `A` (0 = none, else a power of two > 16) of a frame that holds a stack object whose alignment
+// exceeds 16. Such a frame is laid out in two areas:
+//   RBP area (unchanged shape): saved RBP, pushed callee-saved GPRs, the XMM6..15 save area and every slot whose
+//     alignment is <= 16, all at negative RBP offsets; incoming stack arguments stay at positive RBP offsets.
+//   RSP area: the prologue emits `and rsp, -A` right after the callee-saved pushes, touches `[rsp]` (guard page),
+//     then `sub rsp, frame_size` (frame_size is a multiple of A), so RSP is A-aligned for the whole body. The
+//     outgoing-argument area sits at [RSP, RSP + shadow_space) and every over-aligned object at a non-negative,
+//     correctly aligned RSP offset above it. RSP never moves inside the body between MIs, so RSP is the aligned base.
+//   The epilogue restores RSP from RBP (`lea rsp, [rbp - callee_bytes]`) before popping the callee-saved GPRs.
+// An RSP-area slot is stored in `slot_offsets` as `X64_FRAME_RSP_SLOT_BIAS + rsp_offset`; `x64_frame_rewrite_ops`
+// turns it into an `[rsp + rsp_offset]` operand.
+pub const X64_FRAME_RSP_SLOT_BIAS: i32 = 0x40000000;
 
 // T513 (SPEC-52 AXS-FRE-013, AXS-FRE-015): frame kind stored in the last trailer word (`slot_offsets[slot_count + 5]`,
 // 0 = ordinary function). `@naked`: no prologue and no epilogue. `extern "interrupt"`: every general-purpose register
@@ -3892,7 +3909,8 @@ pub fn x64_regalloc_with_pgo_in_arena(
                     let vslot_b2 = unsafe { x64_vreg_vec_slot_bytes(vrp2) };
                     if vslot_b2 != 0u32 {
                         sz = vslot_b2;
-                        al = 16u32;
+                        // T473d: 32-byte vector spill slots are 32-byte aligned (RSP area of a realigned frame).
+                        al = vslot_b2;
                     }
                     let cslot = unsafe {
                         x64_stack_slot_alloc_for_interval(mut_view(*arena), mut_view(spill_alloc), view(*iv), sz, al)
@@ -4043,6 +4061,77 @@ pub fn x64_frame_xmm_save_offset(layout: view<X64FrameLayout>) -> i32 {
     }
 }
 
+// T473d: the RSP realignment `A` of an over-aligned frame, 0 for every other frame (see `X64_FRAME_RSP_SLOT_BIAS`).
+pub fn x64_frame_realign(layout: view<X64FrameLayout>) -> u32 {
+    if x64_frame_has_meta(layout) {
+        let sc = layout.slot_count as usize;
+        unsafe { (*(((layout.slot_offsets as usize) + ((sc + 6) << 2)) as *mut i32)) as u32 }
+    } else {
+        0u32
+    }
+}
+
+fn frame_write_realign(offsets_ptr: *mut i32, slot_count: u32, realign: u32) {
+    if (offsets_ptr as usize) != 0 {
+        unsafe {
+            *(((offsets_ptr as usize) + (((slot_count as usize) + 6) << 2)) as *mut i32) = realign as i32;
+        }
+    }
+}
+
+// T473d: the frame alignment an object of alignment `align` asks for (0 when 16-byte RBP alignment suffices).
+fn frame_over_align(align: u32) -> u32 {
+    if align > 16u32 { align } else { 0u32 }
+}
+
+// T473d: lays the over-aligned objects of a frame (those whose `slot_offsets` entry was left as
+// `X64_FRAME_RSP_SLOT_BIAS` by the first pass) out in the RSP area from offset `start` upwards (`start` is at least
+// the outgoing-argument area), using the sizes/alignments recorded in `sizes`/`aligns` (an entry with alignment
+// <= 16 is an RBP-area object and is skipped). Returns the first free RSP offset.
+fn frame_layout_rsp_area(
+    offsets_ptr: *mut i32,
+    count: usize,
+    sizes: *mut u32,
+    aligns: *mut u32,
+    start: i32
+) -> i32 {
+    let mut rsp_off: i32 = start;
+    let mut i: usize = 0;
+    while i < count {
+        let al = unsafe { *(((aligns as usize) + (i << 2)) as *mut u32) };
+        if al > 16u32 {
+            let sz = unsafe { *(((sizes as usize) + (i << 2)) as *mut u32) };
+            rsp_off = frame_align_up_i32(rsp_off, al as i32);
+            unsafe {
+                *(((offsets_ptr as usize) + (i << 2)) as *mut i32) = X64_FRAME_RSP_SLOT_BIAS + rsp_off;
+            }
+            rsp_off = rsp_off + (sz as i32);
+        }
+        i = i + 1;
+    }
+    rsp_off
+}
+
+// T473d: final size of an over-aligned frame: room for the RBP area below the pushes (`rbp_area`, measured from
+// RBP - callee_bytes) and the RSP area (`rsp_area`), rounded up to the realignment so RSP stays A-aligned.
+fn frame_realigned_size(rbp_area: i32, rsp_area: i32, realign: u32) -> u32 {
+    let below = frame_align_up_i32(rbp_area, 16);
+    frame_align_up_i32(below + frame_align_up_i32(rsp_area, 16), realign as i32) as u32
+}
+
+fn frame_alloc_u32s(arena: mut_view<Arena>, count: usize) -> *mut u32 {
+    let n = if count == 0 { 1 } else { count };
+    let p = arena_alloc_raw(mut_view(*arena), n << 2, 4) as *mut u32;
+    let mut i: usize = 0;
+    while i < n {
+        unsafe {
+            *(((p as usize) + (i << 2)) as *mut u32) = 0u32;
+        }
+        i = i + 1;
+    }
+    p
+}
+
 // The one allocator of `slot_offsets` for every frame builder: `slot_count` offset words followed by the zero-filled metadata trailer.
 fn frame_alloc_slot_offsets(arena: mut_view<Arena>, slot_count: usize) -> *mut i32 {
     let p = arena_alloc_raw(mut_view(*arena), (slot_count + X64_FRAME_META_WORDS) << 2, 4) as *mut i32;
@@ -4134,12 +4223,16 @@ pub fn x64_frame_rewrite_ops(body: mut_view<X64MIBody>, layout: view<X64FrameLay
                     } else {
                         0
                     };
+                    // T473d: an RSP-area (over-aligned) slot is addressed from the realigned RSP.
+                    let in_rsp_area = base_off >= (X64_FRAME_RSP_SLOT_BIAS >> 1);
+                    let base_reg = if in_rsp_area { REG_RSP } else { REG_RBP };
+                    let disp = if in_rsp_area { (base_off - X64_FRAME_RSP_SLOT_BIAS) + off } else { base_off + off };
                     unsafe {
                         (*inst).ops[iu].kind = X64_OP_MEM;
-                        (*inst).ops[iu].mem.base = REG_RBP;
+                        (*inst).ops[iu].mem.base = base_reg;
                         (*inst).ops[iu].mem.index = REG_NONE;
                         (*inst).ops[iu].mem.scale = 1u8;
-                        (*inst).ops[iu].mem.disp = base_off + off;
+                        (*inst).ops[iu].mem.disp = disp;
                         (*inst).ops[iu].mem.is_rip = false;
                     }
                 }
@@ -4173,6 +4266,15 @@ pub fn x64_frame_lower_baseline_in_arena(
         body.shadow_space = 32u32;
     }
 
+    // T473d: sizes/alignments of over-aligned objects (alignment > 16), laid out in the RSP area afterwards.
+    let mut realign: u32 = 0u32;
+    let mut oa_sizes: *mut u32 = 0 as *mut u32;
+    let mut oa_aligns: *mut u32 = 0 as *mut u32;
+    if total_slots > 0u32 {
+        oa_sizes = frame_alloc_u32s(mut_view(*arena), total_slots as usize);
+        oa_aligns = frame_alloc_u32s(mut_view(*arena), total_slots as usize);
+    }
+
     let mut i: usize = 0;
     while i < lir.slot_count {
         let slot = unsafe { lir_slot_at(lir.slots, i) };
@@ -4190,9 +4292,17 @@ pub fn x64_frame_lower_baseline_in_arena(
             }
             if size < 8u32 { size = 8u32; }
             if align < 8u32 { align = 8u32; }
-            current_offset = frame_align_up_i32(current_offset + (size as i32), align as i32);
-            unsafe {
-                *(((offsets_ptr as usize) + (i << 2)) as *mut i32) = 0 - current_offset;
+            if frame_over_align(align) != 0u32 {
+                if align > realign { realign = align; }
+                unsafe {
+                    *(((oa_sizes as usize) + (i << 2)) as *mut u32) = size;
+                    *(((oa_aligns as usize) + (i << 2)) as *mut u32) = align;
+                }
+            } else {
+                current_offset = frame_align_up_i32(current_offset + (size as i32), align as i32);
+                unsafe {
+                    *(((offsets_ptr as usize) + (i << 2)) as *mut i32) = 0 - current_offset;
+                }
             }
         }
         i = i + 1;
@@ -4207,15 +4317,39 @@ pub fn x64_frame_lower_baseline_in_arena(
         let vslot_b = unsafe { x64_vreg_vec_slot_bytes(vreg) };
         if vslot_b != 0u32 {
             size = vslot_b;
-            align = 16u32;
+            // T473d: a 32-byte vector slot is 32-byte aligned (aligned VMOVDQA/VMOVAPS forms).
+            align = vslot_b;
         }
         if size < 8u32 { size = 8u32; }
         if align < 8u32 { align = 8u32; }
-        current_offset = frame_align_up_i32(current_offset + (size as i32), align as i32);
-        unsafe {
-            *(((offsets_ptr as usize) + ((lir.slot_count + v) << 2)) as *mut i32) = 0 - current_offset;
+        if frame_over_align(align) != 0u32 {
+            if align > realign { realign = align; }
+            unsafe {
+                *(((oa_sizes as usize) + ((lir.slot_count + v) << 2)) as *mut u32) = size;
+                *(((oa_aligns as usize) + ((lir.slot_count + v) << 2)) as *mut u32) = align;
+            }
+        } else {
+            current_offset = frame_align_up_i32(current_offset + (size as i32), align as i32);
+            unsafe {
+                *(((offsets_ptr as usize) + ((lir.slot_count + v) << 2)) as *mut i32) = 0 - current_offset;
+            }
         }
         v = v + 1;
+    }
+
+    if realign != 0u32 {
+        // T473d: over-aligned frame (see `X64_FRAME_RSP_SLOT_BIAS`); all 7 callee-saved GPRs are pushed.
+        let rsp_end = frame_layout_rsp_area(offsets_ptr, total_slots as usize, oa_sizes, oa_aligns, body.shadow_space as i32);
+        let fs = frame_realigned_size(current_offset - 56, rsp_end, realign);
+        frame_write_meta(offsets_ptr, total_slots, fs, X64_GPR_CALLEE_SAVED_MASK, X64_CALLEE_SAVED_BYTES, 0);
+        frame_write_realign(offsets_ptr, total_slots, realign);
+        let rlayout = X64FrameLayout {
+            slot_offsets: offsets_ptr,
+            slot_count: total_slots,
+            frame_size: fs,
+        };
+        x64_frame_rewrite_ops(mut_view(*body), view(rlayout));
+        return rlayout;
     }
 
     current_offset = current_offset + (body.shadow_space as i32);
@@ -5411,6 +5545,11 @@ pub fn x64_frame_lower_opt_in_arena(
         frame_mark_used_slots(view(*body), lir.slot_count, slot_used);
     }
 
+    // T473d: sizes/alignments of over-aligned LIR slots (alignment > 16), laid out in the RSP area afterwards.
+    let mut realign: u32 = 0u32;
+    let oa_sizes = frame_alloc_u32s(mut_view(*arena), lir.slot_count);
+    let oa_aligns = frame_alloc_u32s(mut_view(*arena), lir.slot_count);
+
     let mut i: usize = 0;
     while i < lir.slot_count {
         let slot = unsafe { lir_slot_at(lir.slots, i) };
@@ -5437,16 +5576,24 @@ pub fn x64_frame_lower_opt_in_arena(
                 if size < 8u32 { size = 8u32; }
                 size = size + 8u32;
                 if align < 8u32 { align = 8u32; }
-                current_offset = frame_align_up_i32(current_offset + (size as i32), align as i32);
-                unsafe {
-                    *(((offsets_ptr as usize) + (i << 2)) as *mut i32) = 0 - current_offset;
+                if frame_over_align(align) != 0u32 {
+                    if align > realign { realign = align; }
+                    unsafe {
+                        *(((oa_sizes as usize) + (i << 2)) as *mut u32) = size;
+                        *(((oa_aligns as usize) + (i << 2)) as *mut u32) = align;
+                    }
+                } else {
+                    current_offset = frame_align_up_i32(current_offset + (size as i32), align as i32);
+                    unsafe {
+                        *(((offsets_ptr as usize) + (i << 2)) as *mut i32) = 0 - current_offset;
+                    }
                 }
             }
         }
         i = i + 1;
     }
 
-    // Assign RBP-relative offsets to colored spill slots (`AXS-RA-023`).
+    // Assign RBP-relative offsets to colored spill slots (`AXS-RA-023`); over-aligned ones (T473d) go to the RSP area.
     let cslot_stride = size_of<X64ColoredSpillSlot>();
     let mut cs: u32 = 0u32;
     let mut csp_addr: usize = ra.spill_slots.slots as usize;
@@ -5454,12 +5601,36 @@ pub fn x64_frame_lower_opt_in_arena(
         let csp = csp_addr as *mut X64ColoredSpillSlot;
         let sz = unsafe { (*csp).size };
         let al = unsafe { (*csp).align };
-        current_offset = frame_align_up_i32(current_offset + (sz as i32), al as i32);
-        unsafe {
-            (*csp).rbp_offset = 0 - current_offset;
+        if frame_over_align(al) != 0u32 {
+            if al > realign { realign = al; }
+        } else {
+            current_offset = frame_align_up_i32(current_offset + (sz as i32), al as i32);
+            unsafe {
+                (*csp).rbp_offset = 0 - current_offset;
+            }
         }
         csp_addr = csp_addr + cslot_stride;
         cs = cs + 1u32;
+    }
+    let mut rsp_end: i32 = 0;
+    if realign != 0u32 {
+        rsp_end = frame_layout_rsp_area(offsets_ptr, lir.slot_count, oa_sizes, oa_aligns, body.shadow_space as i32);
+        cs = 0u32;
+        csp_addr = ra.spill_slots.slots as usize;
+        while cs < ra.spill_slots.slot_count {
+            let csp = csp_addr as *mut X64ColoredSpillSlot;
+            let sz = unsafe { (*csp).size };
+            let al = unsafe { (*csp).align };
+            if frame_over_align(al) != 0u32 {
+                rsp_end = frame_align_up_i32(rsp_end, al as i32);
+                unsafe {
+                    (*csp).rbp_offset = X64_FRAME_RSP_SLOT_BIAS + rsp_end;
+                }
+                rsp_end = rsp_end + (sz as i32);
+            }
+            csp_addr = csp_addr + cslot_stride;
+            cs = cs + 1u32;
+        }
     }
 
     let iv_stride = size_of<X64LiveInterval>();
@@ -5482,12 +5653,19 @@ pub fn x64_frame_lower_opt_in_arena(
         v = v + 1;
     }
 
-    current_offset = current_offset + (body.shadow_space as i32);
-    // Align total RBP-relative offset (`pushed_callee_bytes + frame_size`) to a multiple of 16 bytes.
-    current_offset = frame_align_up_i32(current_offset, 16);
-    let frame_size = (current_offset - (pushed_callee_bytes as i32)) as u32;
+    let mut frame_size: u32 = 0u32;
+    if realign != 0u32 {
+        // T473d: over-aligned frame (see `X64_FRAME_RSP_SLOT_BIAS`).
+        frame_size = frame_realigned_size(current_offset - (pushed_callee_bytes as i32), rsp_end, realign);
+    } else {
+        current_offset = current_offset + (body.shadow_space as i32);
+        // Align total RBP-relative offset (`pushed_callee_bytes + frame_size`) to a multiple of 16 bytes.
+        current_offset = frame_align_up_i32(current_offset, 16);
+        frame_size = (current_offset - (pushed_callee_bytes as i32)) as u32;
+    }
 
     frame_write_meta(offsets_ptr, total_slots, frame_size, used_callee_mask, pushed_callee_bytes, xmm_save_offset);
+    frame_write_realign(offsets_ptr, total_slots, realign);
 
     let layout = X64FrameLayout {
         slot_offsets: offsets_ptr,
@@ -5579,6 +5757,98 @@ pub fn x64_frame_lower_raw(
 // 8. Prologue & Epilogue Synthesis (SPEC-77 §3.4, AXS-RA-021, REQ-OPT-212)
 // =============================================================================
 
+// T473d (SPEC-43 AXS-SBE-021 rule 1, ADR-0060 D2): prologue of an over-aligned frame (a stack object with
+// alignment `realign` > 16). Same shape as `x64_emit_prologue_masked`, plus, right after the callee-saved pushes:
+//   and rsp, -realign          48 83 E4 <imm8> (imm32 form 48 81 E4 for realign > 128)
+//   test [rsp], eax            85 04 24   (touch: keeps the page-probe distance below one page)
+// then `sub rsp, frame_size` (frame_size is a multiple of `realign`, page-probed above 4096) and the RBP-relative
+// XMM6..15 saves. RSP is `realign`-aligned for the whole body; RBP-relative addressing is unchanged.
+pub fn x64_emit_prologue_realigned(
+    sec: mut_view<Section>,
+    frame_size: u32,
+    callee_mask: u32,
+    xmm_save_offset: i32,
+    realign: u32
+) {
+    x64_push_r(mut_view(*sec), REG_RBP);
+    x64_mov_rr(mut_view(*sec), 8u8, REG_RBP, REG_RSP);
+    if (callee_mask & (1u32 << (REG_RBX as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_RBX); }
+    if (callee_mask & (1u32 << (REG_RSI as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_RSI); }
+    if (callee_mask & (1u32 << (REG_RDI as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_RDI); }
+    if (callee_mask & (1u32 << (REG_R12 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R12); }
+    if (callee_mask & (1u32 << (REG_R13 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R13); }
+    if (callee_mask & (1u32 << (REG_R14 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R14); }
+    if (callee_mask & (1u32 << (REG_R15 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R15); }
+
+    x64_and_ri(mut_view(*sec), 8u8, REG_RSP, 0 - (realign as i32));
+    x64_test_rm(mut_view(*sec), 4u8, REG_RAX, x64_mem_base(REG_RSP));
+
+    if frame_size > 0u32 {
+        if frame_size > 4096u32 {
+            x64_mov_ri(mut_view(*sec), 8u8, REG_RAX, frame_size as i64);
+            let probe_start = sec.bytes_len as u32;
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RSP, 4096);
+            let rsp_mem = x64_mem_base(REG_RSP);
+            x64_test_rm(mut_view(*sec), 4u8, REG_RAX, rsp_mem);
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RAX, 4096);
+            x64_cmp_ri(mut_view(*sec), 8u8, REG_RAX, 4096);
+            let rel8 = x64_compute_rel8(sec.bytes_len as u32, 2u32, probe_start);
+            x64_jcc8(mut_view(*sec), CC_A, rel8);
+            x64_sub_rr(mut_view(*sec), 8u8, REG_RSP, REG_RAX);
+        } else {
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RSP, frame_size as i32);
+        }
+    }
+
+    if (callee_mask & 0xFFC00000u32) != 0u32 && xmm_save_offset != 0 {
+        let mut cur_off: i32 = xmm_save_offset;
+        let mut r: i32 = REG_XMM6;
+        while r <= REG_XMM15 {
+            if (callee_mask & (1u32 << (r as u32))) != 0u32 {
+                x64_movaps_mr(mut_view(*sec), x64_mem_frame_rbp(cur_off), r);
+                cur_off = cur_off - 16;
+            }
+            r = r + 1;
+        }
+    }
+}
+
+// T473d: epilogue of an over-aligned frame: RBP-relative XMM6..15 restores, then RSP is restored from RBP
+// (`lea rsp, [rbp - callee_bytes]`, or `mov rsp, rbp` when no GPR is pushed) instead of `add rsp, frame_size`,
+// then the callee-saved GPRs and RBP are popped as in `x64_emit_epilogue_masked`.
+pub fn x64_emit_epilogue_realigned(
+    sec: mut_view<Section>,
+    callee_mask: u32,
+    callee_bytes: u32,
+    xmm_save_offset: i32
+) {
+    if (callee_mask & 0xFFC00000u32) != 0u32 && xmm_save_offset != 0 {
+        let mut cur_off: i32 = xmm_save_offset;
+        let mut r: i32 = REG_XMM6;
+        while r <= REG_XMM15 {
+            if (callee_mask & (1u32 << (r as u32))) != 0u32 {
+                x64_movaps_rm(mut_view(*sec), r, x64_mem_frame_rbp(cur_off));
+                cur_off = cur_off - 16;
+            }
+            r = r + 1;
+        }
+    }
+
+    if callee_bytes == 0u32 {
+        x64_mov_rr(mut_view(*sec), 8u8, REG_RSP, REG_RBP);
+    } else {
+        x64_lea(mut_view(*sec), 8u8, REG_RSP, x64_mem_base_disp(REG_RBP, 0 - (callee_bytes as i32)));
+    }
+    if (callee_mask & (1u32 << (REG_R15 as u32))) != 0u32 { x64_pop_r(mut_view(*sec), REG_R15); }
+    if (callee_mask & (1u32 << (REG_R14 as u32))) != 0u32 { x64_pop_r(mut_view(*sec), REG_R14); }
+    if (callee_mask & (1u32 << (REG_R13 as u32))) != 0u32 { x64_pop_r(mut_view(*sec), REG_R13); }
+    if (callee_mask & (1u32 << (REG_R12 as u32))) != 0u32 { x64_pop_r(mut_view(*sec), REG_R12); }
+    if (callee_mask & (1u32 << (REG_RDI as u32))) != 0u32 { x64_pop_r(mut_view(*sec), REG_RDI); }
+    if (callee_mask & (1u32 << (REG_RSI as u32))) != 0u32 { x64_pop_r(mut_view(*sec), REG_RSI); }
+    if (callee_mask & (1u32 << (REG_RBX as u32))) != 0u32 { x64_pop_r(mut_view(*sec), REG_RBX); }
+    x64_pop_r(mut_view(*sec), REG_RBP);
+}
+
 pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayout>) {
     let kind = x64_frame_kind(layout);
     if kind == X64_FRAME_KIND_NAKED {
@@ -5587,7 +5857,12 @@ pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayo
     if kind >= X64_FRAME_KIND_INTERRUPT {
         x64_emit_interrupt_prologue_head(mut_view(*sec), kind == X64_FRAME_KIND_INTERRUPT_ERR);
     }
-    if x64_frame_has_meta(layout) {
+    let realign = x64_frame_realign(layout);
+    if realign != 0u32 {
+        let mask = x64_frame_callee_saved_mask(layout);
+        let xmm_off = x64_frame_xmm_save_offset(layout);
+        x64_emit_prologue_realigned(mut_view(*sec), layout.frame_size, mask, xmm_off, realign);
+    } else if x64_frame_has_meta(layout) {
         let mask = x64_frame_callee_saved_mask(layout);
         let xmm_off = x64_frame_xmm_save_offset(layout);
         x64_emit_prologue_masked(mut_view(*sec), layout.frame_size, mask, xmm_off);
@@ -5607,7 +5882,12 @@ pub fn x64_frame_emit_epilogue(sec: mut_view<Section>, layout: view<X64FrameLayo
     if kind == X64_FRAME_KIND_NAKED {
         return;
     }
-    if x64_frame_has_meta(layout) {
+    let realign = x64_frame_realign(layout);
+    if realign != 0u32 {
+        let mask = x64_frame_callee_saved_mask(layout);
+        let xmm_off = x64_frame_xmm_save_offset(layout);
+        x64_emit_epilogue_realigned(mut_view(*sec), mask, x64_frame_callee_saved_bytes(layout), xmm_off);
+    } else if x64_frame_has_meta(layout) {
         let mask = x64_frame_callee_saved_mask(layout);
         let xmm_off = x64_frame_xmm_save_offset(layout);
         x64_emit_epilogue_masked(mut_view(*sec), layout.frame_size, mask, xmm_off);
@@ -5749,7 +6029,14 @@ pub fn x64_verify_checked(body: view<X64MIBody>, layout: view<X64FrameLayout>) -
     if sh > 0u32 && sh < 32u32 {
         return X64_VERIFY_ERR_SHADOW_SPACE;
     }
-    if sh > 0u32 && (((fs + callee_bytes) & 15u32) != 0u32) {
+    let realign = x64_frame_realign(layout);
+    if realign != 0u32 {
+        // T473d: a realigned frame keeps RSP `realign`-aligned: `realign` is a power of two > 16 and the frame size
+        // a multiple of it (the callee-saved pushes are absorbed by `and rsp, -realign`).
+        if realign <= 16u32 || (realign & (realign - 1u32)) != 0u32 || (fs & (realign - 1u32)) != 0u32 {
+            return X64_VERIFY_ERR_ALIGNMENT;
+        }
+    } else if sh > 0u32 && (((fs + callee_bytes) & 15u32) != 0u32) {
         return X64_VERIFY_ERR_ALIGNMENT;
     }
     if fs < sh {
@@ -5871,6 +6158,15 @@ pub fn ax_x64_verify(body: view<X64MIBody>, layout: view<X64FrameLayout>) {
 // 10. Machine IR-to-Section Encoding & Hex Formatting (driver/{emit_mc.c,emit_obj.c,build.c})
 // =============================================================================
 
+// T473d: true when `m` is an RSP-relative address of a frame realigned to at least 32 bytes and 32-byte aligned.
+fn frame_mem_is_ymm_aligned(m: X64Mem, layout: view<X64FrameLayout>) -> bool {
+    if m.base != REG_RSP || m.index != REG_NONE || m.is_rip {
+        return false;
+    }
+    let ra = x64_frame_realign(layout);
+    ra >= 32u32 && (m.disp & 31) == 0
+}
+
 pub fn x64_encode_mi_inst(
     sec: mut_view<Section>,
     inst: view<X64MI>,
@@ -5896,14 +6192,24 @@ pub fn x64_encode_mi_inst(
     }
 
     if opc == X64_MI_MOV && sz == 32u8 {
-        // T473b: a whole YMM register to/from a 32-byte frame slot. Unaligned VEX forms: frame slots are
-        // RBP-relative and RBP is only 16-byte aligned (SPEC-43 AXS-SBE-022 slot model, see the report).
+        // T473b: a whole YMM register to/from a 32-byte frame slot. T473d: 32-byte vector slots live in the RSP area
+        // of a realigned frame, so an access whose address is provably 32-byte aligned (RSP base, realign >= 32,
+        // disp % 32 == 0) uses VMOVDQA and faults on a misalignment bug; any other address (RBP slots, pointers)
+        // keeps the unaligned VMOVDQU form.
         if k0 == X64_OP_REG && k1 == X64_OP_REG {
             x64_vmovaps_rr(mut_view(*sec), X64_VEX_L256, inst.ops[0usize].reg, inst.ops[1usize].reg);
         } else if k0 == X64_OP_REG && k1 == X64_OP_MEM {
-            x64_vmovdqu_rm(mut_view(*sec), X64_VEX_L256, inst.ops[0usize].reg, inst.ops[1usize].mem);
+            if frame_mem_is_ymm_aligned(inst.ops[1usize].mem, layout) {
+                x64_vmovdqa_rm(mut_view(*sec), X64_VEX_L256, inst.ops[0usize].reg, inst.ops[1usize].mem);
+            } else {
+                x64_vmovdqu_rm(mut_view(*sec), X64_VEX_L256, inst.ops[0usize].reg, inst.ops[1usize].mem);
+            }
         } else if k0 == X64_OP_MEM && k1 == X64_OP_REG {
-            x64_vmovdqu_mr(mut_view(*sec), X64_VEX_L256, inst.ops[0usize].mem, inst.ops[1usize].reg);
+            if frame_mem_is_ymm_aligned(inst.ops[0usize].mem, layout) {
+                x64_vmovdqa_mr(mut_view(*sec), X64_VEX_L256, inst.ops[0usize].mem, inst.ops[1usize].reg);
+            } else {
+                x64_vmovdqu_mr(mut_view(*sec), X64_VEX_L256, inst.ops[0usize].mem, inst.ops[1usize].reg);
+            }
         }
         return;
     }
@@ -9150,8 +9456,9 @@ fn avx2_emit_vshuffle(sec: mut_view<Section>, ek: u8, form: u8, idx: *const u32,
 fn avx2_encode_mi_vec_inst(sec: mut_view<Section>, inst: view<X64MI>, packed: i64) {
     let opc = inst.opcode;
     if opc == X64_MI_VEC_LOAD || opc == X64_MI_VEC_STORE {
-        // Unaligned VEX.256 moves: a V256 chunk address is at most 16-byte aligned (stack slots are
-        // RBP-relative), so the aligned / non-temporal forms (#GP below 32-byte alignment) are not used.
+        // Unaligned VEX.256 moves: the address comes from a pointer whose 32-byte alignment is not known here
+        // (frame slots go through `X64_MI_MOV` size 32, aligned since T473d), so the aligned / non-temporal forms
+        // (#GP below 32-byte alignment) are not used.
         let ek = (packed & 0xFFi64) as u8;
         if opc == X64_MI_VEC_LOAD {
             let dst = inst.ops[0usize].reg;

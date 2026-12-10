@@ -8,12 +8,13 @@ model: opus
 gate_model: opus
 depends: [T514f]
 priority: 162
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/own, compiler/own_mir_verify, tests/ui/cap_return_view_closure, tests/run/cap_return_view_closure]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, 0124, tasks/0486]
 covers: [REQ-CAP-145, REQ-CAP-031, REQ-CAP-032]
+started: 2026-12-10 08:02:17
 ---
 # T514g — Returned views through closure calls
 
@@ -65,3 +66,4 @@ ADR-0059 D2). Today closure calls are not `TY_FN` calls, so no root is marked (T
 
 ## Log
 - 2026-12-09 created by architect (triage of T514d QA follow-ups, ADR-0059 D2)
+- 2026-12-10 08:02:17 started (attempt 1) 
