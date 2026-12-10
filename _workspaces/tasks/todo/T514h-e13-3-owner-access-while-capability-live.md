@@ -13,7 +13,7 @@ attempts: 0
 paths: [compiler/own, tests/ui/cap_owner_access, tests/run/cap_owner_access]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, spec/decisions/ADR-0036-assignment-drop-raw-store-cap-followups.md, 0124, tasks/0486]
-covers: [REQ-CAP-034, REQ-CAP-035, REQ-CAP-015, REQ-CAP-146]
+covers: [REQ-CAP-034, REQ-CAP-035, REQ-CAP-015, REQ-CAP-146, REQ-CAP-026]
 ---
 # T514h — Owner access while a capability is live
 
@@ -32,6 +32,13 @@ checked against active capabilities, so `let m = mut_view(a); a = 9u32; *m = 7u3
   - READ vs live `mut_view` → `AX_CAP_CONFLICT_READ`; WRITE vs live `view`/`mut_view` → `AX_CAP_CONFLICT_MUT`.
   - Not owner accesses: accesses through the capability (`*m = ..`, `m.x`), raw-pointer derefs (AXS-CAP-008), the
     initialising write of the capability's own local, moves and drops (stay AXS-CAP-004 `AX_CAP_OUTLIVES_OWNER`).
+- **Moves of an owner while an overlapping capability is live** (folded in from T514g QA Follow-up 3, architect
+  triage 2026-12-10). A move (by-value pass, `let n = s`, return, move into an aggregate or a closure environment)
+  of an owner place, or of a projection overlapping a live capability's region, ends the owner while the capability
+  lives. Today it is accepted (`let r = view(s.x); let n = consume(s); *r`). Report it as `AX_CAP_OUTLIVES_OWNER`
+  (AXS-CAP-004, ADR-0059 D3 "moves and drops keep `AX_CAP_OUTLIVES_OWNER`") at the move. This also holds when the
+  live capability is held by a closure value (its environment captures a view of the owner, D2) or by a closure
+  result (T514g roots).
 - Keep the check linear-ish: reuse the existing per-body capability table; `perf/own_scaling` must stay green.
 - Existing Axiom sources: if the new check rejects any site under `compiler/` or `std/` (the self-host build or a
   std test fails with the new codes), do **not** relax the rule and do not edit those files; stop and report every
@@ -57,6 +64,11 @@ checked against active capabilities, so `let m = mut_view(a); a = 9u32; *m = 7u3
 - [ ] Positive ui tests (no diagnostic): `let m = mut_view(s.x); s.y = 1u32; *m = 2u32` (disjoint fields); owner read
   after the last use of `m`; owner read while only `view`s are live; owner write after a raw pointer was taken in
   `unsafe` (AXS-CAP-008).
+- [ ] Move cases in `tests/ui/cap_owner_access/` (each `AX_CAP_OUTLIVES_OWNER` at the move):
+  `let r = view(s.x); let n = consume(s); *r`; `let m = mut_view(s); let t = s; *m = ..`; a closure capturing
+  `view(s)` called after `consume(s)`; the result of a closure returning a view of captured `s`, used after
+  `consume(s)`. Positive: `consume(s)` after the last use of the view / closure (no diagnostic); moving a `Copy`
+  field `let k = s.y` while `view(s.x)` is live (a read of a disjoint field, no diagnostic).
 - [ ] `tests/run/cap_owner_access/`: programs that interleave owner writes and capability uses legally (disjoint fields,
   sequential live ranges); interp, native and native-O1 with exact `stdout:` and non-zero `exit:`.
 - [ ] `tests/ui/cap`, `tests/run/cap`, `tests/ui/own`, `tests/run/own`, `tests/ui/slice`, `tests/run/slice`,
@@ -75,3 +87,4 @@ checked against active capabilities, so `let m = mut_view(a); a = 9u32; *m = 7u3
 
 ## Log
 - 2026-12-09 created by architect (triage of T514d QA follow-ups, ADR-0059 D3)
+- 2026-12-10 architect: scope extended with moves of an owner while a capability is live, direct and through closures (T514g QA Follow-up 3)

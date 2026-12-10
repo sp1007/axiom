@@ -4,7 +4,7 @@
 Đặc tả này quy định hệ thống Capability (`view<T>` và `mut_view<T>`). Axiom không đòi hỏi lập trình viên viết lifetime annotation, compiler sẽ tự động kiểm tra owner-outlives. Chấp nhận *implicit temporary views* cho biểu thức và method receiver (chỉ sống đến hết statement). Cho phép *stored views* (view nằm trong struct) với điều kiện struct không outlive owner và cấm self-reference. Capability có tính chất độc quyền rạch ròi: `view` chỉ được đọc, `mut_view` đọc/ghi độc quyền.
 Con trỏ thô từ `address_of`/`address_of_mut` không phải capability (AXS-CAP-008); local kiểu view khai báo sau owner chết trước khi owner bị drop ở cuối scope (AXS-CAP-009) — ADR-0036.
 Hàm được trả về `view`/`mut_view` nếu có đúng một tham số gốc (ưu tiên `self`); view trả về giữ khoản mượn của đối số gốc ở chỗ gọi (AXS-CAP-010) — ADR-0058.
-Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059. Với hàm generic, mọi tham số có kiểu khai báo nhắc tới tham số kiểu và kiểu sau thế chứa view cũng là gốc (cả hai phía, bất kể kiểu trả về); phân tích không bao giờ bỏ gốc khi tràn số slot mà mở rộng (ADR-0059 A1, A2); kết quả ghi vào projection (`h.v = f(..)`) do local gốc giữ (cập nhật yếu), aggregate nhiều view giữ capability của mọi thành phần (A3).
+Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059. Với hàm generic, mọi tham số có kiểu khai báo nhắc tới tham số kiểu và kiểu sau thế chứa view cũng là gốc (cả hai phía, bất kể kiểu trả về); phân tích không bao giờ bỏ gốc khi tràn số slot mà mở rộng (ADR-0059 A1, A2); kết quả ghi vào projection (`h.v = f(..)`) do local gốc giữ (cập nhật yếu), aggregate nhiều view giữ capability của mọi thành phần (A3). Truyền `mut_view` tới vùng chứa có view (`vec_push(mut_view(v), view(s.x))`) làm local gốc giữ thêm capability của các đối số chứa view khác, và capability của local đó mang theo chúng (bắc cầu) (A4).
 
 ## 1. Capability Semantics
 
@@ -100,6 +100,13 @@ view-containing operands holds the capabilities of **every** operand; copying or
 it as an argument (`keep = id(t)`) or projecting a view out of it carries all of them (widening per A2). [ADR-0059
 D1 amendment A3; T514l]
 
+**Views stored through a `mut_view` argument.** At every call, for each argument whose instantiated type is (or
+contains) `mut_view<C>` with `C` containing a view type (a closure type counts when its environment holds a view),
+the argument's base local gains, as a weak update, the capabilities of every other view-containing argument
+(`vec_push(mut_view(v), view(s.x))` makes `v` hold `s`'s read capability). A capability of a local that holds
+capabilities carries them too, so a result rooted in that local (`vec_pop(mut_view(v))`) keeps the stored owners
+borrowed after the holder's own last use. [ADR-0059 amendment A4; T514n]
+
 ### AXS-CAP-011: Owner Access While a Capability Is Live
 A direct use of an owner place or of a projection of it is an access of that region: a read (load, copy,
 by-value pass of a `Copy` value, comparison, `match` scrutinee read) is READ; an assignment, compound assignment
@@ -141,6 +148,8 @@ The MIR must carry:
 | AXS-CAP-010 | `{ let y = 2u32; let t = (view(y), view(x)); keep = t } use(keep)` | No (`AX_CAP_OUTLIVES_OWNER`: aggregate holds every operand's capability, amendment A3) | T514l |
 | AXS-CAP-010 | `pick9<T>(a..i: T) -> T` with `view(y)` as the 8th of 9 view arguments, `y` dying | No (`AX_CAP_OUTLIVES_OWNER`: roots past the slot width are not dropped, amendment A2) | T514f |
 | AXS-CAP-010 | `let f = \|b: mut_view<u32>\| -> mut_view<u32> { b }; let m = f(mut_view(x)); let r = view(x); *m = 2u32;` | No (`AX_CAP_CONFLICT_READ`) | T514g |
+| AXS-CAP-010 | `let mut v = vec_new(); { let s = S { x: 1u32 }; vec_push(mut_view(v), view(s.x)) } let r = vec_pop(mut_view(v)); use(r)` | No (`AX_CAP_OUTLIVES_OWNER`: `v` holds `s`'s capability, amendment A4) | T514n |
+| AXS-CAP-010 | `vec_push(mut_view(v), view(s.x)); let r = vec_pop(mut_view(v)); consume(s); use(r)` | No (`AX_CAP_OUTLIVES_OWNER`: `r` rooted in `v` carries `s`'s capability, amendment A4 transitivity) | T514n |
 | AXS-CAP-011 | `let m = mut_view(a); a = 9u32; *m = 7u32;` | No (`AX_CAP_CONFLICT_MUT`) | T514h |
 | AXS-CAP-011 | `let m = mut_view(a); let y = a; *m = 7u32;` | No (`AX_CAP_CONFLICT_READ`) | T514h |
 | AXS-CAP-011 | `let v = view(a); a = 9u32; use(v);` | No (`AX_CAP_CONFLICT_MUT`) | T514h |

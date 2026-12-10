@@ -585,7 +585,9 @@ def main():
             ]
             + slice_filters,
             root,
-            timeout=300,
+            # Load-tolerant base budget (architect triage of T426a QA): a slice takes ~2-5 min alone but
+            # exceeded 300 s on a loaded 4-core machine under a -j 2 gate; a hang is still caught.
+            timeout=900,
         )
         out_str = out.decode("utf-8", "replace")
         err_str = err.decode("utf-8", "replace")

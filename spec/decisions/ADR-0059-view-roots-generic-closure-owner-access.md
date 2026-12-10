@@ -27,6 +27,9 @@ trait bound); khi số gốc vượt số slot capability thì phân tích mở 
 A3: kết quả ghi vào projection (`h.v = f(view(y))`) được local gốc của đích giữ (cập nhật yếu); aggregate dựng từ
 nhiều view giữ capability của mọi thành phần (task T514l). Giá trị phương thức `Type.method` chưa được hỗ trợ;
 khi có, nó theo quy tắc 3 và task đó phải kèm test view trả về.
+A4: gọi hàm với đối số `mut_view` tới vùng chứa có view (ví dụ `vec_push(mut_view(v), view(s.x))`) thì local gốc
+của đối số đó giữ thêm capability của mọi đối số chứa view khác (cập nhật yếu), và capability của một local đang
+giữ capability mang theo cả các capability đó (bắc cầu) — view không thoát owner qua container (task T514n).
 
 ## Context
 
@@ -134,6 +137,26 @@ capability tracking — precise but a large change to the slot model, deferred; 
 and union for aggregates — sound, small, conservative (it may keep a sibling field's owner borrowed longer),
 chosen. Revisit together with D1 if real code hits the conservatism. Task: T514l.
 
+**A4 — Views stored through a `mut_view` argument (TYPE B, 2026-12-10, architect, triage of T514g QA Follow-up 4).**
+`vec_push(mut_view(v), view(s.x))` stores a view of `s` inside `v` without any result, so neither D1 nor A3 roots
+it: `v` can outlive `s`, and a later `vec_pop(mut_view(v))` yields a dangling view, plainly and through closures
+whose environment holds a view. Rule: (i) **write-back**. At every call, for each argument whose type after
+substitution is (or contains) a `mut_view<C>` where `C` contains a view type (a closure type counts when its
+environment holds a view), the argument's base local gains, as a weak update (A3), the capabilities of every
+*other* argument whose type after substitution contains a view. This applies to every callee kind (fn items,
+generic instances, method receivers `self: mut_view<Self>`, function values, closures) and reads only the
+instantiated signature. (ii) **Transitivity.** A capability of a local `L` that itself holds capabilities
+(`view(L)`, `mut_view(L)`, a projection or reborrow of it) also carries every capability `L` holds, so a result
+rooted in `L` (D1/A1, e.g. `vec_pop(mut_view(v))`) keeps `L`'s owners borrowed even after `L`'s own last use.
+Held capabilities live as long as the holding local is live (AXS-CAP-009), and as with any local holding a view,
+drop of a container whose element type contains a view is not a use of the viewed owners. Diagnostics are the
+existing ones: `AX_CAP_OUTLIVES_OWNER` when the holder outlives an owner, AXS-CAP-011 conflicts for owner writes
+while the holder is live. Options: (a) reject view-containing element types behind a `mut_view` parameter —
+forbids ordinary `Vec<view<T>>` building code, rejected; (b) lifetime annotations on std signatures — violates
+the no-lifetime-annotation model (SPEC-11 summary), rejected; (c) per-element tracking — needs region variables,
+deferred; (d) write-back weak update + transitivity — sound, signature-only, conservative (a holder keeps every
+pushed owner borrowed until it dies), chosen. Task: T514n.
+
 **Method values.** `Type.method` used as a function value is not supported by the front end today
 (`AX_TYPE_UNKNOWN_FIELD`) and no requirement or task introduces it. If a later task adds it, a call through such a
 value is a function-value call under D1 rule 3, and that task must include a rule-3 returned-view test (two view
@@ -143,6 +166,8 @@ arguments, one owner dying, expected `AX_CAP_OUTLIVES_OWNER`).
 
 - SPEC-11: AXS-CAP-010 gains the call-site root-set text (D1, D2); new AXS-CAP-011 (D3); test-matrix rows.
 - `spec/diagnostics.md`: `AX_CAP_CONFLICT_MUT` / `AX_CAP_CONFLICT_READ` descriptions mention direct owner access.
+- A4 (2026-12-10): SPEC-11 AXS-CAP-010 gains the write-back/transitivity paragraph and two matrix rows; task T514n
+  (axiom-semantics, opus, after T514l).
 - Tasks: T514f (D1, axiom-semantics, opus), T514g (D2, depends T514f, axiom-semantics, opus), T514h (D3,
   axiom-semantics, opus), T514i (`--explain` entry for `AX_CAP_DMA_ACTIVE_CONFLICT`, explain count 39 → 40,
   axiom-frontend, sonnet). T515 depends on all four.
