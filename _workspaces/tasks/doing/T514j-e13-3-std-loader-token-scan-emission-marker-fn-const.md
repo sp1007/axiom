@@ -8,12 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T514a, T514b]
 priority: 162
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/driver/std_loader_determinism, compiler/driver/pipeline.ax, compiler/driver/stages, tests/link/freestanding_reachability]
 locks: []
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/SPEC-01-lexical.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, tasks/0788, 0257]
 covers: [REQ-LNK-679, REQ-DRV-012]
+started: 2026-12-10 20:43:52
 ---
 # T514j — Std loader driven by code, not comment text; emission marker hardening
 
@@ -76,3 +77,4 @@ constant as a symbol reference only when it is a function constant. A future bui
 ## Log
 - 2026-12-09 created by architect (T514a report follow-up 1 + QA follow-ups 1-2; the marker hardening is folded in
   because both changes are in `pipeline.ax`)
+- 2026-12-10 20:43:52 started (attempt 1) 
