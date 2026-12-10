@@ -26,6 +26,8 @@ use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirParam
 use compiler.types.types.CAP_MOVE
+use compiler.types.types.CAP_MUT_VIEW
+use compiler.types.types.CAP_VIEW
 use compiler.types.types.ClosureCapture
 use compiler.types.types.TY_ARRAY
 use compiler.types.types.TY_CLOSURE
@@ -1597,6 +1599,26 @@ fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: us
             i = i + 1;
         }
     }
+    if k == TY_CLOSURE {
+        // T514g (ADR-0059 D2): a closure value contains a view when its captured environment does — a capture by
+        // view / mut_view, or a captured value whose type contains a view. Such a closure keeps the captured owners
+        // borrowed wherever it goes (aggregates, generic arguments, call results).
+        let ccnt = unsafe { (*ty).capture_count };
+        let caps = unsafe { (*ty).captures };
+        let mut i: usize = 0;
+        while i < ccnt && (caps as usize) != 0 {
+            let cp = unsafe { closure_cap_at(caps as *const ClosureCapture, i) };
+            let cm = unsafe { (*cp).mode };
+            if cm == CAP_MUT_VIEW || (cm == CAP_VIEW && !mut_only) {
+                return true;
+            }
+            let cty_v = unsafe { (*cp).ty.v };
+            if cty_v != id_v && rv_type_has_view_depth(thir, cty_v, mut_only, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
     false
 }
 
@@ -1816,12 +1838,92 @@ fn rv_root_arg_type(body: view<MirBody>, thir: view<Thir>, t: view<MirTerminator
     unsafe { rv_operand_type(body, view(*aop)) }
 }
 
+fn rv_is_closure_type(thir: view<Thir>, id_v: u32) -> bool {
+    if id_v == 0u32 {
+        return false;
+    }
+    let ty = type_get(view(thir.interner), TypeId { v: id_v });
+    (ty as usize) != 0 && (unsafe { (*ty).kind }) == TY_CLOSURE
+}
+
+// Closures are lifted to fn items whose symbols lie in [0x40000000, 0x50000000) (typeck `finish_closure_item`,
+// mono re-ids keep the range).
+fn rv_sym_is_closure(sym_v: u32) -> bool {
+    sym_v >= 0x40000000u32 && sym_v < 0x50000000u32
+}
+
+// T514g (SPEC-11 AXS-CAP-010 call-site root set rule 3, ADR-0059 D2): a closure call is a function-value call over the
+// closure's own parameter types (the lifted body's leading capture parameters are not call arguments): with a
+// view-containing result, every view-containing argument is a root (with exactly one, that one).
+fn rv_closure_call_roots(body: view<MirBody>, thir: view<Thir>, t: view<MirTerminator>, clos_v: u32) -> u64 {
+    let ct = type_get(view(thir.interner), TypeId { v: clos_v });
+    if !own_type_has_view(thir, unsafe { (*ct).ret_type.v }, false) {
+        return 0u64;
+    }
+    let cpc = unsafe { (*ct).param_count };
+    let cpts = unsafe { (*ct).param_types };
+    let mut mask: u64 = 0u64;
+    let mut a: usize = 0;
+    while a < t.arg_count {
+        let mut aty_v: u32 = 0u32;
+        if a < cpc && (cpts as usize) != 0 {
+            aty_v = unsafe { (*typeid_at(cpts, a)).v };
+        } else {
+            let aop = unsafe { mir_op_at(t.args, a) };
+            aty_v = unsafe { rv_operand_type(body, view(*aop)) };
+        }
+        if own_type_has_view(thir, aty_v, false) {
+            mask = mask | rv_bit(a);
+        }
+        a = a + 1;
+    }
+    mask
+}
+
+// T514g (ADR-0059 D2): the view kind with which the callee operand of a call is itself a root, or MIR_VIEW_UNKNOWN.
+// A closure whose captured environment contains a view keeps its captured owners borrowed while a view-containing
+// result lives: the closure value is one more root (`MIR_VIEW_MUT` when the environment holds a `mut_view`).
+// - whole-local callee of closure type: its environment decides;
+// - projected callee (`(h.f)(..)`, a closure or fn pointer held in a field): the callee's own type is not known here,
+//   so the base local is a root when its type contains a view (conservative: the whole holder stays borrowed).
+fn rv_term_callee_root_vk(body: view<MirBody>, thir: view<Thir>, t: view<MirTerminator>) -> u8 {
+    if t.func.kind != MIR_OP_COPY && t.func.kind != MIR_OP_MOVE {
+        return MIR_VIEW_UNKNOWN;
+    }
+    let lv = t.func.place.local.v as usize;
+    if lv >= body.local_count {
+        return MIR_VIEW_UNKNOWN;
+    }
+    let lty_v = unsafe { (*mir_local_at(body.locals, lv)).ty.v };
+    if t.func.place.proj_count == 0 {
+        if !rv_is_closure_type(thir, lty_v) {
+            return MIR_VIEW_UNKNOWN;
+        }
+        let ct = type_get(view(thir.interner), TypeId { v: lty_v });
+        if !own_type_has_view(thir, unsafe { (*ct).ret_type.v }, false) {
+            return MIR_VIEW_UNKNOWN;
+        }
+    } else {
+        let dl = t.destination.local.v as usize;
+        if dl >= body.local_count || !own_type_has_view(thir, unsafe { (*mir_local_at(body.locals, dl)).ty.v }, false) {
+            return MIR_VIEW_UNKNOWN;
+        }
+    }
+    if !own_type_has_view(thir, lty_v, false) {
+        return MIR_VIEW_UNKNOWN;
+    }
+    if own_type_has_view(thir, lty_v, true) { MIR_VIEW_MUT } else { MIR_VIEW_READ }
+}
+
 // The root set of a MIR call terminator: a call constant naming a fn item reads the item's declared type; a call
 // through a local (fn pointer value) has no declaration (rule 3). A call through a projected place (a fn pointer
 // in a struct field, `(ops.f)(..)`) has no callee type here: when its result (the destination local) contains a
 // view, rule 3 applies over the argument operand types (T514f round 1, QA F3).
 fn rv_term_call_roots(body: view<MirBody>, thir: view<Thir>, t: view<MirTerminator>) -> u64 {
     let inst_v = rv_operand_fn_type(body, view(t.func));
+    if rv_is_closure_type(thir, inst_v) {
+        return rv_closure_call_roots(body, thir, t, inst_v);
+    }
     if inst_v == 0u32 && (t.func.kind == MIR_OP_COPY || t.func.kind == MIR_OP_MOVE) && t.func.place.proj_count != 0 {
         let dl = t.destination.local.v as usize;
         if t.destination.proj_count != 0 || dl >= body.local_count {
@@ -1862,6 +1964,20 @@ pub fn own_body_returned_view_roots(body: view<MirBody>, thir: view<Thir>, it: *
         return 0u64;
     }
     let ac = body.arg_count;
+    // T514g (ADR-0059 D2): a closure body (a lifted closure item: its leading parameters are the captures) has no
+    // single-root rule — every parameter whose type contains a view, captured views included, is a root. A view of
+    // a closure local or of a by-value capture/parameter stays non-root (`AX_CAP_OUTLIVES_OWNER`).
+    if rv_sym_is_closure(body.sym.v) || ((it as usize) != 0 && rv_sym_is_closure(unsafe { (*it).symbol.v })) {
+        let mut cmask: u64 = 0u64;
+        let mut ci: usize = 1;
+        while ci <= ac {
+            if own_type_has_view(thir, unsafe { (*mir_local_at(body.locals, ci)).ty.v }, false) {
+                cmask = cmask | rv_bit(ci - 1);
+            }
+            ci = ci + 1;
+        }
+        return cmask;
+    }
     if (it as usize) != 0 && (unsafe { (*it).kind }) == HIR_ITEM_FN {
         // A monomorphized instance body is checked against its generic origin's declaration.
         let mut decl_v = rv_declared_fn_type(thir, unsafe { (*it).symbol.v });
@@ -1924,9 +2040,15 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
         if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
            (unsafe { (*bb).terminator.destination.proj_count }) == 0 {
             let roots = unsafe { rv_term_call_roots(view(*body), thir, view((*bb).terminator)) };
-            if roots != 0u64 {
+            let callee_vk = unsafe { rv_term_callee_root_vk(view(*body), thir, view((*bb).terminator)) };
+            if roots != 0u64 || callee_vk != MIR_VIEW_UNKNOWN {
                 let ac = unsafe { (*bb).terminator.arg_count };
                 let mut dest_vk: u8 = MIR_VIEW_UNKNOWN;
+                if callee_vk != MIR_VIEW_UNKNOWN {
+                    // T514g: the closure value (or the holder of a called field) is one more root.
+                    unsafe { (*bb).terminator.func.place.view_kind = callee_vk; }
+                    dest_vk = callee_vk;
+                }
                 let mut a: usize = 0;
                 while a < ac {
                     if (roots & rv_bit(a)) != 0u64 {
@@ -1955,10 +2077,14 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
 // The provenance a call result takes in the callee rule: the union of its root arguments' provenance.
 fn rv_call_result_prov(body: view<MirBody>, thir: view<Thir>, prov: *mut u8, lc: usize, t: view<MirTerminator>) -> u8 {
     let roots = rv_term_call_roots(body, thir, t);
-    if roots == 0u64 {
-        return 0u8;
-    }
     let mut acc: u8 = 0u8;
+    if rv_term_callee_root_vk(body, thir, t) != MIR_VIEW_UNKNOWN {
+        // T514g: a closure's captured views flow into its result.
+        acc = rv_operand_prov(prov, lc, view(t.func));
+    }
+    if roots == 0u64 {
+        return acc;
+    }
     let mut a: usize = 0;
     while a < t.arg_count && a < RV_MAX_ROOT_PARAMS {
         if (roots & rv_bit(a)) != 0u64 {
@@ -2027,8 +2153,17 @@ fn rv_operand_prov(prov: *mut u8, lc: usize, op: view<MirOperand>) -> u8 {
 // Provenance of a `view(place)` / `mut_view(place)`: a reborrow through a deref keeps the provenance of the local
 // it dereferences (a raw pointer has none: building a view from `*p` is the unsafe author's obligation,
 // AXS-CAP-008); a view of a place owned by this frame is local (statics and constants are not).
-fn rv_ref_prov(body: view<MirBody>, prov: *mut u8, lc: usize, p: view<MirPlace>) -> u8 {
+fn rv_ref_prov(body: view<MirBody>, prov: *mut u8, lc: usize, dest_l: usize, p: view<MirPlace>) -> u8 {
     if rv_place_has_deref(p) {
+        return rv_get(prov, lc, p.local.v);
+    }
+    // T514g: `_d = &_v` typed like `_v` itself is the MIR form of a by-view capture of a view variable (a reborrow
+    // of `*_v`, see `compiler.own.cap.cap_ref_is_reborrow`): it keeps `_v`'s provenance. This holds for shared and
+    // `mut` re-captures alike: provenance only says *whose* data a returned view points into (here `*_v`'s), it
+    // takes no part in conflict checking, which `compiler.own.cap` does with the exclusive borrow kept for `mut`.
+    if p.proj_count == 0 && dest_l < lc && (p.local.v as usize) < lc &&
+       (unsafe { (*mir_local_at(body.locals, dest_l)).ty.v }) != 0u32 &&
+       (unsafe { (*mir_local_at(body.locals, dest_l)).ty.v }) == (unsafe { (*mir_local_at(body.locals, p.local.v as usize)).ty.v }) {
         return rv_get(prov, lc, p.local.v);
     }
     let lv = p.local.v as usize;
@@ -2041,9 +2176,9 @@ fn rv_ref_prov(body: view<MirBody>, prov: *mut u8, lc: usize, p: view<MirPlace>)
     RV_LOCAL
 }
 
-fn rv_stmt_prov(body: view<MirBody>, prov: *mut u8, lc: usize, rk: u8, st_rv_place: view<MirPlace>, use_op: view<MirOperand>, ops: *mut MirOperand, opc: usize) -> u8 {
+fn rv_stmt_prov(body: view<MirBody>, prov: *mut u8, lc: usize, dest_l: usize, rk: u8, st_rv_place: view<MirPlace>, use_op: view<MirOperand>, ops: *mut MirOperand, opc: usize) -> u8 {
     if rk == MIR_RVALUE_REF {
-        return rv_ref_prov(body, prov, lc, st_rv_place);
+        return rv_ref_prov(body, prov, lc, dest_l, st_rv_place);
     }
     if rk == MIR_RVALUE_USE {
         return rv_operand_prov(prov, lc, use_op);
@@ -2108,7 +2243,7 @@ pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, roots: u64
                     if dl < lc {
                         let rk = unsafe { (*st).rvalue.kind };
                         let np = unsafe {
-                            rv_stmt_prov(body, prov, lc, rk, view((*st).rvalue.place), view((*st).rvalue.use_op), (*st).rvalue.operands, (*st).rvalue.operand_count)
+                            rv_stmt_prov(body, prov, lc, dl, rk, view((*st).rvalue.place), view((*st).rvalue.use_op), (*st).rvalue.operands, (*st).rvalue.operand_count)
                         };
                         let old = unsafe { *(prov + dl) };
                         if (old | np) != old {
@@ -2147,7 +2282,7 @@ pub fn own_returned_view_check(body: view<MirBody>, thir: view<Thir>, roots: u64
                 if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).place.local.v }) == 0u32 {
                     let rk = unsafe { (*st).rvalue.kind };
                     let np = unsafe {
-                        rv_stmt_prov(body, prov, lc, rk, view((*st).rvalue.place), view((*st).rvalue.use_op), (*st).rvalue.operands, (*st).rvalue.operand_count)
+                        rv_stmt_prov(body, prov, lc, 0, rk, view((*st).rvalue.place), view((*st).rvalue.use_op), (*st).rvalue.operands, (*st).rvalue.operand_count)
                     };
                     if (np & RV_BAD) != 0u8 {
                         let loc = unsafe { Span { file: FileId { v: (*st).location.file.v }, start: (*st).location.start, end: (*st).location.end } };

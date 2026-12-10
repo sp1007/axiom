@@ -8,13 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T513, T514, T538, T514a]
 priority: 162
-status: todo
-attempts: 0
-paths: [compiler/lir, compiler/target/x64/encode.ax, tests/link/freestanding_panic_info, compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/target/x64/isel.ax, compiler/backend/session.ax, compiler/driver/pipeline.ax, tests/link/freestanding]
+status: doing
+attempts: 1
+paths: [compiler/lir, tests/std/freestanding_core/panic_handler_fmt.ax, compiler/target/x64/encode.ax, tests/link/freestanding_panic_info, compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/target/x64/isel.ax, compiler/backend/session.ax, compiler/driver/pipeline.ax, tests/link/freestanding]
 locks: []
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, spec/decisions/ADR-0004-self-host-subset-additions.md, 0143, tasks/0359, tasks/0471]
 covers: [REQ-OWNER-011, REQ-RT-018]
-started: 2026-12-09 19:05:50
+started: 2026-12-10 10:28:39
 ---
 # T514c — E13.3: `PanicInfo` forwarding to `@panic_handler`
 
@@ -61,3 +61,4 @@ REQ-OWNER-011 (a kernel's panic screen).
 
 ## Note (2026-12-09, orchestrator)
 First attempt reported needs-paths without writing code (see `_workspaces/reports/T514c-report.md`): the panic message is dropped in MIR (`compiler/mir/builder.ax`), the location needs the source DB (driver), and passing a `PanicInfo` pointer touches isel/backend session/pipeline. Paths widened accordingly; the hosted `axiom_panic(ptr, len)` path must stay unchanged; update the T513 fixture `tests/link/freestanding/fixtures/fs_panic_handler.ax` (expects `info.line == 0`) and its oracle.
+- 2026-12-10 10:28:39 started (attempt 1) 
