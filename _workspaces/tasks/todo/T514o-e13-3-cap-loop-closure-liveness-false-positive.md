@@ -66,3 +66,7 @@ while i < 3u32 { let mut g = || { x = x + 10u32 }; g(); let r = view(x); acc = a
 
 ## Note (2026-12-10, from T514m report)
 Also covers: in one function, a closure that reads an owner followed by a closure that writes the same owner is wrongly rejected with AX_CAP_CONFLICT_MUT (pre-existing; repro in `_workspaces/reports/T514m-report.md`).
+
+## Note (2026-12-10, from T514m QA)
+- Also cover the straight-line case: a closure taking `mut_view(s)` followed by another `mut_view(s)` after the closure's last call is wrongly rejected with AX_CAP_CONFLICT_MUT (repro `_workspaces/reports/repros-T514m/vp7.ax`).
+- Also cover a *writing* closure nested inside a loop body.

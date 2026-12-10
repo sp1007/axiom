@@ -88,3 +88,6 @@ checked against active capabilities, so `let m = mut_view(a); a = 9u32; *m = 7u3
 ## Log
 - 2026-12-09 created by architect (triage of T514d QA follow-ups, ADR-0059 D3)
 - 2026-12-10 architect: scope extended with moves of an owner while a capability is live, direct and through closures (T514g QA Follow-up 3)
+
+## Note (2026-12-10, from T514m QA)
+Assigning to `s.y` while a closure that reads `s` is still live is accepted (top level and nested); include the nested form in the tests.
