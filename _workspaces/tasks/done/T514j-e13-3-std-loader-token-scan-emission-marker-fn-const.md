@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T514a, T514b]
 priority: 162
-status: doing
+status: done
 attempts: 1
 paths: [tests/driver/std_loader_determinism, compiler/driver/pipeline.ax, compiler/driver/stages, tests/link/freestanding_reachability]
 locks: []
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/SPEC-01-lexical.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, tasks/0788, 0257]
 covers: [REQ-LNK-679, REQ-DRV-012]
 started: 2026-12-11 08:57:57
-agent: T514j-impl
+finished: 2026-12-11 10:33:52
 ---
 # T514j — Std loader driven by code, not comment text; emission marker hardening
 
@@ -85,3 +85,4 @@ constant as a symbol reference only when it is a function constant. A future bui
 - 2026-12-11 00:19:01 started (attempt 1) 
 - 2026-12-11 08:57:24 requeue: 429 quota + server restart (infrastructure failure: attempt refunded)
 - 2026-12-11 08:57:57 started (attempt 1) T514j-impl
+- 2026-12-11 10:33:52 accepted by QA -> done

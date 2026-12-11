@@ -25,6 +25,7 @@ FREESTANDING = (
     "foreign_box_layout_two_owners.ax",
     "alloc_box_vec_in_drop.ax",
     "type_arg_builtin_sweep.ax",
+    "marker_fn_const_only_sweep.ax",
 )
 HOSTED = "hosted_trace_poll_still_links.ax"
 TRACE_FNS = ("trace_poll", "trace_suspend", "trace_wake", "trace_resume", "trace_complete", "trace_cancel_drop")
