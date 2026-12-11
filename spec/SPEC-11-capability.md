@@ -4,7 +4,7 @@
 Đặc tả này quy định hệ thống Capability (`view<T>` và `mut_view<T>`). Axiom không đòi hỏi lập trình viên viết lifetime annotation, compiler sẽ tự động kiểm tra owner-outlives. Chấp nhận *implicit temporary views* cho biểu thức và method receiver (chỉ sống đến hết statement). Cho phép *stored views* (view nằm trong struct) với điều kiện struct không outlive owner và cấm self-reference. Capability có tính chất độc quyền rạch ròi: `view` chỉ được đọc, `mut_view` đọc/ghi độc quyền.
 Con trỏ thô từ `address_of`/`address_of_mut` không phải capability (AXS-CAP-008); local kiểu view khai báo sau owner chết trước khi owner bị drop ở cuối scope (AXS-CAP-009) — ADR-0036.
 Hàm được trả về `view`/`mut_view` nếu có đúng một tham số gốc (ưu tiên `self`); view trả về giữ khoản mượn của đối số gốc ở chỗ gọi (AXS-CAP-010) — ADR-0058.
-Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059. Với hàm generic, mọi tham số có kiểu khai báo nhắc tới tham số kiểu và kiểu sau thế chứa view cũng là gốc (cả hai phía, bất kể kiểu trả về); phân tích không bao giờ bỏ gốc khi tràn số slot mà mở rộng (ADR-0059 A1, A2); kết quả ghi vào projection (`h.v = f(..)`) do local gốc giữ (cập nhật yếu), aggregate nhiều view giữ capability của mọi thành phần (A3). Truyền `mut_view` tới vùng chứa có view (`vec_push(mut_view(v), view(s.x))`) làm local gốc giữ thêm capability của các đối số chứa view khác, và capability của local đó mang theo chúng (bắc cầu) (A4).
+Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059. Với hàm generic, mọi tham số có kiểu khai báo nhắc tới tham số kiểu và kiểu sau thế chứa view cũng là gốc (cả hai phía, bất kể kiểu trả về); phân tích không bao giờ bỏ gốc khi tràn số slot mà mở rộng (ADR-0059 A1, A2); kết quả ghi vào projection (`h.v = f(..)`) do local gốc giữ (cập nhật yếu), aggregate nhiều view giữ capability của mọi thành phần (A3). Truyền `mut_view` tới vùng chứa có view (`vec_push(mut_view(v), view(s.x))`) làm local gốc giữ thêm capability của các đối số chứa view khác, và capability của local đó mang theo chúng (bắc cầu) (A4). Bản tạm `mut_view` truyền trực tiếp làm đối số gọi hàm được đặt chỗ hai pha (two-phase activation): cho phép READ trực tiếp owner ở các đối số sau trước khi lệnh gọi thực thi, trong khi WRITE/MOVE/drop và biến có tên vẫn bị từ chối (AXS-CAP-011, ADR-0061).
 
 ## 1. Capability Semantics
 
@@ -117,6 +117,15 @@ Overlap follows AXS-CAP-003 (disjoint fields allowed, unknown overlap conflicts)
 AXS-CAP-004 (`AX_CAP_OUTLIVES_OWNER`). Accesses through the capability itself (`*m = 7u32`) and through raw
 pointers (AXS-CAP-008) are not owner accesses. [ADR-0059 D3; T514h; REQ-CAP-034, REQ-CAP-035]
 
+**Two-phase activation for temporary call-argument `mut_view`s.** An unnamed compiler temporary (`MIR_LOCAL_TEMP`)
+initialized by a direct `mut_view(...)` (`MIR_RVALUE_REF`, not a returned view `CAP_VK_RETURNED`) whose sole use
+in the body is as a direct argument of a single `Call` terminator (not live after the call) is *reserved* from its
+creation until that call executes (*activation*). While reserved, direct owner READs in later arguments of the
+same call (including `f(mut_view(*b), b.n)` and direct `Copy` arguments of the call) are allowed; direct owner
+WRITEs (`AX_CAP_CONFLICT_MUT`), MOVEs/drops (`AX_CAP_OUTLIVES_OWNER`), and conflicting `view`/`mut_view` creations
+(AXS-CAP-003) remain rejected. Named `let` bindings (`let m = mut_view(a); let y = a; f(m)`) and returned-view
+temporaries (`g(first(mut_view(a)), a.x)`) are never reserved and remain `AX_CAP_CONFLICT_READ`. [ADR-0061; T514h]
+
 ## 2. Requirements for MIR
 
 The MIR must carry:
@@ -154,9 +163,14 @@ The MIR must carry:
 | AXS-CAP-011 | `let m = mut_view(a); let y = a; *m = 7u32;` | No (`AX_CAP_CONFLICT_READ`) | T514h |
 | AXS-CAP-011 | `let v = view(a); a = 9u32; use(v);` | No (`AX_CAP_CONFLICT_MUT`) | T514h |
 | AXS-CAP-011 | `let m = mut_view(s.x); s.y = 1u32; *m = 2u32;` | Yes (disjoint fields) | T514h |
+| AXS-CAP-011 | `f(mut_view(*b), b.n)` / `bump(mut_view(a), a)` | Yes (two-phase temporary call-arg `mut_view`, ADR-0061) | T514h |
+| AXS-CAP-011 | `bump(mut_view(a), { a = 9u32; 1u32 })` | No (`AX_CAP_CONFLICT_MUT`: write during reservation, ADR-0061) | T514h |
+| AXS-CAP-011 | `take(mut_view(s), consume(s))` | No (`AX_CAP_OUTLIVES_OWNER`: move during reservation, ADR-0061) | T514h |
+| AXS-CAP-011 | `let m = mut_view(a); let y = a; bump(m, y)` | No (`AX_CAP_CONFLICT_READ`: named local not reserved, ADR-0061) | T514h |
 
 ## References
 - `docs/base/specs/0177`, `docs/base/tasks/0541`, `docs/base/tasks/0270`
 - [ADR-0014](../decisions/ADR-0014-ownership-capabilities-drop-semantics.md)
 - [ADR-0058](../decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md) (AXS-CAP-010)
 - [ADR-0059](../decisions/ADR-0059-view-roots-generic-closure-owner-access.md) (AXS-CAP-010 call-site roots, AXS-CAP-011)
+- [ADR-0061](../decisions/ADR-0061-two-phase-call-arg-mut-view.md) (AXS-CAP-011 two-phase call-argument `mut_view` activation)

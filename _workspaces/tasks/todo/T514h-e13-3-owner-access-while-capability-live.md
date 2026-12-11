@@ -12,8 +12,10 @@ status: todo
 attempts: 0
 paths: [compiler/own, tests/ui/cap_owner_access, tests/run/cap_owner_access]
 locks: []
-spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, spec/decisions/ADR-0036-assignment-drop-raw-store-cap-followups.md, 0124, tasks/0486]
+spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, spec/decisions/ADR-0061-two-phase-call-arg-mut-view.md, spec/decisions/ADR-0036-assignment-drop-raw-store-cap-followups.md, 0124, tasks/0486]
 covers: [REQ-CAP-034, REQ-CAP-035, REQ-CAP-015, REQ-CAP-146, REQ-CAP-026]
+started: 2026-12-11 00:19:00
+unblocks: 1
 ---
 # T514h — Owner access while a capability is live
 
@@ -32,6 +34,12 @@ checked against active capabilities, so `let m = mut_view(a); a = 9u32; *m = 7u3
   - READ vs live `mut_view` → `AX_CAP_CONFLICT_READ`; WRITE vs live `view`/`mut_view` → `AX_CAP_CONFLICT_MUT`.
   - Not owner accesses: accesses through the capability (`*m = ..`, `m.x`), raw-pointer derefs (AXS-CAP-008), the
     initialising write of the capability's own local, moves and drops (stay AXS-CAP-004 `AX_CAP_OUTLIVES_OWNER`).
+  - **Two-phase activation for temporary call-argument `mut_view`s (ADR-0061):** an unnamed compiler temporary
+    (`MIR_LOCAL_TEMP`) initialized by `MIR_RVALUE_REF` (`mut_view(...)`, not `CAP_VK_RETURNED`) whose sole use in the
+    body is as a direct argument of a single `Call` terminator (not live after the call) is *reserved* until that call
+    executes. While reserved, skip READ conflicts against it (allowing `f(mut_view(*b), b.n)` and `bump(mut_view(a), a)`
+    across the 84 self-host sites); WRITEs (`AX_CAP_CONFLICT_MUT`), MOVEs/drops (`AX_CAP_OUTLIVES_OWNER`), named
+    `let m = mut_view(a)` bindings, and returned-view temporaries (`CAP_VK_RETURNED`) remain rejected.
 - **Moves of an owner while an overlapping capability is live** (folded in from T514g QA Follow-up 3, architect
   triage 2026-12-10). A move (by-value pass, `let n = s`, return, move into an aggregate or a closure environment)
   of an owner place, or of a projection overlapping a live capability's region, ends the owner while the capability
@@ -63,7 +71,12 @@ checked against active capabilities, so `let m = mut_view(a); a = 9u32; *m = 7u3
   (`AX_CAP_CONFLICT_READ`).
 - [ ] Positive ui tests (no diagnostic): `let m = mut_view(s.x); s.y = 1u32; *m = 2u32` (disjoint fields); owner read
   after the last use of `m`; owner read while only `view`s are live; owner write after a raw pointer was taken in
-  `unsafe` (AXS-CAP-008).
+  `unsafe` (AXS-CAP-008); two-phase temporary call-argument reads `bump(mut_view(a), a)` and `fl_put(mut_view(*b), b.n)`
+  (ADR-0061).
+- [ ] Negative two-phase boundary ui tests (ADR-0061): write in a later call argument `bump(mut_view(a), { a = 9u32; 1u32 })`
+  (`AX_CAP_CONFLICT_MUT`); move in a later call argument `take(mut_view(s), consume(s))` (`AX_CAP_OUTLIVES_OWNER`);
+  named local `let m = mut_view(a); let y = a; bump(m, y)` (`AX_CAP_CONFLICT_READ`); returned-view temporary
+  `g(first(mut_view(a)), a.x)` (`AX_CAP_CONFLICT_READ`).
 - [ ] Move cases in `tests/ui/cap_owner_access/` (each `AX_CAP_OUTLIVES_OWNER` at the move):
   `let r = view(s.x); let n = consume(s); *r`; `let m = mut_view(s); let t = s; *m = ..`; a closure capturing
   `view(s)` called after `consume(s)`; the result of a closure returning a view of captured `s`, used after
@@ -91,3 +104,11 @@ checked against active capabilities, so `let m = mut_view(a); a = 9u32; *m = 7u3
 
 ## Note (2026-12-10, from T514m QA)
 Assigning to `s.y` while a closure that reads `s` is still live is accepted (top level and nested); include the nested form in the tests.
+- 2026-12-10 20:59:14 started (attempt 1) 
+- 2026-12-10 21:45:58 requeue: restart: previous session ended (quota) (not charged: attempt refunded)
+- 2026-12-10 21:46:20 started (attempt 1) T514h-impl
+- 2026-12-11 00:18:52 requeue: previous session died mid-impl; continue from the files (not charged: attempt refunded)
+- 2026-12-11 00:19:00 started (attempt 1) 
+- 2026-12-11 01:24:27 block: self-host rejected: 84 compiler/ sites f(mut_view(*b), b.n) hit AX_CAP_CONFLICT_READ; needs architect decision (two-phase arg activation vs fix task). Partial work saved in _workspaces/patches/T514h-own.patch + T514h-tests.tar
+- 2026-12-11 architect unblock (ADR-0061): adopted two-phase activation for temporary call-argument `mut_view`s (SPEC-11 AXS-CAP-011); apply saved partial work (`_workspaces/patches/T514h-own.patch` + `T514h-tests.tar`), add two-phase reservation check + positive/negative boundary tests, and re-verify self-host fixed point.
+- 2026-12-11 09:01:29 unblocked (cycle 1) 

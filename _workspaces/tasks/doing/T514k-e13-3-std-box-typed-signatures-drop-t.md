@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T514b]
 priority: 162
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/alloc/box.ax, tests/run/box_typed, tests/run/global_allocator, tests/std/global_alloc_dispatch]
 locks: [tests/std/alloc/qa_box.ax, tests/std/alloc/qa_vec_box.ax]
 spec: [spec/SPEC-12-drop.md, spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, 0125, tasks/0415]
 covers: [REQ-FFI-005, REQ-RES-170]
+started: 2026-12-11 08:57:58
+agent: T514k-impl
 ---
 # T514k — Typed `Box<T>` in `std.alloc.box`
 
@@ -66,3 +68,4 @@ only the typeck side of unresolved struct arguments.
 
 ## Note from T514b QA (2026-12-09)
 - Also switch the T514b tests in `tests/run/global_allocator/` (and `tests/std/global_alloc_dispatch/`) from hand-built `Box<T>` to `box_new`, and add a Drop-through-`box_new` regression test; the native image of a bare-`Box` `box_new` currently fails to load (`Box.dll` missing).
+- 2026-12-11 08:57:58 started (attempt 1) T514k-impl
