@@ -10,10 +10,12 @@ depends: [T514g, T514h]
 priority: 162
 status: todo
 attempts: 0
-paths: [compiler/own, tests/ui/cap_proj_dest_aggregate, tests/run/cap_proj_dest_aggregate, tools/affected_map.txt]
+paths: [compiler/own, tests/ui/cap_proj_dest_aggregate, tests/run/cap_proj_dest_aggregate, tests/run/closure/qa_mixed_captures.ax, tools/affected_map.txt]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, 0124]
 covers: [REQ-CAP-145, REQ-CAP-026, REQ-CAP-019]
+started: 2026-12-13 14:03:49
+unblocks: 1
 ---
 # T514l — Projected call destinations and multi-view aggregates hold all their capabilities
 
@@ -39,6 +41,11 @@ AXS-CAP-010 ("Projected destinations and multi-view aggregates"):
   projecting a view out of it carry all capabilities.
 - Keep width 1 and the current cost for bodies with neither multi-root calls nor multi-view aggregates.
 - Duplicate capabilities on the same place stay merged (exclusive wins), as in T514f.
+- Update `tests/run/closure/qa_mixed_captures.ax` so it conforms to SPEC-11 AXS-CAP-010/011 (ADR-0059 A3 + D3):
+  the closure `c` captures `(view(a), mut_view(b), view(s))`, so reading `b` directly between the two calls to `c`
+  (`if b != 25`) is legitimately rejected with `AX_CAP_CONFLICT_READ`. Remove only that intermediate read of `b`
+  (checking `b == 30` after `c`'s last call, while keeping `r1 == 65`, `r2 == 70`, and all mixed-capture semantics
+  intact). Do **not** weaken the capability rule.
 
 ## Acceptance
 - [ ] `tests/ui/cap_proj_dest_aggregate/` (compile-fail, `AX_CAP_OUTLIVES_OWNER` with the exact span): projected
@@ -51,8 +58,10 @@ AXS-CAP-010 ("Projected destinations and multi-view aggregates"):
 - [ ] Accepted cases (run tests, `modes: interp native`, observable stdout + exit code): the same shapes with every
   owner alive; a weak update that keeps an older capability alive is accepted when the older owner also lives.
 - [ ] A body with an aggregate of 9 distinct views (one owner dying) is rejected (overflow widens, A2).
+- [ ] `tests/run/closure/qa_mixed_captures.ax` updated to check `b` only after `c`'s last call (preserving all
+  mixed-capture assertions: `r1 == 65`, `r2 == 70`, `b == 30`) and passes in `interp`, `native`, `native-O1`.
 - [ ] No regression: `tests/ui/cap`, `tests/ui/cap_return_view`, `tests/ui/cap_return_view_generic`,
-  `tests/run/cap*`, `tests/ui/closure`, `tests/ui/own`, `tests/run/own`, `tests/verify/own`,
+  `tests/run/cap*`, `tests/ui/closure`, `tests/run/closure`, `tests/ui/own`, `tests/run/own`, `tests/verify/own`,
   `tests/conformance/adversarial`, `tests/selfhost/own`, `tests/selfhost/cap` and the per-task gate suite pass in
   `build-snap-T514l`; the compiler still builds itself (stage 2) with the new analysis; `archcheck.py` is clean.
 - [ ] Any `compiler/` or `std/` source the new rule rejects is listed as a blocker with file:line (do not weaken
@@ -75,3 +84,6 @@ AXS-CAP-010 ("Projected destinations and multi-view aggregates"):
 ## Log
 - 2026-12-10 created by architect (T514f QA follow-ups 1 and 2, merged: both live in the returned-view marking and
   the capability slot dataflow of `compiler/own`; ADR-0059 A3)
+- 2026-12-13 14:03:49 started (attempt 1) T514l-impl
+- 2026-12-13 15:38:31 block: QA round 0 F1: tests/run/closure/qa_mixed_captures.ax violates AXS-CAP-010/011 (reads b while closure mut_view(b) is live) and is outside T514l paths:; needs architect to grant path or update test
+- 2026-12-13 15:39:20 unblocked (cycle 1) 
