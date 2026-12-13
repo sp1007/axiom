@@ -4,6 +4,8 @@
 // compiler.verify into CompilerSession.
 module compiler.interp_opt.session
 
+use std.core.host.args_count
+use std.core.host.arg
 use compiler.kernel.arena.Arena
 use compiler.kernel.arena.arena_new
 use compiler.kernel.arena.arena_alloc_raw
@@ -26,6 +28,7 @@ use compiler.diag.code.AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP
 use compiler.diag.code.AX_TYPE_INVALID_TLS_DECL
 use compiler.diag.code.AX_CONST_OVERFLOW
 use compiler.diag.code.AX_VERIFY_MIR_SYNTAX
+use compiler.diag.code.AX_TARGET_UNKNOWN_FEATURE
 use compiler.diag.format.DiagBuffer
 use compiler.diag.emitter.Diagnostic
 use compiler.diag.emitter.DiagLabel
@@ -79,6 +82,8 @@ use compiler.hir.hir.HirParam
 use compiler.hir.hir.HirStmt
 use compiler.hir.hir.HirType
 use compiler.hir.hir.HirVariantDecl
+use compiler.hir.hir.X64_FEATURE_BASELINE
+use compiler.hir.hir.x64_parse_cli_target_features
 use compiler.types.types.TY_ERROR
 use compiler.types.types.TY_UNIT
 use compiler.types.types.TY_BOOL
@@ -167,6 +172,7 @@ use compiler.verify.verifier.verify_mir_drop_flags
 use compiler.verify.verifier.verify_parse_mir
 use compiler.opt.opt_run_in_arena
 use compiler.interp.InterpValue
+use compiler.interp.INTERP_DEFAULT_CPU_FEATURES
 use compiler.interp.MirBodyMap
 use compiler.interp.InterpConstEvalCtx
 use compiler.interp.interp_mul_usize
@@ -1635,6 +1641,123 @@ pub fn session_find_entry_fn(hir: view<HirFile>) -> *mut HirItem {
     0 as *mut HirItem
 }
 
+// T477 (SPEC-44 AXS-CPU-023): read `--interp-cpu-features=<list>` from process CLI args (before `--`).
+fn sess_is_interp_cpu_features_prefix(buf: *const u8, n: usize) -> usize {
+    // "--interp-cpu-feature" (20) or "--interp-cpu-features" (21)
+    if n < 20 {
+        return 0;
+    }
+    let base_ok = unsafe {
+        *(buf + 0) == 45u8 && *(buf + 1) == 45u8 &&
+        *(buf + 2) == 105u8 && *(buf + 3) == 110u8 &&
+        *(buf + 4) == 116u8 && *(buf + 5) == 101u8 &&
+        *(buf + 6) == 114u8 && *(buf + 7) == 112u8 &&
+        *(buf + 8) == 45u8 &&
+        *(buf + 9) == 99u8 && *(buf + 10) == 112u8 &&
+        *(buf + 11) == 117u8 && *(buf + 12) == 45u8 &&
+        *(buf + 13) == 102u8 && *(buf + 14) == 101u8 &&
+        *(buf + 15) == 97u8 && *(buf + 16) == 116u8 &&
+        *(buf + 17) == 117u8 && *(buf + 18) == 114u8 &&
+        *(buf + 19) == 101u8
+    };
+    if !base_ok {
+        return 0;
+    }
+    if n == 20 {
+        return 20;
+    }
+    let b20 = unsafe { *(buf + 20) };
+    if b20 == 61u8 {
+        return 20;
+    }
+    if b20 == 115u8 {
+        if n == 21 || (unsafe { *(buf + 21) }) == 61u8 {
+            return 21;
+        }
+    }
+    0
+}
+
+fn session_read_interp_cpu_features(
+    sess: mut_view<CompilerSession>,
+    main_fid: FileId,
+    out_mask: mut_view<u64>
+) -> bool {
+    *out_mask = INTERP_DEFAULT_CPU_FEATURES;
+    let argc = args_count();
+    let mut arg_buf: [512]u8 = [0u8; 512];
+    let mut val_buf: [512]u8 = [0u8; 512];
+    let mut val_len: usize = 0;
+    let mut has_val: bool = false;
+    let arg_ptr = unsafe { address_of_mut(arg_buf[0]) };
+    let val_ptr = unsafe { address_of_mut(val_buf[0]) };
+
+    let mut i: usize = 1;
+    while i < argc {
+        let got = unsafe { arg(i, arg_ptr, 511) };
+        if got > 0 {
+            let n = got as usize;
+            if n == 2 && (unsafe { *arg_ptr }) == 45u8 && (unsafe { *(arg_ptr + 1) }) == 45u8 {
+                break;
+            }
+            let pfx_len = sess_is_interp_cpu_features_prefix(arg_ptr as *const u8, n);
+            if pfx_len > 0 {
+                if n > pfx_len && (unsafe { *(arg_ptr + pfx_len) }) == 61u8 {
+                    let vstart = pfx_len + 1;
+                    let vlen = n - vstart;
+                    unsafe { interp_copy_bytes(val_ptr, (arg_ptr as *const u8) + vstart, vlen); }
+                    val_len = vlen;
+                    has_val = true;
+                } else if n == pfx_len && i + 1 < argc {
+                    i = i + 1;
+                    let vgot = unsafe { arg(i, val_ptr, 511) };
+                    if vgot >= 0 {
+                        val_len = vgot as usize;
+                        has_val = true;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    if !has_val {
+        return true;
+    }
+    let sv = StrView { ptr: val_ptr as *const u8, len: val_len };
+    let mut parsed: u64 = X64_FEATURE_BASELINE;
+    let mut bad_tok = StrView { ptr: 0 as *const u8, len: 0 };
+    if x64_parse_cli_target_features(view(sv), X64_FEATURE_BASELINE, mut_view(parsed), mut_view(bad_tok)) {
+        *out_mask = parsed;
+        return true;
+    }
+    let sp = Span { file: FileId { v: main_fid.v }, start: 0u32, end: 0u32 };
+    let msg_len = bad_tok.len;
+    let msg_buf = arena_alloc_raw(mut_view(sess.diag_sink.arena), msg_len + 1, 1);
+    if msg_len > 0 && (bad_tok.ptr as usize) != 0 {
+        unsafe { interp_copy_bytes(msg_buf, bad_tok.ptr, msg_len); }
+    }
+    unsafe { *(msg_buf + msg_len) = 0u8; }
+    let d = Diagnostic {
+        code: DiagCode { v: AX_TARGET_UNKNOWN_FEATURE },
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: msg_buf as *const u8, len: msg_len },
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(sess.diag_sink), view(d));
+    false
+}
+
 pub fn session_run_interp_with_args(
     sess: mut_view<CompilerSession>,
     mir_arena: mut_view<Arena>,
@@ -1706,6 +1829,13 @@ pub fn session_run_interp_with_args(
         return 1;
     }
 
+    let mut cpu_mask: u64 = INTERP_DEFAULT_CPU_FEATURES;
+    let cpu_fid = FileId { v: main_fid.v };
+    if !session_read_interp_cpu_features(mut_view(*sess), cpu_fid, mut_view(cpu_mask)) {
+        mir_body_map_free(mut_view(mir_map));
+        return 1;
+    }
+
     let ctx_ptr = interp_ctx_alloc_zeroed();
     interp_ctx_init(
         unsafe { mut_view(*ctx_ptr) },
@@ -1724,6 +1854,7 @@ pub fn session_run_interp_with_args(
         out_buf,
         capture_stdout
     );
+    unsafe { (*ctx_ptr).cpu_features = cpu_mask; }
     interp_host_init(unsafe { mut_view(*ctx_ptr) });
     interp_host_set_custom_args(unsafe { mut_view(*ctx_ptr) }, true);
     if arg0.len > 0 && (arg0.ptr as usize) != 0 {
@@ -1946,6 +2077,15 @@ pub fn session_interp_mir_text(
         }
     }
 
+    let mut cpu_mask: u64 = INTERP_DEFAULT_CPU_FEATURES;
+    let cpu_fid = FileId { v: 0u32 };
+    if !session_read_interp_cpu_features(mut_view(*sess), cpu_fid, mut_view(cpu_mask)) {
+        unsafe {
+            thir_free(mut_view(*thir_ptr));
+        }
+        return 1;
+    }
+
     let ctx_ptr = interp_ctx_alloc_zeroed();
     interp_ctx_init(
         unsafe { mut_view(*ctx_ptr) },
@@ -1964,6 +2104,7 @@ pub fn session_interp_mir_text(
         out_buf,
         capture_stdout
     );
+    unsafe { (*ctx_ptr).cpu_features = cpu_mask; }
     interp_host_init(unsafe { mut_view(*ctx_ptr) });
 
     let ret_buf = unsafe { arena_alloc_raw(mut_view((*ctx_ptr).arena), 64, 16) };

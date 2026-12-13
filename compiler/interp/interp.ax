@@ -370,6 +370,7 @@ use compiler.interp.value.interp_register_const_allocs
 use compiler.interp.value.interp_report_ffi_not_in_oracle
 use compiler.interp.value.interp_report_stack_limit
 use compiler.interp.value.interp_report_ub
+use compiler.interp.value.interp_report_ub_sv
 use compiler.interp.value.interp_resolve_synth_ptr
 use compiler.interp.value.interp_sv_eq
 use compiler.interp.value.interp_u8_ptr_at
@@ -3004,6 +3005,131 @@ fn resolve_or_build_mir_body(ctx: mut_view<InterpCtx>, func: *mut HirItem) -> *m
     body
 }
 
+// T477 (SPEC-44 AXS-CPU-023): deterministic CPUID / XGETBV simulation and target-feature trap.
+// "cpuid_count" (0..11), "xgetbv" (11..17), "unsupported target feature in --interp-cpu-features" (17..68).
+const INTERP_ARCH_STR_BYTES: [68]u8 = [
+    99u8, 112u8, 117u8, 105u8, 100u8, 95u8, 99u8, 111u8, 117u8, 110u8, 116u8,
+    120u8, 103u8, 101u8, 116u8, 98u8, 118u8,
+    117u8, 110u8, 115u8, 117u8, 112u8, 112u8, 111u8, 114u8, 116u8, 101u8, 100u8, 32u8,
+    116u8, 97u8, 114u8, 103u8, 101u8, 116u8, 32u8,
+    102u8, 101u8, 97u8, 116u8, 117u8, 114u8, 101u8, 32u8,
+    105u8, 110u8, 32u8,
+    45u8, 45u8, 105u8, 110u8, 116u8, 101u8, 114u8, 112u8, 45u8,
+    99u8, 112u8, 117u8, 45u8,
+    102u8, 101u8, 97u8, 116u8, 117u8, 114u8, 101u8, 115u8,
+];
+
+fn interp_arch_sv_eq(sv: view<StrView>, off: usize, n: usize) -> bool {
+    if sv.len != n || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *(sv.ptr + i) }) != INTERP_ARCH_STR_BYTES[off + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn interp_sim_cpuid_count(feats: u64, leaf: u32, subleaf: u32, out_ret_ptr: *mut u8) {
+    let mut eax: u32 = 0u32;
+    let mut ebx: u32 = 0u32;
+    let mut ecx: u32 = 0u32;
+    let mut edx: u32 = 0u32;
+
+    if leaf == 0u32 {
+        eax = 7u32;
+        ebx = 0x6F697841u32; // "Axio"
+        edx = 0x61724F6Du32; // "mOra"
+        ecx = 0x20656C63u32; // "cle "
+    } else if leaf == 1u32 {
+        if (feats & (1u64 << 0u64)) != 0u64 { edx = edx | (1u32 << 25u32); } // sse
+        if (feats & (1u64 << 1u64)) != 0u64 { edx = edx | (1u32 << 26u32); } // sse2
+        if (feats & (1u64 << 2u64)) != 0u64 { ecx = ecx | (1u32 << 0u32); }  // sse3
+        if (feats & (1u64 << 3u64)) != 0u64 { ecx = ecx | (1u32 << 9u32); }  // ssse3
+        if (feats & (1u64 << 12u64)) != 0u64 { ecx = ecx | (1u32 << 12u32); } // fma
+        if (feats & (1u64 << 4u64)) != 0u64 { ecx = ecx | (1u32 << 19u32); } // sse4.1
+        if (feats & (1u64 << 5u64)) != 0u64 { ecx = ecx | (1u32 << 20u32); } // sse4.2
+        if (feats & (1u64 << 6u64)) != 0u64 { ecx = ecx | (1u32 << 23u32); } // popcnt
+        // XSAVE (26) + OSXSAVE (27) always reported so XGETBV(0) XCR0 gate is exercised deterministically.
+        ecx = ecx | (1u32 << 26u32) | (1u32 << 27u32);
+        if (feats & (1u64 << 10u64)) != 0u64 { ecx = ecx | (1u32 << 28u32); } // avx
+    } else if leaf == 7u32 && subleaf == 0u32 {
+        if (feats & (1u64 << 8u64)) != 0u64 { ebx = ebx | (1u32 << 3u32); }   // bmi1
+        if (feats & (1u64 << 11u64)) != 0u64 { ebx = ebx | (1u32 << 5u32); }  // avx2
+        if (feats & (1u64 << 9u64)) != 0u64 { ebx = ebx | (1u32 << 8u32); }   // bmi2
+        if (feats & (1u64 << 13u64)) != 0u64 { ebx = ebx | (1u32 << 16u32); } // avx512f
+    } else if leaf == 0x8000_0000u32 {
+        eax = 0x8000_0001u32;
+    } else if leaf == 0x8000_0001u32 {
+        if (feats & (1u64 << 7u64)) != 0u64 { ecx = ecx | (1u32 << 5u32); }   // lzcnt
+    }
+
+    if (out_ret_ptr as usize) != 0 {
+        unsafe {
+            *(out_ret_ptr as *mut u32) = eax;
+            *((out_ret_ptr + 4) as *mut u32) = ebx;
+            *((out_ret_ptr + 8) as *mut u32) = ecx;
+            *((out_ret_ptr + 12) as *mut u32) = edx;
+        }
+    }
+}
+
+fn interp_sim_xgetbv(feats: u64, xcr: u32) -> u64 {
+    if xcr != 0u32 {
+        return 0u64;
+    }
+    if (feats & (1u64 << 13u64)) != 0u64 {
+        return 0xE7u64; // x87 + XMM + YMM + opmask + ZMM_Hi256 + Hi16_ZMM
+    }
+    if (feats & (1u64 << 10u64)) != 0u64 {
+        return 0x07u64; // x87 + XMM + YMM
+    }
+    0x03u64 // x87 + XMM only
+}
+
+fn interp_try_eval_arch_cpuid_xgetbv(
+    ctx: mut_view<InterpCtx>,
+    func: *mut HirItem,
+    args_raw: *mut InterpValue,
+    arg_count: usize,
+    out_ret_ptr: *mut u8,
+    out_ret_size: usize
+) -> bool {
+    if (ctx.interner as usize) == 0 || (func as usize) == 0 {
+        return false;
+    }
+    let name_id = unsafe { (*func).name.v };
+    if name_id == 0u32 {
+        return false;
+    }
+    let name = unsafe { interner_get(view(*ctx.interner), StrId { v: name_id }) };
+    if arg_count == 2 && out_ret_size >= 16 && interp_arch_sv_eq(view(name), 0, 11) {
+        let mut leaf: u32 = 0u32;
+        let mut subleaf: u32 = 0u32;
+        if (args_raw as usize) != 0 {
+            leaf = unsafe { (*interp_val_at(args_raw, 0)).vals[0] as u32 };
+            subleaf = unsafe { (*interp_val_at(args_raw, 1)).vals[0] as u32 };
+        }
+        interp_sim_cpuid_count(ctx.cpu_features, leaf, subleaf, out_ret_ptr);
+        return true;
+    }
+    if arg_count == 1 && out_ret_size >= 8 && interp_arch_sv_eq(view(name), 11, 6) {
+        let mut xcr: u32 = 0u32;
+        if (args_raw as usize) != 0 {
+            xcr = unsafe { (*interp_val_at(args_raw, 0)).vals[0] as u32 };
+        }
+        let val = interp_sim_xgetbv(ctx.cpu_features, xcr);
+        if (out_ret_ptr as usize) != 0 {
+            unsafe { *(out_ret_ptr as *mut u64) = val; }
+        }
+        return true;
+    }
+    false
+}
+
 pub fn eval_call_into(
     ctx: mut_view<InterpCtx>,
     func_in: *mut HirItem,
@@ -3039,6 +3165,24 @@ pub fn eval_call_into(
     }
 
     let mut func = func_in;
+    // T477 (SPEC-44 AXS-CPU-023 rule 3): trap with AX_UNSAFE_INTERP_UB (exit 125) when entering a
+    // `@target_feature` function whose required features are not enabled in `--interp-cpu-features`.
+    if !ctx.is_comptime {
+        let req_feats = unsafe { (*func).target_features };
+        if req_feats != 0u64 && (req_feats & (ctx.cpu_features ^ 0xFFFFFFFFFFFFFFFFu64)) != 0u64 {
+            let ub_msg = StrView {
+                ptr: unsafe { address_of(INTERP_ARCH_STR_BYTES[17]) },
+                len: 51,
+            };
+            interp_report_ub_sv(mut_view(*ctx), ub_msg);
+            ctx.call_depth = ctx.call_depth - 1;
+            return;
+        }
+    }
+    if interp_try_eval_arch_cpuid_xgetbv(mut_view(*ctx), func, args_raw, arg_count, out_ret_ptr, out_ret_size) {
+        ctx.call_depth = ctx.call_depth - 1;
+        return;
+    }
     let abi_v = unsafe { (*func).abi.v };
     if abi_v != 0u32 {
         let fspan = Span {

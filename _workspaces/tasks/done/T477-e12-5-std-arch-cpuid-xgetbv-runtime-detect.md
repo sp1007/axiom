@@ -8,14 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: [T476, T473c]
 priority: 167
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [std/arch/detect.ax, compiler/interp, tests/std/arch_detect]
 locks: [std/arch/x86_64.ax, compiler/target/x64/isel.ax, compiler/target/x64/encode.ax, compiler/driver/opts.ax, compiler/interp_opt/session.ax, tests/encode/axiom/gnu_as_vectors.ax]
 spec: [spec/SPEC-44-cpu-features-multiversioning.md, 0095, tasks/0341, tasks/0344, tasks/0453]
 covers: [REQ-SIMD-095, REQ-SIMD-257]
-started: 2026-12-14 02:15:22
+started: 2026-12-14 04:15:13
 unblocks: 1
+finished: 2026-12-14 05:02:39
 ---
 # T477 — E12.5 — Runtime CPU feature detection (CPUID/XGETBV) in std.arch & oracle feature simulation
 
@@ -47,3 +48,5 @@ Implement x86-64 `cpuid_count` and `xgetbv` intrinsics (native x86-64 emission +
 - 2026-12-14 02:15:22 started (attempt 1) T477-impl
 - 2026-12-14 04:13:12 block: QA round 0 FAIL: encode/encode_tables_current.test fails because tests/encode/axiom/gnu_as_vectors.ax needs regeneration after editing encode.ax, and is outside T477 paths/locks
 - 2026-12-14 04:14:01 unblocked (cycle 1) 
+- 2026-12-14 04:15:13 started (attempt 1) T477-impl
+- 2026-12-14 05:02:39 accepted by QA -> done
