@@ -8,7 +8,7 @@ model: opus
 gate_model: opus
 depends: [T514g, T514h]
 priority: 162
-status: doing
+status: done
 attempts: 1
 paths: [compiler/own, tests/ui/cap_proj_dest_aggregate, tests/run/cap_proj_dest_aggregate, tests/run/closure/qa_mixed_captures.ax, tools/affected_map.txt]
 locks: []
@@ -16,7 +16,7 @@ spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-cl
 covers: [REQ-CAP-145, REQ-CAP-026, REQ-CAP-019]
 started: 2026-12-13 16:59:50
 unblocks: 1
-agent: T514l-impl
+finished: 2026-12-13 17:51:01
 ---
 # T514l — Projected call destinations and multi-view aggregates hold all their capabilities
 
@@ -89,3 +89,4 @@ AXS-CAP-010 ("Projected destinations and multi-view aggregates"):
 - 2026-12-13 15:38:31 block: QA round 0 F1: tests/run/closure/qa_mixed_captures.ax violates AXS-CAP-010/011 (reads b while closure mut_view(b) is live) and is outside T514l paths:; needs architect to grant path or update test
 - 2026-12-13 15:39:20 unblocked (cycle 1) 
 - 2026-12-13 16:59:50 started (attempt 1) T514l-impl
+- 2026-12-13 17:51:01 accepted by QA -> done

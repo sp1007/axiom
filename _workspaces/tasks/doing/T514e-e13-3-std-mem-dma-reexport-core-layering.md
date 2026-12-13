@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T514, T514d]
 priority: 163
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/mem/mod.ax, std/core/dma.ax, std/core/atomic.ax, std/core/arena, std/core/iter/adapters/vec_iter.ax, std/collections/idtable, std/alloc/mod.ax, tests/std/project/arena_drop, tests/std/collections/qa_iter_adapters.ax, tests/std/freestanding_core]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, tasks/0455]
 covers: [REQ-OWNER-011, REQ-CAP-143]
+started: 2026-12-13 17:05:59
+agent: T514e-impl
 ---
 # T514e — std layering for freestanding: `std.mem` DMA paths, `as_mut_view`, `std.core` closure
 
@@ -54,3 +56,4 @@ The spec paths of SPEC-52 resolve as written (`use std.mem.DmaBuffer`, `std.core
 
 ## Log
 - 2026-12-09 created by architect (triage of T514 follow-ups, ADR-0058 D5 and T514 report §Follow-ups 7)
+- 2026-12-13 17:05:59 started (attempt 1) T514e-impl
