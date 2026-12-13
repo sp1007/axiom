@@ -8,13 +8,14 @@ model: opus
 gate_model: opus
 depends: [T514l]
 priority: 162
-status: blocked
-attempts: 1
-paths: [compiler/own, tests/ui/cap_store_via_mut_view, tests/run/cap_store_via_mut_view]
+status: todo
+attempts: 0
+paths: [compiler/own, tests/ui/cap_store_via_mut_view, tests/run/cap_store_via_mut_view, tests/std/tensor_matrix/soa_bundles.ax, tests/std/tensor_matrix/tensor_views.ax]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, 0124, 0126, tasks/0486]
 covers: [REQ-CAP-049, REQ-CAP-026, REQ-CAP-042]
 started: 2026-12-13 17:51:23
+unblocks: 1
 ---
 # T514n — Views stored through `mut_view` arguments
 
@@ -37,6 +38,16 @@ owner (T514g QA Follow-up 4, present at HEAD).
 - Keep the analysis within the A2 widening rule (never drop a capability); `perf/own_scaling` must stay green.
 - Existing Axiom sources: if the rule rejects a site under `compiler/` or `std/`, do not relax the rule and do not
   edit the site. Stop and report every site (file:line, code) as a blocker. The architect files fix tasks.
+- Unblock (2026-12-13, architect — `_workspaces/reports/unblock-T514n.md`): ADR-0059 A4 is kept unchanged (0
+  rejections in `compiler/` and `std/`; 771/777 in `tests/std/`). Update the 2 affected test sites atomically with
+  T514n (preserving every assertion):
+  - `tests/std/tensor_matrix/soa_bundles.ax`: in section 4, `d3` (declared line 61 for section 2) is reused in
+    `soa3_from_aos_f32(view(aos_in), mut_view(d3))` after `aos_in` (line 86). Declare `aos_in` before `d3` (or use a
+    fresh `Soa3MutView` declared after `aos_in`) so the destination holder does not outlive `aos_in`.
+  - `tests/std/tensor_matrix/tensor_views.ax`: `flat.reshape_into_3d(mut_view(cube), ...)` (line 68) genuinely stores
+    `out.data = self.data`, so `cube` holds a capability on `flat` while live (lines 68–74). Move the negative check
+    `assert(!tt.reshape_into_1d(mut_view(flat), [6usize]))` (line 70) before `cube` is created (after line 66) or
+    after `cube`/`p`'s last use (after line 78) so `mut_view(flat)` does not conflict with live `cube`.
 
 ## Acceptance
 - [ ] `tests/ui/cap_store_via_mut_view/` (expected diagnostics; one per case):
@@ -72,3 +83,4 @@ owner (T514g QA Follow-up 4, present at HEAD).
 - 2026-12-10 created by architect (triage of T514g QA Follow-up 4, ADR-0059 A4)
 - 2026-12-13 17:51:23 started (attempt 1) T514n-impl
 - 2026-12-13 20:11:41 block: existing tests/std/tensor_matrix sites rejected by ADR-0059 A4 (soa_bundles.ax:94 AX_CAP_OUTLIVES_OWNER, tensor_views.ax:70 AX_CAP_CONFLICT_MUT) outside T514n paths
+- 2026-12-13 20:13:56 unblocked (cycle 1) ADR-0059 A4 kept; added tests/std/tensor_matrix/{soa_bundles,tensor_views}.ax to T514n paths for atomic test-ordering fix
