@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T472a]
 priority: 166
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/opt/inline, compiler/mir/builder.ax, tests/opt/inline_target_features, tests/run/simd/inline_target_features]
 locks: []
 spec: [spec/SPEC-44-cpu-features-multiversioning.md, spec/SPEC-73-inlining-specialization-devirt.md, spec/decisions/ADR-0060-simd-fma-software-fallback-and-overaligned-frames.md, tasks/0403, tasks/0344]
 covers: [REQ-SIMD-051, REQ-SIMD-011, REQ-SIMD-218]
+started: 2026-12-14 02:15:21
+agent: T472c-impl
 ---
 # T472c — Target-feature legality in `inline_check_legality`
 
@@ -65,3 +67,4 @@ T472a it would have leaked VEX/YMM code into an unguarded function.
 ## Log
 - 2026-12-10 created by architect (T472a report §Notes 2, QA §Follow-ups 1; SPEC-44 AXS-CPU-013 was planned for
   T476 but not implemented there)
+- 2026-12-14 02:15:21 started (attempt 1) T472c-impl
