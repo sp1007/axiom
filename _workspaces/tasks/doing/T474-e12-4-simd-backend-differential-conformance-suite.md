@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T469, T470, T471, T472, T473a, T473b, T473c, T468, T468a]
 priority: 164
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/conformance/p12/e12_4_simd_backend]
 spec: [spec/SPEC-43-simd-backend.md, tasks/0403, tasks/0407]
 covers: [REQ-SIMD-118, REQ-SIMD-119, REQ-SIMD-120, REQ-SIMD-121, REQ-SIMD-122, REQ-SIMD-123, REQ-SIMD-194, REQ-SIMD-195, REQ-SIMD-196, REQ-SIMD-197, REQ-SIMD-198, REQ-SIMD-199, REQ-SIMD-200, REQ-SIMD-201, REQ-SIMD-202, REQ-SIMD-203, REQ-SIMD-204, REQ-SIMD-205, REQ-SIMD-206, REQ-SIMD-207, REQ-SIMD-280, REQ-SIMD-281, REQ-SIMD-282, REQ-SIMD-283, REQ-SIMD-284, REQ-SIMD-285, REQ-SIMD-331, REQ-SIMD-334]
+started: 2026-12-13 20:10:01
+agent: T474-impl
 ---
 # T474 — E12.4 — SIMD backend differential (oracle vs SSE2/AVX2 native) conformance suite
 
@@ -38,3 +40,4 @@ Certify the `E12.4` SIMD backend exit criteria through differential (`--interp` 
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-13 20:10:01 started (attempt 1) T474-impl

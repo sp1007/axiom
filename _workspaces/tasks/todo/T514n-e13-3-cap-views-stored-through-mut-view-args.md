@@ -8,14 +8,13 @@ model: opus
 gate_model: opus
 depends: [T514l]
 priority: 162
-status: doing
+status: blocked
 attempts: 1
 paths: [compiler/own, tests/ui/cap_store_via_mut_view, tests/run/cap_store_via_mut_view]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, 0124, 0126, tasks/0486]
 covers: [REQ-CAP-049, REQ-CAP-026, REQ-CAP-042]
 started: 2026-12-13 17:51:23
-agent: T514n-impl
 ---
 # T514n — Views stored through `mut_view` arguments
 
@@ -72,3 +71,4 @@ owner (T514g QA Follow-up 4, present at HEAD).
 ## Log
 - 2026-12-10 created by architect (triage of T514g QA Follow-up 4, ADR-0059 A4)
 - 2026-12-13 17:51:23 started (attempt 1) T514n-impl
+- 2026-12-13 20:11:41 block: existing tests/std/tensor_matrix sites rejected by ADR-0059 A4 (soa_bundles.ax:94 AX_CAP_OUTLIVES_OWNER, tensor_views.ax:70 AX_CAP_CONFLICT_MUT) outside T514n paths
