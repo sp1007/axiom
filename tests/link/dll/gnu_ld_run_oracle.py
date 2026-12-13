@@ -428,6 +428,16 @@ pub fn main() -> i32 {
             continue
         if "axiom0-internal" in t.requires:
             continue
+        flags = t.flags or []
+        is_freestanding = False
+        for i, fl in enumerate(flags):
+            if fl == "--profile=freestanding" or (
+                fl == "--profile" and i + 1 < len(flags) and flags[i + 1] == "freestanding"
+            ):
+                is_freestanding = True
+                break
+        if is_freestanding:
+            continue
         skip = False
         for what, name in t.skip_unless:
             if what == "tool" and shutil.which(name) is None:

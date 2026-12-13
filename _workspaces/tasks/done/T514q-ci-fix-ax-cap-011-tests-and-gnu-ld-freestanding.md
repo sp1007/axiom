@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T514h]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p12/e12_3_simd_vectors/tensor_and_matrix_views.ax, tests/conformance/p13/e13_2_volatile_mmio_layout/mmio_wrappers_and_bitfields.ax, tests/run/eval_order_operand_snapshot/qa_adversarial_nested_and_closures.ax, tests/run/opt_bce/qa_round1_soundness_regressions.ax, tests/run/opt_bce/opt_bce_oracle.py, tests/conformance/p15/e15_3_loops_bce/scev_bce_and_range_elimination.ax, tests/link/dll/gnu_ld_run_oracle.py]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, spec/SPEC-26-win32-lib-abi.md]
 covers: [REQ-CAP-034, REQ-CAP-035, REQ-CAP-015, REQ-CAP-146, REQ-CAP-026]
+started: 2026-12-14 01:35:09
+finished: 2026-12-14 02:14:59
 ---
 # T514q — CI P0 fix: AXS-CAP-011 test updates & GNU `ld` freestanding filter
 
@@ -59,3 +61,5 @@ Fix only the test files and oracle scripts listed in `paths:` (no compiler or st
 
 ## Log
 - 2026-12-13 created by axiom-architect (urgent CI P0 triage of run 49120445882; see `_workspaces/reports/ci-triage-p0.md`)
+- 2026-12-14 01:35:09 started (attempt 1) T514q-impl
+- 2026-12-14 02:14:59 accepted by QA -> done
