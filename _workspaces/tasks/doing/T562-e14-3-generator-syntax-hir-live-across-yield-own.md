@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T561]
 priority: 182
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/syntax, compiler/hir, compiler/own, tests/ui/generators]
 locks: [compiler/lex, compiler/resolve, compiler/types, compiler/diag/code.ax]
 spec: [spec/SPEC-62-generators.md, tasks/0512, tasks/0539]
 covers: [REQ-CORE-2999, REQ-CORE-3000, REQ-CORE-3001, REQ-CORE-3002, REQ-CORE-3003, REQ-CORE-3004, REQ-CORE-3005, REQ-CORE-3006, REQ-CORE-3007]
+started: 2026-12-14 05:07:30
+agent: T562-impl
 ---
 # T562 — E14.3 — Generator syntax (gen fn, yield), HIR lowering & live-across-yield capability/ownership analysis
 
@@ -40,3 +42,4 @@ Implement lexer/parser/AST/HIR support for `gen fn` and `yield` expressions, typ
 
 ## Log
 - 2026-11-03 02:22:30 created by T214 (P14 phase planning)
+- 2026-12-14 05:07:30 started (attempt 1) T562-impl

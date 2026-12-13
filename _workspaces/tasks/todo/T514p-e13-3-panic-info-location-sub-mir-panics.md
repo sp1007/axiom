@@ -11,9 +11,11 @@ priority: 175
 status: todo
 attempts: 0
 paths: [compiler/lir, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/target/x64/isel.ax, tests/link/freestanding_panic_info_glue]
-locks: []
+locks: [compiler/types/types.ax, compiler/driver/pipeline.ax]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, spec/decisions/ADR-0004-self-host-subset-additions.md, 0143, tasks/0359]
 covers: [REQ-OWNER-011, REQ-RT-018]
+started: 2026-12-14 05:03:06
+unblocks: 1
 ---
 # T514p — `PanicInfo` for sub-MIR panic sites
 
@@ -25,14 +27,28 @@ LIR (`lb_emit_simd_assert`) and the asserts built by `compiler/mir/drop.ax` and 
 Today they pass the message only, with an empty file and zero line/col (T514c report §Follow-ups).
 
 ## Scope
+- `SourceDatabase` plumbing (layer-compliant, zero signature churn):
+  - In `compiler/types/types.ax`, add `pub source_db: *const u8` (opaque `*const SourceDatabase`, initialized to
+    `0 as *const u8` in `type_interner_init`) to `TypeInterner` beside `pub fixed_unhosted: bool`. Using `*const u8`
+    adds no new import to `compiler/types/types.ax`, complies with `INV-LAYER-001..005`, and avoids changing selfhost
+    bundle generators (`tests/selfhost/isel/gen_isel_tests.py`, `tests/selfhost/types/gen_types_tests.py`) that bundle
+    `compiler.types.types` without `compiler.source.manager`.
+  - In `compiler/driver/pipeline.ax`, set `ctx.thir.interner.source_db` in `pipe_sync_fixed_unhosted` beside
+    `fixed_unhosted` (using `ptr_from_mut(mut_view(ctx.sess.source_db)) as *const u8` or `address_of`).
+  - Consumers (`compiler/mir/async_lower.ax` via `(*thir).interner.source_db as *const SourceDatabase`,
+    `compiler/lir/builder.ax` via `(*b.interner).source_db as *const SourceDatabase`) guard against null (for
+    standalone unit tests) and resolve spans via `source_db_path` / `source_db_line_col` (rewriting `\` to `/`,
+    matching T514c).
 - Choose one of the two approaches below and record the choice in the report:
-  - Route the sites through T514c's MIR panic-descriptor lowering, the preferred approach for the drop and async
-    glue, which build MIR anyway.
+  - Route the sites through T514c's MIR panic-descriptor lowering (or emit the equivalent direct call to the user
+    `@panic_handler` with a stack-allocated `PanicInfo { message, file, line, col }` local/slot), the preferred
+    approach for `compiler/mir/async_lower.ax` (and `compiler/mir/drop.ax` if any panic/assert site exists) and
+    `compiler/lir/builder.ax` (`lb_emit_simd_assert`).
   - Give the thunk a `PanicInfo` pointer argument built from a constant `.rdata` descriptor (ADR-0004) at the LIR
     site, for the LIR SIMD checks.
 - Location: the span of the source expression or statement the check belongs to. For glue with no user
-  expression, use the span of the owning `let` / scope end (drop) or of the `await` (async). Never use a
-  zero location when a span exists. Messages are the fixed texts of SPEC-52 / T514c.
+  expression, use the span of the owning `let` / scope end (drop) or of the `await` / async `fn` item (async).
+  Never use a zero location when a span exists. Messages are the fixed texts of SPEC-52 / T514c.
 - No heap (REQ-RT-018). Hosted images keep `axiom_panic(ptr, len)` and the T538 hook slot unchanged.
 
 ## Acceptance
@@ -58,3 +74,6 @@ Today they pass the message only, with an empty file and zero line/col (T514c re
 
 ## Log
 - 2026-12-10 created by architect (triage of T514c report §Follow-ups, advisory while T514c is in its gate)
+- 2026-12-14 05:03:06 started (attempt 1) T514p-impl
+- 2026-12-14 05:07:11 block: SourceDatabase is not reachable in compiler/lir or compiler/mir/async_lower.ax; needs compiler/types/types.ax and compiler/driver/pipeline.ax (or session plumbing) in paths/locks
+- 2026-12-14 05:09:35 unblocked (cycle 1) 
