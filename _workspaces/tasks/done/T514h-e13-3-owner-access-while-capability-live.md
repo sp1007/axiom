@@ -8,14 +8,15 @@ model: opus
 gate_model: opus
 depends: [T514d]
 priority: 162
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/own, tests/ui/cap_owner_access, tests/run/cap_owner_access]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, spec/decisions/ADR-0061-two-phase-call-arg-mut-view.md, spec/decisions/ADR-0036-assignment-drop-raw-store-cap-followups.md, 0124, tasks/0486]
 covers: [REQ-CAP-034, REQ-CAP-035, REQ-CAP-015, REQ-CAP-146, REQ-CAP-026]
-started: 2026-12-11 00:19:00
+started: 2026-12-11 10:34:18
 unblocks: 1
+finished: 2026-12-13 14:03:25
 ---
 # T514h — Owner access while a capability is live
 
@@ -112,3 +113,5 @@ Assigning to `s.y` while a closure that reads `s` is still live is accepted (top
 - 2026-12-11 01:24:27 block: self-host rejected: 84 compiler/ sites f(mut_view(*b), b.n) hit AX_CAP_CONFLICT_READ; needs architect decision (two-phase arg activation vs fix task). Partial work saved in _workspaces/patches/T514h-own.patch + T514h-tests.tar
 - 2026-12-11 architect unblock (ADR-0061): adopted two-phase activation for temporary call-argument `mut_view`s (SPEC-11 AXS-CAP-011); apply saved partial work (`_workspaces/patches/T514h-own.patch` + `T514h-tests.tar`), add two-phase reservation check + positive/negative boundary tests, and re-verify self-host fixed point.
 - 2026-12-11 09:01:29 unblocked (cycle 1) 
+- 2026-12-11 10:34:18 started (attempt 1) T514h-impl
+- 2026-12-13 14:03:25 accepted by QA -> done
