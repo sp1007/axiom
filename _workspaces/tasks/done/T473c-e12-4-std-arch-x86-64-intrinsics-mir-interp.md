@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T473b, T476, T473d]
 priority: 163
-status: doing
+status: done
 attempts: 1
 paths: [std/arch/x86_64.ax, tests/run/simd/arch_x86_64, tests/ui/simd/arch_x86_64]
 locks: [compiler/mir/builder.ax, compiler/lir/builder.ax, compiler/interp/interp.ax, std/core/prelude.ax]
 spec: [spec/SPEC-43-simd-backend.md, spec/SPEC-44-cpu-features-multiversioning.md, spec/decisions/ADR-0056-simd-x64-feature-gated-backend-split.md, 0095, tasks/0341, tasks/0344, tasks/0403]
 covers: [REQ-SIMD-009, REQ-SIMD-010, REQ-SIMD-093, REQ-SIMD-117, REQ-SIMD-172, REQ-SIMD-173, REQ-SIMD-255, REQ-SIMD-279]
 started: 2026-12-13 15:38:50
-agent: T473c-impl
+finished: 2026-12-13 16:59:23
 ---
 # T473c — E12.4 — `std.arch.x86_64` intrinsics with MIR/interp lowering
 
@@ -70,3 +70,4 @@ interpreter gives the same observable results and traps on misuse. Third part of
 - 2026-12-08 created by architect (unblock-T473, ADR-0056): split of T473
 - 2026-12-09 architect: depends on T473d (aligned frames, ADR-0060 D2; T473b QA follow-up 1)
 - 2026-12-13 15:38:50 started (attempt 1) T473c-impl
+- 2026-12-13 16:59:23 accepted by QA -> done
