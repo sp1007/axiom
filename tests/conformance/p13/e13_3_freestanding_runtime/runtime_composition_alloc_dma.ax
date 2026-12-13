@@ -1,0 +1,196 @@
+// test: run
+// modes: interp native
+// flags: --profile freestanding
+// exit: 84
+// covers: REQ-ABI-031 REQ-FFI-005 REQ-FFI-008 REQ-FFI-066
+//
+// E13.3 conformance: modular runtime composition under --profile freestanding with zero OS imports.
+// Combines:
+//   1. @global_allocator (StaticBumpAllocator over static arena) driving Box and Vec with zero OS heap.
+//   2. Explicit local FixedBufAllocator driving AllocBox and VecIn independently.
+//   3. ForeignBox<T, A> with two distinct ForeignDeleter domains (never mixed with Axiom's allocator).
+//   4. DmaBuffer<T> / DmaTransfer<T> polled transfer with simulated device write and completion barrier.
+// Exit 84 confirms every component ran and produced exact observable results.
+module e13_3_runtime_composition_alloc_dma
+
+use std.core.option.Option
+use std.core.result.Result
+use std.core.mem.address_of_mut
+use std.core.atomic.Atomic
+use std.core.panic.PanicInfo
+use std.alloc.StaticBumpAllocator
+use std.alloc.FixedBufAllocator
+use std.alloc.AllocBox
+use std.alloc.VecIn
+use std.alloc.ForeignBox
+use std.alloc.ForeignDeleter
+use std.alloc.box.box_new
+use std.alloc.vec.vec_new
+use std.alloc.vec.vec_push
+use std.mem.DmaBuffer
+use std.mem.mmio.volatile_store
+
+static mut GLOBAL_HEAP: [2048]u8 = [0u8; 2048];
+static mut LOCAL_ARENA: [512]u8 = [0u8; 512];
+
+@global_allocator
+static KERNEL_ALLOC: StaticBumpAllocator = StaticBumpAllocator {
+    base: Atomic<usize> { v: 0usize },
+    next: Atomic<usize> { v: 0usize },
+    limit: Atomic<usize> { v: 0usize },
+};
+
+static mut FW_POOL_FREES: u32 = 0u32;
+static mut FW_POOL_LAST: usize = 0usize;
+static mut DRV_POOL_FREES: u32 = 0u32;
+static mut FOREIGN_SLOT_A: u64 = 12u64;
+static mut FOREIGN_SLOT_B: u64 = 18u64;
+static mut DMA_BUF_MEM: [4]u32 = [0u32; 4];
+static mut DMA_DONE_REG: u32 = 0u32;
+
+struct FirmwarePoolDeleter {}
+struct DriverPoolDeleter {}
+
+impl ForeignDeleter for FirmwarePoolDeleter {
+    unsafe fn free(ptr: *mut u8) {
+        FW_POOL_FREES = FW_POOL_FREES + 1u32;
+        FW_POOL_LAST = ptr as usize;
+    }
+}
+
+impl ForeignDeleter for DriverPoolDeleter {
+    unsafe fn free(ptr: *mut u8) {
+        let _ = ptr;
+        DRV_POOL_FREES = DRV_POOL_FREES + 1u32;
+    }
+}
+
+@panic_handler
+fn on_panic(info: view<PanicInfo>) -> never {
+    let _ = info;
+    loop {}
+}
+
+fn in_range(p: usize, base: usize, size: usize) -> bool {
+    p >= base && p < base + size
+}
+
+@entry
+pub fn _start() -> i32 {
+    let gbase = unsafe { address_of_mut(GLOBAL_HEAP[0]) } as usize;
+    KERNEL_ALLOC.init(gbase, gbase + 2048usize);
+
+    // 1. Global allocator dispatch: Box and Vec allocate strictly from GLOBAL_HEAP.
+    let bx = box_new<u64>(20u64);
+    if !in_range(bx.ptr as usize, gbase, 2048usize) {
+        return 1i32;
+    }
+    let mut gv = vec_new<u32>();
+    let mut i: u32 = 1u32;
+    while i <= 5u32 {
+        vec_push<u32>(mut_view(gv), i);
+        i = i + 1u32;
+    }
+    if gv.len != 5usize || !in_range(gv.ptr as usize, gbase, 2048usize) {
+        return 2i32;
+    }
+    let mut gv_sum: u32 = 0u32;
+    let mut k: usize = 0usize;
+    while k < gv.len {
+        gv_sum = gv_sum + unsafe { *(gv.ptr + k) };
+        k = k + 1usize;
+    }
+    if gv_sum != 15u32 {
+        return 3i32;
+    }
+    let global_used_before_local = KERNEL_ALLOC.used();
+
+    // 2. Local FixedBufAllocator: AllocBox and VecIn do NOT touch KERNEL_ALLOC.
+    let mut local = FixedBufAllocator.new(unsafe { address_of_mut(LOCAL_ARENA[0]) }, 512usize);
+    let mut local_box_val: u32 = 0u32;
+    {
+        match AllocBox<u32, FixedBufAllocator>.new(mut_view(local), 11u32) {
+            Option.Some(b0) => {
+                let mut b = b0;
+                if !local.owns(b.as_mut_ptr() as *mut u8) {
+                    return 4i32;
+                }
+                let cur = b.read();
+                b.write(cur + 3u32);
+                local_box_val = b.read();
+            },
+            Option.None => { return 5i32; },
+        }
+    }
+    if local.live() != 0usize || local_box_val != 14u32 {
+        return 6i32;
+    }
+    let mut lv = VecIn<u32>.new();
+    if !lv.push<FixedBufAllocator>(mut_view(local), 4u32) { return 7i32; }
+    if !lv.push<FixedBufAllocator>(mut_view(local), 6u32) { return 8i32; }
+    let lv_sum = match lv.get(0usize) {
+        Option.Some(a) => match lv.get(1usize) {
+            Option.Some(b) => a + b,
+            Option.None => { return 9i32; },
+        },
+        Option.None => { return 10i32; },
+    };
+    lv.free<FixedBufAllocator>(mut_view(local));
+    if KERNEL_ALLOC.used() != global_used_before_local {
+        return 11i32;
+    }
+
+    // 3. ForeignBox: two separate foreign domains, never mixed with KERNEL_ALLOC or each other.
+    let slot_a = unsafe { address_of_mut(FOREIGN_SLOT_A) };
+    let slot_b = unsafe { address_of_mut(FOREIGN_SLOT_B) };
+    let mut foreign_val: u32 = 0u32;
+    {
+        let fb_a = unsafe { ForeignBox<u64, FirmwarePoolDeleter>.from_raw(slot_a, FirmwarePoolDeleter {}) };
+        foreign_val = fb_a.read() as u32;
+    }
+    if unsafe { FW_POOL_FREES } != 1u32 || unsafe { FW_POOL_LAST } != (slot_a as usize) || unsafe { DRV_POOL_FREES } != 0u32 {
+        return 12i32;
+    }
+    {
+        let mut fb_b = unsafe { ForeignBox<u64, DriverPoolDeleter>.from_raw(slot_b, DriverPoolDeleter {}) };
+        let cur_b = fb_b.read();
+        fb_b.write(cur_b + 2u64);
+    }
+    if unsafe { DRV_POOL_FREES } != 1u32 || unsafe { FW_POOL_FREES } != 1u32 || unsafe { FOREIGN_SLOT_B } != 20u64 {
+        return 13i32;
+    }
+    if KERNEL_ALLOC.used() != global_used_before_local {
+        return 14i32;
+    }
+
+    // 4. DMA buffer transfer lifecycle: CPU writes -> start_transfer_polled -> device updates -> wait_complete.
+    let dma_ptr = unsafe { address_of_mut(DMA_BUF_MEM[0]) };
+    let status_ptr = unsafe { address_of_mut(DMA_DONE_REG) };
+    let mut dma = unsafe { DmaBuffer<u32>.from_raw(dma_ptr, 4usize) };
+    if !dma.set(0usize, 5u32) || !dma.set(1usize, 8u32) {
+        return 15i32;
+    }
+    let xfer = dma.start_transfer_polled(0x9000_0000usize, status_ptr as *const u32, 1u32);
+    if xfer.is_complete() {
+        return 16i32;
+    }
+    let xfer2 = match xfer.try_wait() {
+        Result.Ok(b) => { return 17i32; },
+        Result.Err(t) => t,
+    };
+    unsafe {
+        *(dma_ptr + 2) = 13u32;
+        volatile_store<u32>(status_ptr, 1u32);
+    }
+    let back = xfer2.wait_complete();
+    let dma_readback = match back.get(2usize) {
+        Option.Some(v) => v,
+        Option.None => { return 18i32; },
+    };
+    if dma_readback != 13u32 {
+        return 19i32;
+    }
+
+    // Total: bx(20) + gv_sum(15) + local_box_val(14) + lv_sum(10) + foreign_val(12) + dma_readback(13) = 84.
+    return (unsafe { *bx.ptr } as i32) + (gv_sum as i32) + (local_box_val as i32) + (lv_sum as i32) + (foreign_val as i32) + (dma_readback as i32);
+}

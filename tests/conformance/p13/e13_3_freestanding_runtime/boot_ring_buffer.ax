@@ -1,0 +1,242 @@
+// test: run
+// modes: interp native
+// flags: --profile freestanding
+// exit: 73
+// covers: REQ-ABI-031 REQ-ABI-102 REQ-FFI-066
+//
+// E13.3 conformance: end-to-end freestanding boot binary without std OS/heap.
+// Defines @entry, @panic_handler, @section/@used/@no_mangle, @naked, and extern "interrupt" handlers,
+// formats structured boot telemetry into a wrap-around ring buffer via std.core.fmt.BufWriter,
+// exercises std.core (Option, Result, Layout, Atomic) with zero OS/heap imports, and exits cleanly with 73.
+module e13_3_boot_ring_buffer
+
+use std.core.option.Option
+use std.core.result.Result
+use std.core.mem.address_of
+use std.core.mem.address_of_mut
+use std.core.alloc.layout.Layout
+use std.core.alloc.layout.align_up
+use std.core.fmt.BufWriter
+use std.core.panic.PanicInfo
+use std.core.atomic.Atomic
+use std.core.atomic.Ordering
+
+@repr(C)
+pub struct BootHeader {
+    pub magic: u32,
+    pub flags: u32,
+    pub abi_version: u32,
+}
+
+@section(".boothdr")
+@used
+pub static BOOT_HDR: BootHeader = BootHeader {
+    magic: 0x1BAD_B002u32,
+    flags: 0x0000_0007u32,
+    abi_version: 0x0001_0000u32,
+};
+
+@repr(C)
+pub struct InterruptFrame {
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+static BOOT_TABLE: [4]u32 = [3u32, 5u32, 7u32, 11u32];
+static IRQ_TICKS: Atomic<u64> = Atomic<u64> { v: 0u64 };
+
+@section(".fwdata")
+static mut FW_EPOCH: u32 = 10u32;
+
+// Non-zero static mut placed in default .data section.
+static mut BOOT_STAGE: u32 = 1u32;
+
+// All-zero static mut placed in .bss (0 file bytes in PE image).
+static mut RING_DATA: [64]u8 = [0u8; 64];
+static mut FMT_SCRATCH: [64]u8 = [0u8; 64];
+
+@section(".fwtext")
+@no_mangle
+pub fn fw_checksum_step(acc: u32, delta: u32) -> u32 {
+    return acc + delta * 2u32;
+}
+
+pub extern "interrupt" fn timer_irq(frame: view<InterruptFrame>) {
+    let _ = frame.rip;
+    let _ = IRQ_TICKS.fetch_add(1u64, Ordering.Relaxed);
+}
+
+pub extern "interrupt" fn fault_irq(frame: view<InterruptFrame>, error_code: u64) {
+    let _ = frame.cs;
+    let _ = IRQ_TICKS.fetch_add(error_code, Ordering.Relaxed);
+}
+
+@naked
+@section(".fwtext")
+pub unsafe fn halt_stub() -> never {
+    loop {}
+}
+
+@panic_handler
+fn on_panic(info: view<PanicInfo>) -> never {
+    let _ = info;
+    loop {}
+}
+
+struct RingLog {
+    pub buf: *mut u8,
+    pub cap: usize,
+    pub head: usize,
+    pub written: usize,
+}
+
+impl RingLog {
+    fn new(buf: *mut u8, cap: usize) -> RingLog {
+        RingLog { buf: buf, cap: cap, head: 0usize, written: 0usize }
+    }
+
+    fn push_byte(self: mut_view<RingLog>, b: u8) {
+        unsafe {
+            *(self.buf + self.head) = b;
+        }
+        self.head = (self.head + 1usize) % self.cap;
+        self.written = self.written + 1usize;
+    }
+
+    fn push_writer(self: mut_view<RingLog>, w: view<BufWriter>) {
+        let n = w.len();
+        let mut i: usize = 0usize;
+        while i < n {
+            self.push_byte(w.byte_at(i));
+            i = i + 1usize;
+        }
+    }
+
+    fn byte_at(self: view<RingLog>, idx: usize) -> u8 {
+        unsafe { *(self.buf + (idx % self.cap)) }
+    }
+}
+
+fn ring_matches_at(ring: view<RingLog>, start: usize, expect: Str) -> bool {
+    let n = len(expect);
+    let p = unsafe { *(address_of(expect) as *const *const u8) };
+    let mut i: usize = 0usize;
+    while i < n {
+        if ring.byte_at(start + i) != unsafe { *(p + i) } {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+fn validate_magic(m: u32) -> Result<u32, u32> {
+    if m == 0x1BAD_B002u32 {
+        return Result.Ok(13u32);
+    }
+    Result.Err(m)
+}
+
+@entry
+@no_mangle
+pub fn _start() -> i32 {
+    // 1. Verify @used @section(".boothdr") header and std.core Result/Option/Layout.
+    let hdr_ok = match validate_magic(view(BOOT_HDR).magic) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return 1i32; },
+    };
+    if view(BOOT_HDR).abi_version != 0x0001_0000u32 {
+        return 2i32;
+    }
+    let opt_flags: Option<u32> = Option.Some(view(BOOT_HDR).flags);
+    let flags_val = match opt_flags {
+        Option.Some(f) => f,
+        Option.None => { return 3i32; },
+    };
+    let lay = Layout.for_type<BootHeader>();
+    if lay.size != 12usize || lay.align != 4usize {
+        return 4i32;
+    }
+    if align_up(lay.size, 8usize) != 16usize {
+        return 5i32;
+    }
+
+    // 2. Exercise .rdata table, .fwdata mutable state, .fwtext function, and lock-free Atomic.
+    let mut table_sum: u32 = 0u32;
+    let mut ti: usize = 0usize;
+    while ti < 4usize {
+        table_sum = table_sum + BOOT_TABLE[ti];
+        ti = ti + 1usize;
+    }
+    if table_sum != 26u32 {
+        return 6i32;
+    }
+    unsafe {
+        FW_EPOCH = fw_checksum_step(FW_EPOCH, 4u32);
+        BOOT_STAGE = BOOT_STAGE + 1u32;
+    }
+    if unsafe { FW_EPOCH } != 18u32 || unsafe { BOOT_STAGE } != 2u32 {
+        return 7i32;
+    }
+    let prev_ticks = IRQ_TICKS.fetch_add(3u64, Ordering.SeqCst);
+    if prev_ticks != 0u64 || IRQ_TICKS.load(Ordering.Acquire) != 3u64 {
+        return 8i32;
+    }
+
+    // 3. Format boot records into the 64-byte ring buffer via std.core.fmt.BufWriter (wrap-around test).
+    let mut ring = RingLog.new(unsafe { address_of_mut(RING_DATA[0]) }, 64usize);
+    let mut w = BufWriter.new(unsafe { address_of_mut(FMT_SCRATCH[0]) }, 64usize);
+
+    // Record 1: "BOOT:0x1badb002;" (16 bytes)
+    w.write_str("BOOT:");
+    w.write_ptr_hex(view(BOOT_HDR).magic as u64);
+    w.write_byte(59u8);
+    if w.overflowed() || w.len() != 16usize {
+        return 10i32;
+    }
+    ring.push_writer(view(w));
+
+    // Record 2: "EPOCH=18,TICKS=3;" (17 bytes) -> total 33 bytes
+    w.clear();
+    w.write_str("EPOCH=");
+    w.write_u64(unsafe { FW_EPOCH } as u64);
+    w.write_str(",TICKS=");
+    w.write_u64(IRQ_TICKS.load(Ordering.Relaxed));
+    w.write_byte(59u8);
+    if w.overflowed() || w.len() != 17usize {
+        return 11i32;
+    }
+    ring.push_writer(view(w));
+
+    // Record 3: 39 bytes -> total 72 bytes, wrapping 8 bytes past the 64-byte ring boundary.
+    w.clear();
+    w.write_str("DELTA=-12,HEX=00ff,STATUS=FREESTANDING!");
+    if w.overflowed() || w.len() != 39usize {
+        return 12i32;
+    }
+    ring.push_writer(view(w));
+
+    if ring.written != 72usize || ring.head != 8usize {
+        return 13i32;
+    }
+    // Bytes 16..33 still hold Record 2 untouched.
+    if !ring_matches_at(view(ring), 16usize, "EPOCH=18,TICKS=3;") {
+        return 14i32;
+    }
+    // Bytes 33..64 + wrapped 0..8 hold Record 3.
+    if !ring_matches_at(view(ring), 33usize, "DELTA=-12,HEX=00ff,STATUS=FREESTANDING!") {
+        return 15i32;
+    }
+    // Verify wrapped tail bytes at index 0..8 specifically: "TANDING!"
+    if !ring_matches_at(view(ring), 0usize, "TANDING!") {
+        return 16i32;
+    }
+
+    // Observable exit code combining every verified region:
+    // hdr_ok(13) + flags_val(7) + table_sum(26) + FW_EPOCH(18) + ticks(3) + BOOT_STAGE(2) + (ring.head - 4 = 4) = 73.
+    let result = hdr_ok + flags_val + table_sum + (unsafe { FW_EPOCH }) + (IRQ_TICKS.load(Ordering.Relaxed) as u32) + (unsafe { BOOT_STAGE }) + ((ring.head as u32) - 4u32);
+    return result as i32;
+}

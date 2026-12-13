@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T512, T513, T514, T514a, T514b, T514c, T514d, T514e, T514f, T514g, T514h, T514i, T514j, T514k, T514l]
 priority: 164
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p13/e13_3_freestanding_runtime]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, 0143, 0097, tasks/0358, tasks/0359, tasks/0370, tasks/0455]
 covers: [REQ-FFI-005, REQ-FFI-008, REQ-FFI-066, REQ-ABI-031, REQ-ABI-102]
+started: 2026-12-13 21:52:39
+finished: 2026-12-13 22:13:43
 ---
 # T515 — E13.3 — Freestanding boot-without-std & runtime composition conformance suite
 
@@ -38,3 +40,7 @@ Certify the E13.3 and P13 exit criterion ("freestanding program boots without st
 ## Log
 - 2026-11-03 02:02:00 created by T213 (P13 phase planning)
 - 2026-12-09 depends += T514a–T514e (architect, triage of T514 follow-ups, ADR-0058)
+- 2026-12-13 21:17:25 started (attempt 1) T515-impl
+- 2026-12-13 21:44:04 requeue: RESOURCE_EXHAUSTED (code 429): Individual quota reached (resets in 6m14s) (infrastructure failure: attempt refunded)
+- 2026-12-13 21:52:39 started (attempt 1) T515-impl
+- 2026-12-13 22:13:43 accepted by QA -> done
