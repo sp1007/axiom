@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T514g]
 priority: 163
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/own, tests/ui/cap_loop_closure, tests/run/cap_loop_closure]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md, 0124, tasks/0615]
 covers: [REQ-CAP-040, REQ-CAP-025, REQ-OPT-386]
+started: 2026-12-13 22:28:37
+agent: T514o-impl
 ---
 # T514o — Loop-body closure capability liveness
 
@@ -70,3 +72,4 @@ Also covers: in one function, a closure that reads an owner followed by a closur
 ## Note (2026-12-10, from T514m QA)
 - Also cover the straight-line case: a closure taking `mut_view(s)` followed by another `mut_view(s)` after the closure's last call is wrongly rejected with AX_CAP_CONFLICT_MUT (repro `_workspaces/reports/repros-T514m/vp7.ax`).
 - Also cover a *writing* closure nested inside a loop body.
+- 2026-12-13 22:28:37 started (attempt 1) T514o-impl
