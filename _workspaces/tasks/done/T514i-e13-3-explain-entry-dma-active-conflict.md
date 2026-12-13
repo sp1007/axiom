@@ -8,7 +8,7 @@ model: sonnet
 gate_model: sonnet
 depends: [T514d]
 priority: 163
-status: doing
+status: done
 attempts: 1
 paths: [compiler/diag/explain, tests/run/diag_ux2/diag_ux2_probe.ax.in, tests/run/diag_ux2/diag_ux2_oracle.py, tests/run/diag_ux2/qa_t497_probe.ax.in, tests/conformance/p19/e19_4_diagnostics_ai/e19_4_diagnostics_ai_probe.ax.in, tests/conformance/p19/e19_4_diagnostics_ai/e19_4_diagnostics_ai_oracle.py, tests/conformance/p19/e19_4_diagnostics_ai/README.md]
 locks: []
@@ -16,7 +16,7 @@ spec: [spec/diagnostics.md, spec/SPEC-103-diagnostics-ux-ai-interface.md, spec/S
 covers: [REQ-CAP-140, REQ-CAP-143]
 started: 2026-12-13 20:12:25
 unblocks: 1
-agent: T514i-impl
+finished: 2026-12-13 21:16:52
 ---
 # T514i — Explain entry for `AX_CAP_DMA_ACTIVE_CONFLICT`
 
@@ -64,3 +64,4 @@ registry entry, because the count 39 is pinned in three probes outside its `path
 - 2026-12-13 20:09:36 block: paths/locks exclude diag_ux2_oracle.py and e19_4_diagnostics_ai_oracle.py (both pin entries=39)
 - 2026-12-13 20:11:03 unblocked (cycle 1) 
 - 2026-12-13 20:12:25 started (attempt 1) T514i-impl
+- 2026-12-13 21:16:52 accepted by QA -> done
