@@ -2,7 +2,7 @@
 """T160 oracle for the `tests/std/project/arena_drop` project test.
 
 Stages `tests/std/project/arena_drop` into `{tmp}` along with the live
-`{std_root}/core/arena/arena.ax` module (`module std.core.arena.arena`)
+`{std_root}/alloc/arena.ax` module (`module std.alloc.arena`)
 because `ax_project_discover` currently only auto-loads `option.ax`,
 `result.ax`, `prelude.ax`, and `host.ax` from `--std-root`.
 
@@ -42,7 +42,7 @@ def stage_project(pkg_src: Path, std_root: Path, tmp_dir: Path, mode: str) -> Pa
     if staged.exists():
         shutil.rmtree(staged)
     shutil.copytree(pkg_src, staged)
-    arena_src = std_root / "core" / "arena" / "arena.ax"
+    arena_src = std_root / "alloc" / "arena.ax"
     if not arena_src.is_file():
         sys.stderr.write(f"FAIL: missing std arena source at {arena_src}\n")
         sys.exit(1)

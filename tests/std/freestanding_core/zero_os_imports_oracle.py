@@ -20,16 +20,17 @@ from pathlib import Path
 FORBIDDEN_MODULES = ("std.core.host", "std.os", "std.io", "std.fs", "std.net", "std.process", "std.thread",
                      "std.env", "std.time", "std.async", "std.future")
 
-# Modules inside the audited trees that are hosted-only by design (they use `host.heap_*`); nothing in the freestanding
-# closure may import them. Kept explicit so a new offender is a test failure, not a silent addition.
+# Modules inside the audited trees that are hosted-only by design (they use `host.heap_*`); nothing in `std/core`
+# (other than `host.ax` intrinsic declarations) may use `host.heap_*`, and nothing in the freestanding closure may
+# import them. Kept explicit so a new offender is a test failure, not a silent addition.
 HOSTED_ONLY = {
     "std/core/host.ax",
-    "std/core/arena/arena.ax",
-    "std/core/iter/adapters/vec_iter.ax",
     "std/alloc/host_heap.ax",
     "std/alloc/box.ax",
     "std/alloc/vec.ax",
     "std/alloc/sort.ax",
+    "std/alloc/arena.ax",
+    "std/alloc/vec_iter.ax",
 }
 
 IMAGES = (
@@ -37,6 +38,7 @@ IMAGES = (
     ("alloc_fixed_arena.ax", 42),
     ("foreign_dma.ax", 42),
     ("global_alloc_static_bump.ax", 42),
+    ("spec52_example2_dma.ax", 42),
 )
 
 
@@ -50,6 +52,11 @@ def expect(cond, msg):
 
 
 def audit_sources(root):
+    # AXS-FRE-003: no module under std/core (except host.ax itself) may be in HOSTED_ONLY or use host.heap_*.
+    for rel in sorted(HOSTED_ONLY):
+        if rel.startswith("std/core/"):
+            expect(rel == "std/core/host.ax",
+                   "%s is under std/core but listed in HOSTED_ONLY (AXS-FRE-003: std.core must be heap-free)" % rel)
     use_re = re.compile(r"^\s*(?:pub\s+)?use\s+([A-Za-z0-9_.]+)", re.M)
     checked = 0
     for tree in ("std/core", "std/alloc", "std/mem"):

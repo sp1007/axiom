@@ -1,0 +1,145 @@
+// test: run
+// modes: interp native
+// flags: --profile freestanding
+// exit: 42
+// covers: REQ-OWNER-011 REQ-CAP-140 REQ-CAP-143 REQ-FFI-058
+//
+// T514e: SPEC-52 AXS-FRE-051 Example 2 — custom static bump `@global_allocator`,
+// `ForeignBox<T, A>`, `std.mem.DmaBuffer<T>` with `as_mut_view()` / `as_view()`,
+// and `std.core.atomic` (`Atomic`, `Ordering`) under `--profile freestanding`
+// with zero OS imports and observable `exit: 42`.
+module demo.freestanding_alloc_dma
+
+use std.alloc.GlobalAlloc
+use std.alloc.Layout
+use std.alloc.ForeignBox
+use std.alloc.ForeignDeleter
+use std.mem.DmaBuffer
+use std.core.atomic.Atomic
+use std.core.atomic.Ordering
+use std.core.mem.address_of_mut
+use std.mem.mmio.volatile_store
+
+static mut HEAP_BACKING: [256]u8 = [0u8; 256]
+static mut DMA_STORAGE: [64]u32 = [0u32; 64]
+static mut FW_CELL: u64 = 100u64
+static mut FW_FREE_COUNT: u32 = 0u32
+static mut DEV_COMPLETION: u32 = 0u32
+
+static IRQ_TICKS: Atomic<u64> = Atomic<u64> { v: 0u64 }
+
+pub struct StaticBumpAlloc {
+    pub base: Atomic<usize>,
+    pub limit: Atomic<usize>,
+}
+
+impl GlobalAlloc for StaticBumpAlloc {
+    unsafe fn alloc(self: view<StaticBumpAlloc>, layout: Layout) -> *mut u8 {
+        let cur = self.base.load(Ordering.Relaxed)
+        let lim = self.limit.load(Ordering.Relaxed)
+        let align = if layout.align == 0usize { 1usize } else { layout.align }
+        let mask = align - 1usize
+        let aligned = (cur + mask) & ~mask
+        if aligned + layout.size > lim {
+            return 0 as *mut u8
+        }
+        self.base.store(aligned + layout.size, Ordering.Relaxed)
+        return aligned as *mut u8
+    }
+    unsafe fn dealloc(self: view<StaticBumpAlloc>, ptr: *mut u8, layout: Layout) {
+    }
+}
+
+@global_allocator
+static KERNEL_ALLOC: StaticBumpAlloc = StaticBumpAlloc {
+    base: Atomic<usize> { v: 0usize },
+    limit: Atomic<usize> { v: 0usize },
+}
+
+pub struct FirmwarePoolDeleter {}
+
+impl ForeignDeleter for FirmwarePoolDeleter {
+    unsafe fn free(ptr: *mut u8) {
+        // Explicit foreign pool release without mixing with KERNEL_ALLOC (REQ-FFI-058)
+        FW_FREE_COUNT = FW_FREE_COUNT + 1u32
+    }
+}
+
+pub fn run_dma_cycle(mut dma_buf: DmaBuffer<[64]u32>) -> DmaBuffer<[64]u32> {
+    {
+        let mut cpu_view = dma_buf.as_mut_view()
+        (*cpu_view)[0] = 0xCAFE_BABEu32
+    }
+    // Submitting transfer consumes `dma_buf` so CPU `mut_view` is impossible while DMA is active (REQ-CAP-140):
+    let transfer = dma_buf.start_transfer(0x8000_0000usize)
+    let completed_buf = transfer.wait_complete()
+    return completed_buf
+}
+
+@entry
+pub fn _start() -> i32 {
+    // Wire StaticBumpAlloc to static array backing
+    let heap_base = unsafe { address_of_mut(HEAP_BACKING[0]) } as usize
+    KERNEL_ALLOC.base.store(heap_base, Ordering.Relaxed)
+    KERNEL_ALLOC.limit.store(heap_base + 256usize, Ordering.Relaxed)
+
+    let p = unsafe { KERNEL_ALLOC.alloc(Layout { size: 16usize, align: 8usize }) }
+    if p as usize == 0usize {
+        return 1i32
+    }
+    unsafe {
+        *(p as *mut u64) = 0x1234_5678u64
+        if *(p as *const u64) != 0x1234_5678u64 {
+            return 2i32
+        }
+    }
+
+    // Verify std.core.atomic works in freestanding
+    let prev = IRQ_TICKS.fetch_add(1u64, Ordering.Relaxed)
+    if prev != 0u64 || IRQ_TICKS.load(Ordering.Relaxed) != 1u64 {
+        return 3i32
+    }
+
+    // Verify ForeignBox<u64, FirmwarePoolDeleter> releases through its own domain
+    let fw_ptr = unsafe { address_of_mut(FW_CELL) }
+    {
+        let fb = unsafe { ForeignBox<u64, FirmwarePoolDeleter>.from_raw(fw_ptr, FirmwarePoolDeleter {}) }
+        if fb.read() != 100u64 {
+            return 4i32
+        }
+    }
+    if unsafe { FW_FREE_COUNT } != 1u32 {
+        return 5i32
+    }
+
+    // Verify SPEC-52 Example 2 run_dma_cycle verbatim with DmaBuffer<[64]u32> + as_mut_view()
+    let dma_ptr = unsafe { address_of_mut(DMA_STORAGE) }
+    let dma_buf = unsafe { DmaBuffer<[64]u32>.from_raw(dma_ptr, 1usize) }
+    let completed = run_dma_cycle(dma_buf)
+    {
+        let ro = completed.as_view()
+        if (*ro)[0] != 0xCAFE_BABEu32 {
+            return 6i32
+        }
+    }
+
+    // Verify polled DMA transfer with simulated device completion word
+    let status_ptr = unsafe { address_of_mut(DEV_COMPLETION) }
+    let xfer = completed.start_transfer_polled(0x8000_0000usize, status_ptr as *const u32, 1u32)
+    if xfer.is_complete() {
+        return 7i32
+    }
+    unsafe {
+        DMA_STORAGE[1] = 0xDEAD_BEEFu32
+        volatile_store<u32>(status_ptr, 1u32)
+    }
+    let back = xfer.wait_complete()
+    {
+        let ro2 = back.as_view()
+        if (*ro2)[0] != 0xCAFE_BABEu32 || (*ro2)[1] != 0xDEAD_BEEFu32 {
+            return 8i32
+        }
+    }
+
+    return 42i32
+}
