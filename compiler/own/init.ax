@@ -34,6 +34,7 @@ use compiler.types.types.TY_CLOSURE
 use compiler.types.types.TY_ENUM
 use compiler.types.types.TY_NEVER
 use compiler.types.types.TY_PARAM
+use compiler.types.types.TY_PTR
 use compiler.types.types.TY_SLICE
 use compiler.types.types.TY_STRUCT
 use compiler.types.types.TY_TUPLE
@@ -98,6 +99,10 @@ use compiler.mir.mir.mir_op_at
 use compiler.mir.mir.mir_place_local
 use compiler.mir.mir.mir_proj_at
 use compiler.mir.mir.mir_stmt_at
+use compiler.own.cap.CAP_PLACE_DROP_CONTAINER
+use compiler.own.cap.CAP_PLACE_VK_MASK
+use compiler.own.cap.CAP_PLACE_WB_DST
+use compiler.own.cap.CAP_PLACE_WB_SRC
 use compiler.own.cap.MirCapTracker
 use compiler.own.cap.mir_cap_tracker_add
 use compiler.own.cap.own_cap_check
@@ -1550,7 +1555,7 @@ const RV_MSG_NOT_ROOT: [52]u8 = [
     101u8, 116u8, 101u8, 114u8
 ];
 
-fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: usize) -> bool {
+fn rv_type_has_view_ext(thir: view<Thir>, id_v: u32, mut_only: bool, include_ptr: bool, depth: usize) -> bool {
     if id_v == 0u32 || depth > 32 {
         return false;
     }
@@ -1566,10 +1571,19 @@ fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: us
         if !mut_only {
             return true;
         }
-        return rv_type_has_view_depth(thir, unsafe { (*ty).pointee.v }, mut_only, depth + 1);
+        return rv_type_has_view_ext(thir, unsafe { (*ty).pointee.v }, mut_only, include_ptr, depth + 1);
     }
-    if k == TY_ARRAY {
-        return rv_type_has_view_depth(thir, unsafe { (*ty).elem.v }, mut_only, depth + 1);
+    if k == TY_PTR {
+        if include_ptr {
+            // At most one pointer hop (for raw-pointer-backed view containers such as `Vec<T>`):
+            // recursive pointer graphs (`*mut HirExpr -> *mut HirExpr`) must never recurse through `TY_PTR` again.
+            let pv = unsafe { (*ty).pointee.v };
+            return pv != id_v && rv_type_has_view_ext(thir, pv, mut_only, false, depth + 1);
+        }
+        return false;
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        return rv_type_has_view_ext(thir, unsafe { (*ty).elem.v }, mut_only, include_ptr, depth + 1);
     }
     if k == TY_TUPLE || k == TY_STRUCT {
         let fcnt = unsafe { (*ty).field_count };
@@ -1578,10 +1592,22 @@ fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: us
         while i < fcnt {
             let f_ptr = ((flds as usize) + mul_usize(i, size_of<TypeId>())) as *const TypeId;
             let fid_v = unsafe { (*f_ptr).v };
-            if fid_v != id_v && rv_type_has_view_depth(thir, fid_v, mut_only, depth + 1) {
+            if fid_v != id_v && rv_type_has_view_ext(thir, fid_v, mut_only, include_ptr, depth + 1) {
                 return true;
             }
             i = i + 1;
+        }
+        if k == TY_STRUCT {
+            let acnt = unsafe { (*ty).arg_count };
+            let targs = unsafe { (*ty).args };
+            let mut ai: usize = 0;
+            while ai < acnt && (targs as usize) != 0 {
+                let av = unsafe { (*typeid_at(targs, ai)).v };
+                if av != id_v && rv_type_has_view_ext(thir, av, mut_only, include_ptr, depth + 1) {
+                    return true;
+                }
+                ai = ai + 1;
+            }
         }
         return false;
     }
@@ -1599,12 +1625,22 @@ fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: us
             while j < fc {
                 let f_ptr = ((vf as usize) + mul_usize(j, size_of<TypeId>())) as *const TypeId;
                 let fid_v = unsafe { (*f_ptr).v };
-                if fid_v != id_v && rv_type_has_view_depth(thir, fid_v, mut_only, depth + 1) {
+                if fid_v != id_v && rv_type_has_view_ext(thir, fid_v, mut_only, include_ptr, depth + 1) {
                     return true;
                 }
                 j = j + 1;
             }
             i = i + 1;
+        }
+        let acnt = unsafe { (*ty).arg_count };
+        let targs = unsafe { (*ty).args };
+        let mut ai: usize = 0;
+        while ai < acnt && (targs as usize) != 0 {
+            let av = unsafe { (*typeid_at(targs, ai)).v };
+            if av != id_v && rv_type_has_view_ext(thir, av, mut_only, include_ptr, depth + 1) {
+                return true;
+            }
+            ai = ai + 1;
         }
     }
     if k == TY_CLOSURE {
@@ -1621,7 +1657,7 @@ fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: us
                 return true;
             }
             let cty_v = unsafe { (*cp).ty.v };
-            if cty_v != id_v && rv_type_has_view_depth(thir, cty_v, mut_only, depth + 1) {
+            if cty_v != id_v && rv_type_has_view_ext(thir, cty_v, mut_only, include_ptr, depth + 1) {
                 return true;
             }
             i = i + 1;
@@ -1631,9 +1667,110 @@ fn rv_type_has_view_depth(thir: view<Thir>, id_v: u32, mut_only: bool, depth: us
 }
 
 // True when the type `id_v` contains a `view` / `mut_view` (`mut_only`: a `mut_view`) directly or inside an array,
-// tuple, struct or enum payload.
+// slice, tuple, struct (fields or generic type arguments), enum payload, or closure environment.
 pub fn own_type_has_view(thir: view<Thir>, id_v: u32, mut_only: bool) -> bool {
-    rv_type_has_view_depth(thir, id_v, mut_only, 0)
+    rv_type_has_view_ext(thir, id_v, mut_only, false, 0)
+}
+
+// T514n (SPEC-11 AXS-CAP-010, ADR-0059 A4): true when `id_v` is or contains `mut_view<C>` where `C` contains a view
+// type (including generic containers such as `Vec<view<T>>`, `Vec<Closure>`, or raw-pointer-backed view containers).
+fn rv_type_has_mut_view_container(thir: view<Thir>, id_v: u32, depth: usize) -> bool {
+    if id_v == 0u32 || depth > 32 {
+        return false;
+    }
+    let ty = type_get(view(thir.interner), TypeId { v: id_v });
+    if (ty as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*ty).kind };
+    if k == TY_MUT_VIEW {
+        let pv = unsafe { (*ty).pointee.v };
+        if rv_type_has_view_ext(thir, pv, false, true, depth + 1) {
+            return true;
+        }
+        return pv != id_v && rv_type_has_mut_view_container(thir, pv, depth + 1);
+    }
+    if k == TY_VIEW {
+        let pv = unsafe { (*ty).pointee.v };
+        return pv != id_v && rv_type_has_mut_view_container(thir, pv, depth + 1);
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        let ev = unsafe { (*ty).elem.v };
+        return ev != id_v && rv_type_has_mut_view_container(thir, ev, depth + 1);
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fcnt = unsafe { (*ty).field_count };
+        let flds = unsafe { (*ty).fields };
+        let mut i: usize = 0;
+        while i < fcnt {
+            let f_ptr = ((flds as usize) + mul_usize(i, size_of<TypeId>())) as *const TypeId;
+            let fid_v = unsafe { (*f_ptr).v };
+            if fid_v != id_v && rv_type_has_mut_view_container(thir, fid_v, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if k == TY_STRUCT {
+            let acnt = unsafe { (*ty).arg_count };
+            let targs = unsafe { (*ty).args };
+            let mut ai: usize = 0;
+            while ai < acnt && (targs as usize) != 0 {
+                let av = unsafe { (*typeid_at(targs, ai)).v };
+                if av != id_v && rv_type_has_mut_view_container(thir, av, depth + 1) {
+                    return true;
+                }
+                ai = ai + 1;
+            }
+        }
+        return false;
+    }
+    if k == TY_ENUM {
+        let vcnt = unsafe { (*ty).variant_count };
+        let vflds = unsafe { (*ty).variant_fields };
+        let vfcnts = unsafe { (*ty).variant_field_counts };
+        let mut i: usize = 0;
+        while i < vcnt {
+            let fc_ptr = ((vfcnts as usize) + mul_usize(i, size_of<usize>())) as *const usize;
+            let fc = unsafe { *fc_ptr };
+            let vf_ptr = ((vflds as usize) + mul_usize(i, size_of<*mut TypeId>())) as *const *mut TypeId;
+            let vf = unsafe { *vf_ptr };
+            let mut j: usize = 0;
+            while j < fc {
+                let f_ptr = ((vf as usize) + mul_usize(j, size_of<TypeId>())) as *const TypeId;
+                let fid_v = unsafe { (*f_ptr).v };
+                if fid_v != id_v && rv_type_has_mut_view_container(thir, fid_v, depth + 1) {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        let acnt = unsafe { (*ty).arg_count };
+        let targs = unsafe { (*ty).args };
+        let mut ai: usize = 0;
+        while ai < acnt && (targs as usize) != 0 {
+            let av = unsafe { (*typeid_at(targs, ai)).v };
+            if av != id_v && rv_type_has_mut_view_container(thir, av, depth + 1) {
+                return true;
+            }
+            ai = ai + 1;
+        }
+        return false;
+    }
+    if k == TY_CLOSURE {
+        let ccnt = unsafe { (*ty).capture_count };
+        let caps = unsafe { (*ty).captures };
+        let mut i: usize = 0;
+        while i < ccnt && (caps as usize) != 0 {
+            let cp = unsafe { closure_cap_at(caps as *const ClosureCapture, i) };
+            let cty_v = unsafe { (*cp).ty.v };
+            if cty_v != id_v && rv_type_has_mut_view_container(thir, cty_v, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    false
 }
 
 // True when `id_v` is directly `view<T>` / `mut_view<T>`.
@@ -1822,13 +1959,14 @@ fn rv_operand_type(body: view<MirBody>, thir: view<Thir>, op: view<MirOperand>) 
     op.constant.ty.v
 }
 
-// The instantiated type of root argument `a`: the callee's parameter type when its fn type is known, else the
+// The instantiated type of root argument `a`: the callee's parameter type when its fn/closure type is known, else the
 // argument operand's own type.
 fn rv_root_arg_type(body: view<MirBody>, thir: view<Thir>, t: view<MirTerminator>, a: usize) -> u32 {
     let fn_ty_v = rv_operand_fn_type(body, view(t.func));
     if fn_ty_v != 0u32 {
         let ft = type_get(view(thir.interner), TypeId { v: fn_ty_v });
-        if (ft as usize) != 0 && (unsafe { (*ft).kind }) == TY_FN && a < (unsafe { (*ft).param_count }) {
+        if (ft as usize) != 0 && ((unsafe { (*ft).kind }) == TY_FN || (unsafe { (*ft).kind }) == TY_CLOSURE) &&
+           a < (unsafe { (*ft).param_count }) && ((unsafe { (*ft).param_types }) as usize) != 0 {
             return unsafe { (*typeid_at((*ft).param_types, a)).v };
         }
     }
@@ -2071,8 +2209,21 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
                         oi = oi + 1;
                     }
                 }
+            } else if (unsafe { (*st).kind }) == MIR_STMT_DROP {
+                // T514n (AXS-CAP-009, ADR-0059 A4): dropping a container whose element type contains a view is
+                // not a use of the viewed owners.
+                let pty = unsafe { own_place_type(view(*body), thir, view((*st).place)) };
+                if pty.v != 0u32 && rv_type_has_view_ext(thir, pty.v, false, true, 0) {
+                    unsafe { (*st).place.view_kind = (*st).place.view_kind | CAP_PLACE_DROP_CONTAINER; }
+                }
             }
             s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_DROP {
+            let pty = unsafe { own_place_type(view(*body), thir, view((*bb).terminator.drop_place)) };
+            if pty.v != 0u32 && rv_type_has_view_ext(thir, pty.v, false, true, 0) {
+                unsafe { (*bb).terminator.drop_place.view_kind = (*bb).terminator.drop_place.view_kind | CAP_PLACE_DROP_CONTAINER; }
+            }
         }
         if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
             let roots = unsafe { rv_term_call_roots(view(*body), thir, view((*bb).terminator)) };
@@ -2082,7 +2233,10 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
                 let mut dest_vk: u8 = MIR_VIEW_UNKNOWN;
                 if callee_vk != MIR_VIEW_UNKNOWN {
                     // T514g: the closure value (or the holder of a called field) is one more root.
-                    unsafe { (*bb).terminator.func.place.view_kind = callee_vk; }
+                    unsafe {
+                        (*bb).terminator.func.place.view_kind =
+                            ((*bb).terminator.func.place.view_kind & (~CAP_PLACE_VK_MASK)) | callee_vk;
+                    }
                     dest_vk = callee_vk;
                 }
                 let mut a: usize = 0;
@@ -2094,7 +2248,9 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
                            ((unsafe { (*aop).place.proj_count }) == 0 || !(unsafe { rv_place_has_deref(view((*aop).place)) })) {
                             let root_ty_v = unsafe { rv_root_arg_type(view(*body), thir, view((*bb).terminator), a) };
                             let vk = if own_type_has_view(thir, root_ty_v, true) { MIR_VIEW_MUT } else { MIR_VIEW_READ };
-                            unsafe { (*aop).place.view_kind = vk; }
+                            unsafe {
+                                (*aop).place.view_kind = ((*aop).place.view_kind & (~CAP_PLACE_VK_MASK)) | vk;
+                            }
                             if dest_vk != MIR_VIEW_MUT {
                                 dest_vk = vk;
                             }
@@ -2103,7 +2259,86 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
                     a = a + 1;
                 }
                 if dest_vk != MIR_VIEW_UNKNOWN {
-                    unsafe { (*bb).terminator.destination.view_kind = dest_vk; }
+                    unsafe {
+                        (*bb).terminator.destination.view_kind =
+                            ((*bb).terminator.destination.view_kind & (~CAP_PLACE_VK_MASK)) | dest_vk;
+                    }
+                }
+            }
+            // T514n (SPEC-11 AXS-CAP-010, ADR-0059 A4 (i) write-back): mark every argument (and closure callee)
+            // whose instantiated type is/contains `mut_view<C>` (with `C` containing a view) as a write-back
+            // destination, and every other view-containing argument (or closure callee) as a write-back source.
+            let ac_wb = unsafe { (*bb).terminator.arg_count };
+            let mut wb_dst_mask: u64 = 0u64;
+            let mut wb_src_mask: u64 = 0u64;
+            let mut func_wb_dst = false;
+            let mut func_wb_src = false;
+            let fk = unsafe { (*bb).terminator.func.kind };
+            if fk == MIR_OP_COPY || fk == MIR_OP_MOVE {
+                let flv = (unsafe { (*bb).terminator.func.place.local.v }) as usize;
+                if flv < body.local_count {
+                    let fty_v = if (unsafe { (*bb).terminator.func.place.proj_count }) == 0 {
+                        unsafe { (*mir_local_at(body.locals, flv)).ty.v }
+                    } else {
+                        unsafe { own_place_type(view(*body), thir, view((*bb).terminator.func.place)).v }
+                    };
+                    if rv_is_closure_type(thir, fty_v) || (unsafe { (*bb).terminator.func.place.proj_count }) != 0 {
+                        if rv_type_has_mut_view_container(thir, fty_v, 0) {
+                            func_wb_dst = true;
+                        }
+                        if rv_type_has_view_ext(thir, fty_v, false, true, 0) {
+                            func_wb_src = true;
+                        }
+                    }
+                }
+            }
+            let mut wa: usize = 0;
+            while wa < ac_wb && wa < RV_MAX_ROOT_PARAMS {
+                let aop = unsafe { mir_op_at((*bb).terminator.args, wa) };
+                let ak = unsafe { (*aop).kind };
+                if (ak == MIR_OP_COPY || ak == MIR_OP_MOVE) &&
+                   ((unsafe { (*aop).place.proj_count }) == 0 || !(unsafe { rv_place_has_deref(view((*aop).place)) })) {
+                    let aty_v = unsafe { rv_root_arg_type(view(*body), thir, view((*bb).terminator), wa) };
+                    if rv_type_has_mut_view_container(thir, aty_v, 0) {
+                        wb_dst_mask = wb_dst_mask | rv_bit(wa);
+                    }
+                    if rv_type_has_view_ext(thir, aty_v, false, true, 0) {
+                        wb_src_mask = wb_src_mask | rv_bit(wa);
+                    }
+                }
+                wa = wa + 1;
+            }
+            let mut any_wb_dst = false;
+            if func_wb_dst && wb_src_mask != 0u64 {
+                unsafe {
+                    (*bb).terminator.func.place.view_kind = (*bb).terminator.func.place.view_kind | CAP_PLACE_WB_DST;
+                }
+                any_wb_dst = true;
+            }
+            wa = 0;
+            while wa < ac_wb && wa < RV_MAX_ROOT_PARAMS {
+                let bit = rv_bit(wa);
+                if (wb_dst_mask & bit) != 0u64 && (func_wb_src || (wb_src_mask & (~bit)) != 0u64) {
+                    let aop = unsafe { mir_op_at((*bb).terminator.args, wa) };
+                    unsafe { (*aop).place.view_kind = (*aop).place.view_kind | CAP_PLACE_WB_DST; }
+                    any_wb_dst = true;
+                }
+                wa = wa + 1;
+            }
+            if any_wb_dst {
+                if func_wb_src && wb_dst_mask != 0u64 {
+                    unsafe {
+                        (*bb).terminator.func.place.view_kind = (*bb).terminator.func.place.view_kind | CAP_PLACE_WB_SRC;
+                    }
+                }
+                wa = 0;
+                while wa < ac_wb && wa < RV_MAX_ROOT_PARAMS {
+                    let bit = rv_bit(wa);
+                    if (wb_src_mask & bit) != 0u64 && (func_wb_dst || (wb_dst_mask & (~bit)) != 0u64) {
+                        let aop = unsafe { mir_op_at((*bb).terminator.args, wa) };
+                        unsafe { (*aop).place.view_kind = (*aop).place.view_kind | CAP_PLACE_WB_SRC; }
+                    }
+                    wa = wa + 1;
                 }
             }
         }
