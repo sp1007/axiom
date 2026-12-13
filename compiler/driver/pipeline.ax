@@ -27,6 +27,9 @@ use compiler.source.span.Span
 use compiler.source.manager.SourceDatabase
 use compiler.source.manager.source_db_span_text
 use compiler.diag.code.AX_IO_FILE_NOT_FOUND
+use compiler.diag.code.AX_ICE_INTERNAL
+use compiler.diag.code.AX_ICE_MIR_VERIFY
+use compiler.diag.code.AX_ICE_OUT_OF_MEMORY
 use compiler.diag.code.AX_NAME_UNRESOLVED_IMPORT
 use compiler.diag.code.AX_NAME_FREESTANDING_FORBIDDEN_IMPORT
 use compiler.diag.code.AX_SEC_CAPABILITY_FORGERY
@@ -280,6 +283,9 @@ use compiler.lir.lir.LirBody
 use compiler.lir.lir.LirConstTable
 use compiler.backend.session.backend_alloc_anon_fn_sym
 use compiler.backend.session.backend_report_ice
+use compiler.backend.session.backend_report_mverify_ice
+use compiler.backend.session.backend_read_debug_force_mverify
+use compiler.backend.session.backend_apply_debug_force_mverify
 use compiler.source.span.span_none
 use compiler.backend.session.backend_resolve_item_fn_ty
 use compiler.backend.session.backend_resolve_body_call_types
@@ -300,6 +306,7 @@ use compiler.backend.session.backend_emit_one_static_item_ex
 use compiler.backend.session.session_emit_lir_mir_text_opt
 use compiler.backend.session.session_emit_mi_mir_text_opt
 use compiler.backend.session.session_emit_mc_mir_text_opt
+use compiler.backend.session.session_emit_mc_mir_text_opt_checked
 use compiler.backend.session.session_emit_lir_hir
 use compiler.backend.session.session_emit_lir_file
 use compiler.backend.session.session_emit_mi_hir
@@ -4454,19 +4461,28 @@ fn driver_execute_inspect_ctx(
             }
             if !ok {
                 rc = AX_EXIT_DIAG;
-            } else if !session_emit_mc_mir_text_opt(
-                mut_view(ctx.backend_arena),
-                ti_ptr,
-                mtxt,
-                dopts.opt_O1,
-                mut_view(*out_buf)
-            ) {
-                // A failure with no diagnostic recorded (e.g. LIR/MI lowering ICE) must not be silent.
-                if session_has_errors(view(ctx.sess)) {
-                    rc = AX_EXIT_DIAG;
-                } else {
-                    backend_report_ice(mut_view(ctx.sess), span_none());
-                    rc = AX_EXIT_ICE;
+            } else {
+                let mut mv_err: u32 = X64_VERIFY_OK;
+                let mut mv_fn = StrView { ptr: 0 as *const u8, len: 0 };
+                if !session_emit_mc_mir_text_opt_checked(
+                    mut_view(ctx.backend_arena),
+                    ti_ptr,
+                    mtxt,
+                    dopts.opt_O1,
+                    mut_view(*out_buf),
+                    mut_view(mv_err),
+                    mut_view(mv_fn)
+                ) {
+                    // A failure with no diagnostic recorded (e.g. LIR/MI lowering ICE) must not be silent.
+                    if mv_err != X64_VERIFY_OK {
+                        backend_report_mverify_ice(mut_view(ctx.sess), span_none(), mv_fn, mv_err);
+                        rc = AX_EXIT_ICE;
+                    } else if session_has_errors(view(ctx.sess)) {
+                        rc = AX_EXIT_DIAG;
+                    } else {
+                        backend_report_ice(mut_view(ctx.sess), span_none());
+                        rc = AX_EXIT_ICE;
+                    }
                 }
             }
         } else {
@@ -8344,6 +8360,7 @@ fn driver_emit_objmodel_filtered_ex(
     let mut lower_acc: [5]u64 = [0u64, 0u64, 0u64, 0u64, 0u64];
     let lower_ns = unsafe { address_of_mut(lower_acc[0]) };
 
+    let mv_force = backend_read_debug_force_mverify(mut_view(ctx.backend_arena));
     let mut drectve_buf = coff_buf_with_capacity(64);
     let mut fi: usize = 0;
     while fi < fn_count {
@@ -8366,7 +8383,7 @@ fn driver_emit_objmodel_filtered_ex(
         let mut lir_body: *mut LirBody = 0 as *mut LirBody;
         let mut mi_body: *mut X64MIBody = 0 as *mut X64MIBody;
         bt0 = bt_add(mut_view(*ctx), BT_ENCODE, bt0);
-        let v_err = backend_lower_fn_to_mc_checked_timed(
+        let mut v_err = backend_lower_fn_to_mc_checked_timed(
             mut_view(ctx.backend_arena),
             mir_body,
             hir_ptr,
@@ -8382,9 +8399,19 @@ fn driver_emit_objmodel_filtered_ex(
             lower_ns
         );
         bt0 = monotonic_ns();
-        if v_err != X64_VERIFY_OK {
-            coff_buf_free(mut_view(drectve_buf));
-            return false;
+        if v_err != X64_VERIFY_OK || mv_force.code != X64_VERIFY_OK {
+            let err_fname_id_v = unsafe { (*fn_item).name.v };
+            let err_fname_sv = if err_fname_id_v == 0u32 {
+                backend_alloc_anon_fn_sym(mut_view(ctx.backend_arena), unsafe { (*fn_item).symbol.v })
+            } else {
+                interner_get(view(ctx.sess.interner), StrId { v: err_fname_id_v })
+            };
+            v_err = backend_apply_debug_force_mverify(view(mv_force), err_fname_sv, v_err);
+            if v_err != X64_VERIFY_OK {
+                backend_report_mverify_ice(mut_view(ctx.sess), unsafe { (*fn_item).span }, err_fname_sv, v_err);
+                coff_buf_free(mut_view(drectve_buf));
+                return false;
+            }
         }
         // T513: `@section("...")` places the function in a custom code section; `@naked` / `extern "interrupt"` select the frame kind.
         let fn_sec_v: u32 = pipe_fn_section_id_v(
@@ -8585,7 +8612,7 @@ fn driver_emit_objmodel_filtered_ex(
     };
     let mut rh_lir: *mut LirBody = 0 as *mut LirBody;
     let mut rh_mi: *mut X64MIBody = 0 as *mut X64MIBody;
-    let rh_err = backend_lower_placed_redirect_helper_to_mc_checked(
+    let mut rh_err = backend_lower_placed_redirect_helper_to_mc_checked(
         mut_view(ctx.backend_arena),
         hir_ptr,
         ti_ptr,
@@ -8596,9 +8623,15 @@ fn driver_emit_objmodel_filtered_ex(
         mut_view(rh_layout),
         run_opt
     );
-    if rh_err != X64_VERIFY_OK {
-        coff_buf_free(mut_view(drectve_buf));
-        return false;
+    if rh_err != X64_VERIFY_OK || ((rh_mi as usize) != 0 && mv_force.code != X64_VERIFY_OK) {
+        let rh_s: Str = "__ax_redirect_placed_callee";
+        let rh_sym = StrView { ptr: unsafe { *(address_of(rh_s) as *const *const u8) }, len: len(rh_s) };
+        rh_err = backend_apply_debug_force_mverify(view(mv_force), rh_sym, rh_err);
+        if rh_err != X64_VERIFY_OK {
+            backend_report_mverify_ice(mut_view(ctx.sess), span_none(), rh_sym, rh_err);
+            coff_buf_free(mut_view(drectve_buf));
+            return false;
+        }
     }
     if (rh_mi as usize) != 0 {
         backend_emit_fn_strings_rdata(
@@ -8693,7 +8726,7 @@ fn driver_emit_objmodel_filtered_ex(
     };
     let mut pi_lir: *mut LirBody = 0 as *mut LirBody;
     let mut pi_mi: *mut X64MIBody = 0 as *mut X64MIBody;
-    let pi_err = backend_lower_placed_slots_init_helper_to_mc_checked(
+    let mut pi_err = backend_lower_placed_slots_init_helper_to_mc_checked(
         mut_view(ctx.backend_arena),
         hir_ptr,
         ti_ptr,
@@ -8705,9 +8738,15 @@ fn driver_emit_objmodel_filtered_ex(
         mut_view(pi_layout),
         run_opt
     );
-    if pi_err != X64_VERIFY_OK {
-        coff_buf_free(mut_view(drectve_buf));
-        return false;
+    if pi_err != X64_VERIFY_OK || ((pi_mi as usize) != 0 && mv_force.code != X64_VERIFY_OK) {
+        let pi_s: Str = "__ax_init_placed_fn_slots";
+        let pi_sym = StrView { ptr: unsafe { *(address_of(pi_s) as *const *const u8) }, len: len(pi_s) };
+        pi_err = backend_apply_debug_force_mverify(view(mv_force), pi_sym, pi_err);
+        if pi_err != X64_VERIFY_OK {
+            backend_report_mverify_ice(mut_view(ctx.sess), span_none(), pi_sym, pi_err);
+            coff_buf_free(mut_view(drectve_buf));
+            return false;
+        }
     }
     if (pi_mi as usize) != 0 {
         backend_emit_fn_strings_rdata(
@@ -9917,10 +9956,28 @@ fn driver_execute_build_into_ctx(
     }
 
     driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
-    if session_has_errors(view(ctx.sess)) {
+    if pipe_session_has_ice(view(ctx.sess)) {
+        rc = AX_EXIT_ICE;
+    } else if session_has_errors(view(ctx.sess)) {
         rc = AX_EXIT_DIAG;
     }
     rc
+}
+
+fn pipe_session_has_ice(sess: view<CompilerSession>) -> bool {
+    let sink = view(sess.diag_sink);
+    let mut i: usize = 0;
+    while i < sink.len {
+        let d = unsafe {
+            *((sink.diags as usize + opts_mul_usize(i, size_of<Diagnostic>())) as *const Diagnostic)
+        };
+        let cv = d.code.v;
+        if cv == AX_ICE_INTERNAL || cv == AX_ICE_MIR_VERIFY || cv == AX_ICE_OUT_OF_MEMORY {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
 }
 
 pub fn driver_execute_build_into(

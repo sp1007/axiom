@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T472a]
 priority: 166
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/backend/session.ax, tests/driver/mverify_ice]
 locks: []
 spec: [spec/diagnostics.md, spec/SPEC-43-simd-backend.md, spec/decisions/ADR-0060-simd-fma-software-fallback-and-overaligned-frames.md, tasks/0360, tasks/0801]
 covers: [REQ-LNK-3423, REQ-TOOL-045]
 started: 2026-12-13 22:14:07
-agent: T472b-impl
+finished: 2026-12-14 01:34:45
 ---
 # T472b — Machine-IR verifier failures become a proper ICE diagnostic
 
@@ -64,3 +64,4 @@ is a compiler bug reported as an ICE, and no artifact is written (REQ-LNK-3423).
 ## Log
 - 2026-12-10 created by architect (T472a report §Notes 1, QA §Follow-ups 1)
 - 2026-12-13 22:14:07 started (attempt 1) T472b-impl
+- 2026-12-14 01:34:45 accepted by QA -> done
