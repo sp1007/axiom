@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T475, T476, T477, T478, T474]
 priority: 169
-status: doing
+status: done
 attempts: 1
 paths: [tests/conformance/p12/e12_5_multiversioning]
 spec: [spec/SPEC-44-cpu-features-multiversioning.md, 0095, tasks/0341, tasks/0344, tasks/0453]
 covers: [REQ-SIMD-218, REQ-SIMD-220, REQ-SIMD-224]
 started: 2026-12-14 16:30:50
-agent: T479-impl
+finished: 2026-12-14 17:11:34
 ---
 # T479 — E12.5 — CPU feature detection & function multiversioning conformance suite
 
@@ -40,3 +40,4 @@ Certify the `E12.5` CPU feature detection, `@target_feature` safety, and `@multi
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
 - 2026-12-14 16:30:50 started (attempt 1) T479-impl
+- 2026-12-14 17:11:34 accepted by QA -> done
