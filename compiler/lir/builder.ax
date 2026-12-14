@@ -159,6 +159,9 @@ use compiler.types.types.SIMD_ROP_MASK_ALL
 use compiler.types.types.SIMD_ROP_MASK_ANY
 use compiler.types.types.SIMD_ROP_MASK_NONE
 use compiler.types.types.SIMD_ROP_MASK_BITMASK
+use compiler.types.types.TY_BUILTIN_ADDRESS_OF
+use compiler.types.types.TY_BUILTIN_ADDRESS_OF_MUT
+use compiler.types.types.TY_BUILTIN_ADDR_OF
 use compiler.types.types.ax_type_reset
 use compiler.types.types.capture_at
 use compiler.types.types.intern_array_ty
@@ -436,6 +439,11 @@ use compiler.lir.lir.LIR_MEM_FLAG_ALIGNED
 use compiler.lir.lir.LIR_ORDER_SEQ_CST
 use compiler.lir.lir.LIR_ORDER_LFENCE
 use compiler.lir.lir.LIR_ORDER_SFENCE
+use compiler.lir.lir.LIR_HARDEN_CET
+use compiler.lir.lir.LIR_HARDEN_KCFI
+use compiler.lir.lir.LIR_HARDEN_STACK_PROTECTOR
+use compiler.lir.lir.LIR_HARDEN_STACK_CLASH
+use compiler.lir.lir.LIR_HARDEN_ZERO_PADDING
 use compiler.lir.lir.LIR_PREFETCH_NTA
 use compiler.lir.lir.LIR_PREFETCH_T2
 use compiler.lir.lir.LIR_PREFETCH_T1
@@ -8742,4 +8750,241 @@ pub fn lir_lower(
     fn_ty: *const AxType
 ) -> *mut LirBody {
     lir_lower_ext_opt(arena, mir, hir, interner, str_in, 0 as *const LirConstTable, fn_ty, false)
+}
+
+// =============================================================================
+// T535 (SPEC-53 / ADR-0039 E13.4): Hardened Binary Exploit Mitigation Pass
+// =============================================================================
+
+fn kcfi_fnv1a_byte(h: u32, b: u8) -> u32 {
+    let x = h ^ (b as u32);
+    (((x as u64) * 16777619u64) & 0xFFFFFFFFu64) as u32
+}
+
+fn kcfi_fnv1a_u32(h: u32, v: u32) -> u32 {
+    let h1 = kcfi_fnv1a_byte(h, (v & 255u32) as u8);
+    let h2 = kcfi_fnv1a_byte(h1, ((v >> 8) & 255u32) as u8);
+    let h3 = kcfi_fnv1a_byte(h2, ((v >> 16) & 255u32) as u8);
+    kcfi_fnv1a_byte(h3, ((v >> 24) & 255u32) as u8)
+}
+
+fn kcfi_hash_type_rec(h: u32, interner: view<TypeInterner>, ty_id: TypeId, depth: u32) -> u32 {
+    if depth >= 12u32 || ty_id.v == 0u32 {
+        return kcfi_fnv1a_byte(h, 0xFFu8);
+    }
+    let ty = type_get(interner, ty_id);
+    if (ty as usize) == 0 {
+        return kcfi_fnv1a_byte(h, 0xFEu8);
+    }
+    let k = unsafe { (*ty).kind };
+    let mut cur = kcfi_fnv1a_byte(h, k);
+    if k == TY_PTR || k == TY_VIEW || k == TY_MUT_VIEW {
+        cur = kcfi_fnv1a_byte(cur, if unsafe { (*ty).is_mut } { 1u8 } else { 0u8 });
+        let inner = if k == TY_PTR { unsafe { (*ty).pointee } } else { unsafe { (*ty).elem } };
+        return kcfi_hash_type_rec(cur, interner, inner, depth + 1u32);
+    }
+    if k == TY_SLICE {
+        return kcfi_hash_type_rec(cur, interner, unsafe { (*ty).elem }, depth + 1u32);
+    }
+    if k == TY_ARRAY {
+        cur = kcfi_fnv1a_u32(cur, unsafe { (*ty).array_len as u32 });
+        return kcfi_hash_type_rec(cur, interner, unsafe { (*ty).elem }, depth + 1u32);
+    }
+    if k == TY_FN {
+        let pcnt = unsafe { (*ty).param_count };
+        cur = kcfi_fnv1a_u32(cur, pcnt as u32);
+        let ptypes = unsafe { (*ty).param_types };
+        let mut i: usize = 0;
+        while i < pcnt {
+            let pt = unsafe { *typeid_at(ptypes, i) };
+            cur = kcfi_hash_type_rec(cur, interner, pt, depth + 1u32);
+            i = i + 1;
+        }
+        return kcfi_hash_type_rec(cur, interner, unsafe { (*ty).ret_type }, depth + 1u32);
+    }
+    if k == TY_CLOSURE {
+        let fty_id = unsafe { (*ty).fn_type };
+        if fty_id.v != 0u32 {
+            return kcfi_hash_type_rec(cur, interner, fty_id, depth + 1u32);
+        }
+        return cur;
+    }
+    if k == TY_STRUCT || k == TY_TUPLE {
+        let fcnt = unsafe { (*ty).field_count };
+        cur = kcfi_fnv1a_u32(cur, fcnt as u32);
+        let flds = unsafe { (*ty).fields };
+        let mut i: usize = 0;
+        while i < fcnt {
+            let ft = unsafe { *typeid_at(flds, i) };
+            cur = kcfi_hash_type_rec(cur, interner, ft, depth + 1u32);
+            i = i + 1;
+        }
+        return cur;
+    }
+    if k == TY_ENUM {
+        cur = kcfi_fnv1a_u32(cur, unsafe { (*ty).variant_count as u32 });
+        cur = kcfi_fnv1a_u32(cur, unsafe { (*ty).name.v });
+        return cur;
+    }
+    cur
+}
+
+pub fn lir_compute_kcfi_hash_ax(interner: view<TypeInterner>, fn_ax: *const AxType) -> u32 {
+    if (fn_ax as usize) == 0 {
+        return 0u32;
+    }
+    let k = unsafe { (*fn_ax).kind };
+    if k != TY_FN && k != TY_CLOSURE {
+        return 0u32;
+    }
+    // Skip KCFI hash on extern ABI function pointers (e.g. C/Win32 DLL functions).
+    if k == TY_FN && (unsafe { (*fn_ax).abi.v }) != 0u32 {
+        return 0u32;
+    }
+    let mut h: u32 = 2166136261u32;
+    h = kcfi_fnv1a_byte(h, 75u8); // 'K'
+    h = kcfi_fnv1a_byte(h, 67u8); // 'C'
+    h = kcfi_fnv1a_byte(h, 70u8); // 'F'
+    h = kcfi_fnv1a_byte(h, 73u8); // 'I'
+    let f_ax: *const AxType = if k == TY_CLOSURE && (unsafe { (*fn_ax).fn_type.v }) != 0u32 {
+        type_get(interner, unsafe { (*fn_ax).fn_type }) as *const AxType
+    } else {
+        fn_ax
+    };
+    if (f_ax as usize) == 0 {
+        return 0u32;
+    }
+    let pcnt = unsafe { (*f_ax).param_count };
+    h = kcfi_fnv1a_u32(h, pcnt as u32);
+    let ptypes = unsafe { (*f_ax).param_types };
+    let mut i: usize = 0;
+    while i < pcnt {
+        let pt = unsafe { *typeid_at(ptypes, i) };
+        h = kcfi_hash_type_rec(h, interner, pt, 0u32);
+        i = i + 1;
+    }
+    h = kcfi_hash_type_rec(h, interner, unsafe { (*f_ax).ret_type }, 0u32);
+    if h == 0u32 { 1u32 } else { h }
+}
+
+pub fn lir_compute_kcfi_hash(interner: view<TypeInterner>, fn_ty_id: TypeId) -> u32 {
+    if fn_ty_id.v == 0u32 {
+        return 0u32;
+    }
+    let fn_ax = type_get(interner, fn_ty_id);
+    lir_compute_kcfi_hash_ax(interner, fn_ax)
+}
+
+fn lb_type_contains_buffer(interner: view<TypeInterner>, ty_id: TypeId, depth: u32) -> bool {
+    if depth >= 6u32 || ty_id.v == 0u32 {
+        return false;
+    }
+    let ty = type_get(interner, ty_id);
+    if (ty as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*ty).kind };
+    if k == TY_ARRAY {
+        return true;
+    }
+    if k == TY_STRUCT || k == TY_TUPLE {
+        let fc = unsafe { (*ty).field_count };
+        let flds = unsafe { (*ty).fields };
+        let mut i: usize = 0;
+        while i < fc {
+            let ft = unsafe { *typeid_at(flds, i) };
+            if lb_type_contains_buffer(interner, ft, depth + 1u32) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+fn lb_mir_needs_stack_canary(mir: view<MirBody>, interner: view<TypeInterner>) -> bool {
+    // `--stack-protector=strong`: protect any frame containing buffers (arrays) or address-taken locals.
+    let mut l: usize = 1;
+    while l < mir.local_count {
+        let ldecl = unsafe { mir_local_at(mir.locals, l) };
+        let lty = unsafe { (*ldecl).ty };
+        if lb_type_contains_buffer(interner, lty, 0u32) {
+            return true;
+        }
+        l = l + 1;
+    }
+    let mut b: usize = 0;
+    while b < mir.bb_count {
+        let bb = unsafe { mir_bb_at(mir.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF {
+                return true;
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            let fop_k = unsafe { (*bb).terminator.func.kind };
+            if fop_k == MIR_OP_CONST {
+                let fty = type_get(interner, unsafe { (*bb).terminator.func.constant.ty });
+                if (fty as usize) != 0 {
+                    let fk = unsafe { (*fty).kind };
+                    if fk == TY_BUILTIN_ADDRESS_OF || fk == TY_BUILTIN_ADDRESS_OF_MUT || fk == TY_BUILTIN_ADDR_OF {
+                        return true;
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+    false
+}
+
+pub fn lir_apply_hardening(
+    lir: *mut LirBody,
+    mir: *const MirBody,
+    interner: *const TypeInterner,
+    fn_ty: *const AxType,
+    hardening_flags: u32
+) {
+    if (lir as usize) == 0 || hardening_flags == 0u32 {
+        return;
+    }
+    unsafe {
+        (*lir).frame_req.hardening_flags = hardening_flags;
+    }
+    if (hardening_flags & LIR_HARDEN_KCFI) != 0u32 && (interner as usize) != 0 {
+        let h = unsafe { lir_compute_kcfi_hash_ax(view(*interner), fn_ty) };
+        unsafe {
+            (*lir).frame_req.kcfi_hash = h;
+        }
+        // Tag every indirect `LIR_INST_CALL` with its expected 32-bit KCFI signature hash.
+        let bb_cnt = unsafe { (*lir).bb_count };
+        let mut bi: usize = 0;
+        while bi < bb_cnt {
+            let bb = unsafe { lir_bb_at((*lir).bbs, bi) };
+            let icnt = unsafe { (*bb).inst_count };
+            let mut ii: usize = 0;
+            while ii < icnt {
+                let inst = unsafe { lir_inst_at((*bb).insts, ii) };
+                if (unsafe { (*inst).kind }) == LIR_INST_CALL &&
+                   (unsafe { (*inst).sym_name as usize }) == 0 &&
+                   (unsafe { (*inst).callee_vreg.v }) != LIR_VREG_NONE {
+                    let ch = unsafe { lir_compute_kcfi_hash(view(*interner), (*inst).callee_ty) };
+                    unsafe { (*inst).kcfi_hash = ch; }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+    }
+    if (hardening_flags & LIR_HARDEN_STACK_PROTECTOR) != 0u32 && (mir as usize) != 0 && (interner as usize) != 0 {
+        let needs = unsafe { lb_mir_needs_stack_canary(view(*mir), view(*interner)) };
+        unsafe {
+            (*lir).frame_req.needs_stack_canary = needs;
+        }
+    }
 }

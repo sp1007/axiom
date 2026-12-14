@@ -342,6 +342,13 @@ pub const LIR_ORDER_SEQ_CST: u8 = 4u8;
 pub const LIR_ORDER_LFENCE: u8 = 5u8;
 pub const LIR_ORDER_SFENCE: u8 = 6u8;
 
+// T535 (SPEC-53 / ADR-0039 E13.4): Hardened binary exploit mitigation shield flags.
+pub const LIR_HARDEN_CET: u32 = 1u32;
+pub const LIR_HARDEN_KCFI: u32 = 2u32;
+pub const LIR_HARDEN_STACK_PROTECTOR: u32 = 4u32;
+pub const LIR_HARDEN_STACK_CLASH: u32 = 8u32;
+pub const LIR_HARDEN_ZERO_PADDING: u32 = 16u32;
+
 pub struct LirInst {
     pub kind: u8,
     pub dest: LirVRegId,
@@ -383,6 +390,8 @@ pub struct LirInst {
     pub shuffle_indices: *const u32,
     pub shuffle_count: u32,
     pub inline_asm: *mut LirInlineAsm,
+    // T535 (E13.4): Expected 32-bit KCFI signature hash for indirect `LIR_INST_CALL` (0 = unchecked).
+    pub kcfi_hash: u32,
 }
 
 pub const LIR_TERM_JMP: u8 = 0u8;
@@ -429,6 +438,10 @@ pub struct LirFrameReq {
     // `--target-feature` mask OR'ed with the fn's `@target_feature` mask, closed under the T476 implication
     // DAG (`X64_FEAT_*` bits of `compiler/hir/hir.ax`; baseline `sse|sse2` = 3). isel/frame gate SSE4.1 on it.
     pub target_features: u64,
+    // T535 (SPEC-53 / ADR-0039 E13.4): Hardened binary exploit mitigation metadata.
+    pub hardening_flags: u32,
+    pub kcfi_hash: u32,
+    pub needs_stack_canary: bool,
 }
 
 pub struct LirBody {
@@ -531,6 +544,7 @@ pub fn lir_inst_reset(inst: mut_view<LirInst>, kind: u8) {
     inst.shuffle_indices = 0 as *const u32;
     inst.shuffle_count = 0u32;
     inst.inline_asm = 0 as *mut LirInlineAsm;
+    inst.kcfi_hash = 0u32;
 }
 
 pub fn lir_copy_inst(dst: mut_view<LirInst>, src: view<LirInst>) {
@@ -574,6 +588,7 @@ pub fn lir_copy_inst(dst: mut_view<LirInst>, src: view<LirInst>) {
     dst.shuffle_indices = src.shuffle_indices;
     dst.shuffle_count = src.shuffle_count;
     dst.inline_asm = src.inline_asm;
+    dst.kcfi_hash = src.kcfi_hash;
 }
 
 pub fn lir_term_reset(term: mut_view<LirTerminator>, kind: u8) {
@@ -626,6 +641,9 @@ pub fn lir_body_reset(body: mut_view<LirBody>, arena_ptr: *mut Arena) {
     body.frame_req.uses_vec256 = false;
     body.frame_req.max_slot_align = 0u32;
     body.frame_req.target_features = 3u64; // X64_FEATURE_BASELINE (sse | sse2)
+    body.frame_req.hardening_flags = 0u32;
+    body.frame_req.kcfi_hash = 0u32;
+    body.frame_req.needs_stack_canary = false;
     body.is_opt = false;
     body.mv_tag = 0u8;
     body.mv_name_ptr = 0 as *const u8;
@@ -1486,6 +1504,14 @@ fn lir_print_inst(out: mut_view<DiagBuffer>, inst: view<LirInst>) {
             lir_push_cstr_or_bytes(mut_view(*out), inst.sym_name, inst.sym_len);
             lir_push_str(mut_view(*out), 22, 2);
         } else {
+            if inst.kcfi_hash != 0u32 {
+                lir_push_lit(mut_view(*out), "kcfi_check v");
+                diag_buf_push_u32(mut_view(*out), inst.callee_vreg.v);
+                lir_push_lit(mut_view(*out), ", 0x");
+                lir_push_hex_u32(mut_view(*out), inst.kcfi_hash);
+                lir_push_str(mut_view(*out), 22, 2);
+                lir_push_spaces(mut_view(*out), 8);
+            }
             lir_push_str(mut_view(*out), 307, 15);
             diag_buf_push_u32(mut_view(*out), inst.callee_vreg.v);
             lir_push_str(mut_view(*out), 22, 2);
@@ -1813,6 +1839,18 @@ fn lir_print_target_features_list(out: mut_view<DiagBuffer>, mask: u64) {
     }
 }
 
+fn lir_push_hex_u32(out: mut_view<DiagBuffer>, val: u32) {
+    let mut sh: u32 = 28u32;
+    let mut k: u32 = 0u32;
+    while k < 8u32 {
+        let nib = ((val >> sh) & 15u32) as u8;
+        let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib };
+        diag_buf_push_byte(mut_view(*out), ch);
+        if sh >= 4u32 { sh = sh - 4u32; }
+        k = k + 1u32;
+    }
+}
+
 pub fn lir_print(out: mut_view<DiagBuffer>, body: view<LirBody>) {
     if body.mv_tag != 0u8 {
         lir_push_lit(mut_view(*out), "// fn ");
@@ -1826,6 +1864,24 @@ pub fn lir_print(out: mut_view<DiagBuffer>, body: view<LirBody>) {
         }
         let tf: u64 = if body.frame_req.target_features != 0u64 { body.frame_req.target_features } else { 3u64 };
         lir_print_target_features_list(mut_view(*out), tf);
+        diag_buf_push_byte(mut_view(*out), 10u8);
+    }
+    let hf = body.frame_req.hardening_flags;
+    if hf != 0u32 {
+        lir_push_lit(mut_view(*out), "// harden:");
+        if (hf & LIR_HARDEN_CET) != 0u32 {
+            lir_push_lit(mut_view(*out), " cet=endbr64");
+        }
+        if (hf & LIR_HARDEN_KCFI) != 0u32 && body.frame_req.kcfi_hash != 0u32 {
+            lir_push_lit(mut_view(*out), " kcfi=0x");
+            lir_push_hex_u32(mut_view(*out), body.frame_req.kcfi_hash);
+        }
+        if body.frame_req.needs_stack_canary {
+            lir_push_lit(mut_view(*out), " stack_canary=strong");
+        }
+        if (hf & LIR_HARDEN_STACK_CLASH) != 0u32 {
+            lir_push_lit(mut_view(*out), " stack_clash=4096");
+        }
         diag_buf_push_byte(mut_view(*out), 10u8);
     }
     lir_push_str(mut_view(*out), 0, 11);
@@ -1855,6 +1911,14 @@ pub fn lir_print(out: mut_view<DiagBuffer>, body: view<LirBody>) {
         lir_push_str(mut_view(*out), 24, 2);
         diag_buf_push_u32(mut_view(*out), i as u32);
         lir_push_str(mut_view(*out), 26, 4);
+        if i == 0 && (hf & LIR_HARDEN_CET) != 0u32 {
+            lir_push_spaces(mut_view(*out), 8);
+            lir_push_lit(mut_view(*out), "endbr64;\n");
+        }
+        if i == 0 && body.frame_req.needs_stack_canary {
+            lir_push_spaces(mut_view(*out), 8);
+            lir_push_lit(mut_view(*out), "stack_canary_init;\n");
+        }
         let mut j: usize = 0;
         while j < inst_count {
             let inst_ptr = unsafe { lir_inst_at(insts, j) };
@@ -1862,6 +1926,10 @@ pub fn lir_print(out: mut_view<DiagBuffer>, body: view<LirBody>) {
                 lir_print_inst(mut_view(*out), view(*inst_ptr));
             }
             j = j + 1;
+        }
+        if (unsafe { (*bb_ptr).term.kind }) == LIR_TERM_RETURN && body.frame_req.needs_stack_canary {
+            lir_push_spaces(mut_view(*out), 8);
+            lir_push_lit(mut_view(*out), "stack_canary_check;\n");
         }
         unsafe {
             lir_print_term(mut_view(*out), view((*bb_ptr).term));

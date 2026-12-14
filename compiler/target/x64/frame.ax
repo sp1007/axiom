@@ -58,6 +58,8 @@ use compiler.lir.lir.LIR_INST_ATOMIC_STORE
 use compiler.lir.lir.LIR_INST_ATOMIC_RMW
 use compiler.lir.lir.LIR_INST_ATOMIC_CAS
 use compiler.lir.lir.LIR_INST_FENCE
+use compiler.lir.lir.LIR_HARDEN_CET
+use compiler.lir.lir.LIR_HARDEN_STACK_CLASH
 use compiler.lir.lir.LIR_INST_PAUSE
 use compiler.lir.lir.LIR_INST_CT_SELECT
 use compiler.lir.lir.LIR_INST_BLACK_BOX
@@ -274,8 +276,13 @@ use compiler.target.x64.encode.X64_MI_LOCK_XOR
 use compiler.target.x64.encode.X64_MI_MFENCE
 use compiler.target.x64.encode.X64_MI_SFENCE
 use compiler.target.x64.encode.X64_MI_LFENCE
+use compiler.target.x64.encode.X64_MI_ENDBR64
+use compiler.target.x64.encode.X64_MI_KCFI_CHECK
 use compiler.target.x64.encode.x64_sfence
 use compiler.target.x64.encode.x64_lfence
+use compiler.target.x64.encode.x64_endbr64
+use compiler.target.x64.encode.x64_mov_r_gs_disp32
+use compiler.target.x64.encode.x64_emit_kcfi_check
 use compiler.target.x64.encode.X64_MI_PAUSE
 use compiler.target.x64.encode.X64_MI_INLINE_ASM
 use compiler.target.x64.encode.x64_encode_inline_asm
@@ -609,7 +616,7 @@ pub const X64_ALL_CALLEE_SAVED_MASK: u32 = 0xFFC0F0C8u32;
 pub const X64_FRAME_META_MAGIC: i32 = 0x58363446;
 // ADR-0052 / SPEC-77 AXS-RA-026 item 4: a non-null `X64FrameLayout.slot_offsets` holds `slot_count + X64_FRAME_META_WORDS` words; the
 // last `X64_FRAME_META_WORDS` are a trailer written by `frame_write_meta` or all zeros ("no metadata").
-pub const X64_FRAME_META_WORDS: usize = 7;
+pub const X64_FRAME_META_WORDS: usize = 9;
 
 // T473d (SPEC-43 AXS-SBE-021 rule 1, ADR-0060 D2): over-aligned frames. Trailer word `slot_offsets[slot_count + 6]`
 // holds the realignment `A` (0 = none, else a power of two > 16) of a frame that holds a stack object whose alignment
@@ -2319,6 +2326,12 @@ fn mi_inst_phys_def_mask(inst: view<X64MI>) -> u32 {
     if opc == X64_MI_CALL {
         return X64_ALL_CALLER_SAVED_MASK;
     }
+    if opc == X64_MI_KCFI_CHECK {
+        return 1u32 << (REG_R11 as u32);
+    }
+    if opc == X64_MI_ENDBR64 {
+        return 0u32;
+    }
     if opc == X64_MI_INLINE_ASM {
         return 0xFFFFFFFFu32;
     }
@@ -2468,10 +2481,13 @@ fn mi_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
     if opc == X64_MI_JMP || opc == X64_MI_JCC || opc == X64_MI_SETCC || opc == X64_MI_ASSERT || opc == X64_MI_POP {
         return 0u32;
     }
-    if opc == X64_MI_CALL || opc == X64_MI_PUSH {
+    if opc == X64_MI_CALL || opc == X64_MI_PUSH || opc == X64_MI_KCFI_CHECK {
         if oc >= 1u8 {
             return mi_op_phys_read_mask_v(view(inst.ops[0usize]));
         }
+        return 0u32;
+    }
+    if opc == X64_MI_ENDBR64 {
         return 0u32;
     }
     if opc == X64_MI_INLINE_ASM {
@@ -3190,6 +3206,14 @@ pub fn x64_regalloc_with_pgo_in_arena(
                     if oc >= 1u8 {
                         um = unsafe { mi_op_phys_read_mask_v(view((*cur).ops[0usize])) };
                     }
+                } else if opc == X64_MI_KCFI_CHECK {
+                    dm = 1u32 << (REG_R11 as u32);
+                    if oc >= 1u8 {
+                        um = unsafe { mi_op_phys_read_mask_v(view((*cur).ops[0usize])) };
+                    }
+                } else if opc == X64_MI_ENDBR64 {
+                    dm = 0u32;
+                    um = 0u32;
                 } else if opc == X64_MI_RET {
                     dm = 0u32;
                     um = 0x00010001u32; // RAX | XMM0
@@ -4089,6 +4113,35 @@ fn frame_write_realign(offsets_ptr: *mut i32, slot_count: u32, realign: u32) {
     }
 }
 
+// T535 (E13.4): Hardening flags (`slot_offsets[slot_count + 7]`) and stack canary RBP offset (`slot_offsets[slot_count + 8]`).
+pub fn x64_frame_hardening_flags(layout: view<X64FrameLayout>) -> u32 {
+    if x64_frame_has_meta(layout) {
+        let sc = layout.slot_count as usize;
+        unsafe { (*(((layout.slot_offsets as usize) + ((sc + 7) << 2)) as *mut i32)) as u32 }
+    } else {
+        0u32
+    }
+}
+
+pub fn x64_frame_canary_rbp_offset(layout: view<X64FrameLayout>) -> i32 {
+    if x64_frame_has_meta(layout) {
+        let sc = layout.slot_count as usize;
+        unsafe { *(((layout.slot_offsets as usize) + ((sc + 8) << 2)) as *mut i32) }
+    } else {
+        0
+    }
+}
+
+fn frame_write_hardening(offsets_ptr: *mut i32, slot_count: u32, hardening_flags: u32, canary_rbp_off: i32) {
+    if (offsets_ptr as usize) != 0 {
+        let sc = slot_count as usize;
+        unsafe {
+            *(((offsets_ptr as usize) + ((sc + 7) << 2)) as *mut i32) = hardening_flags as i32;
+            *(((offsets_ptr as usize) + ((sc + 8) << 2)) as *mut i32) = canary_rbp_off;
+        }
+    }
+}
+
 // T473d: the frame alignment an object of alignment `align` asks for (0 when 16-byte RBP alignment suffices).
 fn frame_over_align(align: u32) -> u32 {
     if align > 16u32 { align } else { 0u32 }
@@ -4261,14 +4314,20 @@ pub fn x64_frame_lower_baseline_in_arena(
     lir: view<LirBody>,
     interner: view<TypeInterner>
 ) -> X64FrameLayout {
+    let hf = lir.frame_req.hardening_flags;
     let total_slots = (lir.slot_count + lir.vreg_count) as u32;
     let mut offsets_ptr: *mut i32 = 0 as *mut i32;
-    if total_slots > 0u32 {
+    if total_slots > 0u32 || hf != 0u32 {
         offsets_ptr = frame_alloc_slot_offsets(mut_view(*arena), total_slots as usize);
     }
 
     // 7 callee-saved registers pushed after RBP: RBX, RSI, RDI, R12, R13, R14, R15 = 56 bytes
     let mut current_offset: i32 = 56;
+    let mut canary_rbp_off: i32 = 0;
+    if lir.frame_req.needs_stack_canary {
+        current_offset = frame_align_up_i32(current_offset + 8, 8);
+        canary_rbp_off = 0 - current_offset;
+    }
 
     // Minimum shadow space on Windows x64 is 32 bytes
     let sh0 = body.shadow_space;
@@ -4353,6 +4412,7 @@ pub fn x64_frame_lower_baseline_in_arena(
         let fs = frame_realigned_size(current_offset - 56, rsp_end, realign);
         frame_write_meta(offsets_ptr, total_slots, fs, X64_GPR_CALLEE_SAVED_MASK, X64_CALLEE_SAVED_BYTES, 0);
         frame_write_realign(offsets_ptr, total_slots, realign);
+        frame_write_hardening(offsets_ptr, total_slots, hf, canary_rbp_off);
         let rlayout = X64FrameLayout {
             slot_offsets: offsets_ptr,
             slot_count: total_slots,
@@ -4365,11 +4425,16 @@ pub fn x64_frame_lower_baseline_in_arena(
     current_offset = current_offset + (body.shadow_space as i32);
     // Align total RBP-relative offset (56 + frame_size) to a multiple of 16 bytes
     current_offset = frame_align_up_i32(current_offset, 16);
+    let final_fs = (current_offset - 56) as u32;
+    if hf != 0u32 {
+        frame_write_meta(offsets_ptr, total_slots, final_fs, X64_GPR_CALLEE_SAVED_MASK, X64_CALLEE_SAVED_BYTES, 0);
+        frame_write_hardening(offsets_ptr, total_slots, hf, canary_rbp_off);
+    }
 
     let layout = X64FrameLayout {
         slot_offsets: offsets_ptr,
         slot_count: total_slots,
-        frame_size: (current_offset - 56) as u32,
+        frame_size: final_fs,
     };
 
     x64_frame_rewrite_ops(mut_view(*body), view(layout));
@@ -4394,7 +4459,8 @@ pub fn x64_mi_flags_effect(inst: view<X64MI>) -> u8 {
     }
     if opc == X64_MI_MOV || opc == X64_MI_LEA || opc == X64_MI_PUSH ||
        opc == X64_MI_POP || opc == X64_MI_JMP || opc == X64_MI_XCHG ||
-       opc == X64_MI_MFENCE || opc == X64_MI_SFENCE || opc == X64_MI_LFENCE || opc == X64_MI_PAUSE {
+       opc == X64_MI_MFENCE || opc == X64_MI_SFENCE || opc == X64_MI_LFENCE || opc == X64_MI_PAUSE ||
+       opc == X64_MI_ENDBR64 || opc == X64_MI_KCFI_CHECK {
         FLAGS_PRESERVE
     } else if opc == X64_MI_ADD || opc == X64_MI_SUB || opc == X64_MI_IMUL ||
               opc == X64_MI_MUL || opc == X64_MI_AND || opc == X64_MI_OR ||
@@ -4441,7 +4507,8 @@ pub fn x64_flags_are_dead_after(inst: *mut X64MI) -> bool {
         if opc == X64_MI_MOV || opc == X64_MI_LEA || opc == X64_MI_PUSH ||
            opc == X64_MI_POP || opc == X64_MI_XCHG || opc == X64_MI_MFENCE ||
            opc == X64_MI_SFENCE || opc == X64_MI_LFENCE ||
-           opc == X64_MI_PAUSE || opc == X64_MI_COMPILER_BARRIER || opc == X64_MI_TLS_ADDR {
+           opc == X64_MI_PAUSE || opc == X64_MI_COMPILER_BARRIER || opc == X64_MI_TLS_ADDR ||
+           opc == X64_MI_ENDBR64 || opc == X64_MI_KCFI_CHECK {
             curr = unsafe { (*curr).next };
             continue;
         }
@@ -4798,7 +4865,8 @@ fn peep_cmp_zero_can_use_test(inst: *mut X64MI) -> bool {
         if opc == X64_MI_MOV || opc == X64_MI_LEA || opc == X64_MI_PUSH ||
            opc == X64_MI_POP || opc == X64_MI_XCHG || opc == X64_MI_MFENCE ||
            opc == X64_MI_SFENCE || opc == X64_MI_LFENCE ||
-           opc == X64_MI_PAUSE || opc == X64_MI_COMPILER_BARRIER || opc == X64_MI_TLS_ADDR {
+           opc == X64_MI_PAUSE || opc == X64_MI_COMPILER_BARRIER || opc == X64_MI_TLS_ADDR ||
+           opc == X64_MI_ENDBR64 || opc == X64_MI_KCFI_CHECK {
             curr = unsafe { (*curr).next };
             continue;
         }
@@ -4965,6 +5033,7 @@ fn peep_opt_bb_stack(mbb: mut_view<X64MIBb>) -> u32 {
                            sc_opc == X64_MI_POP || sc_opc == X64_MI_IDIV || sc_opc == X64_MI_MUL ||
                            (sc_opc >= X64_MI_XCHG && sc_opc <= X64_MI_ATOMIC_RMW_LOOP) ||
                            sc_opc == X64_MI_SFENCE || sc_opc == X64_MI_LFENCE ||
+                           sc_opc == X64_MI_ENDBR64 || sc_opc == X64_MI_KCFI_CHECK ||
                            sc_opc == X64_MI_DIV || sc_opc == X64_MI_IMUL1 || sc_opc == X64_MI_UDIV128 ||
                            sc_opc == X64_MI_INLINE_ASM {
                             break;
@@ -5537,6 +5606,13 @@ pub fn x64_frame_lower_opt_in_arena(
         current_offset = current_offset + (((xmm_callee_cnt - 1u32) * 16u32) as i32);
     }
 
+    let hf = lir.frame_req.hardening_flags;
+    let mut canary_rbp_off: i32 = 0;
+    if lir.frame_req.needs_stack_canary {
+        current_offset = frame_align_up_i32(current_offset + 8, 8);
+        canary_rbp_off = 0 - current_offset;
+    }
+
     let sh0 = body.shadow_space;
     if sh0 < 32u32 {
         body.shadow_space = 32u32;
@@ -5676,6 +5752,7 @@ pub fn x64_frame_lower_opt_in_arena(
 
     frame_write_meta(offsets_ptr, total_slots, frame_size, used_callee_mask, pushed_callee_bytes, xmm_save_offset);
     frame_write_realign(offsets_ptr, total_slots, realign);
+    frame_write_hardening(offsets_ptr, total_slots, hf, canary_rbp_off);
 
     let layout = X64FrameLayout {
         slot_offsets: offsets_ptr,
@@ -5864,6 +5941,10 @@ pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayo
     if kind == X64_FRAME_KIND_NAKED {
         return;
     }
+    let hf = x64_frame_hardening_flags(layout);
+    if (hf & LIR_HARDEN_CET) != 0u32 {
+        x64_endbr64(mut_view(*sec));
+    }
     if kind >= X64_FRAME_KIND_INTERRUPT {
         x64_emit_interrupt_prologue_head(mut_view(*sec), kind == X64_FRAME_KIND_INTERRUPT_ERR);
     }
@@ -5879,6 +5960,14 @@ pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayo
     } else {
         x64_emit_prologue_size(mut_view(*sec), layout.frame_size);
     }
+    if (hf & LIR_HARDEN_STACK_CLASH) != 0u32 && layout.frame_size >= 4096u32 {
+        x64_test_rm(mut_view(*sec), 4u8, REG_RAX, x64_mem_base(REG_RSP));
+    }
+    let canary_off = x64_frame_canary_rbp_offset(layout);
+    if canary_off != 0 {
+        x64_mov_r_gs_disp32(mut_view(*sec), REG_R11, 0x14u32);
+        x64_mov_mr(mut_view(*sec), 8u8, x64_mem_frame_rbp(canary_off), REG_R11);
+    }
 }
 
 pub fn ax_x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayout>) {
@@ -5891,6 +5980,13 @@ pub fn x64_frame_emit_epilogue(sec: mut_view<Section>, layout: view<X64FrameLayo
     let kind = x64_frame_kind(layout);
     if kind == X64_FRAME_KIND_NAKED {
         return;
+    }
+    let canary_off = x64_frame_canary_rbp_offset(layout);
+    if canary_off != 0 {
+        x64_mov_r_gs_disp32(mut_view(*sec), REG_R11, 0x14u32);
+        x64_cmp_rm(mut_view(*sec), 8u8, REG_R11, x64_mem_frame_rbp(canary_off));
+        x64_jcc8(mut_view(*sec), CC_E, 2i8);
+        x64_ud2(mut_view(*sec));
     }
     let realign = x64_frame_realign(layout);
     if realign != 0u32 {
@@ -6449,6 +6545,12 @@ pub fn x64_encode_mi_inst(
         x64_sfence(mut_view(*sec));
     } else if opc == X64_MI_LFENCE {
         x64_lfence(mut_view(*sec));
+    } else if opc == X64_MI_ENDBR64 {
+        x64_endbr64(mut_view(*sec));
+    } else if opc == X64_MI_KCFI_CHECK {
+        if k0 == X64_OP_REG && k1 == X64_OP_IMM {
+            x64_emit_kcfi_check(mut_view(*sec), inst.ops[0usize].reg, inst.ops[1usize].imm as u32);
+        }
     } else if opc == X64_MI_PAUSE {
         x64_pause(mut_view(*sec));
     } else if opc == X64_MI_INLINE_ASM {
