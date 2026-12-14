@@ -8,12 +8,12 @@ model: opus
 gate_model: opus
 depends: [T212, T450, T451, T452, T453, T454, T455, T456, T457, T458, T459, T460, T461, T462, T463, T464, T465, T466, T467, T468, T469, T470, T471, T472, T473a, T473b, T473c, T474, T475, T476, T477, T478, T479, T480, T481, T482, T483, T484, T498e, T498f, T498g, T499b, T499c, T423h, T458a, T458b, T493a, T464a, T454a, T454b, T454c, T468a, T472a, T473d, T472b, T472c]
 priority: 312
-status: doing
+status: done
 attempts: 1
 paths: [tests/conformance/p12, _workspaces/reports/phase-P12-review.md]
 spec: [spec/ROADMAP.md, spec/SPEC-40-integers.md, spec/SPEC-41-floating-point.md, spec/SPEC-42-simd.md, spec/SPEC-43-simd-backend.md, spec/SPEC-44-cpu-features-multiversioning.md]
 started: 2026-12-14 17:11:55
-agent: T312-impl
+finished: 2026-12-14 21:46:48
 ---
 # T312 — Phase P12 gate: Numeric, floating point & SIMD
 
@@ -44,3 +44,4 @@ Certify that phase P12 meets the exit criteria of every epic (`E12.1`–`E12.5`)
 - 2026-12-03 depends += T493a, T464a, T454a, T454b (architect, T311 gate review follow-ups)
 - 2026-12-03 depends += T454c (architect, unblock-T454a)
 - 2026-12-14 17:11:55 started (attempt 1) T312-impl
+- 2026-12-14 21:46:48 accepted by QA -> done
