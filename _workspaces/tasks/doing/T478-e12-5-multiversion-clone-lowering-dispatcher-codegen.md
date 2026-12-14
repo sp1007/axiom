@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T477]
 priority: 168
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/hir, compiler/mir, compiler/lir, compiler/target/x64, tests/mir/multiversion, tests/run/simd/multiversion]
 locks: [compiler/types/typeck.ax, compiler/backend/session.ax, compiler/types/check]
 spec: [spec/SPEC-44-cpu-features-multiversioning.md, 0095, tasks/0341, tasks/0344, tasks/0453]
 covers: [REQ-SIMD-221, REQ-SIMD-222, REQ-SIMD-223]
+started: 2026-12-14 13:39:45
+agent: T478-impl
 ---
 # T478 — E12.5 — Function multiversioning (@multiversion) clone lowering & dispatcher codegen
 
@@ -42,3 +44,4 @@ Implement `@multiversion("avx2,fma", "sse4.1")` / `@target_feature` function mul
 
 ## Log
 - 2026-11-03 00:30:00 created by T212 (P12 phase planning)
+- 2026-12-14 13:39:45 started (attempt 1) T478-impl

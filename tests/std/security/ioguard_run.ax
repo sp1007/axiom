@@ -1,0 +1,140 @@
+// test: run
+// modes: interp native
+// stdout-file: ioguard_run.stdout
+// T519 (SPEC-53 AXS-SEC-013, REQ-CAP-135, REQ-CAP-136, REQ-CAP-138, REQ-CAP-139):
+// Verifies scatter/gather IoVec/IoVecMut pairwise non-overlap enforcement,
+// MappedRegion read-only/writable enforcement + Drop, and TimerScope deterministic cancellation.
+module ioguard_run
+
+use std.core.mem.address_of_mut
+use std.core.result.Result
+use std.security.IoSlice
+use std.security.IoSliceMut
+use std.security.IoVec
+use std.security.IoVecMut
+use std.security.MappedRegion
+use std.security.SecurityError
+use std.security.TimerScope
+
+struct TimerCounters {
+    pub fired: i64,
+    pub cancelled: i64,
+}
+
+fn on_timer_fire(ctx: *mut u8) {
+    let c = ctx as *mut TimerCounters;
+    unsafe {
+        (*c).fired = (*c).fired + 1i64;
+    }
+}
+
+fn on_timer_cancel(ctx: *mut u8) {
+    let c = ctx as *mut TimerCounters;
+    unsafe {
+        (*c).cancelled = (*c).cancelled + 1i64;
+    }
+}
+
+pub fn main() {
+    // 1. Scatter/gather IoVec (gather) and IoVecMut (scatter + non-overlap)
+    let mut buf: [8]u8 = [0u8; 8];
+    let seg_a = match IoSliceMut.from_mut_subslice(mut_view(buf), 0usize, 4usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => { print("FAIL_SEG_A\n"); return; }
+    };
+    let seg_b = match IoSliceMut.from_mut_subslice(mut_view(buf), 4usize, 8usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => { print("FAIL_SEG_B\n"); return; }
+    };
+    let seg_overlap = match IoSliceMut.from_mut_subslice(mut_view(buf), 2usize, 6usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => { print("FAIL_SEG_OV\n"); return; }
+    };
+    let oob_rejected = match IoSliceMut.from_mut_subslice(mut_view(buf), 5usize, 10usize) {
+        Result.Err(SecurityError.InvalidBufferBounds) => true,
+        _ => false,
+    };
+
+    let mut scatter = IoVecMut.new();
+    let push_a_ok = match mut_view(scatter).try_push(seg_a) { Result.Ok(_) => true, _ => false };
+    let push_b_ok = match mut_view(scatter).try_push(seg_b) { Result.Ok(_) => true, _ => false };
+    let push_ov_rej = match mut_view(scatter).try_push(seg_overlap) {
+        Result.Err(SecurityError.OverlappingIoSegments) => true,
+        _ => false,
+    };
+
+    let seg_arr_bad: [2]IoSliceMut = [seg_a, seg_overlap];
+    let batch_ov_rej = match IoVecMut.validate_disjoint(view(seg_arr_bad)) {
+        Result.Err(SecurityError.OverlappingIoSegments) => true,
+        _ => false,
+    };
+
+    let payload: [8]u8 = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8];
+    let scattered = mut_view(scatter).scatter_from(view(payload));
+
+    // Gather back in reverse segment order (seg 4..8 then 0..4)
+    let mut gather = IoVec.new();
+    let g1 = match IoSlice.from_subslice(view(buf), 4usize, 8usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => { print("FAIL_G1\n"); return; }
+    };
+    let g2 = match IoSlice.from_subslice(view(buf), 0usize, 4usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => { print("FAIL_G2\n"); return; }
+    };
+    mut_view(gather).push(g1);
+    mut_view(gather).push(g2);
+    let mut gathered_buf: [8]u8 = [0u8; 8];
+    let gathered = view(gather).gather_into(mut_view(gathered_buf));
+    let io_ok = if oob_rejected && push_a_ok && push_b_ok && push_ov_rej && batch_ov_rej &&
+                   scattered == 8usize && gathered == 8usize &&
+                   gathered_buf[0usize] == 50u8 && gathered_buf[3usize] == 80u8 &&
+                   gathered_buf[4usize] == 10u8 && gathered_buf[7usize] == 40u8 { 1i64 } else { 0i64 };
+
+    // 2. MappedRegion writable + read-only enforcement
+    let mut rw_map = match MappedRegion.anonymous(16usize, true) {
+        Result.Ok(m) => m,
+        Result.Err(_) => { print("FAIL_RW_MAP\n"); return; }
+    };
+    let w_ok = match mut_view(rw_map).write_byte(3usize, 0x7Au8) { Result.Ok(_) => true, _ => false };
+    let r_val = match view(rw_map).read_byte(3usize) { Result.Ok(v) => v, _ => 0u8 };
+    let r_oob = match view(rw_map).read_byte(16usize) {
+        Result.Err(SecurityError.InvalidBufferBounds) => true,
+        _ => false,
+    };
+
+    let init_ro: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    let mut ro_map = match MappedRegion.from_bytes_readonly(view(init_ro)) {
+        Result.Ok(m) => m,
+        Result.Err(_) => { print("FAIL_RO_MAP\n"); return; }
+    };
+    let ro_read = match view(ro_map).read_byte(2usize) { Result.Ok(v) => v, _ => 0u8 };
+    let ro_write_rej = match mut_view(ro_map).write_byte(0usize, 99u8) {
+        Result.Err(SecurityError.PermissionDenied) => true,
+        _ => false,
+    };
+    let ro_mut_rej = match mut_view(ro_map).as_io_slice_mut() {
+        Result.Err(SecurityError.PermissionDenied) => true,
+        _ => false,
+    };
+    let map_ok = if w_ok && r_val == 0x7Au8 && r_oob &&
+                    ro_read == 3u8 && ro_write_rej && ro_mut_rej { 1i64 } else { 0i64 };
+
+    // 3. TimerScope deterministic cancellation on Drop
+    let mut counters = TimerCounters { fired: 0i64, cancelled: 0i64 };
+    let ctx_ptr = unsafe { address_of_mut(counters) as *mut u8 };
+    {
+        let mut scope = TimerScope.new();
+        let _h1 = mut_view(scope).register(100u64, on_timer_fire, on_timer_cancel, ctx_ptr);
+        let h2 = mut_view(scope).register(200u64, on_timer_fire, on_timer_cancel, ctx_ptr);
+        let _h3 = mut_view(scope).register(300u64, on_timer_fire, on_timer_cancel, ctx_ptr);
+        let _ = mut_view(scope).poll_until(150u64); // fires h1
+        let _ = mut_view(scope).cancel(h2);         // cancels h2
+        // h3 remains pending and must be cancelled deterministically when `scope` drops here
+    }
+    let timer_ok = if counters.fired == 1i64 && counters.cancelled == 2i64 { 1i64 } else { 0i64 };
+
+    print_int(io_ok); print(" ");
+    print_int(map_ok); print(" ");
+    print_int(timer_ok); print("\n");
+}

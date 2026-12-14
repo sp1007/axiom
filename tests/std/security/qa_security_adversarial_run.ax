@@ -1,0 +1,251 @@
+// test: run
+// modes: interp native
+// stdout-file: qa_security_adversarial_run.stdout
+// T519 QA (SPEC-53): Adversarial edge cases across Secret<T> (-O1 zeroize-on-drop),
+// ct_eq_bytes/ct_select boundary values, FsCap/NetCap/EnvCap confinement & non-amplification,
+// IoVecMut overlap boundaries, MappedRegion zero-size/OOB, and TimerScope idempotency.
+module qa_security_adversarial_run
+
+use std.core.mem.address_of_mut
+use std.core.mem.drop_in_place
+use std.core.option.Option
+use std.core.result.Result
+use std.mem.manually_drop.ManuallyDrop
+use std.security.FS_PERM_ALL
+use std.security.FS_PERM_READ
+use std.security.FsCap
+use std.security.IoSliceMut
+use std.security.IoVecMut
+use std.security.MappedRegion
+use std.security.NET_PERM_ALL
+use std.security.NET_PERM_CONNECT
+use std.security.RootCaps
+use std.security.Secret
+use std.security.SecretBytes
+use std.security.SecurityError
+use std.security.TimerHandle
+use std.security.TimerScope
+use std.security.Zeroize
+use std.security.ct_eq_bytes
+use std.security.ct_select_u8
+use std.text.string.String
+use std.text.string.string_eq
+use std.text.string.string_new
+use std.text.string.string_push_char
+
+fn str_eq_lit(s: view<String>, expected: Str) -> bool {
+    let mut e = string_new();
+    let mut i: usize = 0usize;
+    let n = len(expected);
+    while i < n {
+        let p = unsafe { *(std.core.mem.address_of(expected) as *const *const u8) };
+        let b = unsafe { *(p + i) };
+        string_push_char(mut_view(e), b as char);
+        i = i + 1usize;
+    }
+    string_eq(s, view(e))
+}
+
+fn is_trav_cap(r: Result<FsCap, SecurityError>) -> bool {
+    match r {
+        Result.Err(SecurityError.PathTraversalDenied) => true,
+        _ => false,
+    }
+}
+
+fn is_trav_str(r: Result<String, SecurityError>) -> bool {
+    match r {
+        Result.Err(SecurityError.PathTraversalDenied) => true,
+        _ => false,
+    }
+}
+
+struct Counter {
+    pub fired: i64,
+    pub cancelled: i64,
+}
+
+fn on_fire(ctx: *mut u8) {
+    let c = ctx as *mut Counter;
+    unsafe { (*c).fired = (*c).fired + 1i64; }
+}
+
+fn on_cancel(ctx: *mut u8) {
+    let c = ctx as *mut Counter;
+    unsafe { (*c).cancelled = (*c).cancelled + 1i64; }
+}
+
+pub fn main() {
+    // 1. Secret<[16]u8> zeroize-on-drop survives native-O1
+    let mut wrapped = ManuallyDrop<Secret<[16]u8>>.new(Secret<[16]u8>.new([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8
+    ]));
+    let sec_ptr: *mut Secret<[16]u8> = wrapped.as_mut_ptr();
+    let raw: *const u8 = sec_ptr as *const u8;
+    let mut sum_before: u64 = 0u64;
+    let mut i: usize = 0usize;
+    while i < 16usize {
+        sum_before = sum_before + (unsafe { *(raw + i) } as u64);
+        i = i + 1usize;
+    }
+    unsafe { drop_in_place<Secret<[16]u8>>(sec_ptr); }
+    let mut sum_after: u64 = 0u64;
+    i = 0usize;
+    while i < 16usize {
+        sum_after = sum_after + (unsafe { *(raw + i) } as u64);
+        i = i + 1usize;
+    }
+
+    // SecretBytes OOB & explicit zeroize
+    let mut sb = SecretBytes.zeroed(4usize);
+    let sb_set_ok = mut_view(sb).set_byte(2usize, 0xFEu8);
+    let sb_set_oob = !mut_view(sb).set_byte(4usize, 0x11u8);
+    let sb_get_oob = match view(sb).expose_byte(4usize) {
+        Option.None => true,
+        Option.Some(_) => false,
+    };
+    mut_view(sb).zeroize();
+    let sb_zeroed = match view(sb).expose_byte(2usize) {
+        Option.Some(v) => v == 0u8,
+        Option.None => false,
+    };
+    let secret_ok = if sum_before == 136u64 && sum_after == 0u64 &&
+                       sb_set_ok && sb_set_oob && sb_get_oob && sb_zeroed { 1i64 } else { 0i64 };
+
+    // 2. ct_eq_bytes / ct_select_u8 edge cases
+    let empty_a: [0]u8 = [];
+    let empty_b: [0]u8 = [];
+    let first_diff_a: [4]u8 = [0u8, 2u8, 3u8, 4u8];
+    let first_diff_b: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    let last_diff_a: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    let last_diff_b: [4]u8 = [1u8, 2u8, 3u8, 5u8];
+    let ct_ok = if ct_eq_bytes(view(empty_a), view(empty_b)) &&
+                   !ct_eq_bytes(view(first_diff_a), view(first_diff_b)) &&
+                   !ct_eq_bytes(view(last_diff_a), view(last_diff_b)) &&
+                   ct_select_u8(true, 0x00u8, 0xFFu8) == 0x00u8 &&
+                   ct_select_u8(false, 0x00u8, 0xFFu8) == 0xFFu8 { 1i64 } else { 0i64 };
+
+    // 3. FsCap path traversal & prefix confinement edge cases
+    let root = RootCaps.acquire();
+    let fs_root = view(root).fs_cap("jail", FS_PERM_ALL);
+    let r_bare_dd = is_trav_cap(view(fs_root).attenuate_subpath("..", FS_PERM_READ));
+    let r_tail_dd = is_trav_cap(view(fs_root).attenuate_subpath("sub/..", FS_PERM_READ));
+    let r_bs_dd = is_trav_cap(view(fs_root).attenuate_subpath("a\\..\\b", FS_PERM_READ));
+    let r_colon = is_trav_str(view(fs_root).resolve_path("foo:bar"));
+    // Legitimate filename containing ".." as substring and joined path separator
+    let ok_dots_name = match view(fs_root).resolve_path("foo..bar") {
+        Result.Ok(p) => str_eq_lit(view(p), "jail/foo..bar"),
+        Result.Err(_) => false,
+    };
+    // Chained attenuation cannot amplify permissions
+    let fs_ro = match view(fs_root).attenuate_subpath("sub", FS_PERM_READ) {
+        Result.Ok(c) => c,
+        Result.Err(_) => { print("FAIL_FS_SUB\n"); return; }
+    };
+    let fs_chained = match view(fs_ro).attenuate_subpath("leaf", FS_PERM_ALL) {
+        Result.Ok(c) => c,
+        Result.Err(_) => { print("FAIL_FS_LEAF\n"); return; }
+    };
+    let fs_chain_ok = view(fs_chained).can_read() && !view(fs_chained).can_write() &&
+                      str_eq_lit(view(fs_chained).root_path(), "jail/sub/leaf");
+    let fs_adv_ok = if r_bare_dd && r_tail_dd && r_bs_dd && r_colon && ok_dots_name && fs_chain_ok { 1i64 } else { 0i64 };
+
+    // 4. NetCap & EnvCap non-widening / non-amplification
+    let net_root = view(root).net_cap("*", 0u16, NET_PERM_ALL);
+    let net_host = match view(net_root).attenuate_endpoint("api.example.com", 0u16, NET_PERM_CONNECT) {
+        Result.Ok(c) => c,
+        Result.Err(_) => { print("FAIL_NET_HOST\n"); return; }
+    };
+    let net_widen_star = match view(net_host).attenuate_endpoint("*", 443u16, NET_PERM_CONNECT) {
+        Result.Err(SecurityError.HostDenied) => true,
+        _ => false,
+    };
+    let net_widen_empty = match view(net_host).attenuate_endpoint("", 443u16, NET_PERM_CONNECT) {
+        Result.Err(SecurityError.HostDenied) => true,
+        _ => false,
+    };
+    let net_443 = match view(net_host).attenuate_endpoint("api.example.com", 443u16, NET_PERM_ALL) {
+        Result.Ok(c) => c,
+        Result.Err(_) => { print("FAIL_NET_443\n"); return; }
+    };
+    let net_no_amp = view(net_443).can_connect() && !view(net_443).can_bind();
+    let net_widen_port = match view(net_443).attenuate_endpoint("api.example.com", 0u16, NET_PERM_CONNECT) {
+        Result.Err(SecurityError.PortDenied) => true,
+        _ => false,
+    };
+    let net_empty_conn = match view(net_root).check_connect("", 443u16) {
+        Result.Err(SecurityError.HostDenied) => true,
+        _ => false,
+    };
+
+    let env_root = view(root).env_cap("APP_", true);
+    let env_ro = view(env_root).attenuate_read_only();
+    let env_sub = match view(env_ro).attenuate_prefix("APP_SEC_") {
+        Result.Ok(c) => c,
+        Result.Err(_) => { print("FAIL_ENV_SUB\n"); return; }
+    };
+    let env_short_rej = match view(env_sub).attenuate_prefix("APP") {
+        Result.Err(SecurityError.EnvPrefixDenied) => true,
+        _ => false,
+    };
+    let env_empty_key = match view(env_sub).check_key("") {
+        Result.Err(SecurityError.EnvPrefixDenied) => true,
+        _ => false,
+    };
+    let net_env_ok = if net_widen_star && net_widen_empty && net_no_amp && net_widen_port &&
+                        net_empty_conn && !view(env_sub).can_write() && env_short_rej && env_empty_key { 1i64 } else { 0i64 };
+
+    // 5. IoVecMut boundary overlaps, MappedRegion zero-size, TimerScope idempotency
+    let mut buf: [8]u8 = [0u8; 8];
+    let s_0_4 = match IoSliceMut.from_mut_subslice(mut_view(buf), 0usize, 4usize) { Result.Ok(s) => s, _ => { print("FAIL_S1\n"); return; } };
+    let s_4_8 = match IoSliceMut.from_mut_subslice(mut_view(buf), 4usize, 8usize) { Result.Ok(s) => s, _ => { print("FAIL_S2\n"); return; } };
+    let s_3_5 = match IoSliceMut.from_mut_subslice(mut_view(buf), 3usize, 5usize) { Result.Ok(s) => s, _ => { print("FAIL_S3\n"); return; } };
+    let s_1_3 = match IoSliceMut.from_mut_subslice(mut_view(buf), 1usize, 3usize) { Result.Ok(s) => s, _ => { print("FAIL_S4\n"); return; } };
+    let s_empty = match IoSliceMut.from_mut_subslice(mut_view(buf), 2usize, 2usize) { Result.Ok(s) => s, _ => { print("FAIL_S5\n"); return; } };
+    let inv_bounds = match IoSliceMut.from_mut_subslice(mut_view(buf), 5usize, 3usize) {
+        Result.Err(SecurityError.InvalidBufferBounds) => true,
+        _ => false,
+    };
+
+    let mut vec = IoVecMut.new();
+    let p1 = match mut_view(vec).try_push(s_0_4) { Result.Ok(_) => true, _ => false };
+    let p2 = match mut_view(vec).try_push(s_4_8) { Result.Ok(_) => true, _ => false };
+    let p_empty = match mut_view(vec).try_push(s_empty) { Result.Ok(_) => true, _ => false };
+    let p_1byte = match mut_view(vec).try_push(s_3_5) { Result.Err(SecurityError.OverlappingIoSegments) => true, _ => false };
+    let p_contained = match mut_view(vec).try_push(s_1_3) { Result.Err(SecurityError.OverlappingIoSegments) => true, _ => false };
+    let p_ident = match mut_view(vec).try_push(s_0_4) { Result.Err(SecurityError.OverlappingIoSegments) => true, _ => false };
+
+    let map_zero = match MappedRegion.anonymous(0usize, true) {
+        Result.Err(SecurityError.InvalidBufferBounds) => true,
+        _ => false,
+    };
+    let map_empty_ro = match MappedRegion.from_bytes_readonly(view(empty_a)) {
+        Result.Err(SecurityError.InvalidBufferBounds) => true,
+        _ => false,
+    };
+
+    let mut cnt = Counter { fired: 0i64, cancelled: 0i64 };
+    let ctx = unsafe { address_of_mut(cnt) as *mut u8 };
+    let mut t_idem_ok = false;
+    {
+        let mut scope = TimerScope.new();
+        let h1 = mut_view(scope).register(50u64, on_fire, on_cancel, ctx);
+        let h2 = mut_view(scope).register(100u64, on_fire, on_cancel, ctx);
+        let _ = mut_view(scope).poll_until(60u64); // fires h1
+        let c_fired = !mut_view(scope).cancel(h1); // cannot cancel already-fired
+        let c_first = mut_view(scope).cancel(h2);  // cancels h2 once
+        let c_second = !mut_view(scope).cancel(h2); // idempotent second cancel
+        let c_oob = !mut_view(scope).cancel(TimerHandle { id: 999usize });
+        t_idem_ok = c_fired && c_first && c_second && c_oob;
+    }
+    let io_timer_ok = if inv_bounds && p1 && p2 && p_empty && p_1byte && p_contained && p_ident &&
+                         map_zero && map_empty_ro && t_idem_ok &&
+                         cnt.fired == 1i64 && cnt.cancelled == 1i64 { 1i64 } else { 0i64 };
+
+    print_int(secret_ok); print(" ");
+    print_int(ct_ok); print(" ");
+    print_int(fs_adv_ok); print(" ");
+    print_int(net_env_ok); print(" ");
+    print_int(io_timer_ok); print("\n");
+}

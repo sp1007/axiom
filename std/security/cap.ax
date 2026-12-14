@@ -1,0 +1,749 @@
+module std.security.cap
+
+// Unforgeable OS resource authority capability tokens (`FsCap`, `NetCap`, `EnvCap`,
+// `ProcessCap`, `ClockCap`, `SandboxCaps`, `RootCaps`) and monotonic attenuation
+// (`SPEC-53 AXS-SEC-010`, `AXS-SEC-012`).
+//
+// All token fields are module-private to `std.security.cap` so user code cannot forge
+// tokens via struct literals (`AX_NAME_PRIVATE`) or casts (`AX_SEC_CAPABILITY_FORGERY`).
+
+use std.core.host.close as host_close
+use std.core.host.env_get as host_env_get
+use std.core.host.file_size as host_file_size
+use std.core.host.monotonic_ns as host_monotonic_ns
+use std.core.host.open as host_open
+use std.core.host.read as host_read
+use std.core.host.write as host_write
+use std.core.mem.address_of
+use std.core.mem.ptr_copy_nonoverlapping
+use std.core.option.Option
+use std.core.result.Result
+use std.text.string.String
+use std.text.string.string_clone
+use std.text.string.string_new
+use std.text.string.string_with_capacity
+
+/// Error variants returned by capability attenuation, sandbox confinement, and I/O guards.
+@derive(Copy)
+pub enum SecurityError {
+    PermissionDenied,
+    PathTraversalDenied,
+    HostDenied,
+    PortDenied,
+    EnvPrefixDenied,
+    ProgramDenied,
+    ClockDenied,
+    OverlappingIoSegments,
+    InvalidBufferBounds,
+    InvalidAlignment,
+    MappingFailed,
+    TimerCancelled,
+    IoFailed(i64),
+}
+
+/// Filesystem capability permission bits (`AXS-SEC-010`).
+pub const FS_PERM_READ: u32 = 1u32;
+pub const FS_PERM_WRITE: u32 = 2u32;
+pub const FS_PERM_CREATE: u32 = 4u32;
+pub const FS_PERM_ALL: u32 = 7u32;
+
+/// Network capability permission bits (`AXS-SEC-010`).
+pub const NET_PERM_CONNECT: u32 = 1u32;
+pub const NET_PERM_BIND: u32 = 2u32;
+pub const NET_PERM_ALL: u32 = 3u32;
+
+// -----------------------------------------------------------------------------
+// Internal string / path helpers (no ambient OS access)
+// -----------------------------------------------------------------------------
+
+fn str_ptr(s: Str) -> *const u8 {
+    unsafe { *(address_of(s) as *const *const u8) }
+}
+
+fn bytes_from_raw(p: *const u8, n: usize) -> String {
+    if n == 0usize {
+        return string_new();
+    }
+    let mut out = string_with_capacity(n);
+    unsafe {
+        ptr_copy_nonoverlapping<u8>(p, out.ptr, n);
+    }
+    out.len = n;
+    out
+}
+
+fn raw_has_nul(p: *const u8, n: usize) -> bool {
+    let mut i: usize = 0usize;
+    while i < n {
+        if (unsafe { *(p + i) }) == 0u8 {
+            return true;
+        }
+        i = i + 1usize;
+    }
+    false
+}
+
+fn string_eq_raw(a: view<String>, bp: *const u8, n: usize) -> bool {
+    if a.len != n {
+        return false;
+    }
+    let mut i: usize = 0usize;
+    while i < n {
+        let ba = unsafe { *(a.ptr + i) };
+        let bb = unsafe { *(bp + i) };
+        if ba != bb {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+fn raw_starts_with_string(sp: *const u8, slen: usize, prefix: view<String>) -> bool {
+    if prefix.len > slen {
+        return false;
+    }
+    let mut i: usize = 0usize;
+    while i < prefix.len {
+        let bp = unsafe { *(prefix.ptr + i) };
+        let bs = unsafe { *(sp + i) };
+        if bp != bs {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_path_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+/// Validates a relative path component against traversal (`..`), NUL bytes, leading `/` or `\`,
+/// and Windows drive prefixes (`C:`).
+fn validate_rel_raw(rp: *const u8, n: usize) -> Result<(), SecurityError> {
+    if n == 0usize {
+        return Result.Err(SecurityError.PathTraversalDenied);
+    }
+    let first = unsafe { *rp };
+    if is_path_sep(first) {
+        return Result.Err(SecurityError.PathTraversalDenied);
+    }
+    if n >= 2usize && is_ascii_alpha(first) && (unsafe { *(rp + 1usize) }) == 58u8 {
+        return Result.Err(SecurityError.PathTraversalDenied);
+    }
+    let mut i: usize = 0usize;
+    let mut seg_start: usize = 0usize;
+    while i <= n {
+        let at_end = i == n;
+        let is_sep = if at_end { true } else {
+            let b = unsafe { *(rp + i) };
+            if b == 0u8 {
+                return Result.Err(SecurityError.PathTraversalDenied);
+            }
+            if b == 58u8 {
+                return Result.Err(SecurityError.PathTraversalDenied);
+            }
+            is_path_sep(b)
+        };
+        if is_sep {
+            let seg_len = i - seg_start;
+            if seg_len == 2usize &&
+               (unsafe { *(rp + seg_start) }) == 46u8 &&
+               (unsafe { *(rp + seg_start + 1usize) }) == 46u8 {
+                return Result.Err(SecurityError.PathTraversalDenied);
+            }
+            seg_start = i + 1usize;
+        }
+        i = i + 1usize;
+    }
+    Result.Ok(())
+}
+
+fn join_root_and_raw(root: view<String>, rp: *const u8, rlen: usize) -> String {
+    if root.len == 0usize {
+        return bytes_from_raw(rp, rlen);
+    }
+    let last_root = unsafe { *(root.ptr + (root.len - 1usize)) };
+    let need_sep = !is_path_sep(last_root);
+    let total = root.len + (if need_sep { 1usize } else { 0usize }) + rlen;
+    let mut out = string_with_capacity(total);
+    unsafe {
+        ptr_copy_nonoverlapping<u8>(root.ptr as *const u8, out.ptr, root.len);
+    }
+    let mut pos = root.len;
+    if need_sep {
+        unsafe {
+            *(out.ptr + pos) = 47u8;
+        }
+        pos = pos + 1usize;
+    }
+    if rlen > 0usize {
+        unsafe {
+            ptr_copy_nonoverlapping<u8>(rp, out.ptr + pos, rlen);
+        }
+        pos = pos + rlen;
+    }
+    out.len = pos;
+    out
+}
+
+// -----------------------------------------------------------------------------
+// FsCap — Directory-confined filesystem capability token
+// -----------------------------------------------------------------------------
+
+/// Unforgeable directory-confined filesystem capability (`SPEC-53 AXS-SEC-010`, `AXS-SEC-012`).
+pub struct FsCap {
+    root_path: String,
+    perm: u32,
+}
+
+fn fs_cap_attenuate_subpath_impl(tok: view<FsCap>, sub_dir: Str, perm_mask: u32) -> Result<FsCap, SecurityError> {
+    let n = len(sub_dir);
+    let p = str_ptr(sub_dir);
+    match validate_rel_raw(p, n) {
+        Result.Ok(_) => {},
+        Result.Err(e) => return Result.Err(e),
+    }
+    let joined = join_root_and_raw(view(tok.root_path), p, n);
+    Result.Ok(FsCap {
+        root_path: joined,
+        perm: tok.perm & perm_mask,
+    })
+}
+
+fn fs_cap_attenuate_perm_impl(tok: view<FsCap>, perm_mask: u32) -> FsCap {
+    FsCap {
+        root_path: string_clone(view(tok.root_path)),
+        perm: tok.perm & perm_mask,
+    }
+}
+
+fn fs_cap_resolve_path_impl(tok: view<FsCap>, rel_path: Str) -> Result<String, SecurityError> {
+    let n = len(rel_path);
+    let p = str_ptr(rel_path);
+    match validate_rel_raw(p, n) {
+        Result.Ok(_) => Result.Ok(join_root_and_raw(view(tok.root_path), p, n)),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn fs_cap_perm_impl(tok: view<FsCap>) -> u32 { tok.perm }
+fn fs_cap_root_path_impl(tok: view<FsCap>) -> view<String> { view(tok.root_path) }
+
+fn fs_cap_read_file_impl(tok: view<FsCap>, rel_path: Str) -> Result<String, SecurityError> {
+    if (tok.perm & FS_PERM_READ) == 0u32 {
+        return Result.Err(SecurityError.PermissionDenied);
+    }
+    let full = match fs_cap_resolve_path_impl(tok, rel_path) {
+        Result.Ok(p) => p,
+        Result.Err(e) => return Result.Err(e),
+    };
+    let h = unsafe { host_open(full.ptr as *const u8, full.len, 0u32) };
+    if h < 0i64 {
+        return Result.Err(SecurityError.IoFailed(h));
+    }
+    let sz = host_file_size(h);
+    if sz < 0i64 {
+        let _ = host_close(h);
+        return Result.Err(SecurityError.IoFailed(sz));
+    }
+    let mut out = string_with_capacity(sz as usize);
+    let mut total: usize = 0usize;
+    while total < (sz as usize) {
+        let n = unsafe { host_read(h, out.ptr + total, (sz as usize) - total) };
+        if n < 0i64 {
+            let _ = host_close(h);
+            return Result.Err(SecurityError.IoFailed(n));
+        }
+        if n == 0i64 {
+            break;
+        }
+        total = total + (n as usize);
+    }
+    out.len = total;
+    let _ = host_close(h);
+    Result.Ok(out)
+}
+
+fn fs_cap_write_file_impl(tok: view<FsCap>, rel_path: Str, data: view<[u8]>) -> Result<usize, SecurityError> {
+    if (tok.perm & FS_PERM_WRITE) == 0u32 {
+        return Result.Err(SecurityError.PermissionDenied);
+    }
+    let full = match fs_cap_resolve_path_impl(tok, rel_path) {
+        Result.Ok(p) => p,
+        Result.Err(e) => return Result.Err(e),
+    };
+    let h = unsafe { host_open(full.ptr as *const u8, full.len, 1u32) };
+    if h < 0i64 {
+        return Result.Err(SecurityError.IoFailed(h));
+    }
+    let n = len(data);
+    let mut written: usize = 0usize;
+    if n > 0usize {
+        let ptr = unsafe { address_of(data[0usize]) };
+        while written < n {
+            let w = unsafe { host_write(h, ptr + written, n - written) };
+            if w < 0i64 {
+                let _ = host_close(h);
+                return Result.Err(SecurityError.IoFailed(w));
+            }
+            if w == 0i64 {
+                break;
+            }
+            written = written + (w as usize);
+        }
+    }
+    let _ = host_close(h);
+    Result.Ok(written)
+}
+
+impl FsCap {
+    /// Attenuates `self` to a strictly contained subdirectory and permission subset (`self.perm & perm_mask`).
+    /// Rejects `..`, leading `/` or `\`, drive prefixes, and NUL bytes with `SecurityError.PathTraversalDenied`.
+    pub fn attenuate_subpath(self: view<FsCap>, sub_dir: Str, perm_mask: u32) -> Result<FsCap, SecurityError> {
+        fs_cap_attenuate_subpath_impl(self, sub_dir, perm_mask)
+    }
+
+    /// Attenuates permissions without changing the confined root directory.
+    pub fn attenuate_perm(self: view<FsCap>, perm_mask: u32) -> FsCap {
+        fs_cap_attenuate_perm_impl(self, perm_mask)
+    }
+
+    /// Resolves `rel_path` strictly under `self.root_path`, rejecting traversal attempts.
+    pub fn resolve_path(self: view<FsCap>, rel_path: Str) -> Result<String, SecurityError> {
+        fs_cap_resolve_path_impl(self, rel_path)
+    }
+
+    pub fn perm(self: view<FsCap>) -> u32 { fs_cap_perm_impl(self) }
+    pub fn can_read(self: view<FsCap>) -> bool { (fs_cap_perm_impl(self) & FS_PERM_READ) != 0u32 }
+    pub fn can_write(self: view<FsCap>) -> bool { (fs_cap_perm_impl(self) & FS_PERM_WRITE) != 0u32 }
+    pub fn can_create(self: view<FsCap>) -> bool { (fs_cap_perm_impl(self) & FS_PERM_CREATE) != 0u32 }
+    pub fn root_path(self: view<FsCap>) -> view<String> { fs_cap_root_path_impl(self) }
+
+    /// Capability-checked file read under `self.root_path`.
+    pub fn read_file(self: view<FsCap>, rel_path: Str) -> Result<String, SecurityError> {
+        fs_cap_read_file_impl(self, rel_path)
+    }
+
+    /// Capability-checked file write under `self.root_path`.
+    pub fn write_file(self: view<FsCap>, rel_path: Str, data: view<[u8]>) -> Result<usize, SecurityError> {
+        fs_cap_write_file_impl(self, rel_path, data)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// NetCap — Endpoint-confined network capability token
+// -----------------------------------------------------------------------------
+
+/// Unforgeable network capability token (`SPEC-53 AXS-SEC-010`, `AXS-SEC-012`).
+/// Empty `allowed_host` or `"*"` allows any host permitted by parent policy;
+/// `allowed_port == 0` allows any port permitted by parent policy.
+pub struct NetCap {
+    allowed_host: String,
+    allowed_port: u16,
+    perm: u32,
+}
+
+fn net_cap_host_is_wildcard(tok: view<NetCap>) -> bool {
+    if tok.allowed_host.len == 0usize {
+        return true;
+    }
+    tok.allowed_host.len == 1usize && (unsafe { *tok.allowed_host.ptr }) == 42u8
+}
+
+fn net_cap_attenuate_endpoint_impl(tok: view<NetCap>, host: Str, port: u16, perm_mask: u32) -> Result<NetCap, SecurityError> {
+    let hlen = len(host);
+    let hp = str_ptr(host);
+    if raw_has_nul(hp, hlen) {
+        return Result.Err(SecurityError.HostDenied);
+    }
+    if !net_cap_host_is_wildcard(tok) && !string_eq_raw(view(tok.allowed_host), hp, hlen) {
+        return Result.Err(SecurityError.HostDenied);
+    }
+    if tok.allowed_port != 0u16 && (port == 0u16 || port != tok.allowed_port) {
+        return Result.Err(SecurityError.PortDenied);
+    }
+    let next_host = if hlen == 0usize {
+        string_clone(view(tok.allowed_host))
+    } else {
+        bytes_from_raw(hp, hlen)
+    };
+    let next_port = if port == 0u16 { tok.allowed_port } else { port };
+    Result.Ok(NetCap {
+        allowed_host: next_host,
+        allowed_port: next_port,
+        perm: tok.perm & perm_mask,
+    })
+}
+
+fn net_cap_check_connect_impl(tok: view<NetCap>, host: Str, port: u16) -> Result<(), SecurityError> {
+    if (tok.perm & NET_PERM_CONNECT) == 0u32 {
+        return Result.Err(SecurityError.PermissionDenied);
+    }
+    let hlen = len(host);
+    let hp = str_ptr(host);
+    if raw_has_nul(hp, hlen) || hlen == 0usize {
+        return Result.Err(SecurityError.HostDenied);
+    }
+    if !net_cap_host_is_wildcard(tok) && !string_eq_raw(view(tok.allowed_host), hp, hlen) {
+        return Result.Err(SecurityError.HostDenied);
+    }
+    if tok.allowed_port != 0u16 && port != tok.allowed_port {
+        return Result.Err(SecurityError.PortDenied);
+    }
+    Result.Ok(())
+}
+
+fn net_cap_check_bind_impl(tok: view<NetCap>, host: Str, port: u16) -> Result<(), SecurityError> {
+    if (tok.perm & NET_PERM_BIND) == 0u32 {
+        return Result.Err(SecurityError.PermissionDenied);
+    }
+    let hlen = len(host);
+    let hp = str_ptr(host);
+    if raw_has_nul(hp, hlen) {
+        return Result.Err(SecurityError.HostDenied);
+    }
+    if !net_cap_host_is_wildcard(tok) && !string_eq_raw(view(tok.allowed_host), hp, hlen) {
+        return Result.Err(SecurityError.HostDenied);
+    }
+    if tok.allowed_port != 0u16 && port != tok.allowed_port {
+        return Result.Err(SecurityError.PortDenied);
+    }
+    Result.Ok(())
+}
+
+fn net_cap_perm_impl(tok: view<NetCap>) -> u32 { tok.perm }
+fn net_cap_allowed_port_impl(tok: view<NetCap>) -> u16 { tok.allowed_port }
+fn net_cap_allowed_host_impl(tok: view<NetCap>) -> view<String> { view(tok.allowed_host) }
+
+impl NetCap {
+    /// Attenuates `self` to a narrower `(host, port, perm_mask)` endpoint policy.
+    pub fn attenuate_endpoint(self: view<NetCap>, host: Str, port: u16, perm_mask: u32) -> Result<NetCap, SecurityError> {
+        net_cap_attenuate_endpoint_impl(self, host, port, perm_mask)
+    }
+
+    pub fn check_connect(self: view<NetCap>, host: Str, port: u16) -> Result<(), SecurityError> {
+        net_cap_check_connect_impl(self, host, port)
+    }
+
+    pub fn check_bind(self: view<NetCap>, host: Str, port: u16) -> Result<(), SecurityError> {
+        net_cap_check_bind_impl(self, host, port)
+    }
+
+    pub fn perm(self: view<NetCap>) -> u32 { net_cap_perm_impl(self) }
+    pub fn can_connect(self: view<NetCap>) -> bool { (net_cap_perm_impl(self) & NET_PERM_CONNECT) != 0u32 }
+    pub fn can_bind(self: view<NetCap>) -> bool { (net_cap_perm_impl(self) & NET_PERM_BIND) != 0u32 }
+    pub fn allowed_port(self: view<NetCap>) -> u16 { net_cap_allowed_port_impl(self) }
+    pub fn allowed_host(self: view<NetCap>) -> view<String> { net_cap_allowed_host_impl(self) }
+}
+
+// -----------------------------------------------------------------------------
+// EnvCap — Prefix-confined environment variable capability token
+// -----------------------------------------------------------------------------
+
+/// Unforgeable environment capability token (`SPEC-53 AXS-SEC-010`, `AXS-SEC-012`).
+pub struct EnvCap {
+    allowed_prefix: String,
+    allow_write: bool,
+}
+
+fn env_cap_attenuate_prefix_impl(tok: view<EnvCap>, prefix: Str) -> Result<EnvCap, SecurityError> {
+    let plen = len(prefix);
+    let pp = str_ptr(prefix);
+    if raw_has_nul(pp, plen) {
+        return Result.Err(SecurityError.EnvPrefixDenied);
+    }
+    if !raw_starts_with_string(pp, plen, view(tok.allowed_prefix)) {
+        return Result.Err(SecurityError.EnvPrefixDenied);
+    }
+    Result.Ok(EnvCap {
+        allowed_prefix: bytes_from_raw(pp, plen),
+        allow_write: tok.allow_write,
+    })
+}
+
+fn env_cap_attenuate_ro_impl(tok: view<EnvCap>) -> EnvCap {
+    EnvCap {
+        allowed_prefix: string_clone(view(tok.allowed_prefix)),
+        allow_write: false,
+    }
+}
+
+fn env_cap_check_key_raw(tok: view<EnvCap>, kp: *const u8, klen: usize) -> Result<(), SecurityError> {
+    if klen == 0usize || raw_has_nul(kp, klen) {
+        return Result.Err(SecurityError.EnvPrefixDenied);
+    }
+    if !raw_starts_with_string(kp, klen, view(tok.allowed_prefix)) {
+        return Result.Err(SecurityError.EnvPrefixDenied);
+    }
+    Result.Ok(())
+}
+
+fn env_cap_check_key_impl(tok: view<EnvCap>, key: Str) -> Result<(), SecurityError> {
+    let klen = len(key);
+    let kp = str_ptr(key);
+    env_cap_check_key_raw(tok, kp, klen)
+}
+
+fn env_cap_get_impl(tok: view<EnvCap>, key: Str) -> Result<Option<String>, SecurityError> {
+    let klen = len(key);
+    let kp = str_ptr(key);
+    match env_cap_check_key_raw(tok, kp, klen) {
+        Result.Ok(_) => {},
+        Result.Err(e) => return Result.Err(e),
+    }
+    let needed = unsafe { host_env_get(kp, klen, 0 as *mut u8, 0usize) };
+    if needed < 0i64 {
+        return Result.Ok(Option.None);
+    }
+    if needed == 0i64 {
+        return Result.Ok(Option.Some(string_new()));
+    }
+    let mut s = string_with_capacity(needed as usize);
+    let res = unsafe { host_env_get(kp, klen, s.ptr, needed as usize) };
+    if res < 0i64 {
+        return Result.Ok(Option.None);
+    }
+    s.len = res as usize;
+    Result.Ok(Option.Some(s))
+}
+
+fn env_cap_can_write_impl(tok: view<EnvCap>) -> bool { tok.allow_write }
+fn env_cap_allowed_prefix_impl(tok: view<EnvCap>) -> view<String> { view(tok.allowed_prefix) }
+
+impl EnvCap {
+    /// Narrows allowed environment keys to those starting with `prefix`,
+    /// requiring `prefix` itself to start with `self.allowed_prefix`.
+    pub fn attenuate_prefix(self: view<EnvCap>, prefix: Str) -> Result<EnvCap, SecurityError> {
+        env_cap_attenuate_prefix_impl(self, prefix)
+    }
+
+    /// Attenuates `self` to read-only environment access.
+    pub fn attenuate_read_only(self: view<EnvCap>) -> EnvCap {
+        env_cap_attenuate_ro_impl(self)
+    }
+
+    pub fn check_key(self: view<EnvCap>, key: Str) -> Result<(), SecurityError> {
+        env_cap_check_key_impl(self, key)
+    }
+
+    /// Capability-checked environment variable read via `host.env_get`.
+    pub fn get(self: view<EnvCap>, key: Str) -> Result<Option<String>, SecurityError> {
+        env_cap_get_impl(self, key)
+    }
+
+    pub fn can_write(self: view<EnvCap>) -> bool { env_cap_can_write_impl(self) }
+    pub fn allowed_prefix(self: view<EnvCap>) -> view<String> { env_cap_allowed_prefix_impl(self) }
+}
+
+// -----------------------------------------------------------------------------
+// ProcessCap & ClockCap — Process and clock authority capability tokens
+// -----------------------------------------------------------------------------
+
+/// Unforgeable process execution capability token (`SPEC-53 AXS-SEC-010`).
+pub struct ProcessCap {
+    allowed_program: String,
+}
+
+fn proc_cap_is_wildcard(tok: view<ProcessCap>) -> bool {
+    if tok.allowed_program.len == 0usize {
+        return true;
+    }
+    tok.allowed_program.len == 1usize && (unsafe { *tok.allowed_program.ptr }) == 42u8
+}
+
+fn proc_cap_attenuate_impl(tok: view<ProcessCap>, program: Str) -> Result<ProcessCap, SecurityError> {
+    let plen = len(program);
+    let pp = str_ptr(program);
+    if plen == 0usize || raw_has_nul(pp, plen) {
+        return Result.Err(SecurityError.ProgramDenied);
+    }
+    if !proc_cap_is_wildcard(tok) && !string_eq_raw(view(tok.allowed_program), pp, plen) {
+        return Result.Err(SecurityError.ProgramDenied);
+    }
+    Result.Ok(ProcessCap {
+        allowed_program: bytes_from_raw(pp, plen),
+    })
+}
+
+fn proc_cap_check_impl(tok: view<ProcessCap>, program: Str) -> Result<(), SecurityError> {
+    let plen = len(program);
+    let pp = str_ptr(program);
+    if plen == 0usize || raw_has_nul(pp, plen) {
+        return Result.Err(SecurityError.ProgramDenied);
+    }
+    if !proc_cap_is_wildcard(tok) && !string_eq_raw(view(tok.allowed_program), pp, plen) {
+        return Result.Err(SecurityError.ProgramDenied);
+    }
+    Result.Ok(())
+}
+
+fn proc_cap_allowed_program_impl(tok: view<ProcessCap>) -> view<String> { view(tok.allowed_program) }
+
+impl ProcessCap {
+    pub fn attenuate_program(self: view<ProcessCap>, program: Str) -> Result<ProcessCap, SecurityError> {
+        proc_cap_attenuate_impl(self, program)
+    }
+
+    pub fn check_program(self: view<ProcessCap>, program: Str) -> Result<(), SecurityError> {
+        proc_cap_check_impl(self, program)
+    }
+
+    pub fn allowed_program(self: view<ProcessCap>) -> view<String> { proc_cap_allowed_program_impl(self) }
+}
+
+/// Unforgeable clock authority capability token (`SPEC-53 AXS-SEC-010`).
+pub struct ClockCap {
+    allow_wall_clock: bool,
+    allow_monotonic: bool,
+}
+
+fn clock_cap_attenuate_impl(tok: view<ClockCap>, wall_clock: bool, monotonic: bool) -> ClockCap {
+    ClockCap {
+        allow_wall_clock: tok.allow_wall_clock && wall_clock,
+        allow_monotonic: tok.allow_monotonic && monotonic,
+    }
+}
+
+fn clock_cap_monotonic_ns_impl(tok: view<ClockCap>) -> Result<u64, SecurityError> {
+    if !tok.allow_monotonic {
+        return Result.Err(SecurityError.ClockDenied);
+    }
+    Result.Ok(host_monotonic_ns())
+}
+
+fn clock_cap_can_wall_impl(tok: view<ClockCap>) -> bool { tok.allow_wall_clock }
+fn clock_cap_can_mono_impl(tok: view<ClockCap>) -> bool { tok.allow_monotonic }
+
+impl ClockCap {
+    /// Monotonically attenuates clock permissions via logical AND.
+    pub fn attenuate(self: view<ClockCap>, wall_clock: bool, monotonic: bool) -> ClockCap {
+        clock_cap_attenuate_impl(self, wall_clock, monotonic)
+    }
+
+    /// Reads the monotonic clock in nanoseconds if `allow_monotonic` is granted.
+    pub fn monotonic_ns(self: view<ClockCap>) -> Result<u64, SecurityError> {
+        clock_cap_monotonic_ns_impl(self)
+    }
+
+    pub fn can_wall_clock(self: view<ClockCap>) -> bool { clock_cap_can_wall_impl(self) }
+    pub fn can_monotonic(self: view<ClockCap>) -> bool { clock_cap_can_mono_impl(self) }
+}
+
+// -----------------------------------------------------------------------------
+// SandboxCaps & RootCaps — Host-injected capability bundles
+// -----------------------------------------------------------------------------
+
+/// Bundled attenuated capabilities injected into sandboxed entry points (`AXS-SEC-010`).
+pub struct SandboxCaps {
+    fs: FsCap,
+    net: NetCap,
+    env: EnvCap,
+    clock: ClockCap,
+}
+
+fn sandbox_caps_new_impl(fs_c: FsCap, net_c: NetCap, env_c: EnvCap, clk_c: ClockCap) -> SandboxCaps {
+    SandboxCaps { fs: fs_c, net: net_c, env: env_c, clock: clk_c }
+}
+
+fn sandbox_caps_fs_impl(caps: view<SandboxCaps>) -> view<FsCap> { view(caps.fs) }
+fn sandbox_caps_net_impl(caps: view<SandboxCaps>) -> view<NetCap> { view(caps.net) }
+fn sandbox_caps_env_impl(caps: view<SandboxCaps>) -> view<EnvCap> { view(caps.env) }
+fn sandbox_caps_clock_impl(caps: view<SandboxCaps>) -> view<ClockCap> { view(caps.clock) }
+
+impl SandboxCaps {
+    pub fn new(fs_c: FsCap, net_c: NetCap, env_c: EnvCap, clk_c: ClockCap) -> SandboxCaps {
+        sandbox_caps_new_impl(fs_c, net_c, env_c, clk_c)
+    }
+
+    pub fn fs(self: view<SandboxCaps>) -> view<FsCap> { sandbox_caps_fs_impl(self) }
+    pub fn net(self: view<SandboxCaps>) -> view<NetCap> { sandbox_caps_net_impl(self) }
+    pub fn env(self: view<SandboxCaps>) -> view<EnvCap> { sandbox_caps_env_impl(self) }
+    pub fn clock(self: view<SandboxCaps>) -> view<ClockCap> { sandbox_caps_clock_impl(self) }
+}
+
+/// Root authority minting handle for trusted host entry points (`AXS-SEC-010`).
+/// Constructing `RootCaps` is intended for the host bootstrap layer, which immediately
+/// attenuates tokens before handing them to sandboxed modules.
+pub struct RootCaps {
+    granted: bool,
+}
+
+fn root_caps_acquire_impl() -> RootCaps {
+    RootCaps { granted: true }
+}
+
+fn root_caps_fs_impl(_root: view<RootCaps>, root_dir: Str, perm: u32) -> FsCap {
+    let n = len(root_dir);
+    let p = str_ptr(root_dir);
+    FsCap {
+        root_path: bytes_from_raw(p, n),
+        perm: perm & FS_PERM_ALL,
+    }
+}
+
+fn root_caps_net_impl(_root: view<RootCaps>, allowed_host: Str, allowed_port: u16, perm: u32) -> NetCap {
+    let n = len(allowed_host);
+    let p = str_ptr(allowed_host);
+    NetCap {
+        allowed_host: bytes_from_raw(p, n),
+        allowed_port: allowed_port,
+        perm: perm & NET_PERM_ALL,
+    }
+}
+
+fn root_caps_env_impl(_root: view<RootCaps>, allowed_prefix: Str, allow_write: bool) -> EnvCap {
+    let n = len(allowed_prefix);
+    let p = str_ptr(allowed_prefix);
+    EnvCap {
+        allowed_prefix: bytes_from_raw(p, n),
+        allow_write: allow_write,
+    }
+}
+
+fn root_caps_proc_impl(_root: view<RootCaps>, allowed_program: Str) -> ProcessCap {
+    let n = len(allowed_program);
+    let p = str_ptr(allowed_program);
+    ProcessCap {
+        allowed_program: bytes_from_raw(p, n),
+    }
+}
+
+fn root_caps_clock_impl(_root: view<RootCaps>, allow_wall_clock: bool, allow_monotonic: bool) -> ClockCap {
+    ClockCap {
+        allow_wall_clock: allow_wall_clock,
+        allow_monotonic: allow_monotonic,
+    }
+}
+
+impl RootCaps {
+    /// Acquires the root authority handle in a hosted entry point.
+    pub fn acquire() -> RootCaps {
+        root_caps_acquire_impl()
+    }
+
+    pub fn fs_cap(self: view<RootCaps>, root_dir: Str, perm: u32) -> FsCap {
+        root_caps_fs_impl(self, root_dir, perm)
+    }
+
+    pub fn net_cap(self: view<RootCaps>, allowed_host: Str, allowed_port: u16, perm: u32) -> NetCap {
+        root_caps_net_impl(self, allowed_host, allowed_port, perm)
+    }
+
+    pub fn env_cap(self: view<RootCaps>, allowed_prefix: Str, allow_write: bool) -> EnvCap {
+        root_caps_env_impl(self, allowed_prefix, allow_write)
+    }
+
+    pub fn process_cap(self: view<RootCaps>, allowed_program: Str) -> ProcessCap {
+        root_caps_proc_impl(self, allowed_program)
+    }
+
+    pub fn clock_cap(self: view<RootCaps>, allow_wall_clock: bool, allow_monotonic: bool) -> ClockCap {
+        root_caps_clock_impl(self, allow_wall_clock, allow_monotonic)
+    }
+}

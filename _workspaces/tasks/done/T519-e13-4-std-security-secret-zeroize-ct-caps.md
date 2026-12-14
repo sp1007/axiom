@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T517, T518]
 priority: 168
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [std/security, tests/std/security]
 spec: [spec/SPEC-53-safety-profiles-capability-security.md, tasks/0342, tasks/0449, tasks/0467, tasks/0703]
 covers: [REQ-CAP-135, REQ-CAP-136, REQ-CAP-138, REQ-CAP-139]
+started: 2026-12-14 13:39:46
+finished: 2026-12-14 16:13:10
 ---
 # T519 — E13.4 — std.security capability tokens, zeroize-on-drop Secret<T>, constant-time primitives & sandbox hooks
 
@@ -39,3 +41,5 @@ Implement `std/security` providing `Secret<T>` with guaranteed zeroize-on-drop, 
 
 ## Log
 - 2026-11-03 02:03:00 created by T213 (P13 phase planning)
+- 2026-12-14 13:39:46 started (attempt 1) T519-impl
+- 2026-12-14 16:13:10 accepted by QA -> done
