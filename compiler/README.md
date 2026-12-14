@@ -101,9 +101,14 @@ Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archchec
 | `compiler/typeck/` | Session wiring for type checking & THIR rendering | `session_typeck_into`, `session_render_thir_into` | `types` (session) | Session |
 | `compiler/typeck_traits/` | Session wiring for typeck, trait solving & monomorphization | `session_typeck_and_seed_mono` | `traits` (session) | Session |
 | `compiler/types/` | Type interner, layout/size/align, exhaustiveness & type checker | `type_layout`, `match_check_exhaustiveness_with_tv` | `types` | Core |
+| `compiler/types/check/calls.ax` | Typeck split seam: call & method resolution, SIMD intrinsics, generic/future/callable bounds & async/gen recursion | `check_call`, `check_expr_method_call`, `check_recursive_async_fns` | `types` | Core |
 | `compiler/types/check/coercion.ax` | Typeck split seam: coercion, numeric promotion lattice & literal/arithmetic checks | `coerce`, `join_int`, `check_binary` | `types` | Core |
+| `compiler/types/check/exprs.ax` | Typeck split seam: expression checking, closures, captures, place mutability, blocks & spawn verification | `check_expr`, `check_block`, `verify_closures_and_spawns` | `types` | Core |
 | `compiler/types/check/items.ax` | Typeck split seam: item collection, signatures, path type lookup & item validation | `hir_type_to_typeid`, `lookup_path_type`, `typeck_pass1a`, `finalize_types` | `types` | Core |
 | `compiler/types/check/patterns.ax` | Typeck split seam: pattern typing, irrefutability, bindings & pattern/loop desugaring | `check_pat`, `is_pat_irrefutable`, `desugar_for` | `types` | Core |
+| `compiler/types/check/profiles.ax` | Typeck split seam: freestanding profiles, entry/naked/section/interrupt validation & runtime capability graph | `check_freestanding_attrs_and_interrupts`, `typeck_check_profile` | `types` | Core |
+| `compiler/types/check/thir_emit.ax` | Typeck split seam: THIR S-expression emitter | `emit_thir` | `types` | Core |
+| `compiler/types/check/unsafe_check.ax` | Typeck split seam: unsafe validation, safety profiles (`@forbid_unsafe`, ambient authority) & target-feature checks | `unsafe_check`, `typeck_check_safety_profile`, `typeck_check_target_features` | `types` | Core |
 | `compiler/verify/` | Structural MIR verifier, pass contracts & translation validation | `verify_types_compatible`, `verify_check_place_projections` | `verify` | Core |
 
 ---

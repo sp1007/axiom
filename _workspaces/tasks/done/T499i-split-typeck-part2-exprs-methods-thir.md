@@ -8,7 +8,7 @@ model: opus
 gate_model: sonnet
 depends: [T499h]
 priority: 184
-status: doing
+status: done
 attempts: 1
 paths: [compiler/types/typeck.ax, compiler/types/check]
 locks: [compiler/README.md, tools/archcheck_rules.txt, tools/affected_map.txt]
@@ -16,7 +16,7 @@ spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
 timeout_min: 300
 started: 2026-12-14 09:22:57
-agent: T499i-impl
+finished: 2026-12-14 11:04:31
 ---
 # T499i — Split compiler/types/typeck.ax, part 2 (expressions, method/call resolution, unsafe validation, THIR emitter) into compiler/types/check/
 
@@ -56,3 +56,4 @@ monolith files (each has its own task).
 
 ## Log
 - 2026-12-14 09:22:57 started (attempt 1) T499i-impl
+- 2026-12-14 11:04:31 accepted by QA -> done
