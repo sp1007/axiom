@@ -100,6 +100,9 @@ use compiler.hir.hir.HirUseTree
 use compiler.hir.hir.HirVariantDecl
 use compiler.hir.hir.HirWhereClause
 use compiler.hir.hir.HirWherePred
+use compiler.hir.hir.x64_mv_clone_sym_name
+use compiler.hir.hir.x64_mv_u64_at
+use compiler.hir.hir.x64_mv_item_ptr_at
 use compiler.types.layout.type_align
 use compiler.types.layout.type_field_offset
 use compiler.types.layout.type_size
@@ -6183,5 +6186,358 @@ fn check_thread_local_items(cx: mut_view<TypeckCtx>) {
             }
         }
         it = unsafe { (*it).next };
+    }
+}
+
+// --- T478 (SPEC-44 AXS-CPU-031..034): `@multiversion` clone & helper synthesis ---
+
+const TC_MV_CLONE_SYM_BASE: u32 = 0x78000000u32;
+
+const TC_MV_HELPER_NAMES: [40]u8 = [
+    // 0..11: "cpuid_count"
+    99u8, 112u8, 117u8, 105u8, 100u8, 95u8, 99u8, 111u8, 117u8, 110u8, 116u8,
+    // 11..17: "xgetbv"
+    120u8, 103u8, 101u8, 116u8, 98u8, 118u8,
+    // 17..40: "__ax_mv_detect_features"
+    95u8, 95u8, 97u8, 120u8, 95u8, 109u8, 118u8, 95u8, 100u8, 101u8, 116u8,
+    101u8, 99u8, 116u8, 95u8, 102u8, 101u8, 97u8, 116u8, 117u8, 114u8, 101u8, 115u8,
+];
+
+const TC_MV_DETECT_FN_NAME: [21]u8 = [
+    // "detected_feature_mask"
+    100u8, 101u8, 116u8, 101u8, 99u8, 116u8, 101u8, 100u8, 95u8, 102u8, 101u8,
+    97u8, 116u8, 117u8, 114u8, 101u8, 95u8, 109u8, 97u8, 115u8, 107u8,
+];
+
+fn tc_mv_bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
+    let mut i: usize = 0;
+    while i < n {
+        let ba = unsafe { *(a + i) };
+        let bb = unsafe { *(b + i) };
+        if ba != bb {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn tc_mv_has_std_detect(hir_file: view<HirFile>, str_in: view<StrInterner>) -> bool {
+    let want_ptr: *const u8 = unsafe { address_of(TC_MV_DETECT_FN_NAME[0]) };
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        let ik: u8 = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN {
+            let nv: u32 = unsafe { (*it).name.v };
+            if nv != 0u32 {
+                let sv = interner_get(str_in, StrId { v: nv });
+                if sv.len == 21 && (sv.ptr as usize) != 0 && tc_mv_bytes_eq(sv.ptr, want_ptr, 21) {
+                    return true;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+fn tc_mv_alloc_clone_item(
+    cx: mut_view<TypeckCtx>,
+    orig: *mut HirItem,
+    orig_ty: *const AxType,
+    name_sv: StrView,
+    sym_v: u32,
+    feat_mask: u64,
+    has_tf: bool
+) -> *mut HirItem {
+    let raw = unsafe { arena_alloc_raw(mut_view((*cx.thir).interner.arena), size_of<HirItem>(), align_of<HirItem>()) };
+    tc_zero_bytes(raw, size_of<HirItem>());
+    let clone_it = raw as *mut HirItem;
+    let clone_name = unsafe { interner_intern_bytes(mut_view(*cx.str_in), name_sv.ptr, name_sv.len) };
+
+    let sp_f: u32 = unsafe { (*orig).span.file.v };
+    let sp_s: u32 = unsafe { (*orig).span.start };
+    let sp_e: u32 = unsafe { (*orig).span.end };
+    let is_u: bool = unsafe { (*orig).is_unsafe };
+    let orig_params: *mut HirParam = unsafe { (*orig).params };
+    let orig_ret: *mut HirType = unsafe { (*orig).ret_type };
+    let orig_body: *mut HirBlock = unsafe { (*orig).body };
+    let mp_segs = unsafe { (*orig).module_path.segments };
+    let mp_cnt = unsafe { (*orig).module_path.count };
+    let mp_sf: u32 = unsafe { (*orig).module_path.span.file.v };
+    let mp_ss: u32 = unsafe { (*orig).module_path.span.start };
+    let mp_se: u32 = unsafe { (*orig).module_path.span.end };
+
+    unsafe {
+        (*clone_it).kind = HIR_ITEM_FN;
+        (*clone_it).span.file.v = sp_f;
+        (*clone_it).span.start = sp_s;
+        (*clone_it).span.end = sp_e;
+        (*clone_it).module_path.segments = mp_segs;
+        (*clone_it).module_path.count = mp_cnt;
+        (*clone_it).module_path.span.file.v = mp_sf;
+        (*clone_it).module_path.span.start = mp_ss;
+        (*clone_it).module_path.span.end = mp_se;
+        (*clone_it).is_unsafe = is_u;
+        (*clone_it).name.v = clone_name.v;
+        (*clone_it).symbol.v = sym_v;
+        (*clone_it).params = orig_params;
+        (*clone_it).ret_type = orig_ret;
+        (*clone_it).body = orig_body;
+        (*clone_it).target_features = feat_mask;
+        (*clone_it).has_target_feature_attr = has_tf;
+        (*clone_it).is_mv_clone = true;
+    }
+
+    let ty_is_u: bool = unsafe { (*orig_ty).is_unsafe };
+    let ty_abi = StrId { v: unsafe { (*orig_ty).abi.v } };
+    let ty_ptypes = unsafe { (*orig_ty).param_types };
+    let ty_pcnt = unsafe { (*orig_ty).param_count };
+    let ty_ret = TypeId { v: unsafe { (*orig_ty).ret_type.v } };
+    let clone_ty = unsafe {
+        intern_fn_ty_full(
+            mut_view((*cx.thir).interner),
+            ty_is_u,
+            ty_abi,
+            ty_ptypes,
+            ty_pcnt,
+            ty_ret,
+            clone_it as *const HirItem
+        )
+    };
+    unsafe {
+        thir_set_item_type(mut_view(*cx.thir), clone_it, clone_ty);
+        if feat_mask != 0u64 {
+            thir_set_item_target_features(mut_view(*cx.thir), clone_it, feat_mask);
+        }
+    }
+    clone_it
+}
+
+fn tc_mv_alloc_helper_fn(
+    cx: mut_view<TypeckCtx>,
+    ref_span: view<Span>,
+    name_ptr: *const u8,
+    name_len: usize,
+    sym_v: u32,
+    param_tys: *mut TypeId,
+    param_cnt: usize,
+    ret_ty: TypeId
+) -> *mut HirItem {
+    let raw = unsafe { arena_alloc_raw(mut_view((*cx.thir).interner.arena), size_of<HirItem>(), align_of<HirItem>()) };
+    tc_zero_bytes(raw, size_of<HirItem>());
+    let hi = raw as *mut HirItem;
+    let blk_raw = unsafe { arena_alloc_raw(mut_view((*cx.thir).interner.arena), size_of<HirBlock>(), align_of<HirBlock>()) };
+    tc_zero_bytes(blk_raw, size_of<HirBlock>());
+    let blk = blk_raw as *mut HirBlock;
+    let name_id = unsafe { interner_intern_bytes(mut_view(*cx.str_in), name_ptr, name_len) };
+
+    let mut first_p: *mut HirParam = 0 as *mut HirParam;
+    let mut tail_p: *mut HirParam = 0 as *mut HirParam;
+    let mut pi: usize = 0;
+    while pi < param_cnt {
+        let hp_raw = unsafe { arena_alloc_raw(mut_view((*cx.thir).interner.arena), size_of<HirParam>(), align_of<HirParam>()) };
+        tc_zero_bytes(hp_raw, size_of<HirParam>());
+        let hp = hp_raw as *mut HirParam;
+        let pty_v: u32 = unsafe { (*typeid_at(param_tys, pi)).v };
+        unsafe {
+            (*hp).span.file.v = ref_span.file.v;
+            (*hp).span.start = ref_span.start;
+            (*hp).span.end = ref_span.end;
+            (*hp).symbol.v = sym_v + 0x01000000u32 + (pi as u32);
+            thir_set_param_type(mut_view(*cx.thir), hp, TypeId { v: pty_v });
+            if (first_p as usize) == 0 { first_p = hp; } else { (*tail_p).next = hp; }
+            tail_p = hp;
+        }
+        pi = pi + 1;
+    }
+
+    unsafe {
+        (*blk).span.file.v = ref_span.file.v;
+        (*blk).span.start = ref_span.start;
+        (*blk).span.end = ref_span.end;
+        (*hi).kind = HIR_ITEM_FN;
+        (*hi).span.file.v = ref_span.file.v;
+        (*hi).span.start = ref_span.start;
+        (*hi).span.end = ref_span.end;
+        (*hi).name.v = name_id.v;
+        (*hi).symbol.v = sym_v;
+        (*hi).params = first_p;
+        (*hi).body = blk;
+        (*hi).is_mv_helper = true;
+    }
+    let fty = unsafe {
+        intern_fn_ty_full(
+            mut_view((*cx.thir).interner),
+            false,
+            StrId { v: 0u32 },
+            param_tys,
+            param_cnt,
+            ret_ty,
+            hi as *const HirItem
+        )
+    };
+    unsafe {
+        thir_set_item_type(mut_view(*cx.thir), hi, fty);
+    }
+    hi
+}
+
+pub fn tc_synthesize_multiversion_clones(cx: mut_view<TypeckCtx>, hir_file: view<HirFile>) {
+    if (cx.thir as usize) == 0 || (cx.str_in as usize) == 0 {
+        return;
+    }
+    let errs: usize = unsafe { (*cx.sink).errors };
+    if errs != 0 {
+        return;
+    }
+    let mut next_sym: u32 = TC_MV_CLONE_SYM_BASE;
+    let mut has_any_mv = false;
+    let mut first_mv: *mut HirItem = 0 as *mut HirItem;
+    let mut tail_it: *mut HirItem = 0 as *mut HirItem;
+
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        tail_it = it;
+        let ik: u8 = unsafe { (*it).kind };
+        let is_mv: bool = unsafe { (*it).is_multiversion };
+        let is_cl: bool = unsafe { (*it).is_mv_clone };
+        let cnt: usize = unsafe { (*it).mv_clone_count };
+        let def_prev: *mut HirItem = unsafe { (*it).mv_default_item };
+        let gparams: *mut HirGenericParams = unsafe { (*it).generic_params };
+
+        if ik == HIR_ITEM_FN && is_mv && !is_cl && cnt > 0 && (def_prev as usize) == 0 && (gparams as usize) == 0 {
+            let orig_ty_id = unsafe { thir_get_item_type(view(*cx.thir), it) };
+            if orig_ty_id.v != 0u32 {
+                let orig_ty = unsafe { type_get(view((*cx.thir).interner), orig_ty_id) };
+                if (orig_ty as usize) != 0 && (unsafe { (*orig_ty).kind }) == TY_FN {
+                    let orig_name_v: u32 = unsafe { (*it).name.v };
+                    let base_sv = unsafe { interner_get(view(*cx.str_in), StrId { v: orig_name_v }) };
+                    let clone_arr = unsafe {
+                        arena_alloc_raw(
+                            mut_view((*cx.thir).interner.arena),
+                            mul_usize(cnt, size_of<*mut HirItem>()),
+                            align_of<*mut HirItem>()
+                        ) as *mut *mut HirItem
+                    };
+                    let masks_ptr: *mut u64 = unsafe { (*it).mv_clone_masks };
+                    let raw_ptr: *mut u64 = unsafe { (*it).mv_clone_raw_masks };
+                    let mut insert_after: *mut HirItem = it;
+                    let mut k: usize = 0;
+                    while k < cnt {
+                        let exp_m: u64 = unsafe { *x64_mv_u64_at(masks_ptr, k) };
+                        let raw_m: u64 = unsafe { *x64_mv_u64_at(raw_ptr, k) };
+                        let c_sv = unsafe {
+                            x64_mv_clone_sym_name(
+                                mut_view((*cx.thir).interner.arena),
+                                base_sv.ptr,
+                                base_sv.len,
+                                raw_m,
+                                false
+                            )
+                        };
+                        let c_sym = next_sym;
+                        next_sym = next_sym + 1u32;
+                        let clone_it = tc_mv_alloc_clone_item(mut_view(*cx), it, orig_ty, c_sv, c_sym, exp_m, true);
+                        unsafe {
+                            *x64_mv_item_ptr_at(clone_arr, k) = clone_it;
+                            (*clone_it).next = (*insert_after).next;
+                            (*insert_after).next = clone_it;
+                        }
+                        insert_after = clone_it;
+                        k = k + 1;
+                    }
+                    let def_sv = unsafe {
+                        x64_mv_clone_sym_name(
+                            mut_view((*cx.thir).interner.arena),
+                            base_sv.ptr,
+                            base_sv.len,
+                            0u64,
+                            true
+                        )
+                    };
+                    let def_sym = next_sym;
+                    next_sym = next_sym + 1u32;
+                    let def_it = tc_mv_alloc_clone_item(mut_view(*cx), it, orig_ty, def_sv, def_sym, 0u64, false);
+                    unsafe {
+                        (*def_it).next = (*insert_after).next;
+                        (*insert_after).next = def_it;
+                        (*it).mv_clone_items = clone_arr;
+                        (*it).mv_default_item = def_it;
+                    }
+                    let orig_m = find_orig_impl_member_with_thir(hir_file, cx.thir as *const Thir, it);
+                    if (orig_m as usize) != 0 {
+                        unsafe {
+                            (*orig_m).mv_clone_items = clone_arr;
+                            (*orig_m).mv_default_item = def_it;
+                        }
+                    }
+                    if !has_any_mv {
+                        has_any_mv = true;
+                        first_mv = it;
+                    }
+                    tail_it = def_it;
+                    it = unsafe { (*def_it).next };
+                    continue;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+
+    if !has_any_mv || (first_mv as usize) == 0 || (tail_it as usize) == 0 {
+        return;
+    }
+    if tc_mv_has_std_detect(hir_file, unsafe { view(*cx.str_in) }) {
+        return;
+    }
+
+    // Synthesize private fallback runtime detection helpers (`cpuid_count`, `xgetbv`,
+    // `__ax_mv_detect_features`) when `std.arch.detect.detected_feature_mask` is not loaded.
+    let ref_sp = Span {
+        file: FileId { v: unsafe { (*first_mv).span.file.v } },
+        start: unsafe { (*first_mv).span.start },
+        end: unsafe { (*first_mv).span.end },
+    };
+    let t_u32_v: u32 = unsafe { (*cx.thir).interner.t_u32.v };
+    let t_u64_v: u32 = unsafe { (*cx.thir).interner.t_u64.v };
+
+    let tup_fields = unsafe {
+        arena_alloc_raw(mut_view((*cx.thir).interner.arena), mul_usize(4, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId
+    };
+    unsafe {
+        (*typeid_at(tup_fields, 0)).v = t_u32_v;
+        (*typeid_at(tup_fields, 1)).v = t_u32_v;
+        (*typeid_at(tup_fields, 2)).v = t_u32_v;
+        (*typeid_at(tup_fields, 3)).v = t_u32_v;
+    }
+    let cpuid_ret_ty = unsafe { intern_tuple_ty(mut_view((*cx.thir).interner), tup_fields, 4) };
+
+    let cpuid_ptys = unsafe {
+        arena_alloc_raw(mut_view((*cx.thir).interner.arena), mul_usize(2, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId
+    };
+    unsafe {
+        (*typeid_at(cpuid_ptys, 0)).v = t_u32_v;
+        (*typeid_at(cpuid_ptys, 1)).v = t_u32_v;
+    }
+    let xgetbv_ptys = unsafe {
+        arena_alloc_raw(mut_view((*cx.thir).interner.arena), size_of<TypeId>(), align_of<TypeId>()) as *mut TypeId
+    };
+    unsafe {
+        (*typeid_at(xgetbv_ptys, 0)).v = t_u32_v;
+    }
+
+    let tbl: *const u8 = unsafe { address_of(TC_MV_HELPER_NAMES[0]) };
+    let h_cpuid = tc_mv_alloc_helper_fn(mut_view(*cx), view(ref_sp), unsafe { tbl + 0 }, 11, next_sym, cpuid_ptys, 2, cpuid_ret_ty);
+    next_sym = next_sym + 1u32;
+    let h_xgetbv = tc_mv_alloc_helper_fn(mut_view(*cx), view(ref_sp), unsafe { tbl + 11 }, 6, next_sym, xgetbv_ptys, 1, TypeId { v: t_u64_v });
+    next_sym = next_sym + 1u32;
+    let h_detect = tc_mv_alloc_helper_fn(mut_view(*cx), view(ref_sp), unsafe { tbl + 17 }, 23, next_sym, 0 as *mut TypeId, 0, TypeId { v: t_u64_v });
+
+    unsafe {
+        (*tail_it).next = h_cpuid;
+        (*h_cpuid).next = h_xgetbv;
+        (*h_xgetbv).next = h_detect;
+        (*h_detect).next = 0 as *mut HirItem;
     }
 }
