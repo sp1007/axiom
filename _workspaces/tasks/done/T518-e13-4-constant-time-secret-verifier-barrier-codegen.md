@@ -8,7 +8,7 @@ model: sonnet
 gate_model: sonnet
 depends: [T517]
 priority: 167
-status: doing
+status: done
 attempts: 1
 paths: [compiler/mir, compiler/lir, compiler/target/x64, tests/ui/constant_time, tests/lir/constant_time]
 locks: [compiler/diag/code.ax, compiler/verify/verifier.ax, compiler/interp/interp.ax, compiler/opt/dce.ax]
@@ -16,7 +16,7 @@ spec: [spec/SPEC-53-safety-profiles-capability-security.md, tasks/0467, tasks/07
 covers: [REQ-ABI-046, REQ-FFI-124, REQ-CAP-141]
 started: 2026-12-14 09:28:27
 unblocks: 1
-agent: T518-impl
+finished: 2026-12-14 13:39:17
 ---
 # T518 — E13.4 — Constant-time secret types (@secret / Secret<T>) branch/index/timing-leak verifier & barrier lowering
 
@@ -49,3 +49,4 @@ Implement the MIR/LIR constant-time verifier for `@constant_time` functions and 
 - 2026-12-14 09:26:18 block: needs locks for compiler/diag/code.ax, compiler/verify/verifier.ax, compiler/interp/interp.ax
 - 2026-12-14 09:27:35 unblocked (cycle 1) 
 - 2026-12-14 09:28:27 started (attempt 1) T518-impl
+- 2026-12-14 13:39:17 accepted by QA -> done
