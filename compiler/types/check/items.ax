@@ -18,6 +18,7 @@ use compiler.source.manager.SourceDatabase
 use compiler.source.manager.source_db_span_text
 use compiler.diag.code.AX_ASYNC_AWAIT_IN_DROP
 use compiler.diag.code.AX_ASYNC_EXTERN_ABI
+use compiler.diag.code.AX_GEN_GPU_FORBIDDEN
 use compiler.diag.code.AX_CONC_ATOMIC_MUT_VIEW
 use compiler.diag.code.AX_CONC_INVALID_ATOMIC_ALIGNMENT
 use compiler.diag.code.AX_CONC_INVALID_ATOMIC_TYPE
@@ -203,6 +204,7 @@ use compiler.types.typeck.check_block
 use compiler.types.typeck.check_freestanding_attrs_and_interrupts
 use compiler.types.check.coercion.check_literal_ranges
 use compiler.types.typeck.check_recursive_async_fns
+use compiler.types.typeck.check_recursive_gen_fns
 use compiler.types.typeck.classify_spawn_call
 use compiler.types.check.coercion.default_int_vars
 use compiler.types.typeck.dotted_name_eq
@@ -260,6 +262,43 @@ use compiler.types.typeck.verify_closures_and_spawns
 @intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
 
 
+// T562 (SPEC-62 AXS-GEN-002): `Yield<T>` and `Generator<T>` built-in generator return type annotations.
+fn tc_gen_type_from_path(cx: mut_view<TypeckCtx>, ht: *const HirType) -> TypeId {
+    if (ht as usize) == 0 || (cx.str_in as usize) == 0 || (unsafe { (*ht).path.symbol.v }) != 0u32 {
+        return TypeId { v: 0u32 };
+    }
+    let name = unsafe { tc_path_name_sv(view(*cx), view((*ht).path)) };
+    let is_yield = name.len == 5 && unsafe {
+        *(name.ptr + 0) == 89u8 && *(name.ptr + 1) == 105u8 && *(name.ptr + 2) == 101u8 &&
+        *(name.ptr + 3) == 108u8 && *(name.ptr + 4) == 100u8
+    };
+    let is_gen = name.len == 9 && unsafe {
+        *(name.ptr + 0) == 71u8 && *(name.ptr + 1) == 101u8 && *(name.ptr + 2) == 110u8 &&
+        *(name.ptr + 3) == 101u8 && *(name.ptr + 4) == 114u8 && *(name.ptr + 5) == 97u8 &&
+        *(name.ptr + 6) == 116u8 && *(name.ptr + 7) == 111u8 && *(name.ptr + 8) == 114u8
+    };
+    if !is_yield && !is_gen {
+        return TypeId { v: 0u32 };
+    }
+    let gargs: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+    let ga0: *mut HirGenericArg = if (gargs as usize) != 0 { unsafe { (*gargs).args } } else { 0 as *mut HirGenericArg };
+    let ga0_ty: *const HirType = if (ga0 as usize) != 0 { unsafe { (*ga0).ty as *const HirType } } else { 0 as *const HirType };
+    let item_ty = if (ga0_ty as usize) != 0 {
+        hir_type_to_typeid(mut_view(*cx), ga0_ty)
+    } else {
+        TypeId { v: unsafe { (*cx.thir).interner.t_unit.v } }
+    };
+    unsafe {
+        intern_coroutine_ty(
+            mut_view((*cx.thir).interner),
+            0 as *const HirItem,
+            TypeId { v: item_ty.v },
+            0 as *mut TypeId,
+            0
+        )
+    }
+}
+
 pub fn hir_type_to_typeid(cx: mut_view<TypeckCtx>, ht: *const HirType) -> TypeId {
     if (ht as usize) == 0 { return (TypeId { v: 0u32 }); }
     let k = unsafe { (*ht).kind };
@@ -271,6 +310,10 @@ pub fn hir_type_to_typeid(cx: mut_view<TypeckCtx>, ht: *const HirType) -> TypeId
         let simd_ty = tc_simd_type_from_path(mut_view(*cx), ht);
         if simd_ty.v != 0u32 {
             return (TypeId { v: simd_ty.v });
+        }
+        let gen_ty = tc_gen_type_from_path(mut_view(*cx), ht);
+        if gen_ty.v != 0u32 {
+            return (TypeId { v: gen_ty.v });
         }
         let name = unsafe { tc_path_name_sv(view(*cx), view((*ht).path)) };
         unsafe {
@@ -2456,8 +2499,9 @@ fn check_main_signature(cx: mut_view<TypeckCtx>, fn_item: *const HirItem) {
     let is_u = unsafe { (*fn_item).is_unsafe };
     let abi_v = unsafe { (*fn_item).abi.v };
     let is_a = unsafe { (*fn_item).is_async };
+    let is_g = unsafe { (*fn_item).is_gen };
     let is_c = unsafe { (*fn_item).is_comptime };
-    if has_gp || (prms as usize) != 0 || is_u || abi_v != 0u32 || is_a || is_c {
+    if has_gp || (prms as usize) != 0 || is_u || abi_v != 0u32 || is_a || is_g || is_c {
         let _ = unsafe { type_error(mut_view(*cx), view((*fn_item).span), AX_TYPE_MAIN_SIGNATURE) };
         return;
     }
@@ -3252,7 +3296,7 @@ fn register_item_sig(cx: mut_view<TypeckCtx>, it: *mut HirItem, parent_impl: *co
             let uv = unsafe { (*cx.thir).interner.t_unit.v };
             (TypeId { v: uv })
         };
-        let fn_ret_ty = if unsafe { (*it).is_async } {
+        let fn_ret_ty = if unsafe { (*it).is_async } || unsafe { (*it).is_gen } {
             let impl_n_c = if (cx.current_impl as usize) != 0 && (cx.current_fn as usize) != (cx.current_impl as usize) {
                 tc_item_generic_count(cx.current_impl)
             } else {
@@ -3298,11 +3342,18 @@ fn register_item_sig(cx: mut_view<TypeckCtx>, it: *mut HirItem, parent_impl: *co
                     }
                 }
             }
+            let mut coro_inner_ret_v = ret_ty.v;
+            if unsafe { (*it).is_gen } && coro_inner_ret_v != 0u32 {
+                let rptr = unsafe { type_get(view((*cx.thir).interner), TypeId { v: coro_inner_ret_v }) };
+                if (rptr as usize) != 0 && (unsafe { (*rptr).kind }) == TY_COROUTINE {
+                    coro_inner_ret_v = unsafe { (*rptr).ret_type.v };
+                }
+            }
             unsafe {
                 intern_coroutine_ty(
                     mut_view((*cx.thir).interner),
                     it,
-                    (TypeId { v: ret_ty.v }),
+                    (TypeId { v: coro_inner_ret_v }),
                     coro_gargs,
                     total_coro_g
                 )
@@ -4484,6 +4535,20 @@ fn check_item_body(cx: mut_view<TypeckCtx>, it: *mut HirItem, parent_impl: *cons
                 let _ = unsafe { type_error(mut_view(*cx), view((*it).span), AX_ASYNC_AWAIT_IN_DROP) };
             }
         }
+        if unsafe { (*it).is_gen } && !tc_is_default_inst(it as *const HirItem) && (cx.str_in as usize) != 0 {
+            let mut at_g: *mut HirAttr = unsafe { (*it).attrs };
+            while (at_g as usize) != 0 {
+                let an_v = unsafe { (*at_g).name.v };
+                if an_v != 0u32 {
+                    let asv = interner_get(unsafe { view(*cx.str_in) }, StrId { v: an_v });
+                    if tc_sv_is_3(view(asv), 103u8, 112u8, 117u8) {
+                        let _ = unsafe { type_error(mut_view(*cx), view((*it).span), AX_GEN_GPU_FORBIDDEN) };
+                        break;
+                    }
+                }
+                at_g = unsafe { (*at_g).next };
+            }
+        }
         let body_blk: *mut HirBlock = unsafe { (*it).body };
         // T161: the body of a default-method instance is the trait member's, checked once there.
         if (body_blk as usize) != 0 && !tc_is_default_inst(it as *const HirItem) {
@@ -4518,7 +4583,9 @@ fn check_item_body(cx: mut_view<TypeckCtx>, it: *mut HirItem, parent_impl: *cons
             } else {
                 unsafe { (*cx.thir).interner.t_unit.v }
             };
-            if ret_v != 0u32 {
+            if unsafe { (*it).is_gen } {
+                ret_v = unsafe { (*cx.thir).interner.t_unit.v };
+            } else if ret_v != 0u32 {
                 let rt_ptr = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: ret_v })) };
                 if (rt_ptr as usize) != 0 && (unsafe { (*rt_ptr).kind }) == TY_COROUTINE {
                     ret_v = unsafe { (*rt_ptr).ret_type.v };
@@ -5611,6 +5678,7 @@ pub fn typeck_pass1b_and_2(
 
     finalize_types(mut_view(*cx));
     check_recursive_async_fns(mut_view(*cx));
+    check_recursive_gen_fns(mut_view(*cx));
     verify_closures_and_spawns(mut_view(*cx));
     check_all_bounds(mut_view(*cx));
     check_atomic_struct_layouts(mut_view(*cx));

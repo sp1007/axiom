@@ -70,6 +70,7 @@ use compiler.hir.hir.HIR_EXPR_UNARY
 use compiler.hir.hir.HIR_EXPR_UNSAFE
 use compiler.hir.hir.HIR_EXPR_VIEW
 use compiler.hir.hir.HIR_EXPR_WHILE
+use compiler.hir.hir.HIR_EXPR_YIELD
 use compiler.hir.hir.HIR_ITEM_CONST
 use compiler.hir.hir.HIR_ITEM_ENUM
 use compiler.hir.hir.HIR_ITEM_FN
@@ -121,6 +122,7 @@ use compiler.types.types.TY_BUILTIN_PTR_COPY_NONOVERLAPPING
 use compiler.types.types.TY_BUILTIN_PTR_SUB
 use compiler.types.types.TY_BUILTIN_PTR_WRITE_BYTES
 use compiler.types.types.TY_CLOSURE
+use compiler.types.types.TY_COROUTINE
 use compiler.types.types.TY_ENUM
 use compiler.types.types.TY_FN
 use compiler.types.types.TY_MUT_VIEW
@@ -128,6 +130,19 @@ use compiler.types.types.TY_PARAM
 use compiler.types.types.TY_PTR
 use compiler.types.types.TY_SLICE
 use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_STR
+use compiler.types.types.thir_get_param_type
+use compiler.own.move.own_type_is_copy
+use compiler.diag.code.AX_GEN_SELF_BORROW_ACROSS_YIELD
+use compiler.diag.code.AX_GEN_VIEW_ACROSS_YIELD
+use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
+use compiler.diag.code.diag_code_default_message
+use compiler.lex.token.TOK_STR
+use compiler.lex.token.TOK_BYTE_STR
+use compiler.hir.hir.HIR_PAT_TUPLE
+use compiler.hir.hir.HIR_PAT_OR
+use compiler.hir.hir.HIR_PAT_PATH
+use compiler.hir.hir.HirPatField
 use compiler.types.types.TY_TUPLE
 use compiler.types.types.TY_VIEW
 use compiler.types.types.Thir
@@ -1310,6 +1325,24 @@ fn conc_type_satisfies_auto(c: view<UnsafeChecker>, ty: TypeId, is_share: bool, 
                     j = j + 1;
                 }
                 v = v + 1;
+            }
+            return true;
+        }
+    }
+    if tk == TY_COROUTINE {
+        let def_it = unsafe { (*t).def as *const HirItem };
+        if (def_it as usize) == 0 {
+            return false;
+        }
+        if unsafe { (*def_it).is_gen } {
+            let mut state_tys: [64]u32 = [0u32; 64];
+            let sc = gen_collect_live_state_types(c.hir, c.thir, c.interner, def_it, mut_view(state_tys));
+            let mut si: usize = 0;
+            while si < sc {
+                if !conc_type_satisfies_auto(c, (TypeId { v: state_tys[si] }), is_share, depth + 1) {
+                    return false;
+                }
+                si = si + 1;
             }
             return true;
         }
@@ -3513,7 +3546,7 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
             }
         }
         unsafe_check_expr(c, inner);
-    } else if ek == HIR_EXPR_CAST || ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT {
+    } else if ek == HIR_EXPR_CAST || ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_YIELD {
         let inner = unsafe { (*expr).inner as *const HirExpr };
         unsafe_check_expr(c, inner);
     } else if ek == HIR_EXPR_INDEX {
@@ -3686,4 +3719,1008 @@ pub fn unsafe_check(
         it = unsafe { (*it).next as *const HirItem };
     }
     ptr_u32map_free(mut_view(c.unsafe_fns));
+    gen_check_file(hir, thir, mut_view(*sink), interner);
+}
+
+// =============================================================================
+// T562 (SPEC-62 AXS-GEN-010..013, AXS-GEN-050): Generator Live-Across-Yield
+// Ownership, Capability, Provenance & Send/Share Analysis
+// =============================================================================
+
+const GEN_PROV_NONE: u8 = 0u8;
+const GEN_PROV_STATIC: u8 = 1u8;
+const GEN_PROV_INPUT_VIEW: u8 = 2u8;
+const GEN_PROV_EPHEMERAL: u8 = 3u8;
+const GEN_PROV_TLS: u8 = 4u8;
+const GEN_PROV_LOCAL: u8 = 5u8;
+
+const MAX_GEN_VARS: usize = 256;
+const MAX_GEN_YIELDS: usize = 128;
+const MAX_GEN_LOOPS: usize = 64;
+
+@derive(Copy)
+struct GenVar {
+    sym_v: u32,
+    ty_v: u32,
+    is_param: bool,
+    is_view_ty: bool,
+    is_copy: bool,
+    prov: u8,
+    decl_order: u32,
+    last_use_order: u32,
+    moved: bool,
+    moved_reported: bool,
+    moved_span: Span,
+    live_across_yield: bool,
+}
+
+@derive(Copy)
+struct GenYieldPoint {
+    yield_id: u32,
+    order: u32,
+    span: Span,
+}
+
+@derive(Copy)
+struct GenLoopRange {
+    start_order: u32,
+    end_order: u32,
+}
+
+struct GenChecker {
+    hir: *const HirFile,
+    thir: *const Thir,
+    sink: *mut DiagSink,
+    interner: *const StrInterner,
+    emit_diags: bool,
+    cur_order: u32,
+    vars: [256]GenVar,
+    var_count: usize,
+    yields: [128]GenYieldPoint,
+    yield_count: usize,
+    loops: [64]GenLoopRange,
+    loop_count: usize,
+    var_loop_use: [256]u32,
+    active_loops: [32]usize,
+    active_loop_depth: usize,
+}
+
+fn gen_copy_span(sp: view<Span>) -> Span {
+    Span {
+        file: FileId { v: sp.file.v },
+        start: sp.start,
+        end: sp.end,
+    }
+}
+
+fn gen_emit_diag(c: mut_view<GenChecker>, code_v: u32, sp: Span) {
+    if !c.emit_diags || (c.sink as usize) == 0 {
+        return;
+    }
+    let d = Diagnostic {
+        code: DiagCode { v: code_v },
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: 0 as *const u8, len: 0 },
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(unsafe { mut_view(*c.sink) }, view(d));
+}
+
+fn gen_type_contains_view_rec(thir: view<Thir>, ty_v: u32, depth: usize) -> bool {
+    if ty_v == 0u32 || depth > 12 {
+        return false;
+    }
+    let t = type_get(view(thir.interner), TypeId { v: ty_v });
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_STR || k == TY_SLICE {
+        return true;
+    }
+    if k == TY_ARRAY {
+        return gen_type_contains_view_rec(thir, unsafe { (*t).elem.v }, depth + 1);
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fc = unsafe { (*t).field_count };
+        let flds = unsafe { (*t).fields };
+        if (flds as usize) == 0 {
+            return false;
+        }
+        let ac = unsafe { (*t).arg_count };
+        let aptr = unsafe { (*t).args };
+        let mut i: usize = 0;
+        while i < fc {
+            let mut ft_v = unsafe { (*typeid_at(flds, i)).v };
+            if ac > 0 && (aptr as usize) != 0 && ft_v != 0u32 {
+                let ft_t = type_get(view(thir.interner), TypeId { v: ft_v });
+                if (ft_t as usize) != 0 && (unsafe { (*ft_t).kind }) == 32u8 {
+                    let pidx = (unsafe { (*ft_t).param_index }) as usize;
+                    if pidx < ac {
+                        ft_v = unsafe { (*typeid_at(aptr, pidx)).v };
+                    }
+                }
+            }
+            if gen_type_contains_view_rec(thir, ft_v, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if k == TY_ENUM {
+        let vc = unsafe { (*t).variant_count };
+        let vfc = unsafe { (*t).variant_field_counts };
+        let vf = unsafe { (*t).variant_fields };
+        if (vfc as usize) == 0 || (vf as usize) == 0 {
+            return false;
+        }
+        let mut vi: usize = 0;
+        while vi < vc {
+            let fc = unsafe { *usize_at(vfc, vi) };
+            let row = unsafe { *typeid_ptr_at(vf, vi) };
+            let mut j: usize = 0;
+            while j < fc && (row as usize) != 0 {
+                let ft_v = unsafe { (*typeid_at(row, j)).v };
+                if gen_type_contains_view_rec(thir, ft_v, depth + 1) {
+                    return true;
+                }
+                j = j + 1;
+            }
+            vi = vi + 1;
+        }
+        return false;
+    }
+    false
+}
+
+fn gen_prov_join(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+fn gen_find_var(c: view<GenChecker>, sym_v: u32) -> isize {
+    if sym_v == 0u32 {
+        return -1;
+    }
+    let mut i: usize = c.var_count;
+    while i > 0 {
+        i = i - 1;
+        if c.vars[i].sym_v == sym_v {
+            return i as isize;
+        }
+    }
+    -1
+}
+
+fn gen_find_static_item(c: view<GenChecker>, sym_v: u32) -> *const HirItem {
+    if (c.hir as usize) == 0 || sym_v == 0u32 {
+        return 0 as *const HirItem;
+    }
+    let mut it: *mut HirItem = unsafe { (*c.hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_STATIC && (unsafe { (*it).symbol.v }) == sym_v {
+            return it as *const HirItem;
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *const HirItem
+}
+
+fn gen_get_expr_ty(c: view<GenChecker>, expr: *mut HirExpr) -> TypeId {
+    if (expr as usize) == 0 || (c.thir as usize) == 0 {
+        return TypeId { v: 0u32 };
+    }
+    let tp = unsafe { thir_get_expr_type(view(*c.thir), expr as *const HirExpr) };
+    if (tp as usize) == 0 {
+        return TypeId { v: 0u32 };
+    }
+    TypeId { v: unsafe { (*tp).v } }
+}
+
+fn gen_get_sym_ty(c: view<GenChecker>, sym_v: u32) -> TypeId {
+    if sym_v == 0u32 || (c.thir as usize) == 0 {
+        return TypeId { v: 0u32 };
+    }
+    let tp = unsafe { thir_get_sym_type(view(*c.thir), SymbolId { v: sym_v }) };
+    if (tp as usize) == 0 {
+        return TypeId { v: 0u32 };
+    }
+    TypeId { v: unsafe { (*tp).v } }
+}
+
+fn gen_get_param_ty(c: view<GenChecker>, p: *mut HirParam) -> TypeId {
+    if (p as usize) == 0 || (c.thir as usize) == 0 {
+        return TypeId { v: 0u32 };
+    }
+    let tp = unsafe { thir_get_param_type(view(*c.thir), p as *const HirParam) };
+    if (tp as usize) == 0 {
+        return TypeId { v: 0u32 };
+    }
+    TypeId { v: unsafe { (*tp).v } }
+}
+
+fn gen_register_var(c: mut_view<GenChecker>, sym_v: u32, ty_v: u32, is_param: bool, prov: u8) {
+    if sym_v == 0u32 || c.var_count >= MAX_GEN_VARS {
+        return;
+    }
+    let is_v = if (c.thir as usize) != 0 {
+        gen_type_contains_view_rec(unsafe { view(*c.thir) }, ty_v, 0)
+    } else {
+        false
+    };
+    let is_cp = if (c.thir as usize) != 0 && (c.interner as usize) != 0 && ty_v != 0u32 {
+        own_type_is_copy(TypeId { v: ty_v }, unsafe { view(*c.thir) }, unsafe { view(*c.interner) })
+    } else {
+        true
+    };
+    let idx = c.var_count;
+    c.vars[idx] = GenVar {
+        sym_v: sym_v,
+        ty_v: ty_v,
+        is_param: is_param,
+        is_view_ty: is_v,
+        is_copy: is_cp,
+        prov: if is_v { prov } else { GEN_PROV_NONE },
+        decl_order: c.cur_order,
+        last_use_order: c.cur_order,
+        moved: false,
+        moved_reported: false,
+        moved_span: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        live_across_yield: false,
+    };
+    c.var_loop_use[idx] = 0u32;
+    c.var_count = idx + 1;
+}
+
+fn gen_record_use(c: mut_view<GenChecker>, sym_v: u32, sp: Span, check_move: bool) {
+    let idx_i = gen_find_var(view(*c), sym_v);
+    if idx_i < 0 {
+        return;
+    }
+    let idx = idx_i as usize;
+    if check_move && c.vars[idx].moved && !c.vars[idx].is_copy {
+        gen_emit_diag(mut_view(*c), AX_MOVE_USE_AFTER_MOVE, sp);
+        c.vars[idx].moved_reported = true;
+    }
+    if c.cur_order > c.vars[idx].last_use_order {
+        c.vars[idx].last_use_order = c.cur_order;
+    }
+}
+
+fn gen_place_borrow_prov(c: view<GenChecker>, expr: *mut HirExpr) -> u8 {
+    if (expr as usize) == 0 {
+        return GEN_PROV_EPHEMERAL;
+    }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_PATH {
+        let sym_v = unsafe { (*expr).path.symbol.v };
+        let vidx = gen_find_var(c, sym_v);
+        if vidx >= 0 {
+            let v = c.vars[vidx as usize];
+            if v.is_view_ty {
+                return v.prov;
+            }
+            return GEN_PROV_LOCAL;
+        }
+        let st = gen_find_static_item(c, sym_v);
+        if (st as usize) != 0 {
+            if unsafe { (*st).is_tls } {
+                return GEN_PROV_TLS;
+            }
+            return GEN_PROV_STATIC;
+        }
+        return GEN_PROV_EPHEMERAL;
+    }
+    if ek == HIR_EXPR_UNARY && (unsafe { (*expr).op }) == UNOP_DEREF {
+        return gen_expr_prov(c, unsafe { (*expr).inner });
+    }
+    if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX || ek == HIR_EXPR_INDEX {
+        return gen_place_borrow_prov(c, unsafe { (*expr).base });
+    }
+    GEN_PROV_EPHEMERAL
+}
+
+fn gen_expr_prov(c: view<GenChecker>, expr: *mut HirExpr) -> u8 {
+    if (expr as usize) == 0 {
+        return GEN_PROV_NONE;
+    }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_VIEW {
+        return gen_place_borrow_prov(c, unsafe { (*expr).inner });
+    }
+    if ek == HIR_EXPR_PATH {
+        let sym_v = unsafe { (*expr).path.symbol.v };
+        let vidx = gen_find_var(c, sym_v);
+        if vidx >= 0 {
+            let v = c.vars[vidx as usize];
+            if v.is_view_ty {
+                return v.prov;
+            }
+            return GEN_PROV_NONE;
+        }
+        let st = gen_find_static_item(c, sym_v);
+        if (st as usize) != 0 {
+            if unsafe { (*st).is_tls } {
+                return GEN_PROV_TLS;
+            }
+            return GEN_PROV_STATIC;
+        }
+        return GEN_PROV_EPHEMERAL;
+    }
+    if ek == HIR_EXPR_LITERAL {
+        let lk = unsafe { (*expr).literal.kind };
+        if lk == TOK_STR || lk == TOK_BYTE_STR {
+            return GEN_PROV_STATIC;
+        }
+        return GEN_PROV_NONE;
+    }
+    if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+        let bp = gen_expr_prov(c, unsafe { (*expr).base });
+        if bp != GEN_PROV_NONE {
+            return bp;
+        }
+        return gen_place_borrow_prov(c, unsafe { (*expr).base });
+    }
+    if ek == HIR_EXPR_INDEX {
+        let ety = gen_get_expr_ty(c, expr);
+        if (c.thir as usize) != 0 && gen_type_contains_view_rec(unsafe { view(*c.thir) }, ety.v, 0) {
+            return gen_place_borrow_prov(c, unsafe { (*expr).base });
+        }
+        return GEN_PROV_NONE;
+    }
+    if ek == HIR_EXPR_STRUCT {
+        let mut p = GEN_PROV_NONE;
+        let mut f: *mut HirFieldInit = unsafe { (*expr).fields };
+        while (f as usize) != 0 {
+            let fp = gen_expr_prov(c, unsafe { (*f).expr });
+            p = gen_prov_join(p, fp);
+            f = unsafe { (*f).next };
+        }
+        return p;
+    }
+    if ek == HIR_EXPR_TUPLE || ek == HIR_EXPR_ARRAY {
+        let mut p = GEN_PROV_NONE;
+        let mut el: *mut HirExpr = unsafe { (*expr).elems };
+        while (el as usize) != 0 {
+            let ep = gen_expr_prov(c, el);
+            p = gen_prov_join(p, ep);
+            el = unsafe { (*el).next };
+        }
+        return p;
+    }
+    if ek == HIR_EXPR_IF {
+        let pb = gen_block_prov(c, unsafe { (*expr).block });
+        let pe = gen_expr_prov(c, unsafe { (*expr).else_branch });
+        return gen_prov_join(pb, pe);
+    }
+    if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME {
+        return gen_block_prov(c, unsafe { (*expr).block });
+    }
+    if ek == HIR_EXPR_MATCH {
+        let mut p = GEN_PROV_NONE;
+        let mut arm: *mut HirMatchArm = unsafe { (*expr).arms };
+        while (arm as usize) != 0 {
+            let ap = gen_expr_prov(c, unsafe { (*arm).body });
+            p = gen_prov_join(p, ap);
+            arm = unsafe { (*arm).next };
+        }
+        return p;
+    }
+    if ek == HIR_EXPR_CALL || ek == HIR_EXPR_METHOD_CALL {
+        let ety = gen_get_expr_ty(c, expr);
+        if (c.thir as usize) == 0 || !gen_type_contains_view_rec(unsafe { view(*c.thir) }, ety.v, 0) {
+            return GEN_PROV_NONE;
+        }
+        let mut p = GEN_PROV_NONE;
+        let mut has_arg = false;
+        if ek == HIR_EXPR_METHOD_CALL {
+            let rec: *mut HirExpr = unsafe { (*expr).receiver };
+            if (rec as usize) != 0 {
+                has_arg = true;
+                let rp = gen_expr_prov(c, rec);
+                if rp != GEN_PROV_NONE {
+                    p = gen_prov_join(p, rp);
+                } else {
+                    let bp = gen_place_borrow_prov(c, rec);
+                    p = gen_prov_join(p, bp);
+                }
+            }
+        }
+        let mut arg: *mut HirExpr = unsafe { (*expr).args };
+        while (arg as usize) != 0 {
+            has_arg = true;
+            let ap = gen_expr_prov(c, arg);
+            if ap != GEN_PROV_NONE {
+                p = gen_prov_join(p, ap);
+            }
+            arg = unsafe { (*arg).next };
+        }
+        if !has_arg || p == GEN_PROV_NONE {
+            return GEN_PROV_EPHEMERAL;
+        }
+        return p;
+    }
+    if ek == HIR_EXPR_CAST || ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT {
+        return gen_expr_prov(c, unsafe { (*expr).inner });
+    }
+    GEN_PROV_EPHEMERAL
+}
+
+fn gen_block_prov(c: view<GenChecker>, blk: *mut HirBlock) -> u8 {
+    if (blk as usize) == 0 {
+        return GEN_PROV_NONE;
+    }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    let mut last_expr: *mut HirExpr = 0 as *mut HirExpr;
+    while (s as usize) != 0 {
+        if (unsafe { (*s).kind }) == HIR_STMT_EXPR && !(unsafe { (*s).has_semi }) {
+            last_expr = unsafe { (*s).expr };
+        } else {
+            last_expr = 0 as *mut HirExpr;
+        }
+        s = unsafe { (*s).next };
+    }
+    if (last_expr as usize) != 0 {
+        return gen_expr_prov(c, last_expr);
+    }
+    GEN_PROV_NONE
+}
+
+fn gen_register_pat(c: mut_view<GenChecker>, pat: *mut HirPat, prov: u8) {
+    if (pat as usize) == 0 {
+        return;
+    }
+    let pk = unsafe { (*pat).kind };
+    if pk == HIR_PAT_BINDING {
+        let sym_v = unsafe { (*pat).symbol.v };
+        let ty = gen_get_sym_ty(view(*c), sym_v);
+        gen_register_var(mut_view(*c), sym_v, ty.v, false, prov);
+    } else if pk == HIR_PAT_TUPLE || pk == HIR_PAT_OR || pk == HIR_PAT_PATH {
+        let mut sub: *mut HirPat = unsafe { (*pat).elems };
+        while (sub as usize) != 0 {
+            gen_register_pat(mut_view(*c), sub, prov);
+            sub = unsafe { (*sub).next };
+        }
+    } else if pk == HIR_PAT_STRUCT {
+        let mut f: *mut HirPatField = unsafe { (*pat).fields };
+        while (f as usize) != 0 {
+            gen_register_pat(mut_view(*c), unsafe { (*f).pat }, prov);
+            f = unsafe { (*f).next };
+        }
+    }
+}
+
+fn gen_walk_expr(c: mut_view<GenChecker>, expr: *mut HirExpr) {
+    if (expr as usize) == 0 {
+        return;
+    }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_CLOSURE {
+        return;
+    }
+    if ek == HIR_EXPR_PATH {
+        let sym_v = unsafe { (*expr).path.symbol.v };
+        let sp = gen_copy_span(unsafe { view((*expr).span) });
+        gen_record_use(mut_view(*c), sym_v, sp, true);
+        return;
+    }
+    if ek == HIR_EXPR_YIELD {
+        let inner: *mut HirExpr = unsafe { (*expr).inner };
+        if (inner as usize) != 0 {
+            gen_walk_expr(mut_view(*c), inner);
+            if (c.thir as usize) != 0 {
+                let it = gen_get_expr_ty(view(*c), inner);
+                if gen_type_contains_view_rec(unsafe { view(*c.thir) }, it.v, 0) {
+                    let p = gen_expr_prov(view(*c), inner);
+                    if p != GEN_PROV_INPUT_VIEW && p != GEN_PROV_STATIC {
+                        let ysp = gen_copy_span(unsafe { view((*expr).span) });
+                        gen_emit_diag(mut_view(*c), AX_GEN_VIEW_ACROSS_YIELD, ysp);
+                    }
+                }
+            }
+            if (unsafe { (*inner).kind }) == HIR_EXPR_PATH {
+                let sym_v = unsafe { (*inner).path.symbol.v };
+                let vidx = gen_find_var(view(*c), sym_v);
+                if vidx >= 0 && !c.vars[vidx as usize].is_copy {
+                    let ui = vidx as usize;
+                    c.vars[ui].moved = true;
+                    c.vars[ui].moved_span = gen_copy_span(unsafe { view((*inner).span) });
+                }
+            }
+        }
+        c.cur_order = c.cur_order + 1u32;
+        let yc = c.yield_count;
+        if yc < MAX_GEN_YIELDS {
+            let yi = c.yield_count;
+            c.yields[yi] = GenYieldPoint {
+                yield_id: unsafe { (*expr).yield_id },
+                order: c.cur_order,
+                span: gen_copy_span(unsafe { view((*expr).span) }),
+            };
+            c.yield_count = yi + 1;
+        }
+        c.cur_order = c.cur_order + 1u32;
+        return;
+    }
+    if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME {
+        gen_walk_block(mut_view(*c), unsafe { (*expr).block });
+        return;
+    }
+    if ek == HIR_EXPR_LOOP || ek == HIR_EXPR_WHILE || ek == HIR_EXPR_FOR {
+        c.cur_order = c.cur_order + 1u32;
+        let l_start = c.cur_order;
+        let pre_vc = c.var_count;
+        let mut pre_moved: [256]bool = [false; 256];
+        let mut pi: usize = 0;
+        while pi < pre_vc {
+            pre_moved[pi] = c.vars[pi].moved;
+            pi = pi + 1;
+        }
+        if ek == HIR_EXPR_WHILE {
+            gen_walk_expr(mut_view(*c), unsafe { (*expr).cond });
+            let lpat: *mut HirPat = unsafe { (*expr).let_pat };
+            if (lpat as usize) != 0 {
+                let cp = gen_expr_prov(view(*c), unsafe { (*expr).cond });
+                gen_register_pat(mut_view(*c), lpat, cp);
+            }
+        } else if ek == HIR_EXPR_FOR {
+            gen_walk_expr(mut_view(*c), unsafe { (*expr).iter });
+            let ip = gen_expr_prov(view(*c), unsafe { (*expr).iter });
+            gen_register_pat(mut_view(*c), unsafe { (*expr).pat }, ip);
+        }
+        gen_walk_block(mut_view(*c), unsafe { (*expr).block });
+        c.cur_order = c.cur_order + 1u32;
+        let l_end = c.cur_order;
+        // F3 (nested loop back-edge liveness): any variable declared before this loop
+        // and used anywhere inside this loop (including inside nested loops) stays live
+        // through the loop back-edge up to `l_end`.
+        let cur_vc = c.var_count;
+        let mut vi: usize = 0;
+        while vi < cur_vc {
+            let vd = c.vars[vi].decl_order;
+            let vu = c.vars[vi].last_use_order;
+            if vd < l_start && vu >= l_start && vu < l_end {
+                c.vars[vi].last_use_order = l_end;
+            }
+            vi = vi + 1;
+        }
+        // F4 (moving outer non-Copy local via yield inside a loop): if an outer non-Copy
+        // variable was moved inside the loop and not reinitialized before the back-edge,
+        // the next iteration uses a moved value.
+        vi = 0;
+        while vi < pre_vc {
+            let vd = c.vars[vi].decl_order;
+            if vd < l_start && !pre_moved[vi] && c.vars[vi].moved && !c.vars[vi].is_copy && !c.vars[vi].moved_reported {
+                let msp = gen_copy_span(view(c.vars[vi].moved_span));
+                gen_emit_diag(mut_view(*c), AX_MOVE_USE_AFTER_MOVE, msp);
+                c.vars[vi].moved_reported = true;
+            }
+            vi = vi + 1;
+        }
+        return;
+    }
+    if ek == HIR_EXPR_IF {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).cond });
+        let lpat: *mut HirPat = unsafe { (*expr).let_pat };
+        if (lpat as usize) != 0 {
+            let cp = gen_expr_prov(view(*c), unsafe { (*expr).cond });
+            gen_register_pat(mut_view(*c), lpat, cp);
+        }
+        let mut saved_moved: [256]bool = [false; 256];
+        let vc = c.var_count;
+        let mut i: usize = 0;
+        while i < vc {
+            saved_moved[i] = c.vars[i].moved;
+            i = i + 1;
+        }
+        gen_walk_block(mut_view(*c), unsafe { (*expr).block });
+        let eb: *mut HirExpr = unsafe { (*expr).else_branch };
+        if (eb as usize) != 0 {
+            let mut then_moved: [256]bool = [false; 256];
+            i = 0;
+            while i < vc {
+                then_moved[i] = c.vars[i].moved;
+                c.vars[i].moved = saved_moved[i];
+                i = i + 1;
+            }
+            gen_walk_expr(mut_view(*c), eb);
+            i = 0;
+            while i < vc {
+                c.vars[i].moved = then_moved[i] || c.vars[i].moved;
+                i = i + 1;
+            }
+        }
+        return;
+    }
+    if ek == HIR_EXPR_MATCH {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).cond });
+        let cp = gen_expr_prov(view(*c), unsafe { (*expr).cond });
+        let mut saved_moved: [256]bool = [false; 256];
+        let mut any_moved: [256]bool = [false; 256];
+        let vc = c.var_count;
+        let mut i: usize = 0;
+        while i < vc {
+            saved_moved[i] = c.vars[i].moved;
+            any_moved[i] = saved_moved[i];
+            i = i + 1;
+        }
+        let mut arm: *mut HirMatchArm = unsafe { (*expr).arms };
+        while (arm as usize) != 0 {
+            i = 0;
+            while i < vc {
+                c.vars[i].moved = saved_moved[i];
+                i = i + 1;
+            }
+            gen_register_pat(mut_view(*c), unsafe { (*arm).pat }, cp);
+            gen_walk_expr(mut_view(*c), unsafe { (*arm).guard });
+            gen_walk_expr(mut_view(*c), unsafe { (*arm).body });
+            i = 0;
+            while i < vc {
+                if c.vars[i].moved {
+                    any_moved[i] = true;
+                }
+                i = i + 1;
+            }
+            arm = unsafe { (*arm).next };
+        }
+        i = 0;
+        while i < vc {
+            c.vars[i].moved = any_moved[i];
+            i = i + 1;
+        }
+        return;
+    }
+    if ek == HIR_EXPR_BINARY {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).left });
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).right });
+        return;
+    }
+    if ek == HIR_EXPR_UNARY || ek == HIR_EXPR_VIEW || ek == HIR_EXPR_CAST ||
+       ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_JUMP {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).inner });
+        return;
+    }
+    if ek == HIR_EXPR_CALL {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).callee });
+        let mut arg: *mut HirExpr = unsafe { (*expr).args };
+        while (arg as usize) != 0 {
+            gen_walk_expr(mut_view(*c), arg);
+            arg = unsafe { (*arg).next };
+        }
+        return;
+    }
+    if ek == HIR_EXPR_METHOD_CALL {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).receiver });
+        let mut arg: *mut HirExpr = unsafe { (*expr).args };
+        while (arg as usize) != 0 {
+            gen_walk_expr(mut_view(*c), arg);
+            arg = unsafe { (*arg).next };
+        }
+        return;
+    }
+    if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).base });
+        return;
+    }
+    if ek == HIR_EXPR_INDEX {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).base });
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).index_arg });
+        return;
+    }
+    if ek == HIR_EXPR_TUPLE || ek == HIR_EXPR_ARRAY {
+        let mut el: *mut HirExpr = unsafe { (*expr).elems };
+        while (el as usize) != 0 {
+            gen_walk_expr(mut_view(*c), el);
+            el = unsafe { (*el).next };
+        }
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).count_expr });
+        return;
+    }
+    if ek == HIR_EXPR_STRUCT {
+        let mut f: *mut HirFieldInit = unsafe { (*expr).fields };
+        while (f as usize) != 0 {
+            gen_walk_expr(mut_view(*c), unsafe { (*f).expr });
+            f = unsafe { (*f).next };
+        }
+        return;
+    }
+    if ek == HIR_EXPR_RANGE {
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).start_expr });
+        gen_walk_expr(mut_view(*c), unsafe { (*expr).end_expr });
+    }
+}
+
+fn gen_walk_block(c: mut_view<GenChecker>, blk: *mut HirBlock) {
+    if (blk as usize) == 0 {
+        return;
+    }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        let sk = unsafe { (*s).kind };
+        c.cur_order = c.cur_order + 1u32;
+        if sk == HIR_STMT_LET {
+            let init_e: *mut HirExpr = unsafe { (*s).expr };
+            let mut init_prov = GEN_PROV_NONE;
+            if (init_e as usize) != 0 {
+                gen_walk_expr(mut_view(*c), init_e);
+                init_prov = gen_expr_prov(view(*c), init_e);
+            }
+            let else_b: *mut HirBlock = unsafe { (*s).else_block };
+            if (else_b as usize) != 0 {
+                gen_walk_block(mut_view(*c), else_b);
+            }
+            gen_register_pat(mut_view(*c), unsafe { (*s).pat }, init_prov);
+        } else if sk == HIR_STMT_ASSIGN {
+            let lhs: *mut HirExpr = unsafe { (*s).left };
+            let rhs: *mut HirExpr = unsafe { (*s).right };
+            gen_walk_expr(mut_view(*c), rhs);
+            let rp = gen_expr_prov(view(*c), rhs);
+            if (lhs as usize) != 0 && (unsafe { (*lhs).kind }) == HIR_EXPR_PATH {
+                let sym_v = unsafe { (*lhs).path.symbol.v };
+                let vidx = gen_find_var(view(*c), sym_v);
+                if vidx >= 0 {
+                    let ui = vidx as usize;
+                    c.vars[ui].moved = false;
+                    c.vars[ui].moved_reported = false;
+                    if c.vars[ui].is_view_ty {
+                        c.vars[ui].prov = rp;
+                    }
+                    let lsp = gen_copy_span(unsafe { view((*lhs).span) });
+                    gen_record_use(mut_view(*c), sym_v, lsp, false);
+                }
+            } else {
+                gen_walk_expr(mut_view(*c), lhs);
+            }
+        } else if sk == HIR_STMT_EXPR {
+            gen_walk_expr(mut_view(*c), unsafe { (*s).expr });
+        }
+        s = unsafe { (*s).next };
+    }
+}
+
+fn gen_analyze_fn(c: mut_view<GenChecker>, fn_it: *const HirItem) {
+    if (fn_it as usize) == 0 || !(unsafe { (*fn_it).is_gen }) {
+        return;
+    }
+    let body: *mut HirBlock = unsafe { (*fn_it).body };
+    if (body as usize) == 0 {
+        return;
+    }
+    c.cur_order = 0u32;
+    c.var_count = 0;
+    c.yield_count = 0;
+    c.loop_count = 0;
+    c.active_loop_depth = 0;
+
+    let mut p: *mut HirParam = unsafe { (*fn_it).params };
+    while (p as usize) != 0 {
+        let psym = unsafe { (*p).symbol.v };
+        let pt1 = gen_get_param_ty(view(*c), p);
+        let pty = if pt1.v != 0u32 { pt1 } else { gen_get_sym_ty(view(*c), psym) };
+        gen_register_var(mut_view(*c), psym, pty.v, true, GEN_PROV_INPUT_VIEW);
+        p = unsafe { (*p).next };
+    }
+
+    gen_walk_block(mut_view(*c), body);
+
+    let mut vi: usize = 0;
+    while vi < c.var_count {
+        let lu = c.var_loop_use[vi];
+        if lu > 0u32 {
+            let lidx = (lu - 1u32) as usize;
+            if lidx < c.loop_count && c.loops[lidx].end_order > c.vars[vi].last_use_order {
+                c.vars[vi].last_use_order = c.loops[lidx].end_order;
+            }
+        }
+        vi = vi + 1;
+    }
+
+    let mut yi: usize = 0;
+    while yi < c.yield_count {
+        let y_ord = c.yields[yi].order;
+        let y_sp = gen_copy_span(view(c.yields[yi].span));
+        let mut reported_self = false;
+        let mut reported_view = false;
+        vi = 0;
+        while vi < c.var_count {
+            let d_ord = c.vars[vi].decl_order;
+            let u_ord = c.vars[vi].last_use_order;
+            let is_live = d_ord < y_ord && u_ord > y_ord;
+            if is_live {
+                c.vars[vi].live_across_yield = true;
+                if c.vars[vi].is_view_ty {
+                    let pv = c.vars[vi].prov;
+                    if pv == GEN_PROV_LOCAL {
+                        if !reported_self {
+                            gen_emit_diag(mut_view(*c), AX_GEN_SELF_BORROW_ACROSS_YIELD, gen_copy_span(view(y_sp)));
+                            reported_self = true;
+                        }
+                    } else if pv == GEN_PROV_TLS || pv == GEN_PROV_EPHEMERAL {
+                        if !reported_view {
+                            gen_emit_diag(mut_view(*c), AX_GEN_VIEW_ACROSS_YIELD, gen_copy_span(view(y_sp)));
+                            reported_view = true;
+                        }
+                    }
+                }
+            }
+            vi = vi + 1;
+        }
+        yi = yi + 1;
+    }
+}
+
+fn gen_checker_init(
+    hir: *const HirFile,
+    thir: *const Thir,
+    sink_ptr: *mut DiagSink,
+    interner: *const StrInterner,
+    emit_diags: bool
+) -> GenChecker {
+    let z_span = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+    let z_var = GenVar {
+        sym_v: 0u32,
+        ty_v: 0u32,
+        is_param: false,
+        is_view_ty: false,
+        is_copy: true,
+        prov: GEN_PROV_NONE,
+        decl_order: 0u32,
+        last_use_order: 0u32,
+        moved: false,
+        moved_reported: false,
+        moved_span: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        live_across_yield: false,
+    };
+    let z_yp = GenYieldPoint { yield_id: 0u32, order: 0u32, span: z_span };
+    let z_lr = GenLoopRange { start_order: 0u32, end_order: 0u32 };
+    GenChecker {
+        hir: hir,
+        thir: thir,
+        sink: sink_ptr,
+        interner: interner,
+        emit_diags: emit_diags,
+        cur_order: 0u32,
+        vars: [z_var; 256],
+        var_count: 0,
+        yields: [z_yp; 128],
+        yield_count: 0,
+        loops: [z_lr; 64],
+        loop_count: 0,
+        var_loop_use: [0u32; 256],
+        active_loops: [0usize; 32],
+        active_loop_depth: 0,
+    }
+}
+
+fn gen_ty_is_generator(thir: view<Thir>, ty_v: u32) -> bool {
+    if ty_v == 0u32 {
+        return false;
+    }
+    let t = type_get(view(thir.interner), TypeId { v: ty_v });
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_COROUTINE {
+        return false;
+    }
+    let def_it = unsafe { (*t).def };
+    (def_it as usize) == 0 || (unsafe { (*def_it).is_gen })
+}
+
+fn gen_walk_non_gen_fn_moves(c: mut_view<GenChecker>, blk: *mut HirBlock) {
+    if (blk as usize) == 0 {
+        return;
+    }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        let sk = unsafe { (*s).kind };
+        if sk == HIR_STMT_LET {
+            let init_e: *mut HirExpr = unsafe { (*s).expr };
+            if (init_e as usize) != 0 && (unsafe { (*init_e).kind }) == HIR_EXPR_PATH {
+                let sym_v = unsafe { (*init_e).path.symbol.v };
+                let vidx = gen_find_var(view(*c), sym_v);
+                if vidx >= 0 {
+                    let ui = vidx as usize;
+                    if c.vars[ui].moved && !c.vars[ui].is_copy {
+                        let sp = gen_copy_span(unsafe { view((*init_e).span) });
+                        gen_emit_diag(mut_view(*c), AX_MOVE_USE_AFTER_MOVE, sp);
+                    } else if !c.vars[ui].is_copy {
+                        c.vars[ui].moved = true;
+                    }
+                }
+            }
+            let pat: *mut HirPat = unsafe { (*s).pat };
+            if (pat as usize) != 0 && (unsafe { (*pat).kind }) == HIR_PAT_BINDING {
+                let bsym = unsafe { (*pat).symbol.v };
+                let bty = gen_get_sym_ty(view(*c), bsym);
+                if (c.thir as usize) != 0 && gen_ty_is_generator(unsafe { view(*c.thir) }, bty.v) {
+                    gen_register_var(mut_view(*c), bsym, bty.v, false, GEN_PROV_NONE);
+                }
+            }
+        }
+        s = unsafe { (*s).next };
+    }
+}
+
+pub fn gen_check_file(
+    hir: view<HirFile>,
+    thir: view<Thir>,
+    sink: mut_view<DiagSink>,
+    interner: view<StrInterner>
+) {
+    let errors_before = sink.errors;
+    let mut c = gen_checker_init(
+        unsafe { address_of(*hir) },
+        unsafe { address_of(*thir) },
+        unsafe { address_of_mut(*sink) },
+        unsafe { address_of(*interner) },
+        true
+    );
+    let mut it: *mut HirItem = hir.items;
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN {
+            if unsafe { (*it).is_gen } {
+                gen_analyze_fn(mut_view(c), it);
+            }
+        } else if ik == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).is_gen }) {
+                    gen_analyze_fn(mut_view(c), m);
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    // If generator checks emitted errors, `pipeline_stage_own` will return before `own_check_init_only`,
+    // so also check generator-value double-moves in non-`gen` functions in the same file.
+    if sink.errors > errors_before {
+        it = hir.items;
+        while (it as usize) != 0 {
+            if (unsafe { (*it).kind }) == HIR_ITEM_FN && !(unsafe { (*it).is_gen }) {
+                let bdy: *mut HirBlock = unsafe { (*it).body };
+                if (bdy as usize) != 0 {
+                    c.var_count = 0;
+                    gen_walk_non_gen_fn_moves(mut_view(c), bdy);
+                }
+            }
+            it = unsafe { (*it).next };
+        }
+    }
+}
+
+pub fn gen_collect_live_state_types(
+    hir: *const HirFile,
+    thir: *const Thir,
+    interner: *const StrInterner,
+    fn_it: *const HirItem,
+    out_types: mut_view<[64]u32>
+) -> usize {
+    if (hir as usize) == 0 || (thir as usize) == 0 || (interner as usize) == 0 || (fn_it as usize) == 0 {
+        return 0;
+    }
+    if !(unsafe { (*fn_it).is_gen }) {
+        return 0;
+    }
+    let mut c = gen_checker_init(hir, thir, 0 as *mut DiagSink, interner, false);
+    gen_analyze_fn(mut_view(c), fn_it);
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < c.var_count && (n < 64) {
+        if (c.vars[i].is_param || c.vars[i].live_across_yield) && c.vars[i].ty_v != 0u32 {
+            (*out_types)[n] = c.vars[i].ty_v;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
 }
