@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T517, T518, T519, T535]
 priority: 169
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p13/e13_4_security_profiles]
 spec: [spec/SPEC-53-safety-profiles-capability-security.md, tasks/0342, tasks/0449, tasks/0467, tasks/0703]
 covers: [REQ-CAP-137, REQ-CAP-123, REQ-CAP-131, REQ-CAP-010]
+started: 2026-12-14 20:39:20
+finished: 2026-12-14 21:23:55
 ---
 # T520 — E13.4 — Safety profiles, capability security & constant-time conformance suite
 
@@ -37,3 +39,5 @@ Certify E13.4 exit criteria with a conformance suite covering `@forbid_unsafe`, 
 
 ## Log
 - 2026-11-03 02:03:00 created by T213 (P13 phase planning)
+- 2026-12-14 20:39:20 started (attempt 1) T520-impl
+- 2026-12-14 21:23:55 accepted by QA -> done

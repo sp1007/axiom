@@ -1,0 +1,218 @@
+// test: run
+// modes: interp native
+// stdout: pin1=1 evict_blocked1=1 val=1337 pin2=2 evict_blocked2=1 after_drop1=1 evict_ok=1 reused=4242\n
+// T520 (SPEC-53 AXS-SEC-013, REQ-CAP-137, REQ-CAP-010):
+// Database page BufferPool + RAII PagePin<T> conformance test:
+// - Acquiring a page returns an RAII PagePin guard that increments the page's pin count.
+// - Page views (`page_view` / `page_mut_view`) read/write page payload while pinned.
+// - `BufferPool.evict(page_id)` rejects eviction while any `PagePin` is live.
+// - Multiple concurrent pins keep the page un-evictable until every `PagePin` drops.
+// - Dropping `PagePin` deterministically unpins the page so eviction and slot reuse succeed.
+module buffer_pool_page_pin_run
+
+use std.core.mem.address_of_mut
+use std.core.result.Result
+
+@derive(Copy)
+pub enum EvictError {
+    InvalidPage,
+    PagePinned,
+    NotLoaded,
+}
+
+@derive(Copy)
+pub struct PageData {
+    pub page_id: u32,
+    pub value: u64,
+}
+
+@derive(Copy)
+pub struct PageSlot {
+    pub loaded: bool,
+    pub pin_count: u32,
+    pub data: PageData,
+}
+
+pub struct BufferPool {
+    pub slots: [4]PageSlot,
+    pub evictions: u32,
+}
+
+pub struct PagePin {
+    pool: *mut BufferPool,
+    slot_idx: usize,
+}
+
+fn page_pin_drop_impl(pin: mut_view<PagePin>) {
+    if (pin.pool as usize) != 0usize {
+        unsafe {
+            let p = pin.pool;
+            if (*p).slots[pin.slot_idx].pin_count > 0u32 {
+                (*p).slots[pin.slot_idx].pin_count = (*p).slots[pin.slot_idx].pin_count - 1u32;
+            }
+        }
+        pin.pool = 0 as *mut BufferPool;
+    }
+}
+
+fn page_pin_view_impl(pin: view<PagePin>) -> view<PageData> {
+    unsafe {
+        let p = pin.pool;
+        view((*p).slots[pin.slot_idx].data)
+    }
+}
+
+fn page_pin_mut_view_impl(pin: mut_view<PagePin>) -> mut_view<PageData> {
+    unsafe {
+        let p = pin.pool;
+        mut_view((*p).slots[pin.slot_idx].data)
+    }
+}
+
+fn page_pin_new_impl(pool: *mut BufferPool, slot_idx: usize) -> PagePin {
+    PagePin { pool: pool, slot_idx: slot_idx }
+}
+
+impl Drop for PagePin {
+    fn drop(self: mut_view<PagePin>) {
+        page_pin_drop_impl(self);
+    }
+}
+
+impl PagePin {
+    pub fn page_view(self: view<PagePin>) -> view<PageData> {
+        page_pin_view_impl(self)
+    }
+
+    pub fn page_mut_view(self: mut_view<PagePin>) -> mut_view<PageData> {
+        page_pin_mut_view_impl(self)
+    }
+}
+
+impl BufferPool {
+    pub fn new() -> BufferPool {
+        let empty = PageSlot {
+            loaded: false,
+            pin_count: 0u32,
+            data: PageData { page_id: 0u32, value: 0u64 },
+        };
+        BufferPool {
+            slots: [empty, empty, empty, empty],
+            evictions: 0u32,
+        }
+    }
+
+    pub fn load_page(self: mut_view<BufferPool>, slot_idx: usize, page_id: u32, initial: u64) -> Result<(), EvictError> {
+        if slot_idx >= 4usize {
+            return Result.Err(EvictError.InvalidPage);
+        }
+        if self.slots[slot_idx].loaded && self.slots[slot_idx].pin_count > 0u32 {
+            return Result.Err(EvictError.PagePinned);
+        }
+        self.slots[slot_idx].loaded = true;
+        self.slots[slot_idx].pin_count = 0u32;
+        self.slots[slot_idx].data = PageData { page_id: page_id, value: initial };
+        Result.Ok(())
+    }
+
+    pub fn pin_page(self: mut_view<BufferPool>, slot_idx: usize) -> Result<PagePin, EvictError> {
+        if slot_idx >= 4usize {
+            return Result.Err(EvictError.InvalidPage);
+        }
+        if !self.slots[slot_idx].loaded {
+            return Result.Err(EvictError.NotLoaded);
+        }
+        self.slots[slot_idx].pin_count = self.slots[slot_idx].pin_count + 1u32;
+        let pool_ptr = unsafe { address_of_mut(*self) };
+        Result.Ok(page_pin_new_impl(pool_ptr, slot_idx))
+    }
+
+    pub fn evict(self: mut_view<BufferPool>, slot_idx: usize) -> Result<(), EvictError> {
+        if slot_idx >= 4usize {
+            return Result.Err(EvictError.InvalidPage);
+        }
+        if !self.slots[slot_idx].loaded {
+            return Result.Err(EvictError.NotLoaded);
+        }
+        if self.slots[slot_idx].pin_count > 0u32 {
+            return Result.Err(EvictError.PagePinned);
+        }
+        self.slots[slot_idx].loaded = false;
+        self.slots[slot_idx].data = PageData { page_id: 0u32, value: 0u64 };
+        self.evictions = self.evictions + 1u32;
+        Result.Ok(())
+    }
+}
+
+pub fn main() {
+    let mut pool = BufferPool.new();
+    let _ = mut_view(pool).load_page(0usize, 100u32, 999u64);
+
+    let mut pin1_count: u32 = 0u32;
+    let mut evict_blocked1: i64 = 0i64;
+    let mut observed_val: u64 = 0u64;
+    let mut pin2_count: u32 = 0u32;
+    let mut evict_blocked2: i64 = 0i64;
+    let mut after_drop1_count: u32 = 0u32;
+
+    {
+        let mut pin1 = match mut_view(pool).pin_page(0usize) {
+            Result.Ok(p) => p,
+            Result.Err(_) => { print("FAIL_PIN1\n"); return; }
+        };
+        pin1_count = pool.slots[0usize].pin_count;
+
+        // Eviction must fail while pin1 is live
+        evict_blocked1 = match mut_view(pool).evict(0usize) {
+            Result.Err(EvictError.PagePinned) => 1i64,
+            _ => 0i64,
+        };
+
+        // Mutate and read page contents through PagePin capability
+        {
+            let mv = mut_view(pin1).page_mut_view();
+            mv.value = 1337u64;
+        }
+        observed_val = view(pin1).page_view().value;
+
+        // Nested second pin: pin count becomes 2, eviction stays blocked
+        {
+            let pin2 = match mut_view(pool).pin_page(0usize) {
+                Result.Ok(p) => p,
+                Result.Err(_) => { print("FAIL_PIN2\n"); return; }
+            };
+            pin2_count = pool.slots[0usize].pin_count;
+            let _ = view(pin2).page_view().page_id;
+            evict_blocked2 = match mut_view(pool).evict(0usize) {
+                Result.Err(EvictError.PagePinned) => 1i64,
+                _ => 0i64,
+            };
+        }
+        // pin2 dropped -> pin count back to 1
+        after_drop1_count = pool.slots[0usize].pin_count;
+    }
+
+    // Both pins dropped -> pin count is 0 -> eviction succeeds
+    let evict_ok = match mut_view(pool).evict(0usize) {
+        Result.Ok(_) => if pool.slots[0usize].pin_count == 0u32 && pool.evictions == 1u32 { 1i64 } else { 0i64 },
+        Result.Err(_) => 0i64,
+    };
+
+    // Slot 0 can now be reloaded and pinned with new data
+    let _ = mut_view(pool).load_page(0usize, 200u32, 4242u64);
+    let pin3 = match mut_view(pool).pin_page(0usize) {
+        Result.Ok(p) => p,
+        Result.Err(_) => { print("FAIL_PIN3\n"); return; }
+    };
+    let reused_val = view(pin3).page_view().value;
+
+    print("pin1="); print_int(pin1_count as i64);
+    print(" evict_blocked1="); print_int(evict_blocked1);
+    print(" val="); print_int(observed_val as i64);
+    print(" pin2="); print_int(pin2_count as i64);
+    print(" evict_blocked2="); print_int(evict_blocked2);
+    print(" after_drop1="); print_int(after_drop1_count as i64);
+    print(" evict_ok="); print_int(evict_ok);
+    print(" reused="); print_int(reused_val as i64);
+    print("\n");
+}

@@ -1,0 +1,123 @@
+// test: run
+// modes: interp native
+// flags: --safety-profile sandbox
+// exit: 73
+// T520 (SPEC-53 AXS-SEC-002..003, AXS-SEC-010..013, AXS-SEC-020..024, REQ-CAP-131):
+// End-to-end executable conformance test compiled under `--safety-profile sandbox` with
+// `@forbid_unsafe`. No ambient OS/stdio APIs are called; observable proof is the non-zero
+// computed exit code (73) combining Secret<T>, @constant_time verification, spectre_index,
+// IoVec/IoVecMut scatter/gather non-overlap, and MappedRegion.
+@forbid_unsafe
+module sandbox_capability_exec_run
+
+use std.core.result.Result
+use std.security.IoSlice
+use std.security.IoSliceMut
+use std.security.IoVec
+use std.security.IoVecMut
+use std.security.MappedRegion
+use std.security.Secret
+use std.security.SecurityError
+use std.security.black_box
+use std.security.ct_copy_if_bytes
+use std.security.ct_eq_bytes
+use std.security.ct_select_u64
+use std.security.ct_swap_if_u64
+use std.security.declassify
+use std.security.spectre_index
+
+@constant_time
+fn sandbox_verify_and_pick(
+    secret_key: view<Secret<[8]u8>>,
+    candidate: view<[u8]>,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let raw = secret_key.expose_secret();
+    let eq = ct_eq_bytes(view(*raw), candidate);
+    let mut x = a;
+    let mut y = b;
+    ct_swap_if_u64(eq, mut_view(x), mut_view(y));
+    let picked = ct_select_u64(eq, x, y);
+    declassify(picked)
+}
+
+pub fn main() -> i32 {
+    let mut acc: u64 = 0u64;
+
+    // 1. Secret<T> + @constant_time verify/swap/select + declassify
+    let key = Secret<[8]u8>.new([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]);
+    let good: [8]u8 = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8];
+    let bad: [8]u8 = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 9u8];
+    // On match: swap(10, 25) -> x=25, y=10 -> select(true, 25, 10) = 25
+    let r_good = sandbox_verify_and_pick(view(key), view(good), 10u64, 25u64);
+    // On mismatch: no swap -> x=10, y=25 -> select(false, 10, 25) = 25 -> use (30, 12) => 12
+    let r_bad = sandbox_verify_and_pick(view(key), view(bad), 30u64, 12u64);
+    if r_good == 25u64 && r_bad == 12u64 {
+        acc = acc + 20u64;
+    }
+
+    // 2. ct_copy_if_bytes + spectre_index clamping
+    let mut dst: [4]u8 = [1u8, 1u8, 1u8, 1u8];
+    let src: [4]u8 = [9u8, 8u8, 7u8, 6u8];
+    let ok_copy = ct_copy_if_bytes(true, mut_view(dst), view(src));
+    let idx_ok = spectre_index(2usize, 4usize);
+    let idx_oob = spectre_index(99usize, 4usize);
+    if ok_copy && dst[idx_ok] == 7u8 && dst[idx_oob] == 9u8 {
+        acc = acc + 17u64;
+    }
+
+    // 3. IoVec / IoVecMut non-overlap enforcement inside sandbox
+    let mut buf: [8]u8 = [0u8; 8];
+    let s1 = match IoSliceMut.from_mut_subslice(mut_view(buf), 0usize, 4usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 1i32,
+    };
+    let s2 = match IoSliceMut.from_mut_subslice(mut_view(buf), 4usize, 8usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 2i32,
+    };
+    let s_ov = match IoSliceMut.from_mut_subslice(mut_view(buf), 3usize, 5usize) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return 3i32,
+    };
+    let mut scatter = IoVecMut.new();
+    let ok1 = match mut_view(scatter).try_push(s1) { Result.Ok(_) => true, _ => false };
+    let ok2 = match mut_view(scatter).try_push(s2) { Result.Ok(_) => true, _ => false };
+    let ov_rej = match mut_view(scatter).try_push(s_ov) {
+        Result.Err(SecurityError.OverlappingIoSegments) => true,
+        _ => false,
+    };
+    let payload: [8]u8 = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8];
+    let n_scat = mut_view(scatter).scatter_from(view(payload));
+    let mut gather = IoVec.new();
+    mut_view(gather).push(IoSlice.from_slice(view(buf)));
+    let mut out_buf: [8]u8 = [0u8; 8];
+    let n_gath = view(gather).gather_into(mut_view(out_buf));
+    if ok1 && ok2 && ov_rej && n_scat == 8usize && n_gath == 8usize && out_buf[7usize] == 88u8 {
+        acc = acc + 19u64;
+    }
+
+    // 4. MappedRegion RW + RO isolation
+    let mut rw = match MappedRegion.anonymous(8usize, true) {
+        Result.Ok(m) => m,
+        Result.Err(_) => return 4i32,
+    };
+    let w_ok = match mut_view(rw).write_byte(5usize, 42u8) { Result.Ok(_) => true, _ => false };
+    let r_v = match view(rw).read_byte(5usize) { Result.Ok(v) => v, _ => 0u8 };
+    let ro_init: [2]u8 = [3u8, 4u8];
+    let mut ro = match MappedRegion.from_bytes_readonly(view(ro_init)) {
+        Result.Ok(m) => m,
+        Result.Err(_) => return 5i32,
+    };
+    let ro_rej = match mut_view(ro).write_byte(0usize, 1u8) {
+        Result.Err(SecurityError.PermissionDenied) => true,
+        _ => false,
+    };
+    if w_ok && r_v == 42u8 && ro_rej {
+        acc = acc + 17u64;
+    }
+
+    // 20 + 17 + 19 + 17 = 73
+    black_box(acc) as i32
+}
