@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T514n, T514o]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/own/init.ax, tests/conformance/stress/e003.ax, tests/ui/cap_store_via_mut_view, tests/run/cap_store_via_mut_view]
 locks: []
 spec: [spec/SPEC-11-capability.md, spec/decisions/ADR-0059-view-roots-generic-closure-owner-access.md]
 covers: [REQ-CAP-049, REQ-CAP-026, REQ-CAP-042, REQ-CAP-040]
+started: 2026-12-14 08:28:21
+finished: 2026-12-14 09:22:33
 ---
 # T514r — Fullrun-11 P0 fix: closure write-back destination precision & stale `e003.ax`
 
@@ -66,3 +68,5 @@ Resolve both root-cause regressions (3 failing test IDs) found by periodic Tier-
 
 ## Log
 - 2026-12-14 created by axiom-architect (P0 triage of `fullrun-11`; see `_workspaces/reports/fullrun-11-triage.md`)
+- 2026-12-14 08:28:21 started (attempt 1) T514r-impl
+- 2026-12-14 09:22:33 accepted by QA -> done
