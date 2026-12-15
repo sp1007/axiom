@@ -63,6 +63,7 @@ use compiler.types.types.TY_SLICE
 use compiler.types.types.TY_STRUCT
 use compiler.types.types.TY_TUPLE
 use compiler.types.types.TY_VIEW
+use compiler.types.types.TY_PANIC_UNWIND
 use compiler.types.types.capture_at
 use compiler.types.types.intern_fn_ty
 use compiler.types.types.intern_view_ty
@@ -129,6 +130,10 @@ use compiler.mir.mir.MIR_TERM_DROP
 use compiler.mir.mir.MIR_TERM_GOTO
 use compiler.mir.mir.MIR_TERM_SWITCH_INT
 use compiler.mir.mir.MIR_TERM_SUSPEND
+use compiler.mir.mir.MIR_TERM_UNREACHABLE
+use compiler.mir.mir.MIR_CLEANUP_RESUME
+use compiler.mir.mir.MIR_CLEANUP_FFI_ABORT
+use compiler.mir.mir.MIR_CLEANUP_DOUBLE_PANIC_ABORT
 use compiler.mir.mir.mir_add_bb
 use compiler.mir.mir.mir_add_local
 use compiler.mir.mir.mir_bb_at
@@ -3254,6 +3259,32 @@ fn drop_expand_user_destructor(
     call_bb.v
 }
 
+fn drop_propagate_cleanup_attrs(
+    body: mut_view<MirBody>,
+    before_bb_count: usize,
+    orig_bb_is_cleanup: bool,
+    orig_drop_unwind_v: u32
+) {
+    let mut k = before_bb_count;
+    while k < body.bb_count {
+        let nb = unsafe { mir_bb_at(body.bbs, k) };
+        unsafe {
+            if orig_bb_is_cleanup {
+                (*nb).is_cleanup = true;
+            }
+            if (*nb).has_terminator {
+                let ntk = (*nb).terminator.kind;
+                if ntk == MIR_TERM_CALL && (*nb).terminator.call_unwind.v == 0u32 && orig_drop_unwind_v != 0u32 {
+                    (*nb).terminator.call_unwind.v = orig_drop_unwind_v;
+                } else if ntk == MIR_TERM_DROP && (*nb).terminator.drop_unwind.v == 0u32 && orig_drop_unwind_v != 0u32 {
+                    (*nb).terminator.drop_unwind.v = orig_drop_unwind_v;
+                }
+            }
+        }
+        k = k + 1;
+    }
+}
+
 // Rewrites the `drop` terminator of block `bb_idx` into explicit cleanup blocks. Returns false
 // (and leaves the terminator alone) when the block does not end in `drop` or the dropped place
 // has no known type.
@@ -3274,6 +3305,9 @@ fn drop_expand_block(
     if !has_terminator || term_kind != MIR_TERM_DROP {
         return false;
     }
+    let orig_bb_is_cleanup = unsafe { (*bb).is_cleanup };
+    let orig_drop_unwind_v = unsafe { (*bb).terminator.drop_unwind.v };
+    let before_bb_count = body.bb_count;
 
     let mut place = mir_local_place(0u32);
     unsafe {
@@ -3433,6 +3467,9 @@ fn drop_expand_block(
             } else {
                 drop_set_goto(mut_view(*body), bb_idx, check_init_bb.v);
             }
+            if orig_bb_is_cleanup || orig_drop_unwind_v != 0u32 {
+                drop_propagate_cleanup_attrs(mut_view(*body), before_bb_count, orig_bb_is_cleanup, orig_drop_unwind_v);
+            }
             return true;
         } else if flag == 0u32 || flag == MIR_DROP_FLAG_NONE {
             let init_vals = arena_alloc_raw(mut_view(*arena), size_of<u64>(), align_of<u64>()) as *mut u64;
@@ -3451,6 +3488,9 @@ fn drop_expand_block(
                 (*bb_now).terminator.switch_count = 1;
                 (*bb_now).terminator.otherwise.v = target_v;
                 (*bb_now).has_terminator = true;
+            }
+            if orig_bb_is_cleanup || orig_drop_unwind_v != 0u32 {
+                drop_propagate_cleanup_attrs(mut_view(*body), before_bb_count, orig_bb_is_cleanup, orig_drop_unwind_v);
             }
             return true;
         }
@@ -3492,6 +3532,9 @@ fn drop_expand_block(
         }
     } else {
         drop_set_goto(mut_view(*body), bb_idx, inner_target_v);
+    }
+    if orig_bb_is_cleanup || orig_drop_unwind_v != 0u32 {
+        drop_propagate_cleanup_attrs(mut_view(*body), before_bb_count, orig_bb_is_cleanup, orig_drop_unwind_v);
     }
     true
 }
@@ -3989,6 +4032,86 @@ pub fn mir_drop_elaborate(
             let call_pred_plus1 = unsafe { *(((call_preds as usize) + (i << 2)) as *mut u32) };
             drop_rewrite_block(mut_view(*body), view(*thir), hir, db, str_in, cache, view(df), view(vdf), view(sdf), view(afs), i, call_pred_plus1, mut_view(*arena));
             i = i + 1;
+        }
+    }
+
+    // 4b. T522 (SPEC-54 AXS-PAN-010, AXS-PAN-011, AXS-PAN-012, AXS-PAN-020):
+    //     Under `--panic unwind`, synthesize reverse-declaration-order cleanup landing pads,
+    //     double-panic abort guards, and mandatory `extern "C"` FFI no-unwind abort barriers.
+    if thir.interner.panic_strategy == TY_PANIC_UNWIND && !body.is_no_panic && !body.async_lowered {
+        let needs_cleanup = flag_count > 0 || sdf.root_count > 0 || body.is_ffi_boundary;
+        if needs_cleanup && body.bb_count > 0 {
+            let orig_bb_count = body.bb_count;
+            let term_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
+            let term_ptr = unsafe { mir_bb_at(body.bbs, term_bb.v as usize) };
+            unsafe {
+                mir_term_zero(mut_view((*term_ptr).terminator), MIR_TERM_UNREACHABLE);
+                (*term_ptr).has_terminator = true;
+                if body.is_ffi_boundary && !body.has_ffi_panic_adapter {
+                    (*term_ptr).cleanup_kind = MIR_CLEANUP_FFI_ABORT;
+                } else {
+                    (*term_ptr).cleanup_kind = MIR_CLEANUP_RESUME;
+                }
+            }
+
+            let mut dp_abort_v: u32 = 0u32;
+            let mut cleanup_head_v: u32 = term_bb.v;
+
+            if flag_count > 0 || sdf.root_count > 0 {
+                let dp_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
+                let dp_ptr = unsafe { mir_bb_at(body.bbs, dp_bb.v as usize) };
+                unsafe {
+                    mir_term_zero(mut_view((*dp_ptr).terminator), MIR_TERM_UNREACHABLE);
+                    (*dp_ptr).has_terminator = true;
+                    (*dp_ptr).cleanup_kind = MIR_CLEANUP_DOUBLE_PANIC_ABORT;
+                }
+                dp_abort_v = dp_bb.v;
+
+                let df_unw = DropFlags { flags: flags, orig_local_count: orig_local_count, bool_ty_v: bool_ty_v };
+                // Build chain from tail (local 1) to head (local orig_local_count - 1) so execution
+                // drops initialized locals in strict reverse declaration order.
+                let mut li: usize = 1;
+                while li < orig_local_count {
+                    let fl = if flag_count > 0 { drop_flag_of(view(df_unw), li as u32) } else { 0u32 };
+                    let has_sub = sdf.root_count > 0 && drop_sdf_has_local(view(sdf), li as u32);
+                    if fl != 0u32 || has_sub {
+                        let c_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
+                        let c_ptr = unsafe { mir_bb_at(body.bbs, c_bb.v as usize) };
+                        unsafe {
+                            mir_term_zero(mut_view((*c_ptr).terminator), MIR_TERM_DROP);
+                            mir_place_reset_u32(mut_view((*c_ptr).terminator.drop_place), li as u32);
+                            (*c_ptr).terminator.drop_flag = if fl != 0u32 { fl } else { MIR_DROP_FLAG_NONE };
+                            (*c_ptr).terminator.drop_target.v = cleanup_head_v;
+                            (*c_ptr).terminator.drop_unwind.v = dp_abort_v;
+                            (*c_ptr).has_terminator = true;
+                        }
+                        cleanup_head_v = c_bb.v;
+                    }
+                    li = li + 1;
+                }
+            }
+
+            let mut bi: usize = 0;
+            while bi < orig_bb_count {
+                let bb = unsafe { mir_bb_at(body.bbs, bi) };
+                if !(unsafe { (*bb).is_cleanup }) && (unsafe { (*bb).has_terminator }) {
+                    let tk = unsafe { (*bb).terminator.kind };
+                    if tk == MIR_TERM_CALL && (unsafe { (*bb).terminator.call_unwind.v }) == 0u32 {
+                        unsafe {
+                            (*bb).terminator.call_unwind.v = cleanup_head_v;
+                        }
+                    } else if tk == MIR_TERM_ASSERT {
+                        unsafe {
+                            (*bb).terminator.assert_unwind.v = cleanup_head_v;
+                        }
+                    } else if tk == MIR_TERM_DROP && (unsafe { (*bb).terminator.drop_unwind.v }) == 0u32 {
+                        unsafe {
+                            (*bb).terminator.drop_unwind.v = cleanup_head_v;
+                        }
+                    }
+                }
+                bi = bi + 1;
+            }
         }
     }
 

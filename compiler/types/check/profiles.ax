@@ -27,6 +27,9 @@ use compiler.diag.code.AX_TYPE_INVALID_NAKED_FN
 use compiler.diag.code.AX_TYPE_INVALID_SECTION
 use compiler.diag.code.AX_UNSAFE_INTERRUPT_FORBIDDEN_OP
 use compiler.diag.code.AX_FFI_BAD_TYPE
+use compiler.diag.code.AX_PANIC_FORBIDDEN_IN_NO_PANIC
+use compiler.diag.code.AX_TYPE_INVALID_NO_PANIC_ATTR
+use compiler.diag.code.AX_FFI_INVALID_UNWIND_CONTRACT
 use compiler.diag.code.DiagCode
 use compiler.diag.code.DiagDataKind
 use compiler.diag.code.diag_code_severity
@@ -40,7 +43,16 @@ use compiler.diag.emitter.diag_sink_report
 use compiler.diag.format.DiagBuffer
 use compiler.diag.format.diag_buf_push_bytes
 use compiler.lex.token.TOK_FLAG_ERROR
+use compiler.lex.token.TOK_INT
 use compiler.lex.token.TOK_STR
+use compiler.syntax.ast.BINOP_ADD
+use compiler.syntax.ast.BINOP_SUB
+use compiler.syntax.ast.BINOP_MUL
+use compiler.syntax.ast.BINOP_DIV
+use compiler.syntax.ast.BINOP_REM
+use compiler.syntax.ast.BINOP_SHL
+use compiler.syntax.ast.BINOP_SHR
+use compiler.syntax.ast.UNOP_NEG
 use compiler.hir.hir.HIR_EXPR_ARRAY
 use compiler.hir.hir.HIR_EXPR_AWAIT
 use compiler.hir.hir.HIR_EXPR_YIELD
@@ -122,6 +134,13 @@ use compiler.types.types.TY_U8
 use compiler.types.types.TY_UNIT
 use compiler.types.types.TY_USIZE
 use compiler.types.types.TY_VIEW
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_CLOSURE
+use compiler.types.types.TY_I128
+use compiler.types.types.TY_U128
+use compiler.types.types.TY_PANIC_UNWIND
 use compiler.types.types.Thir
 use compiler.types.types.mul_usize
 use compiler.types.types.thir_get_expr_method
@@ -681,6 +700,10 @@ fn fre_check_disallowed_param_or_stmt_attrs(interner: view<StrInterner>, sink: m
             fre_report_simple_diag(mut_view(*sink), AX_TYPE_INVALID_PANIC_HANDLER, unsafe { (*cur).span });
         } else if fre_sv_eq_str(view(sv), "global_allocator") {
             fre_report_simple_diag(mut_view(*sink), AX_TYPE_INVALID_GLOBAL_ALLOCATOR, unsafe { (*cur).span });
+        } else if fre_sv_eq_str(view(sv), "no_panic") {
+            fre_report_simple_diag(mut_view(*sink), AX_TYPE_INVALID_NO_PANIC_ATTR, unsafe { (*cur).span });
+        } else if fre_sv_eq_str(view(sv), "ffi_panic_adapter") || fre_sv_eq_str(view(sv), "unwind") || fre_sv_eq_str(view(sv), "ffi_unwind") {
+            fre_report_simple_diag(mut_view(*sink), AX_FFI_INVALID_UNWIND_CONTRACT, unsafe { (*cur).span });
         }
         cur = unsafe { (*cur).next };
     }
@@ -2312,7 +2335,27 @@ pub fn typeck_check_profile(
     }
 
     if is_free_or_kern && require_entry && entry_count == 0 {
-        fre_report_simple_diag(mut_view(*sink), AX_TYPE_ENTRY_MISSING, fallback_sp);
+        let entry_sp = Span { file: FileId { v: fallback_sp.file.v }, start: fallback_sp.start, end: fallback_sp.end };
+        fre_report_simple_diag(mut_view(*sink), AX_TYPE_ENTRY_MISSING, entry_sp);
+    }
+
+    if is_free_or_kern && thir.interner.panic_strategy == TY_PANIC_UNWIND {
+        let prof_sv = fre_profile_name(mut_view(sink.arena), profile);
+        let cap_sv = fre_arena_str(mut_view(sink.arena), "unwind");
+        let empty_sv = StrView { ptr: 0 as *const u8, len: 0 };
+        let no_sp = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+        fre_report_cap_diag(
+            mut_view(*sink),
+            AX_DRIVER_PROFILE_FORBIDDEN_CAP,
+            fallback_sp,
+            no_sp,
+            false,
+            empty_sv,
+            "profile",
+            prof_sv,
+            "capability",
+            cap_sv
+        );
     }
 
     if is_free_or_kern {
@@ -2349,6 +2392,782 @@ pub fn typeck_check_profile(
             }
             rit = unsafe { (*rit).next };
         }
+    }
+
+    // T522 (SPEC-54 AXS-PAN-014, AXS-PAN-022, AXS-PAN-023): `@no_panic` and FFI unwind contract verification.
+    pan_check_all_items(hir_file, thir, mut_view(*sink), interner);
+}
+
+// =============================================================================
+// SPEC-54: `@no_panic` Verification & FFI Unwind Contract Validation (T522)
+// =============================================================================
+
+fn pan_is_int_ty(tk: u8) -> bool {
+    tk == TY_I8 || tk == TY_I16 || tk == TY_I32 || tk == TY_I64 || tk == TY_I128 || tk == TY_ISIZE ||
+    tk == TY_U8 || tk == TY_U16 || tk == TY_U32 || tk == TY_U64 || tk == TY_U128 || tk == TY_USIZE
+}
+
+fn pan_int_bit_width(tk: u8) -> u64 {
+    if tk == TY_I8 || tk == TY_U8 { return 8u64; }
+    if tk == TY_I16 || tk == TY_U16 { return 16u64; }
+    if tk == TY_I32 || tk == TY_U32 { return 32u64; }
+    if tk == TY_I64 || tk == TY_U64 || tk == TY_ISIZE || tk == TY_USIZE { return 64u64; }
+    if tk == TY_I128 || tk == TY_U128 { return 128u64; }
+    0u64
+}
+
+fn pan_parse_const_int_expr(e: *const HirExpr, out_val: mut_view<i64>) -> bool {
+    if (e as usize) == 0 {
+        return false;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_LITERAL && (unsafe { (*e).literal.kind }) == TOK_INT {
+        *out_val = (unsafe { (*e).literal.int_val }) as i64;
+        return true;
+    }
+    if ek == HIR_EXPR_UNARY && (unsafe { (*e).op }) == UNOP_NEG {
+        let mut inner_v: i64 = 0i64;
+        if pan_parse_const_int_expr(unsafe { (*e).inner as *const HirExpr }, mut_view(inner_v)) {
+            *out_val = -inner_v;
+            return true;
+        }
+    }
+    false
+}
+
+fn pan_item_has_intrinsic_attr(interner: view<StrInterner>, attrs: *mut HirAttr) -> bool {
+    let mut cur = attrs;
+    while (cur as usize) != 0 {
+        let sv = interner_get(interner, StrId { v: unsafe { (*cur).name.v } });
+        if fre_sv_eq_str(view(sv), "intrinsic") {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn pan_is_explicit_panic_name(sv: view<StrView>) -> bool {
+    fre_sv_eq_str(sv, "panic") ||
+    fre_sv_eq_str(sv, "assert") ||
+    fre_sv_eq_str(sv, "assert_eq") ||
+    fre_sv_eq_str(sv, "debug_assert") ||
+    fre_sv_eq_str(sv, "unreachable") ||
+    fre_sv_eq_str(sv, "resume_unwind")
+}
+
+fn pan_is_panic_free_intrinsic_name(sv: view<StrView>) -> bool {
+    if pan_is_explicit_panic_name(sv) || fre_sv_eq_str(sv, "catch_unwind") {
+        return false;
+    }
+    // Compiler intrinsics that are statically total (wrapping/saturating/checked ops, len, size_of, ptr/volatile/bit/simd).
+    true
+}
+
+fn pan_report_no_panic_violation(
+    sink: mut_view<DiagSink>,
+    sp: view<Span>,
+    op_name: str,
+    callee_name: StrView
+) {
+    let sp_copy = Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end };
+    let op_sv = fre_arena_str(mut_view(sink.arena), op_name);
+    let data = arena_alloc_raw(mut_view(sink.arena), mul_usize(2, size_of<DiagDataEntry>()), align_of<DiagDataEntry>()) as *mut DiagDataEntry;
+    let d0 = fre_make_str_data_entry(mut_view(sink.arena), "operation", op_sv);
+    let d1 = fre_make_str_data_entry(mut_view(sink.arena), "callee", callee_name);
+    unsafe {
+        *data = d0;
+        *(data + 1) = d1;
+    }
+    let code = DiagCode { v: AX_PANIC_FORBIDDEN_IN_NO_PANIC };
+    let msg = tc_alloc_code_default_msg(mut_view(sink.arena), code);
+    let mut d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: msg,
+        primary: sp_copy,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: data,
+        data_count: if callee_name.len > 0 { 2 } else { 1 },
+    };
+    diag_sink_report(mut_view(*sink), view(d));
+}
+
+fn pan_resolve_call_target(
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    expr: *const HirExpr
+) -> *const HirItem {
+    if (expr as usize) == 0 {
+        return 0 as *const HirItem;
+    }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_METHOD_CALL {
+        let mp = thir_get_expr_method(thir, expr);
+        if (mp as usize) != 0 {
+            return unsafe { *mp };
+        }
+        return 0 as *const HirItem;
+    }
+    if ek == HIR_EXPR_CALL {
+        let mp0 = thir_get_expr_method(thir, expr);
+        if (mp0 as usize) != 0 && (unsafe { *mp0 as usize }) != 0 {
+            return unsafe { *mp0 };
+        }
+        let callee: *mut HirExpr = unsafe { (*expr).callee };
+        if (callee as usize) != 0 {
+            if (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+                let sym = unsafe { (*callee).path.symbol };
+                if sym.v != 0u32 {
+                    let hir_ptr = unsafe { address_of(hir_file.items) as *const HirFile };
+                    let thir_ptr = unsafe { address_of(thir.interner) as *const Thir };
+                    let hit = unsafe_find_item_by_sym(hir_ptr, thir_ptr, sym);
+                    if (hit as usize) != 0 {
+                        return hit;
+                    }
+                }
+            }
+            let ctid = thir_get_expr_type(thir, callee as *const HirExpr);
+            let cr = fre_resolve_tid(thir, ctid);
+            if cr.v != 0u32 {
+                let ct = type_get(view(thir.interner), cr);
+                if (ct as usize) != 0 && (unsafe { (*ct).kind }) == TY_FN {
+                    let def = unsafe { (*ct).def };
+                    if (def as usize) != 0 {
+                        return def;
+                    }
+                }
+            }
+        }
+    }
+    0 as *const HirItem
+}
+
+fn pan_expr_is_enum_ctor_or_builtin_len(
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    interner: view<StrInterner>,
+    callee: *const HirExpr
+) -> bool {
+    if (callee as usize) == 0 {
+        return false;
+    }
+    let ck = unsafe { (*callee).kind };
+    if ck == HIR_EXPR_PATH {
+        let sym = unsafe { (*callee).path.symbol };
+        if sym.v != 0u32 {
+            let hir_ptr = unsafe { address_of(hir_file.items) as *const HirFile };
+            let thir_ptr = unsafe { address_of(thir.interner) as *const Thir };
+            let hit = unsafe_find_item_by_sym(hir_ptr, thir_ptr, sym);
+            if (hit as usize) != 0 && (unsafe { (*hit).kind }) == HIR_ITEM_ENUM {
+                return true;
+            }
+        }
+        let n_v = unsafe { (*callee).path.name.v };
+        if n_v != 0u32 {
+            let nsv = interner_get(interner, StrId { v: n_v });
+            if fre_sv_eq_str(view(nsv), "len") || fre_sv_eq_str(view(nsv), "Some") ||
+               fre_sv_eq_str(view(nsv), "Ok") || fre_sv_eq_str(view(nsv), "Err") {
+                return true;
+            }
+        }
+    }
+    let ctid = thir_get_expr_type(thir, callee);
+    let cr = fre_resolve_tid(thir, ctid);
+    if cr.v != 0u32 {
+        let ct = type_get(view(thir.interner), cr);
+        if (ct as usize) != 0 && (unsafe { (*ct).kind }) == TY_ENUM {
+            return true;
+        }
+    }
+    false
+}
+
+fn pan_array_fixed_len(thir: view<Thir>, base_expr: *const HirExpr, out_len: mut_view<u64>) -> bool {
+    let tid = thir_get_expr_type(thir, base_expr);
+    let mut r = fre_resolve_tid(thir, tid);
+    if r.v == 0u32 {
+        return false;
+    }
+    let mut t = type_get(view(thir.interner), r);
+    if (t as usize) == 0 {
+        return false;
+    }
+    let mut tk = unsafe { (*t).kind };
+    if tk == TY_VIEW || tk == TY_MUT_VIEW {
+        r = fre_resolve_tid(thir, unsafe { (*t).elem });
+        if r.v == 0u32 { return false; }
+        t = type_get(view(thir.interner), r);
+        if (t as usize) == 0 { return false; }
+        tk = unsafe { (*t).kind };
+    }
+    if tk == TY_ARRAY {
+        *out_len = unsafe { (*t).array_len };
+        return true;
+    }
+    false
+}
+
+struct PanBoundsGuard {
+    idx_sym: u32,
+    has_const: bool,
+    const_upper: u64,
+    container_sym: u32,
+}
+
+fn pan_bounds_guard_none() -> PanBoundsGuard {
+    PanBoundsGuard {
+        idx_sym: 0u32,
+        has_const: false,
+        const_upper: 0u64,
+        container_sym: 0u32,
+    }
+}
+
+fn pan_is_uint_ty(tk: u8) -> bool {
+    tk == TY_U8 || tk == TY_U16 || tk == TY_U32 || tk == TY_U64 || tk == TY_U128 || tk == TY_USIZE
+}
+
+fn pan_expr_root_path_sym(e: *const HirExpr) -> u32 {
+    if (e as usize) == 0 {
+        return 0u32;
+    }
+    let ek = unsafe { (*e).kind };
+    if ek == HIR_EXPR_PATH {
+        return unsafe { (*e).path.symbol.v };
+    }
+    if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX || ek == HIR_EXPR_INDEX {
+        return pan_expr_root_path_sym(unsafe { (*e).base as *const HirExpr });
+    }
+    if ek == HIR_EXPR_VIEW || ek == HIR_EXPR_UNARY {
+        return pan_expr_root_path_sym(unsafe { (*e).inner as *const HirExpr });
+    }
+    0u32
+}
+
+fn pan_expr_may_mutate_sym(e: *const HirExpr, interner: view<StrInterner>, sym_v: u32) -> bool {
+    if sym_v == 0u32 || (e as usize) == 0 {
+        return false;
+    }
+    let mut cur = e;
+    while (cur as usize) != 0 {
+        let ek = unsafe { (*cur).kind };
+        if ek == HIR_EXPR_VIEW {
+            if pan_expr_root_path_sym(unsafe { (*cur).inner as *const HirExpr }) == sym_v {
+                return true;
+            }
+            if pan_expr_may_mutate_sym(unsafe { (*cur).inner as *const HirExpr }, interner, sym_v) {
+                return true;
+            }
+        } else if ek == HIR_EXPR_METHOD_CALL {
+            let recv = unsafe { (*cur).receiver as *const HirExpr };
+            if pan_expr_root_path_sym(recv) == sym_v {
+                let mn_v = unsafe { (*cur).method_name.v };
+                let mut is_len = false;
+                if mn_v != 0u32 {
+                    let msv = interner_get(interner, StrId { v: mn_v });
+                    is_len = fre_sv_eq_str(view(msv), "len");
+                }
+                if !is_len {
+                    return true;
+                }
+            }
+            if pan_expr_may_mutate_sym(recv, interner, sym_v) ||
+               pan_expr_may_mutate_sym(unsafe { (*cur).args as *const HirExpr }, interner, sym_v) {
+                return true;
+            }
+        } else if ek == HIR_EXPR_CALL {
+            if pan_expr_may_mutate_sym(unsafe { (*cur).callee as *const HirExpr }, interner, sym_v) ||
+               pan_expr_may_mutate_sym(unsafe { (*cur).args as *const HirExpr }, interner, sym_v) {
+                return true;
+            }
+        } else if ek == HIR_EXPR_BINARY {
+            if pan_expr_may_mutate_sym(unsafe { (*cur).left as *const HirExpr }, interner, sym_v) ||
+               pan_expr_may_mutate_sym(unsafe { (*cur).right as *const HirExpr }, interner, sym_v) {
+                return true;
+            }
+        } else if ek == HIR_EXPR_UNARY || ek == HIR_EXPR_CAST || ek == HIR_EXPR_TRY || ek == HIR_EXPR_JUMP {
+            if pan_expr_may_mutate_sym(unsafe { (*cur).inner as *const HirExpr }, interner, sym_v) {
+                return true;
+            }
+        } else if ek == HIR_EXPR_INDEX {
+            if pan_expr_may_mutate_sym(unsafe { (*cur).base as *const HirExpr }, interner, sym_v) ||
+               pan_expr_may_mutate_sym(unsafe { (*cur).index_arg as *const HirExpr }, interner, sym_v) {
+                return true;
+            }
+        } else if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+            if pan_expr_may_mutate_sym(unsafe { (*cur).base as *const HirExpr }, interner, sym_v) {
+                return true;
+            }
+        } else if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_LOOP || ek == HIR_EXPR_WHILE || ek == HIR_EXPR_IF {
+            // Conservatively treat nested blocks/control flow inside a statement as potentially mutating.
+            return true;
+        }
+        cur = unsafe { (*cur).next as *const HirExpr };
+    }
+    false
+}
+
+fn pan_bounds_guard_clone(g: view<PanBoundsGuard>) -> PanBoundsGuard {
+    PanBoundsGuard {
+        idx_sym: g.idx_sym,
+        has_const: g.has_const,
+        const_upper: g.const_upper,
+        container_sym: g.container_sym,
+    }
+}
+
+fn pan_extract_bounds_guard(
+    thir: view<Thir>,
+    interner: view<StrInterner>,
+    cond: *const HirExpr,
+    outer: view<PanBoundsGuard>
+) -> PanBoundsGuard {
+    if (cond as usize) == 0 || (unsafe { (*cond).kind }) != HIR_EXPR_BINARY || (unsafe { (*cond).op }) != 12u8 {
+        return pan_bounds_guard_clone(outer);
+    }
+    let cl = unsafe { (*cond).left as *const HirExpr };
+    let cr = unsafe { (*cond).right as *const HirExpr };
+    if (cl as usize) == 0 || (cr as usize) == 0 || (unsafe { (*cl).kind }) != HIR_EXPR_PATH {
+        return pan_bounds_guard_clone(outer);
+    }
+    let idx_sym = unsafe { (*cl).path.symbol.v };
+    if idx_sym == 0u32 {
+        return pan_bounds_guard_clone(outer);
+    }
+    // Require unsigned integer index type so `idx < upper` guarantees `0 <= idx < upper`.
+    let ltid = thir_get_expr_type(thir, cl);
+    let lr = fre_resolve_tid(thir, ltid);
+    if lr.v == 0u32 {
+        return pan_bounds_guard_clone(outer);
+    }
+    let lt = type_get(view(thir.interner), lr);
+    if (lt as usize) == 0 || !pan_is_uint_ty(unsafe { (*lt).kind }) {
+        return pan_bounds_guard_clone(outer);
+    }
+
+    // Case 1: constant upper bound (`idx < N` where `N >= 0`).
+    let mut ub: i64 = 0i64;
+    if pan_parse_const_int_expr(cr, mut_view(ub)) && ub >= 0i64 {
+        return PanBoundsGuard {
+            idx_sym: idx_sym,
+            has_const: true,
+            const_upper: ub as u64,
+            container_sym: 0u32,
+        };
+    }
+
+    // Case 2: `idx < container.len()` (0-arg `.len()` method call on a path symbol).
+    let rk = unsafe { (*cr).kind };
+    if rk == HIR_EXPR_METHOD_CALL && (unsafe { (*cr).args as usize }) == 0 {
+        let mn_v = unsafe { (*cr).method_name.v };
+        if mn_v != 0u32 {
+            let msv = interner_get(interner, StrId { v: mn_v });
+            if fre_sv_eq_str(view(msv), "len") {
+                let recv = unsafe { (*cr).receiver as *const HirExpr };
+                if (recv as usize) != 0 && (unsafe { (*recv).kind }) == HIR_EXPR_PATH {
+                    let csym = unsafe { (*recv).path.symbol.v };
+                    if csym != 0u32 {
+                        return PanBoundsGuard {
+                            idx_sym: idx_sym,
+                            has_const: false,
+                            const_upper: 0u64,
+                            container_sym: csym,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 3: `idx < len(container)` (1-arg builtin `len` call on a path symbol).
+    if rk == HIR_EXPR_CALL {
+        let callee = unsafe { (*cr).callee as *const HirExpr };
+        let arg0 = unsafe { (*cr).args as *const HirExpr };
+        if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_EXPR_PATH &&
+           (arg0 as usize) != 0 && (unsafe { (*arg0).next as usize }) == 0 &&
+           (unsafe { (*arg0).kind }) == HIR_EXPR_PATH {
+            let cn_v = unsafe { (*callee).path.name.v };
+            if cn_v != 0u32 {
+                let cnsv = interner_get(interner, StrId { v: cn_v });
+                if fre_sv_eq_str(view(cnsv), "len") {
+                    let csym = unsafe { (*arg0).path.symbol.v };
+                    if csym != 0u32 {
+                        return PanBoundsGuard {
+                            idx_sym: idx_sym,
+                            has_const: false,
+                            const_upper: 0u64,
+                            container_sym: csym,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    pan_bounds_guard_clone(outer)
+}
+
+fn pan_check_no_panic_expr(
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>,
+    expr: *mut HirExpr,
+    guard: view<PanBoundsGuard>
+) {
+    let mut cur = expr;
+    while (cur as usize) != 0 {
+        let k = unsafe { (*cur).kind };
+        let sp = unsafe { (*cur).span };
+        if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+            let mut handled_call = false;
+            if k == HIR_EXPR_CALL {
+                let callee: *mut HirExpr = unsafe { (*cur).callee };
+                if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+                    let cn_v = unsafe { (*callee).path.name.v };
+                    if cn_v != 0u32 {
+                        let cnsv = interner_get(interner, StrId { v: cn_v });
+                        if pan_is_explicit_panic_name(view(cnsv)) {
+                            let cname = fre_arena_clone_sv(mut_view(sink.arena), view(cnsv));
+                            pan_report_no_panic_violation(mut_view(*sink), view(sp), "explicit_panic", cname);
+                            handled_call = true;
+                        }
+                    }
+                }
+            }
+            if !handled_call {
+                let target = pan_resolve_call_target(hir_file, thir, cur as *const HirExpr);
+                if (target as usize) != 0 {
+                    let tk = unsafe { (*target).kind };
+                    if tk == HIR_ITEM_FN {
+                        let tname_v = unsafe { (*target).name.v };
+                        let tnsv = interner_get(interner, StrId { v: tname_v });
+                        if pan_is_explicit_panic_name(view(tnsv)) {
+                            let cname = fre_arena_clone_sv(mut_view(sink.arena), view(tnsv));
+                            pan_report_no_panic_violation(mut_view(*sink), view(sp), "explicit_panic", cname);
+                        } else if (unsafe { (*target).is_no_panic }) {
+                            // Allowed: callee is explicitly `@no_panic` (including `@no_panic extern "C" fn`).
+                        } else if pan_item_has_intrinsic_attr(interner, unsafe { (*target).attrs }) &&
+                                  pan_is_panic_free_intrinsic_name(view(tnsv)) {
+                            // Allowed: total compiler intrinsic (e.g., wrapping_add, checked_add, size_of).
+                        } else {
+                            // Non-@no_panic function or unannotated extern "C" function (AXS-PAN-014, AXS-PAN-023).
+                            let cname = fre_arena_clone_sv(mut_view(sink.arena), view(tnsv));
+                            pan_report_no_panic_violation(mut_view(*sink), view(sp), "may_panic_call", cname);
+                        }
+                    }
+                } else if k == HIR_EXPR_CALL {
+                    let callee: *mut HirExpr = unsafe { (*cur).callee };
+                    if !pan_expr_is_enum_ctor_or_builtin_len(hir_file, thir, interner, callee as *const HirExpr) {
+                        let ctid = thir_get_expr_type(thir, callee as *const HirExpr);
+                        let cr = fre_resolve_tid(thir, ctid);
+                        if cr.v != 0u32 {
+                            let ct = type_get(view(thir.interner), cr);
+                            if (ct as usize) != 0 {
+                                let ctk = unsafe { (*ct).kind };
+                                if ctk == TY_FN || ctk == TY_CLOSURE {
+                                    pan_report_no_panic_violation(mut_view(*sink), view(sp), "may_panic_call", StrView { ptr: 0 as *const u8, len: 0 });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if k == HIR_EXPR_CALL {
+                pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).callee }, guard);
+            } else {
+                pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).receiver }, guard);
+            }
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).args }, guard);
+        } else if k == HIR_EXPR_BINARY {
+            let op = unsafe { (*cur).op };
+            let etid = thir_get_expr_type(thir, cur as *const HirExpr);
+            let er = fre_resolve_tid(thir, etid);
+            if er.v != 0u32 {
+                let et = type_get(view(thir.interner), er);
+                if (et as usize) != 0 && pan_is_int_ty(unsafe { (*et).kind }) {
+                    if op == BINOP_ADD || op == BINOP_SUB || op == BINOP_MUL || op == BINOP_DIV || op == BINOP_REM {
+                        pan_report_no_panic_violation(mut_view(*sink), view(sp), "checked_arith", StrView { ptr: 0 as *const u8, len: 0 });
+                    } else if op == BINOP_SHL || op == BINOP_SHR {
+                        let mut shift_ok = false;
+                        let r_expr: *mut HirExpr = unsafe { (*cur).right };
+                        let mut sh_val: i64 = 0i64;
+                        if pan_parse_const_int_expr(r_expr as *const HirExpr, mut_view(sh_val)) {
+                            let bw = pan_int_bit_width(unsafe { (*et).kind });
+                            if sh_val >= 0i64 && (sh_val as u64) < bw {
+                                shift_ok = true;
+                            }
+                        }
+                        if !shift_ok {
+                            pan_report_no_panic_violation(mut_view(*sink), view(sp), "checked_shift", StrView { ptr: 0 as *const u8, len: 0 });
+                        }
+                    }
+                }
+            }
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).left }, guard);
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).right }, guard);
+        } else if k == HIR_EXPR_UNARY {
+            let op = unsafe { (*cur).op };
+            if op == UNOP_NEG {
+                let etid = thir_get_expr_type(thir, cur as *const HirExpr);
+                let er = fre_resolve_tid(thir, etid);
+                if er.v != 0u32 {
+                    let et = type_get(view(thir.interner), er);
+                    // Allow negative integer literals like `-1i32`, reject dynamic `-x`.
+                    let inner: *mut HirExpr = unsafe { (*cur).inner };
+                    let is_lit = (inner as usize) != 0 && (unsafe { (*inner).kind }) == HIR_EXPR_LITERAL;
+                    if (et as usize) != 0 && pan_is_int_ty(unsafe { (*et).kind }) && !is_lit {
+                        pan_report_no_panic_violation(mut_view(*sink), view(sp), "checked_arith", StrView { ptr: 0 as *const u8, len: 0 });
+                    }
+                }
+            }
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).inner }, guard);
+        } else if k == HIR_EXPR_CAST {
+            let etid = thir_get_expr_type(thir, cur as *const HirExpr);
+            let er = fre_resolve_tid(thir, etid);
+            if er.v != 0u32 {
+                let et = type_get(view(thir.interner), er);
+                if (et as usize) != 0 && (unsafe { (*et).kind }) == TY_CHAR {
+                    let mut char_ok = false;
+                    let mut cv: i64 = 0i64;
+                    if pan_parse_const_int_expr(unsafe { (*cur).inner as *const HirExpr }, mut_view(cv)) {
+                        if cv >= 0i64 && cv <= 0x10FFFFi64 && !(cv >= 0xD800i64 && cv <= 0xDFFFi64) {
+                            char_ok = true;
+                        }
+                    }
+                    if !char_ok {
+                        pan_report_no_panic_violation(mut_view(*sink), view(sp), "checked_cast", StrView { ptr: 0 as *const u8, len: 0 });
+                    }
+                }
+            }
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).inner }, guard);
+        } else if k == HIR_EXPR_INDEX {
+            let base: *mut HirExpr = unsafe { (*cur).base };
+            let idx_e: *mut HirExpr = unsafe { (*cur).index_arg };
+            let mut proven_in_bounds = false;
+            let mut arr_len: u64 = 0u64;
+            let has_fixed_len = pan_array_fixed_len(thir, base as *const HirExpr, mut_view(arr_len));
+            if has_fixed_len {
+                let mut iv: i64 = 0i64;
+                if pan_parse_const_int_expr(idx_e as *const HirExpr, mut_view(iv)) {
+                    if iv >= 0i64 && (iv as u64) < arr_len {
+                        proven_in_bounds = true;
+                    }
+                }
+            }
+            if !proven_in_bounds && guard.idx_sym != 0u32 && (idx_e as usize) != 0 &&
+               (unsafe { (*idx_e).kind }) == HIR_EXPR_PATH &&
+               (unsafe { (*idx_e).path.symbol.v }) == guard.idx_sym {
+                if guard.has_const {
+                    if has_fixed_len && guard.const_upper <= arr_len {
+                        proven_in_bounds = true;
+                    }
+                } else if guard.container_sym != 0u32 && (base as usize) != 0 &&
+                          (unsafe { (*base).kind }) == HIR_EXPR_PATH &&
+                          (unsafe { (*base).path.symbol.v }) == guard.container_sym {
+                    proven_in_bounds = true;
+                }
+            }
+            if !proven_in_bounds {
+                pan_report_no_panic_violation(mut_view(*sink), view(sp), "checked_bounds", StrView { ptr: 0 as *const u8, len: 0 });
+            }
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), base, guard);
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), idx_e, guard);
+        } else if k == HIR_EXPR_IF {
+            let cond: *mut HirExpr = unsafe { (*cur).cond };
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), cond, guard);
+            let then_guard = pan_extract_bounds_guard(thir, interner, cond as *const HirExpr, guard);
+            pan_check_no_panic_block(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).block }, view(then_guard));
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).else_branch }, guard);
+        } else if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_LOOP || k == HIR_EXPR_COMPTIME {
+            pan_check_no_panic_block(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).block }, guard);
+        } else if k == HIR_EXPR_WHILE {
+            let cond: *mut HirExpr = unsafe { (*cur).cond };
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), cond, guard);
+            let body_guard = pan_extract_bounds_guard(thir, interner, cond as *const HirExpr, guard);
+            pan_check_no_panic_block(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).block }, view(body_guard));
+        } else if k == HIR_EXPR_FOR {
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).iter }, guard);
+            pan_check_no_panic_block(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).block }, guard);
+        } else if k == HIR_EXPR_MATCH {
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).cond }, guard);
+            let mut arm: *mut HirMatchArm = unsafe { (*cur).arms };
+            while (arm as usize) != 0 {
+                pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*arm).guard }, guard);
+                pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*arm).body }, guard);
+                arm = unsafe { (*arm).next };
+            }
+        } else if k == HIR_EXPR_FIELD || k == HIR_EXPR_TUPLE_INDEX {
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).base }, guard);
+        } else if k == HIR_EXPR_TUPLE || k == HIR_EXPR_ARRAY {
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).elems }, guard);
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).count_expr }, guard);
+        } else if k == HIR_EXPR_STRUCT {
+            let mut fi: *mut HirFieldInit = unsafe { (*cur).fields };
+            while (fi as usize) != 0 {
+                pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*fi).expr }, guard);
+                fi = unsafe { (*fi).next };
+            }
+        } else if k == HIR_EXPR_RANGE {
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).start_expr }, guard);
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).end_expr }, guard);
+        } else if k == HIR_EXPR_VIEW || k == HIR_EXPR_TRY || k == HIR_EXPR_JUMP || k == HIR_EXPR_AWAIT || k == HIR_EXPR_YIELD {
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).inner }, guard);
+        } else if k == HIR_EXPR_CLOSURE {
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), unsafe { (*cur).body }, guard);
+        }
+        cur = unsafe { (*cur).next };
+    }
+}
+
+fn pan_check_no_panic_block(
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>,
+    blk: *mut HirBlock,
+    guard: view<PanBoundsGuard>
+) {
+    if (blk as usize) == 0 {
+        return;
+    }
+    let mut cur_guard = pan_bounds_guard_clone(guard);
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        let sk: u8 = unsafe { (*s).kind };
+        if sk == HIR_STMT_LET || sk == HIR_STMT_EXPR {
+            let se = unsafe { (*s).expr };
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), se, view(cur_guard));
+            pan_check_no_panic_block(hir_file, thir, interner, mut_view(*sink), unsafe { (*s).else_block }, view(cur_guard));
+            if cur_guard.idx_sym != 0u32 {
+                if pan_expr_may_mutate_sym(se as *const HirExpr, interner, cur_guard.idx_sym) ||
+                   pan_expr_may_mutate_sym(se as *const HirExpr, interner, cur_guard.container_sym) {
+                    cur_guard = pan_bounds_guard_none();
+                }
+            }
+        } else if sk == HIR_STMT_ASSIGN {
+            let sl = unsafe { (*s).left };
+            let sr = unsafe { (*s).right };
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), sl, view(cur_guard));
+            pan_check_no_panic_expr(hir_file, thir, interner, mut_view(*sink), sr, view(cur_guard));
+            if cur_guard.idx_sym != 0u32 {
+                let lsym = pan_expr_root_path_sym(sl as *const HirExpr);
+                if lsym == cur_guard.idx_sym || (cur_guard.container_sym != 0u32 && lsym == cur_guard.container_sym) ||
+                   pan_expr_may_mutate_sym(sr as *const HirExpr, interner, cur_guard.idx_sym) ||
+                   pan_expr_may_mutate_sym(sr as *const HirExpr, interner, cur_guard.container_sym) {
+                    cur_guard = pan_bounds_guard_none();
+                }
+            }
+        }
+        s = unsafe { (*s).next };
+    }
+}
+
+fn pan_check_item(
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    sink: mut_view<DiagSink>,
+    interner: view<StrInterner>,
+    it: *mut HirItem
+) {
+    if (it as usize) == 0 {
+        return;
+    }
+    let ik = unsafe { (*it).kind };
+
+    // 1. `@no_panic` placement check (AXS-PAN-014 rule 1): only valid on `fn` / trait method / `extern fn`.
+    if (unsafe { (*it).is_no_panic }) && ik != HIR_ITEM_FN {
+        fre_report_simple_diag(mut_view(*sink), AX_TYPE_INVALID_NO_PANIC_ATTR, unsafe { (*it).span });
+    }
+
+    // 2. Invalid cross-FFI unwind attributes (`@unwind`, `@ffi_unwind`) (AXS-PAN-022 rule 2).
+    if unsafe { (*it).has_invalid_ffi_unwind } {
+        fre_report_simple_diag(mut_view(*sink), AX_FFI_INVALID_UNWIND_CONTRACT, unsafe { (*it).span });
+    }
+
+    // 3. `@ffi_panic_adapter(error_code = <const_int>)` validation (AXS-PAN-022).
+    if unsafe { (*it).has_ffi_panic_adapter } {
+        let mut valid_adapter = false;
+        if ik == HIR_ITEM_FN && (unsafe { (*it).abi.v }) != 0u32 {
+            // Check return type is an integer type.
+            let fn_tid = thir_get_item_type(thir, it as *const HirItem);
+            let fn_r = fre_resolve_tid(thir, fn_tid);
+            let mut ret_is_int = false;
+            if fn_r.v != 0u32 {
+                let ft = type_get(view(thir.interner), fn_r);
+                if (ft as usize) != 0 && (unsafe { (*ft).kind }) == TY_FN {
+                    let rt_r = fre_resolve_tid(thir, unsafe { (*ft).ret_type });
+                    if rt_r.v != 0u32 {
+                        let rt = type_get(view(thir.interner), rt_r);
+                        if (rt as usize) != 0 && pan_is_int_ty(unsafe { (*rt).kind }) {
+                            ret_is_int = true;
+                        }
+                    }
+                }
+            }
+            if ret_is_int {
+                let mut attr_ptr: *mut HirAttr = 0 as *mut HirAttr;
+                if fre_item_has_attr_name(interner, unsafe { (*it).attrs }, "ffi_panic_adapter", mut_view(attr_ptr)) {
+                    let arg: *mut HirAttrArg = unsafe { (*attr_ptr).args };
+                    if (arg as usize) != 0 && (unsafe { (*arg).next as usize }) == 0 {
+                        let an_v = unsafe { (*arg).name.v };
+                        let mut name_ok = an_v == 0u32;
+                        if !name_ok {
+                            let an_sv = interner_get(interner, StrId { v: an_v });
+                            name_ok = fre_sv_eq_str(view(an_sv), "error_code");
+                        }
+                        let mut code_v: i64 = 0i64;
+                        if name_ok && pan_parse_const_int_expr(unsafe { (*arg).expr as *const HirExpr }, mut_view(code_v)) {
+                            unsafe {
+                                (*it).ffi_panic_adapter_code = code_v;
+                            }
+                            valid_adapter = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !valid_adapter {
+            fre_report_simple_diag(mut_view(*sink), AX_FFI_INVALID_UNWIND_CONTRACT, unsafe { (*it).span });
+        }
+    }
+
+    // 4. `@no_panic` body verification (AXS-PAN-014 rule 2 & AXS-PAN-023).
+    if ik == HIR_ITEM_FN && (unsafe { (*it).is_no_panic }) && (unsafe { (*it).body as usize }) != 0 {
+        let empty_guard = pan_bounds_guard_none();
+        pan_check_no_panic_block(hir_file, thir, interner, mut_view(*sink), unsafe { (*it).body }, view(empty_guard));
+    }
+
+    // Recurse into impl / trait / extern block members.
+    if ik == HIR_ITEM_IMPL || ik == HIR_ITEM_TRAIT || ik == HIR_ITEM_EXTERN_BLOCK {
+        let mut m: *mut HirItem = unsafe { (*it).members };
+        while (m as usize) != 0 {
+            pan_check_item(hir_file, thir, mut_view(*sink), interner, m);
+            m = unsafe { (*m).next };
+        }
+    }
+}
+
+fn pan_check_all_items(
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    sink: mut_view<DiagSink>,
+    interner: view<StrInterner>
+) {
+    let mut it = hir_file.items;
+    while (it as usize) != 0 {
+        if !tc_item_is_std_module(interner, it as *const HirItem) {
+            pan_check_item(hir_file, thir, mut_view(*sink), interner, it);
+        }
+        it = unsafe { (*it).next };
     }
 }
 

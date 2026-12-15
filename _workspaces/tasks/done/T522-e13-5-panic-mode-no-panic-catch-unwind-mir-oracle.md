@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T521]
 priority: 171
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver, compiler/types, compiler/mir, compiler/interp, std/panic, tests/ui/panic, tests/run/panic_oracle]
 locks: [compiler/hir, compiler/verify, compiler/diag/code.ax, std/core/prelude.ax]
 spec: [spec/SPEC-54-panic-unwinding.md, 0229, tasks/0351, tasks/0700]
 covers: [REQ-FFI-041, REQ-FFI-093, REQ-ABI-096, REQ-ABI-105]
-started: 2026-12-14 21:24:25
-agent: T522-impl
+started: 2026-12-15 06:56:58
+finished: 2026-12-15 11:08:47
 ---
 # T522 — E13.5 — --panic abort|unwind mode, @no_panic verification, catch_unwind & FFI boundary abort guards
 
@@ -45,3 +45,6 @@ Implement `--panic abort|unwind` configuration, `@no_panic` static call-graph ch
 ## Log
 - 2026-11-03 02:04:00 created by T213 (P13 phase planning)
 - 2026-12-14 21:24:25 started (attempt 1) T522-impl
+- 2026-12-15 00:00:19 requeue: RESOURCE_EXHAUSTED (code 429): Individual quota reached (resets ~127h25m) (infrastructure failure: attempt refunded)
+- 2026-12-15 06:56:58 started (attempt 1) T522-impl
+- 2026-12-15 11:08:47 accepted by QA -> done
