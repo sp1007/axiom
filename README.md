@@ -4,7 +4,7 @@
 
 **Axiom** is a self-hosted systems programming language and ahead-of-time native compiler engineered from first principles with zero external runtime, assembler, or linker dependencies.
 
-Originally bootstrapped from a minimal C11 seed (`bootstrap/axiom0/`, frozen after reaching the Phase 10 self-hosting fixed point), the compiler (`compiler/`, ~280k LOC of Axiom) and standard library (`std/`, ~29k LOC of Axiom) are written in Axiom itself and compile directly to native Windows x64 PE32+ executables (`.exe`), dynamic libraries (`.dll`), import/static libraries (`.lib`), relocatable COFF objects (`.obj`), and `.axlib`/`.axmod` module artifacts without invoking an external C compiler, assembler, or system linker.
+Originally bootstrapped from a minimal C11 seed (`bootstrap/axiom0/`, frozen after reaching the Phase 10 self-hosting fixed point), the compiler (`compiler/`, ~363k LOC of Axiom) and standard library (`std/`, ~63k LOC of Axiom) are written in Axiom itself and compile directly to native Windows x64 PE32+ executables (`.exe`), dynamic libraries (`.dll`), import/static libraries (`.lib`), relocatable COFF objects (`.obj`), and `.axlib`/`.axmod` module artifacts without invoking an external C compiler, assembler, or system linker.
 
 ---
 
@@ -12,6 +12,8 @@ Originally bootstrapped from a minimal C11 seed (`bootstrap/axiom0/`, frozen aft
 
 - **Self-Hosted Fixed Point (`axiom0` → `axiomc1` → `axiomc2`)**: `bootstrap/axiom0` (C11) is permanently frozen at the Phase 10 bootstrap boundary (`SPEC-20`). All post-bootstrap language, optimizer, linker, stdlib, and tooling features live exclusively in `compiler/` and `std/`. During bootstrap verification, host C compilers and linkers are stripped from `PATH` to guarantee hermetic code generation.
 - **Capability-Based Ownership & Safety**: Deterministic drop elaboration, move tracking, and explicit read/write view capabilities (`view<T>`, `mut_view<T>`) verified on Mid-level IR (`MIR`) prior to interpretation or native codegen (`SPEC-11`), paired with scoped `unsafe`, raw pointers, `@at(...)` fixed-address bindings, and `extern "C"` / `extern "system"` FFI.
+- **Numerics & SIMD**: Integers up to 128 bits, IEEE-754 `f16`/`f32`/`f64`, portable vector types and masks, SSE2/SSE4.1/AVX2/FMA3 code generation, per-function `@target_feature(...)`, and `@multiversion` clones selected at run time from CPU feature detection.
+- **Freestanding & Hardened Builds**: `--profile freestanding|kernel` images with zero imports, user-supplied `@panic_handler` (message plus `file:line:col`) and `@global_allocator`; safety profiles (`--safety-profile safe|system|sandbox`), constant-time `Secret<T>`, and `--hardened` (Intel CET, type-hash CFI, stack canaries, stack-clash guards).
 - **Clean, Unambiguous Syntax**:
   - Variable binding and assignment use `=` exclusively (no `:=`, no `var`).
   - Module, type, enum, and member paths use `.` exclusively (no `::`).
@@ -32,7 +34,16 @@ pub fn main() -> i32 {
 
 ## Project Status & Roadmap
 
-**Project status — what works today:** The self-hosted `axiomc` compiler runs on Windows x64, compiling Axiom programs (and itself, reaching a byte-identical Stage-2/Stage-3 fixed point) directly to native PE32+ `.exe`, `.dll`, `.lib`, and COFF `.obj` artifacts as well as executing via the deterministic MIR interpreter (`run --interp`). Phases **P0–P10** (kernel through self-hosting), **P15** (Optimizer 2.0 + linear-scan regalloc), **P18** (query engine, incremental/parallel compilation, `.axlib`/`.axmod`, Windows library kinds), and **P19** (formatter, docgen, LSP, refactor, semantic query, test runner) are completed. **Not yet there:** Linux ELF, macOS Mach-O, Wasm, ARM64, and RISC-V targets (`P16`), DWARF/PDB debug info (`P17`), cross-language C/Rust benchmark targets (`E15.7`), and full standard-library networking/ecosystem packages (`P20–P22`) are still in progress or planned.
+_Last updated: 2026-12-15._
+
+**What works today:** The self-hosted `axiomc` compiler runs on Windows x64. It compiles Axiom programs, and itself to a byte-identical Stage-2/Stage-3 fixed point, into native PE32+ `.exe`, `.dll`, `.lib`, and COFF `.obj` artifacts, and runs programs in the deterministic MIR interpreter (`run --interp`). Phases **P0–P12**, **P15**, **P18**, and **P19** are complete; the most recent gates are **P11** (concurrency & async) and **P12** (numeric, floating point & SIMD).
+
+**In progress:**
+- **P13**: the unsafe model, volatile/MMIO, freestanding, and security epics are implemented. Native unwinding is still open: `--panic unwind` and `std.panic.catch_unwind` currently unwind in the MIR interpreter only. The remaining `@at` fixed-address and module-relative binding work is also open.
+- **P14**: `comptime` functions and const generics, plus the front end for generators (`gen fn` / `yield`), have landed. Reflection/derive, generator lowering, and `dyn` vtables have not.
+- **P20**: workspaces, the package manager, registry, reproducible builds, ABI checks, plugins, and SDK bundles are implemented. Polyglot bindings (C header import and SDK export) remain.
+
+**Not available yet:** Windows x64 is the only supported target. Linux ELF, macOS Mach-O, Wasm, ARM64, and RISC-V (`P16`) have specifications but no backend. DWARF/PDB debug info (`P17`), the rest of the standard library (`P21`), GPU compute (`P22`), and the v1.0 release (`P23`) are planned.
 
 Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisions/ADR-*`), requirement traceability (`spec/requirements/`), and the binding phase graph live in [`spec/ROADMAP.md`](spec/ROADMAP.md).
 
@@ -40,12 +51,16 @@ Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisi
 |-------|-----------|--------|
 | **P0–P9** | Kernel, lexer/parser, resolver/HIR, typechecker/traits/generics, ownership/capabilities/drop, MIR interpreter, x86-64 native backend, FFI, self-host `std` subset | **Completed** |
 | **P10** | Self-hosting compiler port (`compiler/`) & Stage-1/Stage-2 fixed point (`T087`; `axiom0` frozen) | **Completed** |
+| **P11** | Threads, atomics, channels, structured concurrency, `async`/`await` runtime (`T311`) | **Completed** |
+| **P12** | 128-bit integers, IEEE-754 floats, SIMD, AVX2/FMA3 backend, CPU feature detection & multiversioning (`T312`) | **Completed** |
 | **P15** | Optimizer 2.0 (`OptIR`, `MemorySSA`, SROA, inlining/devirt, loop opts/BCE, vectorization, LTO/PGO) & linear-scan register allocation (`T315`) | **Completed** |
 | **P18** | Compiler Architecture 2.0: query engine, incremental & parallel compilation, `.axlib`/`.axmod` containers, separate compilation, PE32+ `.dll` & `.lib` (`T318`) | **Completed** |
 | **P19** | Developer Tooling: formatter (`fmt`), doc generator (`docgen`), LSP/VFS (`lsp`), refactoring engine (`refactor`), semantic query (`ai_query`), test runner (`T319`) | **Completed** |
-| **P11–P14** | Concurrency & `async`/`await` (`P11`), 128-bit/IEEE-754 float/SIMD (`P12`), low-level/freestanding/security (`P13`), `comptime` 2.0/reflection/generators/`dyn` (`P14`) | **In Progress** |
-| **P16–P17, P20** | Multi-target backends — Linux ELF, macOS Mach-O, Wasm, ARM64, RISC-V (`P16`), DWARF/PDB debugging (`P17`), build graph & package manager (`P20`) | **In Progress** |
-| **P21–P23** | Standard library completion (`P21`), GPU & heterogeneous compute (`P22`), v1.0 conformance & release freeze (`P23`) | **Planned** |
+| **P13** | Unsafe/UB model, volatile/MMIO, freestanding & kernel profiles, security hardening, panic strategy | **In Progress** |
+| **P14** | `comptime` 2.0, reflection & derive, generators, `dyn` | **In Progress** |
+| **P20** | Build graph, package manager, registry, plugins, SDK bundles; polyglot bindings remaining | **In Progress** |
+| **P16** | Multi-target backends: Linux ELF, macOS Mach-O, Wasm, ARM64, RISC-V | **Specified, not implemented** |
+| **P17, P21–P23** | DWARF/PDB debugging (`P17`), standard library completion (`P21`), GPU & heterogeneous compute (`P22`), v1.0 conformance & release freeze (`P23`) | **Planned** |
 
 ---
 
@@ -54,11 +69,11 @@ Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisi
 | Directory | Contents |
 |-----------|----------|
 | `compiler/` | Self-hosted `axiomc` compiler written in Axiom — see [`compiler/README.md`](compiler/README.md) for the module map, pipeline order, and core vs session-layer rules |
-| `std/` | Axiom standard library written entirely in Axiom (`core/`, `alloc/`, `collections/`, `text/`, `bytes/`, `io/`, `fs/`, `path/`, `env/`, `process/`, `time/`, `thread/`, `sync/`, `future/`, `async/`, `sys/`, `pkg/`, `vcs/`, `sdk/`, ...) |
+| `std/` | Axiom standard library written entirely in Axiom (`core/`, `alloc/`, `collections/`, `text/`, `bytes/`, `io/`, `fs/`, `path/`, `env/`, `process/`, `time/`, `thread/`, `sync/`, `future/`, `async/`, `simd/`, `security/`, `panic/`, `sys/`, `pkg/`, `vcs/`, `sdk/`, ...) |
 | `examples/` | Real CLI example programs (`wc/`, `grep/`, `json_fmt/`) with READMEs and interp/native test fixtures |
 | `bootstrap/axiom0/` | Frozen Stage-0 bootstrap compiler in C11 (`CMakeLists.txt`, `cmake/`, `src/<module>/`; ~37k LOC) |
 | `spec/` | Normative language & compiler specifications (`SPEC-*.md`), ADRs (`spec/decisions/`), `ROADMAP.md`, and requirement catalogs (`spec/requirements/`) |
-| `tests/` | 2,160+ test suites: `lex/`, `parse/`, `resolve/`, `hir/`, `typeck/`, `ui/`, `mir/`, `verify/`, `opt/`, `opt2/`, `lir/`, `mc/`, `encode/`, `obj/`, `link/`, `link2/`, `run/`, `diff/`, `std/`, `modules/`, `driver/`, `inspect/`, `conformance/`, `fuzz/`, `perf/`, `unit/`, and `selfhost/` |
+| `tests/` | ~4,200 test ids: `lex/`, `parse/`, `resolve/`, `hir/`, `typeck/`, `ui/`, `mir/`, `verify/`, `opt/`, `opt2/`, `lir/`, `mc/`, `encode/`, `obj/`, `link/`, `link2/`, `run/`, `diff/`, `std/`, `modules/`, `driver/`, `inspect/`, `conformance/`, `fuzz/`, `perf/`, `unit/`, and `selfhost/` |
 | `tools/` | Build, bootstrap, test runner, dependency cache, architecture checker, requirement tracer, and gate scripts (Python 3 standard library only — zero external packages) |
 | `docs/` | Original design & research corpus (read-only archive) |
 
@@ -135,6 +150,13 @@ build/axiomc2.exe build -O1 -o app.exe path/to/main.ax
 build/axiomc2.exe build --emit=obj -o mod.obj path/to/mod.ax
 build/axiomc2.exe build --kind dll -o plugin.dll path/to/plugin.ax
 
+# Enable CPU features, or build a hardened binary
+build/axiomc2.exe build -O1 --target-feature=+avx2,+fma -o app.exe path/to/main.ax
+build/axiomc2.exe build --hardened -o app.exe path/to/main.ax
+
+# Build a freestanding image (no OS imports)
+build/axiomc2.exe build --profile freestanding -o image.exe path/to/boot.ax
+
 # Compile and run (native by default, or via the MIR interpreter)
 build/axiomc2.exe run path/to/main.ax
 build/axiomc2.exe run --interp path/to/main.ax
@@ -202,7 +224,7 @@ build/axiomc2.exe run --interp examples/json_fmt/main.ax -- tests/examples/fixtu
 All test and verification tools live in `tools/` and use Python 3's standard library exclusively:
 
 ```powershell
-# List all discovered tests (~2,160 test IDs across interp, native, and native-O1 modes)
+# List all discovered tests (~4,200 test ids, ~8,800 entries across interp, native, and native-O1 modes)
 python tools/axtest.py --list
 
 # Run specific test groups against the Stage-2 self-hosted compiler (use -j 2 on 4-core/16 GB hosts)
@@ -240,7 +262,7 @@ The badge above is the [`CI` workflow](.github/workflows/ci.yml) (push to `main`
    `axiomc2` -> `axiomc3`. The job fails unless `tools/bootstrap.py` prints `FIXED-POINT (...) OK`, i.e. the Stage-2 and
    Stage-3 compilers are byte-identical.
 2. **A fixed test subset**: `python tools/ci_hosted.py --compiler build-ci/build/axiomc.exe` runs the ids selected by
-   [`tests/ci-hosted.list`](tests/ci-hosted.list) with `tools/axtest.py -j 2 --timeout-scale 3 --no-cache` (about 3,000
+   [`tests/ci-hosted.list`](tests/ci-hosted.list) with `tools/axtest.py -j 2 --timeout-scale 3 --no-cache` (about 3,550
    test ids: every `always:` id of `tests/smoke.list`, the smoke draw with `--seed 0`, and whole groups such as
    `run/basic`, `run/str`, `ui`, `diff`, `mir`, `lex`, `lir`, `mc`, `opt`, `std/core` and the rest of the cheap groups),
    followed by `python tools/archcheck.py`. `python tools/ci_hosted.py --check` validates the list; `--dry-run` prints the
@@ -248,7 +270,7 @@ The badge above is the [`CI` workflow](.github/workflows/ci.yml) (push to `main`
    the ids measured above 120 s, and tests that need GNU `ld`/`gcc`/`objdump`, WSL or QEMU.
 3. Logs, the stage hashes and the selected ids are uploaded as the `ci-logs-windows-x64` artifact.
 
-The **full suite** (about 7,800 test entries including the selfhost bundles, many minutes each) does **not** run on a
+The **full suite** (about 8,800 test entries including the selfhost bundles, many minutes each) does **not** run on a
 hosted runner; it runs locally as the maintainers' periodic Tier-1 (non-selfhost sweep) and Tier-2 (phase-gate, `--no-cache`) full runs. Tags `v*` run the
 [`Release` workflow](.github/workflows/release.yml), which repeats the bootstrap and attaches
 `axiom-<tag>-windows-x64.zip` (`axiomc.exe`, `std/`, `LICENSE`, `NOTICE`, `README.md`) to the GitHub release.
