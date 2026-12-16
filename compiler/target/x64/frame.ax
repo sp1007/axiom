@@ -60,6 +60,16 @@ use compiler.lir.lir.LIR_INST_ATOMIC_CAS
 use compiler.lir.lir.LIR_INST_FENCE
 use compiler.lir.lir.LIR_HARDEN_CET
 use compiler.lir.lir.LIR_HARDEN_STACK_CLASH
+use compiler.lir.lir.LIR_HARDEN_UNWIND
+use compiler.obj.coff.unwind_sec_begin_fn
+use compiler.obj.coff.unwind_sec_note_op
+use compiler.obj.coff.unwind_sec_is_active
+use compiler.obj.coff.UNW_OP_PUSH_NONVOL
+use compiler.obj.coff.UNW_OP_ALLOC
+use compiler.obj.coff.UNW_OP_SET_FPREG
+use compiler.obj.coff.UNW_OP_SAVE_XMM128
+use compiler.obj.coff.unwind_sec_note_pad
+use compiler.obj.coff.unwind_sec_note_call
 use compiler.lir.lir.LIR_INST_PAUSE
 use compiler.lir.lir.LIR_INST_CT_SELECT
 use compiler.lir.lir.LIR_INST_BLACK_BOX
@@ -5857,15 +5867,25 @@ pub fn x64_emit_prologue_realigned(
     xmm_save_offset: i32,
     realign: u32
 ) {
+    // T523 (SPEC-54 AXS-PAN-013): the Windows x64 unwinder cannot follow `and rsp, -realign`, so the recorded codes describe the
+    // frame from RBP alone. Listing order (the unwinder applies it backwards): PUSH RBP, the real callee-saved pushes, `2f - k`
+    // placeholder pops (RAX, volatile, so the junk it receives is irrelevant), the XMM saves, then SET_FPREG with FrameOffset
+    // `f` (RSP := RBP - 16f, the lowest address the codes refer to). All notes are no-ops unless the function is recorded.
+    let mut pushed: u32 = 0u32;
     x64_push_r(mut_view(*sec), REG_RBP);
+    unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, REG_RBP as u8, 0u32);
     x64_mov_rr(mut_view(*sec), 8u8, REG_RBP, REG_RSP);
-    if (callee_mask & (1u32 << (REG_RBX as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_RBX); }
-    if (callee_mask & (1u32 << (REG_RSI as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_RSI); }
-    if (callee_mask & (1u32 << (REG_RDI as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_RDI); }
-    if (callee_mask & (1u32 << (REG_R12 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R12); }
-    if (callee_mask & (1u32 << (REG_R13 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R13); }
-    if (callee_mask & (1u32 << (REG_R14 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R14); }
-    if (callee_mask & (1u32 << (REG_R15 as u32))) != 0u32 { x64_push_r(mut_view(*sec), REG_R15); }
+    let order: [7]i32 = [REG_RBX, REG_RSI, REG_RDI, REG_R12, REG_R13, REG_R14, REG_R15];
+    let mut oi: usize = 0;
+    while oi < 7 {
+        let reg: i32 = order[oi];
+        if (callee_mask & (1u32 << (reg as u32))) != 0u32 {
+            x64_push_r(mut_view(*sec), reg);
+            unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, reg as u8, 0u32);
+            pushed = pushed + 1u32;
+        }
+        oi = oi + 1;
+    }
 
     x64_and_ri(mut_view(*sec), 8u8, REG_RSP, 0 - (realign as i32));
     x64_test_rm(mut_view(*sec), 4u8, REG_RAX, x64_mem_base(REG_RSP));
@@ -5887,6 +5907,7 @@ pub fn x64_emit_prologue_realigned(
         }
     }
 
+    let mut xmm_count: u32 = 0u32;
     if (callee_mask & 0xFFC00000u32) != 0u32 && xmm_save_offset != 0 {
         let mut cur_off: i32 = xmm_save_offset;
         let mut r: i32 = REG_XMM6;
@@ -5894,9 +5915,44 @@ pub fn x64_emit_prologue_realigned(
             if (callee_mask & (1u32 << (r as u32))) != 0u32 {
                 x64_movaps_mr(mut_view(*sec), x64_mem_frame_rbp(cur_off), r);
                 cur_off = cur_off - 16;
+                xmm_count = xmm_count + 1u32;
             }
             r = r + 1;
         }
+    }
+
+    if unwind_sec_is_active(view(*sec)) {
+        // FrameOffset `f`: RBP - 16f must be at or below every address the codes name (the pushes and the XMM slots).
+        let mut f: u32 = (pushed + 1u32) / 2u32;
+        if xmm_count > 0u32 {
+            let lowest: i32 = xmm_save_offset - 16 * ((xmm_count as i32) - 1);
+            if lowest < 0 {
+                let need: u32 = (((0 - lowest) as u32) + 15u32) / 16u32;
+                if need > f {
+                    f = need;
+                }
+            }
+        }
+        // A frame whose callee-saved area is further than 240 bytes below RBP cannot be described: hard error.
+        assert(f <= 15u32);
+        let mut fake: u32 = 2u32 * f - pushed;
+        while fake > 0u32 {
+            unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, REG_RAX as u8, 0u32);
+            fake = fake - 1u32;
+        }
+        if xmm_count > 0u32 {
+            let mut cur2: i32 = xmm_save_offset;
+            let mut r2: i32 = REG_XMM6;
+            while r2 <= REG_XMM15 {
+                if (callee_mask & (1u32 << (r2 as u32))) != 0u32 {
+                    let rel: i32 = cur2 + 16 * (f as i32);
+                    unwind_sec_note_op(mut_view(*sec), UNW_OP_SAVE_XMM128, (r2 - REG_XMM0) as u8, rel as u32);
+                    cur2 = cur2 - 16;
+                }
+                r2 = r2 + 1;
+            }
+        }
+        unwind_sec_note_op(mut_view(*sec), UNW_OP_SET_FPREG, 0u8, f);
     }
 }
 
@@ -5936,12 +5992,71 @@ pub fn x64_emit_epilogue_realigned(
     x64_pop_r(mut_view(*sec), REG_RBP);
 }
 
+// T523 (SPEC-54 AXS-PAN-013): the normal prologue of an unwind-mode frame. Same bytes as `x64_emit_prologue_masked`
+// (callee-saved pushes in the order RBX, RSI, RDI, R12..R15, then the frame allocation with the >4096-byte probe loop and the
+// XMM6..XMM15 saves), but every semantic step is also reported to the section's Windows x64 unwind recorder (never by decoding
+// the emitted bytes). Kept here, not in `encode.ax`, because the encoder tests embed `encode.ax` with a minimal `coff` stub.
+fn x64_emit_prologue_unwind(sec: mut_view<Section>, frame_size: u32, callee_mask: u32, xmm_save_offset: i32) {
+    let mut pushed: u32 = 0u32;
+    x64_push_r(mut_view(*sec), REG_RBP);
+    unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, REG_RBP as u8, 0u32);
+    x64_mov_rr(mut_view(*sec), 8u8, REG_RBP, REG_RSP);
+    unwind_sec_note_op(mut_view(*sec), UNW_OP_SET_FPREG, 0u8, 0u32);
+    let order: [7]i32 = [REG_RBX, REG_RSI, REG_RDI, REG_R12, REG_R13, REG_R14, REG_R15];
+    let mut oi: usize = 0;
+    while oi < 7 {
+        let reg: i32 = order[oi];
+        if (callee_mask & (1u32 << (reg as u32))) != 0u32 {
+            x64_push_r(mut_view(*sec), reg);
+            unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, reg as u8, 0u32);
+            pushed = pushed + 8u32;
+        }
+        oi = oi + 1;
+    }
+    if frame_size > 0u32 {
+        if frame_size > 4096u32 {
+            x64_mov_ri(mut_view(*sec), 8u8, REG_RAX, frame_size as i64);
+            let probe_start = sec.bytes_len as u32;
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RSP, 4096);
+            let rsp_mem = x64_mem_base(REG_RSP);
+            x64_test_rm(mut_view(*sec), 4u8, REG_RAX, rsp_mem);
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RAX, 4096);
+            x64_cmp_ri(mut_view(*sec), 8u8, REG_RAX, 4096);
+            let rel8 = x64_compute_rel8(sec.bytes_len as u32, 2u32, probe_start);
+            x64_jcc8(mut_view(*sec), CC_A, rel8);
+            x64_sub_rr(mut_view(*sec), 8u8, REG_RSP, REG_RAX);
+        } else {
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RSP, frame_size as i32);
+        }
+        unwind_sec_note_op(mut_view(*sec), UNW_OP_ALLOC, 0u8, frame_size);
+    }
+    if (callee_mask & 0xFFC00000u32) != 0u32 && xmm_save_offset != 0 {
+        let mut cur_off: i32 = xmm_save_offset;
+        let mut r: i32 = REG_XMM6;
+        while r <= REG_XMM15 {
+            if (callee_mask & (1u32 << (r as u32))) != 0u32 {
+                x64_movaps_mr(mut_view(*sec), x64_mem_frame_rbp(cur_off), r);
+                // SAVE_XMM128 offsets are relative to the RSP at the end of the prologue.
+                let rsp_rel: i32 = cur_off + (pushed as i32) + (frame_size as i32);
+                unwind_sec_note_op(mut_view(*sec), UNW_OP_SAVE_XMM128, (r - REG_XMM0) as u8, rsp_rel as u32);
+                cur_off = cur_off - 16;
+            }
+            r = r + 1;
+        }
+    }
+}
+
 pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayout>) {
     let kind = x64_frame_kind(layout);
     if kind == X64_FRAME_KIND_NAKED {
         return;
     }
     let hf = x64_frame_hardening_flags(layout);
+    // T523: a normal, non-realigned frame of an unwind-mode program gets Windows x64 unwind info; the recorder is
+    // opened before the first prologue byte (it is a no-op for every other frame).
+    if (hf & LIR_HARDEN_UNWIND) != 0u32 && kind == X64_FRAME_KIND_NORMAL {
+        unwind_sec_begin_fn(mut_view(*sec));
+    }
     if (hf & LIR_HARDEN_CET) != 0u32 {
         x64_endbr64(mut_view(*sec));
     }
@@ -5956,7 +6071,16 @@ pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayo
     } else if x64_frame_has_meta(layout) {
         let mask = x64_frame_callee_saved_mask(layout);
         let xmm_off = x64_frame_xmm_save_offset(layout);
-        x64_emit_prologue_masked(mut_view(*sec), layout.frame_size, mask, xmm_off);
+        if (hf & LIR_HARDEN_UNWIND) != 0u32 && kind == X64_FRAME_KIND_NORMAL {
+            x64_emit_prologue_unwind(mut_view(*sec), layout.frame_size, mask, xmm_off);
+        } else {
+            x64_emit_prologue_masked(mut_view(*sec), layout.frame_size, mask, xmm_off);
+        }
+    } else if (hf & LIR_HARDEN_UNWIND) != 0u32 && kind == X64_FRAME_KIND_NORMAL {
+        // `x64_emit_prologue_size` saves every callee-saved GPR (RBX, RSI, RDI, R12..R15).
+        let all_gpr: u32 = (1u32 << (REG_RBX as u32)) | (1u32 << (REG_RSI as u32)) | (1u32 << (REG_RDI as u32)) |
+            (1u32 << (REG_R12 as u32)) | (1u32 << (REG_R13 as u32)) | (1u32 << (REG_R14 as u32)) | (1u32 << (REG_R15 as u32));
+        x64_emit_prologue_unwind(mut_view(*sec), layout.frame_size, all_gpr, 0);
     } else {
         x64_emit_prologue_size(mut_view(*sec), layout.frame_size);
     }
@@ -6546,7 +6670,12 @@ pub fn x64_encode_mi_inst(
     } else if opc == X64_MI_LFENCE {
         x64_lfence(mut_view(*sec));
     } else if opc == X64_MI_ENDBR64 {
-        x64_endbr64(mut_view(*sec));
+        if inst.unwind_bb != 0u32 {
+            // T523: landing-pad marker; it only records the pad offset (no bytes).
+            unwind_sec_note_pad(mut_view(*sec), inst.unwind_bb);
+        } else {
+            x64_endbr64(mut_view(*sec));
+        }
     } else if opc == X64_MI_KCFI_CHECK {
         if k0 == X64_OP_REG && k1 == X64_OP_IMM {
             x64_emit_kcfi_check(mut_view(*sec), inst.ops[0usize].reg, inst.ops[1usize].imm as u32);
@@ -7299,6 +7428,9 @@ pub fn x64_encode_mi_inst_obj(
             x64_call_extern(mut_view(*sec), mut_view(*obj), inst.msg);
         } else if inst.op_count > 0u8 && inst.ops[0usize].kind == X64_OP_REG {
             x64_call_r(mut_view(*sec), inst.ops[0usize].reg);
+        }
+        if inst.unwind_bb != 0u32 {
+            unwind_sec_note_call(mut_view(*sec), inst.unwind_bb);
         }
     } else if opc == X64_MI_LEA && inst.ops[0usize].kind == X64_OP_REG && inst.ops[1usize].kind == X64_OP_SYM {
         if (inst.msg as usize) != 0 {

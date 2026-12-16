@@ -166,6 +166,7 @@ use compiler.types.types.ax_type_reset
 use compiler.types.types.capture_at
 use compiler.types.types.intern_array_ty
 use compiler.types.types.intern_fn_ty
+use compiler.types.types.TY_PANIC_UNWIND
 use compiler.types.types.intern_singleton
 use compiler.types.types.intern_slice_ty
 use compiler.types.types.intern_type
@@ -283,6 +284,11 @@ use compiler.mir.mir.MIR_HW_FENCE_SFENCE
 use compiler.mir.mir.MIR_VOLATILE_TAG_BLACK_BOX
 use compiler.mir.mir.MIR_ATOMIC_TAG_CT_SELECT
 use compiler.mir.mir.MIR_TERM_ASSERT
+use compiler.mir.mir.MIR_TERM_UNREACHABLE
+use compiler.mir.mir.MIR_CLEANUP_NONE
+use compiler.mir.mir.MIR_CLEANUP_RESUME
+use compiler.mir.mir.MIR_CLEANUP_FFI_ABORT
+use compiler.mir.mir.MIR_CLEANUP_DOUBLE_PANIC_ABORT
 use compiler.mir.mir.MIR_TERM_CALL
 use compiler.mir.mir.MIR_TERM_DROP
 use compiler.mir.mir.MIR_TERM_GOTO
@@ -444,6 +450,7 @@ use compiler.lir.lir.LIR_HARDEN_KCFI
 use compiler.lir.lir.LIR_HARDEN_STACK_PROTECTOR
 use compiler.lir.lir.LIR_HARDEN_STACK_CLASH
 use compiler.lir.lir.LIR_HARDEN_ZERO_PADDING
+use compiler.lir.lir.LIR_HARDEN_UNWIND
 use compiler.lir.lir.LIR_PREFETCH_NTA
 use compiler.lir.lir.LIR_PREFETCH_T2
 use compiler.lir.lir.LIR_PREFETCH_T1
@@ -7636,6 +7643,239 @@ fn lower_print_int128_call(
     finish_jmp_bb(mut_view(*b), emit_bb, call_target_v);
 }
 
+// --- T523 (SPEC-54 AXS-PAN-010..013, REQ-FFI-094): native cleanup landing pads, catch_unwind, resume_unwind ---
+//
+// Under `--panic unwind` an assert is a conditional branch to a panic block that raises through the runtime
+// (`__ax_unwind_raise`, a `RaiseException` wrapper emitted by the linker); the raise unwinds the native frames via
+// their Windows x64 unwind info and the `__C_specific_handler` scope tables the encoder derives from the call
+// sites that carry an `unwind_bb` landing pad. A pad runs the shared MIR cleanup chain (flag-guarded `Drop`
+// calls) which ends in `__ax_unwind_resume` (re-raise), an FFI abort or a double-panic abort.
+
+fn lb_unwind_mode(b: view<LirBuilder>) -> bool {
+    (b.interner as usize) != 0 && (unsafe { (*b.interner).panic_strategy }) == TY_PANIC_UNWIND
+}
+
+// The MIR block id `tgt` when it is an effective unwind edge (a cleanup block that does real work), else 0.
+fn lb_unwind_edge(b: view<LirBuilder>, tgt: u32) -> u32 {
+    if !lb_unwind_mode(b) || tgt == 0u32 || (b.mir as usize) == 0 {
+        return 0u32;
+    }
+    if (tgt as usize) >= (unsafe { (*b.mir).bb_count }) {
+        return 0u32;
+    }
+    let t = unsafe { mir_bb_at((*b.mir).bbs, tgt as usize) };
+    if !(unsafe { (*t).is_cleanup }) {
+        return 0u32;
+    }
+    if (unsafe { (*t).cleanup_kind }) == MIR_CLEANUP_NONE && (unsafe { (*t).terminator.kind }) == MIR_TERM_UNREACHABLE {
+        return 0u32;
+    }
+    tgt
+}
+
+// `sv` is `name` or `name` followed by a non-identifier character (a monomorphised `name<T>` instance).
+fn lb_sym_is(sv: StrView, name: Str) -> bool {
+    let nv = lb_str_view(name);
+    let slen_v: usize = sv.len;
+    let nlen_v: usize = nv.len;
+    if slen_v < nlen_v || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < nlen_v {
+        let a = unsafe { *((sv.ptr as usize + i) as *const u8) };
+        let c = unsafe { *((nv.ptr as usize + i) as *const u8) };
+        if a != c {
+            return false;
+        }
+        i = i + 1;
+    }
+    if slen_v == nlen_v {
+        return true;
+    }
+    let nx = unsafe { *((sv.ptr as usize + nlen_v) as *const u8) };
+    let is_ident = (nx >= 48u8 && nx <= 57u8) || (nx >= 65u8 && nx <= 90u8) || (nx >= 97u8 && nx <= 122u8) || nx == 95u8;
+    !is_ident
+}
+
+// Emits `call name(a0[, a1])` of a runtime routine returning unit; `unwind_v` is its landing-pad LIR block (0 none).
+fn lb_emit_rt_call(b: mut_view<LirBuilder>, name: Str, nargs: usize, a0: u32, a1: u32, unwind_v: u32) {
+    let unit_ty: u32 = unsafe { (*b.interner).t_unit.v };
+    let mut ptys: *mut TypeId = 0 as *mut TypeId;
+    if nargs > 0 {
+        ptys = unsafe { arena_alloc_raw(mut_view(*b.arena), lir_mul_usize(nargs, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId };
+        let v0 = unsafe { lir_vreg_at(b.vregs, a0 as usize) };
+        unsafe { (*typeid_at(ptys, 0)).v = (*v0).ty.v; }
+        if nargs > 1 {
+            let v1 = unsafe { lir_vreg_at(b.vregs, a1 as usize) };
+            unsafe { (*typeid_at(ptys, 1)).v = (*v1).ty.v; }
+        }
+    }
+    let callee_ty = unsafe {
+        intern_fn_ty(mut_view(*b.interner), false, StrId { v: 0u32 }, ptys, nargs, TypeId { v: unit_ty })
+    };
+    let mut k: usize = 0;
+    while k < nargs {
+        let ainst = push_new_inst(mut_view(*b), LIR_INST_ABI_ARG);
+        unsafe {
+            (*ainst).dest.v = LIR_VREG_NONE;
+            (*ainst).index = k as u32;
+            (*ainst).val.v = if k == 0 { a0 } else { a1 };
+        }
+        k = k + 1;
+    }
+    let nm = lb_str_view(name);
+    let call_inst = push_new_inst(mut_view(*b), LIR_INST_CALL);
+    unsafe {
+        (*call_inst).sym_name = nm.ptr;
+        (*call_inst).sym_len = nm.len;
+        (*call_inst).callee_ty.v = callee_ty.v;
+        (*call_inst).dst_addr.v = LIR_VREG_NONE;
+        (*call_inst).callee_vreg.v = LIR_VREG_NONE;
+        (*call_inst).unwind_bb = unwind_v;
+    }
+}
+
+// Fills LIR block `pbb` (already added): raise a panic carrying `msg`, then loop (the raise never returns; the
+// self-jump keeps the return address of the raise call inside the function so the unwinder finds this frame).
+fn lb_emit_panic_block(b: mut_view<LirBuilder>, pbb: usize, msg_ptr: *const u8, msg_len: usize, unwind_v: u32) {
+    b.cur_bb = pbb;
+    b.cur_inst_count = 0;
+    let str_ty: u32 = unsafe { (*b.interner).t_str.v };
+    let sv = emit_const_str(mut_view(*b), msg_ptr, msg_len, str_ty);
+    lb_emit_rt_call(mut_view(*b), "__ax_unwind_raise", 1, sv, LIR_VREG_NONE, unwind_v);
+    finish_jmp_bb(mut_view(*b), pbb, pbb as u32);
+}
+
+// Terminal of a MIR cleanup chain (`cleanup_kind != NONE`): resume the unwind, return the FFI adapter code, or abort.
+fn lb_lower_cleanup_terminal(b: mut_view<LirBuilder>, ck: u8, bb_idx: usize) {
+    if ck == MIR_CLEANUP_RESUME && (unsafe { (*b.mir).has_ffi_panic_adapter }) {
+        let ret_ty_v: u32 = unsafe { (*lir_slot_at(b.slots, 0)).ty.v };
+        let slot0 = emit_stack_addr(mut_view(*b), 0u32);
+        let code_v = emit_const(mut_view(*b), (unsafe { (*b.mir).ffi_panic_adapter_code }) as u64, ret_ty_v);
+        emit_store(mut_view(*b), slot0, code_v);
+        let bb_ptr = finish_bb_insts(mut_view(*b), bb_idx);
+        unsafe {
+            lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_RETURN);
+        }
+        return;
+    }
+    if ck == MIR_CLEANUP_FFI_ABORT {
+        lb_emit_rt_call(mut_view(*b), "__ax_unwind_abort_ffi", 0, LIR_VREG_NONE, LIR_VREG_NONE, 0u32);
+    } else if ck == MIR_CLEANUP_DOUBLE_PANIC_ABORT {
+        lb_emit_rt_call(mut_view(*b), "__ax_unwind_abort_double", 0, LIR_VREG_NONE, LIR_VREG_NONE, 0u32);
+    } else {
+        lb_emit_rt_call(mut_view(*b), "__ax_unwind_resume", 0, LIR_VREG_NONE, LIR_VREG_NONE, 0u32);
+    }
+    finish_jmp_bb(mut_view(*b), bb_idx, bb_idx as u32);
+}
+
+// `std.panic.catch_unwind<T>(f)`: `dest = Result<T, PanicError>`. Under `--panic unwind` the call of `f` carries a
+// landing pad that stores `Err(payload)`; under `--panic abort` it is a plain call (a panic aborts the process).
+fn lower_catch_unwind_call(b: mut_view<LirBuilder>, args: *mut MirOperand, dest_place: view<MirPlace>, bb_idx: usize, call_target_v: u32) {
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let u32_ty: u32 = unsafe { (*b.interner).t_u32.v };
+    let unwind_mode = lb_unwind_mode(view(*b));
+
+    let mut f_ty_v: u32 = 0u32;
+    let arg0 = unsafe { mir_op_at(args, 0) };
+    let _sg = unsafe { operand_is_signed(mut_view(*b), view(*arg0), address_of_mut(f_ty_v)) };
+    let mut fv = lower_arg_at(mut_view(*b), args, 0);
+    fv = lb_redirect_placed_callee(mut_view(*b), fv);
+
+    let mut dst_ty_v: u32 = 0u32;
+    let base = lower_place_addr(mut_view(*b), dest_place, unsafe { address_of_mut(dst_ty_v) });
+    if dst_ty_v == 0u32 {
+        let dl = unsafe { mir_local_at((*b.mir).locals, dest_place.local.v as usize) };
+        dst_ty_v = unsafe { (*dl).ty.v };
+    }
+    let ok_off = unsafe { type_enum_field_offset(TypeId { v: dst_ty_v }, 0u32, 0, view(*b.interner)) };
+    let err_off = unsafe { type_enum_field_offset(TypeId { v: dst_ty_v }, 1u32, 0, view(*b.interner)) };
+    let mut ok_ty_v: u32 = unsafe { (*b.interner).t_unit.v };
+    let dty = unsafe { type_get(view(*b.interner), TypeId { v: dst_ty_v }) };
+    if (dty as usize) != 0 && (unsafe { (*dty).kind }) == TY_ENUM && (unsafe { (*dty).variant_count }) > 0 {
+        let c0 = unsafe { *usize_at((*dty).variant_field_counts, 0) };
+        if c0 > 0 {
+            let vf0 = unsafe { *typeid_ptr_at((*dty).variant_fields, 0) };
+            ok_ty_v = unsafe { (*typeid_at(vf0, 0)).v };
+        }
+    }
+
+    let mut ok_addr = base;
+    if ok_off != 0u32 {
+        let o = emit_const(mut_view(*b), ok_off as u64, usize_ty);
+        ok_addr = emit_offset(mut_view(*b), base, o);
+    }
+    let mut pad_bb: usize = 0;
+    if unwind_mode {
+        pad_bb = add_lir_bb(mut_view(*b));
+        let pp = unsafe { lir_bb_at(b.bbs, pad_bb) };
+        unsafe { (*pp).landing_pad = true; }
+    }
+    let call_inst = push_new_inst(mut_view(*b), LIR_INST_CALL);
+    unsafe {
+        (*call_inst).sym_name = 0 as *const u8;
+        (*call_inst).sym_len = 0;
+        (*call_inst).callee_ty.v = f_ty_v;
+        (*call_inst).dst_addr.v = ok_addr;
+        (*call_inst).callee_vreg.v = fv;
+        (*call_inst).unwind_bb = pad_bb as u32;
+    }
+    if !(b.has_fn_ty && lb_callee_is_sret(view(*b), f_ty_v) && lb_is_indirect_agg_ty(view(*b), ok_ty_v)) {
+        let res = make_vreg(mut_view(*b), ok_ty_v);
+        let rinst = push_new_inst(mut_view(*b), LIR_INST_ABI_RESULT);
+        unsafe {
+            (*rinst).dest.v = res;
+            (*rinst).index = 0u32;
+        }
+        emit_store(mut_view(*b), ok_addr, res);
+    }
+    let ok_disc = emit_const(mut_view(*b), 0u64, u32_ty);
+    emit_store(mut_view(*b), base, ok_disc);
+    finish_jmp_bb(mut_view(*b), b.cur_bb, call_target_v);
+
+    if unwind_mode {
+        b.cur_bb = pad_bb;
+        b.cur_inst_count = 0;
+        let mut pty: u32 = 0u32;
+        let base2 = lower_place_addr(mut_view(*b), dest_place, unsafe { address_of_mut(pty) });
+        let err_disc = emit_const(mut_view(*b), 1u64, u32_ty);
+        emit_store(mut_view(*b), base2, err_disc);
+        let mut err_addr = base2;
+        if err_off != 0u32 {
+            let o2 = emit_const(mut_view(*b), err_off as u64, usize_ty);
+            err_addr = emit_offset(mut_view(*b), base2, o2);
+        }
+        lb_emit_rt_call(mut_view(*b), "__ax_unwind_payload", 1, err_addr, LIR_VREG_NONE, 0u32);
+        finish_jmp_bb(mut_view(*b), pad_bb, call_target_v);
+    }
+}
+
+// `std.panic.resume_unwind(err)`: re-raises the captured `PanicError` (its first field is the message `Str`).
+fn lower_resume_unwind_call(b: mut_view<LirBuilder>, args: *mut MirOperand, bb_idx: usize, unwind_mir: u32) {
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let arg0 = unsafe { mir_op_at(args, 0) };
+    let mut e_ty: u32 = 0u32;
+    let mut eaddr: u32 = 0u32;
+    let ak = unsafe { (*arg0).kind };
+    if ak == MIR_OP_COPY || ak == MIR_OP_MOVE {
+        eaddr = unsafe { lower_place_addr(mut_view(*b), view((*arg0).place), address_of_mut(e_ty)) };
+    } else {
+        eaddr = emit_const(mut_view(*b), 0u64, usize_ty);
+    }
+    if lb_unwind_mode(view(*b)) {
+        let uw_edge: u32 = lb_unwind_edge(view(*b), unwind_mir);
+        lb_emit_rt_call(mut_view(*b), "__ax_unwind_raise", 1, eaddr, LIR_VREG_NONE, uw_edge);
+    } else {
+        let p = emit_load(mut_view(*b), eaddr, usize_ty);
+        let eight = emit_const(mut_view(*b), 8u64, usize_ty);
+        let la = emit_offset(mut_view(*b), eaddr, eight);
+        let l = emit_load(mut_view(*b), la, usize_ty);
+        lb_emit_rt_call(mut_view(*b), "axiom_panic", 2, p, l, 0u32);
+    }
+    finish_jmp_bb(mut_view(*b), bb_idx, bb_idx as u32);
+}
+
 fn lower_call_terminator(b: mut_view<LirBuilder>, mbb: *const MirBb, mir_bb_idx: usize, bb_idx: usize) {
     let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
     let bool_ty: u32 = unsafe { (*b.interner).t_bool.v };
@@ -7665,6 +7905,21 @@ fn lower_call_terminator(b: mut_view<LirBuilder>, mbb: *const MirBb, mir_bb_idx:
         0 as *mut AxType
     };
     let cty_k = if (cty as usize) != 0 { unsafe { (*cty).kind } } else { 0u8 };
+
+    // T523: `std.panic.catch_unwind` / `resume_unwind` intrinsics.
+    if func_op.kind == MIR_OP_CONST && arg_count == 1 && (cty as usize) != 0 && cty_k == TY_FN {
+        let isv = get_fn_sym_name(view(*b), const_sym_v(func_op));
+        if (isv.ptr as usize) != 0 {
+            if lb_sym_is(isv, "catch_unwind") {
+                lower_catch_unwind_call(mut_view(*b), args, dest_place, bb_idx, call_target_v);
+                return;
+            }
+            if lb_sym_is(isv, "resume_unwind") {
+                lower_resume_unwind_call(mut_view(*b), args, b.cur_bb, unsafe { (*mbb).terminator.call_unwind.v });
+                return;
+            }
+        }
+    }
 
     if (cty as usize) != 0 && (cty_k == TY_BUILTIN_PTR_ADD || cty_k == TY_BUILTIN_PTR_SUB) {
         let p = lower_arg_at(mut_view(*b), args, 0);
@@ -7731,6 +7986,7 @@ fn lower_call_terminator(b: mut_view<LirBuilder>, mbb: *const MirBb, mir_bb_idx:
                 (*call_inst).callee_ty.v = callee_drop_ty.v;
                 (*call_inst).dst_addr.v = LIR_VREG_NONE;
                 (*call_inst).callee_vreg.v = LIR_VREG_NONE;
+                (*call_inst).unwind_bb = lb_unwind_edge(view(*b), (*mbb).terminator.call_unwind.v);
             }
         }
         finish_jmp_bb(mut_view(*b), bb_idx, call_target_v);
@@ -8034,6 +8290,7 @@ fn lower_call_terminator(b: mut_view<LirBuilder>, mbb: *const MirBb, mir_bb_idx:
         (*call_inst).callee_ty.v = callee_ty_v;
         (*call_inst).dst_addr.v = dst_addr;
         (*call_inst).callee_vreg.v = callee_vreg;
+        (*call_inst).unwind_bb = lb_unwind_edge(view(*b), (*mbb).terminator.call_unwind.v);
     }
 
     if !(b.has_fn_ty && lb_callee_is_sret(view(*b), callee_ty_v) && lb_is_indirect_agg_ty(view(*b), dst_ty_v)) {
@@ -8361,6 +8618,9 @@ pub fn lir_lower_ext_opt(
     if (mir as usize) == 0 || (interner as usize) == 0 {
         return 0 as *mut LirBody;
     }
+    // T523: functions of a `--panic unwind` program are always lowered baseline (every value lives in its stack slot),
+    // so no register is live across a landing pad.
+    let is_opt = is_opt && (unsafe { (*interner).panic_strategy }) != TY_PANIC_UNWIND;
     let lir = lir_body_new(mut_view(*arena));
     unsafe {
         (*lir).is_opt = is_opt;
@@ -8666,20 +8926,38 @@ pub fn lir_lower_ext_opt(
                 emit_bin_inst(mut_view(b), LIR_INST_BIT_XOR, xor_res, cond_vreg, one);
                 cond_vreg = xor_res;
             }
-            let fin_bb = b.cur_bb;
-            let bb_ptr = finish_bb_insts(mut_view(b), fin_bb);
-            unsafe {
-                lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_ASSERT);
-                (*bb_ptr).term.cond.v = cond_vreg;
-                (*bb_ptr).term.assert_target.v = (*mbb).terminator.assert_target.v;
-                (*bb_ptr).term.msg_ptr = (*mbb).terminator.msg_ptr;
-                (*bb_ptr).term.msg_len = (*mbb).terminator.msg_len;
+            if lb_unwind_mode(view(b)) {
+                // T523: `switch cond [0: panic_bb] otherwise assert_target`; the panic block raises through the
+                // runtime and carries the assert's landing pad.
+                let uw = unsafe { lb_unwind_edge(view(b), (*mbb).terminator.assert_unwind.v) };
+                let pbb = add_lir_bb(mut_view(b));
+                let fin_bb = b.cur_bb;
+                unsafe {
+                    finish_switch1_bb(mut_view(b), fin_bb, cond_vreg, 0u64, pbb as u32, (*mbb).terminator.assert_target.v);
+                    lb_emit_panic_block(mut_view(b), pbb, (*mbb).terminator.msg_ptr, (*mbb).terminator.msg_len, uw);
+                }
+            } else {
+                let fin_bb = b.cur_bb;
+                let bb_ptr = finish_bb_insts(mut_view(b), fin_bb);
+                unsafe {
+                    lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_ASSERT);
+                    (*bb_ptr).term.cond.v = cond_vreg;
+                    (*bb_ptr).term.assert_target.v = (*mbb).terminator.assert_target.v;
+                    (*bb_ptr).term.msg_ptr = (*mbb).terminator.msg_ptr;
+                    (*bb_ptr).term.msg_len = (*mbb).terminator.msg_len;
+                }
             }
         } else {
-            let fin_bb = b.cur_bb;
-            let bb_ptr = finish_bb_insts(mut_view(b), fin_bb);
-            unsafe {
-                lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_UNREACHABLE);
+            let ck_t = unsafe { (*mbb).cleanup_kind };
+            if lb_unwind_mode(view(b)) && ck_t != MIR_CLEANUP_NONE {
+                let fin_bb = b.cur_bb;
+                lb_lower_cleanup_terminal(mut_view(b), ck_t, fin_bb);
+            } else {
+                let fin_bb = b.cur_bb;
+                let bb_ptr = finish_bb_insts(mut_view(b), fin_bb);
+                unsafe {
+                    lir_term_reset(mut_view((*bb_ptr).term), LIR_TERM_UNREACHABLE);
+                }
             }
         }
 
@@ -8688,6 +8966,29 @@ pub fn lir_lower_ext_opt(
 
     if b.has_ice {
         return 0 as *mut LirBody;
+    }
+
+    if lb_unwind_mode(view(b)) {
+        // T523: every call that unwinds to a cleanup block makes that block a landing pad.
+        let mut pb: usize = 0;
+        while pb < b.bb_count {
+            let pbp = unsafe { lir_bb_at(b.bbs, pb) };
+            let pic = unsafe { (*pbp).inst_count };
+            let pins = unsafe { (*pbp).insts };
+            let mut pi: usize = 0;
+            while pi < pic {
+                let pinst = unsafe { lir_inst_at(pins, pi) };
+                if (unsafe { (*pinst).kind }) == LIR_INST_CALL {
+                    let uwb = (unsafe { (*pinst).unwind_bb }) as usize;
+                    if uwb != 0 && (uwb < b.bb_count) {
+                        let tp = unsafe { lir_bb_at(b.bbs, uwb) };
+                        unsafe { (*tp).landing_pad = true; }
+                    }
+                }
+                pi = pi + 1;
+            }
+            pb = pb + 1;
+        }
     }
 
     unsafe {
@@ -8701,6 +9002,9 @@ pub fn lir_lower_ext_opt(
         (*lir).frame_req.uses_vec256 = b.uses_vec256;
         (*lir).frame_req.target_features = b.target_features;
         (*lir).frame_req.max_slot_align = b.max_slot_align;
+        if lb_unwind_mode(view(b)) {
+            (*lir).frame_req.hardening_flags = (*lir).frame_req.hardening_flags | LIR_HARDEN_UNWIND;
+        }
         if (b.mir as usize) != 0 {
             (*lir).mv_tag = (*b.mir).mv_tag;
             (*lir).mv_name_ptr = (*b.mir).mv_name_ptr;
@@ -8954,7 +9258,8 @@ pub fn lir_apply_hardening(
         return;
     }
     unsafe {
-        (*lir).frame_req.hardening_flags = hardening_flags;
+        // T523: keep the unwind bit set by the lowering.
+        (*lir).frame_req.hardening_flags = hardening_flags | ((*lir).frame_req.hardening_flags & LIR_HARDEN_UNWIND);
     }
     if (hardening_flags & LIR_HARDEN_KCFI) != 0u32 && (interner as usize) != 0 {
         let h = unsafe { lir_compute_kcfi_hash_ax(view(*interner), fn_ty) };

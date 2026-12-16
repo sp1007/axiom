@@ -14,6 +14,7 @@ pub use compiler.kernel.id.SymbolId
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic fn assert(cond: bool) {}
 @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
 @intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
 @intrinsic fn wrapping_mul_u64(a: u64, b: u64) -> u64 { 0 }
@@ -687,6 +688,60 @@ pub struct Section {
     pub relocs: *mut Reloc,
     pub relocs_len: usize,
     pub relocs_cap: usize,
+    // T523 (SPEC-54 AXS-PAN-013): Windows x64 unwind recorder of a code section (null for every
+    // other section and for objects compiled without `--panic unwind`). See `UnwindTable`.
+    pub unwind: *mut UnwindTable,
+}
+
+// --- Windows x64 unwind recorder (T523, SPEC-54 AXS-PAN-013) ---
+// The encoder records, per function, the prologue operations (`UnwindOp`, from the semantic frame plan, never by
+// decoding emitted bytes), the call sites that have a cleanup landing pad (`UnwindScope`) and the offsets of the
+// landing-pad blocks (`UnwindPad`). `objmodel_add_symbol_bytes` closes the function when its symbol (start + size)
+// is defined and materialises `.xdata` (`UNWIND_INFO` + C scope table) and `.pdata` (`RUNTIME_FUNCTION`) sections.
+
+pub const UNW_OP_PUSH_NONVOL: u8 = 0u8;
+pub const UNW_OP_ALLOC: u8 = 1u8;
+pub const UNW_OP_SET_FPREG: u8 = 3u8;
+pub const UNW_OP_SAVE_XMM128: u8 = 8u8;
+
+pub struct UnwindOp {
+    pub off: u32,
+    pub op: u8,
+    pub info: u8,
+    pub arg: u32,
+}
+
+pub struct UnwindScope {
+    pub begin: u32,
+    pub end: u32,
+    pub pad_bb: u32,
+}
+
+pub struct UnwindPad {
+    pub bb: u32,
+    pub off: u32,
+}
+
+pub struct UnwindTable {
+    pub active: bool,
+    pub fn_start: u32,
+    pub prolog_end: u32,
+    pub ops: *mut UnwindOp,
+    pub ops_len: usize,
+    pub ops_cap: usize,
+    pub scopes: *mut UnwindScope,
+    pub scopes_len: usize,
+    pub scopes_cap: usize,
+    pub pads: *mut UnwindPad,
+    pub pads_len: usize,
+    pub pads_cap: usize,
+    pub pdata_id: u32,
+    pub xdata_id: u32,
+    pub text_base_sym: u32,
+    pub xdata_base_sym: u32,
+    pub handler_sym: u32,
+    // FrameOffset of the SET_FPREG code (RSP := RBP - 16 * frame_off at the end of the described prologue).
+    pub frame_off: u32,
 }
 
 pub struct ObjSymbol {
@@ -956,6 +1011,8 @@ pub fn objmodel_free(model: mut_view<ObjModel>) {
             (*sec).relocs = 0 as *mut Reloc;
             (*sec).relocs_len = 0;
             (*sec).relocs_cap = 0;
+            unwind_table_free((*sec).unwind);
+            (*sec).unwind = 0 as *mut UnwindTable;
         }
         i = i + 1;
     }
@@ -1080,6 +1137,7 @@ pub fn objmodel_add_section_bytes(
         (*sec_ptr).relocs = 0 as *mut Reloc;
         (*sec_ptr).relocs_len = 0;
         (*sec_ptr).relocs_cap = 0;
+        (*sec_ptr).unwind = 0 as *mut UnwindTable;
     }
     model.sections_len = idx0 + 1;
     SectionId { v: raw_id }
@@ -1145,6 +1203,7 @@ pub fn objmodel_add_section_str(
         (*sec_ptr).relocs = 0 as *mut Reloc;
         (*sec_ptr).relocs_len = 0;
         (*sec_ptr).relocs_cap = 0;
+        (*sec_ptr).unwind = 0 as *mut UnwindTable;
     }
     model.sections_len = idx0 + 1;
     SectionId { v: raw_id }
@@ -1268,6 +1327,7 @@ pub fn objmodel_add_symbol_bytes(
     if model.symbols_len == model.symbols_cap {
         objmodel_reserve_symbols(mut_view(*model), model.symbols_len + 1);
     }
+    let hook_sec = SectionId { v: section_id.v };
     let idx0 = model.symbols_len;
     let raw_id = (idx0 + 1) as u32;
     let sym_ptr = unsafe { symbol_slot_ptr(model.symbols, idx0) };
@@ -1281,6 +1341,21 @@ pub fn objmodel_add_symbol_bytes(
         (*sym_ptr).linkage = linkage;
     }
     model.symbols_len = idx0 + 1;
+    // T523: defining the symbol of the function whose prologue opened the section's unwind record closes it.
+    if hook_sec.v != 0u32 && size > 0u64 {
+        let usec = objmodel_get_section_mut(mut_view(*model), SectionId { v: hook_sec.v });
+        let mut ut_addr: usize = 0;
+        if (usec as usize) != 0 {
+            ut_addr = unsafe { (*usec).unwind as usize };
+        }
+        if ut_addr != 0 {
+            let is_active: bool = unsafe { (*(ut_addr as *mut UnwindTable)).active };
+            let fstart: u32 = unsafe { (*(ut_addr as *mut UnwindTable)).fn_start };
+            if is_active && (fstart as u64) == value {
+                unwind_finish_fn(mut_view(*model), SectionId { v: hook_sec.v }, value, size);
+            }
+        }
+    }
     SymbolId { v: raw_id }
 }
 
@@ -1671,4 +1746,420 @@ pub fn section_reloc_at_mut(sec: mut_view<Section>, index: usize) -> *mut Reloc 
         return 0 as *mut Reloc;
     }
     unsafe { ((sec.relocs as usize) + coff_mul_usize(index, size_of<Reloc>())) as *mut Reloc }
+}
+
+// =============================================================================
+// Windows x64 unwind recorder (T523, SPEC-54 AXS-PAN-013, SPEC-77 0188 §17-22)
+// =============================================================================
+
+fn unwind_table_new() -> *mut UnwindTable {
+    let t = unsafe { heap_alloc(size_of<UnwindTable>(), align_of<UnwindTable>()) as *mut UnwindTable };
+    unsafe {
+        (*t).active = false;
+        (*t).fn_start = 0u32;
+        (*t).prolog_end = 0u32;
+        (*t).ops = 0 as *mut UnwindOp;
+        (*t).ops_len = 0;
+        (*t).ops_cap = 0;
+        (*t).scopes = 0 as *mut UnwindScope;
+        (*t).scopes_len = 0;
+        (*t).scopes_cap = 0;
+        (*t).pads = 0 as *mut UnwindPad;
+        (*t).pads_len = 0;
+        (*t).pads_cap = 0;
+        (*t).pdata_id = 0u32;
+        (*t).xdata_id = 0u32;
+        (*t).text_base_sym = 0u32;
+        (*t).xdata_base_sym = 0u32;
+        (*t).handler_sym = 0u32;
+        (*t).frame_off = 0u32;
+    }
+    t
+}
+
+pub fn unwind_table_free(t: *mut UnwindTable) {
+    if (t as usize) == 0 {
+        return;
+    }
+    unsafe {
+        if (*t).ops_cap > 0 && ((*t).ops as usize) != 0 {
+            heap_free((*t).ops as *mut u8, coff_mul_usize((*t).ops_cap, size_of<UnwindOp>()), align_of<UnwindOp>());
+        }
+        if (*t).scopes_cap > 0 && ((*t).scopes as usize) != 0 {
+            heap_free((*t).scopes as *mut u8, coff_mul_usize((*t).scopes_cap, size_of<UnwindScope>()), align_of<UnwindScope>());
+        }
+        if (*t).pads_cap > 0 && ((*t).pads as usize) != 0 {
+            heap_free((*t).pads as *mut u8, coff_mul_usize((*t).pads_cap, size_of<UnwindPad>()), align_of<UnwindPad>());
+        }
+        heap_free(t as *mut u8, size_of<UnwindTable>(), align_of<UnwindTable>());
+    }
+}
+
+fn unwind_push_op(t: *mut UnwindTable, off: u32, op: u8, info: u8, arg: u32) {
+    unsafe {
+        if (*t).ops_len == (*t).ops_cap {
+            let new_cap: usize = if (*t).ops_cap == 0 { 16 } else { (*t).ops_cap + (*t).ops_cap };
+            let nb = heap_alloc(coff_mul_usize(new_cap, size_of<UnwindOp>()), align_of<UnwindOp>());
+            if (*t).ops_len > 0 && ((*t).ops as usize) != 0 {
+                ptr_copy_nonoverlapping<u8>((*t).ops as *const u8, nb, coff_mul_usize((*t).ops_len, size_of<UnwindOp>()));
+            }
+            if (*t).ops_cap > 0 && ((*t).ops as usize) != 0 {
+                heap_free((*t).ops as *mut u8, coff_mul_usize((*t).ops_cap, size_of<UnwindOp>()), align_of<UnwindOp>());
+            }
+            (*t).ops = nb as *mut UnwindOp;
+            (*t).ops_cap = new_cap;
+        }
+        let p = (((*t).ops as usize) + coff_mul_usize((*t).ops_len, size_of<UnwindOp>())) as *mut UnwindOp;
+        (*p).off = off;
+        (*p).op = op;
+        (*p).info = info;
+        (*p).arg = arg;
+        (*t).ops_len = (*t).ops_len + 1;
+    }
+}
+
+fn unwind_push_scope(t: *mut UnwindTable, begin: u32, end: u32, pad_bb: u32) {
+    unsafe {
+        if (*t).scopes_len == (*t).scopes_cap {
+            let new_cap: usize = if (*t).scopes_cap == 0 { 16 } else { (*t).scopes_cap + (*t).scopes_cap };
+            let nb = heap_alloc(coff_mul_usize(new_cap, size_of<UnwindScope>()), align_of<UnwindScope>());
+            if (*t).scopes_len > 0 && ((*t).scopes as usize) != 0 {
+                ptr_copy_nonoverlapping<u8>((*t).scopes as *const u8, nb, coff_mul_usize((*t).scopes_len, size_of<UnwindScope>()));
+            }
+            if (*t).scopes_cap > 0 && ((*t).scopes as usize) != 0 {
+                heap_free((*t).scopes as *mut u8, coff_mul_usize((*t).scopes_cap, size_of<UnwindScope>()), align_of<UnwindScope>());
+            }
+            (*t).scopes = nb as *mut UnwindScope;
+            (*t).scopes_cap = new_cap;
+        }
+        let p = (((*t).scopes as usize) + coff_mul_usize((*t).scopes_len, size_of<UnwindScope>())) as *mut UnwindScope;
+        (*p).begin = begin;
+        (*p).end = end;
+        (*p).pad_bb = pad_bb;
+        (*t).scopes_len = (*t).scopes_len + 1;
+    }
+}
+
+fn unwind_push_pad(t: *mut UnwindTable, bb: u32, off: u32) {
+    unsafe {
+        if (*t).pads_len == (*t).pads_cap {
+            let new_cap: usize = if (*t).pads_cap == 0 { 8 } else { (*t).pads_cap + (*t).pads_cap };
+            let nb = heap_alloc(coff_mul_usize(new_cap, size_of<UnwindPad>()), align_of<UnwindPad>());
+            if (*t).pads_len > 0 && ((*t).pads as usize) != 0 {
+                ptr_copy_nonoverlapping<u8>((*t).pads as *const u8, nb, coff_mul_usize((*t).pads_len, size_of<UnwindPad>()));
+            }
+            if (*t).pads_cap > 0 && ((*t).pads as usize) != 0 {
+                heap_free((*t).pads as *mut u8, coff_mul_usize((*t).pads_cap, size_of<UnwindPad>()), align_of<UnwindPad>());
+            }
+            (*t).pads = nb as *mut UnwindPad;
+            (*t).pads_cap = new_cap;
+        }
+        let p = (((*t).pads as usize) + coff_mul_usize((*t).pads_len, size_of<UnwindPad>())) as *mut UnwindPad;
+        (*p).bb = bb;
+        (*p).off = off;
+        (*t).pads_len = (*t).pads_len + 1;
+    }
+}
+
+// Opens a function record at the current end of `sec` (called by the prologue emitter of an unwind-enabled frame).
+pub fn unwind_sec_begin_fn(sec: mut_view<Section>) {
+    if (sec.unwind as usize) == 0 {
+        sec.unwind = unwind_table_new();
+    }
+    let t: *mut UnwindTable = sec.unwind;
+    unsafe {
+        (*t).active = true;
+        (*t).fn_start = sec.bytes_len as u32;
+        (*t).prolog_end = sec.bytes_len as u32;
+        (*t).ops_len = 0;
+        (*t).scopes_len = 0;
+        (*t).pads_len = 0;
+        (*t).frame_off = 0u32;
+    }
+}
+
+// True while a function record is open (between `unwind_sec_begin_fn` and the definition of its symbol).
+pub fn unwind_sec_is_active(sec: view<Section>) -> bool {
+    let t: *mut UnwindTable = sec.unwind;
+    if (t as usize) == 0 {
+        return false;
+    }
+    let act: bool = unsafe { (*t).active };
+    act
+}
+
+// Records a prologue operation that ends at the current end of `sec` (`UnwindOp.off` is function-relative).
+pub fn unwind_sec_note_op(sec: mut_view<Section>, op: u8, info: u8, arg: u32) {
+    if (sec.unwind as usize) == 0 {
+        return;
+    }
+    let t: *mut UnwindTable = sec.unwind;
+    if !(unsafe { (*t).active }) {
+        return;
+    }
+    let fs: u32 = unsafe { (*t).fn_start };
+    let off: u32 = (sec.bytes_len as u32) - fs;
+    if op == UNW_OP_SET_FPREG {
+        unsafe { (*t).frame_off = arg; }
+    }
+    unwind_push_op(t, off, op, info, arg);
+    unsafe {
+        (*t).prolog_end = sec.bytes_len as u32;
+    }
+}
+
+// Records a landing-pad block (MIR/LIR block id `bb`) starting at the current end of `sec`.
+pub fn unwind_sec_note_pad(sec: mut_view<Section>, bb: u32) {
+    if (sec.unwind as usize) == 0 {
+        return;
+    }
+    let t: *mut UnwindTable = sec.unwind;
+    if !(unsafe { (*t).active }) {
+        return;
+    }
+    unwind_push_pad(t, bb, sec.bytes_len as u32);
+}
+
+// Records that the call instruction that has just been emitted (its return address is the current end of `sec`)
+// unwinds to landing pad `pad_bb`. The scope covers the last byte of the call and the byte after it, so it holds
+// for a control PC that is either the return address or the return address minus one (and never overlaps the scope
+// of the next call, because every instruction is at least two bytes long).
+pub fn unwind_sec_note_call(sec: mut_view<Section>, pad_bb: u32) {
+    if (sec.unwind as usize) == 0 || pad_bb == 0u32 {
+        return;
+    }
+    let t: *mut UnwindTable = sec.unwind;
+    if !(unsafe { (*t).active }) {
+        return;
+    }
+    let ret = sec.bytes_len as u32;
+    unwind_push_scope(t, ret - 1u32, ret + 1u32, pad_bb);
+}
+
+fn unwind_cb_u8(b: mut_view<CoffBuf>, v: u8) {
+    coff_buf_put_u8(mut_view(*b), v);
+}
+
+fn unwind_sec_put_u32(sec: mut_view<Section>, v: u32) {
+    section_add_byte(mut_view(*sec), (v & 0xFFu32) as u8);
+    section_add_byte(mut_view(*sec), ((v >> 8) & 0xFFu32) as u8);
+    section_add_byte(mut_view(*sec), ((v >> 16) & 0xFFu32) as u8);
+    section_add_byte(mut_view(*sec), ((v >> 24) & 0xFFu32) as u8);
+}
+
+fn unwind_str_ptr(s: Str) -> *const u8 {
+    unsafe { *(address_of(s) as *const *const u8) }
+}
+
+fn unwind_scope_at(t: *mut UnwindTable, i: usize) -> *mut UnwindScope {
+    unsafe { (((*t).scopes as usize) + coff_mul_usize(i, size_of<UnwindScope>())) as *mut UnwindScope }
+}
+
+fn unwind_find_pad(t: *mut UnwindTable, bb: u32) -> u32 {
+    let mut i: usize = 0;
+    unsafe {
+        while i < (*t).pads_len {
+            let p = (((*t).pads as usize) + coff_mul_usize(i, size_of<UnwindPad>())) as *mut UnwindPad;
+            if (*p).bb == bb {
+                return (*p).off;
+            }
+            i = i + 1;
+        }
+    }
+    0xFFFFFFFFu32
+}
+
+// Encodes the unwind codes of the open function (latest prologue operation first, 2-byte slots) into `cb`.
+// Returns false when an operation does not fit an `UNWIND_CODE` (offset > 255, unaligned save, ...).
+fn unwind_encode_codes(t: *mut UnwindTable, cb: mut_view<CoffBuf>) -> bool {
+    let mut i: usize = unsafe { (*t).ops_len };
+    while i > 0 {
+        i = i - 1;
+        let p = unsafe { (((*t).ops as usize) + coff_mul_usize(i, size_of<UnwindOp>())) as *mut UnwindOp };
+        let off: u32 = unsafe { (*p).off };
+        let op: u8 = unsafe { (*p).op };
+        let info: u8 = unsafe { (*p).info };
+        let arg: u32 = unsafe { (*p).arg };
+        if off > 255u32 {
+            return false;
+        }
+        if op == UNW_OP_PUSH_NONVOL {
+            unwind_cb_u8(mut_view(*cb), off as u8);
+            unwind_cb_u8(mut_view(*cb), (info << 4u8) | 0u8);
+        } else if op == UNW_OP_SET_FPREG {
+            unwind_cb_u8(mut_view(*cb), off as u8);
+            unwind_cb_u8(mut_view(*cb), 3u8);
+        } else if op == UNW_OP_ALLOC {
+            if arg < 8u32 || (arg & 7u32) != 0u32 {
+                return false;
+            }
+            if arg <= 128u32 {
+                unwind_cb_u8(mut_view(*cb), off as u8);
+                unwind_cb_u8(mut_view(*cb), ((((arg - 8u32) / 8u32) as u8) << 4u8) | 2u8);
+            } else if arg <= 524280u32 {
+                unwind_cb_u8(mut_view(*cb), off as u8);
+                unwind_cb_u8(mut_view(*cb), 1u8);
+                coff_buf_put_u16(mut_view(*cb), (arg / 8u32) as u16);
+            } else {
+                unwind_cb_u8(mut_view(*cb), off as u8);
+                unwind_cb_u8(mut_view(*cb), 0x11u8);
+                coff_buf_put_u16(mut_view(*cb), (arg & 0xFFFFu32) as u16);
+                coff_buf_put_u16(mut_view(*cb), (arg >> 16) as u16);
+            }
+        } else if op == UNW_OP_SAVE_XMM128 {
+            if (arg & 15u32) != 0u32 || (arg / 16u32) > 65535u32 {
+                return false;
+            }
+            unwind_cb_u8(mut_view(*cb), off as u8);
+            unwind_cb_u8(mut_view(*cb), (info << 4u8) | 8u8);
+            coff_buf_put_u16(mut_view(*cb), (arg / 16u32) as u16);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// Closes the open function `[start, start + size)` of code section `text_id`: appends its `UNWIND_INFO` (with the
+// C scope table `__C_specific_handler` consumes when it has landing pads) to `.xdata` and its `RUNTIME_FUNCTION`
+// to `.pdata`, both with image-relative (`ADDR32NB`) relocations against the code section.
+fn unwind_finish_fn(model: mut_view<ObjModel>, text_id: SectionId, start: u64, size: u64) {
+    let text_id_v: u32 = text_id.v;
+    let text0 = objmodel_get_section_mut(mut_view(*model), SectionId { v: text_id_v });
+    let t: *mut UnwindTable = unsafe { (*text0).unwind };
+    unsafe {
+        (*t).active = false;
+    }
+    // Hard errors (never a silently missing `.pdata`: an unwind through a function without unwind info kills the process):
+    // every recorded function has at least its `push rbp`, a non-empty body and codes that fit `UNWIND_INFO`.
+    let ops_n: usize = unsafe { (*t).ops_len };
+    let has_ops: bool = ops_n > 0;
+    assert(has_ops);
+    let has_size: bool = size > 0u64;
+    assert(has_size);
+    let mut cb = coff_buf_with_capacity(64);
+    let codes_ok = unwind_encode_codes(t, mut_view(cb));
+    let pe_v: u32 = unsafe { (*t).prolog_end };
+    let fs_v: u32 = unsafe { (*t).fn_start };
+    let prolog_size: u32 = pe_v - fs_v;
+    let frame_off_v: u32 = unsafe { (*t).frame_off };
+    let fits_codes: bool = codes_ok && prolog_size <= 255u32;
+    let fits_size: bool = cb.len <= 510 && frame_off_v <= 15u32;
+    assert(fits_codes);
+    assert(fits_size);
+    // Count the scopes whose landing pad has been placed.
+    let mut valid_scopes: u32 = 0u32;
+    let mut si: usize = 0;
+    unsafe {
+        while si < (*t).scopes_len {
+            let scp: *mut UnwindScope = unwind_scope_at(t, si);
+            let sp_bb: u32 = (*scp).pad_bb;
+            if unwind_find_pad(t, sp_bb) != 0xFFFFFFFFu32 {
+                valid_scopes = valid_scopes + 1u32;
+            }
+            si = si + 1;
+        }
+    }
+
+    // Sections and base symbols (created on first use; adding a section may move `model.sections`).
+    if (unsafe { (*t).xdata_id }) == 0u32 {
+        let xn: Str = ".xdata";
+        let xn_len: usize = len(xn);
+        let pn: Str = ".pdata";
+        let pn_len: usize = len(pn);
+        let xs = objmodel_add_section_bytes(mut_view(*model), unwind_str_ptr(xn), xn_len, SEC_RODATA, SEC_FLAG_READ, 4u32);
+        let ps = objmodel_add_section_bytes(mut_view(*model), unwind_str_ptr(pn), pn_len, SEC_RODATA, SEC_FLAG_READ, 4u32);
+        let tb: Str = ".Lunw.text";
+        let tb_len: usize = len(tb);
+        let xb: Str = ".Lunw.xdata";
+        let xb_len: usize = len(xb);
+        let xs_v: u32 = xs.v;
+        let ps_v: u32 = ps.v;
+        let tsym = objmodel_add_symbol_bytes(mut_view(*model), unwind_str_ptr(tb), tb_len, SectionId { v: text_id_v }, 0u64, 0u64, SYM_LOCAL);
+        let xsym = objmodel_add_symbol_bytes(mut_view(*model), unwind_str_ptr(xb), xb_len, SectionId { v: xs_v }, 0u64, 0u64, SYM_LOCAL);
+        unsafe {
+            (*t).xdata_id = xs_v;
+            (*t).pdata_id = ps_v;
+            (*t).text_base_sym = tsym.v;
+            (*t).xdata_base_sym = xsym.v;
+        }
+    }
+    if valid_scopes > 0u32 && (unsafe { (*t).handler_sym }) == 0u32 {
+        // Plain import name: GNU `ld` resolves it from the MinGW import libraries, the self-linker rewrites it to
+        // `ntdll$__C_specific_handler` (`linker_rewrite_unwind_handler`).
+        let hn: Str = "__C_specific_handler";
+        let hn_len: usize = len(hn);
+        let hsym = objmodel_add_symbol_bytes(mut_view(*model), unwind_str_ptr(hn), hn_len, SectionId.none(), 0u64, 0u64, SYM_EXTERNAL);
+        unsafe {
+            (*t).handler_sym = hsym.v;
+        }
+    }
+
+    let xs_id = SectionId { v: unsafe { (*t).xdata_id } };
+    let ps_id = SectionId { v: unsafe { (*t).pdata_id } };
+    let text_sym_v: u32 = unsafe { (*t).text_base_sym };
+    let xdata_sym_v: u32 = unsafe { (*t).xdata_base_sym };
+    let handler_sym_v: u32 = unsafe { (*t).handler_sym };
+    let fn_start32: u32 = unsafe { (*t).fn_start };
+
+    // --- .xdata: UNWIND_INFO ---
+    let xs = objmodel_get_section_mut(mut_view(*model), xs_id);
+    while (unsafe { (*xs).bytes_len } % 4) != 0 {
+        unsafe { section_add_byte(mut_view(*xs), 0u8); }
+    }
+    let xoff: u32 = unsafe { (*xs).bytes_len as u32 };
+    let n_slots: u32 = (cb.len / 2) as u32;
+    let flags: u8 = if valid_scopes > 0u32 { 1u8 } else { 0u8 };
+    unsafe {
+        section_add_byte(mut_view(*xs), 1u8 | (flags << 3u8));
+        section_add_byte(mut_view(*xs), prolog_size as u8);
+        section_add_byte(mut_view(*xs), n_slots as u8);
+        section_add_byte(mut_view(*xs), 0x05u8 | ((frame_off_v as u8) << 4u8)); // FrameRegister = RBP, FrameOffset
+        section_add_bytes(mut_view(*xs), cb.ptr as *const u8, cb.len);
+        if (n_slots & 1u32) != 0u32 {
+            section_add_byte(mut_view(*xs), 0u8);
+            section_add_byte(mut_view(*xs), 0u8);
+        }
+    }
+    if valid_scopes > 0u32 {
+        unsafe {
+            let h_off = (*xs).bytes_len as u32;
+            unwind_sec_put_u32(mut_view(*xs), 0u32);
+            section_add_reloc(mut_view(*xs), h_off, AX_RELOC_X86_64_32, SymbolId { v: handler_sym_v }, 0i64);
+            unwind_sec_put_u32(mut_view(*xs), valid_scopes);
+            let mut k: usize = 0;
+            while k < (*t).scopes_len {
+                let scp: *mut UnwindScope = unwind_scope_at(t, k);
+                let sp_bb2: u32 = (*scp).pad_bb;
+                let sp_begin: u32 = (*scp).begin;
+                let sp_end: u32 = (*scp).end;
+                let pad_off: u32 = unwind_find_pad(t, sp_bb2);
+                if pad_off != 0xFFFFFFFFu32 {
+                    let e_off = (*xs).bytes_len as u32;
+                    unwind_sec_put_u32(mut_view(*xs), 0u32);
+                    section_add_reloc(mut_view(*xs), e_off, AX_RELOC_X86_64_32, SymbolId { v: text_sym_v }, sp_begin as i64);
+                    unwind_sec_put_u32(mut_view(*xs), 0u32);
+                    section_add_reloc(mut_view(*xs), e_off + 4u32, AX_RELOC_X86_64_32, SymbolId { v: text_sym_v }, sp_end as i64);
+                    unwind_sec_put_u32(mut_view(*xs), 1u32); // EXCEPTION_EXECUTE_HANDLER
+                    unwind_sec_put_u32(mut_view(*xs), 0u32);
+                    section_add_reloc(mut_view(*xs), e_off + 12u32, AX_RELOC_X86_64_32, SymbolId { v: text_sym_v }, pad_off as i64);
+                }
+                k = k + 1;
+            }
+        }
+    }
+
+    // --- .pdata: RUNTIME_FUNCTION ---
+    let ps = objmodel_get_section_mut(mut_view(*model), ps_id);
+    unsafe {
+        let p_off = (*ps).bytes_len as u32;
+        unwind_sec_put_u32(mut_view(*ps), 0u32);
+        unwind_sec_put_u32(mut_view(*ps), 0u32);
+        unwind_sec_put_u32(mut_view(*ps), 0u32);
+        section_add_reloc(mut_view(*ps), p_off, AX_RELOC_X86_64_32, SymbolId { v: text_sym_v }, start as i64);
+        section_add_reloc(mut_view(*ps), p_off + 4u32, AX_RELOC_X86_64_32, SymbolId { v: text_sym_v }, (start + size) as i64);
+        section_add_reloc(mut_view(*ps), p_off + 8u32, AX_RELOC_X86_64_32, SymbolId { v: xdata_sym_v }, xoff as i64);
+    }
+    let _ = fn_start32;
+    coff_buf_free(mut_view(cb));
 }
