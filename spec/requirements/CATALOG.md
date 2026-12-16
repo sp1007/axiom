@@ -1508,7 +1508,7 @@
 | REQ-CTM-038 | comptime | v1-full | Acomp-34 — nondeterministic inputs must be explicit | 0140 §XXI.48. Normative Invariants | - | T550 |
 | REQ-CTM-039 | comptime | v1-full | Areflect-24 — runtime reflection must be explicitly requested | 0140 §XXI.48. Normative Invariants | - | T556 |
 | REQ-CTM-040 | comptime | v1-full | Agen-20 — generated code must pass normal compilation | 0140 §XXI.48. Normative Invariants | - | T556 |
-| REQ-CTM-041 | comptime | v1-full | Acomp-44 — comptime caching must preserve semantics | 0140 §XXI.48. Normative Invariants | - | T553 |
+| REQ-CTM-041 | comptime | v1-full | Acomp-44 — comptime caching must preserve semantics | 0140 §XXI.48. Normative Invariants | - | T553, T578 |
 | REQ-CTM-042 | comptime | v1-full | Đặc biệt will must chốt luôn `import` and `use` has actually needs tồn at đồng thời hay nên bỏ a keyword, thay vì to syntax dư thừa in axiom. | 0140 §Tiếp theo: Part XXII — Modules · Packages · Workspace · API Boundary | - | T553 |
 | REQ-MOD-042 | modules | v1-core | Axiom must phân biệt rõ “code nằm ở đâu”, “tên is nhìn thấy ở đâu”, “package nào sở hữu type”, and “api nào actually ổn định”. | 0141 §# Part XXII — Modules · Packages · Workspace · API Boundary | - | T113 | 
 | REQ-MOD-043 | modules | v1-core | Axiom v0.1 only dùng `import`. not needs `use` như a cơ chế thứ hai. | 0141 §# Part XXII — Modules · Packages · Workspace · API Boundary | - | T113 | 

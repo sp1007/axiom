@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T552, T553, T554]
+depends: [T552, T553, T554, T578, T579, T580, T581]
 priority: 175
 status: todo
 attempts: 0
@@ -24,6 +24,7 @@ Certify E14.1 exit criteria with an end-to-end differential and negative conform
   - `comptime fn` and `comptime { ... }` execution with ownership, capability, and deterministic `Drop` cleanup;
   - rejection of escaping comptime heap handles, capabilities, and raw pointers (`AX_CTM_RESOURCE_ESCAPE`) and undeclared external capabilities (`AX_CTM_CAPABILITY_DENIED`);
   - partial evaluation and specialization of `comptime` arguments and closures across `-O0` and `-O1`;
+  - the `if comptime (cond)` surface (T580, T581: elision, `AX_CTM_NON_CONST_CAPTURE` / `AX_CTM_RUNTIME_CALL_FORBIDDEN` negatives), `@inline(never)` callee kept (T579), and the production comptime cache (T578: second build hits, identical output, invalidation on dependency / target / external input change, corrupt image rejected; REQ-CTM-041);
   - deterministic `const` vs `static` initialization, `.rdata`/`.data`/`.bss` materialization, and oracle/native agreement.
 
 ## Acceptance
@@ -41,3 +42,4 @@ Certify E14.1 exit criteria with an end-to-end differential and negative conform
 
 ## Log
 - 2026-11-03 02:20:00 created by T214 (P14 phase planning)
+- 2026-12-17 architect: depends += T578, T579, T580, T581 and scope extended (T553 follow-ups, ADR-0062)

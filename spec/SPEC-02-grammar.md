@@ -496,7 +496,7 @@ ArrayExpr     = "[" , [ Expr , { "," , Expr } , [ "," ] ] , "]" | "[" , Expr , "
 StructLit     = StructPath , "{" , [ FieldInit , { Sep , FieldInit } , [ Sep ] ] , "}" ;
 StructPath    = PathExpr , { "." , IDENT , [ GenericArgs ] } ;
 FieldInit     = IDENT , [ ":" , Expr ] ;
-IfExpr        = "if" , Cond , Block , [ "else" , ( IfExpr | Block ) ] ;
+IfExpr        = "if" , [ "comptime" ] , Cond , Block , [ "else" , ( IfExpr | Block ) ] ;
 Cond          = "let" , Pattern , "=" , Expr | Expr ;
 MatchExpr     = "match" , Expr , "{" , [ MatchArm , { Sep , MatchArm } , [ Sep ] ] , "}" ;
 MatchArm      = Pattern , [ "if" , Expr ] , "=>" , Expr ;
@@ -531,6 +531,13 @@ times (`count` is a constant expression); `[]` is the empty array. [tasks/0476 �
 **AXS-GRM-063 — `if`.** `if cond { } else if cond { } else { }`; the blocks are mandatory; there
 is no `then` and no parenthesised form requirement. `if let pattern = expr { }` tests a pattern.
 `if` is an expression. [tasks/0476 §28-29, §113]
+
+**AXS-GRM-063a — `if comptime`.** `if comptime cond { } else { }` (the condition is usually
+parenthesised: `if comptime (MODE == 0u32) { … }`) marks a compile-time branch (SPEC-60 AXS-CTM-021):
+`cond` must be evaluable at compile time and only the taken block reaches MIR. `comptime` directly
+after `if` is the marker unless the next token is `{`; `if comptime { … } { … }` keeps the
+existing meaning (a condition that is a `comptime { … }` block). `if comptime let …` is rejected with
+`AX_PARSE_EXPECTED_TOKEN` (no pattern conditions at compile time in v1). [ADR-0062, SPEC-60 AXS-CTM-020/021]
 
 **AXS-GRM-064 — `match`.** Arms are `pattern => expr` or `pattern if guard => expr`, separated by
 `Sep`. An arm that needs several statements or an assignment uses a block: `p => { x += 1 }`.
