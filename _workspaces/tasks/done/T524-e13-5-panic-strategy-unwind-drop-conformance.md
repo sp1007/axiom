@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T522, T523]
 priority: 173
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p13/e13_5_panic_unwinding]
 spec: [spec/SPEC-54-panic-unwinding.md, 0229, tasks/0351, tasks/0700]
 covers: [REQ-FFI-127, REQ-FFI-004, REQ-FFI-019, REQ-ABI-096]
+started: 2026-12-16 23:20:52
+finished: 2026-12-17 00:17:36
 ---
 # T524 — E13.5 — Panic strategy, drop cleanup across unwind & FFI boundary abort conformance suite
 
@@ -36,3 +38,5 @@ Certify E13.5 exit criteria with a conformance suite covering `--panic abort` vs
 
 ## Log
 - 2026-11-03 02:04:00 created by T213 (P13 phase planning)
+- 2026-12-16 23:20:52 started (attempt 1) T524-impl
+- 2026-12-17 00:17:36 accepted by QA -> done
