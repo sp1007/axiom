@@ -1,0 +1,281 @@
+// Comptime specialization keys, instance table & budget (T553 / E14.1, SPEC-60 AXS-CTM-021, ACOMP2-70..76).
+//
+// A specialised instance of a function is identified by the canonical key `(callee, TypeArgs, ComptimeArgs)`:
+//   - `TypeArgs`   : the interned `TypeId`s of the generic type arguments, in declaration order;
+//   - `ComptimeArgs`: the constant value of every `comptime` parameter (or constant argument) that is bound, sorted by
+//                    parameter index, each as `(kind, type, value)`.
+// Two requests with the same key share one instance (structural deduplication, ACOMP2-73). The table is bounded by a
+// `SpecBudget` (instances per callee and in total, ACOMP2-74..76); a request over the budget is refused with a reason
+// and the caller keeps the unspecialised call. The key never depends on source spans, so the same program text with
+// different comments or whitespace yields the same keys, and the mangled clone suffix is a pure function of the key.
+module compiler.types.specialize
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.hash.AxHasher
+use compiler.kernel.hash.ax_hasher_new
+use compiler.kernel.hash.ax_hasher_write_u32
+use compiler.kernel.hash.ax_hasher_write_u64
+use compiler.kernel.hash.ax_hasher_finish
+use compiler.kernel.id.SymbolId
+use compiler.kernel.id.TypeId
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+
+pub const SPEC_CT_NONE: u8 = 0u8;
+pub const SPEC_CT_INT: u8 = 1u8;
+pub const SPEC_CT_BOOL: u8 = 2u8;
+pub const SPEC_CT_FN: u8 = 3u8;
+pub const SPEC_CT_TYPE: u8 = 4u8;
+
+pub const SPEC_MAX_TYPE_ARGS: usize = 8;
+pub const SPEC_MAX_CT_ARGS: usize = 8;
+
+pub const SPEC_OK: u8 = 0u8;
+pub const SPEC_REUSED: u8 = 1u8;
+pub const SPEC_REJ_PER_FN: u8 = 2u8;
+pub const SPEC_REJ_TOTAL: u8 = 3u8;
+pub const SPEC_REJ_KEY_FULL: u8 = 4u8;
+
+@derive(Copy)
+pub struct SpecCtArg {
+    pub param_idx: u32,
+    pub kind: u8,
+    pub ty: TypeId,
+    pub val: u64,
+}
+
+@derive(Copy)
+pub struct SpecKey {
+    pub callee: SymbolId,
+    pub type_arg_count: u32,
+    pub type_args: [8]TypeId,
+    pub ct_arg_count: u32,
+    pub ct_args: [8]SpecCtArg,
+    pub target_features: u64,
+}
+
+@derive(Copy)
+pub struct SpecBudget {
+    pub max_per_fn: u32,
+    pub max_total: u32,
+}
+
+@derive(Copy)
+pub struct SpecEntry {
+    pub key: SpecKey,
+    pub hash: u64,
+    pub instance_id: u32,
+    pub uses: u32,
+}
+
+pub struct SpecTable {
+    pub entries: *mut SpecEntry,
+    pub count: usize,
+    pub cap: usize,
+    pub budget: SpecBudget,
+}
+
+@derive(Copy)
+pub struct SpecResult {
+    pub status: u8,
+    pub instance_id: u32,
+    pub hash: u64,
+}
+
+fn spec_mul(a: usize, b: usize) -> usize {
+    ((a as isize) * (b as isize)) as usize
+}
+
+pub fn spec_budget_default() -> SpecBudget {
+    SpecBudget { max_per_fn: 16u32, max_total: 256u32 }
+}
+
+fn spec_empty_ct_arg() -> SpecCtArg {
+    SpecCtArg { param_idx: 0u32, kind: SPEC_CT_NONE, ty: TypeId { v: 0u32 }, val: 0u64 }
+}
+
+pub fn spec_key_new(callee: SymbolId, target_features: u64) -> SpecKey {
+    SpecKey {
+        callee: callee,
+        type_arg_count: 0u32,
+        type_args: [
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }
+        ],
+        ct_arg_count: 0u32,
+        ct_args: [
+            spec_empty_ct_arg(), spec_empty_ct_arg(), spec_empty_ct_arg(), spec_empty_ct_arg(),
+            spec_empty_ct_arg(), spec_empty_ct_arg(), spec_empty_ct_arg(), spec_empty_ct_arg()
+        ],
+        target_features: target_features,
+    }
+}
+
+// Appends a generic type argument (declaration order). False when the key is full.
+pub fn spec_key_add_type_arg(key: mut_view<SpecKey>, ty: TypeId) -> bool {
+    if (key.type_arg_count as usize) >= SPEC_MAX_TYPE_ARGS {
+        return false;
+    }
+    key.type_args[key.type_arg_count as usize] = ty;
+    key.type_arg_count = key.type_arg_count + 1u32;
+    true
+}
+
+// Adds the constant of parameter `param_idx`; the list stays sorted by parameter index (canonical order), a repeated
+// index replaces the earlier entry. False when the key is full.
+pub fn spec_key_add_ct_arg(key: mut_view<SpecKey>, param_idx: u32, kind: u8, ty: TypeId, val: u64) -> bool {
+    let n = key.ct_arg_count as usize;
+    let mut pos: usize = 0;
+    while pos < n && param_idx > key.ct_args[pos].param_idx {
+        pos = pos + 1;
+    }
+    if pos < n && key.ct_args[pos].param_idx == param_idx {
+        key.ct_args[pos] = SpecCtArg { param_idx: param_idx, kind: kind, ty: ty, val: val };
+        return true;
+    }
+    if n >= SPEC_MAX_CT_ARGS {
+        return false;
+    }
+    let mut i: usize = n;
+    while i > pos {
+        key.ct_args[i] = key.ct_args[i - 1];
+        i = i - 1;
+    }
+    key.ct_args[pos] = SpecCtArg { param_idx: param_idx, kind: kind, ty: ty, val: val };
+    key.ct_arg_count = key.ct_arg_count + 1u32;
+    true
+}
+
+pub fn spec_key_eq(a: view<SpecKey>, b: view<SpecKey>) -> bool {
+    if a.callee.v != b.callee.v || a.type_arg_count != b.type_arg_count || a.ct_arg_count != b.ct_arg_count ||
+       a.target_features != b.target_features {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < (a.type_arg_count as usize) {
+        if a.type_args[i].v != b.type_args[i].v {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < (a.ct_arg_count as usize) {
+        let x = a.ct_args[j];
+        let y = b.ct_args[j];
+        if x.param_idx != y.param_idx || x.kind != y.kind || x.ty.v != y.ty.v || x.val != y.val {
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+
+// Deterministic 64-bit fingerprint of a key (never of a pointer or a span).
+pub fn spec_key_hash(key: view<SpecKey>) -> u64 {
+    let mut h = ax_hasher_new();
+    ax_hasher_write_u32(mut_view(h), key.callee.v);
+    ax_hasher_write_u64(mut_view(h), key.target_features);
+    ax_hasher_write_u32(mut_view(h), key.type_arg_count);
+    let mut i: usize = 0;
+    while i < (key.type_arg_count as usize) {
+        ax_hasher_write_u32(mut_view(h), key.type_args[i].v);
+        i = i + 1;
+    }
+    ax_hasher_write_u32(mut_view(h), key.ct_arg_count);
+    let mut j: usize = 0;
+    while j < (key.ct_arg_count as usize) {
+        let c = key.ct_args[j];
+        ax_hasher_write_u32(mut_view(h), c.param_idx);
+        ax_hasher_write_u32(mut_view(h), c.kind as u32);
+        ax_hasher_write_u32(mut_view(h), c.ty.v);
+        ax_hasher_write_u64(mut_view(h), c.val);
+        j = j + 1;
+    }
+    ax_hasher_finish(view(h))
+}
+
+// The clone suffix `$s<16 hex digits>` of a key written into `out` (at least 19 bytes); returns its length.
+pub fn spec_key_mangle(key: view<SpecKey>, out: *mut u8) -> usize {
+    let h = spec_key_hash(key);
+    unsafe {
+        *(out + 0) = 36u8;
+        *(out + 1) = 115u8;
+    }
+    let mut i: usize = 0;
+    while i < 16 {
+        let shift = ((15 - i) as u64) * 4u64;
+        let d = ((h >> shift) & 15u64) as u8;
+        let c: u8 = if 10u8 > d { 48u8 + d } else { 87u8 + d };
+        unsafe { *(out + 2 + i) = c; }
+        i = i + 1;
+    }
+    18
+}
+
+pub fn spec_table_new(arena: mut_view<Arena>, cap: usize, budget: SpecBudget) -> SpecTable {
+    let bytes = spec_mul(cap, size_of<SpecEntry>());
+    let p = arena_alloc_raw(mut_view(*arena), bytes, align_of<SpecEntry>()) as *mut SpecEntry;
+    SpecTable { entries: p, count: 0, cap: cap, budget: budget }
+}
+
+unsafe fn spec_entry_at(base: *mut SpecEntry, idx: usize) -> *mut SpecEntry {
+    ((base as usize) + spec_mul(idx, size_of<SpecEntry>())) as *mut SpecEntry
+}
+
+pub fn spec_table_find(tbl: view<SpecTable>, key: view<SpecKey>) -> *mut SpecEntry {
+    let h = spec_key_hash(key);
+    let mut i: usize = 0;
+    while i < tbl.count {
+        let e = unsafe { spec_entry_at(tbl.entries, i) };
+        if (unsafe { (*e).hash }) == h && spec_key_eq(unsafe { view((*e).key) }, key) {
+            return e;
+        }
+        i = i + 1;
+    }
+    0 as *mut SpecEntry
+}
+
+fn spec_table_count_for(tbl: view<SpecTable>, callee: SymbolId) -> u32 {
+    let mut n: u32 = 0u32;
+    let mut i: usize = 0;
+    while i < tbl.count {
+        let e = unsafe { spec_entry_at(tbl.entries, i) };
+        if (unsafe { (*e).key.callee.v }) == callee.v {
+            n = n + 1u32;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+// Requests the instance of `key`. An identical key is reused (`SPEC_REUSED`, same `instance_id`); a new key gets the next
+// instance id (`SPEC_OK`) unless the per-callee or total budget is exhausted.
+pub fn spec_table_request(tbl: mut_view<SpecTable>, key: view<SpecKey>) -> SpecResult {
+    let found = spec_table_find(view(*tbl), key);
+    if (found as usize) != 0 {
+        unsafe { (*found).uses = (*found).uses + 1u32; }
+        return SpecResult { status: SPEC_REUSED, instance_id: unsafe { (*found).instance_id }, hash: unsafe { (*found).hash } };
+    }
+    if tbl.count >= tbl.cap {
+        return SpecResult { status: SPEC_REJ_KEY_FULL, instance_id: 0u32, hash: 0u64 };
+    }
+    if (tbl.count as u32) >= tbl.budget.max_total {
+        return SpecResult { status: SPEC_REJ_TOTAL, instance_id: 0u32, hash: 0u64 };
+    }
+    if spec_table_count_for(view(*tbl), key.callee) >= tbl.budget.max_per_fn {
+        return SpecResult { status: SPEC_REJ_PER_FN, instance_id: 0u32, hash: 0u64 };
+    }
+    let h = spec_key_hash(key);
+    let id = (tbl.count as u32) + 1u32;
+    let e = unsafe { spec_entry_at(tbl.entries, tbl.count) };
+    unsafe {
+        (*e).key = *key;
+        (*e).hash = h;
+        (*e).instance_id = id;
+        (*e).uses = 1u32;
+    }
+    tbl.count = tbl.count + 1;
+    SpecResult { status: SPEC_OK, instance_id: id, hash: h }
+}

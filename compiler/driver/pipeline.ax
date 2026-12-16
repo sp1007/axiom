@@ -252,6 +252,21 @@ use compiler.mir.drop.mir_drop_elaborate
 use compiler.mir.async_lower.mir_prebuilt_get
 use compiler.mir.async_lower.emit_async_layout_report
 use compiler.opt.opt_run_in_arena
+use compiler.opt.opt_pe_check_callee
+use compiler.opt.opt_pe_inline_call
+use compiler.opt.opt_pe_const_propagate
+use compiler.opt.opt_run_with_merge
+use compiler.opt.PE_MAX_STMTS
+use compiler.opt.PE_MAX_BBS
+use compiler.mir.drop.mir_type_needs_drop_in
+use compiler.mir.mir.MIR_LOCAL_ARG
+use compiler.mir.mir.MIR_RVALUE_REF
+use compiler.mir.mir.MIR_BORROW_MUT
+use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
+use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
+use compiler.mir.mir.mir_mul_usize
+use compiler.mir.mir.mir_copy_operand
+use compiler.hir.hir.HirGenericParams
 use compiler.opt.optir.optir_build_from_mir
 use compiler.opt.optir.optir_verify_contract
 use compiler.opt.optir.optir_reconstruct_mir
@@ -437,6 +452,7 @@ use compiler.driver.opts.EMIT_TOKENS
 use compiler.driver.opts.EMIT_OPTIR
 use compiler.driver.opts.EMIT_MEMSSA
 use compiler.driver.opts.EMIT_ASYNC_LAYOUT
+use compiler.driver.opts.EMIT_SPECIALIZE
 use compiler.driver.opts.STAGE_SOURCE
 use compiler.driver.opts.STAGE_LEX
 use compiler.driver.opts.STAGE_PARSE
@@ -898,6 +914,9 @@ pub struct PipelineCtx {
     pub pkg_forbid_unsafe: bool,
     pub eff_target_features: u64,
     pub hardening_flags: u32,
+    // T553: when non-null (`--emit=specialize`), the partial evaluator logs its decisions and the build path dumps the
+    // optimized MIR of every function of the main file into this buffer.
+    pub pe_log: *mut DiagBuffer,
 }
 
 pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
@@ -978,6 +997,7 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.pkg_forbid_unsafe = false;
     ctx.eff_target_features = X64_FEATURE_BASELINE;
     ctx.hardening_flags = 0u32;
+    ctx.pe_log = 0 as *mut DiagBuffer;
 }
 
 pub fn pipeline_ctx_free(ctx: mut_view<PipelineCtx>) {
@@ -4311,6 +4331,26 @@ fn driver_execute_inspect_ctx(
         return rc;
     }
 
+    if ek == EMIT_SPECIALIZE {
+        // T553: `inspect --emit=specialize <file.ax>`: the -O1 MIR of every function of the file after partial
+        // evaluation, preceded by one `// pe:` line per call site that passes constants to a `comptime` parameter.
+        let ok = pipeline_run_stages(mut_view(*ctx), dopts, STAGE_TYPECK, mut_view(*out_buf));
+        if !ok {
+            rc = AX_EXIT_DIAG;
+        } else {
+            ctx.pe_log = unsafe { ptr_from_mut(mut_view(*out_buf)) };
+            let mut obj = objmodel_new();
+            let ok_obj = driver_emit_objmodel(mut_view(*ctx), true, true, false, mut_view(obj));
+            ctx.pe_log = 0 as *mut DiagBuffer;
+            if !ok_obj {
+                rc = AX_EXIT_ICE;
+            }
+            objmodel_free(mut_view(obj));
+        }
+        driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+        return rc;
+    }
+
     if ek == EMIT_ASYNC_LAYOUT {
         let ok = pipeline_run_stages(mut_view(*ctx), dopts, STAGE_TYPECK, mut_view(*out_buf));
         if !ok || session_has_errors(view(ctx.sess)) {
@@ -4899,6 +4939,265 @@ fn driver_emit_build_mi_body_obj(
 // - `is_build_mode == true`: `axiom0 build` (`build_native/build.c`), running drop elaboration + optional -O1,
 //   emitting incoming parameter ABI moves, branch fixups, panic blocks, and aliasing `main` -> `ax_main`
 //   immediately after `main` (`build.c:606`).
+// =============================================================================
+// T553 (SPEC-60 AXS-CTM-021): partial evaluation of calls that pass constants to `comptime` parameters.
+//
+// After the usual `-O1` passes ran on a caller, every `call` of a plain function that has a `comptime` parameter
+// and receives a constant for it is replaced by a copy of the callee in which the constant arguments are
+// substituted (`opt_pe_inline_call`); the passes run again and fold the branches that only depend on the constants.
+// The copy keeps every trap, statement and span of the callee. Callees that own droppable values, touch `static`
+// storage, use atomics, volatile accesses, inline asm, SIMD, or are bigger than the budget are left as calls.
+// =============================================================================
+
+const PE_MAX_ROUNDS: u32 = 4u32;
+const PE_GROWTH_STMTS: usize = 2048;
+const PE_REJ_DROP: u8 = 9u8;
+const PE_REJ_BUDGET: u8 = 10u8;
+
+fn pipe_pe_log(ctx: mut_view<PipelineCtx>, s: str) {
+    if (ctx.pe_log as usize) == 0 { return; }
+    let sv = pipe_lit(mut_view(ctx.backend_arena), s);
+    diag_buf_push_bytes(unsafe { mut_view(*ctx.pe_log) }, sv.ptr, sv.len);
+}
+
+fn pipe_pe_log_u32(ctx: mut_view<PipelineCtx>, v: u32) {
+    if (ctx.pe_log as usize) == 0 { return; }
+    diag_buf_push_u32(unsafe { mut_view(*ctx.pe_log) }, v);
+}
+
+fn pipe_pe_log_reason(ctx: mut_view<PipelineCtx>, r: u8) {
+    if r == 1u8 { pipe_pe_log(mut_view(*ctx), "arity"); }
+    else if r == 2u8 { pipe_pe_log(mut_view(*ctx), "size"); }
+    else if r == 3u8 { pipe_pe_log(mut_view(*ctx), "stmt"); }
+    else if r == 4u8 { pipe_pe_log(mut_view(*ctx), "term"); }
+    else if r == 5u8 { pipe_pe_log(mut_view(*ctx), "global-effect"); }
+    else if r == 6u8 { pipe_pe_log(mut_view(*ctx), "cleanup"); }
+    else if r == 7u8 { pipe_pe_log(mut_view(*ctx), "attr"); }
+    else if r == PE_REJ_DROP { pipe_pe_log(mut_view(*ctx), "owns-drop"); }
+    else { pipe_pe_log(mut_view(*ctx), "budget"); }
+}
+
+// A call argument that is a constant: a `const` operand, or a local that is written exactly once, by `local = const`.
+fn pipe_pe_arg_const(body: *const MirBody, op: *const MirOperand, out: *mut MirOperand) -> bool {
+    if (unsafe { (*op).kind }) == MIR_OP_CONST {
+        mir_copy_operand(unsafe { mut_view(*out) }, unsafe { view(*op) });
+        return true;
+    }
+    if (unsafe { (*op).place.proj_count }) != 0 {
+        return false;
+    }
+    let l = unsafe { (*op).place.local.v };
+    if l == 0u32 || (l as usize) >= (unsafe { (*body).local_count }) {
+        return false;
+    }
+    let lk = unsafe { (*mir_local_at((*body).locals, l as usize)).kind };
+    if lk == MIR_LOCAL_ARG || lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS || lk == MIR_LOCAL_CONST {
+        return false;
+    }
+    let mut writes: u32 = 0u32;
+    let mut found: *const MirOperand = 0 as *const MirOperand;
+    let mut b: usize = 0;
+    while b < (unsafe { (*body).bb_count }) {
+        let bb = unsafe { mir_bb_at((*body).bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN {
+                if (unsafe { (*st).place.local.v }) == l {
+                    writes = writes + 1u32;
+                    if (unsafe { (*st).place.proj_count }) == 0 && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_USE &&
+                       (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_CONST {
+                        found = unsafe { address_of((*st).rvalue.use_op) };
+                    } else {
+                        writes = writes + 100u32;
+                    }
+                }
+                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF && (unsafe { (*st).rvalue.place.local.v }) == l &&
+                   (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT {
+                    writes = writes + 100u32;
+                }
+            } else if sk != MIR_STMT_STORAGE_LIVE && sk != MIR_STMT_STORAGE_DEAD {
+                return false;
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL && (unsafe { (*bb).terminator.has_destination }) &&
+           (unsafe { (*bb).terminator.destination.local.v }) == l {
+            writes = writes + 100u32;
+        }
+        b = b + 1;
+    }
+    if writes != 1u32 || (found as usize) == 0 {
+        return false;
+    }
+    mir_copy_operand(unsafe { mut_view(*out) }, unsafe { view(*found) });
+    true
+}
+
+// Specialises the call terminating block `bb_idx` of `body` when it qualifies. True when the call was replaced.
+fn pipe_pe_try_call(
+    ctx: mut_view<PipelineCtx>,
+    body: *mut MirBody,
+    bb_idx: usize,
+    it: *const HirItem,
+    thir_ptr: *mut Thir,
+    hir_ptr: *const HirFile,
+    str_in_ptr: *mut StrInterner,
+    db_ptr: *mut SourceDatabase,
+    grown: mut_view<usize>
+) -> bool {
+    let bbp = unsafe { mir_bb_at((*body).bbs, bb_idx) };
+    if !(unsafe { (*bbp).has_terminator }) || (unsafe { (*bbp).terminator.kind }) != MIR_TERM_CALL {
+        return false;
+    }
+    if (unsafe { (*bbp).terminator.func.kind }) != MIR_OP_CONST || (unsafe { (*bbp).terminator.func.constant.kind }) != MIR_CONST_FN ||
+       !(unsafe { (*bbp).terminator.has_destination }) {
+        return false;
+    }
+    let sym_v = (unsafe { (*bbp).terminator.func.constant.val }) as u32;
+    let argc = unsafe { (*bbp).terminator.arg_count };
+    // Only free functions of the file: an impl member may carry an implicit receiver or impl generics.
+    let mut callee_it: *mut HirItem = ctx.hir.items;
+    while (callee_it as usize) != 0 && (unsafe { (*callee_it).symbol.v }) != sym_v {
+        callee_it = unsafe { (*callee_it).next };
+    }
+    if (callee_it as usize) == 0 || (callee_it as usize) == (it as usize) || sym_v == 0u32 {
+        return false;
+    }
+    if (unsafe { (*callee_it).kind }) != HIR_ITEM_FN || (unsafe { (*callee_it).body as usize }) == 0 || (unsafe { (*callee_it).abi.v }) != 0u32 ||
+       (unsafe { (*callee_it).is_async }) || (unsafe { (*callee_it).is_gen }) || (unsafe { (*callee_it).is_comptime }) ||
+       (unsafe { (*callee_it).is_naked }) || (unsafe { (*callee_it).is_multiversion }) || (unsafe { (*callee_it).has_target_feature_attr }) {
+        return false;
+    }
+    let gp: *mut HirGenericParams = unsafe { (*callee_it).generic_params };
+    if (gp as usize) != 0 && (unsafe { (*gp).params } as usize) != 0 {
+        return false;
+    }
+    if (mir_prebuilt_get(callee_it as *const HirItem) as usize) != 0 || argc > 32 {
+        return false;
+    }
+    let mut ct_mask: u64 = 0u64;
+    let mut pcount: usize = 0;
+    let mut hp: *mut HirParam = unsafe { (*callee_it).params };
+    while (hp as usize) != 0 {
+        if (unsafe { (*hp).is_comptime }) {
+            ct_mask = ct_mask | (1u64 << (pcount as u64));
+        }
+        pcount = pcount + 1;
+        hp = unsafe { (*hp).next };
+    }
+    if pcount != argc || ct_mask == 0u64 {
+        return false;
+    }
+    let bound = arena_alloc_raw(
+        mut_view(ctx.mir_arena),
+        mir_mul_usize(if argc == 0 { 1 } else { argc }, size_of<MirOperand>()),
+        align_of<MirOperand>()
+    ) as *mut MirOperand;
+    let mut bound_mask: u64 = 0u64;
+    let mut ai: usize = 0;
+    while ai < argc {
+        let aop = unsafe { mir_op_at((*bbp).terminator.args, ai) };
+        if pipe_pe_arg_const(body as *const MirBody, aop as *const MirOperand, unsafe { mir_op_at(bound, ai) }) {
+            bound_mask = bound_mask | (1u64 << (ai as u64));
+        }
+        ai = ai + 1;
+    }
+    if (bound_mask & ct_mask) == 0u64 {
+        return false;
+    }
+    pipe_pe_log(mut_view(*ctx), "// pe: bb");
+    pipe_pe_log_u32(mut_view(*ctx), bb_idx as u32);
+    pipe_pe_log(mut_view(*ctx), " call fn#");
+    pipe_pe_log_u32(mut_view(*ctx), sym_v);
+    let callee = mir_build_fn(mut_view(ctx.mir_arena), callee_it, thir_ptr, hir_ptr, str_in_ptr, db_ptr, 0 as *mut MonoEngine);
+    if (callee as usize) == 0 {
+        pipe_pe_log(mut_view(*ctx), " kept arity\n");
+        return false;
+    }
+    backend_promote_const_aggregates(unsafe { mut_view(*callee) }, view(ctx.thir));
+    let mut reason: u8 = 0u8;
+    let mut l: usize = 0;
+    while l < (unsafe { (*callee).local_count }) && reason == 0u8 {
+        let lt = unsafe { (*mir_local_at((*callee).locals, l)).ty };
+        if mir_type_needs_drop_in(lt, view(ctx.thir), view(ctx.hir), db_ptr as *const SourceDatabase, view(ctx.sess.interner)) {
+            reason = PE_REJ_DROP;
+        }
+        l = l + 1;
+    }
+    if reason == 0u8 {
+        reason = opt_pe_check_callee(unsafe { view(*body) }, unsafe { view(*callee) }, argc, PE_MAX_STMTS, PE_MAX_BBS);
+    }
+    let mut stmts: usize = 0;
+    let mut cb: usize = 0;
+    while cb < (unsafe { (*callee).bb_count }) {
+        stmts = stmts + (unsafe { (*mir_bb_at((*callee).bbs, cb)).stmt_count });
+        cb = cb + 1;
+    }
+    if reason == 0u8 && (*grown) + stmts > PE_GROWTH_STMTS {
+        reason = PE_REJ_BUDGET;
+    }
+    if reason != 0u8 {
+        pipe_pe_log(mut_view(*ctx), " kept ");
+        pipe_pe_log_reason(mut_view(*ctx), reason);
+        pipe_pe_log(mut_view(*ctx), "\n");
+        return false;
+    }
+    let first = opt_pe_inline_call(
+        unsafe { mut_view(*body) },
+        bb_idx,
+        unsafe { view(*callee) },
+        bound as *const MirOperand,
+        bound_mask,
+        thir_ptr as *const Thir,
+        mut_view(ctx.mir_arena)
+    );
+    if first == 0xFFFFFFFFu32 {
+        pipe_pe_log(mut_view(*ctx), " kept arity\n");
+        return false;
+    }
+    *grown = *grown + stmts;
+    pipe_pe_log(mut_view(*ctx), " specialised bound=");
+    pipe_pe_log_u32(mut_view(*ctx), bound_mask as u32);
+    pipe_pe_log(mut_view(*ctx), " comptime=");
+    pipe_pe_log_u32(mut_view(*ctx), ct_mask as u32);
+    pipe_pe_log(mut_view(*ctx), " stmts=");
+    pipe_pe_log_u32(mut_view(*ctx), stmts as u32);
+    pipe_pe_log(mut_view(*ctx), "\n");
+    true
+}
+
+// Runs the call-site specialiser over `body` (at most `PE_MAX_ROUNDS` nested levels); returns the number of calls replaced.
+fn pipe_pe_specialize(
+    ctx: mut_view<PipelineCtx>,
+    body: *mut MirBody,
+    it: *const HirItem,
+    thir_ptr: *mut Thir,
+    hir_ptr: *const HirFile,
+    str_in_ptr: *mut StrInterner,
+    db_ptr: *mut SourceDatabase
+) -> u32 {
+    let mut done: u32 = 0u32;
+    let mut grown: usize = 0;
+    let mut lo: usize = 0;
+    let mut hi: usize = unsafe { (*body).bb_count };
+    let mut round: u32 = 0u32;
+    while round < PE_MAX_ROUNDS && lo < hi {
+        let mut b: usize = lo;
+        while b < hi {
+            if pipe_pe_try_call(mut_view(*ctx), body, b, it, thir_ptr, hir_ptr, str_in_ptr, db_ptr, mut_view(grown)) {
+                done = done + 1u32;
+            }
+            b = b + 1;
+        }
+        lo = hi;
+        hi = unsafe { (*body).bb_count };
+        round = round + 1u32;
+    }
+    done
+}
+
 // Builds the MIR of one function item for the object writer: MIR build, constant promotion, drop elaboration
 // plus ownership re-verification, optional -O1 and call-type resolution. Null when the item has no body.
 fn pipe_build_item_body(
@@ -4941,6 +5240,13 @@ fn pipe_build_item_body(
             backend_resolve_body_call_types(unsafe { mut_view(*pre) }, view(ctx.hir), view(ctx.thir));
         }
         return pre;
+    }
+    let dump_it: bool = (ctx.pe_log as usize) != 0 && (unsafe { (*it).span.file.v }) == ctx.main_fid.v;
+    if dump_it {
+        pipe_pe_log(mut_view(*ctx), "// fn ");
+        let fname = interner_get(view(ctx.sess.interner), unsafe { (*it).name });
+        diag_buf_push_bytes(unsafe { mut_view(*ctx.pe_log) }, fname.ptr, fname.len);
+        pipe_pe_log(mut_view(*ctx), "\n");
     }
     let mut tb = monotonic_ns();
     let body = mir_build_fn(
@@ -4986,10 +5292,46 @@ fn pipe_build_item_body(
             false,
             it as *const HirItem
         );
+        // T553: calls that pass constants to `comptime` parameters are specialised, then the passes fold what is decided.
+        if pipe_pe_specialize(mut_view(*ctx), body, it as *const HirItem, thir_ptr, hir_ptr, str_in_ptr, db_ptr) > 0u32 {
+            let mut pr: u32 = 0u32;
+            let mut moved: u32 = 1u32;
+            while moved > 0u32 && pr < 4u32 {
+                opt_run_with_merge(
+                    unsafe { mut_view(*body) },
+                    thir_ptr as *const Thir,
+                    mut_view(ctx.mir_arena),
+                    mut_view(ctx.sess.diag_sink),
+                    false,
+                    it as *const HirItem
+                );
+                moved = opt_pe_const_propagate(unsafe { mut_view(*body) }, mut_view(ctx.mir_arena));
+                pr = pr + 1u32;
+            }
+            if moved > 0u32 {
+                opt_run_with_merge(
+                    unsafe { mut_view(*body) },
+                    thir_ptr as *const Thir,
+                    mut_view(ctx.mir_arena),
+                    mut_view(ctx.sess.diag_sink),
+                    false,
+                    it as *const HirItem
+                );
+            }
+            verify_mir(
+                unsafe { view(*body) },
+                thir_ptr as *const Thir,
+                mut_view(ctx.sess.diag_sink),
+                it as *const HirItem
+            );
+        }
         tb = bt_add(mut_view(*ctx), BT_OPT, tb);
     }
     backend_resolve_body_call_types(unsafe { mut_view(*body) }, view(ctx.hir), view(ctx.thir));
     let _ = bt_add(mut_view(*ctx), BT_CALLTY, tb);
+    if dump_it {
+        unsafe { mir_print(mut_view(*ctx.pe_log), view(*body)); }
+    }
     body
 }
 

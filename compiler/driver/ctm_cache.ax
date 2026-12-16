@@ -1,0 +1,679 @@
+// Dependency-tracked comptime evaluation cache (T553 / E14.1, SPEC-60 AXS-CTM-022, ACOMP2-86..96, COMPTIME-83..87).
+//
+//   ComptimeCacheKey = H(CompilerSemVer, TargetTriple, TargetFeatures, SafetyProfile, CalleeMIRHash, TransitiveDepsHash,
+//                        CanonicalArgs, CapPolicyHash, ExternalInputsHash)
+//
+// The key is a 128-bit content digest. Every part is a pure function of semantic content: the MIR hash covers locals,
+// statements, terminators and constants but never a source span, a file mtime or an arena address; the type universe
+// digest binds the meaning of the `TypeId`s that occur in MIR; the dependency digest is order independent (sorted), so
+// a changed transitive callee, constant, target parameter, capability policy or declared external input (`env`,
+// embedded file) changes the key and the stale entry is simply never found again (invalidation is content driven,
+// never timestamp driven). A hit returns the bytes stored by the fresh evaluation, so the lifted value is identical.
+module compiler.driver.ctm_cache
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.hash.AxHasher
+use compiler.kernel.hash.ax_hasher_new
+use compiler.kernel.hash.ax_hasher_write
+use compiler.kernel.hash.ax_hasher_write_u32
+use compiler.kernel.hash.ax_hasher_write_u64
+use compiler.kernel.hash.ax_hasher_finish
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.diag.format.DiagBuffer
+use compiler.diag.format.diag_buf_push_byte
+use compiler.diag.format.diag_buf_push_bytes
+use compiler.types.types.Thir
+use compiler.types.types.AxType
+use compiler.types.types.ConstValue
+use compiler.types.types.type_get
+use compiler.mir.mir.MirBody
+use compiler.mir.mir.MirBb
+use compiler.mir.mir.MirOperand
+use compiler.mir.mir.MirPlace
+use compiler.mir.mir.MirStmt
+use compiler.mir.mir.MirTerminator
+use compiler.mir.mir.MIR_OP_CONST
+use compiler.mir.mir.MIR_STMT_ASSIGN
+use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
+use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
+use compiler.mir.mir.MIR_RVALUE_USE
+use compiler.mir.mir.MIR_RVALUE_REPEAT
+use compiler.mir.mir.MIR_RVALUE_CAST
+use compiler.mir.mir.MIR_RVALUE_UNARY_OP
+use compiler.mir.mir.MIR_RVALUE_BINARY_OP
+use compiler.mir.mir.MIR_RVALUE_OVERFLOWS_BINARY_OP
+use compiler.mir.mir.MIR_RVALUE_REF
+use compiler.mir.mir.MIR_RVALUE_LEN
+use compiler.mir.mir.MIR_RVALUE_DISCRIMINANT
+use compiler.mir.mir.MIR_RVALUE_AGGREGATE
+use compiler.mir.mir.MIR_TERM_SWITCH_INT
+use compiler.mir.mir.MIR_TERM_CALL
+use compiler.mir.mir.MIR_TERM_ASSERT
+use compiler.mir.mir.mir_bb_at
+use compiler.mir.mir.mir_bb_id_at
+use compiler.mir.mir.mir_local_at
+use compiler.mir.mir.mir_op_at
+use compiler.mir.mir.mir_proj_at
+use compiler.mir.mir.mir_stmt_at
+use compiler.mir.mir.mir_u64_at
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
+
+pub const CTM_CACHE_MAGIC: u64 = 0x31204D5458434158u64;
+
+@derive(Copy)
+pub struct CtmDigest {
+    pub a: u64,
+    pub b: u64,
+}
+
+pub struct CtmHasher {
+    pub ha: AxHasher,
+    pub hb: AxHasher,
+}
+
+fn ctm_mul(a: usize, b: usize) -> usize {
+    ((a as isize) * (b as isize)) as usize
+}
+
+pub fn ctm_digest_zero() -> CtmDigest {
+    CtmDigest { a: 0u64, b: 0u64 }
+}
+
+pub fn ctm_digest_eq(x: CtmDigest, y: CtmDigest) -> bool {
+    x.a == y.a && x.b == y.b
+}
+
+// 128-bit hasher: two independent 64-bit lanes (the second lane starts with a fixed salt).
+pub fn ctm_hasher_new() -> CtmHasher {
+    let mut h = CtmHasher { ha: ax_hasher_new(), hb: ax_hasher_new() };
+    ax_hasher_write_u64(mut_view(h.hb), 0x9E3779B97F4A7C15u64);
+    h
+}
+
+pub fn ctm_h_u64(h: mut_view<CtmHasher>, v: u64) {
+    ax_hasher_write_u64(mut_view(h.ha), v);
+    ax_hasher_write_u64(mut_view(h.hb), v ^ 0xA5A5A5A5A5A5A5A5u64);
+}
+
+pub fn ctm_h_u32(h: mut_view<CtmHasher>, v: u32) {
+    ctm_h_u64(mut_view(*h), v as u64);
+}
+
+pub fn ctm_h_bytes(h: mut_view<CtmHasher>, p: *const u8, n: usize) {
+    ctm_h_u64(mut_view(*h), n as u64);
+    if n > 0 && (p as usize) != 0 {
+        ax_hasher_write(mut_view(h.ha), p, n);
+        ax_hasher_write(mut_view(h.hb), p, n);
+    }
+}
+
+pub fn ctm_h_digest(h: mut_view<CtmHasher>, d: CtmDigest) {
+    ctm_h_u64(mut_view(*h), d.a);
+    ctm_h_u64(mut_view(*h), d.b);
+}
+
+pub fn ctm_h_finish(h: view<CtmHasher>) -> CtmDigest {
+    CtmDigest { a: ax_hasher_finish(view(h.ha)), b: ax_hasher_finish(view(h.hb)) }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Structural hash of a MIR body (no spans, no addresses)
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn ctm_h_place(h: mut_view<CtmHasher>, p: view<MirPlace>) {
+    ctm_h_u32(mut_view(*h), p.local.v);
+    ctm_h_u32(mut_view(*h), p.proj_count as u32);
+    let mut i: usize = 0;
+    while i < p.proj_count && (p.projs as usize) != 0 {
+        let pr = unsafe { mir_proj_at(p.projs, i) };
+        unsafe {
+            ctm_h_u32(mut_view(*h), (*pr).kind as u32);
+            ctm_h_u32(mut_view(*h), (*pr).field_idx);
+            ctm_h_u32(mut_view(*h), (*pr).index_local.v);
+            ctm_h_u32(mut_view(*h), (*pr).from_local.v);
+            ctm_h_u32(mut_view(*h), (*pr).to_local.v);
+            ctm_h_u32(mut_view(*h), (*pr).variant_idx);
+        }
+        i = i + 1;
+    }
+}
+
+fn ctm_h_operand(h: mut_view<CtmHasher>, o: view<MirOperand>) {
+    ctm_h_u32(mut_view(*h), o.kind as u32);
+    if o.kind == MIR_OP_CONST {
+        ctm_h_u32(mut_view(*h), o.constant.kind as u32);
+        ctm_h_u32(mut_view(*h), o.constant.ty.v);
+        ctm_h_u64(mut_view(*h), o.constant.val);
+        ctm_h_u32(mut_view(*h), o.constant.sym.v);
+        ctm_h_bytes(mut_view(*h), o.constant.str_bytes, o.constant.str_len);
+    } else {
+        ctm_h_place(mut_view(*h), view(o.place));
+    }
+}
+
+fn ctm_h_stmt(h: mut_view<CtmHasher>, st: view<MirStmt>) {
+    ctm_h_u32(mut_view(*h), st.kind as u32);
+    if st.kind == MIR_STMT_STORAGE_LIVE || st.kind == MIR_STMT_STORAGE_DEAD {
+        ctm_h_u32(mut_view(*h), st.storage_local.v);
+        return;
+    }
+    ctm_h_place(mut_view(*h), view(st.place));
+    if st.kind != MIR_STMT_ASSIGN {
+        return;
+    }
+    let rk = st.rvalue.kind;
+    ctm_h_u32(mut_view(*h), rk as u32);
+    if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_REPEAT || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_UNARY_OP {
+        ctm_h_operand(mut_view(*h), view(st.rvalue.use_op));
+        ctm_h_u32(mut_view(*h), st.rvalue.cast_kind as u32);
+        ctm_h_u32(mut_view(*h), st.rvalue.target_ty.v);
+        ctm_h_u32(mut_view(*h), st.rvalue.un_op as u32);
+        ctm_h_u64(mut_view(*h), st.rvalue.repeat_count);
+    } else if rk == MIR_RVALUE_BINARY_OP || rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+        ctm_h_u32(mut_view(*h), st.rvalue.bin_op as u32);
+        ctm_h_operand(mut_view(*h), view(st.rvalue.lhs));
+        ctm_h_operand(mut_view(*h), view(st.rvalue.rhs));
+    } else if rk == MIR_RVALUE_REF || rk == MIR_RVALUE_LEN || rk == MIR_RVALUE_DISCRIMINANT {
+        ctm_h_place(mut_view(*h), view(st.rvalue.place));
+        ctm_h_u32(mut_view(*h), st.rvalue.borrow_kind as u32);
+    } else if rk == MIR_RVALUE_AGGREGATE {
+        ctm_h_u32(mut_view(*h), st.rvalue.variant_idx);
+        ctm_h_u32(mut_view(*h), st.rvalue.operand_count as u32);
+        let mut i: usize = 0;
+        while i < st.rvalue.operand_count && (st.rvalue.operands as usize) != 0 {
+            let opp = unsafe { mir_op_at(st.rvalue.operands, i) };
+            ctm_h_operand(mut_view(*h), unsafe { view(*opp) });
+            i = i + 1;
+        }
+    }
+}
+
+fn ctm_h_term(h: mut_view<CtmHasher>, t: view<MirTerminator>) {
+    ctm_h_u32(mut_view(*h), t.kind as u32);
+    ctm_h_u32(mut_view(*h), t.goto_target.v);
+    if t.kind == MIR_TERM_SWITCH_INT {
+        ctm_h_operand(mut_view(*h), view(t.discr));
+        ctm_h_u32(mut_view(*h), t.otherwise.v);
+        ctm_h_u32(mut_view(*h), t.switch_count as u32);
+        let mut i: usize = 0;
+        while i < t.switch_count && (t.targets as usize) != 0 {
+            ctm_h_u64(mut_view(*h), unsafe { *mir_u64_at(t.values, i) });
+            ctm_h_u32(mut_view(*h), unsafe { (*mir_bb_id_at(t.targets, i)).v });
+            i = i + 1;
+        }
+    } else if t.kind == MIR_TERM_CALL {
+        ctm_h_operand(mut_view(*h), view(t.func));
+        ctm_h_u32(mut_view(*h), t.arg_count as u32);
+        let mut a: usize = 0;
+        while a < t.arg_count && (t.args as usize) != 0 {
+            let opp = unsafe { mir_op_at(t.args, a) };
+            ctm_h_operand(mut_view(*h), unsafe { view(*opp) });
+            a = a + 1;
+        }
+        if t.has_destination {
+            ctm_h_place(mut_view(*h), view(t.destination));
+        }
+        ctm_h_u32(mut_view(*h), t.call_target.v);
+    } else if t.kind == MIR_TERM_ASSERT {
+        ctm_h_operand(mut_view(*h), view(t.cond));
+        ctm_h_u32(mut_view(*h), if t.expected { 1u32 } else { 0u32 });
+        ctm_h_bytes(mut_view(*h), t.msg_ptr, t.msg_len);
+        ctm_h_u32(mut_view(*h), t.assert_target.v);
+    }
+}
+
+pub fn ctm_hash_mir_body(body: view<MirBody>) -> CtmDigest {
+    let mut h = ctm_hasher_new();
+    ctm_h_u32(mut_view(h), body.arg_count as u32);
+    ctm_h_u32(mut_view(h), body.local_count as u32);
+    let mut l: usize = 0;
+    while l < body.local_count && (body.locals as usize) != 0 {
+        let d = unsafe { mir_local_at(body.locals, l) };
+        unsafe {
+            ctm_h_u32(mut_view(h), (*d).ty.v);
+            ctm_h_u32(mut_view(h), (*d).kind as u32);
+            ctm_h_u32(mut_view(h), (*d).const_sym.v);
+        }
+        l = l + 1;
+    }
+    ctm_h_u32(mut_view(h), body.bb_count as u32);
+    let mut b: usize = 0;
+    while b < body.bb_count && (body.bbs as usize) != 0 {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        ctm_h_u32(mut_view(h), unsafe { (*bb).stmt_count } as u32);
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let stp = unsafe { mir_stmt_at((*bb).stmts, s) };
+            ctm_h_stmt(mut_view(h), unsafe { view(*stp) });
+            s = s + 1;
+        }
+        if unsafe { (*bb).has_terminator } {
+            ctm_h_term(mut_view(h), unsafe { view((*bb).terminator) });
+        }
+        b = b + 1;
+    }
+    ctm_h_finish(view(h))
+}
+
+// Digest of the meaning of every interned type id (kind, flags, name text, component ids, lengths). Binds the `type#N`
+// numbers that appear in MIR to the types they denote, so a changed type definition changes every dependent key.
+pub fn ctm_type_universe_digest(thir: view<Thir>, interner: view<StrInterner>) -> CtmDigest {
+    let mut h = ctm_hasher_new();
+    let n = thir.interner.len;
+    ctm_h_u32(mut_view(h), n as u32);
+    let mut i: usize = 1;
+    while i < n {
+        let tp = type_get(view(thir.interner), TypeId { v: i as u32 });
+        if (tp as usize) != 0 {
+            unsafe {
+                ctm_h_u32(mut_view(h), (*tp).kind as u32);
+                ctm_h_u32(mut_view(h), (if (*tp).is_mut { 1u32 } else { 0u32 }) | (if (*tp).is_unsafe { 2u32 } else { 0u32 }) | (if (*tp).is_repr_c { 4u32 } else { 0u32 }));
+                ctm_h_u32(mut_view(h), (*tp).pointee.v);
+                ctm_h_u32(mut_view(h), (*tp).elem.v);
+                ctm_h_u32(mut_view(h), (*tp).ret_type.v);
+                ctm_h_u64(mut_view(h), (*tp).array_len);
+                ctm_h_u32(mut_view(h), (*tp).packed_align);
+                ctm_h_u32(mut_view(h), (*tp).explicit_align);
+                if (*tp).name.v != 0u32 {
+                    let nm = interner_get(interner, (*tp).name);
+                    ctm_h_bytes(mut_view(h), nm.ptr, nm.len);
+                }
+                ctm_h_u32(mut_view(h), (*tp).param_count as u32);
+                let mut p: usize = 0;
+                while p < (*tp).param_count && ((*tp).param_types as usize) != 0 {
+                    ctm_h_u32(mut_view(h), (*((((*tp).param_types as usize) + ctm_mul(p, size_of<TypeId>())) as *mut TypeId)).v);
+                    p = p + 1;
+                }
+                ctm_h_u32(mut_view(h), (*tp).field_count as u32);
+                let mut f: usize = 0;
+                while f < (*tp).field_count && ((*tp).fields as usize) != 0 {
+                    ctm_h_u32(mut_view(h), (*((((*tp).fields as usize) + ctm_mul(f, size_of<TypeId>())) as *mut TypeId)).v);
+                    f = f + 1;
+                }
+                ctm_h_u32(mut_view(h), (*tp).arg_count as u32);
+                let mut a: usize = 0;
+                while a < (*tp).arg_count && ((*tp).args as usize) != 0 {
+                    ctm_h_u32(mut_view(h), (*((((*tp).args as usize) + ctm_mul(a, size_of<TypeId>())) as *mut TypeId)).v);
+                    a = a + 1;
+                }
+                ctm_h_u32(mut_view(h), (*tp).variant_count as u32);
+            }
+        }
+        i = i + 1;
+    }
+    ctm_h_finish(view(h))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Order-independent digest sets (transitive dependencies, declared external inputs)
+// ---------------------------------------------------------------------------------------------------------------------
+
+pub struct CtmDigestSet {
+    pub items: *mut CtmDigest,
+    pub count: usize,
+    pub cap: usize,
+}
+
+pub fn ctm_set_new(arena: mut_view<Arena>, cap: usize) -> CtmDigestSet {
+    let p = arena_alloc_raw(mut_view(*arena), ctm_mul(if cap == 0 { 1 } else { cap }, size_of<CtmDigest>()), align_of<CtmDigest>()) as *mut CtmDigest;
+    CtmDigestSet { items: p, count: 0, cap: cap }
+}
+
+unsafe fn ctm_dig_at(base: *mut CtmDigest, i: usize) -> *mut CtmDigest {
+    ((base as usize) + ctm_mul(i, size_of<CtmDigest>())) as *mut CtmDigest
+}
+
+// A dependency digest = the digest of its content under a name (a callee symbol name, an `env` variable, a file path).
+pub fn ctm_set_add(set: mut_view<CtmDigestSet>, name: StrView, content: CtmDigest) -> bool {
+    let mut h = ctm_hasher_new();
+    ctm_h_bytes(mut_view(h), name.ptr, name.len);
+    ctm_h_digest(mut_view(h), content);
+    let d = ctm_h_finish(view(h));
+    // The same dependency reached twice (diamond dependencies) counts once.
+    let mut i: usize = 0;
+    while i < set.count {
+        if ctm_digest_eq(unsafe { *ctm_dig_at(set.items, i) }, d) {
+            return true;
+        }
+        i = i + 1;
+    }
+    if set.count >= set.cap {
+        return false;
+    }
+    unsafe { *ctm_dig_at(set.items, set.count) = d; }
+    set.count = set.count + 1;
+    true
+}
+
+fn ctm_dig_lt(x: CtmDigest, y: CtmDigest) -> bool {
+    if x.a != y.a {
+        return y.a > x.a;
+    }
+    y.b > x.b
+}
+
+// Sorted, so the digest does not depend on the order in which the dependencies were discovered.
+pub fn ctm_set_digest(set: view<CtmDigestSet>) -> CtmDigest {
+    let n = set.count;
+    let mut i: usize = 1;
+    while i < n {
+        let cur = unsafe { *ctm_dig_at(set.items, i) };
+        let mut j: usize = i;
+        while j > 0 && ctm_dig_lt(cur, unsafe { *ctm_dig_at(set.items, j - 1) }) {
+            unsafe { *ctm_dig_at(set.items, j) = *ctm_dig_at(set.items, j - 1); }
+            j = j - 1;
+        }
+        unsafe { *ctm_dig_at(set.items, j) = cur; }
+        i = i + 1;
+    }
+    let mut h = ctm_hasher_new();
+    ctm_h_u32(mut_view(h), n as u32);
+    let mut k: usize = 0;
+    while k < n {
+        ctm_h_digest(mut_view(h), unsafe { *ctm_dig_at(set.items, k) });
+        k = k + 1;
+    }
+    ctm_h_finish(view(h))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// ComptimeCacheKey
+// ---------------------------------------------------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct CtmKeyParts {
+    pub compiler_semver: u64,
+    pub target_triple: CtmDigest,
+    pub target_features: u64,
+    pub safety_profile: u32,
+    pub callee_mir: CtmDigest,
+    pub type_universe: CtmDigest,
+    pub transitive_deps: CtmDigest,
+    pub canonical_args: CtmDigest,
+    pub cap_policy: u64,
+    pub external_inputs: CtmDigest,
+}
+
+pub fn ctm_key_compute(p: view<CtmKeyParts>) -> CtmDigest {
+    let mut h = ctm_hasher_new();
+    ctm_h_u64(mut_view(h), 0x4354_4D4B_4559_0001u64);
+    ctm_h_u64(mut_view(h), p.compiler_semver);
+    ctm_h_digest(mut_view(h), p.target_triple);
+    ctm_h_u64(mut_view(h), p.target_features);
+    ctm_h_u32(mut_view(h), p.safety_profile);
+    ctm_h_digest(mut_view(h), p.callee_mir);
+    ctm_h_digest(mut_view(h), p.type_universe);
+    ctm_h_digest(mut_view(h), p.transitive_deps);
+    ctm_h_digest(mut_view(h), p.canonical_args);
+    ctm_h_u64(mut_view(h), p.cap_policy);
+    ctm_h_digest(mut_view(h), p.external_inputs);
+    ctm_h_finish(view(h))
+}
+
+pub fn ctm_digest_of_bytes(p: *const u8, n: usize) -> CtmDigest {
+    let mut h = ctm_hasher_new();
+    ctm_h_bytes(mut_view(h), p, n);
+    ctm_h_finish(view(h))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Lifted value encoding
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn ctm_push_u64(out: mut_view<DiagBuffer>, v: u64) {
+    let mut i: u64 = 0u64;
+    while i < 8u64 {
+        diag_buf_push_byte(mut_view(*out), ((v >> (i * 8u64)) & 255u64) as u8);
+        i = i + 1u64;
+    }
+}
+
+// Encodes a lifted `ConstValue` (kind, type, scalar, string bytes, aggregate bytes). False when the value references
+// comptime allocation state (`alloc_id != 0`), which is not a self-contained value and must not be cached.
+pub fn ctm_encode_const_value(v: view<ConstValue>, out: mut_view<DiagBuffer>) -> bool {
+    if v.alloc_id != 0u32 {
+        return false;
+    }
+    ctm_push_u64(mut_view(*out), v.kind as u64);
+    ctm_push_u64(mut_view(*out), v.ty.v as u64);
+    ctm_push_u64(mut_view(*out), v.int_val);
+    ctm_push_u64(mut_view(*out), v.str_len as u64);
+    if v.str_len > 0 && (v.str_bytes as usize) != 0 {
+        diag_buf_push_bytes(mut_view(*out), v.str_bytes, v.str_len);
+    }
+    ctm_push_u64(mut_view(*out), v.agg_size as u64);
+    ctm_push_u64(mut_view(*out), v.agg_align as u64);
+    if v.agg_size > 0 && (v.agg_data as usize) != 0 {
+        diag_buf_push_bytes(mut_view(*out), v.agg_data as *const u8, v.agg_size);
+    }
+    true
+}
+
+fn ctm_read_u64(p: *const u8, off: usize) -> u64 {
+    let mut v: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < 8 {
+        v = v | ((unsafe { *(p + (off + i)) } as u64) << ((i as u64) * 8u64));
+        i = i + 1;
+    }
+    v
+}
+
+// Decodes `ctm_encode_const_value` bytes; string and aggregate bytes are copied into `arena`. False on a malformed buffer.
+pub fn ctm_decode_const_value(p: *const u8, n: usize, arena: mut_view<Arena>, out: mut_view<ConstValue>) -> bool {
+    if n < 48 {
+        return false;
+    }
+    out.kind = ctm_read_u64(p, 0) as u8;
+    out.ty.v = ctm_read_u64(p, 8) as u32;
+    out.int_val = ctm_read_u64(p, 16);
+    let slen = ctm_read_u64(p, 24) as usize;
+    if slen > n - 48 {
+        return false;
+    }
+    let mut off: usize = 32;
+    out.str_len = slen;
+    out.str_bytes = 0 as *const u8;
+    if slen > 0 {
+        let sp = arena_alloc_raw(mut_view(*arena), slen, 1);
+        unsafe { ptr_copy_nonoverlapping<u8>(p + off, sp, slen); }
+        out.str_bytes = sp as *const u8;
+    }
+    off = off + slen;
+    if off + 16 > n {
+        return false;
+    }
+    let asz = ctm_read_u64(p, off) as usize;
+    let aal = ctm_read_u64(p, off + 8) as usize;
+    off = off + 16;
+    if asz != n - off {
+        return false;
+    }
+    out.agg_size = asz;
+    out.agg_align = aal;
+    out.agg_data = 0 as *mut u8;
+    if asz > 0 {
+        let ap = arena_alloc_raw(mut_view(*arena), asz, if aal == 0 { 1 } else { aal });
+        unsafe { ptr_copy_nonoverlapping<u8>(p + off, ap, asz); }
+        out.agg_data = ap;
+    }
+    out.alloc_id = 0u32;
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The cache
+// ---------------------------------------------------------------------------------------------------------------------
+
+pub struct CtmEntry {
+    pub key: CtmDigest,
+    pub data: *mut u8,
+    pub len: usize,
+    pub checksum: u64,
+}
+
+pub struct CtmCache {
+    pub entries: *mut CtmEntry,
+    pub count: usize,
+    pub cap: usize,
+    pub hits: u32,
+    pub misses: u32,
+    pub stores: u32,
+    pub corrupt: u32,
+}
+
+pub fn ctm_cache_new(arena: mut_view<Arena>, cap: usize) -> CtmCache {
+    let p = arena_alloc_raw(mut_view(*arena), ctm_mul(if cap == 0 { 1 } else { cap }, size_of<CtmEntry>()), align_of<CtmEntry>()) as *mut CtmEntry;
+    CtmCache { entries: p, count: 0, cap: cap, hits: 0u32, misses: 0u32, stores: 0u32, corrupt: 0u32 }
+}
+
+unsafe fn ctm_entry_at(base: *mut CtmEntry, i: usize) -> *mut CtmEntry {
+    ((base as usize) + ctm_mul(i, size_of<CtmEntry>())) as *mut CtmEntry
+}
+
+// Stores `len` bytes under `key` (replacing an equal key). The bytes are copied into `arena` with a checksum.
+pub fn ctm_cache_store(cache: mut_view<CtmCache>, arena: mut_view<Arena>, key: CtmDigest, data: *const u8, len: usize) -> bool {
+    let mut slot: usize = cache.count;
+    let mut i: usize = 0;
+    while i < cache.count {
+        if ctm_digest_eq(unsafe { (*ctm_entry_at(cache.entries, i)).key }, key) {
+            slot = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if slot == cache.count {
+        if cache.count >= cache.cap {
+            return false;
+        }
+        cache.count = cache.count + 1;
+    }
+    let buf = arena_alloc_raw(mut_view(*arena), if len == 0 { 1 } else { len }, 1);
+    if len > 0 {
+        unsafe { ptr_copy_nonoverlapping<u8>(data, buf, len); }
+    }
+    let e = unsafe { ctm_entry_at(cache.entries, slot) };
+    unsafe {
+        (*e).key = key;
+        (*e).data = buf;
+        (*e).len = len;
+        (*e).checksum = ctm_digest_of_bytes(buf as *const u8, len).a;
+    }
+    cache.stores = cache.stores + 1u32;
+    true
+}
+
+// Looks `key` up. A hit whose bytes no longer match their checksum is dropped (counted in `corrupt`) and reported as a
+// miss, so a damaged entry can never produce a wrong value. On a hit `out_data` / `out_len` point at the stored bytes.
+pub fn ctm_cache_lookup(cache: mut_view<CtmCache>, key: CtmDigest, out_data: mut_view<*mut u8>, out_len: mut_view<usize>) -> bool {
+    let mut i: usize = 0;
+    while i < cache.count {
+        let e = unsafe { ctm_entry_at(cache.entries, i) };
+        if ctm_digest_eq(unsafe { (*e).key }, key) {
+            let ok = (unsafe { ctm_digest_of_bytes((*e).data as *const u8, (*e).len).a }) == (unsafe { (*e).checksum });
+            if !ok {
+                cache.corrupt = cache.corrupt + 1u32;
+                cache.misses = cache.misses + 1u32;
+                return false;
+            }
+            *out_data = unsafe { (*e).data };
+            *out_len = unsafe { (*e).len };
+            cache.hits = cache.hits + 1u32;
+            return true;
+        }
+        i = i + 1;
+    }
+    cache.misses = cache.misses + 1u32;
+    false
+}
+
+// Drops every entry whose key is not in `live` (keys of the current program); returns the number removed. Keys are
+// content addressed, so an entry that is not live can only be stale.
+pub fn ctm_cache_retain(cache: mut_view<CtmCache>, live: *const CtmDigest, live_n: usize) -> usize {
+    let mut kept: usize = 0;
+    let mut i: usize = 0;
+    while i < cache.count {
+        let e = unsafe { ctm_entry_at(cache.entries, i) };
+        let mut found = false;
+        let mut j: usize = 0;
+        while j < live_n {
+            if ctm_digest_eq(unsafe { (*e).key }, unsafe { *((((live as usize) + ctm_mul(j, size_of<CtmDigest>())) as *const CtmDigest)) }) {
+                found = true;
+            }
+            j = j + 1;
+        }
+        if found {
+            if kept != i {
+                unsafe { *ctm_entry_at(cache.entries, kept) = *e; }
+            }
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    let removed = cache.count - kept;
+    cache.count = kept;
+    removed
+}
+
+// Serialises the cache (`AXCTM1` magic, entry count, per entry key + length + checksum + bytes) into `out`.
+pub fn ctm_cache_serialize(cache: view<CtmCache>, out: mut_view<DiagBuffer>) {
+    ctm_push_u64(mut_view(*out), CTM_CACHE_MAGIC);
+    ctm_push_u64(mut_view(*out), cache.count as u64);
+    let mut i: usize = 0;
+    while i < cache.count {
+        let e = unsafe { ctm_entry_at(cache.entries, i) };
+        unsafe {
+            ctm_push_u64(mut_view(*out), (*e).key.a);
+            ctm_push_u64(mut_view(*out), (*e).key.b);
+            ctm_push_u64(mut_view(*out), (*e).len as u64);
+            ctm_push_u64(mut_view(*out), (*e).checksum);
+            if (*e).len > 0 {
+                diag_buf_push_bytes(mut_view(*out), (*e).data as *const u8, (*e).len);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// Loads `ctm_cache_serialize` bytes into an empty cache. A wrong magic, a truncated buffer or an entry whose bytes do
+// not match its checksum rejects the whole buffer (the cache stays empty): never a partially trusted file.
+pub fn ctm_cache_deserialize(cache: mut_view<CtmCache>, arena: mut_view<Arena>, p: *const u8, n: usize) -> bool {
+    if n < 16 || ctm_read_u64(p, 0) != CTM_CACHE_MAGIC {
+        return false;
+    }
+    let cnt = ctm_read_u64(p, 8) as usize;
+    let mut off: usize = 16;
+    let mut loaded: usize = 0;
+    while loaded < cnt {
+        if off + 32 > n {
+            cache.count = 0;
+            return false;
+        }
+        let key = CtmDigest { a: ctm_read_u64(p, off), b: ctm_read_u64(p, off + 8) };
+        let len = ctm_read_u64(p, off + 16) as usize;
+        let sum = ctm_read_u64(p, off + 24);
+        off = off + 32;
+        if len > n - off {
+            cache.count = 0;
+            return false;
+        }
+        if (unsafe { ctm_digest_of_bytes(p + off, len) }).a != sum {
+            cache.count = 0;
+            return false;
+        }
+        if !ctm_cache_store(mut_view(*cache), mut_view(*arena), key, unsafe { p + off }, len) {
+            cache.count = 0;
+            return false;
+        }
+        off = off + len;
+        loaded = loaded + 1;
+    }
+    true
+}

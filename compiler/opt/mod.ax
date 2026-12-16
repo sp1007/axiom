@@ -27,6 +27,69 @@ use compiler.mir.mir.mir_mul_usize
 use compiler.mir.mir.mir_print_ext
 use compiler.verify.verifier.verify_mir
 use compiler.verify.verifier.verify_parse_mir
+use compiler.types.types.TY_UNIT
+use compiler.types.types.type_get
+use compiler.mir.mir.MirBb
+use compiler.mir.mir.MirBbId
+use compiler.mir.mir.MirOperand
+use compiler.mir.mir.MirPlace
+use compiler.mir.mir.MirStmt
+use compiler.mir.mir.MirTerminator
+use compiler.mir.mir.MirLocalDecl
+use compiler.mir.mir.MirProjection
+use compiler.mir.mir.MIR_BORROW_MUT
+use compiler.mir.mir.MIR_LOCAL_CONST
+use compiler.mir.mir.MIR_LOCAL_STATIC
+use compiler.mir.mir.MIR_LOCAL_TEMP
+use compiler.mir.mir.MIR_LOCAL_TLS
+use compiler.mir.mir.MIR_CONST_UNIT
+use compiler.mir.mir.MIR_OP_CONST
+use compiler.mir.mir.MIR_OP_COPY
+use compiler.mir.mir.MIR_OP_MOVE
+use compiler.mir.mir.MIR_PROJ_INDEX
+use compiler.mir.mir.MIR_PROJ_SUB_SLICE
+use compiler.mir.mir.MIR_RVALUE_AGGREGATE
+use compiler.mir.mir.MIR_RVALUE_BINARY_OP
+use compiler.mir.mir.MIR_RVALUE_CAST
+use compiler.mir.mir.MIR_RVALUE_DISCRIMINANT
+use compiler.mir.mir.MIR_RVALUE_LEN
+use compiler.mir.mir.MIR_RVALUE_OVERFLOWS_BINARY_OP
+use compiler.mir.mir.MIR_RVALUE_REF
+use compiler.mir.mir.MIR_RVALUE_REPEAT
+use compiler.mir.mir.MIR_RVALUE_UNARY_OP
+use compiler.mir.mir.MIR_RVALUE_USE
+use compiler.mir.mir.MIR_STMT_ASSIGN
+use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
+use compiler.mir.mir.MIR_LOCAL_ARG
+use compiler.mir.mir.MIR_BORROW_SHARED
+use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
+use compiler.mir.mir.MIR_TERM_ASSERT
+use compiler.mir.mir.MIR_TERM_CALL
+use compiler.mir.mir.MIR_TERM_GOTO
+use compiler.mir.mir.MIR_TERM_RETURN
+use compiler.mir.mir.MIR_TERM_SWITCH_INT
+use compiler.mir.mir.MIR_TERM_UNREACHABLE
+use compiler.mir.mir.mir_add_bb
+use compiler.mir.mir.mir_add_local
+use compiler.mir.mir.mir_bb_at
+use compiler.mir.mir.mir_bb_id_at
+use compiler.mir.mir.mir_bb_push_stmt
+use compiler.mir.mir.mir_clone_place
+use compiler.mir.mir.mir_copy_operand
+use compiler.mir.mir.mir_copy_stmt
+use compiler.mir.mir.mir_copy_terminator
+use compiler.mir.mir.mir_local_at
+use compiler.mir.mir.mir_local_place
+use compiler.mir.mir.mir_op_at
+use compiler.mir.mir.mir_proj_at
+use compiler.mir.mir.mir_rvalue_is_simd
+use compiler.mir.mir.mir_rvalue_reset
+use compiler.mir.mir.mir_stmt_at
+use compiler.mir.mir.mir_stmt_new
+use compiler.mir.mir.mir_stmt_reset
+use compiler.mir.mir.mir_term_reset
+use compiler.mir.mir.mir_u64_at
+use compiler.mir.mir.mir_op_move_local
 
 pub use compiler.opt.const_fold.opt_type_bits
 pub use compiler.opt.const_fold.opt_type_is_signed
@@ -87,6 +150,7 @@ pub use compiler.opt.cfg_simp.opt_cfg_simplify_with_merge
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
 @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 
 // Runs the `-O1` MIR optimization pipeline using a caller-supplied scratch `arena`.
 pub fn opt_run_in_arena(
@@ -303,3 +367,566 @@ pub fn opt_mir_text(
     ok
 }
 
+
+// =============================================================================
+// T553 (SPEC-60 AXS-CTM-021, ACOMP2-69..85): MIR partial evaluation of call sites with constant arguments.
+//
+// `opt_pe_inline_call` replaces one `call` terminator with a copy of the callee body in which every parameter that
+// received a constant argument is substituted by that constant (a `comptime` parameter, a constant closure / `fn`
+// argument, ...). The usual `-O1` passes then fold the branches that depend only on the substituted constants
+// (`opt_const_fold` + `opt_cfg_simplify` + `opt_dce`). Everything that is not decided by a constant stays in place:
+// the copy keeps every `assert` terminator (overflow, bounds, division by zero, explicit panic), statement order,
+// source spans and the unwind edge of the call, so a trap on an untaken path is never turned into a compile-time
+// error and a trap on a taken path still happens at run time (SPEC-60 AXS-CTM-020).
+//
+// A callee is specialised only when it is plain data flow: no drop / cleanup, no atomic, volatile or inline asm
+// statement (synchronization barriers), no `static` / thread-local storage (global state effects), no SIMD rvalue.
+// =============================================================================
+
+pub const PE_OK: u8 = 0u8;
+pub const PE_REJ_ARITY: u8 = 1u8;
+pub const PE_REJ_SIZE: u8 = 2u8;
+pub const PE_REJ_STMT: u8 = 3u8;
+pub const PE_REJ_TERM: u8 = 4u8;
+pub const PE_REJ_GLOBAL: u8 = 5u8;
+pub const PE_REJ_CLEANUP: u8 = 6u8;
+pub const PE_REJ_ATTR: u8 = 7u8;
+pub const PE_REJ_NO_DEST: u8 = 8u8;
+pub const PE_MAX_STMTS: usize = 384;
+pub const PE_MAX_BBS: usize = 64;
+pub const PE_MAX_ARGS: usize = 32;
+
+// Why `opt_pe_check_callee` accepts or rejects `callee` for specialisation into `caller`.
+pub fn opt_pe_check_callee(
+    caller: view<MirBody>,
+    callee: view<MirBody>,
+    argc: usize,
+    max_stmts: usize,
+    max_bbs: usize
+) -> u8 {
+    if callee.arg_count != argc || argc > PE_MAX_ARGS || (argc + 1) > callee.local_count ||
+       (callee.bbs as usize) == 0 || callee.bb_count == 0 || (callee.locals as usize) == 0 {
+        return PE_REJ_ARITY;
+    }
+    if callee.bb_count > max_bbs {
+        return PE_REJ_SIZE;
+    }
+    if callee.drop_flag_count != 0 {
+        return PE_REJ_CLEANUP;
+    }
+    if callee.is_constant_time || callee.is_no_panic || callee.is_ffi_boundary || callee.has_ffi_panic_adapter ||
+       callee.is_drop_fn || callee.async_lowered || callee.mv_tag != 0u8 || callee.target_features != caller.target_features {
+        return PE_REJ_ATTR;
+    }
+    let mut l: usize = 0;
+    while l < callee.local_count {
+        let lk = unsafe { (*mir_local_at(callee.locals, l)).kind };
+        if lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS {
+            return PE_REJ_GLOBAL;
+        }
+        l = l + 1;
+    }
+    let mut total: usize = 0;
+    let mut b: usize = 0;
+    while b < callee.bb_count {
+        let bb = unsafe { mir_bb_at(callee.bbs, b) };
+        if (unsafe { (*bb).is_cleanup }) {
+            return PE_REJ_CLEANUP;
+        }
+        if !(unsafe { (*bb).has_terminator }) {
+            return PE_REJ_TERM;
+        }
+        let sc = unsafe { (*bb).stmt_count };
+        total = total + sc;
+        if total > max_stmts {
+            return PE_REJ_SIZE;
+        }
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN {
+                if mir_rvalue_is_simd(unsafe { (*st).rvalue.kind }) {
+                    return PE_REJ_STMT;
+                }
+            } else if sk != MIR_STMT_STORAGE_LIVE && sk != MIR_STMT_STORAGE_DEAD {
+                return PE_REJ_STMT;
+            }
+            s = s + 1;
+        }
+        let tk = unsafe { (*bb).terminator.kind };
+        if tk != MIR_TERM_GOTO && tk != MIR_TERM_SWITCH_INT && tk != MIR_TERM_RETURN && tk != MIR_TERM_UNREACHABLE &&
+           tk != MIR_TERM_CALL && tk != MIR_TERM_ASSERT {
+            return PE_REJ_TERM;
+        }
+        b = b + 1;
+    }
+    PE_OK
+}
+
+// Bit `i` is set when parameter `i + 1` of `callee` is never written (assigned, partially assigned, call destination,
+// `&mut`), so a constant argument can replace every by-value read of it.
+fn pe_stable_params(callee: view<MirBody>, argc: usize) -> u64 {
+    let mut written: u64 = 0u64;
+    let mut b: usize = 0;
+    while b < callee.bb_count {
+        let bb = unsafe { mir_bb_at(callee.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl >= 1 && dl <= argc {
+                    written = written | (1u64 << ((dl - 1) as u64));
+                }
+                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF && (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT {
+                    let rl = (unsafe { (*st).rvalue.place.local.v }) as usize;
+                    if rl >= 1 && rl <= argc {
+                        written = written | (1u64 << ((rl - 1) as u64));
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL && (unsafe { (*bb).terminator.has_destination }) {
+            let cl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+            if cl >= 1 && cl <= argc {
+                written = written | (1u64 << ((cl - 1) as u64));
+            }
+        }
+        b = b + 1;
+    }
+    let all: u64 = if argc >= 64 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << (argc as u64)) - 1u64 };
+    all ^ (written & all)
+}
+
+unsafe fn pe_u32_at(base: *mut u32, idx: usize) -> *mut u32 {
+    ((base as usize) + mir_mul_usize(idx, size_of<u32>())) as *mut u32
+}
+
+fn pe_map_local(v: u32, map: *const u32, n: usize) -> u32 {
+    if (v as usize) < n {
+        return unsafe { *pe_u32_at(map as *mut u32, v as usize) };
+    }
+    v
+}
+
+fn pe_remap_place(src: view<MirPlace>, dst: mut_view<MirPlace>, map: *const u32, n: usize, arena: mut_view<Arena>) {
+    mir_clone_place(mut_view(*arena), src, mut_view(*dst));
+    dst.local.v = pe_map_local(src.local.v, map, n);
+    let mut p: usize = 0;
+    while p < dst.proj_count && (dst.projs as usize) != 0 {
+        let pr = unsafe { mir_proj_at(dst.projs, p) };
+        let pk = unsafe { (*pr).kind };
+        if pk == MIR_PROJ_INDEX {
+            unsafe { (*pr).index_local.v = pe_map_local((*pr).index_local.v, map, n); }
+        } else if pk == MIR_PROJ_SUB_SLICE {
+            if unsafe { (*pr).has_from } {
+                unsafe { (*pr).from_local.v = pe_map_local((*pr).from_local.v, map, n); }
+            }
+            if unsafe { (*pr).has_to } {
+                unsafe { (*pr).to_local.v = pe_map_local((*pr).to_local.v, map, n); }
+            }
+        }
+        p = p + 1;
+    }
+}
+
+// One operand: a by-value read of a parameter that received a constant argument becomes that constant.
+fn pe_remap_operand(
+    src: view<MirOperand>,
+    dst: mut_view<MirOperand>,
+    map: *const u32,
+    n: usize,
+    bound: *const MirOperand,
+    sub_mask: u64,
+    arena: mut_view<Arena>
+) {
+    mir_copy_operand(mut_view(*dst), src);
+    if src.kind == MIR_OP_COPY || src.kind == MIR_OP_MOVE {
+        let lv = src.place.local.v as usize;
+        if src.place.proj_count == 0 && lv >= 1 && lv <= 63 && (sub_mask & (1u64 << ((lv - 1) as u64))) != 0u64 {
+            let bop = unsafe { mir_op_at(bound as *mut MirOperand, lv - 1) };
+            mir_copy_operand(mut_view(*dst), unsafe { view(*bop) });
+            dst.location = src.location;
+            return;
+        }
+        pe_remap_place(view(src.place), mut_view(dst.place), map, n, mut_view(*arena));
+    }
+}
+
+fn pe_remap_stmt(
+    src: view<MirStmt>,
+    dst: mut_view<MirStmt>,
+    map: *const u32,
+    n: usize,
+    bound: *const MirOperand,
+    sub_mask: u64,
+    arena: mut_view<Arena>
+) {
+    mir_copy_stmt(mut_view(*dst), src);
+    let sk = src.kind;
+    if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+        dst.storage_local.v = pe_map_local(src.storage_local.v, map, n);
+        return;
+    }
+    if sk != MIR_STMT_ASSIGN {
+        return;
+    }
+    pe_remap_place(view(src.place), mut_view(dst.place), map, n, mut_view(*arena));
+    let rvk = src.rvalue.kind;
+    if rvk == MIR_RVALUE_REPEAT && (src.rvalue.repeat_count_op as usize) != 0 {
+        let nrc = arena_alloc_raw(mut_view(*arena), size_of<MirOperand>(), align_of<MirOperand>()) as *mut MirOperand;
+        pe_remap_operand(unsafe { view(*src.rvalue.repeat_count_op) }, unsafe { mut_view(*nrc) }, map, n, bound, sub_mask, mut_view(*arena));
+        dst.rvalue.repeat_count_op = nrc;
+    }
+    if rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_REPEAT || rvk == MIR_RVALUE_CAST || rvk == MIR_RVALUE_UNARY_OP {
+        pe_remap_operand(view(src.rvalue.use_op), mut_view(dst.rvalue.use_op), map, n, bound, sub_mask, mut_view(*arena));
+    } else if rvk == MIR_RVALUE_BINARY_OP || rvk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+        pe_remap_operand(view(src.rvalue.lhs), mut_view(dst.rvalue.lhs), map, n, bound, sub_mask, mut_view(*arena));
+        pe_remap_operand(view(src.rvalue.rhs), mut_view(dst.rvalue.rhs), map, n, bound, sub_mask, mut_view(*arena));
+    } else if rvk == MIR_RVALUE_REF || rvk == MIR_RVALUE_LEN || rvk == MIR_RVALUE_DISCRIMINANT {
+        pe_remap_place(view(src.rvalue.place), mut_view(dst.rvalue.place), map, n, mut_view(*arena));
+    } else if rvk == MIR_RVALUE_AGGREGATE {
+        let oc = src.rvalue.operand_count;
+        if oc > 0 && (src.rvalue.operands as usize) != 0 {
+            let nops = arena_alloc_raw(mut_view(*arena), mir_mul_usize(oc, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand;
+            let mut i: usize = 0;
+            while i < oc {
+                let so = unsafe { mir_op_at(src.rvalue.operands, i) };
+                let d_o = unsafe { mir_op_at(nops, i) };
+                pe_remap_operand(unsafe { view(*so) }, unsafe { mut_view(*d_o) }, map, n, bound, sub_mask, mut_view(*arena));
+                i = i + 1;
+            }
+            dst.rvalue.operands = nops;
+        }
+    }
+}
+
+fn pe_remap_term(
+    stm_p: *const MirTerminator,
+    dtm_p: *mut MirTerminator,
+    map: *const u32,
+    n: usize,
+    bb_offset: u32,
+    call_unwind_v: u32,
+    bound: *const MirOperand,
+    sub_mask: u64,
+    arena: mut_view<Arena>
+) {
+    let stm = unsafe { view(*stm_p) };
+    let dtm = unsafe { mut_view(*dtm_p) };
+    let tk = stm.kind;
+    if tk == MIR_TERM_GOTO {
+        dtm.goto_target.v = stm.goto_target.v + bb_offset;
+    } else if tk == MIR_TERM_SWITCH_INT {
+        pe_remap_operand(view(stm.discr), mut_view(dtm.discr), map, n, bound, sub_mask, mut_view(*arena));
+        dtm.otherwise.v = stm.otherwise.v + bb_offset;
+        if stm.switch_count > 0 && (stm.targets as usize) != 0 {
+            let ntg = arena_alloc_raw(mut_view(*arena), mir_mul_usize(stm.switch_count, size_of<MirBbId>()), align_of<MirBbId>()) as *mut MirBbId;
+            let nvl = arena_alloc_raw(mut_view(*arena), mir_mul_usize(stm.switch_count, size_of<u64>()), align_of<u64>()) as *mut u64;
+            let mut k: usize = 0;
+            while k < stm.switch_count {
+                unsafe {
+                    (*mir_bb_id_at(ntg, k)).v = (*mir_bb_id_at(stm.targets, k)).v + bb_offset;
+                    *mir_u64_at(nvl, k) = *mir_u64_at(stm.values, k);
+                }
+                k = k + 1;
+            }
+            dtm.targets = ntg;
+            dtm.values = nvl;
+        }
+    } else if tk == MIR_TERM_ASSERT {
+        pe_remap_operand(view(stm.cond), mut_view(dtm.cond), map, n, bound, sub_mask, mut_view(*arena));
+        dtm.assert_target.v = stm.assert_target.v + bb_offset;
+        if call_unwind_v == 0u32 && stm.assert_unwind.v > 0u32 {
+            dtm.assert_unwind.v = stm.assert_unwind.v + bb_offset;
+        } else {
+            dtm.assert_unwind.v = call_unwind_v;
+        }
+    } else if tk == MIR_TERM_CALL {
+        pe_remap_operand(view(stm.func), mut_view(dtm.func), map, n, bound, sub_mask, mut_view(*arena));
+        if stm.arg_count > 0 && (stm.args as usize) != 0 {
+            let nar = arena_alloc_raw(mut_view(*arena), mir_mul_usize(stm.arg_count, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand;
+            let mut a: usize = 0;
+            while a < stm.arg_count {
+                let sa = unsafe { mir_op_at(stm.args, a) };
+                let da = unsafe { mir_op_at(nar, a) };
+                pe_remap_operand(unsafe { view(*sa) }, unsafe { mut_view(*da) }, map, n, bound, sub_mask, mut_view(*arena));
+                a = a + 1;
+            }
+            dtm.args = nar;
+        }
+        if stm.has_destination {
+            pe_remap_place(view(stm.destination), mut_view(dtm.destination), map, n, mut_view(*arena));
+        }
+        dtm.call_target.v = stm.call_target.v + bb_offset;
+        if call_unwind_v == 0u32 && stm.call_unwind.v > 0u32 {
+            dtm.call_unwind.v = stm.call_unwind.v + bb_offset;
+        } else {
+            dtm.call_unwind.v = call_unwind_v;
+        }
+    }
+}
+
+// Replaces the `call` terminator of `caller` block `call_bb` by a copy of `callee`. `bound[i]` (a constant operand) is
+// the argument of parameter `i + 1`, `bound_mask` bit `i` says whether it is a constant. Returns the index of the
+// first block of the copy (the blocks `first .. caller.bb_count` are new) or `MIR_BB_NONE` when nothing was changed.
+// The callee must have passed `opt_pe_check_callee`.
+pub fn opt_pe_inline_call(
+    caller: mut_view<MirBody>,
+    call_bb: usize,
+    callee: view<MirBody>,
+    bound: *const MirOperand,
+    bound_mask: u64,
+    thir: *const Thir,
+    arena: mut_view<Arena>
+) -> u32 {
+    let none: u32 = 0xFFFFFFFFu32;
+    if call_bb >= caller.bb_count || (caller.bbs as usize) == 0 {
+        return none;
+    }
+    let cb0 = unsafe { mir_bb_at(caller.bbs, call_bb) };
+    if !(unsafe { (*cb0).has_terminator }) || (unsafe { (*cb0).terminator.kind }) != MIR_TERM_CALL {
+        return none;
+    }
+    let orig = unsafe { (*cb0).terminator };
+    let argc = callee.arg_count;
+    if orig.arg_count != argc || !orig.has_destination || ((orig.args as usize) == 0 && argc != 0) {
+        return none;
+    }
+    let sub_mask = pe_stable_params(callee, argc) & bound_mask;
+
+    // 1. A fresh caller local for every callee local (named `const` locals are shared by symbol).
+    let n = callee.local_count;
+    let map = arena_alloc_raw(mut_view(*arena), mir_mul_usize(n, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let old_caller_locals = caller.local_count;
+    let mut cl: usize = 0;
+    while cl < n {
+        let cd = unsafe { mir_local_at(callee.locals, cl) };
+        let ck = unsafe { (*cd).kind };
+        let lkind: u8 = if ck == MIR_LOCAL_CONST { ck } else { MIR_LOCAL_TEMP };
+        let csym = unsafe { (*cd).const_sym.v };
+        let cty = unsafe { (*cd).ty.v };
+        let mut reused: u32 = none;
+        if cl > argc && lkind == MIR_LOCAL_CONST && csym != 0u32 {
+            let mut e: usize = 0;
+            while e < old_caller_locals {
+                let ed = unsafe { mir_local_at(caller.locals, e) };
+                if (unsafe { (*ed).kind }) == MIR_LOCAL_CONST && (unsafe { (*ed).const_sym.v }) == csym && (unsafe { (*ed).ty.v }) == cty {
+                    reused = e as u32;
+                    break;
+                }
+                e = e + 1;
+            }
+        }
+        if reused != none {
+            unsafe { *pe_u32_at(map, cl) = reused; }
+        } else {
+            let is_mut = if cl <= argc { true } else { unsafe { (*cd).mut_flag } };
+            let nl = mir_add_local(mut_view(*caller), mut_view(*arena), TypeId { v: cty }, lkind, is_mut, unsafe { (*cd).name }, unsafe { view((*cd).span) });
+            let nd = unsafe { mir_local_at(caller.locals, nl.v as usize) };
+            unsafe {
+                (*nd).const_sym.v = csym;
+                *pe_u32_at(map, cl) = nl.v;
+            }
+        }
+        cl = cl + 1;
+    }
+    let ret_local = unsafe { *pe_u32_at(map, 0) };
+    let ret_ty = unsafe { (*mir_local_at(callee.locals, 0)).ty.v };
+
+    // 2. Bind the arguments, left to right, in the call block.
+    let cbb = unsafe { mir_bb_at(caller.bbs, call_bb) };
+    let mut a: usize = 0;
+    while a < argc {
+        let ao = unsafe { mir_op_at(orig.args, a) };
+        let mut ast = mir_stmt_new(MIR_STMT_ASSIGN);
+        mir_stmt_reset(mut_view(ast), MIR_STMT_ASSIGN, view(orig.span));
+        ast.place = mir_local_place(unsafe { *pe_u32_at(map, a + 1) });
+        mir_rvalue_reset(mut_view(ast.rvalue), MIR_RVALUE_USE);
+        mir_copy_operand(mut_view(ast.rvalue.use_op), unsafe { view(*ao) });
+        mir_bb_push_stmt(unsafe { mut_view(*cbb) }, mut_view(*arena), view(ast));
+        a = a + 1;
+    }
+    if (thir as usize) != 0 {
+        let rtp = type_get(unsafe { view((*thir).interner) }, TypeId { v: ret_ty });
+        if (rtp as usize) != 0 && (unsafe { (*rtp).kind }) == TY_UNIT {
+            let mut ust = mir_stmt_new(MIR_STMT_ASSIGN);
+            mir_stmt_reset(mut_view(ust), MIR_STMT_ASSIGN, view(orig.span));
+            ust.place = mir_local_place(ret_local);
+            mir_rvalue_reset(mut_view(ust.rvalue), MIR_RVALUE_USE);
+            ust.rvalue.use_op.kind = MIR_OP_CONST;
+            ust.rvalue.use_op.constant.ty.v = ret_ty;
+            ust.rvalue.use_op.constant.kind = MIR_CONST_UNIT;
+            mir_bb_push_stmt(unsafe { mut_view(*cbb) }, mut_view(*arena), view(ust));
+        }
+    }
+
+    // 3. The blocks of the copy.
+    let first = caller.bb_count as u32;
+    let mut ab: usize = 0;
+    while ab < callee.bb_count {
+        let _ = mir_add_bb(mut_view(*caller), mut_view(*arena), false);
+        ab = ab + 1;
+    }
+    let cbb2 = unsafe { mir_bb_at(caller.bbs, call_bb) };
+    mir_term_reset(unsafe { mut_view((*cbb2).terminator) }, MIR_TERM_GOTO, view(orig.span));
+    unsafe { (*cbb2).terminator.goto_target.v = first; }
+
+    // 4. Copy statements and terminators with remapped locals and blocks.
+    let mut cb: usize = 0;
+    while cb < callee.bb_count {
+        let sbb = unsafe { mir_bb_at(callee.bbs, cb) };
+        let dbb = unsafe { mir_bb_at(caller.bbs, (first as usize) + cb) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*sbb).stmt_count }) {
+            let sst = unsafe { mir_stmt_at((*sbb).stmts, s) };
+            let mut dst = mir_stmt_new(MIR_STMT_ASSIGN);
+            pe_remap_stmt(unsafe { view(*sst) }, mut_view(dst), map as *const u32, n, bound, sub_mask, mut_view(*arena));
+            unsafe { mir_bb_push_stmt(mut_view(*dbb), mut_view(*arena), view(dst)); }
+            s = s + 1;
+        }
+        let stm_p = unsafe { address_of((*sbb).terminator) };
+        let dtm_p = unsafe { address_of_mut((*dbb).terminator) };
+        if (unsafe { (*stm_p).kind }) == MIR_TERM_RETURN {
+            let mut rst = mir_stmt_new(MIR_STMT_ASSIGN);
+            mir_stmt_reset(mut_view(rst), MIR_STMT_ASSIGN, view(orig.span));
+            mir_clone_place(mut_view(*arena), view(orig.destination), mut_view(rst.place));
+            mir_rvalue_reset(mut_view(rst.rvalue), MIR_RVALUE_USE);
+            rst.rvalue.use_op = mir_op_move_local(ret_local);
+            unsafe { mir_bb_push_stmt(mut_view(*dbb), mut_view(*arena), view(rst)); }
+            mir_term_reset(unsafe { mut_view(*dtm_p) }, MIR_TERM_GOTO, unsafe { view((*stm_p).span) });
+            unsafe { (*dbb).terminator.goto_target.v = orig.call_target.v; }
+        } else {
+            mir_copy_terminator(unsafe { mut_view(*dtm_p) }, unsafe { view(*stm_p) });
+            pe_remap_term(stm_p, dtm_p, map as *const u32, n, first, orig.call_unwind.v, bound, sub_mask, mut_view(*arena));
+        }
+        unsafe { (*dbb).has_terminator = true; }
+        cb = cb + 1;
+    }
+    first
+}
+
+// Propagates constants through locals that are written exactly once, by `local = const`, into every by-value operand
+// that reads them (`switchInt`, `assert`, call arguments, rvalue operands). Together with `opt_const_fold` and
+// `opt_cfg_simplify` this decides the branches that depend only on specialised constants. A local that is an argument,
+// `static` / thread-local / `const` storage, the return slot, borrowed mutably or written by a call, an atomic or an
+// `asm` is never propagated. Returns the number of operands replaced.
+pub fn opt_pe_const_propagate(body: mut_view<MirBody>, arena: mut_view<Arena>) -> u32 {
+    let n = body.local_count;
+    if n == 0 || (body.bbs as usize) == 0 {
+        return 0u32;
+    }
+    let wr = arena_alloc_raw(mut_view(*arena), n, 1);
+    let df = arena_alloc_raw(mut_view(*arena), mir_mul_usize(n, size_of<usize>()), align_of<usize>()) as *mut usize;
+    let mut z: usize = 0;
+    while z < n {
+        let lk = unsafe { (*mir_local_at(body.locals, z)).kind };
+        let blocked: bool = z == 0 || lk == MIR_LOCAL_ARG || lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS || lk == MIR_LOCAL_CONST;
+        unsafe {
+            *(wr + z) = if blocked { 2u8 } else { 0u8 };
+            *(((df as usize) + mir_mul_usize(z, size_of<usize>())) as *mut usize) = 0;
+        }
+        z = z + 1;
+    }
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN || (sk != MIR_STMT_STORAGE_LIVE && sk != MIR_STMT_STORAGE_DEAD) {
+                let l = (unsafe { (*st).place.local.v }) as usize;
+                if l < n {
+                    let cur = unsafe { *(wr + l) };
+                    if cur < 2u8 {
+                        unsafe { *(wr + l) = cur + 1u8; }
+                    }
+                    if sk == MIR_STMT_ASSIGN && (unsafe { (*st).place.proj_count }) == 0 && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_USE &&
+                       (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_CONST {
+                        unsafe { *(((df as usize) + mir_mul_usize(l, size_of<usize>())) as *mut usize) = address_of((*st).rvalue.use_op) as usize; }
+                    } else {
+                        unsafe { *(wr + l) = 2u8; }
+                    }
+                }
+                if sk == MIR_STMT_ASSIGN && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF && (unsafe { (*st).rvalue.borrow_kind }) != MIR_BORROW_SHARED {
+                    let rl = (unsafe { (*st).rvalue.place.local.v }) as usize;
+                    if rl < n {
+                        unsafe { *(wr + rl) = 2u8; }
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL && (unsafe { (*bb).terminator.has_destination }) {
+            let dl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+            if dl < n {
+                unsafe { *(wr + dl) = 2u8; }
+            }
+        }
+        b = b + 1;
+    }
+    let mut changed: u32 = 0u32;
+    b = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                let rk = unsafe { (*st).rvalue.kind };
+                if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_REPEAT || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_UNARY_OP {
+                    changed = changed + pe_prop_operand(unsafe { address_of_mut((*st).rvalue.use_op) }, wr, df, n);
+                } else if rk == MIR_RVALUE_BINARY_OP || rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+                    changed = changed + pe_prop_operand(unsafe { address_of_mut((*st).rvalue.lhs) }, wr, df, n);
+                    changed = changed + pe_prop_operand(unsafe { address_of_mut((*st).rvalue.rhs) }, wr, df, n);
+                } else if rk == MIR_RVALUE_AGGREGATE {
+                    let mut i: usize = 0;
+                    while i < (unsafe { (*st).rvalue.operand_count }) {
+                        changed = changed + pe_prop_operand(unsafe { mir_op_at((*st).rvalue.operands, i) }, wr, df, n);
+                        i = i + 1;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        let tk = unsafe { (*bb).terminator.kind };
+        if tk == MIR_TERM_SWITCH_INT {
+            changed = changed + pe_prop_operand(unsafe { address_of_mut((*bb).terminator.discr) }, wr, df, n);
+        } else if tk == MIR_TERM_ASSERT {
+            changed = changed + pe_prop_operand(unsafe { address_of_mut((*bb).terminator.cond) }, wr, df, n);
+        } else if tk == MIR_TERM_CALL {
+            let mut a: usize = 0;
+            while a < (unsafe { (*bb).terminator.arg_count }) {
+                changed = changed + pe_prop_operand(unsafe { mir_op_at((*bb).terminator.args, a) }, wr, df, n);
+                a = a + 1;
+            }
+        }
+        b = b + 1;
+    }
+    changed
+}
+
+fn pe_prop_operand(op: *mut MirOperand, wr: *mut u8, df: *mut usize, n: usize) -> u32 {
+    let k = unsafe { (*op).kind };
+    if k != MIR_OP_COPY && k != MIR_OP_MOVE {
+        return 0u32;
+    }
+    if (unsafe { (*op).place.proj_count }) != 0 {
+        return 0u32;
+    }
+    let l = (unsafe { (*op).place.local.v }) as usize;
+    if l >= n || (unsafe { *(wr + l) }) != 1u8 {
+        return 0u32;
+    }
+    let src = unsafe { *(((df as usize) + mir_mul_usize(l, size_of<usize>())) as *mut usize) } as *mut MirOperand;
+    if (src as usize) == 0 {
+        return 0u32;
+    }
+    let loc = unsafe { (*op).location };
+    mir_copy_operand(unsafe { mut_view(*op) }, unsafe { view(*src) });
+    unsafe { (*op).location = loc; }
+    1u32
+}
