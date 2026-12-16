@@ -10490,6 +10490,109 @@ fn lift_read_u64(base: *const u8) -> u64 {
     unsafe { *(base as *const u64) }
 }
 
+fn lift_sv_eq_lit(sv: view<StrView>, lit: str) -> bool {
+    let raw: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if sv.len != raw.len || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < raw.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(raw.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// T575 round 2: rule (b) field-name test. A field is an OS handle slot when its name is `handle` or ends with
+// `_handle` (`raw_handle`, `os_handle`, `thread_handle`, `reactor_handle`, ...). Names that merely contain the word
+// (`handle_id`, `handles`) and plain id fields (`id`, `TimerHandle.id`, `TaskId`) are not matched.
+fn lift_is_handle_field_name(sv: view<StrView>) -> bool {
+    let n = sv.len;
+    if n < 6 || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let suf: StrView = StrView { ptr: unsafe { sv.ptr + (n - 6) }, len: 6 };
+    if !lift_sv_eq_lit(view(suf), "handle") {
+        return false;
+    }
+    if n == 6 {
+        return true;
+    }
+    (unsafe { *(sv.ptr + (n - 7)) }) == 95u8
+}
+
+fn lift_elem_off(idx: usize, esz: usize) -> usize {
+    idx * esz
+}
+
+fn lift_module_seg(ctx: view<InterpCtx>, segs: *mut StrId, idx: usize) -> StrView {
+    let p = ((segs as usize) + lift_elem_off(idx, size_of<StrId>())) as *const StrId;
+    unsafe { interner_get(view(*ctx.interner), StrId { v: (*p).v }) }
+}
+
+// T575 (SPEC-60 AXS-CTM-011 forbidden escape 5, SPEC-53 AXS-SEC-010): compiler / OS resource handles and capability
+// tokens are comptime resources by identity, because their fields may be plain data (a forged integer handle, a null
+// reactor pointer, an empty `String`, a bool) that the structural value walk would accept. The rule is structural, not a
+// list of type names, so a new std resource type is covered without editing this function. A struct defined in `std` is
+// a resource when
+//   (a) its module is `std.security.cap` (capability tokens: `FsCap`, `NetCap`, `EnvCap`, `ProcessCap`, `ClockCap`,
+//       `SandboxCaps`, `RootCaps`; they own no `Drop` impl), or
+//   (b) it declares a field named `handle` or ending in `_handle` (`raw_handle`, `os_handle`, `thread_handle`,
+//       `reactor_handle`; OS handle carriers without a `Drop` impl:
+//       `Reactor`, `IoOpSlot`, `ScopedJoinHandle`, `WorkerData`, ...), or
+//   (c) it has its own `impl Drop` and its module is not a pure-memory owner module (`std.alloc.*`, `std.text.*`,
+//       `std.bytes.*`): files, sockets, async I/O futures, threads, fibers, channels, locks guards, timers, mappings,
+//       `Arc` / `Rc` / `OnceCell`, secrets. Memory owners (`Box`, `Vec`, `String`, `ByteBuf`, `Arena`) are decided by the
+//       value walk: they escape exactly when they hold a live comptime allocation (an empty `Vec` lifts).
+// The rule fails closed: a new std type with `Drop` outside the memory modules is rejected until it is shown to be plain
+// data. User types are never matched (a user `struct File` is ordinary data); `Mutex` / `RwLock` / atomics have no `Drop`
+// and no handle field and keep lifting (`static` locks).
+fn lift_is_resource_struct(ctx: view<InterpCtx>, t: *mut AxType, ty_v: u32) -> bool {
+    if (ctx.interner as usize) == 0 {
+        return false;
+    }
+    let def = unsafe { (*t).def };
+    if (def as usize) == 0 {
+        return false;
+    }
+    let seg_cnt = unsafe { (*def).module_path.count };
+    let segs = unsafe { (*def).module_path.segments };
+    if seg_cnt == 0 || (segs as usize) == 0 {
+        return false;
+    }
+    let root = lift_module_seg(ctx, segs, 0);
+    if !lift_sv_eq_lit(view(root), "std") {
+        return false;
+    }
+    let mut seg1 = StrView { ptr: 0 as *const u8, len: 0 };
+    if seg_cnt >= 2 {
+        seg1 = lift_module_seg(ctx, segs, 1);
+    }
+    // (a) capability tokens.
+    if seg_cnt >= 3 && lift_sv_eq_lit(view(seg1), "security") {
+        let seg2 = lift_module_seg(ctx, segs, 2);
+        if lift_sv_eq_lit(view(seg2), "cap") {
+            return true;
+        }
+    }
+    // (b) OS handle carriers.
+    let mut f = unsafe { (*def).struct_fields };
+    while (f as usize) != 0 {
+        let fname = unsafe { interner_get(view(*ctx.interner), StrId { v: (*f).name.v }) };
+        if lift_is_handle_field_name(view(fname)) {
+            return true;
+        }
+        f = unsafe { (*f).next };
+    }
+    // (c) std types with their own `Drop` outside the pure-memory owner modules.
+    if lift_sv_eq_lit(view(seg1), "alloc") || lift_sv_eq_lit(view(seg1), "text") || lift_sv_eq_lit(view(seg1), "bytes") {
+        return false;
+    }
+    (find_drop_fn_for_type(ctx, TypeId { v: ty_v }) as usize) != 0
+}
+
 // Returns 0 when the value of type `ty` stored at `base` can be lifted to a runtime constant, otherwise the id of the
 // offending (sub)type.
 fn lift_check_at(ctx: view<InterpCtx>, base: *const u8, ty: TypeId, depth: u32) -> u32 {
@@ -10524,14 +10627,12 @@ fn lift_check_at(ctx: view<InterpCtx>, base: *const u8, ty: TypeId, depth: u32) 
         }
         return 0u32;
     }
-    if (ctx.hir as usize) != 0 && (ctx.interner as usize) != 0 && (k == TY_STRUCT || k == TY_ENUM || k == TY_TUPLE || k == TY_ARRAY) {
-        let owns = unsafe {
-            mir_type_needs_drop_in(TypeId { v: ty.v }, view(*ctx.thir), view(*ctx.hir), ctx.db, view(*ctx.interner))
-        };
-        if owns {
-            // An owner with drop glue (`Box`, `Vec`, `String`, `HashMap`, a user `impl Drop` type) is a comptime resource.
-            return ty.v;
-        }
+    // T575: liftability is a property of the value. A type with drop glue (a user `impl Drop` type, or a `Box` / `Vec` /
+    // `String` / `HashMap`) is not rejected by itself: the structural walk below rejects a heap owner exactly when it
+    // reaches a non-null comptime pointer (a live comptime allocation). Only capability tokens and OS resource handles,
+    // which the walk could accept as plain data, are rejected by type identity.
+    if k == TY_STRUCT && lift_is_resource_struct(ctx, t, ty.v) {
+        return ty.v;
     }
     if k == TY_ARRAY {
         let el = TypeId { v: unsafe { (*t).elem.v } };

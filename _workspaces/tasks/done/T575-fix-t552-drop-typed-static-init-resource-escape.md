@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: []
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/interp, compiler/interp_opt/session.ax, tests/run/comptime, tests/ui/comptime, _workspaces/baseline-failures.txt]
 locks: []
 spec: [spec/SPEC-60-comptime-2-0.md, spec/SPEC-12-drop.md, _workspaces/reports/T552-report.md, _workspaces/reports/T552-qa.md]
 covers: []
+started: 2026-12-16 19:15:54
+finished: 2026-12-16 23:20:34
 ---
 # T575 — Fix T552 regression: plain-data static/const initializers of a `Drop` type must lift
 
@@ -85,3 +87,5 @@ Liftability is a property of the **value**, decided by the structural walk; the 
 
 ## Log
 - 2026-12-16 created by the architect (main broken by T552 at 76e63d69; evidence from fullrun-12 snapshot compiler)
+- 2026-12-16 19:15:54 started (attempt 1) T575-impl
+- 2026-12-16 23:20:34 accepted by QA -> done
