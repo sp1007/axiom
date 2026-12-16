@@ -200,6 +200,10 @@ pub struct LocalTaskHandle<T> {
 Panics inside an async task are governed by the active compilation panic profile (`SPEC-04 AXS-EXT-062`) and executor policy (`REQ-ASY-051`):
 1. **Under `PanicStrategy.Abort` (when task-level panic capture is not active)**: An uncaught panic inside `Future.poll` immediately terminates the process with exit code `101` (`SPEC-03 AXS-SEM-071`, `REQ-ASY-051`).
 2. **Task-boundary panic containment (`REQ-ASY-019`, `0126 §71`)**: When a task is executed inside an executor or `TaskGroup` boundary (`std.async`), an unhandled task panic transitions the `Future` state to `STATE_PANICKED` (`0xFFFF_FFFE`), drops initialized task-local resources, transitions the task header to `TASK_PANICKED`, and exposes the failure explicitly as `TaskResult.Panicked(TaskPanic)` (or `Result.Err(TaskError.Panicked(TaskPanic))` when awaited) rather than corrupting the executor worker thread (`REQ-ASY-019`).
+   *Note (ADR-0063):* in `std.async` the variants are payload-less (`TaskResult.Panicked`, `TaskError.Panicked`); the
+   `PanicError` payload of a task ended by a caught panic is read through `TaskHandle.panic_error()`,
+   `LocalTaskHandle.panic_error()` and `TaskGroup.failure_panic()` (`None` for a task ended by the explicit
+   cooperative `task_panic(cx)`, which is kept as API and is the only containment under `PanicStrategy.Abort`).
 
 ---
 

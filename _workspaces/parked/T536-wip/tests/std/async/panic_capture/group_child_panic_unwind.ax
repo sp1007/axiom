@@ -1,0 +1,257 @@
+// test: run
+// flags: --panic unwind
+// timeout: 120
+// covers: REQ-ASY-019
+// stdout: drop child-local-2\ndrop child-local-1\ndrop child-future\ngroup next=panicked,cancelled index=0 msg=division by zero sibling_drops=1\ndrop child-local-2\ndrop child-local-1\ndrop child-future\njoin_all=panicked sibling_drops=2\nhandle msg=arithmetic overflow join=panicked\noutside=7 after=13\n
+// T536 (SPEC-34 AXS-EXEC-007 item 2, AXS-EXEC-020..022, REQ-ASY-019): a real `panic` inside a child of a `TaskGroup`
+// running on the multi-threaded work-stealing `Executor` is caught at the task boundary:
+//   - the child's poll frame unwinds (its locals in reverse order), then its future is dropped;
+//   - the group observes the child as panicked (fail-fast): `next` reports it as `Err(Panicked)` and then the
+//     cancelled sibling as `Err(Cancelled)`, `failure_index` names the child, `failure_panic()` carries the payload,
+//     the cancelled sibling's future is dropped exactly once; `join_all` on the same shape returns `Err(Panicked)`;
+//   - a task awaited through `TaskHandle.join()` reports `Panicked`, `panic_error()` carries the payload;
+//   - the worker threads keep running: a task spawned outside the group before the panics completes, and a task
+//     spawned after them completes too.
+// Only the panicking children print (the main thread is blocked meanwhile), so stdout is deterministic.
+
+module main
+
+use std.core.option.Option
+use std.core.result.Result
+use std.core.prelude.Context
+use std.core.prelude.Future
+use std.core.prelude.Poll
+use std.core.host.thread_yield
+use std.asyn.executor.Executor
+use std.asyn.group.TaskGroup
+use std.asyn.task.TaskError
+use std.asyn.task.TaskResult
+
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+struct Noisy {
+    pub name: Str,
+}
+
+impl Drop for Noisy {
+    fn drop(self: mut_view<Noisy>) {
+        print("drop ");
+        print(self.name);
+        print("\n");
+    }
+}
+
+// Pending once, then divides by `divisor` (zero) on its second poll.
+struct DivChild {
+    pub step: i32,
+    pub divisor: i64,
+}
+
+unsafe impl Send for DivChild {}
+
+impl Future for DivChild {
+    type Output = i64;
+    fn poll(self: mut_view<DivChild>, cx: mut_view<Context>) -> Poll<i64> {
+        self.step = self.step + 1i32;
+        if self.step < 2i32 {
+            let mut w = cx.waker();
+            view(w).wake_by_ref();
+            return Poll.Pending;
+        }
+        let first = Noisy { name: "child-local-1" };
+        let second = Noisy { name: "child-local-2" };
+        let _ = first.name;
+        let _ = second.name;
+        Poll.Ready(100i64 / self.divisor)
+    }
+}
+
+impl Drop for DivChild {
+    fn drop(self: mut_view<DivChild>) {
+        print("drop child-future\n");
+    }
+}
+
+// Never completes on its own (keeps re-waking itself) until the group cancels it; counts its drops.
+struct Spinner {
+    pub drops: *mut i64,
+}
+
+unsafe impl Send for Spinner {}
+
+impl Future for Spinner {
+    type Output = i64;
+    fn poll(self: mut_view<Spinner>, cx: mut_view<Context>) -> Poll<i64> {
+        let mut w = cx.waker();
+        view(w).wake_by_ref();
+        Poll.Pending
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(self: mut_view<Spinner>) {
+        unsafe {
+            *self.drops = *self.drops + 1i64;
+        }
+    }
+}
+
+// Overflows `i32` on its first poll.
+struct Overflow {
+    pub base: i32,
+}
+
+unsafe impl Send for Overflow {}
+
+impl Future for Overflow {
+    type Output = i64;
+    fn poll(self: mut_view<Overflow>, cx: mut_view<Context>) -> Poll<i64> {
+        let one: i32 = 1i32;
+        let v: i32 = self.base + one;
+        Poll.Ready(v as i64)
+    }
+}
+
+// Completes with `v` after `left` re-polls.
+struct Value {
+    pub left: i32,
+    pub v: i64,
+}
+
+unsafe impl Send for Value {}
+
+impl Future for Value {
+    type Output = i64;
+    fn poll(self: mut_view<Value>, cx: mut_view<Context>) -> Poll<i64> {
+        if self.left > 0i32 {
+            self.left = self.left - 1i32;
+            let mut w = cx.waker();
+            view(w).wake_by_ref();
+            return Poll.Pending;
+        }
+        Poll.Ready(self.v)
+    }
+}
+
+fn error_name(e: TaskError) -> Str {
+    match e {
+        TaskError.Panicked => "panicked",
+        TaskError.Cancelled => "cancelled",
+    }
+}
+
+pub fn main() -> i32 {
+    let mut sibling_drops: i64 = 0i64;
+    let p_drops = unsafe { address_of_mut(sibling_drops) };
+    let exec = Executor.new(2);
+
+    // A task outside the group, running while the group's child panics.
+    let outside = exec.spawn(Value { left: 50i32, v: 7i64 });
+
+    // 1a. Group collected child by child: the panicking child (index 0) is reported first as `Panicked`, with its
+    // payload; the group then cancels the spinning sibling, which is reported as `Cancelled` (future dropped once).
+    let mut group: TaskGroup<i64> = TaskGroup.new();
+    let first = mut_view(group).spawn(view(exec), DivChild { step: 0i32, divisor: 0i64 });
+    match first {
+        Result.Ok(_) => {},
+        Result.Err(_) => return 1,
+    }
+    let second = mut_view(group).spawn(view(exec), Spinner { drops: p_drops });
+    match second {
+        Result.Ok(_) => {},
+        Result.Err(_) => return 2,
+    }
+    let next1: Str = match mut_view(group).next_blocking() {
+        Option.Some(Result.Err(e)) => error_name(e),
+        Option.Some(Result.Ok(_)) => "ok",
+        Option.None => "none",
+    };
+    let failed = view(group).is_failed();
+    let index = group.failure_index;
+    let group_msg: Str = match view(group).failure_panic() {
+        Option.Some(e) => e.message,
+        Option.None => "none",
+    };
+    let next2: Str = match mut_view(group).next_blocking() {
+        Option.Some(Result.Err(e)) => error_name(e),
+        Option.Some(Result.Ok(_)) => "ok",
+        Option.None => "none",
+    };
+    if !failed {
+        return 3;
+    }
+    print("group next=");
+    print(next1);
+    print(",");
+    print(next2);
+    print(" index=");
+    print_int(index as i64);
+    print(" msg=");
+    print(group_msg);
+    print(" sibling_drops=");
+    print_int(sibling_drops);
+    print("\n");
+
+    // 1b. The same group shape awaited with `join_all`: the failure is `Panicked`, the sibling is cancelled.
+    let mut group2: TaskGroup<i64> = TaskGroup.new();
+    let third = mut_view(group2).spawn(view(exec), DivChild { step: 0i32, divisor: 0i64 });
+    match third {
+        Result.Ok(_) => {},
+        Result.Err(_) => return 4,
+    }
+    let fourth = mut_view(group2).spawn(view(exec), Spinner { drops: p_drops });
+    match fourth {
+        Result.Ok(_) => {},
+        Result.Err(_) => return 5,
+    }
+    let joined = exec.block_on(group2.join_all());
+    let group_res: Str = match joined {
+        Result.Ok(_) => "ok",
+        Result.Err(e) => error_name(e),
+    };
+    print("join_all=");
+    print(group_res);
+    print(" sibling_drops=");
+    print_int(sibling_drops);
+    print("\n");
+
+    // 2. Plain handle: wait for the end, read the payload, then await `join()`.
+    let h = exec.spawn(Overflow { base: 2147483647i32 });
+    while !view(h).is_finished() {
+        unsafe {
+            thread_yield();
+        }
+    }
+    let handle_msg: Str = match view(h).panic_error() {
+        Option.Some(e) => e.message,
+        Option.None => "none",
+    };
+    let join_res: Str = match exec.block_on(h.join()) {
+        TaskResult.Panicked => "panicked",
+        TaskResult.Completed(_) => "completed",
+        TaskResult.Cancelled => "cancelled",
+    };
+    print("handle msg=");
+    print(handle_msg);
+    print(" join=");
+    print(join_res);
+    print("\n");
+
+    // 3. The workers survived both panics.
+    let outside_v = match outside.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => -1i64,
+    };
+    let after = exec.spawn(Value { left: 3i32, v: 13i64 });
+    let after_v = match after.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => -1i64,
+    };
+    print("outside=");
+    print_int(outside_v);
+    print(" after=");
+    print_int(after_v);
+    print("\n");
+    exec.shutdown();
+    0
+}
