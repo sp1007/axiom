@@ -21,6 +21,10 @@ use compiler.diag.code.AX_CONST_DIV_ZERO
 use compiler.diag.code.AX_CONST_SHIFT_RANGE
 use compiler.diag.code.AX_CONST_EVAL_LIMIT
 use compiler.diag.code.AX_CONST_OVERFLOW
+use compiler.diag.code.AX_CTM_PANIC
+use compiler.diag.code.AX_CTM_STEP_LIMIT
+use compiler.diag.code.AX_CTM_MEM_LIMIT
+use compiler.diag.code.AX_CTM_CAPABILITY_DENIED
 use compiler.diag.code.AX_DRIVER_INTERP_STACK_LIMIT
 use compiler.diag.code.AX_DRIVER_INTERP_STEP_LIMIT
 use compiler.diag.code.AX_FFI_NOT_IN_ORACLE
@@ -461,6 +465,16 @@ pub struct MirBodyMap {
     pub cap: usize,
 }
 
+// T552 (SPEC-60 AXS-CTM-010): one instance of a generic function / impl member instantiated by a comptime evaluation: the MIR
+// body built for `item` with the generic arguments `args[0..argc]` (arena memory).
+pub struct InterpCtInst {
+    pub item: *mut HirItem,
+    pub args: *mut TypeId,
+    pub argc: usize,
+    pub body: *mut MirBody,
+    pub next: *mut InterpCtInst,
+}
+
 pub struct InterpCtx {
     pub main_fn: *mut HirItem,
     pub thir: *mut Thir,
@@ -499,6 +513,11 @@ pub struct InterpCtx {
     pub comptime_err_code: u16,
     pub comptime_err_span: Span,
     pub comptime_err_msg: StrView,
+    // T552 (SPEC-60 AXS-CTM-010/012): functions entered during this evaluation, live bytes of the comptime heap (compiler
+    // memory) and its budget (0 = unlimited).
+    pub comptime_calls: u32,
+    pub comptime_heap_live: u64,
+    pub comptime_mem_limit: u64,
     pub current_span: Span,
     pub host: InterpHostState,
     pub oracle: InterpOracleState,
@@ -539,6 +558,10 @@ pub struct InterpCtx {
     pub cap_deref_kind: u8,
     // T477 (SPEC-44 AXS-CPU-023): deterministic x86-64 CPU feature mask simulated by --interp.
     pub cpu_features: u64,
+    // T552: instances built by the comptime evaluation (newest first) and the body the next `eval_call_into` must run instead
+    // of resolving one from the callee item (consumed by that call).
+    pub ct_insts: *mut InterpCtInst,
+    pub ct_pending_body: *mut MirBody,
 }
 
 // Default x86_64-v3 oracle profile: sse..fma (bits 0..12 = 0x1FFF; avx512f off).
@@ -1337,6 +1360,31 @@ pub fn interp_report_cap_alias(ctx: mut_view<InterpCtx>, is_mut: bool) {
     ctx.exit_code = 125;
 }
 
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+fn interp_msg_eq_lit(msg_ptr: *const u8, msg_len: usize, lit: str) -> bool {
+    let sv: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if sv.len != msg_len || (msg_ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < msg_len {
+        if (unsafe { *(msg_ptr + i) }) != (unsafe { *(sv.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// T552: the fixed messages of the language-level `assert` / `panic` / `unreachable` (the MIR builder lowers them to
+// checked terminators whose text is one of these); every other check carries an arithmetic / bounds text.
+fn interp_msg_is_user_panic(msg_ptr: *const u8, msg_len: usize) -> bool {
+    interp_msg_eq_lit(msg_ptr, msg_len, "assertion failed") ||
+        interp_msg_eq_lit(msg_ptr, msg_len, "explicit panic") ||
+        interp_msg_eq_lit(msg_ptr, msg_len, "entered unreachable code")
+}
+
 pub fn interp_panic_sv(ctx: mut_view<InterpCtx>, msg: StrView) {
     let dup = arena_alloc_raw(mut_view(ctx.arena), msg.len + 1, 1);
     if msg.len > 0 && (msg.ptr as usize) != 0 {
@@ -1356,6 +1404,8 @@ pub fn interp_panic_sv(ctx: mut_view<InterpCtx>, msg: StrView) {
         } else if interp_msg_has_shift_range(ctx.panic_msg_ptr, ctx.panic_msg_len) {
             // T483: the MIR shift guard (assert "shift amount out of range") fails in const eval of blocks/aggregates.
             ctx.comptime_err_code = AX_CONST_SHIFT_RANGE as u16;
+        } else if interp_msg_is_user_panic(ctx.panic_msg_ptr, ctx.panic_msg_len) {
+            ctx.comptime_err_code = AX_CTM_PANIC as u16;
         } else {
             ctx.comptime_err_code = AX_CONST_OVERFLOW as u16;
         }
@@ -1387,11 +1437,41 @@ pub fn interp_panic(ctx: mut_view<InterpCtx>, msg_kind: u8) {
     }
 }
 
+// T552 (SPEC-60 AXS-CTM-012): a `panic(...)` / failed `assert(...)` / `unreachable()` executed by comptime code reports
+// AX_CTM_PANIC (arithmetic, division and shift traps keep their AX_CONST_* codes).
+pub fn interp_comptime_user_panic(ctx: mut_view<InterpCtx>) {
+    if ctx.is_comptime {
+        ctx.comptime_err_code = AX_CTM_PANIC as u16;
+    }
+}
+
+// T552: comptime evaluation stopped by a sandbox, budget or barrier rule: `code` is reported at the current span.
+pub fn interp_comptime_fail(ctx: mut_view<InterpCtx>, code: u32) {
+    ctx.comptime_err_code = code as u16;
+    ctx.comptime_err_span = ctx.current_span;
+    ctx.failed = true;
+    ctx.exit_code = 125;
+}
+
+// T552: accounts `add` bytes of comptime heap and releases `sub`; exceeding the budget fails with AX_CTM_MEM_LIMIT.
+pub fn interp_comptime_heap_account(ctx: mut_view<InterpCtx>, add: u64, sub: u64) -> bool {
+    if !ctx.is_comptime {
+        return true;
+    }
+    let live = if ctx.comptime_heap_live >= sub { ctx.comptime_heap_live - sub } else { 0u64 };
+    ctx.comptime_heap_live = live + add;
+    if ctx.comptime_mem_limit > 0u64 && ctx.comptime_heap_live > ctx.comptime_mem_limit {
+        interp_comptime_fail(mut_view(*ctx), AX_CTM_MEM_LIMIT);
+        return false;
+    }
+    true
+}
+
 pub fn interp_check_step_limit(ctx: mut_view<InterpCtx>) {
     if ctx.step_limit > 0 && ctx.steps >= ctx.step_limit {
         if ctx.is_comptime {
             let msg = interp_alloc_msg(mut_view(ctx.arena), INTERP_MSG_LIMIT_COMPTIME_STEP);
-            ctx.comptime_err_code = AX_CONST_EVAL_LIMIT as u16;
+            ctx.comptime_err_code = if ctx.comptime_calls > 0u32 { AX_CTM_STEP_LIMIT as u16 } else { AX_CONST_EVAL_LIMIT as u16 };
             ctx.comptime_err_msg = msg;
             ctx.comptime_err_span = ctx.current_span;
         } else {
@@ -1404,6 +1484,12 @@ pub fn interp_check_step_limit(ctx: mut_view<InterpCtx>) {
 }
 
 pub fn interp_report_stack_limit(ctx: mut_view<InterpCtx>) {
+    if ctx.is_comptime {
+        // SPEC-60 AXS-CTM-012: the call-depth budget of a comptime evaluation shares AX_CTM_STEP_LIMIT.
+        interp_comptime_fail(mut_view(*ctx), AX_CTM_STEP_LIMIT);
+        ctx.exit_code = 124;
+        return;
+    }
     let msg = interp_alloc_msg(mut_view(ctx.arena), INTERP_MSG_LIMIT_STACK);
     interp_push_diag(mut_view(*ctx), AX_DRIVER_INTERP_STACK_LIMIT, ctx.current_span, msg);
     ctx.failed = true;
@@ -1411,6 +1497,11 @@ pub fn interp_report_stack_limit(ctx: mut_view<InterpCtx>) {
 }
 
 pub fn interp_report_ffi_not_in_oracle(ctx: mut_view<InterpCtx>, span: Span) {
+    if ctx.is_comptime {
+        // SPEC-60 AXS-CTM-003: foreign `extern` calls are never part of the comptime sandbox.
+        interp_comptime_fail(mut_view(*ctx), AX_CTM_CAPABILITY_DENIED);
+        return;
+    }
     let msg = interp_alloc_msg(mut_view(ctx.arena), INTERP_MSG_FFI_NOT_IN_ORACLE);
     interp_push_diag(mut_view(*ctx), AX_FFI_NOT_IN_ORACLE, span, msg);
     ctx.failed = true;
@@ -2042,11 +2133,16 @@ pub fn interp_ctx_init(
     ctx.cap_pos = 0 as *mut InterpFramePos;
     ctx.cap_deref_kind = 0u8;
     ctx.cpu_features = INTERP_DEFAULT_CPU_FEATURES;
+    ctx.ct_insts = 0 as *mut InterpCtInst;
+    ctx.ct_pending_body = 0 as *mut MirBody;
     ctx.next_synth_addr = INTERP_SYNTH_BASE_RUNTIME;
     ctx.is_comptime = false;
     ctx.comptime_err_code = 0u16;
     ctx.comptime_err_span = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
     ctx.comptime_err_msg = StrView { ptr: 0 as *const u8, len: 0 };
+    ctx.comptime_calls = 0u32;
+    ctx.comptime_heap_live = 0u64;
+    ctx.comptime_mem_limit = 0u64;
     ctx.current_span = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
     ctx.val_hi = 0u64;
     ctx.val_ovf = false;

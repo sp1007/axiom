@@ -104,6 +104,9 @@ use compiler.types.types.TY_STR
 use compiler.types.types.TY_ARRAY
 use compiler.types.types.TY_VECTOR
 use compiler.types.types.TY_FN
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_VIEW
+use compiler.types.types.TY_MUT_VIEW
 use compiler.types.types.TY_MASK
 use compiler.types.types.TY_TUPLE
 use compiler.types.types.TY_STRUCT
@@ -126,6 +129,7 @@ use compiler.types.types.thir_init
 use compiler.types.types.thir_free
 use compiler.types.types.type_get
 use compiler.types.types.typeid_at
+use compiler.types.types.typeid_ptr_at
 use compiler.types.types.usize_at
 use compiler.types.types.thir_get_item_type
 use compiler.types.types.thir_get_sym_type
@@ -175,6 +179,14 @@ use compiler.interp.InterpValue
 use compiler.interp.INTERP_DEFAULT_CPU_FEATURES
 use compiler.interp.MirBodyMap
 use compiler.interp.InterpConstEvalCtx
+use compiler.interp.interp_bind_const_locals
+use compiler.interp.InterpCtx
+use compiler.interp.find_func_by_symbol
+use compiler.interp.value.INTERP_SYNTH_BASE_COMPTIME
+use compiler.diag.code.AX_CTM_CYCLE
+use compiler.diag.code.AX_CTM_RESOURCE_ESCAPE
+use compiler.mir.drop.mir_drop_elaborate
+use compiler.interp.interp_comptime_lift_check
 use compiler.interp.interp_mul_usize
 use compiler.interp.interp_zero_bytes
 use compiler.interp.interp_copy_bytes
@@ -309,6 +321,12 @@ unsafe fn diag_at_mut(base: *mut Diagnostic, idx: usize) -> *mut Diagnostic {
 // =============================================================================
 
 pub fn session_is_valid_const_type(thir: view<Thir>, ty_id: TypeId) -> bool {
+    sess_const_type_ok(thir, ty_id, false)
+}
+
+// T552: `nested` is true below an aggregate. A raw pointer, `view` or `mut_view` field is evaluated and then judged by the
+// value lifting barrier (AX_CTM_RESOURCE_ESCAPE, SPEC-60 AXS-CTM-011); as a constant's own type it stays unsupported.
+fn sess_const_type_ok(thir: view<Thir>, ty_id: TypeId, nested: bool) -> bool {
     if ty_id.v == 0u32 {
         return false;
     }
@@ -336,9 +354,12 @@ pub fn session_is_valid_const_type(thir: view<Thir>, ty_id: TypeId) -> bool {
     if k == TY_FN {
         return true;
     }
+    if nested && (k == TY_PTR || k == TY_VIEW || k == TY_MUT_VIEW) {
+        return true;
+    }
     if k == TY_ARRAY {
         let el_v = unsafe { (*ty).elem.v };
-        return session_is_valid_const_type(thir, TypeId { v: el_v });
+        return sess_const_type_ok(thir, TypeId { v: el_v }, true);
     }
     if k == TY_TUPLE || k == TY_STRUCT {
         let fcnt = unsafe { (*ty).field_count };
@@ -346,7 +367,7 @@ pub fn session_is_valid_const_type(thir: view<Thir>, ty_id: TypeId) -> bool {
         let mut i: usize = 0;
         while i < fcnt {
             let fv = unsafe { (*typeid_at(flds, i)).v };
-            if !session_is_valid_const_type(thir, (TypeId { v: fv })) {
+            if !sess_const_type_ok(thir, (TypeId { v: fv }), true) {
                 return false;
             }
             i = i + 1;
@@ -354,13 +375,23 @@ pub fn session_is_valid_const_type(thir: view<Thir>, ty_id: TypeId) -> bool {
         return true;
     }
     if k == TY_ENUM {
+        // T552 (T458b decision D1 lifted): payload enum constants, including `f32` / `f64` payloads, are evaluated and
+        // lifted like any other aggregate; every payload field type must itself be a valid constant type.
         let vcnt = unsafe { (*ty).variant_count };
         let vfcnts = unsafe { (*ty).variant_field_counts };
         let mut i: usize = 0;
         while i < vcnt {
             let fc = unsafe { *usize_at(vfcnts, i) };
             if fc > 0 {
-                return false;
+                let vfields = unsafe { *typeid_ptr_at((*ty).variant_fields, i) };
+                let mut fi: usize = 0;
+                while fi < fc {
+                    let fv = unsafe { (*typeid_at(vfields, fi)).v };
+                    if !sess_const_type_ok(thir, (TypeId { v: fv }), true) {
+                        return false;
+                    }
+                    fi = fi + 1;
+                }
             }
             i = i + 1;
         }
@@ -549,10 +580,13 @@ fn session_eval_const_expr_into(
     expected_ty: TypeId,
     limits: ConstLimits,
     pend: view<SessPendingConsts>,
+    self_sym: u32,
     out_deferred: mut_view<bool>,
+    out_blocker: mut_view<u32>,
     out_res: mut_view<ConstEvalResult>
 ) {
     *out_deferred = false;
+    *out_blocker = 0u32;
     out_res.ok = false;
     out_res.val.kind = CONST_INT;
     out_res.val.ty = TypeId { v: expected_ty.v };
@@ -575,6 +609,13 @@ fn session_eval_const_expr_into(
     let step_limit: i32 = if limits.max_steps > 0 { limits.max_steps } else { 100000 };
     let depth_limit: i32 = if limits.max_call_depth > 0 { limits.max_call_depth } else { 100 };
 
+    // T552: callee bodies built on demand by the comptime evaluation are cached in a per-evaluation map.
+    let mut cmap = MirBodyMap {
+        entries: 0 as *mut compiler.interp.MirBodyEntry,
+        len: 0,
+        cap: 0,
+    };
+    mir_body_map_init(mut_view(cmap));
     let ictx_ptr = interp_ctx_alloc_zeroed();
     interp_ctx_init(
         unsafe { mut_view(*ictx_ptr) },
@@ -589,7 +630,7 @@ fn session_eval_const_expr_into(
         0 as *mut MonoEngine,
         step_limit,
         depth_limit,
-        0 as *mut MirBodyMap,
+        mir_body_map_mut_ptr(mut_view(cmap)),
         0 as *mut DiagBuffer,
         true
     );
@@ -607,23 +648,69 @@ fn session_eval_const_expr_into(
         interp_ctx_free_allocs(unsafe { mut_view(*ictx_ptr) });
         interp_host_cleanup(unsafe { mut_view(*ictx_ptr) });
         interp_ctx_dealloc(ictx_ptr);
+        mir_body_map_free(mut_view(cmap));
         return;
     }
 
-    if pend.allow_defer && pend.count > 0 && sess_body_reads_pending(unsafe { view(*body) }, pend) {
-        *out_deferred = true;
-        interp_ctx_free_allocs(unsafe { mut_view(*ictx_ptr) });
-        interp_host_cleanup(unsafe { mut_view(*ictx_ptr) });
-        interp_ctx_dealloc(ictx_ptr);
-        return;
+    // SPEC-60 AXS-CTM-032: constants are evaluated in item-dependency order; the dependencies of an initializer include
+    // the constants read by every function it calls (transitively).
+    if pend.count > 0 {
+        let mut scratch = arena_new();
+        let visited = arena_alloc_raw(mut_view(scratch), 64 * 8, 8) as *mut usize;
+        let mut nvisited: usize = 0;
+        let blocker = sess_deep_pending(
+            unsafe { view(*ictx_ptr) },
+            mut_view(*thir),
+            mut_view(scratch),
+            body,
+            pend,
+            visited,
+            mut_view(nvisited),
+            0u32
+        );
+        arena_destroy(mut_view(scratch));
+        if blocker != 0u32 {
+            *out_blocker = blocker;
+            if blocker == self_sym {
+                // The initializer reads its own value (directly or through a callee): a cyclic evaluation dependency.
+                out_res.err_code = AX_CTM_CYCLE as u16;
+                interp_ctx_free_allocs(unsafe { mut_view(*ictx_ptr) });
+                interp_host_cleanup(unsafe { mut_view(*ictx_ptr) });
+                interp_ctx_dealloc(ictx_ptr);
+                mir_body_map_free(mut_view(cmap));
+                return;
+            }
+            if pend.allow_defer {
+                *out_deferred = true;
+                interp_ctx_free_allocs(unsafe { mut_view(*ictx_ptr) });
+                interp_host_cleanup(unsafe { mut_view(*ictx_ptr) });
+                interp_ctx_dealloc(ictx_ptr);
+                mir_body_map_free(mut_view(cmap));
+                return;
+            }
+        }
     }
 
+    // The initializer owns its locals: elaborate their drops like those of any other body.
+    if (cctx.hir as usize) != 0 && (cctx.interner as usize) != 0 {
+        unsafe {
+            mir_drop_elaborate(
+                mut_view(*body),
+                mut_view(*thir),
+                view(*cctx.hir),
+                cctx.db,
+                view(*cctx.interner),
+                mut_view(*eval_arena)
+            );
+        }
+    }
     session_bind_mir_const_locals(unsafe { mut_view(*body) }, view(*thir));
 
     unsafe {
         (*ictx_ptr).is_comptime = true;
         (*ictx_ptr).build_on_demand = false;
-        (*ictx_ptr).next_synth_addr = 0x20000000u64;
+        (*ictx_ptr).next_synth_addr = INTERP_SYNTH_BASE_COMPTIME;
+        (*ictx_ptr).comptime_mem_limit = 268435456u64;
         (*ictx_ptr).current_span = Span {
             file: FileId { v: (*expr).span.file.v },
             start: (*expr).span.start,
@@ -680,7 +767,24 @@ fn session_eval_const_expr_into(
 
     exec_mir_body(unsafe { mut_view(*ictx_ptr) }, body, 0 as *mut InterpValue, 0, ret_buf, ret_size);
 
-    let failed = unsafe { (*ictx_ptr).failed };
+    let mut failed = unsafe { (*ictx_ptr).failed };
+    if !failed {
+        // SPEC-60 AXS-CTM-011: the value leaves the comptime world only as a runtime representation; heap owners, borrows
+        // of dead comptime memory, mutable views and raw comptime pointers are rejected.
+        let escaped = interp_comptime_lift_check(unsafe { view(*ictx_ptr) }, ret_buf as *const u8, TypeId { v: expected_ty_v });
+        if escaped != 0u32 {
+            unsafe {
+                (*ictx_ptr).failed = true;
+                (*ictx_ptr).comptime_err_code = AX_CTM_RESOURCE_ESCAPE as u16;
+                (*ictx_ptr).comptime_err_span = Span {
+                    file: FileId { v: (*expr).span.file.v },
+                    start: (*expr).span.start,
+                    end: (*expr).span.end,
+                };
+            }
+            failed = true;
+        }
+    }
     if failed {
         out_res.ok = false;
         let err_c = unsafe { (*ictx_ptr).comptime_err_code };
@@ -749,6 +853,7 @@ fn session_eval_const_expr_into(
     interp_ctx_free_allocs(unsafe { mut_view(*ictx_ptr) });
     interp_host_cleanup(unsafe { mut_view(*ictx_ptr) });
     interp_ctx_dealloc(ictx_ptr);
+    mir_body_map_free(mut_view(cmap));
 }
 
 // T458b: constants still waiting for a value (typeck could not fold them) while the session evaluates the worklist.
@@ -832,6 +937,104 @@ fn sess_op_is_pending(op: *const MirOperand, pend: view<SessPendingConsts>) -> b
     false
 }
 
+// The symbol of the pending constant `op` stands for, or 0.
+fn sess_op_pending_sym(op: *const MirOperand, pend: view<SessPendingConsts>) -> u32 {
+    if sess_op_is_pending(op, pend) {
+        return unsafe { (*op).constant.sym.v };
+    }
+    0u32
+}
+
+// T552 (SPEC-60 AXS-CTM-032): the first pending constant read by `body` or, transitively, by a function it calls.
+// Callee bodies are built into `scratch` only to be scanned; the evaluation builds its own (bound) copies later.
+fn sess_deep_pending(
+    ictx: view<InterpCtx>,
+    thir: mut_view<Thir>,
+    scratch: mut_view<Arena>,
+    body: *mut MirBody,
+    pend: view<SessPendingConsts>,
+    visited: *mut usize,
+    nvisited: mut_view<usize>,
+    depth: u32
+) -> u32 {
+    if (body as usize) == 0 || depth > 16u32 {
+        return 0u32;
+    }
+    let mut b: usize = 0;
+    while b < (unsafe { (*body).bb_count }) {
+        let bb = unsafe { mir_bb_at((*body).bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let stmts = unsafe { (*bb).stmts };
+        let mut st_i: usize = 0;
+        while st_i < sc {
+            let st = unsafe { mir_stmt_at(stmts, st_i) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                let mut hit = sess_op_pending_sym(unsafe { address_of((*st).rvalue.use_op) as *const MirOperand }, pend);
+                if hit == 0u32 { hit = sess_op_pending_sym(unsafe { address_of((*st).rvalue.lhs) as *const MirOperand }, pend); }
+                if hit == 0u32 { hit = sess_op_pending_sym(unsafe { address_of((*st).rvalue.rhs) as *const MirOperand }, pend); }
+                if hit == 0u32 { hit = sess_op_pending_sym(unsafe { (*st).rvalue.repeat_count_op as *const MirOperand }, pend); }
+                let oc = unsafe { (*st).rvalue.operand_count };
+                let ops = unsafe { (*st).rvalue.operands };
+                let mut oi: usize = 0;
+                while hit == 0u32 && oi < oc && (ops as usize) != 0 {
+                    hit = sess_op_pending_sym(unsafe { mir_op_at(ops, oi) as *const MirOperand }, pend);
+                    oi = oi + 1;
+                }
+                if hit != 0u32 { return hit; }
+            }
+            st_i = st_i + 1;
+        }
+        if unsafe { (*bb).has_terminator } {
+            let mut hit = sess_op_pending_sym(unsafe { address_of((*bb).terminator.discr) as *const MirOperand }, pend);
+            if hit == 0u32 { hit = sess_op_pending_sym(unsafe { address_of((*bb).terminator.cond) as *const MirOperand }, pend); }
+            let ac = unsafe { (*bb).terminator.arg_count };
+            let args = unsafe { (*bb).terminator.args };
+            let mut ai: usize = 0;
+            while hit == 0u32 && ai < ac && (args as usize) != 0 {
+                hit = sess_op_pending_sym(unsafe { mir_op_at(args, ai) as *const MirOperand }, pend);
+                ai = ai + 1;
+            }
+            if hit != 0u32 { return hit; }
+            if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL && (unsafe { (*bb).terminator.func.kind }) == MIR_OP_CONST {
+                let callee_sym = unsafe { (*bb).terminator.func.constant.val };
+                let callee = find_func_by_symbol(ictx, callee_sym);
+                if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_ITEM_FN && (unsafe { (*callee).body as usize }) != 0 {
+                    let mut seen = false;
+                    let mut vi: usize = 0;
+                    while vi < *nvisited {
+                        if (unsafe { *(visited + vi) }) == (callee as usize) { seen = true; }
+                        vi = vi + 1;
+                    }
+                    if !seen && *nvisited < 64 {
+                        unsafe { *(visited + *nvisited) = callee as usize; }
+                        *nvisited = *nvisited + 1;
+                        let gp: *mut HirGenericParams = unsafe { (*callee).generic_params };
+                        let generic = (gp as usize) != 0 && (unsafe { (*gp).params } as usize) != 0;
+                        if !generic && (unsafe { (*callee).abi.v }) == 0u32 {
+                            let mut cb = mir_prebuilt_get(callee as *const HirItem);
+                            if (cb as usize) == 0 {
+                                cb = mir_build_fn(
+                                    mut_view(*scratch),
+                                    callee,
+                                    thir_mut_ptr(mut_view(*thir)),
+                                    ictx.hir,
+                                    ictx.interner,
+                                    ictx.db,
+                                    0 as *mut MonoEngine
+                                );
+                            }
+                            let sub = sess_deep_pending(ictx, mut_view(*thir), mut_view(*scratch), cb, pend, visited, mut_view(*nvisited), depth + 1u32);
+                            if sub != 0u32 { return sub; }
+                        }
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+    0u32
+}
+
 fn sess_body_reads_pending(body: view<MirBody>, pend: view<SessPendingConsts>) -> bool {
     let mut b: usize = 0;
     while b < body.bb_count {
@@ -881,7 +1084,8 @@ fn sess_eval_const_item(
     thir: mut_view<Thir>,
     it: *mut HirItem,
     pend: view<SessPendingConsts>,
-    res_ptr: *mut ConstEvalResult
+    res_ptr: *mut ConstEvalResult,
+    out_blocker: mut_view<u32>
 ) -> bool {
     let cexpr = unsafe { (*it).expr };
     let mut expected_ty = TypeId { v: 0u32 };
@@ -896,15 +1100,18 @@ fn sess_eval_const_item(
     }
     let sym_v = unsafe { (*it).symbol.v };
     let mut deferred = false;
+    // SPEC-60 AXS-CTM-012 defaults: 10_000_000 steps, 1024 call frames, 256 MiB comptime heap.
     session_eval_const_expr_into(
         mut_view(*eval_arena),
         cctx,
         mut_view(*thir),
         cexpr,
         expected_ty,
-        ConstLimits { max_steps: 100000, max_call_depth: 100 },
+        ConstLimits { max_steps: 10000000, max_call_depth: 1024 },
         pend,
+        sym_v,
         mut_view(deferred),
+        out_blocker,
         unsafe { mut_view(*res_ptr) }
     );
     if deferred {
@@ -1064,6 +1271,13 @@ pub fn session_comptime_check_and_eval(
         unsafe { *(item_done + z) = 0u8; }
         z = z + 1;
     }
+    // T552: `blockers[i]` is the pending constant that item i waited for in its last deferral.
+    let blockers = arena_alloc_raw(mut_view(eval_arena), cap * 4, 4) as *mut u32;
+    let mut bz: usize = 0;
+    while bz < cap {
+        unsafe { *(blockers + bz) = 0u32; }
+        bz = bz + 1;
+    }
     let mut remaining = n_items;
     while remaining > 0 {
         let mut progress = false;
@@ -1071,9 +1285,11 @@ pub fn session_comptime_check_and_eval(
         while i < n_items {
             if (unsafe { *(item_done + i) }) == 0u8 {
                 let cur = (unsafe { *(((items as usize) + i * 8) as *const usize) }) as *mut HirItem;
+                let mut blk: u32 = 0u32;
                 let deferred = sess_eval_const_item(
-                    mut_view(*sess), mut_view(eval_arena), view(cctx), mut_view(*thir), cur, view(pend_v), res_ptr
+                    mut_view(*sess), mut_view(eval_arena), view(cctx), mut_view(*thir), cur, view(pend_v), res_ptr, mut_view(blk)
                 );
+                unsafe { *(blockers + i) = blk; }
                 if !deferred {
                     unsafe { *(item_done + i) = 1u8; }
                     sess_pending_mark_done(mut_view(pend_v), unsafe { (*cur).symbol.v });
@@ -1084,9 +1300,50 @@ pub fn session_comptime_check_and_eval(
             i = i + 1;
         }
         if !progress {
-            // Only a dependency cycle (reported by typeck as AX_CONST_CYCLE) or a dependency whose evaluation failed
-            // is left: evaluate the rest without deferral so that each item reports its own diagnostic once.
-            pend_v.allow_defer = false;
+            // Every remaining item waits for another remaining item. An item whose chain of blockers leads back to
+            // itself lies on an evaluation cycle that runs through functions (SPEC-60 AXS-CTM-012): AX_CTM_CYCLE.
+            let mut cyc: usize = 0;
+            let mut ci: usize = 0;
+            while ci < n_items {
+                if (unsafe { *(item_done + ci) }) == 0u8 {
+                    let cur_c = (unsafe { *(((items as usize) + ci * 8) as *const usize) }) as *mut HirItem;
+                    let start_sym = unsafe { (*cur_c).symbol.v };
+                    let mut walk_sym = unsafe { *(blockers + ci) };
+                    let mut hops: usize = 0;
+                    let mut on_cycle = false;
+                    while walk_sym != 0u32 && hops <= n_items && !on_cycle {
+                        if walk_sym == start_sym {
+                            on_cycle = true;
+                        } else {
+                            let mut nx: u32 = 0u32;
+                            let mut wj: usize = 0;
+                            while wj < n_items {
+                                let wit = (unsafe { *(((items as usize) + wj * 8) as *const usize) }) as *mut HirItem;
+                                if (unsafe { (*wit).symbol.v }) == walk_sym && (unsafe { *(item_done + wj) }) == 0u8 {
+                                    nx = unsafe { *(blockers + wj) };
+                                }
+                                wj = wj + 1;
+                            }
+                            walk_sym = nx;
+                        }
+                        hops = hops + 1;
+                    }
+                    if on_cycle {
+                        let csp = unsafe { (*(*cur_c).expr).span };
+                        report_typeck_diag(mut_view(sess.diag_sink), AX_CTM_CYCLE, csp.file.v, csp.start, csp.end);
+                        unsafe { *(item_done + ci) = 1u8; }
+                        sess_pending_mark_done(mut_view(pend_v), start_sym);
+                        remaining = remaining - 1;
+                        cyc = cyc + 1;
+                    }
+                }
+                ci = ci + 1;
+            }
+            if cyc == 0 {
+                // Only a dependency whose evaluation failed is left: evaluate the rest without deferral so that each item
+                // reports its own diagnostic once.
+                pend_v.allow_defer = false;
+            }
         }
     }
 
@@ -1098,169 +1355,8 @@ pub fn session_comptime_check_and_eval(
 // MIR Constant Local Binding & Host Intrinsic Filtering
 // =============================================================================
 
-fn local_can_be_direct_const(body: view<MirBody>, target_loc_v: u32) -> bool {
-    if target_loc_v == 0u32 || (target_loc_v as usize) >= body.local_count {
-        return false;
-    }
-    let ldecl = unsafe { mir_local_at(body.locals, target_loc_v as usize) };
-    if (unsafe { (*ldecl).kind }) != MIR_LOCAL_TEMP || (unsafe { (*ldecl).mut_flag }) {
-        return false;
-    }
-    let mut assign_count: usize = 0;
-    let mut b: usize = 0;
-    while b < body.bb_count {
-        let bb = unsafe { mir_bb_at(body.bbs, b) };
-        let sc = unsafe { (*bb).stmt_count };
-        let stmts = unsafe { (*bb).stmts };
-        let mut s: usize = 0;
-        while s < sc {
-            let st = unsafe { mir_stmt_at(stmts, s) };
-            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
-                if (unsafe { (*st).place.local.v }) == target_loc_v {
-                    if (unsafe { (*st).place.proj_count }) > 0 {
-                        return false;
-                    }
-                    assign_count = assign_count + 1;
-                    if assign_count > 1 {
-                        return false;
-                    }
-                }
-                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF &&
-                    (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT &&
-                    (unsafe { (*st).rvalue.place.local.v }) == target_loc_v {
-                    return false;
-                }
-            }
-            s = s + 1;
-        }
-        if (unsafe { (*bb).has_terminator }) &&
-            (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
-            (unsafe { (*bb).terminator.has_destination }) &&
-            (unsafe { (*bb).terminator.destination.local.v }) == target_loc_v {
-            return false;
-        }
-        b = b + 1;
-    }
-    assign_count == 1
-}
-
-fn get_or_add_const_agg_local(
-    body: mut_view<MirBody>,
-    thir: view<Thir>,
-    csym_v: u32,
-    ty: TypeId,
-    sp: view<Span>
-) -> MirLocalId {
-    let mut i: usize = 0;
-    while i < body.local_count {
-        let decl = unsafe { mir_local_at(body.locals, i) };
-        if (unsafe { (*decl).kind }) == MIR_LOCAL_CONST &&
-            (unsafe { (*decl).const_sym.v }) == csym_v &&
-            (unsafe { (*decl).ty.v }) == ty.v {
-            return MirLocalId { v: i as u32 };
-        }
-        i = i + 1;
-    }
-    let arena_ptr = unsafe { address_of(thir.interner.arena.head) as *mut Arena };
-    let loc_id = mir_add_local(
-        mut_view(*body),
-        unsafe { mut_view(*arena_ptr) },
-        TypeId { v: ty.v },
-        MIR_LOCAL_CONST,
-        false,
-        StrId { v: 0u32 },
-        sp
-    );
-    let new_decl = unsafe { mir_local_at(body.locals, loc_id.v as usize) };
-    unsafe {
-        (*new_decl).const_sym.v = csym_v;
-    }
-    loc_id
-}
-
-fn bind_const_agg_operand(body: mut_view<MirBody>, thir: view<Thir>, op: mut_view<MirOperand>) {
-    if op.kind != MIR_OP_CONST {
-        return;
-    }
-    let csym_v = op.constant.sym.v;
-    if csym_v == 0u32 {
-        return;
-    }
-    let cv = sym_constmap_get(view(thir.symbol_consts), SymbolId { v: csym_v });
-    if (cv as usize) == 0 || (unsafe { (*cv).kind }) != CONST_AGGREGATE {
-        return;
-    }
-    let mut cty = TypeId { v: op.constant.ty.v };
-    if cty.v == 0u32 {
-        cty.v = unsafe { (*cv).ty.v };
-    }
-    let sp = Span {
-        file: FileId { v: op.location.file.v },
-        start: op.location.start,
-        end: op.location.end,
-    };
-    let const_loc = get_or_add_const_agg_local(mut_view(*body), thir, csym_v, cty, view(sp));
-    op.kind = MIR_OP_COPY;
-    op.place = mir_local_place(const_loc.v);
-}
-
 pub fn session_bind_mir_const_locals(body: mut_view<MirBody>, thir: view<Thir>) {
-    let mut b: usize = 0;
-    while b < body.bb_count {
-        let bb = unsafe { mir_bb_at(body.bbs, b) };
-        let sc = unsafe { (*bb).stmt_count };
-        let stmts = unsafe { (*bb).stmts };
-        let mut s: usize = 0;
-        while s < sc {
-            let st = unsafe { mir_stmt_at(stmts, s) };
-            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
-                let rvk = unsafe { (*st).rvalue.kind };
-                if (unsafe { (*st).place.proj_count }) == 0 &&
-                    rvk == MIR_RVALUE_USE &&
-                    (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_CONST {
-                    let csym_v = unsafe { (*st).rvalue.use_op.constant.sym.v };
-                    if csym_v != 0u32 {
-                        let cv = sym_constmap_get(view(thir.symbol_consts), SymbolId { v: csym_v });
-                        if (cv as usize) != 0 && (unsafe { (*cv).kind }) == CONST_AGGREGATE {
-                            let dst_loc_v = unsafe { (*st).place.local.v };
-                            if local_can_be_direct_const(view(*body), dst_loc_v) {
-                                let ldecl = unsafe { mir_local_at(body.locals, dst_loc_v as usize) };
-                                unsafe {
-                                    (*ldecl).kind = MIR_LOCAL_CONST;
-                                    (*ldecl).const_sym.v = csym_v;
-                                }
-                            } else {
-                                bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view((*st).rvalue.use_op) });
-                            }
-                        }
-                    }
-                } else if rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_REPEAT {
-                    bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view((*st).rvalue.use_op) });
-                } else if rvk == MIR_RVALUE_AGGREGATE {
-                    let op_cnt = unsafe { (*st).rvalue.operand_count };
-                    let ops = unsafe { (*st).rvalue.operands };
-                    let mut oi: usize = 0;
-                    while oi < op_cnt {
-                        let f_op = unsafe { mir_op_at(ops, oi) };
-                        bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view(*f_op) });
-                        oi = oi + 1;
-                    }
-                }
-            }
-            s = s + 1;
-        }
-        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
-            let arg_cnt = unsafe { (*bb).terminator.arg_count };
-            let args = unsafe { (*bb).terminator.args };
-            let mut ai: usize = 0;
-            while ai < arg_cnt {
-                let a_op = unsafe { mir_op_at(args, ai) };
-                bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view(*a_op) });
-                ai = ai + 1;
-            }
-        }
-        b = b + 1;
-    }
+    interp_bind_const_locals(mut_view(*body), thir);
 }
 
 pub fn session_is_host_intrinsic_fn(sess: view<CompilerSession>, it: *const HirItem) -> bool {

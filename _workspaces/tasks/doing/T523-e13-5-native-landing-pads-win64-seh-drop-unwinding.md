@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T522, T538]
 priority: 172
-status: todo
-attempts: 0
-paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/run/panic_native]
+status: doing
+attempts: 1
+paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/run/panic_native, tests/run/panic_oracle]
 spec: [spec/SPEC-54-panic-unwinding.md, 0188, 0229, tasks/0351, tasks/0700]
 covers: [REQ-FFI-094, REQ-FFI-004, REQ-FFI-019, REQ-ABI-096]
+started: 2026-12-16 14:21:33
+agent: T523-impl
 ---
 # T523 — E13.5 — Native MIR cleanup landing pads, Windows x64 SEH unwind tables & deterministic drop unwinding
 
@@ -40,3 +42,8 @@ Lower MIR cleanup landing pads, `catch_unwind`, and FFI no-unwind abort barriers
 ## Log
 - 2026-11-03 02:04:00 created by T213 (P13 phase planning)
 - 2026-11-22 depends += T538 (architect, triage-1122)
+- 2026-12-15 11:38:16 started (attempt 1) T523-impl
+- 2026-12-15 12:08:05 requeue: RESOURCE_EXHAUSTED (code 429): Individual quota reached (resets ~115h) (infrastructure failure: attempt refunded)
+- 2026-12-15 17:49:23 started (attempt 1) 
+- 2026-12-16 14:18:41 requeue: restart (not charged: attempt refunded)
+- 2026-12-16 14:21:33 started (attempt 1) T523-impl

@@ -19,6 +19,7 @@ use compiler.kernel.interner.interner_get
 use compiler.source.span.Span
 use compiler.source.manager.SourceDatabase
 use compiler.diag.code.AX_CONST_OVERFLOW
+use compiler.diag.code.AX_CTM_RESOURCE_ESCAPE
 use compiler.diag.code.AX_VERIFY_INLINE_ASM_IN_ORACLE
 use compiler.diag.emitter.DiagSink
 use compiler.diag.format.DiagBuffer
@@ -322,11 +323,23 @@ use compiler.mir.builder.mir_build_expr_body
 use compiler.mir.builder.mir_build_fn
 use compiler.mir.builder.mir_build_fn_subst
 use compiler.mir.builder.mb_rewrite_coroutine_calls
+use compiler.mir.builder.MirCallTarget
+use compiler.mir.builder.mir_comptime_resolve_call
+use compiler.mir.builder.mir_comptime_impl_args
 use compiler.mir.async_lower.mir_prebuilt_get
 use compiler.mir.drop.drop_find_impl_fn_with_thir
 use compiler.mir.drop.mir_drop_elaborate
 use compiler.mir.drop.mir_find_drop_impl_fn
 use compiler.mir.drop.mir_type_needs_drop_in
+use compiler.kernel.arena.Arena
+use compiler.types.types.TY_ERROR
+use compiler.types.types.TY_NEVER
+use compiler.types.types.TY_INT_VAR
+use compiler.types.types.TY_FLOAT_VAR
+use compiler.mir.mir.MIR_LOCAL_TEMP
+use compiler.mir.mir.MIR_BORROW_MUT
+use compiler.mir.mir.mir_add_local
+use compiler.mir.mir.mir_local_place
 use compiler.interp.value.INTERP_MSG_PANIC_ARITH_OV
 use compiler.interp.value.INTERP_MSG_PANIC_ASSERT
 use compiler.interp.value.INTERP_MSG_PANIC_COMPTIME_CALL
@@ -347,6 +360,7 @@ use compiler.interp.value.INTERP_MSG_UB_USIZE_AS_PTR
 use compiler.interp.value.INTERP_SYNTH_BASE_COMPTIME
 use compiler.interp.value.INTERP_SYNTH_BASE_RUNTIME
 use compiler.interp.value.InterpCtx
+use compiler.interp.value.InterpCtInst
 use compiler.interp.value.InterpAlloc
 use compiler.interp.value.InterpValue
 use compiler.interp.value.MirBodyMap
@@ -369,6 +383,8 @@ use compiler.interp.value.interp_move_bytes
 use compiler.interp.value.interp_mul_usize
 use compiler.interp.value.interp_panic
 use compiler.interp.value.interp_panic_sv
+use compiler.interp.value.interp_comptime_user_panic
+use compiler.interp.value.interp_comptime_fail
 use compiler.interp.value.interp_push_diag
 use compiler.interp.value.interp_report_deadlock
 use compiler.interp.value.interp_register_alloc
@@ -2472,12 +2488,14 @@ fn eval_core_intrinsic(
     if core_name_eq(view(name), 0, 6) {
         if arg_count > 0 && a0_lo == 0u64 {
             interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_ASSERT);
+            interp_comptime_user_panic(mut_view(*ctx));
         }
         out_ret.vals[0] = 0u64;
         return true;
     }
     if core_name_eq(view(name), 6, 11) {
         interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNREACHABLE);
+        interp_comptime_user_panic(mut_view(*ctx));
         return true;
     }
     if core_name_eq(view(name), 17, 5) {
@@ -2488,6 +2506,7 @@ fn eval_core_intrinsic(
         } else {
             interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_PANIC);
         }
+        interp_comptime_user_panic(mut_view(*ctx));
         return true;
     }
 
@@ -2908,9 +2927,132 @@ fn eval_core_intrinsic(
     }
     if core_name_is_op(view(name), 194, 9) {
         interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_PANIC);
+        interp_comptime_user_panic(mut_view(*ctx));
         return true;
     }
     false
+}
+
+// Drop elaboration and const-local binding of a body built on demand by the evaluation.
+fn interp_finish_built_body(ctx: mut_view<InterpCtx>, body: *mut MirBody) {
+    if (ctx.thir as usize) != 0 && (ctx.hir as usize) != 0 && (ctx.interner as usize) != 0 {
+        unsafe {
+            mir_drop_elaborate(
+                mut_view(*body),
+                mut_view(*ctx.thir),
+                view(*ctx.hir),
+                ctx.db,
+                view(*ctx.interner),
+                mut_view(ctx.arena)
+            );
+        }
+    }
+    if ctx.is_comptime && (ctx.thir as usize) != 0 {
+        // Aggregate constants read by the callee are bound to const locals exactly as for the evaluated initializer.
+        unsafe {
+            interp_bind_const_locals(mut_view(*body), view(*ctx.thir));
+        }
+    }
+}
+
+// T552 (SPEC-60 AXS-CTM-010): the body of the instance of the generic `item` for `args` (built once per evaluation, with the
+// generic parameters substituted by the argument types, so size_of<T>, trait dispatch and Drop glue are those of the
+// concrete types). Null when `item` has no body to build.
+fn interp_ct_instance_body(ctx: mut_view<InterpCtx>, item: *mut HirItem, args: GenericArgsSlice) -> *mut MirBody {
+    let mut cur: *mut InterpCtInst = ctx.ct_insts;
+    while (cur as usize) != 0 {
+        if (unsafe { (*cur).item }) == item && (unsafe { (*cur).argc }) == args.count {
+            let mut same = true;
+            let mut i: usize = 0;
+            while i < args.count {
+                if (unsafe { (*typeid_at((*cur).args, i)).v }) != (unsafe { (*typeid_at(args.args, i)).v }) {
+                    same = false;
+                    break;
+                }
+                i = i + 1;
+            }
+            if same {
+                return unsafe { (*cur).body };
+            }
+        }
+        cur = unsafe { (*cur).next };
+    }
+    let body = unsafe {
+        mir_build_fn_subst(
+            mut_view(ctx.arena),
+            item,
+            ctx.thir,
+            ctx.hir,
+            ctx.interner,
+            ctx.db,
+            0 as *mut MonoEngine,
+            view(args)
+        )
+    };
+    if (body as usize) != 0 {
+        interp_finish_built_body(mut_view(*ctx), body);
+    }
+    let rec = arena_alloc_raw(mut_view(ctx.arena), size_of<InterpCtInst>(), align_of<InterpCtInst>()) as *mut InterpCtInst;
+    let abytes = interp_mul_usize(args.count, size_of<TypeId>());
+    let acopy = arena_alloc_raw(mut_view(ctx.arena), abytes, align_of<TypeId>()) as *mut TypeId;
+    unsafe {
+        interp_copy_bytes(acopy as *mut u8, args.args as *const u8, abytes);
+        (*rec).item = item;
+        (*rec).args = acopy;
+        (*rec).argc = args.count;
+        (*rec).body = body;
+        (*rec).next = ctx.ct_insts;
+    }
+    ctx.ct_insts = rec;
+    body
+}
+
+// T552 (SPEC-60 AXS-CTM-010): comptime call resolution. The call terminator `term` of `caller` is bound to the item that
+// must run: a trait member is replaced by the impl member of the receiver's type and a generic callee is instantiated with
+// the arguments deduced from the types at the call (`out_body`; the next `eval_call_into` runs it). A call that cannot be
+// resolved to one concrete instance stops the evaluation with a diagnostic - it is never run on a guessed impl or on a body
+// whose type parameters are unsubstituted.
+fn interp_ct_resolve_call(
+    ctx: mut_view<InterpCtx>,
+    caller: *mut MirBody,
+    term: *mut MirTerminator,
+    callee: *mut HirItem,
+    out_body: mut_view<*mut MirBody>
+) -> *mut HirItem {
+    *out_body = 0 as *mut MirBody;
+    if !ctx.is_comptime || (caller as usize) == 0 || (callee as usize) == 0 || (ctx.thir as usize) == 0 {
+        return callee;
+    }
+    let mut tgt = MirCallTarget {
+        callee: callee,
+        args: GenericArgsSlice { args: 0 as *mut TypeId, count: 0 },
+        status: 0u8,
+    };
+    unsafe {
+        mir_comptime_resolve_call(
+            caller,
+            term,
+            callee,
+            ctx.thir,
+            ctx.hir,
+            ctx.interner,
+            ctx.db,
+            address_of_mut(ctx.arena.head) as *mut Arena,
+            mut_view(tgt)
+        );
+    }
+    if tgt.status == 2u8 {
+        interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_COMPTIME_CALL);
+        return callee;
+    }
+    if tgt.status == 0u8 {
+        return callee;
+    }
+    if tgt.args.count > 0 {
+        let b = interp_ct_instance_body(mut_view(*ctx), tgt.callee, tgt.args);
+        *out_body = b;
+    }
+    tgt.callee
 }
 
 fn resolve_or_build_mir_body(ctx: mut_view<InterpCtx>, func: *mut HirItem) -> *mut MirBody {
@@ -2936,7 +3078,9 @@ fn resolve_or_build_mir_body(ctx: mut_view<InterpCtx>, func: *mut HirItem) -> *m
         return pre;
     }
 
-    if ctx.is_comptime || !ctx.build_on_demand {
+    // T552 (SPEC-60 AXS-CTM-010): a comptime evaluation builds the MIR of every callee on demand (`comptime fn`, ordinary
+    // functions, trait methods); the bodies live in the evaluation's arena and `ctx.mir_map` caches them per evaluation.
+    if !ctx.is_comptime && !ctx.build_on_demand {
         return 0 as *mut MirBody;
     }
 
@@ -2996,18 +3140,7 @@ fn resolve_or_build_mir_body(ctx: mut_view<InterpCtx>, func: *mut HirItem) -> *m
     }
 
     if (body as usize) != 0 {
-        if (ctx.thir as usize) != 0 && (ctx.hir as usize) != 0 && (ctx.interner as usize) != 0 {
-            unsafe {
-                mir_drop_elaborate(
-                    mut_view(*body),
-                    mut_view(*ctx.thir),
-                    view(*ctx.hir),
-                    ctx.db,
-                    view(*ctx.interner),
-                    mut_view(ctx.arena)
-                );
-            }
-        }
+        interp_finish_built_body(mut_view(*ctx), body);
         if (ctx.mir_map as usize) != 0 {
             unsafe {
                 mir_body_map_insert(mut_view(*ctx.mir_map), func as *const HirItem, sym_v, body);
@@ -3150,6 +3283,9 @@ pub fn eval_call_into(
     out_ret_ptr: *mut u8,
     out_ret_size: usize
 ) {
+    // T552: the instance body chosen by `interp_ct_resolve_call` for exactly this call.
+    let ct_body = ctx.ct_pending_body;
+    ctx.ct_pending_body = 0 as *mut MirBody;
     if (func_in as usize) == 0 {
         interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
         return;
@@ -3170,6 +3306,9 @@ pub fn eval_call_into(
     }
 
     ctx.call_depth = ctx.call_depth + 1;
+    if ctx.is_comptime {
+        ctx.comptime_calls = ctx.comptime_calls + 1u32;
+    }
     if ctx.call_depth_limit > 0 && ctx.call_depth > ctx.call_depth_limit {
         interp_report_stack_limit(mut_view(*ctx));
         ctx.call_depth = ctx.call_depth - 1;
@@ -3263,7 +3402,9 @@ pub fn eval_call_into(
         }
     }
 
-    if (unsafe { (*func).kind }) == HIR_ITEM_FN && (unsafe { (*func).body as usize }) == 0 && (ctx.interner as usize) != 0 && (ctx.hir as usize) != 0 {
+    // T552: a comptime call to a bodyless trait member was already bound to its impl member by `interp_ct_resolve_call`; the
+    // "first impl with that name" fallback below would pick the wrong impl for another receiver type.
+    if !ctx.is_comptime && (unsafe { (*func).kind }) == HIR_ITEM_FN && (unsafe { (*func).body as usize }) == 0 && (ctx.interner as usize) != 0 && (ctx.hir as usize) != 0 {
         let fname = unsafe { interner_get(view(*ctx.interner), StrId { v: (*func).name.v }) };
         let mut it: *mut HirItem = unsafe { (*ctx.hir).items };
         while (it as usize) != 0 {
@@ -3287,7 +3428,17 @@ pub fn eval_call_into(
         }
     }
 
-    let body = resolve_or_build_mir_body(mut_view(*ctx), func);
+    // T552 (SPEC-60 AXS-CTM-002 / AXS-CTM-032): a `const` / `static` initializer (or `comptime { }` block) calls only
+    // `comptime fn`; an ordinary runtime function called directly from it stays unresolved (non-constant initializer).
+    // Callees of a `comptime fn` (std containers, helpers, `Drop` glue) are evaluated normally.
+    let runtime_call_from_initializer = ctx.is_comptime && ctx.call_depth <= 1 && !(unsafe { (*func).is_comptime });
+    let body = if (ct_body as usize) != 0 {
+        ct_body
+    } else if runtime_call_from_initializer {
+        0 as *mut MirBody
+    } else {
+        resolve_or_build_mir_body(mut_view(*ctx), func)
+    };
     if (body as usize) == 0 {
         if ctx.is_comptime {
             interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_COMPTIME_CALL);
@@ -4955,7 +5106,29 @@ fn exec_builtin_call(
                 drop_arg.vals[0] = (host_ptr as usize) as u64;
                 let mut ret = InterpValue { vals: [0u64; 32] };
                 let arg_ptr = unsafe { address_of_mut(drop_arg) };
-                eval_call(mut_view(*ctx), drop_fn, arg_ptr, 1, mut_view(ret));
+                // T552: the `Drop` impl of a generic type runs as the instance for that type's arguments.
+                if ctx.is_comptime {
+                    let mut dargs = GenericArgsSlice { args: 0 as *mut TypeId, count: 0 };
+                    let dok = unsafe {
+                        mir_comptime_impl_args(
+                            drop_fn,
+                            TypeId { v: elem_ty_v },
+                            ctx.thir,
+                            ctx.hir,
+                            ctx.interner,
+                            address_of_mut(ctx.arena.head) as *mut Arena,
+                            mut_view(dargs)
+                        )
+                    };
+                    if !dok {
+                        interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_COMPTIME_CALL);
+                    } else if dargs.count > 0 {
+                        ctx.ct_pending_body = interp_ct_instance_body(mut_view(*ctx), drop_fn, dargs);
+                    }
+                }
+                if !ctx.failed {
+                    eval_call(mut_view(*ctx), drop_fn, arg_ptr, 1, mut_view(ret));
+                }
             }
         }
         *out_next_bb = target_bb;
@@ -7065,9 +7238,15 @@ fn exec_task_terminator(
             *out_next_bb = next_bb;
         } else {
             let func_val = eval_operand_u64(mut_view(*ctx), frame, unsafe { view((*term).func) });
-            let callee = find_func_by_symbol(view(*ctx), func_val);
-            if (callee as usize) == 0 {
+            let callee_found = find_func_by_symbol(view(*ctx), func_val);
+            if (callee_found as usize) == 0 {
                 interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
+                *out_done = true;
+                return;
+            }
+            let mut ct_body: *mut MirBody = 0 as *mut MirBody;
+            let callee = interp_ct_resolve_call(mut_view(*ctx), frame.body, term, callee_found, mut_view(ct_body));
+            if ctx.failed {
                 *out_done = true;
                 return;
             }
@@ -7083,6 +7262,7 @@ fn exec_task_terminator(
             unsafe {
                 interp_zero_bytes(big_ret, ret_alloc_sz);
             }
+            ctx.ct_pending_body = ct_body;
             eval_call_into(mut_view(*ctx), callee, call_args, total_args, big_ret, ret_alloc_sz);
             unsafe {
                 heap_free(call_args as *mut u8, args_bytes, align_of<InterpValue>());
@@ -7724,9 +7904,14 @@ pub fn exec_mir_body(
                 current_bb = next_bb;
             } else {
                 let func_val = eval_operand_u64(mut_view(*ctx), view(frame), unsafe { view((*term).func) });
-                let callee = find_func_by_symbol(view(*ctx), func_val);
-                if (callee as usize) == 0 {
+                let callee_found = find_func_by_symbol(view(*ctx), func_val);
+                if (callee_found as usize) == 0 {
                     interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
+                    break;
+                }
+                let mut ct_body: *mut MirBody = 0 as *mut MirBody;
+                let callee = interp_ct_resolve_call(mut_view(*ctx), body, term, callee_found, mut_view(ct_body));
+                if ctx.failed {
                     break;
                 }
 
@@ -7849,6 +8034,7 @@ pub fn exec_mir_body(
                             dest_sz
                         );
                         if !handled_panic_intr {
+                            ctx.ct_pending_body = ct_body;
                             eval_call_into(mut_view(*ctx), callee, call_args, total_args, big_ret, ret_alloc_sz);
                         }
                         ctx.oracle.current_tid = saved_tid;
@@ -9933,8 +10119,21 @@ pub fn interp_eval_const_expr_into(
     }
 
     unsafe {
+        // The initializer owns its locals: elaborate their drops like those of any other body (T552).
+        if (cctx.hir as usize) != 0 && (cctx.interner as usize) != 0 {
+            mir_drop_elaborate(
+                mut_view(*body),
+                mut_view(*thir),
+                view(*cctx.hir),
+                cctx.db,
+                view(*cctx.interner),
+                mut_view((*ictx_ptr).arena)
+            );
+        }
+        interp_bind_const_locals(mut_view(*body), view(*thir));
         (*ictx_ptr).is_comptime = true;
         (*ictx_ptr).build_on_demand = false;
+        (*ictx_ptr).comptime_mem_limit = 268435456u64;
         (*ictx_ptr).next_synth_addr = INTERP_SYNTH_BASE_COMPTIME;
         (*ictx_ptr).current_span = Span {
             file: FileId { v: (*expr).span.file.v },
@@ -9991,7 +10190,23 @@ pub fn interp_eval_const_expr_into(
 
     exec_mir_body(unsafe { mut_view(*ictx_ptr) }, body, 0 as *mut InterpValue, 0, ret_buf, ret_size);
 
-    let failed = unsafe { (*ictx_ptr).failed };
+    let mut failed = unsafe { (*ictx_ptr).failed };
+    if !failed {
+        // SPEC-60 AXS-CTM-011: only runtime representations leave the comptime world.
+        let escaped = interp_comptime_lift_check(unsafe { view(*ictx_ptr) }, ret_buf as *const u8, TypeId { v: expected_ty_v });
+        if escaped != 0u32 {
+            unsafe {
+                (*ictx_ptr).failed = true;
+                (*ictx_ptr).comptime_err_code = AX_CTM_RESOURCE_ESCAPE as u16;
+                (*ictx_ptr).comptime_err_span = Span {
+                    file: FileId { v: (*expr).span.file.v },
+                    start: (*expr).span.start,
+                    end: (*expr).span.end,
+                };
+            }
+            failed = true;
+        }
+    }
     if failed {
         out_res.ok = false;
         let err_c = unsafe { (*ictx_ptr).comptime_err_code };
@@ -10066,4 +10281,317 @@ pub fn interp_eval_const_expr_into(
     }
     interp_host_cleanup(unsafe { mut_view(*ictx_ptr) });
     interp_ctx_dealloc(ictx_ptr);
+}
+
+// =================================================================================================
+// MIR constant-local binding (moved from compiler/interp_opt/session.ax; shared by the session evaluator and by the
+// MIR bodies the interpreter builds on demand for `comptime fn` callees)
+// =================================================================================================
+
+fn local_can_be_direct_const(body: view<MirBody>, target_loc_v: u32) -> bool {
+    if target_loc_v == 0u32 || (target_loc_v as usize) >= body.local_count {
+        return false;
+    }
+    let ldecl = unsafe { mir_local_at(body.locals, target_loc_v as usize) };
+    if (unsafe { (*ldecl).kind }) != MIR_LOCAL_TEMP || (unsafe { (*ldecl).mut_flag }) {
+        return false;
+    }
+    let mut assign_count: usize = 0;
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let stmts = unsafe { (*bb).stmts };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at(stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                if (unsafe { (*st).place.local.v }) == target_loc_v {
+                    if (unsafe { (*st).place.proj_count }) > 0 {
+                        return false;
+                    }
+                    assign_count = assign_count + 1;
+                    if assign_count > 1 {
+                        return false;
+                    }
+                }
+                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF &&
+                    (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT &&
+                    (unsafe { (*st).rvalue.place.local.v }) == target_loc_v {
+                    return false;
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) &&
+            (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+            (unsafe { (*bb).terminator.has_destination }) &&
+            (unsafe { (*bb).terminator.destination.local.v }) == target_loc_v {
+            return false;
+        }
+        b = b + 1;
+    }
+    assign_count == 1
+}
+
+fn get_or_add_const_agg_local(
+    body: mut_view<MirBody>,
+    thir: view<Thir>,
+    csym_v: u32,
+    ty: TypeId,
+    sp: view<Span>
+) -> MirLocalId {
+    let mut i: usize = 0;
+    while i < body.local_count {
+        let decl = unsafe { mir_local_at(body.locals, i) };
+        if (unsafe { (*decl).kind }) == MIR_LOCAL_CONST &&
+            (unsafe { (*decl).const_sym.v }) == csym_v &&
+            (unsafe { (*decl).ty.v }) == ty.v {
+            return MirLocalId { v: i as u32 };
+        }
+        i = i + 1;
+    }
+    let arena_ptr = unsafe { address_of(thir.interner.arena.head) as *mut Arena };
+    let loc_id = mir_add_local(
+        mut_view(*body),
+        unsafe { mut_view(*arena_ptr) },
+        TypeId { v: ty.v },
+        MIR_LOCAL_CONST,
+        false,
+        StrId { v: 0u32 },
+        sp
+    );
+    let new_decl = unsafe { mir_local_at(body.locals, loc_id.v as usize) };
+    unsafe {
+        (*new_decl).const_sym.v = csym_v;
+    }
+    loc_id
+}
+
+fn bind_const_agg_operand(body: mut_view<MirBody>, thir: view<Thir>, op: mut_view<MirOperand>) {
+    if op.kind != MIR_OP_CONST {
+        return;
+    }
+    let csym_v = op.constant.sym.v;
+    if csym_v == 0u32 {
+        return;
+    }
+    let cv = sym_constmap_get(view(thir.symbol_consts), SymbolId { v: csym_v });
+    if (cv as usize) == 0 || (unsafe { (*cv).kind }) != CONST_AGGREGATE {
+        return;
+    }
+    let mut cty = TypeId { v: op.constant.ty.v };
+    if cty.v == 0u32 {
+        cty.v = unsafe { (*cv).ty.v };
+    }
+    let sp = Span {
+        file: FileId { v: op.location.file.v },
+        start: op.location.start,
+        end: op.location.end,
+    };
+    let const_loc = get_or_add_const_agg_local(mut_view(*body), thir, csym_v, cty, view(sp));
+    op.kind = MIR_OP_COPY;
+    op.place = mir_local_place(const_loc.v);
+}
+
+pub fn interp_bind_const_locals(body: mut_view<MirBody>, thir: view<Thir>) {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let stmts = unsafe { (*bb).stmts };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at(stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                let rvk = unsafe { (*st).rvalue.kind };
+                if (unsafe { (*st).place.proj_count }) == 0 &&
+                    rvk == MIR_RVALUE_USE &&
+                    (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_CONST {
+                    let csym_v = unsafe { (*st).rvalue.use_op.constant.sym.v };
+                    if csym_v != 0u32 {
+                        let cv = sym_constmap_get(view(thir.symbol_consts), SymbolId { v: csym_v });
+                        if (cv as usize) != 0 && (unsafe { (*cv).kind }) == CONST_AGGREGATE {
+                            let dst_loc_v = unsafe { (*st).place.local.v };
+                            if local_can_be_direct_const(view(*body), dst_loc_v) {
+                                let ldecl = unsafe { mir_local_at(body.locals, dst_loc_v as usize) };
+                                unsafe {
+                                    (*ldecl).kind = MIR_LOCAL_CONST;
+                                    (*ldecl).const_sym.v = csym_v;
+                                }
+                            } else {
+                                bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view((*st).rvalue.use_op) });
+                            }
+                        }
+                    }
+                } else if rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_REPEAT {
+                    bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view((*st).rvalue.use_op) });
+                } else if rvk == MIR_RVALUE_AGGREGATE {
+                    let op_cnt = unsafe { (*st).rvalue.operand_count };
+                    let ops = unsafe { (*st).rvalue.operands };
+                    let mut oi: usize = 0;
+                    while oi < op_cnt {
+                        let f_op = unsafe { mir_op_at(ops, oi) };
+                        bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view(*f_op) });
+                        oi = oi + 1;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            let arg_cnt = unsafe { (*bb).terminator.arg_count };
+            let args = unsafe { (*bb).terminator.args };
+            let mut ai: usize = 0;
+            while ai < arg_cnt {
+                let a_op = unsafe { mir_op_at(args, ai) };
+                bind_const_agg_operand(mut_view(*body), thir, unsafe { mut_view(*a_op) });
+                ai = ai + 1;
+            }
+        }
+        b = b + 1;
+    }
+}
+
+// =================================================================================================
+// Value lifting barrier (SPEC-60 AXS-CTM-011): `lift_comptime_value(v, T)`
+// =================================================================================================
+
+// A pointer-sized address that a lifted `view<T>` / `Str` carries is promotable only when it designates an immortal block:
+// a host address (string literal, constant aggregate: heap blocks and frame locals are reachable only through their
+// synthetic address) or a synthetic address of a block registered at call depth 0 (constants). Heap blocks (depth -1),
+// frame locals of a finished call, and addresses that no longer map to a block are comptime-owned and cannot escape.
+fn lift_addr_promotable(ctx: view<InterpCtx>, addr: u64) -> bool {
+    if addr == 0u64 {
+        return true;
+    }
+    if addr < INTERP_SYNTH_BASE_RUNTIME {
+        return true;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = ctx.alloc_count;
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2);
+        let a = unsafe { interp_alloc_at(ctx.allocs, mid) };
+        let base = unsafe { (*a).base_addr };
+        let asz = unsafe { (*a).size };
+        if addr < base {
+            hi = mid;
+        } else if addr > base + asz {
+            lo = mid + 1;
+        } else {
+            return (unsafe { (*a).call_depth }) == 0 && (unsafe { (*a).is_live });
+        }
+    }
+    false
+}
+
+fn lift_read_u64(base: *const u8) -> u64 {
+    unsafe { *(base as *const u64) }
+}
+
+// Returns 0 when the value of type `ty` stored at `base` can be lifted to a runtime constant, otherwise the id of the
+// offending (sub)type.
+fn lift_check_at(ctx: view<InterpCtx>, base: *const u8, ty: TypeId, depth: u32) -> u32 {
+    if ty.v == 0u32 || (ctx.thir as usize) == 0 {
+        return 0u32;
+    }
+    if depth > 64u32 {
+        return ty.v;
+    }
+    let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: ty.v }) };
+    if (t as usize) == 0 {
+        return 0u32;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_ERROR || k == TY_UNIT || k == TY_NEVER || k == TY_BOOL || k == TY_CHAR || k == TY_FN || k == TY_VECTOR ||
+       k == TY_MASK || k == TY_INT_VAR || k == TY_FLOAT_VAR || k == TY_F16 || k == TY_F32 || k == TY_F64 ||
+       (k >= TY_I8 && k <= TY_USIZE) {
+        return 0u32;
+    }
+    if k == TY_MUT_VIEW {
+        return ty.v;
+    }
+    if k == TY_PTR {
+        if lift_read_u64(base) != 0u64 {
+            return ty.v;
+        }
+        return 0u32;
+    }
+    if k == TY_VIEW || k == TY_STR {
+        if !lift_addr_promotable(ctx, lift_read_u64(base)) {
+            return ty.v;
+        }
+        return 0u32;
+    }
+    if (ctx.hir as usize) != 0 && (ctx.interner as usize) != 0 && (k == TY_STRUCT || k == TY_ENUM || k == TY_TUPLE || k == TY_ARRAY) {
+        let owns = unsafe {
+            mir_type_needs_drop_in(TypeId { v: ty.v }, view(*ctx.thir), view(*ctx.hir), ctx.db, view(*ctx.interner))
+        };
+        if owns {
+            // An owner with drop glue (`Box`, `Vec`, `String`, `HashMap`, a user `impl Drop` type) is a comptime resource.
+            return ty.v;
+        }
+    }
+    if k == TY_ARRAY {
+        let el = TypeId { v: unsafe { (*t).elem.v } };
+        let esz = (unsafe { type_size(TypeId { v: el.v }, view((*ctx.thir).interner)) }) as usize;
+        let n = (unsafe { (*t).array_len }) as usize;
+        let mut i: usize = 0;
+        while i < n && esz > 0 {
+            let r = lift_check_at(ctx, unsafe { base + i * esz }, TypeId { v: el.v }, depth + 1u32);
+            if r != 0u32 {
+                return r;
+            }
+            i = i + 1;
+        }
+        return 0u32;
+    }
+    if k == TY_STRUCT || k == TY_TUPLE {
+        let fcnt = unsafe { (*t).field_count };
+        let flds = unsafe { (*t).fields };
+        let mut i: usize = 0;
+        while i < fcnt {
+            let fty = TypeId { v: unsafe { (*typeid_at(flds, i)).v } };
+            let off = (unsafe { type_field_offset(TypeId { v: ty.v }, i, view((*ctx.thir).interner)) }) as usize;
+            let r = lift_check_at(ctx, unsafe { base + off }, TypeId { v: fty.v }, depth + 1u32);
+            if r != 0u32 {
+                return r;
+            }
+            i = i + 1;
+        }
+        return 0u32;
+    }
+    if k == TY_ENUM {
+        let vcnt = unsafe { (*t).variant_count };
+        let vfcnts = unsafe { (*t).variant_field_counts };
+        if (vfcnts as usize) == 0 {
+            return 0u32;
+        }
+        let tag = (unsafe { *(base as *const u32) }) as usize;
+        if tag >= vcnt {
+            return 0u32;
+        }
+        let fc = unsafe { *usize_at(vfcnts, tag) };
+        let vfields = unsafe { *typeid_ptr_at((*t).variant_fields, tag) };
+        let mut i: usize = 0;
+        while i < fc {
+            let fty = TypeId { v: unsafe { (*typeid_at(vfields, i)).v } };
+            let off = (unsafe { type_enum_field_offset(TypeId { v: ty.v }, tag as u32, i, view((*ctx.thir).interner)) }) as usize;
+            let r = lift_check_at(ctx, unsafe { base + off }, TypeId { v: fty.v }, depth + 1u32);
+            if r != 0u32 {
+                return r;
+            }
+            i = i + 1;
+        }
+        return 0u32;
+    }
+    // Closures, coroutines, slices and every other kind carry captured or borrowed state: not liftable.
+    ty.v
+}
+
+// Deep-validates the value of type `ty` stored at `base` (the evaluator's return buffer). Returns 0 when it is liftable,
+// otherwise the offending type id; the caller reports AX_CTM_RESOURCE_ESCAPE.
+pub fn interp_comptime_lift_check(ctx: view<InterpCtx>, base: *const u8, ty: TypeId) -> u32 {
+    lift_check_at(ctx, base, ty, 0u32)
 }

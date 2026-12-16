@@ -13568,6 +13568,35 @@ fn mb_redirect_generic_fn_const(
     } else {
         b.mono
     };
+    if (mono_ptr as usize) == 0 && (thir_ptr as usize) != 0 {
+        // T552 (SPEC-60 AXS-CTM-010): a body built without a mono engine (comptime evaluation) keeps the explicit generic
+        // arguments of the call on the function constant (`str_bytes` / `str_len` of a MIR_CONST_FN hold the argument
+        // list), so the evaluator instantiates exactly the callee the source names (`sz<u8>()` has no argument or
+        // result type that could reveal `u8`).
+        let c_subst = unsafe { ptr_substmap_get(view((*thir_ptr).expr_substs), callee_expr as usize) };
+        if (c_subst as usize) != 0 && (unsafe { (*c_subst).count }) > 0 {
+            let c_item = mb_find_item_by_sym_thir(thir_ptr as *const Thir, hir_ptr, (SymbolId { v: sym.v }));
+            if (c_item as usize) != 0 && !mb_is_intrinsic_fn(str_in_ptr, b.db, c_item) &&
+               !mb_has_intrinsic_attr(str_in_ptr, b.db, c_item) {
+                let c_cnt = unsafe { (*c_subst).count };
+                let c_args = unsafe {
+                    arena_alloc_raw(mut_view(*b.arena), mir_mul_usize(c_cnt, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId
+                };
+                let mut ci: usize = 0;
+                while ci < c_cnt {
+                    let raw_cv = unsafe { (*typeid_at((*c_subst).args, ci)).v };
+                    let res_cv = mb_resolve_ty(mut_view(*b), TypeId { v: raw_cv });
+                    unsafe { (*typeid_at(c_args, ci)).v = res_cv.v; }
+                    ci = ci + 1;
+                }
+                let c_slice = GenericArgsSlice { args: c_args, count: c_cnt };
+                if unsafe { mono_has_concrete_args(view(c_slice), view((*thir_ptr).interner)) } {
+                    callee_op.constant.str_bytes = c_args as *const u8;
+                    callee_op.constant.str_len = c_cnt;
+                }
+            }
+        }
+    }
     if (mono_ptr as usize) != 0 {
         let subst_ptr = unsafe {
             ptr_substmap_get(view((*thir_ptr).expr_substs), callee_expr as usize)
@@ -19852,6 +19881,325 @@ fn mb_scan_or_rewrite_calls(
         }
         bi = bi + 1;
     }
+}
+
+// T552 (SPEC-60 AXS-CTM-010): the target of one call terminator evaluated by the comptime interpreter. `status` 0: nothing to
+// change (use the callee as found); 1: `callee` is the impl member selected for the receiver type and `args` (count 0 when
+// the callee is not generic) are the generic arguments of the instance to run; 2: the call cannot be resolved to one
+// concrete instance (receiver type or generic arguments unknown) - the evaluation must stop with a diagnostic, never guess.
+pub struct MirCallTarget {
+    pub callee: *mut HirItem,
+    pub args: GenericArgsSlice,
+    pub status: u8,
+}
+
+fn mb_ct_operand_ty(body: *mut MirBody, thir: *mut Thir, op: *mut MirOperand) -> u32 {
+    if (unsafe { (*op).kind }) == MIR_OP_CONST {
+        return unsafe { (*op).constant.ty.v };
+    }
+    if (unsafe { (*op).place.local.v as usize }) >= (unsafe { (*body).local_count }) {
+        return 0u32;
+    }
+    let mut v = unsafe { mir_drop_place_type(view(*body), view(*thir), view((*op).place)).v };
+    if (unsafe { (*op).place.proj_count }) == 0 && v != 0u32 && mb_receiver_is_generic(thir, (TypeId { v: v })) {
+        let src_v = mb_ref_source_ty(body, thir, unsafe { (*op).place.local.v });
+        if src_v != 0u32 {
+            v = src_v;
+        }
+    }
+    v
+}
+
+// The impl member of the trait member `tm` for the receiver type `recv_v` (same selection as the monomorphiser: an impl of the
+// owning trait first, then any impl); null when no impl of the receiver type has a member with that name.
+fn mb_ct_impl_member(
+    thir: *mut Thir,
+    hir: *const HirFile,
+    str_in: *mut StrInterner,
+    db: *const SourceDatabase,
+    tm: *mut HirItem,
+    owner_trait: *mut HirItem,
+    recv_v: u32,
+    atys: *mut TypeId,
+    acnt: usize,
+    dest_v: u32
+) -> *mut HirItem {
+    let tm_orig_name = mb_orig_fn_name_v(thir as *const Thir, tm as *const HirItem);
+    let max_passes: u32 = if (owner_trait as usize) != 0 { 2u32 } else { 1u32 };
+    let mut fallback_im: *mut HirItem = 0 as *mut HirItem;
+    let mut pass: u32 = 0u32;
+    while pass < max_passes {
+        let mut iit: *mut HirItem = unsafe { (*hir).items };
+        while (iit as usize) != 0 {
+            let tp: *mut HirType = unsafe { (*iit).trait_path };
+            if (unsafe { (*iit).kind }) == HIR_ITEM_IMPL && (tp as usize) != 0 {
+                let mut trait_ok = true;
+                if pass == 0u32 && (owner_trait as usize) != 0 {
+                    let itr = unsafe { find_trait_by_type_path(view(*hir), tp, view(*str_in), view(*db)) };
+                    trait_ok = (itr as usize) == (owner_trait as usize);
+                }
+                let recv_ty = TypeId { v: recv_v };
+                if trait_ok && mb_impl_matches_receiver_exact(thir as *const Thir, str_in as *const StrInterner, iit as *const HirItem, recv_ty) {
+                    let mut im: *mut HirItem = unsafe { (*iit).members };
+                    while (im as usize) != 0 {
+                        if (unsafe { (*im).kind }) == HIR_ITEM_FN && mb_orig_fn_name_v(thir as *const Thir, im as *const HirItem) == tm_orig_name {
+                            if mb_impl_member_sig_ok(thir as *const Thir, im as *const HirItem, atys, acnt, 0, (TypeId { v: dest_v })) {
+                                return im;
+                            }
+                            if (fallback_im as usize) == 0 {
+                                fallback_im = im;
+                            }
+                        }
+                        im = unsafe { (*im).next };
+                    }
+                }
+            }
+            iit = unsafe { (*iit).next };
+        }
+        if (fallback_im as usize) != 0 {
+            return fallback_im;
+        }
+        pass = pass + 1u32;
+    }
+    0 as *mut HirItem
+}
+
+// The generic arguments of `callee` (impl parameters first, then its own) deduced from the instantiated function type
+// `spec_v` of the call, the argument types, the destination type and - for a method of a generic impl - the receiver type.
+// Returns the argument slice (arena memory); `count` is 0 when `callee` is not generic.
+fn mb_ct_deduce_args(
+    body: *mut MirBody,
+    term: *mut MirTerminator,
+    thir: *mut Thir,
+    hir: *const HirFile,
+    str_in: *mut StrInterner,
+    callee: *mut HirItem,
+    spec_v: u32,
+    explicit: GenericArgsSlice,
+    arena: *mut Arena,
+    out: mut_view<GenericArgsSlice>
+) {
+    out.args = 0 as *mut TypeId;
+    out.count = 0;
+    let gcount = mb_count_generic_params_in_hir(thir as *const Thir, hir, str_in as *const StrInterner, callee as *const HirItem);
+    if gcount == 0 {
+        return;
+    }
+    let pty = unsafe { thir_get_item_type(view(*thir), callee as *const HirItem) };
+    if (pty as usize) == 0 {
+        out.count = gcount;
+        return;
+    }
+    let gen_ty = TypeId { v: unsafe { (*pty).v } };
+    let dbytes = mir_mul_usize(gcount, size_of<TypeId>());
+    let d_args = unsafe { arena_alloc_raw(mut_view(*arena), dbytes, align_of<TypeId>()) as *mut TypeId };
+    let mut zi: usize = 0;
+    while zi < gcount {
+        unsafe { (*typeid_at(d_args, zi)).v = 0u32; }
+        zi = zi + 1;
+    }
+    if spec_v != 0u32 {
+        unsafe { deduce_args(TypeId { v: gen_ty.v }, TypeId { v: spec_v }, view((*thir).interner), d_args, gcount); }
+    }
+    let gt = unsafe { type_get(view((*thir).interner), TypeId { v: gen_ty.v }) };
+    if (gt as usize) != 0 && (unsafe { (*gt).kind }) == TY_FN {
+        let acnt = unsafe { (*term).arg_count };
+        let pcnt = unsafe { (*gt).param_count };
+        let mut arg0_ty_v: u32 = 0u32;
+        let mut a: usize = 0;
+        while a < acnt && a < pcnt {
+            let arg_op = unsafe { mir_op_at((*term).args, a) };
+            let arg_v = mb_ct_operand_ty(body, thir, arg_op);
+            if a == 0 {
+                arg0_ty_v = arg_v;
+            }
+            if arg_v != 0u32 {
+                let gp_ty = TypeId { v: unsafe { (*typeid_at((*gt).param_types, a)).v } };
+                unsafe { deduce_args(gp_ty, TypeId { v: arg_v }, view((*thir).interner), d_args, gcount); }
+            }
+            a = a + 1;
+        }
+        if arg0_ty_v != 0u32 {
+            let enc_impl = mb_find_enclosing_generic_impl(thir as *const Thir, hir, str_in as *const StrInterner, callee as *const HirItem);
+            if (enc_impl as usize) != 0 {
+                let ipty = unsafe { thir_get_item_type(view(*thir), enc_impl as *const HirItem) };
+                if (ipty as usize) != 0 && (unsafe { (*ipty).v }) != 0u32 {
+                    let iself_v = unsafe { (*ipty).v };
+                    unsafe { deduce_args(TypeId { v: iself_v }, TypeId { v: arg0_ty_v }, view((*thir).interner), d_args, gcount); }
+                    let peeled0 = mb_peel_receiver_ty(thir as *const Thir, TypeId { v: arg0_ty_v });
+                    if peeled0.v != 0u32 && peeled0.v != arg0_ty_v {
+                        unsafe { deduce_args(TypeId { v: iself_v }, peeled0, view((*thir).interner), d_args, gcount); }
+                    }
+                }
+            }
+        }
+        if (unsafe { (*term).has_destination }) && (unsafe { (*term).destination.local.v as usize }) < (unsafe { (*body).local_count }) {
+            let ret_ty = unsafe { mir_drop_place_type(view(*body), view(*thir), view((*term).destination)) };
+            if ret_ty.v != 0u32 {
+                let gr_ty = TypeId { v: unsafe { (*gt).ret_type.v } };
+                unsafe { deduce_args(gr_ty, ret_ty, view((*thir).interner), d_args, gcount); }
+            }
+        }
+    }
+    // The explicit arguments written in the source (`f<u8>()`) are authoritative.
+    if explicit.count == gcount && (explicit.args as usize) != 0 {
+        let mut ei: usize = 0;
+        while ei < gcount {
+            let ev = unsafe { (*typeid_at(explicit.args, ei)).v };
+            if ev != 0u32 {
+                unsafe { (*typeid_at(d_args, ei)).v = ev; }
+            }
+            ei = ei + 1;
+        }
+    }
+    out.args = d_args;
+    out.count = gcount;
+}
+
+// T552 (SPEC-60 AXS-CTM-010): resolves the call terminator `term` of `body` (comptime evaluation, no mono engine) to the item
+// and generic arguments of the instance that must run: a trait member is replaced by the impl member of the receiver's type and
+// a generic callee gets its arguments deduced from the types at the call. The terminator itself is not changed.
+pub fn mir_comptime_resolve_call(
+    body: *mut MirBody,
+    term: *mut MirTerminator,
+    callee_in: *mut HirItem,
+    thir: *mut Thir,
+    hir: *const HirFile,
+    str_in: *mut StrInterner,
+    db: *const SourceDatabase,
+    arena: *mut Arena,
+    out: mut_view<MirCallTarget>
+) {
+    out.callee = callee_in;
+    out.args = GenericArgsSlice { args: 0 as *mut TypeId, count: 0 };
+    out.status = 0u8;
+    if (body as usize) == 0 || (term as usize) == 0 || (callee_in as usize) == 0 || (thir as usize) == 0 ||
+       (hir as usize) == 0 || (str_in as usize) == 0 || (arena as usize) == 0 {
+        return;
+    }
+    if (unsafe { (*term).func.kind }) != MIR_OP_CONST || (unsafe { (*term).func.constant.kind }) != MIR_CONST_FN {
+        return;
+    }
+    if (unsafe { (*callee_in).kind }) != HIR_ITEM_FN {
+        return;
+    }
+    let mut callee: *mut HirItem = callee_in;
+    let mut callee_changed = false;
+    let owner_trait = mb_owner_trait_of_member(thir as *const Thir, hir, str_in as *const StrInterner, callee);
+    if (owner_trait as usize) != 0 {
+        let acnt = unsafe { (*term).arg_count };
+        let lcnt = unsafe { (*body).local_count };
+        let mut recv_v: u32 = 0u32;
+        if mb_item_has_self(str_in as *const StrInterner, callee as *const HirItem) && acnt > 0 {
+            recv_v = mb_ct_operand_ty(body, thir, unsafe { mir_op_at((*term).args, 0) });
+        }
+        let mut atys: *mut TypeId = 0 as *mut TypeId;
+        if acnt > 0 {
+            atys = unsafe { arena_alloc_raw(mut_view(*arena), mir_mul_usize(acnt, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId };
+            let mut ai: usize = 0;
+            while ai < acnt {
+                let ao = unsafe { mir_op_at((*term).args, ai) };
+                let mut av: u32 = 0u32;
+                if (unsafe { (*ao).kind }) == MIR_OP_CONST {
+                    av = unsafe { (*ao).constant.ty.v };
+                } else if (unsafe { (*ao).place.local.v as usize }) < lcnt {
+                    av = unsafe { mir_drop_place_type(view(*body), view(*thir), view((*ao).place)).v };
+                }
+                unsafe { (*typeid_at(atys, ai)).v = av; }
+                ai = ai + 1;
+            }
+        }
+        let mut dest_v: u32 = 0u32;
+        if (unsafe { (*term).has_destination }) && (unsafe { (*term).destination.local.v as usize }) < lcnt {
+            dest_v = unsafe { mir_drop_place_type(view(*body), view(*thir), view((*term).destination)).v };
+        }
+        let has_body = (unsafe { (*callee).body as usize }) != 0;
+        if recv_v == 0u32 || unsafe { type_contains_param(view((*thir).interner), (TypeId { v: recv_v })) } {
+            // No concrete receiver type: a default method keeps running as before, a bodyless member cannot be chosen.
+            if !has_body {
+                out.status = 2u8;
+            }
+            return;
+        }
+        let im = mb_ct_impl_member(thir, hir, str_in, db, callee, owner_trait, recv_v, atys, acnt, dest_v);
+        if (im as usize) != 0 {
+            callee = im;
+            callee_changed = true;
+        } else if !has_body {
+            out.status = 2u8;
+            return;
+        }
+    }
+    out.callee = callee;
+    if mb_is_intrinsic_fn(str_in as *const StrInterner, db, callee as *const HirItem) ||
+       mb_has_intrinsic_attr(str_in as *const StrInterner, db, callee as *const HirItem) ||
+       mb_is_atomic_fn_item(thir as *const Thir, hir, str_in as *const StrInterner, callee as *const HirItem) {
+        out.status = if callee_changed { 1u8 } else { 0u8 };
+        return;
+    }
+    let spec_v: u32 = if callee_changed { 0u32 } else { unsafe { (*term).func.constant.ty.v } };
+    let mut gargs = GenericArgsSlice { args: 0 as *mut TypeId, count: 0 };
+    let mut explicit = GenericArgsSlice { args: 0 as *mut TypeId, count: 0 };
+    if !callee_changed && (unsafe { (*term).func.constant.str_len }) > 0 && (unsafe { (*term).func.constant.str_bytes as usize }) != 0 {
+        explicit = GenericArgsSlice {
+            args: unsafe { (*term).func.constant.str_bytes as *mut TypeId },
+            count: unsafe { (*term).func.constant.str_len },
+        };
+    }
+    mb_ct_deduce_args(body, term, thir, hir, str_in, callee, spec_v, explicit, arena, mut_view(gargs));
+    if gargs.count > 0 {
+        if !unsafe { mono_has_concrete_args(view(gargs), view((*thir).interner)) } {
+            out.status = 2u8;
+            return;
+        }
+        out.args = gargs;
+        out.status = 1u8;
+        return;
+    }
+    out.status = if callee_changed { 1u8 } else { 0u8 };
+}
+
+// T552: the generic arguments of the `Drop` impl member `drop_fn` for the concrete type `ty` (deduced from the impl's self
+// type). Returns false when they cannot be fully determined; `out.count` is 0 for a non-generic impl.
+pub fn mir_comptime_impl_args(
+    drop_fn: *mut HirItem,
+    ty: TypeId,
+    thir: *mut Thir,
+    hir: *const HirFile,
+    str_in: *mut StrInterner,
+    arena: *mut Arena,
+    out: mut_view<GenericArgsSlice>
+) -> bool {
+    out.args = 0 as *mut TypeId;
+    out.count = 0;
+    if (drop_fn as usize) == 0 || (thir as usize) == 0 || (hir as usize) == 0 || (str_in as usize) == 0 || (arena as usize) == 0 {
+        return true;
+    }
+    let gcount = mb_count_generic_params_in_hir(thir as *const Thir, hir, str_in as *const StrInterner, drop_fn as *const HirItem);
+    if gcount == 0 {
+        return true;
+    }
+    let dbytes = mir_mul_usize(gcount, size_of<TypeId>());
+    let d_args = unsafe { arena_alloc_raw(mut_view(*arena), dbytes, align_of<TypeId>()) as *mut TypeId };
+    let mut zi: usize = 0;
+    while zi < gcount {
+        unsafe { (*typeid_at(d_args, zi)).v = 0u32; }
+        zi = zi + 1;
+    }
+    let enc_impl = mb_find_enclosing_generic_impl(thir as *const Thir, hir, str_in as *const StrInterner, drop_fn as *const HirItem);
+    if (enc_impl as usize) != 0 {
+        let ipty = unsafe { thir_get_item_type(view(*thir), enc_impl as *const HirItem) };
+        if (ipty as usize) != 0 && (unsafe { (*ipty).v }) != 0u32 {
+            unsafe { deduce_args(TypeId { v: (*ipty).v }, TypeId { v: ty.v }, view((*thir).interner), d_args, gcount); }
+        }
+    }
+    let gs = GenericArgsSlice { args: d_args, count: gcount };
+    if !unsafe { mono_has_concrete_args(view(gs), view((*thir).interner)) } {
+        return false;
+    }
+    out.args = d_args;
+    out.count = gcount;
+    true
 }
 
 // T485: count table of mb_dedup_mono_names: key `orig | 1` = instances with a MIR body whose orig
