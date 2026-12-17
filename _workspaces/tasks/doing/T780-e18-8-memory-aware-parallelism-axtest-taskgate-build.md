@@ -8,12 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 30
-status: todo
-attempts: 0
-paths: [tools/axtest.py, tools/axtest_cache.py, tools/taskgate.py, tools/bootstrap.py, tools/build_axiomc.py, tools/tests/memsched]
+status: doing
+attempts: 1
+paths: [tools/axtest.py, tools/axtest_cache.py, tools/taskgate.py, tools/bootstrap.py, tools/build_axiomc.py, tools/tests/memsched, tools/tests/axtest]
 locks: []
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012, REQ-LNK-1060]
+started: 2026-12-17 23:54:21
 ---
 # T780 — E18.8 — Memory-aware parallelism in axtest, taskgate and the self-build tools
 
@@ -55,3 +56,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-17 23:54:21 started (attempt 1) 

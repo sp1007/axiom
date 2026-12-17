@@ -8,13 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T524]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [compiler/interp/interp.ax, compiler/interp/frame.ax, tests/run/catch_unwind_box, tests/run/catch_unwind_host_intrinsic, tests/conformance/p13/e13_5_panic_unwinding/unwind_box_local_catch_run.ax]
 locks: [compiler/interp/value.ax, compiler/mir/drop.ax]
 spec: [spec/SPEC-54-panic-unwinding.md, spec/SPEC-12-drop.md, spec/decisions/ADR-0063-async-task-panic-payload-accessor.md, _workspaces/reports/T536-report.md, _workspaces/reports/T524-report.md, _workspaces/reports/T524-qa.md]
 covers: []
 started: 2026-12-17 15:07:18
+finished: 2026-12-18 01:13:05
 ---
 # T577 — Interpreter: `Box` local in a `catch_unwind` callee
 
@@ -118,3 +119,4 @@ lookup happens; state the real root cause in the report.
 - 2026-12-17 created by architect (follow-up of T524, accepted as ff07b51d)
 - 2026-12-17 architect (unblock of T536, ADR-0063): scope widened to the root cause — catch_unwind with any @lang(host_intrinsic) fn present (T536 repro) + tests/run/catch_unwind_host_intrinsic + unblock proof with the parked T536 WIP; priority 24 -> 12, model opus; T536 depends on this task
 - 2026-12-17 15:07:18 started (attempt 1) 
+- 2026-12-18 01:13:05 accepted by QA -> done

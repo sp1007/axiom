@@ -10,7 +10,7 @@ depends: [T554]
 priority: 175
 status: todo
 attempts: 0
-paths: [compiler/backend/session.ax, compiler/driver/pipeline.ax, compiler/interp_opt/session.ax, tests/run/comptime_native_views, tests/ui/comptime_native_views]
+paths: [compiler/backend/session.ax, compiler/driver/pipeline.ax, compiler/interp_opt/session.ax, tests/run/comptime_native_views, tests/ui/comptime_native_views, tests/run/comptime_native/view_field_in_const_aggregate.ax]
 locks: []
 spec: [spec/SPEC-60-comptime-2-0.md, tasks/0509, tasks/0514]
 covers: [REQ-CORE-2193, REQ-CORE-2305, REQ-CORE-2310, REQ-CORE-2339, REQ-CORE-2340]

@@ -8159,6 +8159,66 @@ fn interp_sv_is_str(sv: view<StrView>, s: str) -> bool {
     true
 }
 
+// T577: offsets of `Ok(v)` / `Err(e)` and the size of `v` in the concrete `Result<T, PanicError>` of a `catch_unwind`
+// call (shared by the direct oracle path and the cooperative scheduler).
+fn interp_catch_result_layout(
+    ctx: view<InterpCtx>,
+    dest_ty: TypeId,
+    ok_off: mut_view<usize>,
+    err_off: mut_view<usize>,
+    ok_sz: mut_view<usize>
+) {
+    if dest_ty.v != 0u32 && (ctx.thir as usize) != 0 {
+        let dt = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: dest_ty.v }) };
+        if (dt as usize) != 0 && (unsafe { (*dt).kind }) == TY_ENUM {
+            *ok_off = unsafe { type_enum_field_offset(TypeId { v: dest_ty.v }, 0u32, 0, view((*ctx.thir).interner)) } as usize;
+            *err_off = unsafe { type_enum_field_offset(TypeId { v: dest_ty.v }, 1u32, 0, view((*ctx.thir).interner)) } as usize;
+            let vcounts = unsafe { (*dt).variant_field_counts };
+            let vfields = unsafe { (*dt).variant_fields };
+            if (vcounts as usize) != 0 && (vfields as usize) != 0 && (unsafe { *usize_at(vcounts, 0) }) > 0 {
+                let vf0 = unsafe { *typeid_ptr_at(vfields, 0) };
+                let ok_ty = TypeId { v: unsafe { (*typeid_at(vf0, 0)).v } };
+                *ok_sz = unsafe { type_size(ok_ty, view((*ctx.thir).interner)) } as usize;
+            }
+        }
+    }
+}
+
+// T577: writes `Result.Err(PanicError { message, file, line, col })` (discriminant 1 at offset 0, the error at `err_off`)
+// carrying a copy of the panic message `mptr[0..mlen]`.
+fn interp_catch_write_err(
+    ctx: mut_view<InterpCtx>,
+    dest_ptr: *mut u8,
+    dest_sz: usize,
+    err_off: usize,
+    mptr: *const u8,
+    mlen: usize
+) {
+    let mut msg_synth: u64 = 0u64;
+    if mlen > 0 && (mptr as usize) != 0 {
+        let msg_copy = arena_alloc_raw(mut_view(ctx.arena), mlen + 1, 1);
+        unsafe {
+            interp_copy_bytes(msg_copy, mptr, mlen);
+            *(msg_copy + mlen) = 0u8;
+        }
+        let reg_a = interp_register_alloc(mut_view(*ctx), msg_copy, (mlen + 1) as u64, 1u32, 0);
+        if (reg_a as usize) != 0 {
+            msg_synth = unsafe { (*reg_a).base_addr };
+        }
+    }
+    if (dest_ptr as usize) != 0 && dest_sz >= 4 {
+        unsafe {
+            *(dest_ptr as *mut u32) = 1u32;
+            if err_off + 40 <= dest_sz {
+                let ep = dest_ptr + err_off;
+                interp_zero_bytes(ep, 40);
+                *(ep as *mut u64) = msg_synth;
+                *((ep + 8) as *mut u64) = mlen as u64;
+            }
+        }
+    }
+}
+
 fn interp_try_eval_panic_intrinsic(
     ctx: mut_view<InterpCtx>,
     callee: *mut HirItem,
@@ -8210,20 +8270,7 @@ fn interp_try_eval_panic_intrinsic(
     let mut ok_off: usize = 8;
     let mut err_off: usize = 8;
     let mut ok_sz: usize = 8;
-    if dest_ty.v != 0u32 && (ctx.thir as usize) != 0 {
-        let dt = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: dest_ty.v }) };
-        if (dt as usize) != 0 && (unsafe { (*dt).kind }) == TY_ENUM {
-            ok_off = unsafe { type_enum_field_offset(TypeId { v: dest_ty.v }, 0u32, 0, view((*ctx.thir).interner)) } as usize;
-            err_off = unsafe { type_enum_field_offset(TypeId { v: dest_ty.v }, 1u32, 0, view((*ctx.thir).interner)) } as usize;
-            let vcounts = unsafe { (*dt).variant_field_counts };
-            let vfields = unsafe { (*dt).variant_fields };
-            if (vcounts as usize) != 0 && (vfields as usize) != 0 && (unsafe { *usize_at(vcounts, 0) }) > 0 {
-                let vf0 = unsafe { *typeid_ptr_at(vfields, 0) };
-                let ok_ty = TypeId { v: unsafe { (*typeid_at(vf0, 0)).v } };
-                ok_sz = unsafe { type_size(ok_ty, view((*ctx.thir).interner)) } as usize;
-            }
-        }
-    }
+    interp_catch_result_layout(view(*ctx), dest_ty, mut_view(ok_off), mut_view(err_off), mut_view(ok_sz));
 
     let prev_failed = ctx.failed;
     let prev_panicked = ctx.has_panicked;
@@ -8268,31 +8315,7 @@ fn interp_try_eval_panic_intrinsic(
         ctx.panic_msg_len = prev_panic_len;
     } else if ctx.has_panicked && !ctx.fatal_abort && is_unwind_mode {
         // Result.Err(PanicError { message, file, line, col }): discriminant 1 at offset 0, PanicError at err_off.
-        let mptr = ctx.panic_msg_ptr;
-        let mlen = ctx.panic_msg_len;
-        let mut msg_synth: u64 = 0u64;
-        if mlen > 0 && (mptr as usize) != 0 {
-            let msg_copy = arena_alloc_raw(mut_view(ctx.arena), mlen + 1, 1);
-            unsafe {
-                interp_copy_bytes(msg_copy, mptr, mlen);
-                *(msg_copy + mlen) = 0u8;
-            }
-            let reg_a = interp_register_alloc(mut_view(*ctx), msg_copy, (mlen + 1) as u64, 1u32, 0);
-            if (reg_a as usize) != 0 {
-                msg_synth = unsafe { (*reg_a).base_addr };
-            }
-        }
-        if (dest_ptr as usize) != 0 && dest_sz >= 4 {
-            unsafe {
-                *(dest_ptr as *mut u32) = 1u32;
-                if err_off + 40 <= dest_sz {
-                    let ep = dest_ptr + err_off;
-                    interp_zero_bytes(ep, 40);
-                    *(ep as *mut u64) = msg_synth;
-                    *((ep + 8) as *mut u64) = mlen as u64;
-                }
-            }
-        }
+        interp_catch_write_err(mut_view(*ctx), dest_ptr, dest_sz, err_off, ctx.panic_msg_ptr, ctx.panic_msg_len);
         ctx.failed = prev_failed;
         ctx.has_panicked = prev_panicked;
         ctx.unwinding = prev_unwinding;
@@ -8345,6 +8368,17 @@ struct SchedFrame {
     caller_dest_ptr: *mut u8,
     caller_dest_sz: usize,
     resume_bb: MirBbId,
+    // T577 (SPEC-54 AXS-PAN-004): this frame runs `f` of a `catch_unwind<T>(f)` call. On return the value is already in
+    // `catch_dest + catch_ok_off` (`caller_dest_ptr`) and `Ok` is tagged; a panic unwinding out of it writes `Err` at
+    // `catch_err_off`. `catch_prev_*` is the thread's unwind state when the boundary was entered (a `catch_unwind` inside
+    // a destructor that runs during unwinding), restored when the boundary is left.
+    catch_frame: bool,
+    catch_dest: *mut u8,
+    catch_dest_sz: usize,
+    catch_err_off: usize,
+    catch_prev_unw: bool,
+    catch_prev_msg_ptr: *const u8,
+    catch_prev_msg_len: usize,
 }
 
 struct SchedThread {
@@ -8378,6 +8412,15 @@ struct SchedThread {
     aio_events_out: u64,
     aio_max_events: usize,
     aio_epoch: u64,
+    // T577 (SPEC-54 AXS-PAN-010): a panic of this thread is unwinding (`--panic unwind`): its frames run their cleanup
+    // blocks step by step like ordinary code; `unw_msg_*` is the panic message, delivered to the `catch_unwind` boundary
+    // or re-raised when the last frame is gone. `unw_abort_frame`: the failure happened outside a terminator with an
+    // unwind edge (statement, builtin call), so the top frame is left without running its own cleanup (as in
+    // `exec_mir_body`).
+    unw_active: bool,
+    unw_abort_frame: bool,
+    unw_msg_ptr: *const u8,
+    unw_msg_len: usize,
 }
 
 struct InterpThreadSched {
@@ -8542,6 +8585,13 @@ fn sched_push_frame(
         (*sf).caller_dest_ptr = caller_dest_ptr;
         (*sf).caller_dest_sz = caller_dest_sz;
         (*sf).resume_bb = resume_bb;
+        (*sf).catch_frame = false;
+        (*sf).catch_dest = 0 as *mut u8;
+        (*sf).catch_dest_sz = 0;
+        (*sf).catch_err_off = 0;
+        (*sf).catch_prev_unw = false;
+        (*sf).catch_prev_msg_ptr = 0 as *const u8;
+        (*sf).catch_prev_msg_len = 0;
         (*thr).frame_len = flen + 1;
     }
     true
@@ -9300,7 +9350,382 @@ fn sched_exec_thread_intrinsic(
     }
 }
 
+// =================================================================================================
+// T577: unwinding and `catch_unwind` under the cooperative scheduler (SPEC-54 AXS-PAN-004 / AXS-PAN-010)
+// =================================================================================================
+// A program that declares a host thread intrinsic runs `main` under `sched_run_main`, which steps every thread one basic
+// block at a time instead of going through `exec_mir_body`. Before T577 this path had no `catch_unwind` (the intrinsic
+// fell through to "unresolved function call") and no unwinding (a panic dropped the frames without running their
+// cleanup blocks). The rules below are the ones of `exec_mir_body`: a failed terminator with a cleanup unwind edge
+// (`assert_unwind`, `call_unwind`) continues in that block; a failed statement or builtin call leaves the frame; a
+// `MIR_CLEANUP_RESUME` block leaves the frame and continues with the unwind edge of the caller's call; the frame of the
+// `catch_unwind` callee turns the panic into `Result.Err`; a panic that leaves the last frame is re-raised as before.
+
+fn sched_is_unwind_mode(ctx: view<InterpCtx>) -> bool {
+    !ctx.is_comptime && (ctx.thir as usize) != 0 && (unsafe { (*ctx.thir).interner.panic_strategy }) == TY_PANIC_UNWIND
+}
+
+// The cleanup block the failed terminator of `bb_v` unwinds to, or 0.
+fn sched_unwind_target(body: *mut MirBody, bb_v: u32) -> u32 {
+    if (body as usize) == 0 {
+        return 0u32;
+    }
+    let bb_count = unsafe { (*body).bb_count };
+    if (bb_v as usize) >= bb_count {
+        return 0u32;
+    }
+    let bb = unsafe { mir_bb_at((*body).bbs, bb_v as usize) };
+    let term = mir_bb_term_mut(bb);
+    let tk = unsafe { (*term).kind };
+    let mut u: u32 = 0u32;
+    if tk == MIR_TERM_ASSERT {
+        u = unsafe { (*term).assert_unwind.v };
+    } else if tk == MIR_TERM_CALL {
+        u = unsafe { (*term).call_unwind.v };
+    }
+    if u == 0u32 || (u as usize) >= bb_count {
+        return 0u32;
+    }
+    let ubb = unsafe { mir_bb_at((*body).bbs, u as usize) };
+    if !(unsafe { (*ubb).is_cleanup }) {
+        return 0u32;
+    }
+    u
+}
+
+// The call of `bb_v` is a builtin (`drop_in_place`): as in `exec_mir_body`, a panic out of it leaves the frame.
+fn sched_call_is_builtin(ctx: view<InterpCtx>, body: *mut MirBody, bb_v: u32) -> bool {
+    if (body as usize) == 0 || (ctx.thir as usize) == 0 {
+        return false;
+    }
+    let bb_count = unsafe { (*body).bb_count };
+    if (bb_v as usize) >= bb_count {
+        return false;
+    }
+    let bb = unsafe { mir_bb_at((*body).bbs, bb_v as usize) };
+    let term = mir_bb_term_mut(bb);
+    if (unsafe { (*term).kind }) != MIR_TERM_CALL || (unsafe { (*term).func.kind }) != MIR_OP_CONST {
+        return false;
+    }
+    let fty_id = TypeId { v: unsafe { (*term).func.constant.ty.v } };
+    if fty_id.v == 0u32 {
+        return false;
+    }
+    let ft = unsafe { type_get(view((*ctx.thir).interner), fty_id) };
+    if (ft as usize) == 0 {
+        return false;
+    }
+    (unsafe { (*ft).kind }) == TY_BUILTIN_DROP_IN_PLACE
+}
+
+// Leaves the top frame of a thread that is unwinding (no return value); the caller stays at its call block.
+fn sched_unwind_pop(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_idx: usize) {
+    let thr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    let flen = unsafe { (*thr).frame_len };
+    if flen == 0 {
+        return;
+    }
+    let top_idx = flen - 1;
+    let sf = unsafe { sched_frame_at((*thr).frames, top_idx) };
+    ctx.call_depth = unsafe { (*sf).encoded_depth };
+    unsafe {
+        frame_cleanup(mut_view(*ctx), mut_view((*sf).frame), 0, 0 as *mut u8, 0);
+        (*thr).frame_len = top_idx;
+    }
+}
+
+// Continues the caller of a frame that was left at `resume_bb` (the frame is already popped).
+fn sched_resume_caller(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_idx: usize, resume_bb: MirBbId) {
+    let thr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    let flen = unsafe { (*thr).frame_len };
+    if flen == 0 {
+        sched_notify_thread_finished(mut_view(*ctx), sched, t_idx);
+        return;
+    }
+    let caller_sf = unsafe { sched_frame_at((*thr).frames, flen - 1) };
+    unsafe {
+        (*caller_sf).current_bb = resume_bb;
+        (*caller_sf).stmt_idx = 0;
+    }
+}
+
+// The panic left the last frame of the thread without meeting a `catch_unwind`: report it as before T577.
+fn sched_unwind_reraise(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_idx: usize) {
+    let thr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    let mptr = unsafe { (*thr).unw_msg_ptr };
+    let mlen = unsafe { (*thr).unw_msg_len };
+    unsafe {
+        (*thr).unw_active = false;
+        (*thr).unw_msg_ptr = 0 as *const u8;
+        (*thr).unw_msg_len = 0;
+    }
+    let sp = ctx.has_panicked;
+    let sptr = ctx.panic_msg_ptr;
+    let slen = ctx.panic_msg_len;
+    let sexit = ctx.exit_code;
+    ctx.failed = true;
+    ctx.has_panicked = true;
+    ctx.panic_msg_ptr = mptr;
+    ctx.panic_msg_len = mlen;
+    ctx.exit_code = 101;
+    ctx.unwinding = true;
+    ctx.unwinding_count = 1u32;
+    sched_thread_panic_death(mut_view(*ctx), sched, t_idx, sp, sptr, slen, sexit);
+}
+
+// Moves the unwinding thread `t_idx` to its next cleanup block, or out of frames until one has one; stops at the
+// `catch_unwind` boundary (`Result.Err`) or at an FFI panic adapter.
+fn sched_unwind_route(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_idx: usize, abort_top_in: bool) {
+    let mut abort_top = abort_top_in;
+    loop {
+        let thr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+        let flen = unsafe { (*thr).frame_len };
+        if flen == 0 {
+            sched_unwind_reraise(mut_view(*ctx), sched, t_idx);
+            return;
+        }
+        let sf = unsafe { sched_frame_at((*thr).frames, flen - 1) };
+        let body = unsafe { (*sf).body };
+        if !abort_top {
+            let target = sched_unwind_target(body, unsafe { (*sf).current_bb.v });
+            if target != 0u32 {
+                unsafe {
+                    (*sf).current_bb = MirBbId { v: target };
+                    (*sf).stmt_idx = 0;
+                }
+                return;
+            }
+        }
+        if unsafe { (*sf).catch_frame } {
+            // Result.Err(PanicError): the boundary is left, the thread is back in the unwind state it had on entry.
+            let mptr = unsafe { (*thr).unw_msg_ptr };
+            let mlen = unsafe { (*thr).unw_msg_len };
+            let dest = unsafe { (*sf).catch_dest };
+            let dsz = unsafe { (*sf).catch_dest_sz };
+            let err_off = unsafe { (*sf).catch_err_off };
+            let resume = MirBbId { v: unsafe { (*sf).resume_bb.v } };
+            unsafe {
+                (*thr).unw_active = (*sf).catch_prev_unw;
+                (*thr).unw_msg_ptr = (*sf).catch_prev_msg_ptr;
+                (*thr).unw_msg_len = (*sf).catch_prev_msg_len;
+            }
+            sched_unwind_pop(mut_view(*ctx), sched, t_idx);
+            interp_catch_write_err(mut_view(*ctx), dest, dsz, err_off, mptr, mlen);
+            sched_resume_caller(mut_view(*ctx), sched, t_idx, resume);
+            return;
+        }
+        if (body as usize) != 0 && (unsafe { (*body).has_ffi_panic_adapter }) {
+            // As `exec_mir_body`: the adapter returns its code instead of unwinding into foreign frames.
+            let code_v = unsafe { (*body).ffi_panic_adapter_code } as u64;
+            let out_ret = unsafe { (*sf).caller_dest_ptr };
+            let out_sz = unsafe { (*sf).caller_dest_sz };
+            let resume = MirBbId { v: unsafe { (*sf).resume_bb.v } };
+            unsafe {
+                (*thr).unw_active = false;
+                (*thr).unw_msg_ptr = 0 as *const u8;
+                (*thr).unw_msg_len = 0;
+            }
+            ctx.exit_code = 0;
+            sched_unwind_pop(mut_view(*ctx), sched, t_idx);
+            if (out_ret as usize) != 0 && out_sz > 0 {
+                let mut val_buf: u64 = code_v;
+                let csz = if out_sz > 8 { 8 } else { out_sz };
+                unsafe {
+                    interp_copy_bytes(out_ret, address_of(val_buf) as *const u8, csz);
+                }
+            }
+            sched_resume_caller(mut_view(*ctx), sched, t_idx, resume);
+            return;
+        }
+        sched_unwind_pop(mut_view(*ctx), sched, t_idx);
+        let thr2 = unsafe { sched_thread_at((*sched).threads, t_idx) };
+        let flen2 = unsafe { (*thr2).frame_len };
+        if flen2 == 0 {
+            abort_top = false;
+        } else {
+            let csf = unsafe { sched_frame_at((*thr2).frames, flen2 - 1) };
+            abort_top = sched_call_is_builtin(view(*ctx), unsafe { (*csf).body }, unsafe { (*csf).current_bb.v });
+        }
+    }
+}
+
+// A panic of thread `t_idx` under `--panic unwind`: the thread record takes the panic over and starts unwinding;
+// the shared interpreter state goes back to what it was before this step. False: not an unwinding panic.
+fn sched_begin_unwind(
+    ctx: mut_view<InterpCtx>,
+    sched: *mut InterpThreadSched,
+    t_idx: usize,
+    saved_panicked: bool,
+    saved_panic_ptr: *const u8,
+    saved_panic_len: usize,
+    saved_exit_code: i32
+) -> bool {
+    let thr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    let abort_top = unsafe { (*thr).unw_abort_frame };
+    unsafe {
+        (*thr).unw_abort_frame = false;
+    }
+    if !ctx.failed || !ctx.has_panicked || ctx.has_exited || ctx.fatal_abort || !ctx.unwinding {
+        return false;
+    }
+    if !sched_is_unwind_mode(view(*ctx)) || (unsafe { (*thr).frame_len }) == 0 {
+        return false;
+    }
+    unsafe {
+        (*thr).unw_active = true;
+        (*thr).unw_msg_ptr = ctx.panic_msg_ptr;
+        (*thr).unw_msg_len = ctx.panic_msg_len;
+    }
+    ctx.failed = false;
+    ctx.has_panicked = saved_panicked;
+    ctx.panic_msg_ptr = saved_panic_ptr;
+    ctx.panic_msg_len = saved_panic_len;
+    ctx.exit_code = saved_exit_code;
+    ctx.unwinding = false;
+    ctx.unwinding_count = 0u32;
+    sched_unwind_route(mut_view(*ctx), sched, t_idx, abort_top);
+    true
+}
+
 fn sched_handle_child_panic_if_any(
+    ctx: mut_view<InterpCtx>,
+    sched: *mut InterpThreadSched,
+    t_idx: usize,
+    saved_panicked: bool,
+    saved_panic_ptr: *const u8,
+    saved_panic_len: usize,
+    saved_exit_code: i32
+) {
+    if sched_begin_unwind(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code) {
+        return;
+    }
+    sched_thread_panic_death(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+}
+
+// The failure happened outside a terminator with an unwind edge: the top frame is left without its own cleanup.
+fn sched_handle_panic_leave_frame(
+    ctx: mut_view<InterpCtx>,
+    sched: *mut InterpThreadSched,
+    t_idx: usize,
+    saved_panicked: bool,
+    saved_panic_ptr: *const u8,
+    saved_panic_len: usize,
+    saved_exit_code: i32
+) {
+    let thr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    unsafe {
+        (*thr).unw_abort_frame = true;
+    }
+    sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+    let thr2 = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    unsafe {
+        (*thr2).unw_abort_frame = false;
+    }
+}
+
+// `catch_unwind<T>(f)` / `resume_unwind(e)` called by a scheduler thread. `catch_unwind` pushes the frame of `f` as the
+// boundary frame (it may block, yield or spawn like any other frame of the thread); `resume_unwind` raises the panic.
+fn sched_try_panic_intrinsic_call(
+    ctx: mut_view<InterpCtx>,
+    sched: *mut InterpThreadSched,
+    t_idx: usize,
+    term: *mut MirTerminator,
+    callee: *mut HirItem,
+    saved_panicked: bool,
+    saved_panic_ptr: *const u8,
+    saved_panic_len: usize,
+    saved_exit_code: i32
+) -> bool {
+    if (callee as usize) == 0 || (ctx.interner as usize) == 0 {
+        return false;
+    }
+    if !func_has_intrinsic_attr(view(*ctx), callee as *const HirItem) {
+        return false;
+    }
+    let name = unsafe { interner_get(view(*ctx.interner), StrId { v: (*callee).name.v }) };
+    let is_catch = interp_sv_is_str(view(name), "catch_unwind");
+    let is_resume = interp_sv_is_str(view(name), "resume_unwind");
+    if !is_catch && !is_resume {
+        return false;
+    }
+    let thr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    let flen = unsafe { (*thr).frame_len };
+    if flen == 0 {
+        return false;
+    }
+    let sf = unsafe { sched_frame_at((*thr).frames, flen - 1) };
+    let mut total_args: usize = 0;
+    let mut args_bytes: usize = 0;
+    let call_args = prepare_call_args_from_term(mut_view(*ctx), unsafe { view((*sf).frame) }, term, callee, mut_view(total_args), mut_view(args_bytes));
+    let mut dest_ty = TypeId { v: 0u32 };
+    let mut dest_len: u64 = 0u64;
+    let dest_ptr = get_place_ptr(mut_view(*ctx), unsafe { view((*sf).frame) }, unsafe { view((*term).destination) }, mut_view(dest_ty), mut_view(dest_len));
+    let dest_ty_v = dest_ty.v;
+    let dest_sz = unsafe { type_size(TypeId { v: dest_ty_v }, view((*ctx.thir).interner)) as usize };
+    let next_call_bb = MirBbId { v: unsafe { (*term).call_target.v } };
+    if ctx.failed {
+        unsafe {
+            heap_free(call_args as *mut u8, args_bytes, align_of<InterpValue>());
+        }
+        sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+        return true;
+    }
+    if is_resume {
+        let _ = interp_try_eval_panic_intrinsic(mut_view(*ctx), callee, call_args, total_args, TypeId { v: dest_ty_v }, dest_ptr, dest_sz);
+        unsafe {
+            heap_free(call_args as *mut u8, args_bytes, align_of<InterpValue>());
+        }
+        // As in `exec_mir_body`, the failed call continues at its `call_unwind` edge.
+        sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+        return true;
+    }
+    let f_sym: u64 = if total_args > 0 && (call_args as usize) != 0 { unsafe { (*interp_val_at(call_args, 0)).vals[0] } } else { 0u64 };
+    unsafe {
+        heap_free(call_args as *mut u8, args_bytes, align_of<InterpValue>());
+    }
+    let f_raw = find_func_by_symbol(view(*ctx), f_sym);
+    let f_item = resolve_callee_impl_fn(view(*ctx), f_raw);
+    let f_body = if (f_item as usize) != 0 { resolve_or_build_mir_body(mut_view(*ctx), f_item) } else { 0 as *mut MirBody };
+    if (f_body as usize) == 0 {
+        interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
+        sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+        return true;
+    }
+    let mut ok_off: usize = 8;
+    let mut err_off: usize = 8;
+    let mut ok_sz: usize = 8;
+    interp_catch_result_layout(view(*ctx), TypeId { v: dest_ty_v }, mut_view(ok_off), mut_view(err_off), mut_view(ok_sz));
+    let mut ok_dest: *mut u8 = 0 as *mut u8;
+    let mut ok_dsz: usize = 0;
+    if (dest_ptr as usize) != 0 && ok_sz > 0 && ok_off + ok_sz <= dest_sz {
+        ok_dest = unsafe { dest_ptr + ok_off };
+        ok_dsz = ok_sz;
+    }
+    let prev_unw = unsafe { (*thr).unw_active };
+    let prev_msg_ptr = unsafe { (*thr).unw_msg_ptr };
+    let prev_msg_len = unsafe { (*thr).unw_msg_len };
+    if !sched_push_frame(mut_view(*ctx), sched, t_idx, f_body, 0 as *const InterpValue, 0, ok_dest, ok_dsz, next_call_bb) {
+        sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+        return true;
+    }
+    let thr2 = unsafe { sched_thread_at((*sched).threads, t_idx) };
+    let top = unsafe { sched_frame_at((*thr2).frames, (*thr2).frame_len - 1) };
+    unsafe {
+        (*top).catch_frame = true;
+        (*top).catch_dest = dest_ptr;
+        (*top).catch_dest_sz = dest_sz;
+        (*top).catch_err_off = err_off;
+        (*top).catch_prev_unw = prev_unw;
+        (*top).catch_prev_msg_ptr = prev_msg_ptr;
+        (*top).catch_prev_msg_len = prev_msg_len;
+        (*thr2).unw_active = false;
+        (*thr2).unw_msg_ptr = 0 as *const u8;
+        (*thr2).unw_msg_len = 0;
+    }
+    true
+}
+
+fn sched_thread_panic_death(
     ctx: mut_view<InterpCtx>,
     sched: *mut InterpThreadSched,
     t_idx: usize,
@@ -9403,7 +9828,7 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
         (*sf).stmt_idx = s_idx;
     }
     if ctx.failed {
-        sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+        sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
         return;
     }
     if s_idx < stmt_count {
@@ -9467,6 +9892,20 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
                 }
             }
         }
+        if unsafe { (*sf).catch_frame } {
+            // T577: `f` of `catch_unwind` returned: `Result.Ok(v)` (v is copied to `caller_dest_ptr` by the pop).
+            let cdest = unsafe { (*sf).catch_dest };
+            if (cdest as usize) != 0 && (unsafe { (*sf).catch_dest_sz }) >= 4 {
+                unsafe {
+                    *(cdest as *mut u32) = 0u32;
+                }
+            }
+            unsafe {
+                (*thr).unw_active = (*sf).catch_prev_unw;
+                (*thr).unw_msg_ptr = (*sf).catch_prev_msg_ptr;
+                (*thr).unw_msg_len = (*sf).catch_prev_msg_len;
+            }
+        }
         sched_pop_top_frame(mut_view(*ctx), sched, t_idx, true);
         let thr_after = unsafe { sched_thread_at((*sched).threads, t_idx) };
         if (unsafe { (*thr_after).frame_len }) == 0 {
@@ -9487,7 +9926,7 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
         let discr = eval_operand_u64(mut_view(*ctx), unsafe { view((*sf).frame) }, unsafe { view((*term).discr) });
         interp_note_coro_cancel_drop(mut_view(*ctx), unsafe { view((*sf).frame) }, body, bb, term, discr);
         if ctx.failed {
-            sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+            sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
             return;
         }
         let mut next = MirBbId { v: unsafe { (*term).otherwise.v } };
@@ -9547,7 +9986,7 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
                                 (*sf).stmt_idx = 0;
                             }
                         }
-                        sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+                        sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
                         return;
                     }
                     let mut builtin_next = MirBbId { v: 0u32 };
@@ -9558,7 +9997,7 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
                                 (*sf).stmt_idx = 0;
                             }
                         } else {
-                            sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+                            sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
                         }
                         return;
                     }
@@ -9568,14 +10007,18 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
 
         let func_val = eval_operand_u64(mut_view(*ctx), unsafe { view((*sf).frame) }, unsafe { view((*term).func) });
         if ctx.failed {
-            sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+            sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
             return;
         }
         let callee_raw = find_func_by_symbol(view(*ctx), func_val);
         let callee = resolve_callee_impl_fn(view(*ctx), callee_raw);
         if (callee as usize) == 0 {
             interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
-            sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+            sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+            return;
+        }
+        // T577: `catch_unwind` / `resume_unwind` (SPEC-54 AXS-PAN-004) under the scheduler.
+        if sched_try_panic_intrinsic_call(mut_view(*ctx), sched, t_idx, term, callee, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code) {
             return;
         }
 
@@ -9723,12 +10166,42 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
         return;
     }
 
+    // T577: the end of a cleanup block (as in `exec_mir_body`).
+    if tk == MIR_TERM_UNREACHABLE && (unsafe { (*bb).is_cleanup }) {
+        let ck = unsafe { (*bb).cleanup_kind };
+        let uthr = unsafe { sched_thread_at((*sched).threads, t_idx) };
+        if ck == MIR_CLEANUP_RESUME && (unsafe { (*uthr).unw_active }) {
+            sched_unwind_route(mut_view(*ctx), sched, t_idx, true);
+            return;
+        }
+        if ck == MIR_CLEANUP_FFI_ABORT || ck == MIR_CLEANUP_DOUBLE_PANIC_ABORT {
+            unsafe {
+                (*uthr).unw_active = false;
+                (*uthr).unw_msg_ptr = 0 as *const u8;
+                (*uthr).unw_msg_len = 0;
+            }
+            ctx.fatal_abort = true;
+            ctx.unwinding = false;
+            if ck == MIR_CLEANUP_FFI_ABORT {
+                let msg_s: str = "panic cannot unwind across extern \"C\" FFI boundary";
+                let msg_sv: StrView = unsafe { *(address_of(msg_s) as *const StrView) };
+                interp_panic_sv(mut_view(*ctx), msg_sv);
+            } else {
+                let msg_s: str = "panic in a destructor during unwinding";
+                let msg_sv: StrView = unsafe { *(address_of(msg_s) as *const StrView) };
+                interp_panic_sv(mut_view(*ctx), msg_sv);
+            }
+            sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+            return;
+        }
+    }
+
     if tk == MIR_TERM_UNREACHABLE {
         interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNREACHABLE);
     } else {
         interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNSUPPORTED_TERM);
     }
-    sched_handle_child_panic_if_any(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
+    sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
 }
 
 fn sched_cleanup(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched) {
