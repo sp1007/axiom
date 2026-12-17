@@ -60,6 +60,7 @@ D1. SPEC-02: `IfExpr = "if" , [ "comptime" ] , Cond , Block , [ "else" , ( IfExp
 rejected with `AX_CTM_NON_CONST_CAPTURE` (runtime local or parameter) or `AX_CTM_RUNTIME_CALL_FORBIDDEN` (runtime
 call); the untaken block is not lowered to MIR (it is still parsed, resolved and type-checked once in the generic
 body, so errors in it are reported). Runtime checks on the taken block are untouched.
+D1a (2026-12-17, T580 QA N2). No special newline rule: `comptime` after `if` is handled exactly like the `if` header, which is not a continuation point (AXS-GRM-012). A line break between `comptime` and the condition is therefore accepted wherever it is accepted between `if` and its condition (the condition is the next token; `if comptime` + newline + `{ .. } { .. }` stays the block-condition form, `if comptime` + newline + `x { .. }` is the marker form). The earlier T580 task note ("line break allowed only inside parentheses") is dropped as intentional non-enforcement; the formatter (T582) never emits a break there.
 D2. T580 = parser/AST/HIR flag + tests with the plain-`if` behaviour; T581 = enforcement, branch elision, diagnostics,
 conformance of `CTM-T07` through the surface form. T581 depends on T580.
 D3. T578 hooks `ctm_cache_lookup`/`ctm_cache_store` into the const evaluator (`session.ax`): per-session in-memory

@@ -537,7 +537,8 @@ parenthesised: `if comptime (MODE == 0u32) { … }`) marks a compile-time branch
 `cond` must be evaluable at compile time and only the taken block reaches MIR. `comptime` directly
 after `if` is the marker unless the next token is `{`; `if comptime { … } { … }` keeps the
 existing meaning (a condition that is a `comptime { … }` block). `if comptime let …` is rejected with
-`AX_PARSE_EXPECTED_TOKEN` (no pattern conditions at compile time in v1). [ADR-0062, SPEC-60 AXS-CTM-020/021]
+`AX_PARSE_EXPECTED_TOKEN` (no pattern conditions at compile time in v1). No newline rule is specific to the marker: a line
+break after `comptime` is treated as after `if` (the next token decides: `{` = block condition). [ADR-0062 D1a, SPEC-60 AXS-CTM-020/021]
 
 **AXS-GRM-064 — `match`.** Arms are `pattern => expr` or `pattern if guard => expr`, separated by
 `Sep`. An arm that needs several statements or an assignment uses a block: `p => { x += 1 }`.
