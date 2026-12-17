@@ -8,12 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 31
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/driver/opts.ax, compiler/driver/pipeline.ax, compiler/driver/perf_telemetry, std/process/memory.ax, tests/run/mem_report]
 locks: [compiler/driver/stages, tools/affected_map.txt]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-18 01:13:49
 ---
 # T778 — E18.8 — `--mem-report`: per-stage arena bytes and process peak memory (SPEC-76 §4/§5a)
 
@@ -56,3 +57,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-18 01:13:49 started (attempt 1) 
