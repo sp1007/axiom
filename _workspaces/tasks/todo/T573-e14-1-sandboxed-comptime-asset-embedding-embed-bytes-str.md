@@ -6,7 +6,7 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T551, T554]
+depends: [T551, T554, T583]
 priority: 195
 status: todo
 attempts: 0
@@ -42,3 +42,4 @@ Implement hermetic compile-time asset embedding intrinsics `@embed_bytes("path")
 
 ## Log
 - 2026-11-09 23:05:00 created by axiom-architect (ADR-0039 P14 asset embedding expansion)
+- 2026-12-17 depends += T583 (architect, unblock-T554: view fields in lifted aggregates)

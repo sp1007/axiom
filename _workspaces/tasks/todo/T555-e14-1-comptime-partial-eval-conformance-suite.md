@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T552, T553, T554, T578, T579, T580, T581, T582]
+depends: [T552, T553, T554, T578, T579, T580, T581, T582, T583]
 priority: 175
 status: todo
 attempts: 0
@@ -44,3 +44,4 @@ Certify E14.1 exit criteria with an end-to-end differential and negative conform
 - 2026-11-03 02:20:00 created by T214 (P14 phase planning)
 - 2026-12-17 architect: depends += T578, T579, T580, T581 and scope extended (T553 follow-ups, ADR-0062)
 - 2026-12-17 architect: depends += T582 (formatter round-trip of `if comptime`; add it to the conformance suite)
+- 2026-12-17 depends += T583 (architect, unblock-T554: view fields in lifted aggregates)
