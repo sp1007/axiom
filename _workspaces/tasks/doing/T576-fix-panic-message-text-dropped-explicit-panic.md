@@ -8,12 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T524]
 priority: 22
-status: todo
-attempts: 0
-paths: [compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/lir, compiler/interp/value.ax, tests/run/panic_message, tests/conformance/p13/e13_5_panic_unwinding/abort_mode_no_cleanup_run.ax, tests/conformance/p13/e13_5_panic_unwinding/unwind_uncaught_root_run.ax, tests/conformance/p13/e13_5_panic_unwinding/payload_message_run.ax, tests/conformance/p13/e13_5_panic_unwinding/abort_mode_ffi_panic_site_run.ax]
-locks: [compiler/interp/interp.ax, compiler/target/x64/isel.ax]
+status: doing
+attempts: 1
+paths: [compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/lir, compiler/interp/value.ax, compiler/interp/interp.ax, compiler/driver/pipeline.ax, compiler/verify/verifier.ax, tests/run/panic_message, tests/run/panic_hook_slot, tests/run/panic_native/qa_realigned_regs_restore.ax, tests/run/panic_native/uncaught_root_panic.ax, tests/std/float_fmt/clamp_panic.ax, tests/conformance/p13/e13_5_panic_unwinding/abort_mode_no_cleanup_run.ax, tests/conformance/p13/e13_5_panic_unwinding/unwind_uncaught_root_run.ax, tests/conformance/p13/e13_5_panic_unwinding/payload_message_run.ax, tests/conformance/p13/e13_5_panic_unwinding/abort_mode_ffi_panic_site_run.ax]
+locks: [compiler/target/x64/isel.ax]
 spec: [spec/SPEC-54-panic-unwinding.md, spec/SPEC-03-semantics.md, _workspaces/reports/T524-report.md, _workspaces/reports/T524-qa.md, tasks/0700]
 covers: []
+started: 2026-12-17 04:03:56
 ---
 # T576 — Carry the text of `panic("...")` to the panic report and to `PanicError.message`
 
@@ -78,3 +79,4 @@ QA note 7). This is a spec gap, not a semantic change (TYPE A: engineer decides 
 
 ## Log
 - 2026-12-17 created by architect (follow-up of T524, accepted as ff07b51d)
+- 2026-12-17 04:03:56 started (attempt 1) 

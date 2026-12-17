@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T551, T553]
 priority: 177
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/syntax/ast.ax, compiler/syntax/parse.ax, compiler/hir/hir.ax, compiler/hir/lower.ax, tests/parse/if_comptime, tests/hir/if_comptime, tests/ui/if_comptime, tests/run/if_comptime_surface.ax]
 spec: [spec/SPEC-02-grammar.md, spec/SPEC-60-comptime-2-0.md, spec/decisions/ADR-0062-if-comptime-surface.md, tasks/0346]
 covers: []
+started: 2026-12-17 11:16:59
+finished: 2026-12-17 14:23:43
 ---
 # T580 — E14.1 — `if comptime cond` surface syntax in the parser, AST and HIR (SPEC-02 AXS-GRM-063a)
 
@@ -52,3 +54,11 @@ ordinary `if`. Today the form gives `AX_PARSE_EXPECTED_TOKEN`.
 
 ## Log
 - 2026-12-17 created by architect (T553 follow-up, ADR-0062)
+- 2026-12-17 10:31:30 started (attempt 1) 
+- 2026-12-17 10:46:50 requeue:  (not charged: attempt refunded)
+- 2026-12-17 10:47:04 started (attempt 1) 
+- 2026-12-17 11:13:10 requeue:  (not charged: attempt refunded)
+- 2026-12-17 11:13:17 started (attempt 1) 
+- 2026-12-17 11:16:57 requeue:  (not charged: attempt refunded)
+- 2026-12-17 11:16:59 started (attempt 1) 
+- 2026-12-17 14:23:43 accepted by QA -> done
