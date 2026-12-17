@@ -422,6 +422,43 @@ Wall-clock measurements are written exclusively to the telemetry report stream/f
 
 ---
 
+## 5a. Compiler Memory Budget & Low-Memory Mode (`AXS-MEM-001..012`, ADR-0064, REQ-OWNER-012)
+
+Tóm tắt: trình biên dịch có ngân sách bộ nhớ đỉnh cụ thể và cổng hồi quy tự động; dữ liệu của mỗi giai đoạn được giải
+phóng khi giai đoạn tiêu thụ cuối cùng xong; sinh mã từng hàm, linker ghi theo luồng; có `--low-memory`,
+`--max-memory`, `--mem-report`. Số liệu đo và lý do: ADR-0064.
+
+- **AXS-MEM-001 — Metric.** Peak RSS = `max(PeakWorkingSetSize, PeakPagefileUsage)` of the compiler process;
+  `heap_peak_bytes` = deterministic high-water mark of live bytes requested through the host heap intrinsics. Both are
+  reported by `--mem-report` and in the `--time-passes --json` fields `peak_arena_bytes` / `peak_mem` (§4). (T778, T779)
+- **AXS-MEM-002 — Budgets.** The corpus B1–B7 of ADR-0064 D2 meets the final caps (hello ≤ 32 MB, `json_fmt` ≤ 64 MB,
+  5.9k-line `intrinsic_ops` ≤ 128 MB, 10k-line `gen_large` ≤ 192 MB, axiomc self-build ≤ 1 GB default and ≤ 512 MB
+  `--low-memory`, streaming link ≤ largest input section + 64 MB + tables) on the reference Windows x64 host. (T790)
+- **AXS-MEM-003 — Ratchet.** `tools/memgate.py` compares against `tests/perf/memory/baseline.json`: failure when
+  `heap_peak_bytes` > baseline × 1.02, RSS > baseline × 1.15, or above the active milestone cap; improvements lower the
+  baseline in the same accept; raising a baseline needs an ADR amendment. Task gates run B1–B4; full runs and phase gates
+  add B5. (T781)
+- **AXS-MEM-004 — Phase lifetime.** Every arena/buffer belongs to one phase and is released after its last consumer
+  (ADR-0064 D3); the lifetime table lives in `compiler/README.md`. Use of a released arena is a compiler bug. (T783, T784)
+- **AXS-MEM-005 — Per-function backend.** LIR, machine IR, frame and regalloc data are allocated in a per-function arena
+  reset after the function's bytes, relocations and symbols are appended to the object model. (T782)
+- **AXS-MEM-006 — Streaming link.** The PE linker lays out from section sizes and writes, patches and frees section data
+  incrementally; the in-memory `*_to_buf` API is built on the same writer; output bytes are unchanged. (T786)
+- **AXS-MEM-007 — `--low-memory`.** One job, streaming link, MIR released at -O1 with inline summaries, small arena
+  chunks, per-module compilation through the SPEC-27 separate-compilation contract; wall time ≤ 2 × default. (T788, T789)
+- **AXS-MEM-008 — `--max-memory <bytes>`.** Exceeding the limit in `heap_peak_bytes` stops compilation at the next phase
+  boundary with `AX_DRIVER_MEMORY_LIMIT` (`data.stage`, `data.limit`, `data.current`); deterministic. (T788)
+- **AXS-MEM-009 — Memory-aware tooling.** `axtest`/`taskgate` choose `-j` from available RAM and per-test recorded peaks;
+  heavy self-build stages never run concurrently. (T780)
+- **AXS-MEM-010 — Output invariance.** Memory work never changes output bytes (fixed point and run corpus), except
+  per-module low-memory builds, which have their own fixed point. (all E18.8 tasks)
+- **AXS-MEM-011 — Compact data.** Hot IR nodes use 32-bit ids instead of pointers where the node outlives a phase;
+  strings and types are interned once; growable buffers are trimmed at phase end. (T787)
+- **AXS-MEM-012 — Comptime cache bound.** The comptime cache has a byte cap (default 64 MB, LRU) that never changes
+  results. (T784)
+
+---
+
 ## 6. Canonical Axiom Examples (Positive & Negative)
 
 ### 6.1 Positive — Multi-Pass Zero-Cost Abstraction Erasing Allocation, Bounds Checks, and Dispatch Across `-O0`, `-O1`, `-O2`, and `-Oz` (`AXS-PERF-002`, `AXS-PERF-003`, `AXS-PERF-013`, `AXS-PERF-014`)

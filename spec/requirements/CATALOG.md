@@ -11,6 +11,7 @@
 | REQ-OWNER-009 | gpu | v1-full | On machines where RAM and VRAM are one physical pool (Apple Silicon, APU/iGPU, Grace/MI300A, Snapdragon/Mali), Axiom GPU programs use the shared memory without redundant copies, with the same program valid on discrete GPUs | owner 2026-11-10; ADR-0040 | - | T954, T955, T956, T957, T962, T963, T969, T989, T990, T991, T992 |
 | REQ-OWNER-010 | targets | v1-full | Executables and tests for non-host operating systems or CPUs are run under QEMU emulation (qemu-user / qemu-system, e.g. aarch64, riscv64, Android, other OSes), except x86_64-linux, which runs natively in the installed WSL Ubuntu x64; conformance tasks for those targets execute their test programs this way rather than only linking or inspecting them | owner 2026-12-03 | - | T652, T660, T664, T668, T672, T676, T680, T684, T688, T680a, T699b, T699e, T699f, T699i, T699j, T699k |
 | REQ-OWNER-011 | targets | post-v1 | Axiom can be used to write UEFI and legacy BIOS bootloaders and OS kernels, as Rust, C and Zig can: the language and compiler provide the necessary low-level primitives (freestanding and UEFI `.efi` images, raw binaries, 16/32-bit boot-stub encoding in `unsafe asm`, a higher-half kernel code model, a no-SIMD kernel feature set, privileged instructions, interrupt handlers with optional SIMD-state saving, an OS-free `core` layer with `@global_allocator` and `@panic_handler` hooks); OS-specific support (UEFI bindings, kernel helpers, demo kernel) lives in optional libraries/examples outside core/std; the capability is proven by building and booting under QEMU (REQ-OWNER-010). Tier post-v1 = not a P23 prerequisite, scheduled in P16 at normal priority | owner 2026-12-08; ADR-0057 | - | T514, T528, T699a, T699b, T699c, T699d, T699e, T699f, T699g, T699h, T699i, T699j, T699k, T514a, T514b, T514c, T514d, T514e, T514p |
+| REQ-OWNER-012 | compiler | v1-full | The compiler's peak memory is bounded and checked automatically so that it runs on small/weak machines as mainstream compilers do: concrete budgets for a hello-world, a small program, a ~10k-line program, the axiomc self-build (final ≤ 1 GB default, ≤ 512 MB in a documented `--low-memory` mode that trades speed for memory) and linking of large images (streaming); memory is released per phase and code is generated function by function; a deterministic `--mem-report` and a ratcheting regression gate in task gates and full runs; build/test tooling picks its parallelism from available RAM | owner 2026-12-17; ADR-0064 | - | T778, T779, T780, T781, T782, T783, T784, T786, T787, T788, T789, T790 |
 | REQ-GRM-001 | grammar | v1-core | Binding and assignment are spelled only `=`. | init §1 | - | T001, T010, T011 |
 | REQ-GRM-002 | grammar | v1-core | `.` is the only namespace/library path separator. | init §1 | - | T001, T010, T011 |
 | REQ-CNF-001 | conformance | v1-full | The specification passes a global contradiction audit before v1.0. | 0149 §Còn lại | - | T091, T1004, T1005, T1006, T323 |
@@ -3011,7 +3012,7 @@
 | REQ-LNK-152 | linker | v1-full | Section garbage collection must be root-driven, retaining only reachable or explicitly rooted content (e.g., via @keep). | 0256 §42 | - | T774 |
 | REQ-LNK-153 | linker | v1-full | The linker must explicitly distinguish virtual addresses from file offsets in segment permissions and memory layouts. | 0256 §42 | - | T774 |
 | REQ-LNK-154 | linker | v1-full | W^X (Write XOR Execute) must be the default security policy for executable segments. | 0256 §42 | - | T774 |
-| REQ-LNK-155 | linker | v1-full | The linker must diagnose relocation overflows and fully resolve all relocations for static outputs. | 0256 §42 | - | T774 |
+| REQ-LNK-155 | linker | v1-full | The linker must diagnose relocation overflows and fully resolve all relocations for static outputs. | 0256 §42 | - | T774, T785 |
 | REQ-LNK-156 | linker | v1-full | Dynamic linking, GOT/PLT generation, and PIE/PIC layout must be configurable target link policies. | 0256 §42 | - | T774 |
 | REQ-LNK-157 | linker | v1-full | The entry point must be explicit in executable metadata, and main is not necessarily the machine entry point. | 0256 §42 | - | T774 |
 | REQ-LNK-158 | linker | v1-full | Freestanding executables must be supported without requiring a C Runtime (CRT) or mandatory libc dependency. | 0256 §42 | - | T774 |
@@ -11208,7 +11209,7 @@
 | REQ-LNK-1057 | linker | v1-full | Scheduler policy: Scheduler policy có thể thay đổi execution order nhưng không được thay đổi artifact semantics. | 0790 §568.24 | - | T761 |
 | REQ-LNK-1058 | linker | v1-full | Parallelism budget: max_parallel_actions là runtime configuration. | 0790 §568.25 | - | T761 |
 | REQ-LNK-1059 | linker | v1-full | CPU budget: cpu_parallelism không nhất thiết bằng số CPU cores. | 0790 §568.26 | - | T761 |
-| REQ-LNK-1060 | linker | v1-full | Memory budget: Orchestrator phải theo dõi estimated peak memory. | 0790 §568.27 | - | T761 |
+| REQ-LNK-1060 | linker | v1-full | Memory budget: Orchestrator phải theo dõi estimated peak memory. | 0790 §568.27 | - | T761, T780 |
 | REQ-LNK-1061 | linker | v1-full | Memory admission: Action chỉ được dispatch nếu resource budget cho phép. | 0790 §568.28 | - | T761 |
 | REQ-LNK-1062 | linker | v1-full | Memory reservation: Worker nhận reservation trước khi chạy high-memory action. | 0790 §568.29 | - | T761 |
 | REQ-LNK-1063 | linker | v1-full | Oversubscription: CPU oversubscription phải được kiểm soát. | 0790 §568.30 | - | T761 |
@@ -13280,7 +13281,7 @@
 | REQ-LNK-3129 | linker | v1-full | Out-of-order targets: Scheduler vẫn hữu ích cho code layout, resource pressure và latency chains. | 0800 §578.96 | - | T770 |
 | REQ-LNK-3130 | linker | v1-full | Very wide OoO CPU: Scheduler có thể ưu tiên throughput/resource balancing. | 0800 §578.97 | - | T770 |
 | REQ-LNK-3131 | linker | v1-full | Small CPU: Scheduler có thể ưu tiên code size và register pressure. | 0800 §578.98 | - | T770 |
-| REQ-LNK-3132 | linker | v1-full | Embedded target: Scheduling profile phải có low-memory/low-power options. | 0800 §578.99 | - | T770 |
+| REQ-LNK-3132 | linker | v1-full | Embedded target: Scheduling profile phải có low-memory/low-power options. | 0800 §578.99 | - | T770, T788 |
 | REQ-LNK-3133 | linker | v1-full | Code-size-aware scheduling: Instruction ordering không được làm binary phình lên nếu equivalent compact ordering tồn tại và profile ưu tiên size. | 0800 §578.100 | - | T770 |
 | REQ-LNK-3134 | linker | v1-full | Alignment interaction: Scheduling phải account possible alignment changes do later layout. | 0800 §578.101 | - | T770 |
 | REQ-LNK-3135 | linker | v1-full | NOP insertion: Alignment NOPs chỉ được thêm bởi layout/encoder stages khi cần. | 0800 §578.102 | - | T770 |

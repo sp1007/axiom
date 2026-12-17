@@ -376,6 +376,12 @@ The complete self-hosting pipeline proceeds through four distinct stages:
 | `axiomc1` -> `axiomc2` | `-O1 --stack-reserve 67108864` | **< 10 minutes** | **< 4.0 GB** | T086 |
 | `axiomc2` -> `axiomc3` | `-O1 --stack-reserve 67108864` | **< 10 minutes** | **< 4.0 GB** | T087 |
 
+**Amendment (ADR-0064, 2026-12-17):** the peak-memory column is superseded by SPEC-76 §5a (`AXS-MEM-002`): axiomc
+self-build ≤ 2 GB at milestone M1 (T784) and ≤ 1 GB final (T790), ≤ 512 MB with `--low-memory`, enforced by the
+`tools/memgate.py` ratchet. Measured 2026-12-17: 5.15 GB peak commit for `axiomc1 → axiomc2` and `axiomc2 → axiomc3`
+(this rule was never gated). The `axiom0 -> axiomc1` row is informational (frozen C, ROADMAP R3; cap 4.5 GB, measured
+4.0 GB); machines with less than 8 GB bootstrap from the released seed compiler.
+
 **Contingency (ADR-0005 §7)**: If Stage-1 compilation (`axiomc1` self-compile) exceeds 10 minutes or 4 GB RAM due to excessive stack frame overhead or lack of register allocation, the architect will pull in a minimal linear-scan slice of E15.8 (scope of T063) into `axiom0` before T087 as an explicit, conditional exception to ROADMAP R7.
 
 ### 6.3 Fixed Point & Reproducibility Contract (T087)

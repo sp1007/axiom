@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: opus
 gate_model: opus
-depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T091, T1000, T1001, T1002, T1003, T1004, T1005, T1006, T1007, T1008, T1009, T1010]
+depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T091, T1000, T1001, T1002, T1003, T1004, T1005, T1006, T1007, T1008, T1009, T1010, T790]
 priority: 323
 status: todo
 attempts: 0
@@ -38,3 +38,4 @@ Certify that phase P23 meets the exit criteria of every epic in `spec/ROADMAP.md
 
 ## Log
 - 2026-11-03 11:15:00 updated by T223: depends on T311–T322, T091, T1000–T1010; covers REQ-CNF-001, REQ-CORE-3136
+- 2026-12-17 architect: depends += T790 (ADR-0064, E18.8 compiler memory)
