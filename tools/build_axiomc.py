@@ -20,6 +20,11 @@ Python 3 standard library only.
    `bootstrap: seeded A failed, falling back to full chain` and reruns the full `axiom0 -> c1 -> c2 (-> c3)` chain,
    whose result becomes the new cached seed. An explicit `--seed <path>` still fails hard (the caller asked for that
    seed); a failure of any later seeded stage (B, C, B == C, stage-0 smoke parity) is never retried.
+5. Memory (T780, ADR-0064 D6): the compile stages are heavy (about 5 GB each) and run strictly one at a time -- the
+   chain is sequential and `bootstrap.heavy_stage` asserts it (a concurrent heavy stage is an AssertionError). Before
+   a stage starts, free RAM must cover that stage's last recorded peak + 10 %; otherwise the build logs
+   `bootstrap: waiting for memory ...`, polls up to 10 minutes and then proceeds with a warning (it never fails for
+   lack of RAM). The cmake build of axiom0 (`--parallel 2`) is not a heavy stage.
 """
 
 import argparse

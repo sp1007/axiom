@@ -55,6 +55,8 @@ class Case(unittest.TestCase):
         full_env = dict(os.environ)
         for k in ("STUB_FEATURES", "STUB_NO_FEATURES_CMD", "STUB_FEATURES_CRASH"):
             full_env.pop(k, None)
+        # T780: the memory-budget line of axtest reads live free RAM; pin it so two runs print identical stderr
+        full_env.setdefault("AXIOM_AVAILABLE_RAM_MB", "8192")
         full_env.update(env or {})
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=full_env)
         self.proc = p
@@ -806,7 +808,9 @@ class OutputTests(Case):
             self.assertEqual(states, {"run/a.ax": "PASS", "run/b.ax": "FAIL", "run/c.ax": "SKIP",
                                       "run/d.ax": "XFAIL"})
             for l in prog:
-                self.assertRegex(l, r"^\[\d+/4\] [A-Z]+ \S+ \(\d+\.\ds\)$")
+                # T780: the optional tail is the memory scheduler's reserve and the measured peak of the test
+                self.assertRegex(l, r"^\[\d+/4\] [A-Z]+ \S+ \(\d+\.\ds\)"
+                                    r"( reserved \d+ MB \((unknown|recorded|cached)\)( peak \d+ MB)?)?$")
             self.assertEqual([l for l in err if not l.startswith("[")],
                              plain_err.decode("utf-8").splitlines())   # every other stderr line is unchanged
 

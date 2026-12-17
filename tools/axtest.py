@@ -35,6 +35,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axtest_cache  # noqa: E402  (T437a: result cache, ADR-0041 section 4)
+try:   # T780: free-RAM probe and peak-RSS query shared with the self-build driver (tools/bootstrap.py)
+    import bootstrap  # noqa: E402
+except ImportError:   # a copy of the runner modules without the rest of tools/: no memory data, no memory limit
+    bootstrap = None
 
 # ----------------------------------------------------------------------------------------------
 # Constants
@@ -95,12 +99,13 @@ DIRECTIVES = {
 class Outcome:
     """The result of one test entry: a state and a one-line message."""
 
-    __slots__ = ("state", "msg", "detail", "rc", "tail")
+    __slots__ = ("state", "msg", "detail", "rc", "tail", "peak")
 
     def __init__(self, state, msg="", detail=""):
         self.state = state
         self.msg = msg
         self.detail = detail
+        self.peak = 0       # T780: peak RSS in bytes of the heaviest process of this entry (0: unknown / not run)
         self.rc = None      # T449d: exit status of the last process of a failing entry (None: none ran / unknown)
         self.tail = None    # T449d: last lines of that process's stderr+stdout (see failure_tail)
 
@@ -243,6 +248,22 @@ def kill_tree(p):
         pass
 
 
+def available_ram_bytes():
+    """Free physical RAM now (bytes) or None when unknown (`bootstrap.available_physical_bytes`)."""
+    return bootstrap.available_physical_bytes() if bootstrap is not None else None
+
+
+def _note_peak(p):
+    """T780: fold the peak RSS (max(PeakWorkingSetSize, PeakPagefileUsage), ADR-0064 D1) of a finished child into the
+    entry being executed by this worker thread. Unknown (non-Windows host, handle gone) counts as 0."""
+    try:
+        pk = bootstrap.peak_rss_bytes(int(p._handle)) if (bootstrap is not None and hasattr(p, "_handle")) else 0
+    except Exception:
+        pk = 0
+    if pk > getattr(_TLS, "peak_bytes", 0):
+        _TLS.peak_bytes = pk
+
+
 def run_proc(cmd, timeout, cwd, stdin=None, env=None):
     """Run cmd with binary pipes. stdin None means no input (closed); bytes are sent."""
     res = Proc(cmd)
@@ -266,6 +287,7 @@ def run_proc(cmd, timeout, cwd, stdin=None, env=None):
             res.out, res.err = b"", b""
     res.rc = p.returncode
     _TLS.last_proc = res
+    _note_peak(p)
     return res
 
 
@@ -1159,6 +1181,7 @@ def attach_failure_info(out):
 def execute_entry(entry):
     t0 = time.time()
     _TLS.last_proc = None
+    _TLS.peak_bytes = 0
     if entry.preset is not None:
         out = entry.preset
     else:
@@ -1167,11 +1190,128 @@ def execute_entry(entry):
         except Exception as e:  # a bug in the runner must not look like a pass
             out = failed("runner error: %s: %s" % (type(e).__name__, e))
         attach_failure_info(out)
+        out.peak = _TLS.peak_bytes
     return entry, out, int((time.time() - t0) * 1000)
 
 
 def execute_group(group):
     return [execute_entry(e) for e in group]
+
+
+# ----------------------------------------------------------------------------------------------
+# Memory-aware parallelism (T780, ADR-0064 D6, REQ-OWNER-012)
+#
+# One selfhost test or self-build stage peaks around 5 GB, so `-j` cannot be a function of the CPU count alone:
+#   default -j = max(1, min(cpus, 8, floor(0.7 x available RAM at start / 1 GB)))        (`default_jobs`)
+#   a test may start only when  sum(reserved peaks of the running tests) + its own  <=  0.8 x available RAM at start
+#   (`MemScheduler`); a test whose reserve alone exceeds the budget runs alone. The reserve of an id is its recorded
+#   peak RSS (`peak_mb` in durations.json, measured as max(PeakWorkingSetSize, PeakPagefileUsage) of the heaviest
+#   process of the test), 1 GB when unknown, and 0 for a result served from the cache.
+# An explicit `-j N` stays an upper bound on the number of tests in flight, not a promise: the memory budget applies
+# on top of it. Tests start strictly in the planned (longest-first) order, so a heavy test is never starved by a
+# stream of small ones. Free RAM is read through `bootstrap.available_physical_bytes()` (override:
+# `AXIOM_AVAILABLE_RAM_MB`; unknown host: no memory limit, `-j` falls back to min(cpus, 8)).
+# ----------------------------------------------------------------------------------------------
+
+GIB = 1 << 30
+MIB = 1 << 20
+JOBS_CAP = 8                     # historical ceiling of the default
+UNKNOWN_PEAK_BYTES = 1 * GIB     # reserve of a test without a recorded peak
+
+
+def default_jobs(avail_bytes, cpus):
+    """min(cpus, 8, floor(0.7 x avail / 1 GB)), at least 1; no memory term when the free RAM is unknown (None)."""
+    j = min(max(1, int(cpus or 1)), JOBS_CAP)
+    if avail_bytes is not None:
+        j = min(j, (int(avail_bytes) * 7) // (10 * GIB))
+    return max(1, j)
+
+
+def memory_budget(avail_bytes):
+    """0.8 x the available physical RAM at start; None (no limit) when it is unknown."""
+    return None if avail_bytes is None else (int(avail_bytes) * 8) // 10
+
+
+class MemScheduler:
+    """Runs `fn(item)` for the items in order on up to `jobs` threads under a memory budget.
+
+    `need_of(item)` is the reserve in bytes. An item starts when every earlier item has started AND
+    (nothing is running OR running_bytes + need <= budget): the sum of the reserves of concurrently running items
+    never exceeds the budget unless a single item is larger than the budget, which then runs alone. `budget` None
+    means no memory limit (only `jobs` bounds the concurrency). Results come back in item order; the first
+    exception raised by `fn` is re-raised after all running items finished (later items are not started)."""
+
+    def __init__(self, budget_bytes, jobs):
+        self.budget = budget_bytes
+        self.jobs = max(1, int(jobs))
+        self.cond = threading.Condition()
+        self.max_bytes = 0          # observed high-water mark of the summed reserves
+        self.max_running = 0
+        self.oversize_alone = 0     # items larger than the budget (each ran alone)
+
+    def run(self, items, fn, need_of):
+        items = list(items)
+        n = len(items)
+        needs = [max(0, int(need_of(it))) for it in items]
+        results = [None] * n
+        st = {"next": 0, "turn": 0, "running": 0, "bytes": 0, "error": None}
+        cond = self.cond
+
+        def worker():
+            while True:
+                with cond:
+                    if st["error"] is not None or st["next"] >= n:
+                        return
+                    i = st["next"]
+                    st["next"] += 1
+                    need = needs[i]
+                    while True:
+                        if st["error"] is not None:
+                            cond.notify_all()
+                            return
+                        fits = self.budget is None or st["running"] == 0 or st["bytes"] + need <= self.budget
+                        if st["turn"] == i and fits:
+                            break
+                        cond.wait()
+                    st["turn"] = i + 1
+                    st["running"] += 1
+                    st["bytes"] += need
+                    self.max_bytes = max(self.max_bytes, st["bytes"])
+                    self.max_running = max(self.max_running, st["running"])
+                    if self.budget is not None and need > self.budget:
+                        self.oversize_alone += 1
+                    cond.notify_all()
+                try:
+                    results[i] = fn(items[i])
+                except BaseException as e:   # noqa: BLE001 - re-raised below
+                    with cond:
+                        if st["error"] is None:
+                            st["error"] = e
+                finally:
+                    with cond:
+                        st["running"] -= 1
+                        st["bytes"] -= need
+                        cond.notify_all()
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(self.jobs, max(1, n)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if st["error"] is not None:
+            raise st["error"]
+        return results
+
+
+def mem_line(jobs, explicit, avail, cpus, budget):
+    """The one line `axtest.py` prints before it runs tests."""
+    if avail is None:
+        return "axtest: -j %d (%s; cpus %d; available RAM unknown: no memory budget)" % (
+            jobs, "explicit upper bound" if explicit else "default", cpus)
+    return ("axtest: -j %d (%s; cpus %d, available RAM %.1f GB at start) memory budget %.1f GB "
+            "(0.8 x available; unknown peak = 1 GB)" % (
+                jobs, "explicit upper bound" if explicit else "default min(cpus, 8, 0.7 x RAM / 1 GB)",
+                cpus, avail / GIB, budget / GIB))
 
 
 class Progress:
@@ -1213,13 +1353,14 @@ class Progress:
         with self.lock:
             self.inflight[test_id] = time.time()
 
-    def done(self, test_id, group_results):
+    def done(self, test_id, group_results, note=""):
         secs = sum(ms for _e, _o, ms in group_results) / 1000.0
         with self.lock:
             self.inflight.pop(test_id, None)
             self.k += 1
             self.last = time.time()
-            self._write("[%d/%d] %s %s (%.1fs)" % (self.k, self.total, self.state_of(group_results), test_id, secs))
+            self._write("[%d/%d] %s %s (%.1fs)%s" % (self.k, self.total, self.state_of(group_results), test_id, secs,
+                                                      (" " + note) if note else ""))
 
     def start(self):
         if self.heartbeat_s and self.heartbeat_s > 0:
@@ -1290,8 +1431,11 @@ def build_parser():
                     "(default: `std` when the directory exists)")
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent),
                     help="repository root; tests are read from <root>/tests (default: parent of tools/)")
-    ap.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1), metavar="N",
-                    help="tests run in parallel (default min(8, cpus)); the longest known tests start first")
+    ap.add_argument("-j", "--jobs", type=int, default=None, metavar="N",
+                    help="upper bound of tests in flight (default min(cpus, 8, floor(0.7 x available RAM / 1 GB)), "
+                         "at least 1; T780). A memory-token scheduler additionally keeps the summed recorded peaks "
+                         "of the running tests below 0.8 x the RAM available at start; the longest known tests "
+                         "start first")
     ap.add_argument("--timeout-scale", type=float, default=1.0, metavar="N",
                     help="multiply every step timeout by N (default 1)")
     ap.add_argument("--exclude-requires", action="append", default=[], metavar="NAME",
@@ -1351,6 +1495,9 @@ def build_parser():
 def select(tests, filters):
     if not filters:
         return tests
+    # `tests/run/numeric` (a path from the repository root) selects the same ids as `run/numeric`
+    filters = [f.replace("\\", "/")[len("tests/"):] if f.replace("\\", "/").startswith("tests/") else f
+               for f in filters]
     return [t for t in tests if any(f in t.id for f in filters)]
 
 
@@ -1406,6 +1553,8 @@ class Plan:
         self.rec = None          # a valid cache record (hit)
         self.verify = False      # hit chosen for the verification sample: run fresh
         self.estimate = 0
+        self.need = 0            # T780: bytes reserved by the memory scheduler
+        self.need_src = "unknown"
         self.source = None       # dep_source: exact | superset
         self.guard_before = None
 
@@ -1670,6 +1819,17 @@ def hit_results(plan):
     return out
 
 
+def reserve_bytes(plan, peaks_mb, fresh=False):
+    """(bytes, source) the scheduler reserves for a plan: 0 for a result served from the cache, else the recorded
+    peak of the id, else 1 GB (`UNKNOWN_PEAK_BYTES`)."""
+    if plan.rec is not None and not plan.verify and not fresh:
+        return 0, "cached"
+    mb = peaks_mb.get(plan.test.id)
+    if mb:
+        return int(float(mb) * MIB), "recorded"
+    return UNKNOWN_PEAK_BYTES, "unknown"
+
+
 def estimate_ms(test, entries, durations):
     known = durations.get(test.id) or {}
     total = 0
@@ -1726,7 +1886,7 @@ def main(argv=None):
             pass
     ap = build_parser()
     opts = ap.parse_args(argv)
-    if opts.jobs < 1 or opts.timeout_scale <= 0:
+    if (opts.jobs is not None and opts.jobs < 1) or opts.timeout_scale <= 0:
         ap.error("-j must be >= 1 and --timeout-scale > 0")
     if opts.check and not opts.smoke:
         ap.error("--check needs --smoke")
@@ -1739,6 +1899,7 @@ def main(argv=None):
     cache_dir = Path(native_path(opts.cache_dir)).resolve() if opts.cache_dir else \
         axtest_cache.default_cache_dir(root)
     durations = axtest_cache.load_durations(cache_dir)
+    peaks_mb = axtest_cache.load_peaks(cache_dir)
     _ensure_selfhost_bundles(root, opts, info)
     all_tests = discover(root / "tests")
 
@@ -1832,7 +1993,16 @@ def main(argv=None):
 
     for p in plans:
         p.estimate = 0 if (p.rec is not None and not p.verify) else estimate_ms(p.test, p.grp, durations)
+        p.need, p.need_src = reserve_bytes(p, peaks_mb)
     order = sorted(plans, key=lambda p: (-p.estimate, p.test.id))   # longest first
+
+    # -- T780: memory-aware parallelism ------------------------------------------------------
+    avail = available_ram_bytes()
+    cpus = os.cpu_count() or 1
+    jobs = opts.jobs if opts.jobs is not None else default_jobs(avail, cpus)
+    budget = memory_budget(avail)
+    print(mem_line(jobs, opts.jobs is not None, avail, cpus, budget), file=sys.stderr, flush=True)   # stderr: stdout stays stable
+    sched = MemScheduler(budget, jobs)
 
     progress = Progress(len(plans), opts.heartbeat_s) if opts.progress else None
 
@@ -1848,7 +2018,11 @@ def main(argv=None):
             return run_plan_inner(p)
         progress.begin(p.test.id)
         res = run_plan_inner(p)
-        progress.done(p.test.id, res)
+        measured = max((o.peak for _e, o, _ms in res), default=0)
+        note = "reserved %.0f MB (%s)" % (p.need / MIB, p.need_src)
+        if measured:
+            note += " peak %.0f MB" % (measured / MIB)
+        progress.done(p.test.id, res, note)
         return res
 
     results = []
@@ -1856,9 +2030,8 @@ def main(argv=None):
     if progress is not None:
         progress.start()
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
-            for p, grp_res in zip(order, pool.map(run_plan, order)):
-                plan_results[id(p)] = grp_res
+        for p, grp_res in zip(order, sched.run(order, run_plan, lambda q: q.need)):
+            plan_results[id(p)] = grp_res
     finally:
         if progress is not None:
             progress.stop()
@@ -1875,11 +2048,13 @@ def main(argv=None):
             # S6: the cache is suspect for this run: every other hit runs fresh, nothing is stored
             cache.write = False
             rerun = [p for p in plans if p.rec is not None and not p.verify]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
-                for p, grp_res in zip(rerun, pool.map(lambda q: glue.run_fresh(q, store=False), rerun)):
-                    for e in p.grp:
-                        e.cached = False
-                    plan_results[id(p)] = grp_res
+            for p in rerun:
+                p.need, p.need_src = reserve_bytes(p, peaks_mb, fresh=True)
+            for p, grp_res in zip(rerun, MemScheduler(budget, jobs).run(
+                    rerun, lambda q: glue.run_fresh(q, store=False), lambda q: q.need)):
+                for e in p.grp:
+                    e.cached = False
+                plan_results[id(p)] = grp_res
     for p in plans:
         results.extend(plan_results[id(p)])
     results.sort(key=lambda r: (r[0].test.id, r[0].label))
@@ -1887,12 +2062,15 @@ def main(argv=None):
     # durations (hits keep the recorded duration of the run that produced them)
     if not opts.bless:
         upd = {}
+        pk_upd = {}
         for e, o, ms in results:
             if e.preset is not None or e.static_skip or o.state == "SKIP":
                 continue
             upd.setdefault(e.test.id, {})[dkey(e.label)] = ms
+            if o.peak > 0:   # measured in this run (a cache hit measured nothing)
+                pk_upd[e.test.id] = max(pk_upd.get(e.test.id, 0.0), round(o.peak / MIB, 1))
         try:
-            axtest_cache.save_durations(cache_dir, upd)
+            axtest_cache.save_durations(cache_dir, upd, pk_upd)
         except Exception:
             pass
     if cache is not None and cache.stored:
@@ -1947,6 +2125,7 @@ def main(argv=None):
             "results": [
                 {"id": e.test.id, "mode": e.label, "state": o.state, "message": o.msg, "ms": ms,
                  "weak_native_evidence": is_weak_native_evidence(e, o), "cached": e.cached,
+                 "peak_mb": round(o.peak / MIB, 1),
                  **({"rc": o.rc, "tail": o.tail or ""} if o.state in FAIL_STATES else {})}
                 for e, o, ms in results
             ],
@@ -1954,6 +2133,10 @@ def main(argv=None):
                        "xfail": counts["XFAIL"], "xpass": counts["XPASS"], "crash": counts["CRASH"],
                        "timeout": counts["TIMEOUT"], "weak_native": len(weak_entries), "cached": cached_n},
             "total_line": line,
+            "memory": {"jobs": jobs, "jobs_explicit": opts.jobs is not None, "cpus": cpus,
+                       "available_bytes": avail, "budget_bytes": budget,
+                       "max_reserved_bytes": sched.max_bytes, "max_running": sched.max_running,
+                       "oversize_alone": sched.oversize_alone},
         }
         if cache is not None:
             doc["cache"] = {

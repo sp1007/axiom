@@ -13,6 +13,13 @@ Supports checking the fixed point at `-O1`, `-O0`, or both (`--check-both-opt` /
 All builds pass `--stack-reserve 67108864` (64 MB per ADR-0003) and `--std-root <std>`, and run
 with `SOURCE_DATE_EPOCH=0` and host C/binutils toolchains (`gcc`, `clang`, `ld`, `as`, `link`, `cl`, `lld`)
 removed from `PATH` (INV-BOOT-003, ABOOT-74/75).
+
+Memory (T780, ADR-0064 D6, REQ-OWNER-012): a compile stage peaks around 5 GB, so the stages run strictly one at a
+time (`heavy_stage` asserts it: a second concurrent heavy stage in the process is an AssertionError, not a queue) and
+a stage first waits while the free RAM is below the last recorded peak of that stage + 10 % (peaks live in
+`_workspaces/artifacts/stage-peaks.json` of the main checkout): it logs `bootstrap: waiting for memory ...`, polls
+every 15 s for at most 10 minutes, then proceeds with a WARNING. A lack of RAM never fails the build.
+`AXIOM_AVAILABLE_RAM_MB` overrides the free-RAM probe (tests, or to cap a run on a shared machine).
 """
 
 import argparse
@@ -24,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,6 +80,191 @@ def query_peak_memory_bytes(handle_int):
     if not ok:
         return (0, 0)
     return (int(pmc.PeakWorkingSetSize), int(pmc.PeakPagefileUsage))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Memory awareness (T780, ADR-0064 D6, REQ-OWNER-012)
+#
+# `available_physical_bytes()` is the one probe of free RAM used by the harness (axtest/taskgate default -j and the
+# memory-token scheduler, and the heavy-stage guard below). `AXIOM_AVAILABLE_RAM_MB` overrides it: it is the hook of
+# the unit tests and the way to cap a run on a shared machine ("pretend only N MB are free").
+#
+# Heavy stages (a self-compile peaks around 5 GB) never run concurrently in one process: `heavy_stage()` asserts it.
+# Before a heavy stage starts, free RAM must cover the last recorded peak of that stage + 10 %; otherwise the guard
+# logs `waiting for memory` and polls for up to 10 minutes, then proceeds with a warning. It never fails a build.
+# ---------------------------------------------------------------------------------------------------------------
+
+AVAILABLE_RAM_ENV = "AXIOM_AVAILABLE_RAM_MB"
+STAGE_PEAKS_ENV = "AXIOM_STAGE_PEAKS_FILE"
+HEAVY_WAIT_MAX_S = 600.0
+HEAVY_POLL_S = 15.0
+HEAVY_MARGIN = 1.10
+HEAVY_MIN_RECORD_BYTES = 256 * 1024 * 1024   # smaller peaks are not "heavy stage" data and are not recorded
+
+
+class MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", wintypes.DWORD),
+        ("dwMemoryLoad", wintypes.DWORD),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def available_physical_bytes():
+    """Free physical RAM in bytes right now (Windows: GlobalMemoryStatusEx; Linux: MemAvailable), or None when the
+    host does not tell. `AXIOM_AVAILABLE_RAM_MB` (a number of MB) overrides the probe."""
+    forced = os.environ.get(AVAILABLE_RAM_ENV)
+    if forced:
+        try:
+            return int(float(forced) * 1024 * 1024)
+        except ValueError:
+            pass
+    if os.name == "nt":
+        try:
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullAvailPhys)
+        except Exception:
+            return None
+        return None
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def peak_rss_bytes(handle_int):
+    """The harness metric of ADR-0064 D1: max(PeakWorkingSetSize, PeakPagefileUsage) of a process handle (0: unknown)."""
+    ws, commit = query_peak_memory_bytes(handle_int)
+    return max(ws, commit)
+
+
+def stage_peaks_path():
+    env = os.environ.get(STAGE_PEAKS_ENV)
+    if env:
+        return env
+    return os.path.join(main_checkout_root(ROOT), "_workspaces", "artifacts", "stage-peaks.json")
+
+
+def load_stage_peaks(path=None):
+    import json
+    try:
+        with open(path or stage_peaks_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: int(v) for k, v in d.get("stages", {}).items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def record_stage_peak(key, peak_bytes, path=None):
+    """Remember the peak of the last run of heavy stage `key` (atomic replace; a failure to record is ignored)."""
+    import json
+    if not peak_bytes or peak_bytes < HEAVY_MIN_RECORD_BYTES:
+        return   # stub compilers of the self-tests must not overwrite the recorded peaks of the real stages
+    path = path or stage_peaks_path()
+    try:
+        cur = load_stage_peaks(path)
+        cur[key] = int(peak_bytes)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"schema": 1, "stages": cur}, sort_keys=True, indent=1) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def wait_for_memory(need_bytes, label, log=None, avail_fn=None, sleep=None, clock=None,
+                    max_wait_s=HEAVY_WAIT_MAX_S, poll_s=HEAVY_POLL_S):
+    """Block until `avail_fn()` >= `need_bytes`. Returns "ok" (enough from the start), "waited" (enough after a wait)
+    or "timeout" (still short after `max_wait_s`: the caller proceeds with a warning). Never raises for lack of RAM."""
+    log = log or (lambda s: print(s, flush=True))
+    avail_fn = avail_fn or available_physical_bytes
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    mb = 1024.0 * 1024.0
+    avail = avail_fn()
+    if avail is None or need_bytes <= 0 or avail >= need_bytes:
+        return "ok"
+    t0 = clock()
+    log("bootstrap: waiting for memory: %s needs about %.0f MB (last peak + 10%%), %.0f MB available; "
+        "polling every %.0f s for up to %.0f min" % (label, need_bytes / mb, avail / mb, poll_s, max_wait_s / 60.0))
+    last_log = t0
+    while True:
+        elapsed = clock() - t0
+        if elapsed >= max_wait_s:
+            log("bootstrap: WARNING: still %.0f MB available (< %.0f MB) after %.0f s; starting %s anyway"
+                % ((avail or 0) / mb, need_bytes / mb, elapsed, label))
+            return "timeout"
+        sleep(min(poll_s, max(0.0, max_wait_s - elapsed)))
+        avail = avail_fn()
+        if avail is None or avail >= need_bytes:
+            log("bootstrap: memory available (%.0f MB) after %.0f s; starting %s"
+                % ((avail or 0) / mb, clock() - t0, label))
+            return "waited"
+        if clock() - last_log >= 60.0:
+            last_log = clock()
+            log("bootstrap: waiting for memory: %s needs %.0f MB, %.0f MB available (%.0f s)"
+                % (label, need_bytes / mb, avail / mb, clock() - t0))
+
+
+_HEAVY_LOCK = threading.Lock()
+
+
+class heavy_stage(object):
+    """Context manager around one heavy compile stage (`with heavy_stage("stage2-O1"):`).
+
+    1. Asserts that no other heavy stage of this process is running (stages are strictly sequential; two multi-GB
+       compiles at once is the failure this task exists to prevent) -> AssertionError.
+    2. Waits for memory (see `wait_for_memory`) when the last recorded peak of `key` (+10 %) exceeds free RAM.
+    The stage's own peak is recorded by the caller through `record_stage_peak`."""
+
+    def __init__(self, key, log=None, avail_fn=None, sleep=None, clock=None, peaks_path=None,
+                 max_wait_s=HEAVY_WAIT_MAX_S, poll_s=HEAVY_POLL_S):
+        self.key = key
+        self.log = log
+        self.avail_fn = avail_fn
+        self.sleep = sleep
+        self.clock = clock
+        self.peaks_path = peaks_path
+        self.max_wait_s = max_wait_s
+        self.poll_s = poll_s
+        self.wait_result = None
+
+    def __enter__(self):
+        if not _HEAVY_LOCK.acquire(False):
+            raise AssertionError("heavy stage %r started while another heavy stage is running "
+                                 "(heavy stages never run concurrently, ADR-0064 D6)" % self.key)
+        try:
+            last = load_stage_peaks(self.peaks_path).get(self.key, 0)
+            need = int(last * HEAVY_MARGIN)
+            self.wait_result = wait_for_memory(need, self.key, log=self.log, avail_fn=self.avail_fn,
+                                               sleep=self.sleep, clock=self.clock,
+                                               max_wait_s=self.max_wait_s, poll_s=self.poll_s)
+            av = (self.avail_fn or available_physical_bytes)()
+            (self.log or (lambda m: print(m, flush=True)))(
+                "bootstrap: heavy stage %s starts (exclusive: no other heavy stage is running; free RAM %s MB, "
+                "last recorded peak %s)" % (self.key, "?" if av is None else "%.0f" % (av / 1048576.0),
+                                            "none" if not last else "%.0f MB" % (last / 1048576.0)))
+        except BaseException:
+            _HEAVY_LOCK.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        _HEAVY_LOCK.release()
+        return False
 
 
 def load_bundle_text(root):
@@ -394,18 +587,24 @@ def run_stage_build(
         except OSError:
             pass
 
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    out_bytes, err_bytes = proc.communicate()
-    wall_s = time.perf_counter() - t0
-    peak_ws, peak_commit = query_peak_memory_bytes(int(proc._handle) if hasattr(proc, "_handle") else 0)
+    # T780: a compile stage is heavy (about 5 GB for the self-build): never concurrent with another one, and it waits
+    # while free RAM is below its last recorded peak + 10 % (`heavy_stage`; the key is `<stage>-<opt>`).
+    stage_key = stage_label if (not opt_level or stage_label.endswith(opt_level)) else "%s-%s" % (stage_label, opt_level)
+    with heavy_stage(stage_key):
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        out_bytes, err_bytes = proc.communicate()
+        wall_s = time.perf_counter() - t0
+        peak_ws, peak_commit = query_peak_memory_bytes(int(proc._handle) if hasattr(proc, "_handle") else 0)
+    if proc.returncode == 0:
+        record_stage_peak(stage_key, max(peak_ws, peak_commit))
     rc = proc.returncode
 
     out_text = out_bytes.decode("utf-8", "replace").replace("\r\n", "\n")

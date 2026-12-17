@@ -439,16 +439,51 @@ def load_durations(cache_dir):
     return d["ids"]
 
 
-def save_durations(cache_dir, updates):
-    """Merge {id: {label: ms}} into durations.json (re-read just before the atomic write)."""
-    if not cache_dir or not updates:
+PEAKS_FILE = "peaks.json"
+
+
+def load_peaks(cache_dir):
+    """{id: peak MB} recorded by earlier runs (T780: peak RSS of the heaviest process of the test; the memory-token
+    scheduler of axtest reserves this much while the test runs). Stored in `peaks.json` next to `durations.json`
+    (a separate file: a runner older than T780 rewrites durations.json from scratch and would drop the peaks)."""
+    d = read_json(Path(cache_dir) / PEAKS_FILE) if cache_dir else None
+    if not isinstance(d, dict) or not isinstance(d.get("peak_mb"), dict):
+        return {}
+    out = {}
+    for k, v in d["peak_mb"].items():
+        try:
+            if float(v) > 0:
+                out[k] = float(v)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def save_peaks(cache_dir, peaks):
+    """Merge {id: MB} into peaks.json: the latest measurement of an id replaces the older one (a compiler that got
+    leaner must lower its reserve)."""
+    if not cache_dir or not peaks:
         return
-    cur = load_durations(cache_dir)
-    for tid, labels in updates.items():
-        slot = cur.setdefault(tid, {})
-        for label, ms in labels.items():
-            slot[label] = int(ms)
-    atomic_write_json(Path(cache_dir) / "durations.json", {"schema": 1, "ids": cur})
+    cur = load_peaks(cache_dir)
+    for tid, mb in peaks.items():
+        if mb and mb > 0:
+            cur[tid] = round(float(mb), 1)
+    atomic_write_json(Path(cache_dir) / PEAKS_FILE, {"schema": 1, "peak_mb": cur})
+
+
+def save_durations(cache_dir, updates, peaks=None):
+    """Merge {id: {label: ms}} into durations.json (re-read just before the atomic write); `peaks` ({id: MB},
+    T780) is forwarded to `save_peaks`."""
+    if not cache_dir or not (updates or peaks):
+        return
+    if updates:
+        cur = load_durations(cache_dir)
+        for tid, labels in updates.items():
+            slot = cur.setdefault(tid, {})
+            for label, ms in labels.items():
+                slot[label] = int(ms)
+        atomic_write_json(Path(cache_dir) / "durations.json", {"schema": 1, "ids": cur})
+    save_peaks(cache_dir, peaks)
 
 
 def id_duration_ms(durations, tid):

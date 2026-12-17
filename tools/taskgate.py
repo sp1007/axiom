@@ -159,7 +159,9 @@ def main(argv=None):
     g.add_argument("--range", metavar="BASE..HEAD", help="change set = git diff BASE HEAD")
     g.add_argument("--changed", metavar="@FILE", help="change set = paths listed in FILE (one per line)")
     ap.add_argument("--compiler", default=None, help="compiler under test (default: axtest's default)")
-    ap.add_argument("-j", "--jobs", type=int, default=2)
+    ap.add_argument("-j", "--jobs", type=int, default=None, metavar="N",
+                    help="upper bound of tests in flight (default min(cpus, 8, floor(0.7 x available RAM / 1 GB)), "
+                         "at least 1, the axtest rule; T780). axtest additionally applies its memory-token scheduler")
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--seed", type=int, default=None, help="smoke seed (default: hash of the change set)")
     ap.add_argument("--json-out", metavar="PATH")
@@ -234,6 +236,16 @@ def gate(opts, root):
         change_args = ["@" + tmpf]
         change_src = "working tree of %s vs HEAD" % root.name
     cache_dir = Path(opts.cache_dir).resolve() if opts.cache_dir else axtest_cache.default_cache_dir(root)
+    # T780: the default -j follows the memory rule of axtest (an explicit -j stays an upper bound)
+    avail = axtest.available_ram_bytes()
+    cpus = os.cpu_count() or 1
+    jobs_explicit = opts.jobs is not None
+    if not jobs_explicit:
+        # project rule (owner decision 2026-11-13): gates run at most -j 2 unless -j is given explicitly
+        opts.jobs = min(2, axtest.default_jobs(avail, cpus))
+    jobs_source = "explicit upper bound" if jobs_explicit else (
+        "default min(2, cpus %d, 0.7 x %.1f GB free / 1 GB)" % (cpus, avail / axtest.GIB) if avail is not None
+        else "default min(2, cpus %d); free RAM unknown" % cpus)
     try:
         aff = axtest_affected.derive(root, change_args, tests, cache_dir)
     finally:
@@ -401,6 +413,8 @@ def gate(opts, root):
         "head": head.strip() if head else None,
         "compiler": (doc or {}).get("compiler") or opts.compiler,
         "jobs": opts.jobs,
+        "jobs_source": jobs_source,
+        "memory": (doc or {}).get("memory"),
         "change_source": change_src,
         "changed": aff.changed,
         "planned": planned,
@@ -549,7 +563,15 @@ def markdown(s):
     L = []
     L.append("### taskgate %s (`tools/taskgate.py`)" % s["task"])
     L.append("")
-    L.append("- root `%s`, HEAD `%s`, compiler `%s`, `-j %s`" % (s["root"], (s["head"] or "?")[:12], s["compiler"], s["jobs"]))
+    L.append("- root `%s`, HEAD `%s`, compiler `%s`, `-j %s` (%s)" % (
+        s["root"], (s["head"] or "?")[:12], s["compiler"], s["jobs"], s.get("jobs_source") or "explicit"))
+    mem = s.get("memory")
+    if mem and mem.get("budget_bytes") is not None:
+        L.append("- memory budget %.1f GB (0.8 x %.1f GB available at start); peak reserved %.1f GB, max %d tests in "
+                 "flight, %d oversize test(s) ran alone" % (
+                     mem["budget_bytes"] / (1 << 30), (mem.get("available_bytes") or 0) / (1 << 30),
+                     (mem.get("max_reserved_bytes") or 0) / (1 << 30), mem.get("max_running") or 0,
+                     mem.get("oversize_alone") or 0))
     L.append("- change set: %d file(s) (%s)" % (len(s["changed"]), s["change_source"]))
     for f in s["changed"][:60]:
         L.append("  - `%s`" % f)
