@@ -4888,9 +4888,21 @@ fn mb_pi_call_handler(b: mut_view<MirBuilder>, msg_op: view<MirOperand>, sp: vie
     if b.is_diverged {
         return;
     }
-    // The destination is a temporary of the handler's return type (`never`), as for any call of a `-> never` function
-    // (the MIR verifier checks the destination type of every call).
-    let ret_pl = mb_intr_temp(mut_view(*b), unsafe { (*fn_ax).ret_type.v }, sp);
+    mb_emit_diverging_call(mut_view(*b), view(callee_op), unsafe { (*fn_ax).ret_type.v }, args_arr, nargs, sp);
+}
+
+// Ends the current block with a call of `callee_op` whose continuation is an `unreachable` block. The destination is a
+// temporary of the callee's return type (`never` for a handler; the MIR verifier checks the destination type of every
+// call).
+fn mb_emit_diverging_call(
+    b: mut_view<MirBuilder>,
+    callee_op: view<MirOperand>,
+    ret_ty_v: u32,
+    args_arr: *mut MirOperand,
+    nargs: usize,
+    sp: view<Span>
+) {
+    let ret_pl = mb_intr_temp(mut_view(*b), ret_ty_v, sp);
     let ubb = mb_new_bb(mut_view(*b), false);
     let ubb_ptr = unsafe { mir_bb_at((*b.body).bbs, ubb.v as usize) };
     unsafe {
@@ -4903,7 +4915,7 @@ fn mb_pi_call_handler(b: mut_view<MirBuilder>, msg_op: view<MirOperand>, sp: vie
         (*bb).terminator.span.file.v = sp.file.v;
         (*bb).terminator.span.start = sp.start;
         (*bb).terminator.span.end = sp.end;
-        mir_copy_operand(mut_view((*bb).terminator.func), view(callee_op));
+        mir_copy_operand(mut_view((*bb).terminator.func), callee_op);
         (*bb).terminator.args = args_arr;
         (*bb).terminator.arg_count = nargs;
         mir_copy_place(mut_view((*bb).terminator.destination), view(ret_pl));
@@ -4913,6 +4925,95 @@ fn mb_pi_call_handler(b: mut_view<MirBuilder>, msg_op: view<MirOperand>, sp: vie
         (*bb).has_terminator = true;
     }
     b.is_diverged = true;
+}
+
+// T576 (SPEC-54 AXS-PAN-003 / AXS-PAN-005): the text of an explicit hosted `panic(msg)`.
+//   - a non-empty string constant (literal or `const`) becomes the text of the `MIR_TERM_ASSERT` itself (the oracle and
+//     both native modes already carry that text to the report and to `PanicError.message`);
+//   - any other `str` value (an empty literal, a runtime value) is passed to a call of the `panic` intrinsic item
+//     (`call panic(msg) -> unreachable`), which the oracle and the LIR lowering raise with the runtime text.
+// Returns false (nothing emitted) when the shape is not recognised, so the caller keeps the fixed text.
+fn mb_hosted_panic_text(b: mut_view<MirBuilder>, expr: *mut HirExpr, arg_op: view<MirOperand>, sp: view<Span>) -> bool {
+    let bool_ty_v = unsafe { (*b.thir).interner.t_bool.v };
+    if arg_op.kind == MIR_OP_CONST && arg_op.constant.kind == MIR_CONST_STR && arg_op.constant.str_len > 0 &&
+        (arg_op.constant.str_bytes as usize) != 0 {
+        let n = arg_op.constant.str_len;
+        let buf = unsafe { arena_alloc_raw(mut_view(*b.arena), n + 1, 1) };
+        let mut i: usize = 0;
+        while i < n {
+            unsafe {
+                *(buf + i) = *(arg_op.constant.str_bytes + i);
+            }
+            i = i + 1;
+        }
+        unsafe {
+            *(buf + n) = 0u8;
+        }
+        let false_op = mb_intr_const_op(bool_ty_v, 0u64);
+        let c = mb_intr_temp(mut_view(*b), bool_ty_v, sp);
+        mb_emit_assign_use(mut_view(*b), view(c), view(false_op), sp);
+        let c_op = mb_intr_copy_op(c);
+        mb_emit_assert_text(mut_view(*b), view(c_op), true, buf as *const u8, n, sp);
+        return true;
+    }
+    // Call form: resolve the `panic` item named by the callee path.
+    let callee_expr: *mut HirExpr = unsafe { (*expr).callee };
+    if (callee_expr as usize) == 0 {
+        return false;
+    }
+    let sym_v = unsafe { (*callee_expr).path.symbol.v };
+    if sym_v == 0u32 {
+        return false;
+    }
+    let item = mb_find_item_by_sym_thir(b.thir as *const Thir, b.hir, SymbolId { v: sym_v });
+    if (item as usize) == 0 || (unsafe { (*item).kind }) != HIR_ITEM_FN {
+        return false;
+    }
+    let fn_ty_id = mb_item_ty(mut_view(*b), item);
+    let fn_ax = unsafe { type_get(view((*b.thir).interner), TypeId { v: fn_ty_id.v }) };
+    if (fn_ax as usize) == 0 || (unsafe { (*fn_ax).param_count }) != 1 {
+        return false;
+    }
+    let param_ty_v = unsafe { (*typeid_at((*fn_ax).param_types, 0)).v };
+    let ret_ty_v = unsafe { (*fn_ax).ret_type.v };
+    let callee_op = MirOperand {
+        kind: MIR_OP_CONST,
+        location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        place: mir_local_place(0u32),
+        constant: MirConst {
+            ty: TypeId { v: fn_ty_id.v },
+            kind: MIR_CONST_FN,
+            val: (unsafe { (*item).symbol.v }) as u64,
+            str_bytes: 0 as *const u8,
+            str_len: 0,
+            sym: SymbolId { v: unsafe { (*item).symbol.v } },
+        },
+    };
+    // Same shape as the `@panic_handler` forwarding: `switch false [1: next] otherwise fail`, the call is in `fail`.
+    let false_op = mb_intr_const_op(bool_ty_v, 0u64);
+    let c = mb_intr_temp(mut_view(*b), bool_ty_v, sp);
+    mb_emit_assign_use(mut_view(*b), view(c), view(false_op), sp);
+    let c_op = mb_intr_copy_op(c);
+    let next_bb = mb_new_bb(mut_view(*b), false);
+    let fail_bb = mb_new_bb(mut_view(*b), false);
+    mb_emit_switch_single(mut_view(*b), view(c_op), 1u64, MirBbId { v: next_bb.v }, MirBbId { v: fail_bb.v }, sp);
+    b.curr_bb.v = fail_bb.v;
+    b.is_diverged = false;
+    let msg_pl = mb_intr_temp(mut_view(*b), param_ty_v, sp);
+    mb_emit_assign_use(mut_view(*b), view(msg_pl), arg_op, sp);
+    let args_arr = unsafe {
+        arena_alloc_raw(mut_view(*b.arena), size_of<MirOperand>(), align_of<MirOperand>()) as *mut MirOperand
+    };
+    let a_op = mb_intr_copy_op(msg_pl);
+    let da = unsafe { mir_op_at(args_arr, 0) };
+    unsafe {
+        mir_copy_operand(mut_view(*da), view(a_op));
+    }
+    mb_consume_op(mut_view(*b), view(a_op));
+    mb_emit_diverging_call(mut_view(*b), view(callee_op), ret_ty_v, args_arr, 1, sp);
+    b.curr_bb.v = next_bb.v;
+    b.is_diverged = false;
+    true
 }
 
 // The forwarding form of `mb_emit_assert` (see above). `pi_text` overrides the fixed message of `msg_kind` (e.g.
@@ -5007,6 +5108,27 @@ fn mb_emit_assert_pi(
         mb_pi_emit_checked(mut_view(*b), cond, expected, msg_kind, pi_text, pi_msg_op, sp);
         return;
     }
+    let mut msg_len: usize = 0;
+    let msg_ptr = unsafe {
+        mb_alloc_msg_kind(mut_view(*b.arena), msg_kind, mut_view(msg_len))
+    };
+    mb_emit_assert_text(mut_view(*b), cond, expected, msg_ptr, msg_len, sp);
+}
+
+// T576: the hosted `MIR_TERM_ASSERT` carrying an explicit message text (`msg_ptr` points to `msg_len` bytes in the
+// arena, NUL-terminated). The fixed texts of the built-in checks come from `mb_alloc_msg_kind`; the text of a
+// `panic("...")` literal is the literal itself.
+fn mb_emit_assert_text(
+    b: mut_view<MirBuilder>,
+    cond: view<MirOperand>,
+    expected: bool,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sp: view<Span>
+) {
+    if b.is_diverged {
+        return;
+    }
     mb_consume_op(mut_view(*b), cond);
     let next_bb = mb_new_bb(mut_view(*b), false);
     let ubb = mb_new_bb(mut_view(*b), false);
@@ -5017,10 +5139,6 @@ fn mb_emit_assert_pi(
         mir_term_zero(mut_view((*ubb_ptr).terminator), MIR_TERM_UNREACHABLE);
         (*ubb_ptr).has_terminator = true;
     }
-    let mut msg_len: usize = 0;
-    let msg_ptr = unsafe {
-        mb_alloc_msg_kind(mut_view(*b.arena), msg_kind, mut_view(msg_len))
-    };
     let bb = unsafe {
         mir_bb_at((*b.body).bbs, b.curr_bb.v as usize)
     };
@@ -11651,7 +11769,10 @@ fn mb_try_build_intrinsic_call(
             };
             let bool_ty_v = unsafe { (*b.thir).interner.t_bool.v };
             let false_op = mb_intr_const_op(bool_ty_v, 0u64);
-            if argc == 1 && iref.desc.op != INTR_OP_UNREACHABLE && mb_pi_enabled(mut_view(*b)) {
+            if argc == 1 && iref.desc.op != INTR_OP_UNREACHABLE && !mb_pi_enabled(mut_view(*b)) &&
+                mb_hosted_panic_text(mut_view(*b), expr, view(arg_op), sp) {
+                // T576: the message of an explicit `panic(msg)` was carried to the panic report.
+            } else if argc == 1 && iref.desc.op != INTR_OP_UNREACHABLE && mb_pi_enabled(mut_view(*b)) {
                 // T514c: the `Str` message of `panic(msg)` reaches the `@panic_handler` through `PanicInfo.message`.
                 let c = mb_intr_temp(mut_view(*b), bool_ty_v, sp);
                 mb_emit_assign_use(mut_view(*b), view(c), view(false_op), sp);

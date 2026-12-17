@@ -174,8 +174,12 @@ def main():
         e = expect(r, 101, b"exe fiber contained\n44\n33\nexe thread contained\n", "two modules " + opt)
         if e:
             return fail(e)
-        if r.stderr.count(b"panic: explicit panic") != 5:
+        # T576: every panic reports the text of its own literal (the fixed `explicit panic` is gone).
+        if r.stderr.count(b"panic: ") != 5 or b"explicit panic" in r.stderr:
             return fail("two modules %s: expected 5 panic messages: %r" % (opt, r.stderr))
+        for text in (b"panic: dll fiber\n", b"panic: dll thread\n", b"panic: dll plain\n", b"panic: exe fiber\n", b"panic: exe thread\n"):
+            if r.stderr.count(text) != 1:
+                return fail("two modules %s: expected one %r: %r" % (opt, text, r.stderr))
 
     (tmp / "rt.c").write_text(RT_C, encoding="utf-8", newline="\n")
     steps = (

@@ -1473,6 +1473,49 @@ fn get_fn_sym_name(
     lb_alloc_sym_u32_cstr(b.arena, 187, 8, sym_v, false, StrView { ptr: 0 as *const u8, len: 0 })
 }
 
+// T576 (fix round 1): true when `sym_v` names a free function item carrying the `@intrinsic` attribute (the std
+// `panic` / `catch_unwind` / `resume_unwind` declarations). A user function of the same name has no such attribute and
+// is lowered as an ordinary call. Same lookup order as `get_fn_sym_name` (symbol cache, then the item list).
+fn lb_fn_sym_is_intrinsic(b: view<LirBuilder>, sym_v: u32) -> bool {
+    if sym_v == 0u32 || (b.hir as usize) == 0 || (b.str_in as usize) == 0 {
+        return false;
+    }
+    let c = lb_get_sym_cache(b);
+    if (c as usize) != 0 {
+        let cap = unsafe { (*c).fn_cap };
+        if cap > 0 {
+            let keys = unsafe { (*c).fn_keys };
+            let vals = unsafe { (*c).fn_vals };
+            let mask = cap - 1;
+            let mut slot = lb_sym_hash(sym_v) & mask;
+            while true {
+                let k = unsafe { *lb_u32_at(keys, slot) };
+                if k == 0u32 {
+                    break;
+                }
+                if k == sym_v {
+                    let raw = unsafe { *lb_usize_at(vals, slot) };
+                    let it_ptr = (raw & (0xFFFFFFFFFFFFFFFFusize ^ 1usize)) as *mut HirItem;
+                    if (it_ptr as usize) == 0 {
+                        return false;
+                    }
+                    return has_intrinsic_attr(unsafe { (*it_ptr).attrs }, b.str_in);
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        return false;
+    }
+    let mut it: *mut HirItem = unsafe { (*b.hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).symbol.v }) == sym_v {
+            return has_intrinsic_attr(unsafe { (*it).attrs }, b.str_in);
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
 fn get_const_table_sym_name(
     b: view<LirBuilder>,
     sym_v: u32
@@ -7871,7 +7914,9 @@ fn lower_resume_unwind_call(b: mut_view<LirBuilder>, args: *mut MirOperand, bb_i
         let eight = emit_const(mut_view(*b), 8u64, usize_ty);
         let la = emit_offset(mut_view(*b), eaddr, eight);
         let l = emit_load(mut_view(*b), la, usize_ty);
-        lb_emit_rt_call(mut_view(*b), "axiom_panic", 2, p, l, 0u32);
+        // T576: `__ax_unwind_report(ptr, len)` writes `panic: <message>\n` (the report of an abort-mode panic site) and
+        // ends the process with 101; `axiom_panic` itself writes the bytes it is given unchanged.
+        lb_emit_rt_call(mut_view(*b), "__ax_unwind_report", 2, p, l, 0u32);
     }
     finish_jmp_bb(mut_view(*b), bb_idx, bb_idx as u32);
 }
@@ -7909,12 +7954,23 @@ fn lower_call_terminator(b: mut_view<LirBuilder>, mbb: *const MirBb, mir_bb_idx:
     // T523: `std.panic.catch_unwind` / `resume_unwind` intrinsics.
     if func_op.kind == MIR_OP_CONST && arg_count == 1 && (cty as usize) != 0 && cty_k == TY_FN {
         let isv = get_fn_sym_name(view(*b), const_sym_v(func_op));
-        if (isv.ptr as usize) != 0 {
+        // T576 (fix round 1): the name alone is not enough (`fn panic(code: i32) -> i32` is an ordinary user function);
+        // the callee must be an `@intrinsic` item.
+        if (isv.ptr as usize) != 0 && lb_fn_sym_is_intrinsic(view(*b), const_sym_v(func_op)) {
             if lb_sym_is(isv, "catch_unwind") {
                 lower_catch_unwind_call(mut_view(*b), args, dest_place, bb_idx, call_target_v);
                 return;
             }
             if lb_sym_is(isv, "resume_unwind") {
+                lower_resume_unwind_call(mut_view(*b), args, b.cur_bb, unsafe { (*mbb).terminator.call_unwind.v });
+                return;
+            }
+            // T576: `panic(msg)` whose text is only known at run time (the MIR builder emits this call for a
+            // non-constant or empty `str`; a non-empty constant text is the message of a `MIR_TERM_ASSERT`). The
+            // argument is a place holding the `Str` `{ptr, len}`, exactly the layout `resume_unwind` reads from the
+            // first field of a `PanicError`: raise it through the same runtime routine (`--panic unwind`) or report it
+            // through `axiom_panic` (`--panic abort`).
+            if lb_sym_is(isv, "panic") {
                 lower_resume_unwind_call(mut_view(*b), args, b.cur_bb, unsafe { (*mbb).terminator.call_unwind.v });
                 return;
             }
