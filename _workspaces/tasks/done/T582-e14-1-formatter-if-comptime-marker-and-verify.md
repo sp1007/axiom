@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T580]
 priority: 177
-status: doing
+status: done
 attempts: 1
-paths: [compiler/fmt/printer, compiler/fmt/verify, tests/fmt/if_comptime, tools/affected_map.txt]
+paths: [compiler/fmt/printer, compiler/fmt/verify, tests/fmt/if_comptime, tools/affected_map.txt, tests/smoke.list]
 locks: []
 spec: [spec/SPEC-02-grammar.md, spec/decisions/ADR-0062-if-comptime-surface.md, tasks/0346]
 covers: []
 started: 2026-12-17 14:27:13
+finished: 2026-12-17 21:08:09
 ---
 # T582 — E14.1 — Formatter prints the `if comptime` marker and the AST-equivalence verifier checks it
 
@@ -68,3 +69,4 @@ Found by the T580 QA gate (F1); ADR-0062 Consequences name the formatter as affe
 ## Log
 - 2026-12-17 created by architect from T580 QA follow-up F1 (no open task owned compiler/fmt for the marker)
 - 2026-12-17 14:27:13 started (attempt 1) 
+- 2026-12-17 21:08:09 accepted by QA -> done
