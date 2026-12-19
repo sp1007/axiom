@@ -20,6 +20,8 @@ use compiler.diag.code.diag_code
 use compiler.diag.code.AX_LINK_UNDEFINED_SYMBOL
 use compiler.diag.code.AX_LINK_DUPLICATE_SYMBOL
 use compiler.diag.code.AX_LINK_BAD_OBJECT
+use compiler.diag.code.AX_LINK_RELOC_OUT_OF_RANGE
+use compiler.diag.code.AX_LINK_IMAGE_TOO_LARGE
 use compiler.diag.emitter.DiagLabel
 use compiler.diag.emitter.DiagFix
 use compiler.diag.emitter.DiagDataValue
@@ -155,6 +157,8 @@ use compiler.link.pe.linker_dup_bytes
 use compiler.link.pe.linker_dup_cstr
 use compiler.link.pe.linker_get_or_create_section_full
 use compiler.link.pe.linker_section_at
+use compiler.link.pe.linker_global_at
+use compiler.link.pe.PeReloc
 use compiler.link.pe.linker_find_section_str
 use compiler.link.pe.linker_get_or_create_section
 use compiler.link.pe.linker_get_or_create_section_str
@@ -1028,15 +1032,15 @@ pub fn linker_load_coff_object_ex(
                 let off: u32 = msec_base + rel.virtual_address;
                 let mut addend: i64 = 0i64;
                 if rel.reloc_type == IMAGE_REL_AMD64_ADDR64 {
-                    if off + 8u32 <= msec_size {
+                    if (msec_data as usize) != 0 && off + 8u32 <= msec_size {
                         addend = pe_read_i64_le(msec_data, off as usize);
                     }
                 } else if rel.reloc_type == IMAGE_REL_AMD64_SECTION {
-                    if off + 2u32 <= msec_size {
+                    if (msec_data as usize) != 0 && off + 2u32 <= msec_size {
                         addend = (coff_read_u16_le(msec_data, off as usize)) as i64;
                     }
                 } else {
-                    if off + 4u32 <= msec_size {
+                    if (msec_data as usize) != 0 && off + 4u32 <= msec_size {
                         addend = (coff_read_i32_le(msec_data, off as usize)) as i64;
                     }
                 }
@@ -1123,8 +1127,13 @@ pub fn linker_load_coff_file(ctx: mut_view<LinkerContext>, path_ptr: *const u8, 
 // 6. Assigns RVAs (`SectionAlignment = 0x1000`) and raw file offsets (`FileAlignment = 0x200`)
 // to all merged sections in `ctx`. Returns `SizeOfImage` (final `current_rva`).
 pub fn linker_assign_rvas(ctx: mut_view<LinkerContext>, file_align: u32, sec_align: u32) -> u32 {
-    let mut current_rva: u32 = sec_align;
-    let mut current_raw: u32 = pe_compute_headers_size(ctx.num_sections, file_align);
+    // T785 (ADR-0064 D7): RVAs and raw offsets are accumulated in u64 so an image of 4 GiB or more cannot wrap. A
+    // section placed at or beyond 4 GiB gets the saturated RVA 0xFFFFFFFF and the return value saturates the same way;
+    // `linker_apply_relocations*` then reports `AX_LINK_IMAGE_TOO_LARGE` before it patches anything.
+    let sa: u64 = if sec_align <= 1u32 { 1u64 } else { sec_align as u64 };
+    let fa: u64 = if file_align <= 1u32 { 1u64 } else { file_align as u64 };
+    let mut current_rva: u64 = sa;
+    let mut current_raw: u64 = pe_compute_headers_size(ctx.num_sections, file_align) as u64;
 
     let mut i: usize = 0;
     while i < ctx.num_sections {
@@ -1134,20 +1143,319 @@ pub fn linker_assign_rvas(ctx: mut_view<LinkerContext>, file_align: u32, sec_ali
         let is_pure_bss = (sec_chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0u32 &&
                           (sec_chars & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0u32;
         unsafe {
-            (*sec).rva = current_rva;
-            (*sec).raw_ptr = if is_pure_bss { 0u32 } else { current_raw };
+            (*sec).rva = if current_rva > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { current_rva as u32 };
+            (*sec).raw_ptr = if is_pure_bss {
+                0u32
+            } else if current_raw > 0xFFFFFFFFu64 {
+                0xFFFFFFFFu32
+            } else {
+                current_raw as u32
+            };
         }
-        current_rva = pe_align_up_u32(current_rva + sec_size, sec_align);
+        current_rva = ((current_rva + (sec_size as u64) + sa - 1u64) / sa) * sa;
         if !is_pure_bss {
-            current_raw = pe_align_up_u32(current_raw + sec_size, file_align);
+            current_raw = ((current_raw + (sec_size as u64) + fa - 1u64) / fa) * fa;
         }
         i = i + 1;
     }
-    current_rva
+    if current_rva > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { current_rva as u32 }
+}
+
+// --- T785 (ADR-0064 D7, SPEC-27 section 5 item 2): range-checked relocation patching ---
+
+// `SizeOfImage` limit for RIP-relative x64 code (REL32 reach is +/- 2 GiB).
+pub const LNK_IMAGE_SIZE_LIMIT: u64 = 0x80000000u64;
+
+fn lnk_put_dec_u64(b: mut_view<CoffBuf>, v: u64) {
+    if v == 0u64 {
+        coff_buf_put_u8(mut_view(*b), 48u8);
+        return;
+    }
+    let mut tmp: [20]u8 = [0u8; 20];
+    let mut n: usize = 0;
+    let mut x: u64 = v;
+    while x > 0u64 {
+        tmp[n] = 48u8 + ((x % 10u64) as u8);
+        x = x / 10u64;
+        n = n + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        coff_buf_put_u8(mut_view(*b), tmp[n]);
+    }
+}
+
+fn lnk_put_dec_i64(b: mut_view<CoffBuf>, v: i64) {
+    if v < 0i64 {
+        coff_buf_put_u8(mut_view(*b), 45u8);
+        lnk_put_dec_u64(mut_view(*b), ((0i64 - 1i64 - v) as u64) + 1u64);
+    } else {
+        lnk_put_dec_u64(mut_view(*b), v as u64);
+    }
+}
+
+fn lnk_make_int_data_entry(key_ptr: *const u8, key_len: usize, v: i64) -> DiagDataEntry {
+    DiagDataEntry {
+        key: StrView { ptr: key_ptr, len: key_len },
+        value: DiagDataValue {
+            kind: DiagDataKind.Integer,
+            str_val: StrView { ptr: 0 as *const u8, len: 0 },
+            int_val: v,
+            bool_val: false,
+            list_items: 0 as *mut StrView,
+            list_count: 0,
+        },
+    }
+}
+
+// Name of the symbol a relocation targets: its by-name reference, else the global defined at the same-object target
+// (`dsec` + `doffset`), else `fallback`.
+fn lnk_reloc_symbol_name(ctx: view<LinkerContext>, r: *mut PeReloc, fallback: *const u8) -> *const u8 {
+    let n = unsafe { (*r).sym_name };
+    if (n as usize) != 0 {
+        return n;
+    }
+    let dsec = unsafe { (*r).dsec };
+    let doff = unsafe { (*r).doffset };
+    let mut gi: usize = 0;
+    while gi < ctx.num_globals {
+        let g = linker_global_at(ctx, gi);
+        if (g as usize) != 0 && (unsafe { (*g).defined }) && (unsafe { (*g).sec }) == dsec && (unsafe { (*g).offset }) == doff &&
+           (unsafe { (*g).name as usize }) != 0 {
+            return unsafe { (*g).name };
+        }
+        gi = gi + 1;
+    }
+    fallback
+}
+
+// `AX_LINK_RELOC_OUT_OF_RANGE`: data = symbol, section (of the patched field), offset (within that merged section), type
+// (COFF relocation type number) and the out-of-range value. No output file is produced after it.
+pub fn linker_report_reloc_out_of_range(ctx: view<LinkerContext>, diag: *mut DiagSink, r: *mut PeReloc, is_signed: bool, val: i64) {
+    if (diag as usize) == 0 {
+        return;
+    }
+    let p1: [30]u8 = [114u8, 101u8, 108u8, 111u8, 99u8, 97u8, 116u8, 105u8, 111u8, 110u8, 32u8, 111u8, 117u8, 116u8, 32u8, 111u8, 102u8, 32u8, 114u8, 97u8, 110u8, 103u8, 101u8, 58u8, 32u8, 116u8, 121u8, 112u8, 101u8, 32u8]; // "relocation out of range: type "
+    let p2: [5]u8 = [32u8, 116u8, 111u8, 32u8, 39u8]; // " to '"
+    let p3: [14]u8 = [39u8, 32u8, 105u8, 110u8, 32u8, 115u8, 101u8, 99u8, 116u8, 105u8, 111u8, 110u8, 32u8, 39u8]; // "' in section '"
+    let p4: [12]u8 = [39u8, 32u8, 97u8, 116u8, 32u8, 111u8, 102u8, 102u8, 115u8, 101u8, 116u8, 32u8]; // "' at offset "
+    let p5: [8]u8 = [58u8, 32u8, 118u8, 97u8, 108u8, 117u8, 101u8, 32u8]; // ": value "
+    let p6: [38]u8 = [32u8, 100u8, 111u8, 101u8, 115u8, 32u8, 110u8, 111u8, 116u8, 32u8, 102u8, 105u8, 116u8, 32u8, 105u8, 110u8, 32u8, 97u8, 32u8, 115u8, 105u8, 103u8, 110u8, 101u8, 100u8, 32u8, 51u8, 50u8, 45u8, 98u8, 105u8, 116u8, 32u8, 102u8, 105u8, 101u8, 108u8, 100u8]; // " does not fit in a signed 32-bit field"
+    let p7: [41]u8 = [32u8, 100u8, 111u8, 101u8, 115u8, 32u8, 110u8, 111u8, 116u8, 32u8, 102u8, 105u8, 116u8, 32u8, 105u8, 110u8, 32u8, 97u8, 110u8, 32u8, 117u8, 110u8, 115u8, 105u8, 103u8, 110u8, 101u8, 100u8, 32u8, 51u8, 50u8, 45u8, 98u8, 105u8, 116u8, 32u8, 102u8, 105u8, 101u8, 108u8, 100u8]; // " does not fit in an unsigned 32-bit field"
+    let k_sym: [6]u8 = [115u8, 121u8, 109u8, 98u8, 111u8, 108u8]; // "symbol"
+    let k_sec: [7]u8 = [115u8, 101u8, 99u8, 116u8, 105u8, 111u8, 110u8]; // "section"
+    let k_off: [6]u8 = [111u8, 102u8, 102u8, 115u8, 101u8, 116u8]; // "offset"
+    let k_typ: [4]u8 = [116u8, 121u8, 112u8, 101u8]; // "type"
+    let k_val: [5]u8 = [118u8, 97u8, 108u8, 117u8, 101u8]; // "value"
+    let unk: [7]u8 = [60u8, 108u8, 111u8, 99u8, 97u8, 108u8, 62u8]; // "<local>"
+    let r_sec = unsafe { (*r).sec };
+    let r_off = unsafe { (*r).offset };
+    let r_type = unsafe { (*r).reloc_type };
+    let unk_name: *const u8 = unsafe { address_of(unk[0]) };
+    let sym_name: *const u8 = lnk_reloc_symbol_name(ctx, r, unk_name);
+    let sym_len = cstr_len(sym_name);
+    let sec_name: *const u8 = if (r_sec as usize) == 0 {
+        unk_name
+    } else if (unsafe { (*r_sec).long_name as usize }) != 0 {
+        unsafe { (*r_sec).long_name }
+    } else {
+        unsafe { address_of((*r_sec).name[0]) as *const u8 }
+    };
+    let sec_len = cstr_len(sec_name);
+
+    let mut buf = coff_buf_with_capacity(160 + sym_len + sec_len);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(p1[0]) }, 30);
+    lnk_put_dec_u64(mut_view(buf), r_type as u64);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(p2[0]) }, 5);
+    coff_buf_put_bytes(mut_view(buf), sym_name, sym_len);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(p3[0]) }, 14);
+    coff_buf_put_bytes(mut_view(buf), sec_name, sec_len);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(p4[0]) }, 12);
+    lnk_put_dec_u64(mut_view(buf), r_off as u64);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(p5[0]) }, 8);
+    lnk_put_dec_i64(mut_view(buf), val);
+    if is_signed {
+        coff_buf_put_bytes(mut_view(buf), unsafe { address_of(p6[0]) }, 38);
+    } else {
+        coff_buf_put_bytes(mut_view(buf), unsafe { address_of(p7[0]) }, 41);
+    }
+    let msg_len = buf.len;
+    coff_buf_put_u8(mut_view(buf), 0u8);
+
+    let mut entries: [5]DiagDataEntry = [
+        lnk_make_str_data_entry(unsafe { address_of(k_sym[0]) }, 6, sym_name, sym_len),
+        lnk_make_str_data_entry(unsafe { address_of(k_sec[0]) }, 7, sec_name, sec_len),
+        lnk_make_int_data_entry(unsafe { address_of(k_off[0]) }, 6, r_off as i64),
+        lnk_make_int_data_entry(unsafe { address_of(k_typ[0]) }, 4, r_type as i64),
+        lnk_make_int_data_entry(unsafe { address_of(k_val[0]) }, 5, val),
+    ];
+    let d = Diagnostic {
+        code: diag_code(AX_LINK_RELOC_OUT_OF_RANGE),
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: buf.ptr as *const u8, len: msg_len },
+        primary: span_none(),
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: unsafe { address_of(entries[0]) as *mut DiagDataEntry },
+        data_count: 5,
+    };
+    diag_sink_report(unsafe { mut_view(*diag) }, view(d));
+    coff_buf_free(mut_view(buf));
+}
+
+// End of the last section (page aligned) in u64: the `SizeOfImage` the section table describes. A section whose RVA
+// saturated (`linker_assign_rvas`) or whose size saturated (`linker_append_section_data_pad`) puts this at 4 GiB or more.
+pub fn linker_image_extent(ctx: view<LinkerContext>) -> u64 {
+    let mut ext: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(ctx, i);
+        let end: u64 = (unsafe { (*sec).rva } as u64) + (unsafe { (*sec).size } as u64);
+        if end > ext {
+            ext = end;
+        }
+        i = i + 1;
+    }
+    ((ext + 0xFFFu64) / 0x1000u64) * 0x1000u64
+}
+
+// `AX_LINK_IMAGE_TOO_LARGE`: data = size_of_image, limit.
+pub fn linker_report_image_too_large(diag: *mut DiagSink, extent: u64) {
+    if (diag as usize) == 0 {
+        return;
+    }
+    let q1: [29]u8 = [105u8, 109u8, 97u8, 103u8, 101u8, 32u8, 116u8, 111u8, 111u8, 32u8, 108u8, 97u8, 114u8, 103u8, 101u8, 58u8, 32u8, 83u8, 105u8, 122u8, 101u8, 79u8, 102u8, 73u8, 109u8, 97u8, 103u8, 101u8, 32u8]; // "image too large: SizeOfImage "
+    let q2: [44]u8 = [32u8, 98u8, 121u8, 116u8, 101u8, 115u8, 32u8, 101u8, 120u8, 99u8, 101u8, 101u8, 100u8, 115u8, 32u8, 116u8, 104u8, 101u8, 32u8, 108u8, 105u8, 109u8, 105u8, 116u8, 32u8, 111u8, 102u8, 32u8, 50u8, 49u8, 52u8, 55u8, 52u8, 56u8, 51u8, 54u8, 52u8, 56u8, 32u8, 98u8, 121u8, 116u8, 101u8, 115u8]; // " bytes exceeds the limit of 2147483648 bytes"
+    let k_size: [13]u8 = [115u8, 105u8, 122u8, 101u8, 95u8, 111u8, 102u8, 95u8, 105u8, 109u8, 97u8, 103u8, 101u8]; // "size_of_image"
+    let k_lim: [5]u8 = [108u8, 105u8, 109u8, 105u8, 116u8]; // "limit"
+    let mut buf = coff_buf_with_capacity(96);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(q1[0]) }, 29);
+    lnk_put_dec_u64(mut_view(buf), extent);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(q2[0]) }, 44);
+    let msg_len = buf.len;
+    coff_buf_put_u8(mut_view(buf), 0u8);
+    let mut entries: [2]DiagDataEntry = [
+        lnk_make_int_data_entry(unsafe { address_of(k_size[0]) }, 13, extent as i64),
+        lnk_make_int_data_entry(unsafe { address_of(k_lim[0]) }, 5, LNK_IMAGE_SIZE_LIMIT as i64),
+    ];
+    let d = Diagnostic {
+        code: diag_code(AX_LINK_IMAGE_TOO_LARGE),
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: buf.ptr as *const u8, len: msg_len },
+        primary: span_none(),
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: unsafe { address_of(entries[0]) as *mut DiagDataEntry },
+        data_count: 2,
+    };
+    diag_sink_report(unsafe { mut_view(*diag) }, view(d));
+    coff_buf_free(mut_view(buf));
+}
+
+// Image-size gate of the relocation passes. `unrepresentable_only == true` (before any relocation is patched) rejects
+// only images whose RVAs cannot be represented in 32 bits; `false` (after every relocation passed its range check)
+// applies the 2 GiB limit. A relocation that overflows is reported first (it names the symbol and offset); the size
+// diagnostic is the fallback for an image that is too large while every relocation still fits.
+pub fn linker_check_image_size(ctx: view<LinkerContext>, diag: *mut DiagSink, unrepresentable_only: bool) -> bool {
+    let ext = linker_image_extent(ctx);
+    let limit: u64 = if unrepresentable_only { 0x100000000u64 } else { LNK_IMAGE_SIZE_LIMIT + 1u64 };
+    if ext >= limit {
+        linker_report_image_too_large(diag, ext);
+        return false;
+    }
+    true
+}
+
+// The one patch helper of both relocation loops (`linker_apply_relocations`, `linker_apply_relocations_v2`). Every
+// 32-bit field is range-checked BEFORE it is written; an overflow reports `AX_LINK_RELOC_OUT_OF_RANGE` and returns false
+// (the caller emits no output):
+//   REL32 / REL32_1..5   signed 32-bit    S + A - (P + 4)   (the pre-T785 displacement formula, k is not subtracted)
+//   ADDR32NB, SECREL     unsigned 32-bit  S_rva + A,  offset in section + A
+//   ADDR32               unsigned 32-bit  final VA = image_base + S_rva + A
+// `ADDR64` is 64-bit (no check needed) and `SECTION` is the 16-bit section index.
+pub fn linker_patch_reloc(
+    ctx: view<LinkerContext>,
+    r: *mut PeReloc,
+    target_sec: *mut MergedSection,
+    target_off: u32,
+    sym_rva: u32,
+    image_base: u64,
+    diag: *mut DiagSink
+) -> bool {
+    let r_sec = unsafe { (*r).sec };
+    let r_off = unsafe { (*r).offset };
+    let reloc_rva: u32 = (unsafe { (*r_sec).rva }) + r_off;
+    let r_data = unsafe { (*r_sec).data };
+    let r_type = unsafe { (*r).reloc_type };
+    let r_addend = unsafe { (*r).addend };
+
+    let is_rel32 = r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5);
+    let is_u32 = r_type == IMAGE_REL_AMD64_ADDR32NB || r_type == IMAGE_REL_AMD64_ADDR32 || r_type == IMAGE_REL_AMD64_SECREL;
+    if is_rel32 || is_u32 || r_type == IMAGE_REL_AMD64_ADDR64 || r_type == IMAGE_REL_AMD64_SECTION {
+        if (r_data as usize) == 0 {
+            // A relocation inside a size-only (uninitialised) section has no bytes to patch.
+            linker_report_bad_object(diag);
+            return false;
+        }
+    }
+
+    if is_rel32 {
+        let val: i64 = (sym_rva as i64) - (reloc_rva as i64) - 4i64 + r_addend;
+        if val < (0i64 - 2147483648i64) || val > 2147483647i64 {
+            linker_report_reloc_out_of_range(ctx, diag, r, true, val);
+            return false;
+        }
+        pe_write_i32_le(r_data, r_off as usize, val as i32);
+    } else if r_type == IMAGE_REL_AMD64_ADDR64 {
+        let val: u64 = image_base + (sym_rva as u64) + (r_addend as u64);
+        coff_write_u64_le(r_data, r_off as usize, val);
+    } else if is_u32 {
+        let val: i64 = if r_type == IMAGE_REL_AMD64_ADDR32NB {
+            (sym_rva as i64) + r_addend
+        } else if r_type == IMAGE_REL_AMD64_ADDR32 {
+            (image_base as i64) + (sym_rva as i64) + r_addend
+        } else {
+            (target_off as i64) + r_addend
+        };
+        if val < 0i64 || val > 4294967295i64 {
+            linker_report_reloc_out_of_range(ctx, diag, r, false, val);
+            return false;
+        }
+        pe_write_i32_le(r_data, r_off as usize, val as i32);
+    } else if r_type == IMAGE_REL_AMD64_SECTION {
+        let mut sec_idx_1based: u16 = 1u16;
+        let mut sk: usize = 0;
+        while sk < ctx.num_sections {
+            if linker_section_at(ctx, sk) == target_sec {
+                sec_idx_1based = (sk + 1) as u16;
+                break;
+            }
+            sk = sk + 1;
+        }
+        let val16: u16 = sec_idx_1based + (r_addend as u16);
+        coff_write_u16_le(r_data, r_off as usize, val16);
+    }
+    true
 }
 
 // 8. Resolves and patches all relocations in `ctx`. Reports `AX_LINK_UNDEFINED_SYMBOL` on failure.
 pub fn linker_apply_relocations(ctx: mut_view<LinkerContext>, image_base: u64, diag: *mut DiagSink) -> bool {
+    // T785: an image whose RVAs overflowed 32 bits is rejected before anything is patched.
+    if !linker_check_image_size(view(*ctx), diag, true) {
+        return false;
+    }
     let mut i: usize = 0;
     while i < ctx.num_relocs {
         let r = linker_reloc_at(view(*ctx), i);
@@ -1172,43 +1480,14 @@ pub fn linker_apply_relocations(ctx: mut_view<LinkerContext>, image_base: u64, d
             sym_rva = (unsafe { (*target_sec).rva }) + target_off;
         }
 
-        let r_sec = unsafe { (*r).sec };
-        let r_off = unsafe { (*r).offset };
-        let reloc_rva: u32 = (unsafe { (*r_sec).rva }) + r_off;
-        let r_data = unsafe { (*r_sec).data };
-        let r_type = unsafe { (*r).reloc_type };
-        let r_addend = unsafe { (*r).addend };
-
-        if r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5) {
-            let val: i64 = (sym_rva as i64) - (reloc_rva as i64) - 4i64 + r_addend;
-            pe_write_i32_le(r_data, r_off as usize, val as i32);
-        } else if r_type == IMAGE_REL_AMD64_ADDR64 {
-            let val: u64 = image_base + (sym_rva as u64) + (r_addend as u64);
-            coff_write_u64_le(r_data, r_off as usize, val);
-        } else if r_type == IMAGE_REL_AMD64_ADDR32NB {
-            let val32: i32 = ((sym_rva as i64) + r_addend) as i32;
-            pe_write_i32_le(r_data, r_off as usize, val32);
-        } else if r_type == IMAGE_REL_AMD64_ADDR32 {
-            let val32: i32 = ((image_base as i64) + (sym_rva as i64) + r_addend) as i32;
-            pe_write_i32_le(r_data, r_off as usize, val32);
-        } else if r_type == IMAGE_REL_AMD64_SECREL {
-            let val32: i32 = ((target_off as i64) + r_addend) as i32;
-            pe_write_i32_le(r_data, r_off as usize, val32);
-        } else if r_type == IMAGE_REL_AMD64_SECTION {
-            let mut sec_idx_1based: u16 = 1u16;
-            let mut sk: usize = 0;
-            while sk < ctx.num_sections {
-                if linker_section_at(view(*ctx), sk) == target_sec {
-                    sec_idx_1based = (sk + 1) as u16;
-                    break;
-                }
-                sk = sk + 1;
-            }
-            let val16: u16 = sec_idx_1based + (r_addend as u16);
-            coff_write_u16_le(r_data, r_off as usize, val16);
+        if !linker_patch_reloc(view(*ctx), r, target_sec, target_off, sym_rva, image_base, diag) {
+            return false;
         }
 
         i = i + 1;
+    }
+    if !linker_check_image_size(view(*ctx), diag, false) {
+        return false;
     }
     true
 }
@@ -5099,15 +5378,15 @@ pub fn linker_load_coff_object_v2(
                 let off: u32 = msec_base + rel.virtual_address;
                 let mut addend: i64 = 0i64;
                 if rel.reloc_type == IMAGE_REL_AMD64_ADDR64 {
-                    if off + 8u32 <= msec_size {
+                    if (msec_data as usize) != 0 && off + 8u32 <= msec_size {
                         addend = pe_read_i64_le(msec_data, off as usize);
                     }
                 } else if rel.reloc_type == IMAGE_REL_AMD64_SECTION {
-                    if off + 2u32 <= msec_size {
+                    if (msec_data as usize) != 0 && off + 2u32 <= msec_size {
                         addend = (coff_read_u16_le(msec_data, off as usize)) as i64;
                     }
                 } else {
-                    if off + 4u32 <= msec_size {
+                    if (msec_data as usize) != 0 && off + 4u32 <= msec_size {
                         addend = (coff_read_i32_le(msec_data, off as usize)) as i64;
                     }
                 }
@@ -5326,6 +5605,10 @@ pub fn linker_apply_relocations_v2(
     image_base: u64,
     diag: *mut DiagSink
 ) -> bool {
+    // T785: an image whose RVAs overflowed 32 bits is rejected before anything is patched.
+    if !linker_check_image_size(view(*ctx), diag, true) {
+        return false;
+    }
     let mut i: usize = 0;
     while i < ctx.num_relocs {
         let r = linker_reloc_at(view(*ctx), i);
@@ -5350,42 +5633,14 @@ pub fn linker_apply_relocations_v2(
             sym_rva = (unsafe { (*target_sec).rva }) + target_off;
         }
 
-        let r_off = unsafe { (*r).offset };
-        let reloc_rva: u32 = (unsafe { (*r_sec).rva }) + r_off;
-        let r_data = unsafe { (*r_sec).data };
-        let r_type = unsafe { (*r).reloc_type };
-        let r_addend = unsafe { (*r).addend };
-
-        if r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5) {
-            let val: i64 = (sym_rva as i64) - (reloc_rva as i64) - 4i64 + r_addend;
-            pe_write_i32_le(r_data, r_off as usize, val as i32);
-        } else if r_type == IMAGE_REL_AMD64_ADDR64 {
-            let val: u64 = image_base + (sym_rva as u64) + (r_addend as u64);
-            coff_write_u64_le(r_data, r_off as usize, val);
-        } else if r_type == IMAGE_REL_AMD64_ADDR32NB {
-            let val32: i32 = ((sym_rva as i64) + r_addend) as i32;
-            pe_write_i32_le(r_data, r_off as usize, val32);
-        } else if r_type == IMAGE_REL_AMD64_ADDR32 {
-            let val32: i32 = ((image_base as i64) + (sym_rva as i64) + r_addend) as i32;
-            pe_write_i32_le(r_data, r_off as usize, val32);
-        } else if r_type == IMAGE_REL_AMD64_SECREL {
-            let val32: i32 = ((target_off as i64) + r_addend) as i32;
-            pe_write_i32_le(r_data, r_off as usize, val32);
-        } else if r_type == IMAGE_REL_AMD64_SECTION {
-            let mut sec_idx_1based: u16 = 1u16;
-            let mut sk: usize = 0;
-            while sk < ctx.num_sections {
-                if linker_section_at(view(*ctx), sk) == target_sec {
-                    sec_idx_1based = (sk + 1) as u16;
-                    break;
-                }
-                sk = sk + 1;
-            }
-            let val16: u16 = sec_idx_1based + (r_addend as u16);
-            coff_write_u16_le(r_data, r_off as usize, val16);
+        if !linker_patch_reloc(view(*ctx), r, target_sec, target_off, sym_rva, image_base, diag) {
+            return false;
         }
 
         i = i + 1;
+    }
+    if !linker_check_image_size(view(*ctx), diag, false) {
+        return false;
     }
     true
 }

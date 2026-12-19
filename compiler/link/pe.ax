@@ -24,6 +24,8 @@ use compiler.obj.coff.coff_buf_put_bytes
 use compiler.obj.coff.CoffFileHeader
 use compiler.obj.coff.CoffSectionHeader
 use compiler.obj.coff.IMAGE_SCN_ALIGN_MASK
+use compiler.obj.coff.IMAGE_SCN_CNT_INITIALIZED_DATA
+use compiler.obj.coff.IMAGE_SCN_CNT_UNINITIALIZED_DATA
 use compiler.obj.coff.coff_read_u16_le
 use compiler.obj.coff.coff_read_u32_le
 use compiler.obj.coff.coff_read_i32_le
@@ -1138,63 +1140,12 @@ pub fn linker_get_or_create_section_str(ctx: mut_view<LinkerContext>, name: Str,
     linker_get_or_create_section(ctx, p, chars)
 }
 
+// Appends `size` bytes (`data == null`: zeros) to `sec` at the next `align` boundary and stores the offset in `out_offset`.
+// Shares one implementation with `linker_append_section_data_pad` (pad byte 0): the section-size arithmetic is done in
+// u64 so a section can never wrap past 4 GiB silently (T785, ADR-0064 D7), and a huge pure-`.bss` section is tracked by
+// size only (no heap bytes), see `linker_append_section_data_pad`.
 pub fn linker_append_section_data(sec: *mut MergedSection, data: *const u8, size: u32, align: u32, out_offset: *mut u32) {
-    if (sec as usize) == 0 {
-        return;
-    }
-    let old_size = unsafe { (*sec).size };
-    let offset = pe_align_up_u32(old_size, align);
-    let new_size = offset + size;
-    let old_cap = unsafe { (*sec).cap };
-
-    if new_size > old_cap {
-        let mut new_cap: u32 = if old_cap == 0u32 { 1024u32 } else { old_cap };
-        while new_cap < new_size {
-            new_cap = new_cap + new_cap;
-        }
-        let new_data = unsafe { heap_alloc(new_cap as usize, 8) };
-        let old_data = unsafe { (*sec).data };
-        if old_size > 0u32 && (old_data as usize) != 0 {
-            unsafe {
-                ptr_copy_nonoverlapping<u8>(old_data as *const u8, new_data, old_size as usize);
-                heap_free(old_data, old_cap as usize, 8);
-            }
-        } else if old_cap > 0u32 && (old_data as usize) != 0 {
-            unsafe {
-                heap_free(old_data, old_cap as usize, 8);
-            }
-        }
-        unsafe {
-            (*sec).data = new_data;
-            (*sec).cap = new_cap;
-        }
-    }
-
-    let dst_base = unsafe { (*sec).data };
-    if offset > old_size {
-        unsafe {
-            ptr_write_bytes<u8>(dst_base + (old_size as usize), 0u8, (offset - old_size) as usize);
-        }
-    }
-
-    if size > 0u32 {
-        if (data as usize) != 0 {
-            unsafe {
-                ptr_copy_nonoverlapping<u8>(data, dst_base + (offset as usize), size as usize);
-            }
-        } else {
-            unsafe {
-                ptr_write_bytes<u8>(dst_base + (offset as usize), 0u8, size as usize);
-            }
-        }
-    }
-
-    unsafe {
-        (*sec).size = new_size;
-        if (out_offset as usize) != 0 {
-            *out_offset = offset;
-        }
-    }
+    linker_append_section_data_pad(sec, data, size, align, 0u8, out_offset);
 }
 
 pub fn linker_append_section_slice(sec: *mut MergedSection, data: view<[u8]>, align: u32) -> u32 {
@@ -1570,6 +1521,10 @@ pub const AXMETA_ENTRY_DEF: u8 = 0u8;
 pub const AXMETA_ENTRY_REF: u8 = 1u8;
 pub const AXMETA_VERSION: u32 = 1u32;
 
+// A pure-`.bss` (uninitialised, no initialised data) section receiving a zero fill of at least this many bytes is tracked
+// by size only: the image emitter never writes its bytes (`is_pure_bss`), so a multi-GiB `.bss` costs no heap (T785).
+pub const LNK_VIRTUAL_BSS_MIN: u32 = 0x100000u32;
+
 pub fn linker_append_section_data_pad(
     sec: *mut MergedSection,
     data: *const u8,
@@ -1582,21 +1537,56 @@ pub fn linker_append_section_data_pad(
         return;
     }
     let old_size = unsafe { (*sec).size };
-    let offset = pe_align_up_u32(old_size, align);
-    let new_size = offset + size;
     let old_cap = unsafe { (*sec).cap };
+    let a64: u64 = if align <= 1u32 { 1u64 } else { align as u64 };
+    let offset64: u64 = ((((old_size as u64) + a64 - 1u64) / a64)) * a64;
+    let end64: u64 = offset64 + (size as u64);
+    if end64 > 0xFFFFFFFFu64 {
+        // A section of 4 GiB or more cannot be represented: saturate the size; the linker reports
+        // `AX_LINK_IMAGE_TOO_LARGE` when it assigns RVAs (`linker_apply_relocations`).
+        unsafe {
+            (*sec).size = 0xFFFFFFFFu32;
+            if (out_offset as usize) != 0 {
+                *out_offset = 0xFFFFFFFFu32;
+            }
+        }
+        return;
+    }
+    let offset: u32 = offset64 as u32;
+    let new_size: u32 = end64 as u32;
+
+    let chars = unsafe { (*sec).characteristics };
+    let is_bss = (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0u32 && (chars & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0u32;
+    if is_bss && (data as usize) == 0 && old_cap == 0u32 && (old_size > 0u32 || size >= LNK_VIRTUAL_BSS_MIN) {
+        unsafe {
+            (*sec).size = new_size;
+            if (out_offset as usize) != 0 {
+                *out_offset = offset;
+            }
+        }
+        return;
+    }
 
     if new_size > old_cap {
-        let mut new_cap: u32 = if old_cap == 0u32 { 1024u32 } else { old_cap };
-        while new_cap < new_size {
-            new_cap = new_cap + new_cap;
+        let mut new_cap64: u64 = if old_cap == 0u32 { 1024u64 } else { old_cap as u64 };
+        while new_cap64 < (new_size as u64) {
+            new_cap64 = new_cap64 + new_cap64;
         }
+        if new_cap64 > 0xFFFFFFFFu64 {
+            new_cap64 = new_size as u64;
+        }
+        let new_cap: u32 = new_cap64 as u32;
         let new_data = unsafe { heap_alloc(new_cap as usize, 8) };
         let old_data = unsafe { (*sec).data };
         if old_size > 0u32 && (old_data as usize) != 0 {
             unsafe {
                 ptr_copy_nonoverlapping<u8>(old_data as *const u8, new_data, old_size as usize);
                 heap_free(old_data, old_cap as usize, 8);
+            }
+        } else if old_size > 0u32 {
+            // The section was size-only (virtual `.bss`) until now: materialise its zero bytes.
+            unsafe {
+                ptr_write_bytes<u8>(new_data, 0u8, old_size as usize);
             }
         } else if old_cap > 0u32 && (old_data as usize) != 0 {
             unsafe {

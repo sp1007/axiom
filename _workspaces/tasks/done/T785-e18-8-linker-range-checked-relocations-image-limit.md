@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 40
-status: todo
-attempts: 0
-paths: [compiler/link/linker.ax, compiler/link/pe.ax, tests/link/reloc_range, tools/gen_coff_obj.py]
+status: done
+attempts: 1
+paths: [compiler/link/linker.ax, compiler/link/pe.ax, tests/link/reloc_range, tools/gen_coff_obj.py, tests/selfhost/link/qa_pe_headers_and_imports.ax.in]
 locks: [compiler/diag/format.ax, tools/affected_map.txt]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-27-separate-compilation-linker-v2.md, spec/decisions/ADR-0003-backend-pipeline-robustness.md, spec/diagnostics.md]
 covers: [REQ-LNK-155]
+started: 2026-12-19 19:08:16
+finished: 2026-12-19 22:13:42
 ---
 # T785 — E18.8 — Linker: range-checked relocation patching, `AX_LINK_RELOC_OUT_OF_RANGE` / `AX_LINK_IMAGE_TOO_LARGE`, stack-reserve pin
 
@@ -53,3 +55,5 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-19 19:08:16 started (attempt 1) T785-impl
+- 2026-12-19 22:13:42 accepted by QA -> done
