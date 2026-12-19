@@ -13,7 +13,10 @@ Runs, deduplicated and in one `axtest.py` invocation with `--gate --baseline <fi
   (3) smoke     `axtest.py --smoke` (tests/smoke.list; seed printed);
   (4) archcheck `tools/archcheck.py`;
   (5) smoke-check `axtest.py --smoke --check` (tests/smoke.list hygiene; printed, fails the gate only when the
-      change set adds a top-level `tests/<group>/` that has no pool entry).
+      change set adds a top-level `tests/<group>/` that has no pool entry);
+  (6) memgate   `tools/memgate.py --corpus small` (T781; ADR-0064 D6) when the change set touches `compiler/` or
+      `std/`: memory baseline and ratchet of the B1-B4 corpus; a memgate failure fails the gate. Skipped (and said so)
+      when the change set touches neither or the repository has no `tests/perf/memory/baseline.json`.
 The change set defaults to the working-tree changes of the root against its HEAD (inside a QA snapshot
 `build-snap-<ID>` that is exactly the task's change set); `--range` or `--changed` override it.
 
@@ -26,7 +29,7 @@ Prints a Markdown block for the QA file (counts per part and per group, affected
 CACHED/miss/sample counts and seed, WEAK-NATIVE, NEW/BASELINE failures, tool self-tests, archcheck, wall time)
 and writes the same as JSON with `--json-out`.
 
-Exit status: 0 only if archcheck is clean, no newly added test group lacks a smoke pool, no failing id lies outside the baseline (tool self-test failures
+Exit status: 0 only if archcheck is clean, memgate (when it applies) passes, no newly added test group lacks a smoke pool, no failing id lies outside the baseline (tool self-test failures
 count as new failures) and no WEAK-NATIVE test is among the task's own or changed tests; otherwise 1;
 2 for a usage/environment error. Python 3 standard library only.
 """
@@ -174,6 +177,7 @@ def main(argv=None):
     ap.add_argument("--build-dir", default=None, help="the {build} placeholder of exec manifests (axtest --build-dir)")
     ap.add_argument("--exe-suffix", default=None, help=argparse.SUPPRESS)   # self-test hook (stub compiler)
     ap.add_argument("--heartbeat-s", default=None, help=argparse.SUPPRESS)  # self-test hook: heartbeat interval
+    ap.add_argument("--memgate-script", default=None, help=argparse.SUPPRESS)  # self-test hook: stub memgate.py
     opts = ap.parse_args(argv)
     t_start = time.time()
     root = Path(axtest.native_path(opts.root)).resolve()
@@ -211,6 +215,53 @@ def smoke_hygiene(root, tests, durations, changed, base_ref="HEAD", known_at_bas
             "unverified": bool(unknown), "new_groups_without_pool": new_missing,
             "reasons": ["new test group %s has no pool entry in tests/smoke.list (add `pool %s: <light test id>`; "
                         "see `python tools/axtest.py --smoke --check`)" % (g, g) for g in new_missing]}
+
+MEMGATE_TRIGGERS = ("compiler/", "std/")
+
+
+def memgate_applies(changed):
+    """True when the change set touches `compiler/` or `std/` (T781: the memory ratchet is part of the gate)."""
+    return any(p.startswith(MEMGATE_TRIGGERS) for p in changed)
+
+
+def run_memgate(root, opts, changed):
+    """(6) `memgate.py --corpus small` for a change set that touches compiler/ or std/ (T781). Returns the record put
+    in the summary: {applies, ran, exit, markdown, reason, rows}. `ran` False with a `reason` when it does not apply
+    or the repository has no memory corpus/baseline (a fixture or a pre-T781 checkout)."""
+    rec = {"applies": memgate_applies(changed), "ran": False, "exit": None, "reason": "", "markdown": "", "rows": []}
+    if not rec["applies"]:
+        rec["reason"] = "the change set touches neither compiler/ nor std/"
+        return rec
+    script = Path(opts.memgate_script) if opts.memgate_script else root / "tools" / "memgate.py"
+    mem = root / "tests" / "perf" / "memory"
+    if not script.is_file() or not (mem / "corpus.json").is_file() or not (mem / "baseline.json").is_file():
+        rec["reason"] = "no tools/memgate.py or tests/perf/memory/{corpus,baseline}.json in this root"
+        return rec
+    comp = Path(opts.compiler) if opts.compiler else root / "build" / "axiomc2.exe"
+    if not comp.is_absolute():
+        comp = root / comp
+    fd, jpath = tempfile.mkstemp(prefix="taskgate-memgate-", suffix=".json")
+    os.close(fd)
+    try:
+        rc, out, err, secs = run_cmd([sys.executable, str(script), "--corpus", "small", "--root", str(root),
+                                      "--compiler", str(comp), "--json-out", jpath], root)
+        rec.update({"ran": True, "exit": rc, "s": round(secs, 1)})
+        text = out.decode("utf-8", "replace").strip()
+        try:
+            doc = json.loads(Path(jpath).read_text(encoding="utf-8"))
+            rec["rows"] = [{"id": r["id"], "status": r["status"], "problems": r["problems"]} for r in doc.get("rows", [])]
+            rec["milestone"] = doc.get("milestone")
+        except (OSError, ValueError):
+            pass
+        rec["markdown"] = text if text else "\n".join(err.decode("utf-8", "replace").strip().splitlines()[-5:])
+        if rc not in (0, 1):
+            rec["reason"] = "memgate exited %s (environment/usage error): %s" % (rc, err.decode("utf-8", "replace").strip()[-300:])
+    finally:
+        try:
+            os.remove(jpath)
+        except OSError:
+            pass
+    return rec
 
 
 def gate(opts, root):
@@ -346,6 +397,9 @@ def gate(opts, root):
     base_ref = opts.range.split("..")[0] if opts.range and ".." in opts.range else "HEAD"
     smoke_chk = smoke_hygiene(root, tests, axtest_cache.load_durations(cache_dir), aff.changed, base_ref)
 
+    # (6) memgate (T781): the memory ratchet, run after the test run so that it measures an otherwise idle machine
+    memgate = run_memgate(root, opts, aff.changed)
+
     # results by id
     results = doc["results"] if doc else []
     by_id = {}
@@ -399,6 +453,9 @@ def gate(opts, root):
     if tool_fail:
         reasons.append("tool self-tests failed: %s" % " ".join(tool_fail))
     reasons.extend(smoke_chk["reasons"])
+    if memgate["ran"] and memgate["exit"] != 0:
+        bad = [r["id"] for r in memgate["rows"] if r["status"] == "FAIL"]
+        reasons.append("memgate %s" % (("FAIL: " + " ".join(bad)) if memgate["exit"] == 1 else "error (exit %s)" % memgate["exit"]))
     if weak_task:
         reasons.append("WEAK-NATIVE in the task's own/changed tests: %s" % " ".join(weak_task))
     if ax_rc not in (0, 1):
@@ -437,6 +494,7 @@ def gate(opts, root):
         "tools_known_failures": tool_known,
         "archcheck": arch_res,
         "smoke_check": smoke_chk,
+        "memgate": memgate,
         "exit": 1 if reasons else 0,
         "reasons": reasons,
     }
@@ -559,6 +617,20 @@ def markdown_smoke_lines(s):
     return L
 
 
+def markdown_memgate_lines(m):
+    if not m:
+        return []
+    if not m["ran"]:
+        return ["memgate: not run (%s)" % m["reason"]]
+    L = ["memgate: %s (exit %s, %.1f s, milestone %s)" % ("PASS" if m["exit"] == 0 else "FAIL", m["exit"], m.get("s", 0),
+                                                         m.get("milestone") or "?"), ""]
+    L.append(m["markdown"])
+    if m["reason"]:
+        L.append("- %s" % m["reason"])
+    L.append("")
+    return L
+
+
 def markdown(s):
     L = []
     L.append("### taskgate %s (`tools/taskgate.py`)" % s["task"])
@@ -656,6 +728,7 @@ def markdown(s):
     ar = s["archcheck"]
     L.append("archcheck: %s (exit %s) %s" % ("clean" if ar["clean"] else "NOT CLEAN", ar["exit"], " | ".join(ar["tail"][-2:])))
     L.extend(markdown_smoke_lines(s))
+    L.extend(markdown_memgate_lines(s.get("memgate")))
     L.append("axtest: `%s` (exit %s)" % (s["axtest"]["total_line"], s["axtest"]["exit"]))
     L.append("")
     L.append("TASKGATE %s exit=%d%s" % (s["task"], s["exit"], (" (" + "; ".join(s["reasons"]) + ")") if s["reasons"] else ""))

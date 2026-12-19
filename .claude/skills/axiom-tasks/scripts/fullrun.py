@@ -10,12 +10,19 @@
   fullrun.py non-selfhost-ids <out-file> [--root <dir>]
                             write all non-selfhost test ids (+ selfhost/bundles_current.test) to <out-file>
   fullrun.py show
+  fullrun.py plan [--full]  dry run: print the tier that would run and its steps (incl. memgate); records nothing
+  fullrun.py memgate --build-log <log> [--build-log <log2>] [--compiler PATH] [--root DIR]
+                            run `tools/memgate.py --corpus full` (T781: memory baseline + ratchet, B1-B5; B5 comes
+                            from the fixed-point build log of the sweep) and record the result in the running sweep
 
 Tiers (owner decision 2026-11-14):
   - Tier 1 ('non-selfhost'): triggered every `threshold` (default 25) accepted tasks; runs all
     non-selfhost tests + selfhost/bundles_current.test with cache enabled (`--gate -j 2`).
   - Tier 2 ('full-nocache'): triggered when a phase-gate commit (`T3<nn>:`) was accepted or with
     `start --full`; runs the entire suite incl. `tests/selfhost/**` with `--no-cache -j 2`.
+Both tiers also run `memgate --corpus full` (T781, ADR-0064 D6): a sweep started by this version carries
+`memgate_required`, and `finish --clean` is refused until `fullrun.py memgate` recorded a PASS for it
+(`--skip-memgate` overrides, logged in the state file; a failing memgate is a regression like a failing test).
 """
 import datetime as dt
 import json
@@ -76,6 +83,80 @@ def write_non_selfhost_ids(out_path, repo_root):
     return 0
 
 
+def plan(st, full):
+    """Dry run: the tier a `start` would record and the steps of the sweep, memgate included."""
+    _ref, n, gates = accepted_since(st)
+    mode = "full-nocache" if (full or gates) else "non-selfhost"
+    me = os.path.relpath(os.path.abspath(__file__), ROOT).replace(os.sep, "/")
+    print("plan (dry run, nothing recorded): tier %s on HEAD %s; %d task(s) accepted since the last sweep"
+          % (mode, git("rev-parse", "HEAD")[:12], n))
+    print(f"  1. python {me} start{' --full' if mode == 'full-nocache' else ''}")
+    if mode == "full-nocache":
+        print("  2. python tools/axtest.py --no-cache -j 2 --exclude-requires axiom0-internal "
+              "--baseline _workspaces/baseline-failures.txt --json ...")
+    else:
+        print(f"  2. python {me} non-selfhost-ids <ids-file> --root .  then  python tools/axtest.py --id-file <ids-file> "
+              "--gate -j 2 --exclude-requires axiom0-internal --baseline _workspaces/baseline-failures.txt --json ...")
+    print("  3. python tools/build_axiomc.py --out build --stage 3 --opt O1 > <build-log>   (the fixed-point build; B5 source)")
+    print(f"  4. python {me} memgate --build-log <build-log> --compiler build/axiomc2.exe   "
+          "(= tools/memgate.py --corpus full: B1-B4 compiled + B5 from the log; baseline x1.02 deterministic, x1.15 RSS, milestone caps)")
+    print(f"  5. python {me} finish --clean   (refused unless step 4 recorded a PASS)")
+    return 0
+
+
+def run_memgate(st, args):
+    """`fullrun.py memgate`: run memgate --corpus full and record the result in the running sweep."""
+    import tempfile
+    root, compiler, logs = ROOT, None, []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--root", "--compiler", "--build-log") and i + 1 < len(args):
+            if a == "--root":
+                root = os.path.abspath(args[i + 1])
+            elif a == "--compiler":
+                compiler = args[i + 1]
+            else:
+                logs.append(args[i + 1])
+            i += 2
+        else:
+            print(f"fullrun.py memgate: unexpected argument {a!r}", file=sys.stderr)
+            return 2
+    if not logs:
+        print("fullrun.py memgate: --build-log <log of the fixed-point build_axiomc.py run> is required (B5)", file=sys.stderr)
+        return 2
+    script = os.path.join(root, "tools", "memgate.py")
+    fd, jpath = tempfile.mkstemp(prefix="fullrun-memgate-", suffix=".json")
+    os.close(fd)
+    cmd = [sys.executable, script, "--corpus", "full", "--root", root, "--json-out", jpath]
+    if compiler:
+        cmd += ["--compiler", compiler]
+    for lg in logs:
+        cmd += ["--build-log", lg]
+    rc = subprocess.run(cmd, cwd=root).returncode
+    failing, milestone = [], None
+    try:
+        with open(jpath, encoding="utf-8") as f:
+            doc = json.load(f)
+        failing = [r["id"] for r in doc.get("rows", []) if r["status"] == "FAIL"]
+        milestone = doc.get("milestone")
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            os.remove(jpath)
+        except OSError:
+            pass
+    run = st.get("running")
+    if run:
+        run["memgate"] = {"exit": rc, "failing": failing, "milestone": milestone,
+                          "at": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
+        save(st)
+    else:
+        print("fullrun.py memgate: no sweep is running; the result is not recorded", file=sys.stderr)
+    return rc
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
     st = load()
@@ -110,6 +191,7 @@ def main():
         st["running"] = {
             "n": n,
             "mode": mode,
+            "memgate_required": True,
             "commit": git("rev-parse", "HEAD"),
             "since": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
@@ -122,6 +204,15 @@ def main():
             print("no full run is running", file=sys.stderr)
             return 1
         if "--clean" in sys.argv:
+            mg = run.get("memgate")
+            if run.get("memgate_required") and not (mg and mg.get("exit") == 0):
+                if "--skip-memgate" in sys.argv:
+                    run["memgate_skipped"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+                else:
+                    why = "memgate FAILED (%s)" % " ".join(mg.get("failing") or ["see its output"]) if mg else "memgate was not run"
+                    print("finish --clean refused: %s for sweep %s. Run `fullrun.py memgate --build-log <fixed-point build log>` "
+                          "(fix or baseline-ratchet a regression), or pass --skip-memgate." % (why, run["n"]), file=sys.stderr)
+                    return 1
             st["last_full_commit"] = run["commit"]
             st["last_full_at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
             st["last_full_mode"] = run.get("mode", "non-selfhost")
@@ -129,6 +220,10 @@ def main():
         save(st)
         print("finished", "(clean)" if "--clean" in sys.argv else "(regressions: reference commit kept)")
         return 0
+    if cmd == "plan":
+        return plan(st, "--full" in sys.argv)
+    if cmd == "memgate":
+        return run_memgate(st, sys.argv[2:])
     if cmd == "non-selfhost-ids":
         if len(sys.argv) < 3:
             print("usage: fullrun.py non-selfhost-ids <out-file> [--root <dir>]", file=sys.stderr)

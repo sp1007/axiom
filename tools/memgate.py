@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""memgate - compiler memory baseline and ratchet (T781; ADR-0064 D6, SPEC-76 AXS-MEM-003, REQ-OWNER-012).
+
+    python tools/memgate.py --corpus small|full [--compiler PATH] [--build-log LOG ...] [--root DIR]
+                            [--baseline FILE] [--caps FILE] [--milestone M0|M1|M2] [--runs N]
+                            [--update-baseline [--allow-raise ADR-NNNN]] [--json-out FILE] [--only ID ...]
+
+Corpus (`tests/perf/memory/corpus.json`): B1 hello (-O0, -O1), B2 `examples/json_fmt` -O1, B3
+`tests/run/numeric/intrinsic_ops.ax` -O1, B4 `tools/gen_large.py --lines 10000 --seed 1` -O1 (generated into a
+temporary directory, never committed) are compiled one at a time with `build -O<n> --mem-report` and read from the
+`mem: total` line (`arenas=` deterministic bytes, `heap_peak=` once T779 prints it, `peak_rss=` MB). B5 (corpus
+`full`) is parsed from the `SEED-A/STAGE1/STAGE2/STAGE3 ... peak_ws=..MB, peak_commit=..MB` lines of a
+`tools/build_axiomc.py` / `tools/bootstrap.py` log (`--build-log`, repeatable).
+
+A workload FAILS when a deterministic number (`arenas_bytes`, `heap_peak_bytes`) exceeds baseline x 1.02, its RSS
+exceeds baseline x 1.15, a number exceeds the cap of the active milestone (`tests/perf/memory/caps.json`), the
+baseline has no entry for it, or the compile failed / printed no `mem: total` line / its deterministic numbers
+differ between the `--runs` repetitions by more than 0.1 % (smaller differences, observed ~13 bytes of 47 MB, are absorbed by taking the
+maximum of the runs). Exit 0 = all pass, 1 = some workload fails, 2 = usage/environment error.
+
+`--update-baseline` only LOWERS numbers (deterministic: any decrease; RSS: a decrease of more than 5 %, so noise
+does not ratchet the baseline to the luckiest run) and records numbers that have no baseline yet. Raising a number
+needs `--allow-raise ADR-NNNN` naming an existing `spec/decisions/ADR-NNNN-*.md`; every raise is logged in the
+baseline's `raised` list. The comparison runs afterwards against the updated baseline (the exit status).
+
+Test hook (no compiler involved): `--fake` (or `MEMGATE_FAKE=1`) replaces the measurements by the baseline numbers
+scaled by `MEMGATE_FAKE_DET_PCT` (deterministic keys) and `MEMGATE_FAKE_RSS_PCT` (RSS), percentages, default 0.
+Python 3 standard library only.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT_DEFAULT = HERE.parent
+
+DET_KEYS = ("arenas_bytes", "heap_peak_bytes")      # deterministic: tolerance 2 %
+RSS_KEY = "rss_mb"                                  # OS number: tolerance 15 %
+DET_TOL = 1.02
+RSS_TOL = 1.15
+DET_RUN_TOL = 0.001                                 # deterministic numbers of repeated runs may differ by 0.1 %
+RSS_LOWER_FACTOR = 0.95                             # --update-baseline lowers RSS only below baseline x 0.95
+MEM_DIR = "tests/perf/memory"
+ADR_RE = re.compile(r"^ADR-(\d{4})$")
+
+TOTAL_RE = re.compile(r"^mem: total (?P<rest>.*)$", re.M)
+LOG_RE = re.compile(r"^(?P<stage>SEED-A|STAGE[123])(?: \((?P<opt>O\d)\))? OK:.*?"
+                    r"peak_ws=(?P<ws>[\d.]+)MB, peak_commit=(?P<commit>[\d.]+)MB", re.M)
+
+
+class MemgateError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------------------------------------------
+
+def parse_mem_total(text):
+    """The numbers of the `mem: total ...` line of a `--mem-report` output, or None when there is no such line.
+    Keys: arenas_bytes, rss_mb, ws_mb, commit_mb and, when the compiler prints them (T779), heap_peak_bytes /
+    heap_live_bytes."""
+    m = None
+    for m in TOTAL_RE.finditer(text):
+        pass
+    if m is None:
+        return None
+    fields = dict(re.findall(r"(\w+)=([\d.]+)", m.group("rest")))
+    if "arenas" not in fields:
+        return None
+    out = {"arenas_bytes": int(fields["arenas"])}
+    if "peak_rss" in fields:
+        out["rss_mb"] = float(fields["peak_rss"])
+    elif "ws_peak" in fields and "commit_peak" in fields:
+        out["rss_mb"] = max(float(fields["ws_peak"]), float(fields["commit_peak"]))
+    if "ws_peak" in fields:
+        out["ws_mb"] = float(fields["ws_peak"])
+    if "commit_peak" in fields:
+        out["commit_mb"] = float(fields["commit_peak"])
+    if "heap_peak" in fields:
+        out["heap_peak_bytes"] = int(float(fields["heap_peak"]))
+    if "heap_live" in fields:
+        out["heap_live_bytes"] = int(float(fields["heap_live"]))
+    return out
+
+
+def parse_build_log(text):
+    """Every `SEED-A|STAGE1|STAGE2|STAGE3 (<opt>) OK: ... peak_ws=<MB>, peak_commit=<MB>` line of a build log as
+    {stage, opt, ws_mb, commit_mb, rss_mb} (rss = max(ws, commit), the ADR-0064 D1 metric), in log order."""
+    out = []
+    for m in LOG_RE.finditer(text):
+        ws, cm = float(m.group("ws")), float(m.group("commit"))
+        out.append({"stage": m.group("stage"), "opt": m.group("opt"), "ws_mb": ws, "commit_mb": cm,
+                    "rss_mb": max(ws, cm)})
+    return out
+
+
+def b5_measurement(records, wl):
+    """Numbers of the buildlog workload `wl` from parsed log records: the maximum RSS over the stages the workload
+    names (and its opt level), or None when the log has none of them."""
+    sel = [r for r in records if r["stage"] in wl["stages"] and (wl.get("log_opt") is None or r["opt"] == wl["log_opt"])]
+    if not sel:
+        return None
+    best = max(sel, key=lambda r: r["rss_mb"])
+    return {"rss_mb": round(best["rss_mb"], 1), "ws_mb": best["ws_mb"], "commit_mb": best["commit_mb"],
+            "source": "%s%s" % (best["stage"], (" (%s)" % best["opt"]) if best["opt"] else "")}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Corpus, baseline, caps
+# ---------------------------------------------------------------------------------------------------------------
+
+def read_json(path, what):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as e:
+        raise MemgateError("cannot read %s %s: %s" % (what, path, e))
+    except ValueError as e:
+        raise MemgateError("%s %s is not valid JSON: %s" % (what, path, e))
+
+
+def select_workloads(corpus, tier, only=None):
+    wls = [w for w in corpus["workloads"] if tier == "full" or w["tier"] == "small"]
+    if only:
+        unknown = sorted(set(only) - {w["id"] for w in corpus["workloads"]})
+        if unknown:
+            raise MemgateError("unknown workload id(s): %s" % " ".join(unknown))
+        wls = [w for w in corpus["workloads"] if w["id"] in only]
+    return wls
+
+
+def active_caps(caps, milestone):
+    """{workload id: {key: limit}} of the milestone (`always` caps first, the milestone's override them)."""
+    ms = milestone or caps.get("active") or "M0"
+    if ms not in caps.get("milestones", {}):
+        raise MemgateError("milestone %s is not defined in caps.json (%s)" % (ms, ", ".join(sorted(caps.get("milestones", {})))))
+    out = {}
+    for src in (caps.get("always", {}), caps["milestones"][ms]):
+        for wid, lim in src.items():
+            out.setdefault(wid, {}).update(lim)
+    return ms, out
+
+
+def compare(measured, baseline, cap_map):
+    """One row per workload: {id, status PASS|FAIL, problems[], notes[], measured, baseline, limits}. `measured` maps
+    id -> numbers dict or {"error": text}; `baseline` is the `workloads` object of baseline.json."""
+    rows = []
+    for wid in sorted(measured):
+        m = measured[wid]
+        row = {"id": wid, "status": "PASS", "problems": [], "notes": [], "measured": m, "baseline": baseline.get(wid)}
+        rows.append(row)
+        if "error" in m:
+            row["problems"].append("measurement failed: %s" % m["error"])
+            row["status"] = "FAIL"
+            continue
+        b = baseline.get(wid)
+        if b is None:
+            row["problems"].append("no baseline entry (run `python tools/memgate.py --corpus <tier> --update-baseline`)")
+        else:
+            for k in DET_KEYS:
+                if k not in m:
+                    continue
+                if k not in b:
+                    row["notes"].append("%s has no baseline yet (not compared)" % k)
+                elif m[k] * 100 > b[k] * int(round(DET_TOL * 100)):
+                    row["problems"].append("%s %d > baseline %d x %.2f (+%.2f %%)" % (k, m[k], b[k], DET_TOL, pct(m[k], b[k])))
+            if RSS_KEY in m and RSS_KEY in b and m[RSS_KEY] > b[RSS_KEY] * RSS_TOL + 1e-9:
+                row["problems"].append("rss_mb %.1f > baseline %.1f x %.2f (+%.1f %%)" % (m[RSS_KEY], b[RSS_KEY], RSS_TOL, pct(m[RSS_KEY], b[RSS_KEY])))
+            elif RSS_KEY in m and RSS_KEY not in b:
+                row["notes"].append("rss_mb has no baseline yet (not compared)")
+        lim = cap_map.get(wid, {})
+        row["limits"] = lim
+        for k, cap in sorted(lim.items()):
+            if k in m and m[k] > cap:
+                row["problems"].append("%s %.1f above the active milestone cap %.1f" % (k, m[k], cap))
+        if row["problems"]:
+            row["status"] = "FAIL"
+    return rows
+
+
+def pct(a, b):
+    return 0.0 if not b else (a - b) * 100.0 / b
+
+
+def update_baseline(base, measured, allow_raise, adr_exists=None):
+    """Return (new baseline dict, changes[]). Lowers deterministic numbers, lowers RSS only below baseline x 0.95,
+    records numbers without baseline; a number that grew stays (raised only with `allow_raise` = an ADR id)."""
+    new = json.loads(json.dumps(base))
+    new.setdefault("schema", 1)
+    wls = new.setdefault("workloads", {})
+    changes = []
+    if allow_raise is not None:
+        if not ADR_RE.match(allow_raise):
+            raise MemgateError("--allow-raise needs an ADR id like ADR-0064, got %r" % allow_raise)
+        if adr_exists is not None and not adr_exists(allow_raise):
+            raise MemgateError("--allow-raise %s: no spec/decisions/%s-*.md exists" % (allow_raise, allow_raise))
+    for wid in sorted(measured):
+        m = measured[wid]
+        if "error" in m:
+            continue
+        e = wls.setdefault(wid, {})
+        for k in DET_KEYS + (RSS_KEY,):
+            if k not in m:
+                continue
+            old = e.get(k)
+            if old is None:
+                e[k] = m[k]
+                changes.append((wid, k, None, m[k], "recorded"))
+            elif (k == RSS_KEY and m[k] < old * RSS_LOWER_FACTOR) or (k != RSS_KEY and m[k] < old):
+                e[k] = m[k]
+                changes.append((wid, k, old, m[k], "lowered"))
+            elif m[k] > old and allow_raise is not None:
+                e[k] = m[k]
+                new.setdefault("raised", []).append({"workload": wid, "key": k, "from": old, "to": m[k],
+                                                     "adr": allow_raise, "date": datetime.date.today().isoformat()})
+                changes.append((wid, k, old, m[k], "RAISED (%s)" % allow_raise))
+    return new, changes
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Measuring
+# ---------------------------------------------------------------------------------------------------------------
+
+def run_compiler(compiler, src, opt, out_exe, cwd, timeout, launcher=None):
+    cmd = ([launcher] if launcher else []) + [str(compiler), "build", "-%s" % opt, "--mem-report", "-o", str(out_exe), str(src)]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"error": "timeout after %ds: %s" % (timeout, " ".join(cmd))}
+    except OSError as e:
+        raise MemgateError("cannot run the compiler %s: %s" % (compiler, e))
+    out = p.stdout.decode("utf-8", "replace")
+    if p.returncode != 0:
+        return {"error": "`%s` exited %d: %s" % (" ".join(cmd), p.returncode, (p.stderr.decode("utf-8", "replace") or out)[-300:].strip())}
+    nums = parse_mem_total(out)
+    if nums is None:
+        return {"error": "no `mem: total` line in the output of `%s` (compiler without --mem-report?)" % " ".join(cmd)}
+    nums["wall_s"] = round(time.time() - t0, 2)
+    return nums
+
+
+def measure_compile(compiler, wl, root, tmp, runs, timeout, launcher=None):
+    """Compile one workload `runs` times: deterministic numbers must be identical, RSS is the minimum."""
+    if "gen" in wl:
+        g = wl["gen"]
+        src = Path(tmp) / ("%s.ax" % wl["id"])
+        r = subprocess.run([sys.executable, str(root / g["tool"]), "--lines", str(g["lines"]), "--seed", str(g["seed"]),
+                            "-o", str(src)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            return {"error": "generator failed: %s" % r.stderr.decode("utf-8", "replace")[-200:]}
+    else:
+        src = root / wl["src"]
+        if not src.is_file():
+            return {"error": "source %s does not exist" % wl["src"]}
+    results = []
+    for i in range(runs):
+        exe = Path(tmp) / ("%s.%d.exe" % (wl["id"], i))
+        r = run_compiler(compiler, src, wl["opt"], exe, root, timeout, launcher)
+        try:
+            exe.unlink()
+        except OSError:
+            pass
+        if "error" in r:
+            return r
+        results.append(r)
+    out = dict(results[0])
+    for k in DET_KEYS:
+        vals = [r[k] for r in results if k in r]
+        if not vals:
+            continue
+        if len(vals) != len(results) or (max(vals) - min(vals)) * 1000 > max(vals):
+            return {"error": "NONDETERMINISTIC %s: %s between %d runs (more than %.1f %% apart)" % (
+                k, "/".join(str(r.get(k)) for r in results), len(results), DET_RUN_TOL * 100)}
+        out[k] = max(vals)           # the runs differ by a few bytes at most (observed: ~13 bytes of 47 MB); keep the worst
+    out["rss_mb"] = min(r["rss_mb"] for r in results if "rss_mb" in r) if all("rss_mb" in r for r in results) else None
+    if out["rss_mb"] is None:
+        del out["rss_mb"]
+    out["runs"] = runs
+    return out
+
+
+def measure_fake(wl, baseline, det_pct, rss_pct):
+    b = baseline.get(wl["id"])
+    if b is None:
+        return {"error": "fake mode: no baseline entry"}
+    out = {}
+    for k in DET_KEYS:
+        if k in b:
+            out[k] = int(round(b[k] * (1 + det_pct / 100.0)))
+    if RSS_KEY in b:
+        out[RSS_KEY] = round(b[RSS_KEY] * (1 + rss_pct / 100.0), 1)
+    return out
+
+
+def sha256_prefix(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def machine_info():
+    ram = None
+    try:
+        sys.path.insert(0, str(HERE))
+        import axtest  # noqa: WPS433
+        ram = axtest.available_ram_bytes()
+    except Exception:
+        ram = None
+    return {"os": platform.platform(), "cpus": os.cpu_count() or 0,
+            "free_ram_mb_at_run": None if ram is None else int(ram / (1 << 20))}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------------------------------------------
+
+def fmt_cell(m, b, key, scale=1.0, fmt="%.1f"):
+    if key not in m:
+        return "-"
+    cur = fmt % (m[key] / scale)
+    if b and key in b:
+        return "%s (%+.1f %%)" % (cur, pct(m[key], b[key]))
+    return cur
+
+
+def table(rows):
+    L = ["| workload | arenas MiB (vs baseline) | heap_peak MiB | rss MB (vs baseline) | cap | status |",
+         "|---|---|---|---|---|---|"]
+    for r in rows:
+        m, b = r["measured"], r.get("baseline") or {}
+        if "error" in m:
+            L.append("| %s | - | - | - | - | FAIL |" % r["id"])
+            continue
+        cap = ", ".join("%s<=%g" % (k, v) for k, v in sorted(r.get("limits", {}).items())) or "-"
+        L.append("| %s | %s | %s | %s | %s | %s |" % (
+            r["id"], fmt_cell(m, b, "arenas_bytes", 1048576.0, "%.2f"), fmt_cell(m, b, "heap_peak_bytes", 1048576.0, "%.2f"),
+            fmt_cell(m, b, RSS_KEY), cap, r["status"]))
+    return "\n".join(L)
+
+
+def report(rows, milestone, corpus_tier, extra_lines=()):
+    L = ["### memgate (`tools/memgate.py`, corpus %s, milestone %s)" % (corpus_tier, milestone), "", table(rows), ""]
+    for r in rows:
+        for p in r["problems"]:
+            L.append("- MEMGATE FAIL %s: %s" % (r["id"], p))
+        for n in r["notes"]:
+            L.append("- note %s: %s" % (r["id"], n))
+    L.extend(extra_lines)
+    bad = [r["id"] for r in rows if r["status"] == "FAIL"]
+    L.append("MEMGATE %s (%d workload(s)%s)" % ("FAIL" if bad else "PASS", len(rows), (": " + " ".join(bad)) if bad else ""))
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------------------------------------------
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="memgate.py", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--corpus", choices=("small", "full"), required=True)
+    ap.add_argument("--compiler", default=None, help="compiler under test (default <root>/build/axiomc2.exe)")
+    ap.add_argument("--root", default=str(ROOT_DEFAULT))
+    ap.add_argument("--baseline", default=None, help="default <root>/%s/baseline.json" % MEM_DIR)
+    ap.add_argument("--caps", default=None, help="default <root>/%s/caps.json" % MEM_DIR)
+    ap.add_argument("--milestone", default=None, help="override the `active` milestone of caps.json")
+    ap.add_argument("--build-log", action="append", default=[], metavar="LOG", help="build_axiomc.py/bootstrap.py output (B5)")
+    ap.add_argument("--runs", type=int, default=2, help="compiles per workload (default 2: determinism + min RSS)")
+    ap.add_argument("--timeout", type=int, default=600, help="seconds per compile")
+    ap.add_argument("--only", nargs="*", default=None, metavar="ID", help="restrict to these workload ids")
+    ap.add_argument("--update-baseline", action="store_true")
+    ap.add_argument("--allow-raise", default=None, metavar="ADR-NNNN")
+    ap.add_argument("--json-out", default=None)
+    ap.add_argument("--launcher", default=None, help=argparse.SUPPRESS)   # self-test hook: run `<launcher> <compiler> ...`
+    ap.add_argument("--fake", action="store_true", help="test hook: measurements = scaled baseline (see --help text)")
+    return ap
+
+
+def run(opts):
+    root = Path(opts.root).resolve()
+    mem_dir = root / MEM_DIR
+    corpus = read_json(mem_dir / "corpus.json", "corpus")
+    caps = read_json(opts.caps or mem_dir / "caps.json", "caps")
+    bpath = Path(opts.baseline) if opts.baseline else mem_dir / "baseline.json"
+    if bpath.is_file():
+        base = read_json(bpath, "baseline")
+    elif opts.update_baseline:
+        base = {"schema": 1, "workloads": {}}
+    else:
+        raise MemgateError("baseline %s does not exist (record it with --update-baseline)" % bpath)
+    wls = select_workloads(corpus, opts.corpus, opts.only)
+    ms, cap_map = active_caps(caps, opts.milestone)
+    fake = opts.fake or os.environ.get("MEMGATE_FAKE") == "1"
+    compiler = None
+    records = []
+    if fake:
+        det = float(os.environ.get("MEMGATE_FAKE_DET_PCT", "0"))
+        rss = float(os.environ.get("MEMGATE_FAKE_RSS_PCT", "0"))
+    else:
+        needs_compile = any(w["kind"] == "compile" for w in wls)
+        needs_log = any(w["kind"] == "buildlog" for w in wls)
+        if needs_compile:
+            compiler = Path(opts.compiler) if opts.compiler else root / "build" / "axiomc2.exe"
+            if not compiler.is_absolute():
+                compiler = Path.cwd() / compiler
+            if not compiler.is_file():
+                raise MemgateError("compiler %s does not exist" % compiler)
+        if needs_log:
+            if not opts.build_log:
+                raise MemgateError("corpus %s measures B5: pass the build log(s) with --build-log" % opts.corpus)
+            for lp in opts.build_log:
+                try:
+                    records += parse_build_log(Path(lp).read_bytes().decode("utf-8", "replace"))
+                except OSError as e:
+                    raise MemgateError("cannot read build log %s: %s" % (lp, e))
+    measured = {}
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="memgate-") as tmp:
+        for wl in wls:
+            if fake:
+                m = measure_fake(wl, base.get("workloads", {}), det, rss)
+            elif wl["kind"] == "compile":
+                m = measure_compile(compiler, wl, root, tmp, max(1, opts.runs), opts.timeout, opts.launcher)
+            else:
+                m = b5_measurement(records, wl)
+                if m is None:
+                    m = {"error": "no %s line%s in the build log(s)" % ("/".join(wl["stages"]),
+                                                                       (" for %s" % wl["log_opt"]) if wl.get("log_opt") else "")}
+            measured[wl["id"]] = m
+            print("memgate: %s %s" % (wl["id"], json.dumps(m, sort_keys=True)), file=sys.stderr, flush=True)
+    extra = []
+    changes = []
+    if opts.update_baseline:
+        if fake:
+            raise MemgateError("--update-baseline cannot be combined with --fake")
+
+        def adr_exists(adr):
+            return any((root / "spec" / "decisions").glob("%s-*.md" % adr))
+
+        base, changes = update_baseline(base, measured, opts.allow_raise, adr_exists)
+        if changes:
+            base["recorded"] = {"date": datetime.date.today().isoformat(), "machine": machine_info(),
+                                "compiler": compiler.name if compiler else None,
+                                "compiler_sha256": sha256_prefix(compiler) if compiler else None,
+                                "build_logs": [Path(p).name for p in opts.build_log]}
+            bpath.parent.mkdir(parents=True, exist_ok=True)
+            bpath.write_text(json.dumps(base, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+        extra.append("baseline %s: %s" % (bpath, ("%d change(s)" % len(changes)) if changes else "unchanged (nothing lowered or recorded)"))
+        for wid, k, old, new, what in changes:
+            extra.append("- baseline %s %s.%s: %s -> %s" % (what, wid, k, "(none)" if old is None else old, new))
+    rows = compare(measured, base.get("workloads", {}), cap_map)
+    md = report(rows, ms, opts.corpus, extra)
+    result = {"schema": 1, "tool": "memgate", "corpus": opts.corpus, "milestone": ms, "fake": fake,
+              "compiler": str(compiler) if compiler else None, "wall_s": round(time.time() - t0, 1),
+              "machine": machine_info(), "rows": rows, "changes": [list(c) for c in changes],
+              "exit": 1 if any(r["status"] == "FAIL" for r in rows) else 0, "markdown": md}
+    return result
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+        except Exception:
+            pass
+    opts = build_parser().parse_args(argv)
+    try:
+        result = run(opts)
+    except MemgateError as e:
+        print("memgate: %s" % e, file=sys.stderr)
+        return 2
+    print(result["markdown"])
+    if opts.json_out:
+        Path(opts.json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(opts.json_out).write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    return result["exit"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
