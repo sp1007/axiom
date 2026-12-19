@@ -8,14 +8,15 @@ model: opus
 gate_model: opus
 depends: [T523, T422c, T577]
 priority: 174
-status: todo
-attempts: 0
+status: done
+attempts: 1
 timeout_min: 600
 paths: [std/async, tests/std/async/panic_capture]
 spec: [spec/decisions/ADR-0063-async-task-panic-payload-accessor.md, spec/decisions/ADR-0042-architect-inbox-1-baseline-admissions-and-followups.md, _workspaces/reports/T536-report.md, spec/SPEC-34-executors-fibers.md, spec/SPEC-33-async.md]
 covers: [REQ-ASY-019]
-started: 2026-12-17 05:01:08
+started: 2026-12-19 22:14:09
 unblocks: 1
+finished: 2026-12-20 02:02:43
 ---
 # T536 — Async task panic capture through unwinding
 
@@ -59,3 +60,5 @@ REQ-ASY-019; ADR-0042 §2). Replaces the cooperative `task_panic(cx)` mechanism 
 - 2026-12-17 06:00:56 block: interp catch_unwind fails when any @lang(host_intrinsic) fn present (T577 root, broader); 2 new bugs: async fn locals not dropped on panic after await (native), abort-mode panic on MT worker hangs
 - 2026-12-17 architect unblock (ADR-0063): root is the interpreter (catch_unwind with any @lang(host_intrinsic) fn) -> T577 widened, priority 12, T536 depends on T577. Decisions: task_panic(cx) kept; payload-less Panicked variants accepted (payload via panic_error()/failure_panic(), SPEC-34 note). Extra bugs split: T536a (async fn locals not dropped on panic after await, compiler/mir/async_lower.ax) and T536b (abort-mode panic on MT Executor worker hangs); both depend on T536, T536 does not wait for them, T313 depends on both. WIP of attempt 1 parked at _workspaces/parked/T536-wip/ (std/async/{task,executor,group,mod}.ax, tests/std/async/panic_capture/*, std-async.diff, BASE); main tree restored. Re-run reuses it.
 - 2026-12-17 06:04:41 unblocked (cycle 1) 
+- 2026-12-19 22:14:09 started (attempt 1) T536-impl
+- 2026-12-20 02:02:43 accepted by QA -> done

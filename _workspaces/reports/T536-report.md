@@ -34,6 +34,7 @@ Decisions (for the architect):
    T576 (user `panic("..")` text).
 
 ## Files changed
+(The `_workspaces/parked/T536-wip/` entries are deletions.)
 - std/async/task.ax
 - std/async/executor.ax
 - std/async/group.ax
@@ -41,6 +42,15 @@ Decisions (for the architect):
 - tests/std/async/panic_capture/local_panic_unwind_drop_order.ax
 - tests/std/async/panic_capture/group_child_panic_unwind.ax
 - tests/std/async/panic_capture/abort_mode_task_panic_exits.ax
+- _workspaces/parked/T536-wip/BASE
+- _workspaces/parked/T536-wip/std-async.diff
+- _workspaces/parked/T536-wip/std/async/executor.ax
+- _workspaces/parked/T536-wip/std/async/group.ax
+- _workspaces/parked/T536-wip/std/async/mod.ax
+- _workspaces/parked/T536-wip/std/async/task.ax
+- _workspaces/parked/T536-wip/tests/std/async/panic_capture/abort_mode_task_panic_exits.ax
+- _workspaces/parked/T536-wip/tests/std/async/panic_capture/group_child_panic_unwind.ax
+- _workspaces/parked/T536-wip/tests/std/async/panic_capture/local_panic_unwind_drop_order.ax
 
 ## Tests
 All in snapshot `build-snap-T536` (HEAD 5e9538e3 + the files above copied in). `python tools/build_axiomc.py --out build`:
@@ -113,4 +123,29 @@ All in snapshot `build-snap-T536` (HEAD 5e9538e3 + the files above copied in). `
 4. When Follow-up 1 is fixed, re-run `tests/std/async/**`, `tests/conformance/p11/e11_5_executors`, `tests/perf/p11_executor`
    in all modes: the native legs were already checked here (see Tests), the interp legs are the ones that change.
 
-STATUS: BLOCKED round=0 interpreter cannot run std.panic.catch_unwind when a @lang("host_intrinsic") fn is present (root of T577); landing tcb_poll_fn's catch would break every interp async test
+## Round 0 (re-run after unblock, 2026-12-19)
+The blocker (Follow-up 1, interpreter `catch_unwind` with a `@lang("host_intrinsic")` fn) was fixed by T577. `std/async` has
+not moved since the parked BASE 5e9538e3, so the parked WIP was copied back unchanged (the resulting `git diff std/async` is
+byte-identical to the parked `std-async.diff`). The parked directory `_workspaces/parked/T536-wip/` is deleted in this
+change set (listed above).
+
+Tests, in snapshot `build-snap-T536` (HEAD f4952286 + this change set):
+- `python tools/build_axiomc.py --out build`: STAGE1 OK, `FIXED-POINT (O1) OK` (sha256 2cab7a36...), `STAGE0-GUARD OK`,
+  `BUILD-AXIOMC OK`.
+- `axtest.py --compiler build/axiomc1.exe -j 1 --no-cache --filter std/async/panic_capture`: TOTAL 9 PASS 9 (interp,
+  native, native-O1 for each of the 3 tests; exact stdout + exit code), WEAK-NATIVE 0.
+- `axtest.py --compiler build/axiomc.exe -j 2 --no-cache --filter std/async/ --filter conformance/p11/e11_5_executors
+  --filter perf/p11_executor`: TOTAL 246 PASS 246 FAIL 0, WEAK-NATIVE 0. Every interp leg that failed in the
+  first attempt (43) now passes.
+- Every other test directory that imports `std.asyn` (conformance/p11/e11_6_async_io, run/async/**, std/net/
+  oracle_listener_backlog, perf/p11_executor_interp_tick, modules/std_fs_import, modules/std_on_demand, run/
+  layout_fwd_pointee, ui/async/send_generic_bound, ui/comptime, ui/concurrency/spawn_contract, ui/freestanding), with
+  `build/axiomc.exe -j 2 --no-cache`: TOTAL 428 PASS 427 FAIL 1. The single failure is `ui/comptime/static_err.ax`. That
+  test is `requires: axiom0-internal` (the C compiler's AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP), so axiomc fails it whatever
+  `std/async` contains. It came in only because the directory filter was broad, and it is unrelated to this change.
+- `tools/taskgate.py` was not run here; the per-task gate is QA's.
+
+Follow-ups 2 and 3 above are already filed as T536a / T536b (ADR-0063 §3). The tests here avoid both cases.
+Decisions 1 and 2 were confirmed by ADR-0063 §1/§2.
+
+STATUS: COMPLETE round=0

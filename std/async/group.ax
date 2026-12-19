@@ -3,16 +3,17 @@
 // `TaskGroup<T>` owns every child it spawns (`group.spawn(view(exec), fut)`). A child can never
 // outlive the group: `join_all` waits for all of them, and `Drop` cancels whatever is still running
 // and waits until every child future has been dropped (its destructors have run) before the group's
-// memory is released. When a child fails (reports a panic with `task_panic`) the group cancels its
-// `CancellationSource` (cooperative siblings observe the token), requests cancellation of every other
-// child task, and `join_all` returns the failure deterministically: `Panicked` when any child panicked,
-// otherwise `Cancelled` (explicit `cancel_all`, group deadline or parent token); the index of the
-// first panicked child is recorded in `failure_index`.
+// memory is released. When a child fails (a `panic` inside its poll, caught at the task boundary
+// under `--panic unwind`, or an explicit `task_panic`) the group cancels its `CancellationSource`
+// (cooperative siblings observe the token), requests cancellation of every other child task, and
+// `join_all` returns the failure deterministically: `Panicked` when any child panicked, otherwise
+// `Cancelled` (explicit `cancel_all`, group deadline or parent token); the index of the first
+// panicked child is recorded in `failure_index` and its panic payload in `failure_panic()`.
 //
-// Panic containment: the runtime has no unwinding, so a child cannot be rescued from a real `panic`.
-// Containment is cooperative: a child calls `std.asyn.task.task_panic(cx)` and then stops; the task's
-// poll function tears the future down and publishes the task as `TASK_PANICKED`, which the group
-// reports as `TaskError.Panicked` (T536 replaces this with a real catch).
+// Panic containment (SPEC-34 AXS-EXEC-007, T536): the task's poll function (`tcb_poll_fn`) runs every
+// poll inside `std.panic.catch_unwind`; a caught panic drops the child's future and publishes the
+// child as `TASK_PANICKED`, while siblings keep running on the same worker threads. Under
+// `--panic abort` a panic terminates the process (exit 101).
 //
 // Handles are stored as raw task headers (`*mut TaskHeader`), so the group needs no `Vec`.
 module std.asyn.group
@@ -41,6 +42,8 @@ use std.asyn.task.TaskId
 use std.asyn.task.TaskError
 use std.asyn.task.TaskHandle
 use std.asyn.task.task_take_output
+use std.asyn.task.task_panic_error
+use std.panic.PanicError
 
 use std.asyn.executor.Executor
 use std.asyn.cancel.CancellationSource
@@ -149,6 +152,8 @@ pub struct TaskGroup<T> {
     pub failed: bool,
     // Index of the first child observed as panicked (valid when `failed`).
     pub failure_index: usize,
+    // Payload of the first child's caught panic (None for a cooperative `task_panic`).
+    pub failure_error: Option<PanicError>,
     // `*mut GovInner` with one reference held, or null.
     pub governor: *mut GovInner,
     // Absolute monotonic deadline for the whole group (`u64::MAX` = none) and whether it fired.
@@ -189,6 +194,7 @@ fn group_with<T>(source: CancellationSource, governor: *mut GovInner) -> TaskGro
         live: 0usize,
         failed: false,
         failure_index: 0usize,
+        failure_error: Option.None,
         governor: governor,
         deadline_ns: 0xFFFFFFFFFFFFFFFFu64,
         timed_out: false,
@@ -237,6 +243,20 @@ impl<T> TaskGroup<T> {
 
     pub fn is_failed(self: view<TaskGroup<T>>) -> bool {
         self.failed
+    }
+
+    // The panic payload of the first child observed as panicked (see `failure_index`), when that
+    // child ended through a caught panic.
+    pub fn failure_panic(self: view<TaskGroup<T>>) -> Option<PanicError> {
+        match self.failure_error {
+            Option.Some(e) => Option.Some(PanicError {
+                message: e.message,
+                file: e.file,
+                line: e.line,
+                col: e.col,
+            }),
+            Option.None => Option.None,
+        }
     }
 
     pub fn is_cancelled(self: view<TaskGroup<T>>) -> bool {
@@ -333,6 +353,7 @@ impl<T> TaskGroup<T> {
                 if st == TASK_PANICKED {
                     self.failed = true;
                     self.failure_index = i;
+                    self.failure_error = unsafe { task_panic_error(raw) };
                     self.cancel_all();
                     return;
                 }
@@ -383,6 +404,7 @@ impl<T> TaskGroup<T> {
                     if st == TASK_PANICKED && !self.failed {
                         self.failed = true;
                         self.failure_index = i;
+                        self.failure_error = unsafe { task_panic_error(raw) };
                         self.cancel_all();
                     }
                     let taken = self.take_slot(i);

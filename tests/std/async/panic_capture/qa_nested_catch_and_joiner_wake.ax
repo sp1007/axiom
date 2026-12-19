@@ -1,0 +1,202 @@
+// test: run
+// flags: --panic unwind
+// timeout: 120
+// covers: REQ-ASY-019
+// stdout: joiner pending\ndrop inner-local\ndrop crash-future\njoiner woken: err=panicked\ndrop inner-local\ndrop crash-future\nnester inner=panicked msg=division by zero\ndrop outer-local\ndrop nester2-future\nnester=42 nester2=panicked msg=arithmetic overflow joiner=1\n
+// T536 QA (adversarial, SPEC-34 AXS-EXEC-007 item 2): seams the task tests do not cross.
+//   1. Joiner wake: a task awaiting a `LocalTaskHandle` is parked (Pending) BEFORE the awaited task panics; the
+//      caught panic must wake it (`task_finish` -> join waker), and it observes `Err(Panicked)`.
+//   2. Nested task boundary: a task whose poll drives a second `LocalExecutor` (same thread) on which a task panics.
+//      The inner `tcb_poll_fn` catches it (the per-thread POLL_TCB/POLL_CX cells are overwritten by the inner poll);
+//      the outer poll continues normally and completes with 42.
+//   3. Same nesting, then the OUTER poll itself panics after the inner catch: the outer boundary must catch it, run
+//      the outer poll's locals and drop the outer future, and report the OUTER payload (arithmetic overflow), not the
+//      inner one (division by zero).
+
+module main
+
+use std.core.option.Option
+use std.core.result.Result
+use std.core.prelude.Context
+use std.core.prelude.Future
+use std.core.prelude.Poll
+use std.asyn.executor.LocalExecutor
+use std.asyn.task.TaskResult
+use std.asyn.task.TaskError
+use std.asyn.task.LocalTaskHandle
+
+struct Noisy {
+    pub name: Str,
+}
+
+impl Drop for Noisy {
+    fn drop(self: mut_view<Noisy>) {
+        print("drop ");
+        print(self.name);
+        print("\n");
+    }
+}
+
+// Pending on its first poll (re-woken), divides by zero on its second.
+struct Crash {
+    pub step: i32,
+    pub divisor: i64,
+}
+
+impl Future for Crash {
+    type Output = i64;
+    fn poll(self: mut_view<Crash>, cx: mut_view<Context>) -> Poll<i64> {
+        self.step = self.step + 1i32;
+        if self.step < 2i32 {
+            let mut w = cx.waker();
+            view(w).wake_by_ref();
+            return Poll.Pending;
+        }
+        let l = Noisy { name: "inner-local" };
+        let _ = l.name;
+        Poll.Ready(100i64 / self.divisor)
+    }
+}
+
+impl Drop for Crash {
+    fn drop(self: mut_view<Crash>) {
+        print("drop crash-future\n");
+    }
+}
+
+// Awaits another task's handle; never re-wakes itself, so only the join waker can make it progress.
+struct Joiner {
+    pub h: LocalTaskHandle<i64>,
+    pub polls: i32,
+}
+
+impl Future for Joiner {
+    type Output = i64;
+    fn poll(self: mut_view<Joiner>, cx: mut_view<Context>) -> Poll<i64> {
+        self.polls = self.polls + 1i32;
+        match mut_view(self.h).poll(mut_view(*cx)) {
+            Poll.Pending => {
+                print("joiner pending\n");
+                Poll.Pending
+            },
+            Poll.Ready(Result.Err(TaskError.Panicked)) => {
+                print("joiner woken: err=panicked\n");
+                Poll.Ready(1i64)
+            },
+            Poll.Ready(Result.Err(TaskError.Cancelled)) => Poll.Ready(2i64),
+            Poll.Ready(Result.Ok(_)) => Poll.Ready(3i64),
+        }
+    }
+}
+
+fn result_name(r: TaskResult<i64>) -> Str {
+    match r {
+        TaskResult.Panicked => "panicked",
+        TaskResult.Completed(_) => "completed",
+        TaskResult.Cancelled => "cancelled",
+    }
+}
+
+// Drives an inner executor whose task panics, then completes normally.
+struct Nester {
+    pub n: i32,
+}
+
+impl Future for Nester {
+    type Output = i64;
+    fn poll(self: mut_view<Nester>, cx: mut_view<Context>) -> Poll<i64> {
+        let mut inner = LocalExecutor.new();
+        let h = inner.spawn_local(Crash { step: 0i32, divisor: 0i64 });
+        inner.run();
+        let msg: Str = match view(h).panic_error() {
+            Option.Some(e) => e.message,
+            Option.None => "none",
+        };
+        print("nester inner=");
+        print(result_name(h.join_blocking()));
+        print(" msg=");
+        print(msg);
+        print("\n");
+        Poll.Ready(42i64)
+    }
+}
+
+// Drives an inner executor whose task panics (caught there), then overflows itself.
+struct Nester2 {
+    pub base: i32,
+}
+
+impl Future for Nester2 {
+    type Output = i64;
+    fn poll(self: mut_view<Nester2>, cx: mut_view<Context>) -> Poll<i64> {
+        let outer = Noisy { name: "outer-local" };
+        let _ = outer.name;
+        let mut inner = LocalExecutor.new();
+        let h = inner.spawn_local(Quiet { divisor: 0i64 });
+        inner.run();
+        let _ = h.join_blocking();
+        let one: i32 = 1i32;
+        let v: i32 = self.base + one;
+        print("not reached\n");
+        Poll.Ready(v as i64)
+    }
+}
+
+impl Drop for Nester2 {
+    fn drop(self: mut_view<Nester2>) {
+        print("drop nester2-future\n");
+    }
+}
+
+// Inner task for Nester2: panics on its first poll without printing drops of its own.
+struct Quiet {
+    pub divisor: i64,
+}
+
+impl Future for Quiet {
+    type Output = i64;
+    fn poll(self: mut_view<Quiet>, cx: mut_view<Context>) -> Poll<i64> {
+        Poll.Ready(100i64 / self.divisor)
+    }
+}
+
+pub fn main() -> i32 {
+    // 1. Joiner parked before the awaited task panics.
+    let mut local = LocalExecutor.new();
+    let hc = local.spawn_local(Crash { step: 0i32, divisor: 0i64 });
+    let hj = local.spawn_local(Joiner { h: hc, polls: 0i32 });
+    local.run();
+    let joiner = match hj.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => -1i64,
+    };
+
+    // 2. Nested boundary, outer poll completes.
+    let mut local2 = LocalExecutor.new();
+    let hn = local2.spawn_local(Nester { n: 0i32 });
+    local2.run();
+    let nester = match hn.join_blocking() {
+        TaskResult.Completed(v) => v,
+        _ => -1i64,
+    };
+
+    // 3. Nested boundary, outer poll panics after the inner catch.
+    let mut local3 = LocalExecutor.new();
+    let hn2 = local3.spawn_local(Nester2 { base: 2147483647i32 });
+    local3.run();
+    let msg2: Str = match view(hn2).panic_error() {
+        Option.Some(e) => e.message,
+        Option.None => "none",
+    };
+    let n2 = result_name(hn2.join_blocking());
+    print("nester=");
+    print_int(nester);
+    print(" nester2=");
+    print(n2);
+    print(" msg=");
+    print(msg2);
+    print(" joiner=");
+    print_int(joiner);
+    print("\n");
+    0
+}
