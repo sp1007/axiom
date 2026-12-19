@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T536]
 priority: 30
-status: todo
-attempts: 0
-paths: [compiler/mir/async_lower.ax, tests/std/async/panic_after_await]
-locks: [compiler/mir/drop.ax, compiler/interp/interp.ax]
+status: doing
+attempts: 1
+paths: [compiler/mir/async_lower.ax, compiler/mir/drop.ax, tests/std/async/panic_after_await]
+locks: [compiler/interp/interp.ax]
 spec: [spec/decisions/ADR-0063-async-task-panic-payload-accessor.md, spec/SPEC-34-executors-fibers.md, spec/SPEC-33-async.md, spec/SPEC-54-panic-unwinding.md, spec/SPEC-12-drop.md, _workspaces/reports/T536-report.md]
 covers: [REQ-ASY-019]
+started: 2026-12-20 02:02:57
+agent: T536a-impl
 ---
 # T536a — Drop the state-resident locals of an `async fn` when its `poll` unwinds
 
@@ -69,3 +71,4 @@ pub async fn worker(start: i32) -> i64 {
 
 ## Log
 - 2026-12-17 created by architect (T536 unblock, ADR-0063 §3; T536 report Follow-up 2)
+- 2026-12-20 02:02:57 started (attempt 1) T536a-impl

@@ -27,6 +27,7 @@ PARTS = ["lex", "parse", "resolve", "hir", "mir", "backend", "thir", "sess", "pr
 LINE_RE = re.compile(
     r"^mem: (?P<name>[a-z_.]+) arenas=(?P<arenas>\d+)"
     + "".join(" %s=(?P<%s>\\d+)" % (p, p) for p in PARTS)
+    + r" heap_live=(?P<heap_live>\d+) heap_peak=(?P<heap_peak>\d+)"
     + r" ws_peak=(?P<ws>\d+\.\d) commit_peak=(?P<commit>\d+\.\d)(?: peak_rss=(?P<rss>\d+\.\d))?$"
 )
 
@@ -70,6 +71,11 @@ def check_row(row):
     total = sum(int(row[p]) for p in PARTS)
     if total != int(row["arenas"]):
         fail("%s: arenas=%s is not the sum of its parts (%d)" % (row["name"], row["arenas"], total))
+    # T779: the deterministic host-heap counters. Every arena chunk is a heap allocation, so the live heap covers the arenas.
+    if int(row["heap_peak"]) < int(row["heap_live"]):
+        fail("%s: heap_peak=%s < heap_live=%s" % (row["name"], row["heap_peak"], row["heap_live"]))
+    if int(row["heap_live"]) < int(row["arenas"]):
+        fail("%s: heap_live=%s is below arenas=%s" % (row["name"], row["heap_live"], row["arenas"]))
     if float(row["ws"]) <= 0.0:
         fail("%s: ws_peak must be > 0 natively, got %s" % (row["name"], row["ws"]))
     if float(row["commit"]) <= 0.0:
@@ -223,14 +229,21 @@ for flags, kind in ((["--time-passes", "--json"], "time_passes"), (["--mem-repor
     for key in ("total_elapsed_us", "peak_arena_bytes", "peak_mem", "arenas"):
         if not isinstance(d1.get(key), int) or d1[key] <= 0:
             fail("%r: %s must be a positive integer, got %r" % (flags, key, d1.get(key)))
-    if d1["peak_mem"] < max(1, int(float(rows1[-1]["ws"]) * 0.5 * 1048576)):
-        fail("%r: peak_mem %d is implausibly small" % (flags, d1["peak_mem"]))
+    # T779: `peak_mem` is the deterministic heap peak (bytes requested through the host heap), `heap_peak_bytes` the same number.
+    # The command line differs between the text and the JSON run (`--json`, `--time-passes` add argument strings to the heap), so
+    # the text report is compared with a 1 % tolerance; two runs of the same command line are exactly equal (checked below).
+    if d1["peak_mem"] != d1.get("heap_peak_bytes") or abs(d1["peak_mem"] - int(rows1[-1]["heap_peak"])) * 100 > d1["peak_mem"]:
+        fail("%r: peak_mem %d != heap_peak_bytes %r / text heap_peak %s" % (flags, d1["peak_mem"], d1.get("heap_peak_bytes"), rows1[-1]["heap_peak"]))
+    if d1["peak_mem"] < d1["arenas"]:
+        fail("%r: peak_mem %d is below the arenas %d" % (flags, d1["peak_mem"], d1["arenas"]))
+    if d1["peak_mem"] != d2["peak_mem"]:
+        fail("%r: peak_mem differs between two runs: %d vs %d" % (flags, d1["peak_mem"], d2["peak_mem"]))
     st = d1.get("stages")
     if [s["name"] for s in st] != ["source", "lex", "parse", "resolve", "hir", "typeck", "own"]:
         fail("%r: stage names: %r" % (flags, [s["name"] for s in st]))
     prev = 0
     for s in st:
-        for key in ("elapsed_us", "peak_arena_bytes", "arenas", "ws_peak_bytes", "commit_peak_bytes"):
+        for key in ("elapsed_us", "peak_arena_bytes", "arenas", "heap_live_bytes", "heap_peak_bytes", "ws_peak_bytes", "commit_peak_bytes"):
             if not isinstance(s.get(key), int) or s[key] < 0:
                 fail("%r: stage %s field %s: %r" % (flags, s["name"], key, s.get(key)))
         if s["peak_arena_bytes"] < prev:

@@ -260,9 +260,13 @@ pub fn interp_host_thread_intrinsic_kind(name: view<StrView>) -> u8 {
     HOST_INTR_NONE
 }
 
+// Kind 21 is `heap_stats` (T779). The interpreter recognises a `@lang("host_intrinsic")` item as an intrinsic through the
+// thread kind or this kind (interp.ax `func_has_intrinsic_attr`); `heap_stats` rides this table so that file needs no edit, and
+// `interp_eval_host_intrinsic` answers it by name before the aio dispatch, so no aio handler ever sees kind 21.
 pub fn interp_host_aio_intrinsic_kind(name: view<StrView>) -> u8 {
     let n = name.len;
     let p = name.ptr;
+    if oracle_sv_eq_str(name, "heap_stats") { return 21u8; }
     if (p as usize) == 0 || n < 8 || n > 21 {
         return 0u8;
     }
@@ -354,6 +358,10 @@ pub fn interp_host_init(ctx: mut_view<InterpCtx>) {
     ctx.host.open_dirs_len = 0;
     ctx.host.open_dirs_cap = 0;
     ctx.host.last_monotonic_ns = 0u64;
+    ctx.host.heap_live = 0u64;
+    ctx.host.heap_peak = 0u64;
+    ctx.host.heap_count = 0u64;
+    ctx.host.heap_total = 0u64;
 }
 
 pub fn interp_host_set_custom_args(ctx: mut_view<InterpCtx>, enable: bool) {
@@ -572,6 +580,22 @@ pub fn interp_host_cleanup(ctx: mut_view<InterpCtx>) {
 // Host Intrinsic Dispatch
 // =================================================================================================
 
+// T779 (ADR-0064 D1): the oracle's own exact heap counters (`ctx.host.heap_*`), same semantics as the native provider
+// `std.sys.windows.heap`: sizes are the requested sizes; a growth adds to `heap_live` (and raises `heap_peak`), a shrink
+// subtracts (saturating at 0); `heap_count` counts successful allocations, `heap_total` the bytes requested by them.
+fn oracle_heap_note_grow(ctx: mut_view<InterpCtx>, n: u64) {
+    let live = ctx.host.heap_live + n;
+    ctx.host.heap_live = live;
+    if live > ctx.host.heap_peak {
+        ctx.host.heap_peak = live;
+    }
+}
+
+fn oracle_heap_note_shrink(ctx: mut_view<InterpCtx>, n: u64) {
+    let live = ctx.host.heap_live;
+    ctx.host.heap_live = if n > live { 0u64 } else { live - n };
+}
+
 fn eval_host_heap_alloc(ctx: mut_view<InterpCtx>, size: u64, align: u64, out_ret: mut_view<InterpValue>) {
     if size == 0u64 {
         out_ret.vals[0] = 0u64;
@@ -600,6 +624,9 @@ fn eval_host_heap_alloc(ctx: mut_view<InterpCtx>, size: u64, align: u64, out_ret
         // T502: the block starts fully uninitialised (SPEC-50 AXS-UNS-013 `init_mask`).
         interp_alloc_track_init(a);
     }
+    oracle_heap_note_grow(mut_view(*ctx), size);
+    ctx.host.heap_count = ctx.host.heap_count + 1u64;
+    ctx.host.heap_total = ctx.host.heap_total + size;
     out_ret.vals[0] = unsafe { (*a).base_addr };
 }
 
@@ -702,6 +729,13 @@ fn eval_host_heap_realloc(
             heap_free(old_shadow, old_shadow_bytes, 16);
         }
     }
+    // T779: `realloc` adds the size delta; a growth also counts towards `heap_total`.
+    if new_size > old_alloc_size {
+        oracle_heap_note_grow(mut_view(*ctx), new_size - old_alloc_size);
+        ctx.host.heap_total = ctx.host.heap_total + (new_size - old_alloc_size);
+    } else {
+        oracle_heap_note_shrink(mut_view(*ctx), old_alloc_size - new_size);
+    }
     out_ret.vals[0] = unsafe { (*na).base_addr };
 }
 
@@ -747,6 +781,24 @@ fn eval_host_heap_free(ctx: mut_view<InterpCtx>, p: u64, out_ret: mut_view<Inter
         (*found).is_live = false;
         (*found).host_ptr = 0 as *mut u8;
     }
+    oracle_heap_note_shrink(mut_view(*ctx), found_sz);
+    out_ret.vals[0] = 0u64;
+}
+
+// `heap_stats(out)` (T779): out[0] = live, out[1] = peak, out[2] = allocation count, out[3] = total bytes requested.
+fn eval_host_heap_stats(ctx: mut_view<InterpCtx>, out_addr: u64, out_ret: mut_view<InterpValue>) {
+    let out_host = interp_validate_raw_ptr(mut_view(*ctx), out_addr, 32u64, 8u32);
+    if ctx.failed || (out_host as usize) == 0 {
+        out_ret.vals[0] = (-4i64) as u64;
+        return;
+    }
+    let w = out_host as *mut u64;
+    unsafe {
+        *w = ctx.host.heap_live;
+        *((w as usize + 8) as *mut u64) = ctx.host.heap_peak;
+        *((w as usize + 16) as *mut u64) = ctx.host.heap_count;
+        *((w as usize + 24) as *mut u64) = ctx.host.heap_total;
+    }
     out_ret.vals[0] = 0u64;
 }
 
@@ -777,6 +829,12 @@ pub fn interp_eval_host_intrinsic(
     // 3. heap_free
     if host_name_eq(view(name), 22, 9) {
         eval_host_heap_free(mut_view(*ctx), a0, mut_view(*out_ret));
+        return true;
+    }
+
+    // T779: `heap_stats` reports the oracle's own heap counters; it grants no authority, so comptime may call it.
+    if oracle_sv_eq_str(view(name), "heap_stats") {
+        eval_host_heap_stats(mut_view(*ctx), a0, mut_view(*out_ret));
         return true;
     }
 

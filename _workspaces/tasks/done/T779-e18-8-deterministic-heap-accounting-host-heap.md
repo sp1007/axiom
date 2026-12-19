@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T778, T554, T577]
 priority: 45
-status: doing
+status: done
 attempts: 1
 paths: [compiler/lir/builder.ax, std/core/host.ax, tests/run/heap_stats, compiler/interp/oracle.ax, compiler/interp/value.ax, compiler/driver/pipeline.ax, std/sys/windows/heap.ax, tests/run/mem_report, compiler/types/check/items.ax, tests/selfhost/bundle_common.py, tests/perf/memory/baseline.json]
 locks: [compiler/driver/stages, compiler/driver/perf_telemetry]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/decisions/ADR-0002-oracle-host-interface.md]
 covers: [REQ-OWNER-012]
 started: 2026-12-19 18:44:45
-agent: T779-impl
+finished: 2026-12-20 02:25:22
 ---
 # T779 — E18.8 — Deterministic heap accounting in the host heap intrinsics (`heap_peak_bytes`) for `--mem-report`
 
@@ -53,3 +53,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
 - 2026-12-19 18:44:45 started (attempt 1) T779-impl
+- 2026-12-20 02:25:22 accepted by QA -> done
