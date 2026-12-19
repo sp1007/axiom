@@ -74,7 +74,8 @@ never "the board is empty".
    progress in `_workspaces/reports/fullrun-<n>.md`. Start it only when a slot is free (it counts as one
    running job). When it reports: new failing ids (not in `_workspaces/baseline-failures.txt`) → bisect
    the accepted commits since the last sweep, create a priority-0 fix task for the culprit's owner
-   (architect, `taskctl.py new-id`), `fullrun.py finish`; no new ids → `fullrun.py finish --clean`.
+   (architect, `taskctl.py new-id`), `fullrun.py finish`; no new ids → `fullrun.py memgate --build-log <fixed-point build log>` (T781:
+   memory ratchet; `fullrun.py plan` lists the steps), then `fullrun.py finish --clean` (refused until memgate PASSed).
    Exit 1/3: nothing to do.
 10. **Finished or stuck?** Only when nothing is running and steps 8–9 started nothing:
     - `python $S/autopilot.py check-board` — exit 0: the board is finished → completion steps in
