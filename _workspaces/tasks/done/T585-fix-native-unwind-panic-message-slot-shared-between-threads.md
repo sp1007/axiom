@@ -8,13 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T577]
 priority: 34
-status: doing
+status: done
 attempts: 1
 paths: [compiler/link/import.ax, tests/run/catch_unwind_threads]
 spec: [spec/SPEC-54-panic-unwinding.md, spec/SPEC-32-threads-sync.md, _workspaces/reports/T577-qa.md]
 covers: [REQ-CONC-081, REQ-FFI-127]
 started: 2026-12-19 16:43:29
-agent: T585-impl
+finished: 2026-12-19 18:44:30
 ---
 # T585 — Per-thread native panic payload under `--panic unwind`
 
@@ -82,3 +82,4 @@ A three-thread program in which each thread panics with its own message and expe
 ## Log
 - 2026-12-18 created by architect (T577 follow-up: QA Follow-up 3)
 - 2026-12-19 16:43:29 started (attempt 1) T585-impl
+- 2026-12-19 18:44:30 accepted by QA -> done

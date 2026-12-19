@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T778, T780]
 priority: 32
-status: todo
-attempts: 0
-paths: [tools/memgate.py, tests/perf/memory, tools/taskgate.py, .claude/skills/axiom-tasks/scripts/fullrun.py, .claude/agents/axiom-qa.md, tools/tests/memgate]
-locks: [tools/affected_map.txt]
+status: doing
+attempts: 1
+paths: [tools/memgate.py, tests/perf/memory, tools/taskgate.py, .claude/skills/axiom-tasks/scripts/fullrun.py, .claude/agents/axiom-qa.md, tools/tests/memgate, tools/affected_map.txt]
+locks: []
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-19 17:28:08
+agent: T781-impl
 ---
 # T781 — E18.8 — `tools/memgate.py`: memory baseline and ratchet in task gates, full runs and phase gates
 
@@ -55,3 +57,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-19 17:28:08 started (attempt 1) T781-impl
