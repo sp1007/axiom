@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T577]
 priority: 33
-status: todo
-attempts: 0
-paths: [compiler/mir/drop.ax, compiler/lir, tests/run/catch_unwind_box]
-locks: [compiler/mir/builder.ax, compiler/target/x64/isel.ax]
+status: done
+attempts: 1
+paths: [compiler/mir/drop.ax, compiler/lir, tests/run/catch_unwind_box, compiler/mir/builder.ax]
+locks: [compiler/target/x64/isel.ax]
 spec: [spec/SPEC-54-panic-unwinding.md, spec/SPEC-12-drop.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, _workspaces/reports/T577-report.md, _workspaces/reports/T577-qa.md, _workspaces/reports/T514k-report.md]
 covers: [REQ-RES-170, REQ-FFI-127]
+started: 2026-12-19 15:12:40
+finished: 2026-12-19 16:43:03
 ---
 # T584 — Native unwind cleanup of a `Box<T: Drop>` nested in an aggregate must not import `Box.dll`
 
@@ -83,3 +85,8 @@ fn main() -> i32 { let h = Holder { b: box_new(Tok { id: 1 }), tag: 1 }; h.tag -
 
 ## Log
 - 2026-12-18 created by architect (T577 follow-up: report Deviations + QA Follow-up 1)
+- 2026-12-18 03:54:55 started (attempt 1) 
+- 2026-12-18 axiom-semantics: moved `compiler/mir/builder.ax` from `locks` to `paths` (the fix is in the mono drop-instance scan, `mb_scan_or_rewrite_calls`)
+- 2026-12-19 15:10:47 requeue: restart (not charged: attempt refunded)
+- 2026-12-19 15:12:40 started (attempt 1) T584-impl
+- 2026-12-19 16:43:03 accepted by QA -> done
