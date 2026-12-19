@@ -13,6 +13,7 @@ use std.core.host.write
 use compiler.kernel.arena.Arena
 use compiler.kernel.arena.arena_new
 use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.arena.arena_bytes_requested
 use compiler.kernel.arena.arena_destroy
 use compiler.kernel.id.FileId
 use compiler.kernel.id.StrId
@@ -736,9 +737,395 @@ const BUILD_SUB_MISC: [22]u8 = [
     108u8, 105u8, 110u8, 107u8, 95u8, 114u8, 101u8, 115u8, 116u8, 32u8,
 ];
 
+// =============================================================================
+// 1b. `--mem-report` memory telemetry (T778, ADR-0064 D5/D6, SPEC-76 AXS-MEM-001)
+// =============================================================================
+//
+// With `--mem-report` (or `--time-passes --json`, which carries the memory fields of SPEC-76 section 4) every
+// pipeline stage records one `MemSample` when it ends: the deterministic `arenas` counter (the sum of
+// `arena_bytes_requested` of the arenas listed in `mem_take_arenas`, with the per-arena split) and the OS counters
+// of the process (peak working set, peak private commit, in bytes; informational, they vary from run to run).
+// The build sub-phases timed by `bt_add` are recorded per group (`MEM_SLOT_SUB0 + group`) on every `bt_add` call, the
+// OS counters only on the first call of a group and then every 64th (a syscall per function would distort the run).
+// The samples are printed once, after the command, by `pipe_mem_finish`: `mem: <stage> ...` lines (stages in
+// pipeline order, then the `build.*` sub-phases, then `total`), or one JSON document with `--json`.
+// Without the flag nothing is sampled, formatted or printed (`mem_on` is false, `mem_samples` is null).
+//
+// The OS counters use kernel32 `K32GetProcessMemoryInfo` through direct FFI (the same call as
+// `std.process.memory.process_memory_info`; the selfhost bundle inlines only `std.core.host` and
+// `std.sys.windows.*`, so the driver carries its own copy). The MIR interpreter has no FFI (ADR-0002): under the
+// oracle the OS fields are never read because the call sits behind `mem_on`.
+
+@link("kernel32")
+extern "system" {
+    fn GetCurrentProcess() -> *mut u8;
+    fn K32GetProcessMemoryInfo(process: *mut u8, counters: *mut u8, cb: u32) -> i32;
+}
+
+// Slots: 0..9 = pipeline stages (`STAGE_*`, 9 = build), 10..15 = build sub-phase groups, 16 = total.
+const MEM_SLOT_BUILD: usize = 9;
+const MEM_SLOT_SUB0: usize = 10;
+const MEM_SLOT_TOTAL: usize = 16;
+const MEM_SLOT_COUNT: usize = 17;
+const MEM_GROUP_COUNT: usize = 6;
+const MEM_GROUP_LINK_WRITE: usize = 5;
+
+pub struct MemSample {
+    pub valid: u32,
+    pub calls: u64,
+    pub arenas: u64,
+    pub peak_arenas: u64,
+    pub a_lex: u64,
+    pub a_parse: u64,
+    pub a_resolve: u64,
+    pub a_hir: u64,
+    pub a_mir: u64,
+    pub a_backend: u64,
+    pub a_thir: u64,
+    pub a_sess: u64,
+    pub a_proj: u64,
+    pub ws: u64,
+    pub ws_peak: u64,
+    pub commit: u64,
+    pub commit_peak: u64,
+}
+
+unsafe fn mem_sample_at(base: *mut MemSample, idx: usize) -> *mut MemSample {
+    ((base as usize) + opts_mul_usize(idx, size_of<MemSample>())) as *mut MemSample
+}
+
+fn mem_u64_max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// Allocates (zeroed) the sample table and switches the memory telemetry on. Idempotent.
+fn pipe_mem_enable(ctx: mut_view<PipelineCtx>) {
+    ctx.mem_on = true;
+    if (ctx.mem_samples as usize) != 0 {
+        return;
+    }
+    let bytes = opts_mul_usize(MEM_SLOT_COUNT, size_of<MemSample>());
+    let p = unsafe { heap_alloc(bytes, align_of<MemSample>()) };
+    let mut i: usize = 0;
+    while i < bytes {
+        unsafe { *(p + i) = 0u8; }
+        i = i + 1;
+    }
+    ctx.mem_samples = p as *mut MemSample;
+}
+
+fn pipe_mem_wanted(dopts: view<DriverOptions>) -> bool {
+    dopts.mem_report || (dopts.time_passes && dopts.json)
+}
+
+// Arenas counted in `arenas` (everything the context owns; the lists are the `a_*` fields of `MemSample`):
+//   lex    = `lex_res.arena` (token strings)          parse   = `parse_arena`         resolve = `resolve_arena`
+//   hir    = `hir_arena` (HIR + mono instances)       mir     = `mir_arena`           backend = `backend_arena`
+//   thir   = `thir.interner.arena` (type interner)    sess    = `sess.arena` + `sess.interner.bytes` (strings)
+//            + `sess.source_db.arena` (source text)   proj    = `proj.arena` (paths, manifest, std index)
+fn mem_take_arenas(ctx: mut_view<PipelineCtx>, s: mut_view<MemSample>) {
+    s.a_lex = arena_bytes_requested(view(ctx.lex_res.arena)) as u64;
+    s.a_parse = arena_bytes_requested(view(ctx.parse_arena)) as u64;
+    s.a_resolve = arena_bytes_requested(view(ctx.resolve_arena)) as u64;
+    s.a_hir = arena_bytes_requested(view(ctx.hir_arena)) as u64;
+    s.a_mir = arena_bytes_requested(view(ctx.mir_arena)) as u64;
+    s.a_backend = arena_bytes_requested(view(ctx.backend_arena)) as u64;
+    s.a_thir = arena_bytes_requested(view(ctx.thir.interner.arena)) as u64;
+    s.a_sess = (arena_bytes_requested(view(ctx.sess.arena)) as u64) +
+        (arena_bytes_requested(view(ctx.sess.interner.bytes)) as u64) +
+        (arena_bytes_requested(view(ctx.sess.source_db.arena)) as u64);
+    s.a_proj = arena_bytes_requested(view(ctx.proj.arena)) as u64;
+    s.arenas = s.a_lex + s.a_parse + s.a_resolve + s.a_hir + s.a_mir + s.a_backend + s.a_thir + s.a_sess + s.a_proj;
+    ctx.mem_peak_arenas = mem_u64_max(ctx.mem_peak_arenas, s.arenas);
+    s.peak_arenas = ctx.mem_peak_arenas;
+}
+
+// `PROCESS_MEMORY_COUNTERS` (72 bytes) read as nine u64 slots: [1] PeakWorkingSetSize, [2] WorkingSetSize,
+// [7] PagefileUsage (private commit), [8] PeakPagefileUsage. A failed call leaves the previous values.
+fn mem_take_os(s: mut_view<MemSample>) {
+    let mut raw: [9]u64 = [0u64; 9];
+    raw[0] = 72u64;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), address_of_mut(raw[0]) as *mut u8, 72u32) };
+    if ok == 0 {
+        return;
+    }
+    s.ws = raw[2];
+    s.ws_peak = mem_u64_max(s.ws_peak, raw[1]);
+    s.commit = raw[7];
+    s.commit_peak = mem_u64_max(s.commit_peak, raw[8]);
+}
+
+fn pipe_mem_sample_slot(ctx: mut_view<PipelineCtx>, slot: usize) {
+    if (ctx.mem_samples as usize) == 0 {
+        return;
+    }
+    let sp = unsafe { mem_sample_at(ctx.mem_samples, slot) };
+    mem_take_arenas(mut_view(*ctx), unsafe { mut_view(*sp) });
+    mem_take_os(unsafe { mut_view(*sp) });
+    unsafe { (*sp).valid = 1u32; }
+}
+
+// The `build` sub-phase group of timer `k` (BT_* order): 0 mir (async, mir_build, mir_drop, mir_opt, mir_callty),
+// 1 collect, 2 consts, 3 lir_encode (lir, abi, isel, frame, mverify, encode), 4 obj_final.
+fn mem_bt_group(k: usize) -> usize {
+    if k <= BT_CALLTY {
+        0
+    } else if k == BT_COLLECT {
+        1
+    } else if k == BT_CONSTS {
+        2
+    } else if k < BT_OBJFIN {
+        3
+    } else {
+        4
+    }
+}
+
+fn pipe_mem_bt_hit(ctx: mut_view<PipelineCtx>, k: usize) {
+    if (ctx.mem_samples as usize) == 0 {
+        return;
+    }
+    let sp = unsafe { mem_sample_at(ctx.mem_samples, MEM_SLOT_SUB0 + mem_bt_group(k)) };
+    let calls = unsafe { (*sp).calls } + 1u64;
+    unsafe {
+        (*sp).calls = calls;
+        (*sp).valid = 1u32;
+    }
+    mem_take_arenas(mut_view(*ctx), unsafe { mut_view(*sp) });
+    if calls == 1u64 || (calls % 64u64) == 0u64 {
+        mem_take_os(unsafe { mut_view(*sp) });
+    }
+}
+
+// End of the build: the `build` stage sample (slot 9) and the `link_write` group (the PE link and the file write
+// follow the last `bt_add` call, so its OS counters show what they cost).
+fn pipe_mem_build_done(ctx: mut_view<PipelineCtx>) {
+    pipe_mem_sample_slot(mut_view(*ctx), MEM_SLOT_BUILD);
+    pipe_mem_sample_slot(mut_view(*ctx), MEM_SLOT_SUB0 + MEM_GROUP_LINK_WRITE);
+}
+
+fn mem_push_lit(out: mut_view<DiagBuffer>, s: str) {
+    let raw: StrView = unsafe { *(address_of(s) as *const StrView) };
+    let bytes: view<[u8]> = unsafe { *(address_of(s) as *const view<[u8]>) };
+    let mut i: usize = 0;
+    while i < raw.len {
+        diag_buf_push_byte(mut_view(*out), bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn mem_push_u64(out: mut_view<DiagBuffer>, n: u64) {
+    if n == 0u64 {
+        diag_buf_push_byte(mut_view(*out), 48u8);
+        return;
+    }
+    let mut digits: [20]u8 = [0u8; 20];
+    let mut v: u64 = n;
+    let mut len: usize = 0;
+    while v > 0u64 {
+        digits[len] = ((v % 10u64) as u8) + 48u8;
+        v = v / 10u64;
+        len = len + 1;
+    }
+    while len > 0 {
+        len = len - 1;
+        diag_buf_push_byte(mut_view(*out), digits[len]);
+    }
+}
+
+// `bytes` as MiB with one decimal (rounded): `24.1`.
+fn mem_push_mb(out: mut_view<DiagBuffer>, bytes: u64) {
+    let tenths: u64 = (bytes * 10u64 + 524288u64) / 1048576u64;
+    mem_push_u64(mut_view(*out), tenths / 10u64);
+    diag_buf_push_byte(mut_view(*out), 46u8);
+    mem_push_u64(mut_view(*out), tenths % 10u64);
+}
+
+fn mem_push_kv(out: mut_view<DiagBuffer>, key: str, v: u64) {
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    mem_push_lit(mut_view(*out), key);
+    diag_buf_push_byte(mut_view(*out), 61u8);
+    mem_push_u64(mut_view(*out), v);
+}
+
+fn mem_push_kv_mb(out: mut_view<DiagBuffer>, key: str, bytes: u64) {
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    mem_push_lit(mut_view(*out), key);
+    diag_buf_push_byte(mut_view(*out), 61u8);
+    mem_push_mb(mut_view(*out), bytes);
+}
+
+// Stage names are the trimmed `PIPELINE_STR_TABLE` entries ("source", "lex", ... "run", "mono", "build").
+fn mem_push_stage_name(out: mut_view<DiagBuffer>, stage: usize) {
+    let off: usize = 6 + opts_mul_usize(stage, 10);
+    let mut i: usize = 0;
+    while i < 10 {
+        let c = PIPELINE_STR_TABLE[off + i];
+        if c == 32u8 {
+            break;
+        }
+        diag_buf_push_byte(mut_view(*out), c);
+        i = i + 1;
+    }
+}
+
+fn mem_push_group_name(out: mut_view<DiagBuffer>, g: usize) {
+    if g == 0 {
+        mem_push_lit(mut_view(*out), "mir");
+    } else if g == 1 {
+        mem_push_lit(mut_view(*out), "collect");
+    } else if g == 2 {
+        mem_push_lit(mut_view(*out), "consts");
+    } else if g == 3 {
+        mem_push_lit(mut_view(*out), "lir_encode");
+    } else if g == 4 {
+        mem_push_lit(mut_view(*out), "obj_final");
+    } else {
+        mem_push_lit(mut_view(*out), "link_write");
+    }
+}
+
+// Name of slot `slot` as printed in `mem:` lines and in the JSON `name` field.
+fn mem_push_slot_name(out: mut_view<DiagBuffer>, slot: usize) {
+    if slot < MEM_SLOT_SUB0 {
+        mem_push_stage_name(mut_view(*out), slot);
+    } else if slot < MEM_SLOT_TOTAL {
+        mem_push_lit(mut_view(*out), "build.");
+        mem_push_group_name(mut_view(*out), slot - MEM_SLOT_SUB0);
+    } else {
+        mem_push_lit(mut_view(*out), "total");
+    }
+}
+
+// T779 slot: the deterministic `heap_live=<bytes> heap_peak=<bytes>` fields (ADR-0064 D5) are printed here, after the
+// arena fields and before the OS fields. Nothing is printed until the host heap counters exist.
+fn mem_push_heap_fields(out: mut_view<DiagBuffer>, s: view<MemSample>) {
+    let _ = out;
+    let _ = s;
+}
+
+// `mem: <slot> arenas=<bytes> lex=.. parse=.. resolve=.. hir=.. mir=.. backend=.. thir=.. sess=.. proj=..
+//  [heap fields] ws_peak=<MiB> commit_peak=<MiB>` (+ `peak_rss=<MiB>` on the total line). Deterministic fields first.
+fn mem_push_line(out: mut_view<DiagBuffer>, slot: usize, s: view<MemSample>) {
+    mem_push_lit(mut_view(*out), "mem: ");
+    mem_push_slot_name(mut_view(*out), slot);
+    mem_push_kv(mut_view(*out), "arenas", s.arenas);
+    mem_push_kv(mut_view(*out), "lex", s.a_lex);
+    mem_push_kv(mut_view(*out), "parse", s.a_parse);
+    mem_push_kv(mut_view(*out), "resolve", s.a_resolve);
+    mem_push_kv(mut_view(*out), "hir", s.a_hir);
+    mem_push_kv(mut_view(*out), "mir", s.a_mir);
+    mem_push_kv(mut_view(*out), "backend", s.a_backend);
+    mem_push_kv(mut_view(*out), "thir", s.a_thir);
+    mem_push_kv(mut_view(*out), "sess", s.a_sess);
+    mem_push_kv(mut_view(*out), "proj", s.a_proj);
+    mem_push_heap_fields(mut_view(*out), s);
+    mem_push_kv_mb(mut_view(*out), "ws_peak", s.ws_peak);
+    mem_push_kv_mb(mut_view(*out), "commit_peak", s.commit_peak);
+    if slot == MEM_SLOT_TOTAL {
+        mem_push_kv_mb(mut_view(*out), "peak_rss", mem_u64_max(s.ws_peak, s.commit_peak));
+    }
+    diag_buf_push_byte(mut_view(*out), 10u8);
+}
+
+fn mem_json_key(out: mut_view<DiagBuffer>, key: str, v: u64) {
+    diag_buf_push_byte(mut_view(*out), 44u8);
+    diag_buf_push_byte(mut_view(*out), 34u8);
+    mem_push_lit(mut_view(*out), key);
+    diag_buf_push_byte(mut_view(*out), 34u8);
+    diag_buf_push_byte(mut_view(*out), 58u8);
+    mem_push_u64(mut_view(*out), v);
+}
+
+// One entry of the `stages` array: name, elapsed_us (stages only), `peak_arena_bytes` (SPEC-76 section 4) and the
+// deterministic/OS fields of the sample.
+fn mem_json_entry(out: mut_view<DiagBuffer>, slot: usize, elapsed_us: u64, s: view<MemSample>) {
+    mem_push_lit(mut_view(*out), "{\"name\":\"");
+    mem_push_slot_name(mut_view(*out), slot);
+    diag_buf_push_byte(mut_view(*out), 34u8);
+    mem_json_key(mut_view(*out), "elapsed_us", elapsed_us);
+    mem_json_key(mut_view(*out), "peak_arena_bytes", s.peak_arenas);
+    mem_json_key(mut_view(*out), "arenas", s.arenas);
+    mem_json_key(mut_view(*out), "ws_peak_bytes", s.ws_peak);
+    mem_json_key(mut_view(*out), "commit_peak_bytes", s.commit_peak);
+    diag_buf_push_byte(mut_view(*out), 125u8);
+}
+
+// SPEC-76 section 4 document (`schema` 1) for `--time-passes --json` / `--mem-report --json`; the memory fields are
+// `peak_arena_bytes` (per stage and overall) and `peak_mem` (overall, bytes). `kind` is `time_passes` when
+// `--time-passes` is given, else `mem_report`. One line, then a newline.
+fn pipe_mem_json(ctx: view<PipelineCtx>, dopts: view<DriverOptions>, total: view<MemSample>, out: mut_view<DiagBuffer>) {
+    let mut total_ns: u64 = 0u64;
+    let mut si: usize = 0;
+    while si < 10 {
+        total_ns = total_ns + ctx.time_ns[si];
+        si = si + 1;
+    }
+    mem_push_lit(mut_view(*out), "{\"schema\":1,\"kind\":\"");
+    if dopts.time_passes {
+        mem_push_lit(mut_view(*out), "time_passes");
+    } else {
+        mem_push_lit(mut_view(*out), "mem_report");
+    }
+    mem_push_lit(mut_view(*out), "\",\"opt_profile\":\"");
+    if dopts.opt_O1 {
+        mem_push_lit(mut_view(*out), "-O1");
+    } else {
+        mem_push_lit(mut_view(*out), "-O0");
+    }
+    mem_push_lit(mut_view(*out), "\",\"target\":\"x86_64-windows\"");
+    mem_json_key(mut_view(*out), "total_elapsed_us", total_ns / 1000u64);
+    mem_json_key(mut_view(*out), "peak_arena_bytes", total.peak_arenas);
+    mem_json_key(mut_view(*out), "peak_mem", mem_u64_max(total.ws_peak, total.commit_peak));
+    mem_json_key(mut_view(*out), "arenas", total.arenas);
+    mem_push_lit(mut_view(*out), ",\"stages\":[");
+    let mut first: bool = true;
+    let mut slot: usize = 0;
+    while slot < MEM_SLOT_TOTAL {
+        let sp = unsafe { mem_sample_at(ctx.mem_samples, slot) };
+        if (unsafe { (*sp).valid }) != 0u32 {
+            if !first {
+                diag_buf_push_byte(mut_view(*out), 44u8);
+            }
+            first = false;
+            let el: u64 = if slot < MEM_SLOT_SUB0 { ctx.time_ns[slot] / 1000u64 } else { 0u64 };
+            mem_json_entry(mut_view(*out), slot, el, unsafe { view(*sp) });
+        }
+        slot = slot + 1;
+    }
+    mem_push_lit(mut_view(*out), "]}");
+    diag_buf_push_byte(mut_view(*out), 10u8);
+}
+
+// Called by every `driver_execute_*` wrapper once the command is done (the context is still alive). Takes the final
+// sample and prints the report; a no-op without the flags.
+fn pipe_mem_finish(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>, out: mut_view<DiagBuffer>) {
+    if !pipe_mem_wanted(dopts) {
+        return;
+    }
+    pipe_mem_enable(mut_view(*ctx));
+    pipe_mem_sample_slot(mut_view(*ctx), MEM_SLOT_TOTAL);
+    let tp = unsafe { mem_sample_at(ctx.mem_samples, MEM_SLOT_TOTAL) };
+    if dopts.json {
+        pipe_mem_json(view(*ctx), dopts, unsafe { view(*tp) }, mut_view(*out));
+        return;
+    }
+    let mut slot: usize = 0;
+    while slot < MEM_SLOT_COUNT {
+        let sp = unsafe { mem_sample_at(ctx.mem_samples, slot) };
+        if (unsafe { (*sp).valid }) != 0u32 {
+            mem_push_line(mut_view(*out), slot, unsafe { view(*sp) });
+        }
+        slot = slot + 1;
+    }
+}
+
 // Adds the time since `t0` to sub-timer `k` and returns the current time.
 fn bt_add(ctx: mut_view<PipelineCtx>, k: usize, t0: u64) -> u64 {
     let t1 = monotonic_ns();
+    if ctx.mem_on {
+        pipe_mem_bt_hit(mut_view(*ctx), k);
+    }
     if t1 > t0 {
         ctx.build_ns[k] = ctx.build_ns[k] + (t1 - t0);
     }
@@ -917,6 +1304,11 @@ pub struct PipelineCtx {
     // T553: when non-null (`--emit=specialize`), the partial evaluator logs its decisions and the build path dumps the
     // optimized MIR of every function of the main file into this buffer.
     pub pe_log: *mut DiagBuffer,
+    // T778 (ADR-0064 D5): `--mem-report` telemetry. `mem_samples` is a heap table of `MEM_SLOT_COUNT` `MemSample`s,
+    // null (and `mem_on` false) unless `--mem-report` or `--time-passes --json` is given.
+    pub mem_on: bool,
+    pub mem_samples: *mut MemSample,
+    pub mem_peak_arenas: u64,
 }
 
 pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
@@ -998,6 +1390,9 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.eff_target_features = X64_FEATURE_BASELINE;
     ctx.hardening_flags = 0u32;
     ctx.pe_log = 0 as *mut DiagBuffer;
+    ctx.mem_on = false;
+    ctx.mem_samples = 0 as *mut MemSample;
+    ctx.mem_peak_arenas = 0u64;
 }
 
 pub fn pipeline_ctx_free(ctx: mut_view<PipelineCtx>) {
@@ -1014,6 +1409,13 @@ pub fn pipeline_ctx_free(ctx: mut_view<PipelineCtx>) {
     arena_destroy(mut_view(ctx.parse_arena));
     project_free(mut_view(ctx.proj));
     session_free(mut_view(ctx.sess));
+    if (ctx.mem_samples as usize) != 0 {
+        unsafe {
+            heap_free(ctx.mem_samples as *mut u8, opts_mul_usize(MEM_SLOT_COUNT, size_of<MemSample>()), align_of<MemSample>());
+        }
+        ctx.mem_samples = 0 as *mut MemSample;
+        ctx.mem_on = false;
+    }
 }
 
 pub fn pipeline_ctx_alloc() -> *mut PipelineCtx {
@@ -3936,6 +4338,9 @@ pub fn pipeline_run_stages(
     upto: u32,
     out_buf: mut_view<DiagBuffer>
 ) -> bool {
+    if pipe_mem_wanted(dopts) {
+        pipe_mem_enable(mut_view(*ctx));
+    }
     let mut s: u32 = STAGE_SOURCE;
     while s <= upto {
         if s == STAGE_INTERP && upto != STAGE_INTERP {
@@ -3984,7 +4389,10 @@ pub fn pipeline_run_stages(
         let t1 = monotonic_ns();
         let elapsed: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 };
         ctx.time_ns[s as usize] = elapsed;
-        if dopts.time_passes {
+        if ctx.mem_on {
+            pipe_mem_sample_slot(mut_view(*ctx), s as usize);
+        }
+        if dopts.time_passes && !dopts.json {
             format_pass_time(mut_view(*out_buf), s, elapsed);
             if s == STAGE_OWN {
                 format_own_sub_times(mut_view(*out_buf), view(*ctx), elapsed);
@@ -4238,7 +4646,10 @@ fn driver_execute_inspect_ctx(
             let t1 = monotonic_ns();
             let elapsed: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 };
             ctx.time_ns[STAGE_OWN as usize] = elapsed;
-            if dopts.time_passes {
+            if ctx.mem_on {
+                pipe_mem_sample_slot(mut_view(*ctx), STAGE_OWN as usize);
+            }
+            if dopts.time_passes && !dopts.json {
                 format_pass_time(mut_view(*out_buf), STAGE_OWN, elapsed);
                 format_own_sub_times(mut_view(*out_buf), view(*ctx), elapsed);
             }
@@ -9404,6 +9815,7 @@ pub fn driver_execute_inspect(
     if unsafe { (*ctx_ptr).invalid_profile } {
         rc = AX_EXIT_USAGE;
     }
+    pipe_mem_finish(unsafe { mut_view(*ctx_ptr) }, dopts, mut_view(*out_buf));
     pipe_write_dep_file(unsafe { view(*ctx_ptr) }, dopts);
     pipeline_ctx_dealloc(ctx_ptr);
     rc
@@ -9430,6 +9842,7 @@ pub fn driver_execute_check(
 ) -> i32 {
     let ctx_ptr = pipeline_ctx_alloc();
     let rc = driver_execute_check_ctx(unsafe { mut_view(*ctx_ptr) }, dopts, mut_view(*out_buf), mut_view(*err_buf));
+    pipe_mem_finish(unsafe { mut_view(*ctx_ptr) }, dopts, mut_view(*out_buf));
     pipe_write_dep_file(unsafe { view(*ctx_ptr) }, dopts);
     pipeline_ctx_dealloc(ctx_ptr);
     rc
@@ -9481,6 +9894,7 @@ pub fn driver_execute_run(
 ) -> i32 {
     let ctx_ptr = pipeline_ctx_alloc();
     let rc = driver_execute_run_ctx(unsafe { mut_view(*ctx_ptr) }, dopts, mut_view(*out_buf), mut_view(*err_buf));
+    pipe_mem_finish(unsafe { mut_view(*ctx_ptr) }, dopts, mut_view(*out_buf));
     pipe_write_dep_file(unsafe { view(*ctx_ptr) }, dopts);
     pipeline_ctx_dealloc(ctx_ptr);
     rc
@@ -10342,10 +10756,14 @@ fn driver_execute_build_into_ctx(
         objmodel_free(mut_view(obj));
     }
     let t1 = monotonic_ns();
-    if dopts.time_passes {
-        let elapsed: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 };
-        format_pass_time(mut_view(*out_buf), 9u32, elapsed);
-        format_build_sub_times(mut_view(*out_buf), view(*ctx), elapsed);
+    let build_elapsed: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 };
+    ctx.time_ns[MEM_SLOT_BUILD] = build_elapsed;
+    if ctx.mem_on {
+        pipe_mem_build_done(mut_view(*ctx));
+    }
+    if dopts.time_passes && !dopts.json {
+        format_pass_time(mut_view(*out_buf), 9u32, build_elapsed);
+        format_build_sub_times(mut_view(*out_buf), view(*ctx), build_elapsed);
     }
 
     driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
@@ -10389,6 +10807,7 @@ pub fn driver_execute_build_into(
         out_artifact,
         write_to_disk
     );
+    pipe_mem_finish(unsafe { mut_view(*ctx_ptr) }, dopts, mut_view(*out_buf));
     pipe_write_dep_file(unsafe { view(*ctx_ptr) }, dopts);
     pipeline_ctx_dealloc(ctx_ptr);
     rc
