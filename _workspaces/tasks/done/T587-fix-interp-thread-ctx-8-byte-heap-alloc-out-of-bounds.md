@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T577, T557]
 priority: 60
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/interp/interp.ax, compiler/interp/value.ax, tests/run/interp_thread_ctx]
 spec: [spec/SPEC-32-threads-sync.md, spec/SPEC-20-self-host.md, _workspaces/reports/T577-qa.md]
 covers: [REQ-CONC-081]
+started: 2026-12-20 15:52:59
+finished: 2026-12-20 17:01:34
 ---
 # T587 — 8-byte thread context in the interpreter
 
@@ -59,3 +61,5 @@ documents the correct diagnostic.
 
 ## Log
 - 2026-12-18 created by architect (T577 follow-up: QA Follow-up 4, minor/uncertain)
+- 2026-12-20 15:52:59 started (attempt 1) T587-impl
+- 2026-12-20 17:01:34 accepted by QA -> done
