@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T784, T786, T779]
 priority: 61
-status: todo
-attempts: 0
-paths: [compiler/driver/opts.ax, compiler/driver/pipeline.ax, compiler/diag/code.ax, compiler/diag/format.ax, tests/ui/mem_limit, tests/run/low_memory]
+status: done
+attempts: 1
+paths: [compiler/driver/opts.ax, compiler/driver/pipeline.ax, compiler/diag/code.ax, compiler/diag/format.ax, compiler/diag/explain/mod.ax, tests/ui/mem_limit, tests/run/low_memory, tests/run/diag_ux2, tests/conformance/p19/e19_4_diagnostics_ai]
 locks: [compiler/driver/stages, compiler/diag/explain, tests/perf/memory]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/diagnostics.md, spec/SPEC-23-parallel-compilation.md]
 covers: [REQ-OWNER-012, REQ-LNK-3132]
+started: 2026-12-21 05:00:11
+finished: 2026-12-21 06:59:51
 ---
 # T788 — E18.8 — `--low-memory` mode and `--max-memory <bytes>` with `AX_DRIVER_MEMORY_LIMIT` (AXS-MEM-007/008)
 
@@ -46,3 +48,5 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-21 05:00:11 started (attempt 1) T788-impl
+- 2026-12-21 06:59:51 accepted by QA -> done
