@@ -1,32 +1,53 @@
-# unblock-T563 — expand T563 paths for MIR Yield & generator lowering wiring
+# unblock-T563 — expand T563 paths for MIR Yield, selfhost generators & clean parked T557 artifact
 
 ## Tóm tắt
-T563 bị chặn vì `paths:` ban đầu chỉ liệt kê `[compiler/mir/gen_lower.ax, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators]`, thiếu các file MIR/session/own cần thiết để nối `HIR_EXPR_YIELD` (`gen fn`) vào pipeline MIR và gọi pass hạ bậc generator:
-- `compiler/mir/mir.ax` (chưa có terminator `MIR_TERM_YIELD` / `yield_id` và `mir_print`/`mir_parse`),
-- `compiler/mir/builder.ax` (chưa xử lý `HIR_EXPR_YIELD` và chưa unwrap `TY_COROUTINE` khi `(*func).is_gen`),
-- `compiler/mir/mod.ax` (cần re-export `compiler.mir.gen_lower`),
-- `compiler/own_mir_verify/session.ax` (cần gọi `mir_lower_gen_body` cho `(*it).is_gen`, tương tự `mir_lower_async_body`),
-- `compiler/own/init.ax`, `compiler/own/cap.ax`, `compiler/mir/drop.ax` (xử lý `MIR_TERM_YIELD` trong các pass chạy trước hạ bậc và gỡ bỏ bypass tạm thời `body.async_lowered = true` từ T562 trong `compiler/own/init.ax`).
+**Vòng 2 (Cycle 2):** Sau khi T563 triển khai xong `compiler/mir/gen_lower.ax` và nối `MIR_TERM_YIELD` vào pipeline MIR, bản dựng Stage 1 trong `build-snap-T563/` bị chặn bởi hai vấn đề ngoài `paths:` của T563:
+1. Module mới `compiler.mir.gen_lower` (được re-export từ `compiler/mir/mod.ax`) chưa có trong các script sinh bundle selfhost (`tests/selfhost/driver/gen_driver_tests.py`, `tests/selfhost/interp_opt/gen_interp_opt_tests.py` và 8 script `tests/selfhost/*/gen_*_tests.py` khác cùng nạp `compiler.mir` / `compiler.mir.async_lower`).
+2. File untracked cũ từ T557 là `compiler/interp/exec/reflect.ax` còn nằm trong cây làm việc chính dưới `compiler/interp/`, nên `taskctl.py snapshot T563` chép vào `build-snap-T563/` và `bundle_common.py` tự động gộp vào `axiomc_bundle.ax`, gây lỗi `AX_NAME_UNRESOLVED_IMPORT` cho `AX_REFLECT_*`.
 
-Quyết định: mở rộng `paths:` của T563 để bao gồm đúng các file trên và mở khóa T563 về `todo`. Đây là thiếu sót về phạm vi file (TYPE A), không đổi đặc tả hay yêu cầu, không cần ADR, và không xung đột với task `T783` đang chạy (`compiler/driver/pipeline.ax`, `compiler/README.md`, locks `compiler/driver/stages`, `compiler/syntax`, `compiler/hir`, `compiler/resolve`, `compiler/types`, `compiler/kernel`, `tests/perf/memory`).
+Quyết định vòng 2:
+- Mở rộng `paths:` của T563 thêm đủ toàn bộ 10 script `tests/selfhost/{backend,driver,drop,interp,interp_opt,lir,mir,opt,own_mir_verify,verify}/gen_*_tests.py` có tham chiếu `compiler.mir` / `compiler.mir.async_lower` (đảm bảo không còn thiếu file nào ở bất kỳ selfhost bundle nào, và không chồng lấn với `T783` đang chạy).
+- Di chuyển an toàn file untracked `compiler/interp/exec/reflect.ax` sang `_workspaces/parked/T557-wip/compiler/interp/exec/reflect.ax` và xóa thư mục rỗng `compiler/interp/exec/` (không xóa mất mã WIP của T557, không đụng vào `compiler/types/check/reflect.ax` nằm trong `locks:` của `T783`).
+- Mở khóa T563 về `todo` sau khi kiểm tra `lint`, `validate` và `harness_check` đều đạt.
+
+*(Vòng 1 trước đó đã mở rộng `paths:` của T563 thêm `compiler/mir/{mir,builder,mod,drop}.ax`, `compiler/own_mir_verify/session.ax`, `compiler/own/{init,cap}.ax` để nối `MIR_TERM_YIELD` và `mir_lower_gen_body`.)*
 
 ## Decision
-Classification: TYPE A (task path-declaration gap; no spec ambiguity, no ADR needed). `spec/SPEC-62-generators.md` (`AGEN-21..49`, `AMIR-38..48`) already specifies `MirTerminator.Yield` lowering, per-state `Drop` glue, and `Iterator<Item = T>` execution.
 
-Options considered:
-1. **Split a prerequisite task for `MIR_TERM_YIELD` + `builder.ax` + `session.ax` wiring.** Rejected: adding `MIR_TERM_YIELD` without `gen_lower.ax` produces unlowered MIR that cannot be verified/executed end-to-end (and would still require temporary bypasses). All of these files are small, cohesive MIR-layer wiring pieces directly belonging to T563's Goal ("lower `gen fn` MIR bodies (`MirTerminator.Yield`) into state-machine structs").
-2. **Reuse `MIR_TERM_SUSPEND` instead of adding `MIR_TERM_YIELD`.** Rejected: `compiler/mir/async_lower.ax` scans specifically for `MIR_TERM_SUSPEND`, and `builder.ax` / `mod.ax` / `session.ax` would still be required outside T563's original `paths:`.
-3. **Chosen: expand T563's `paths:` and unblock T563.** Added `compiler/mir/mir.ax`, `compiler/mir/builder.ax`, `compiler/mir/mod.ax`, `compiler/mir/drop.ax`, `compiler/own_mir_verify/session.ax`, `compiler/own/init.ax`, and `compiler/own/cap.ax` to T563's `paths:` (the latter two plus `drop.ax` are included proactively because `session.ax` runs `own/init.ax` and `own/cap.ax` before lowering, and `drop.ax` handles `MIR_TERM_SUSPEND` analogously, avoiding a second unblock cycle). Updated T563's `## Scope` to document the wiring explicitly.
+### Cycle 2 (2026-12-20)
+Classification: TYPE A (task path-declaration gap for selfhost bundle generators + untracked stale WIP file from parked T557 in `compiler/interp/`). No spec ambiguity, no ADR needed.
+
+Audit of all references to `compiler.mir.async_lower` and `compiler.mir` across `tests/selfhost/` and `tools/`:
+- Exactly 10 selfhost generator scripts include `compiler.mir` (`compiler/mir/mod.ax`) alongside `compiler.mir.async_lower`:
+  1. `tests/selfhost/backend/gen_backend_tests.py`
+  2. `tests/selfhost/driver/gen_driver_tests.py`
+  3. `tests/selfhost/drop/gen_drop_tests.py`
+  4. `tests/selfhost/interp/gen_interp_tests.py`
+  5. `tests/selfhost/interp_opt/gen_interp_opt_tests.py`
+  6. `tests/selfhost/lir/gen_lir_tests.py`
+  7. `tests/selfhost/mir/gen_mir_tests.py`
+  8. `tests/selfhost/opt/gen_opt_tests.py`
+  9. `tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py`
+  10. `tests/selfhost/verify/gen_verify_tests.py`
+- `tests/selfhost/abi/gen_abi_tests.py` only includes `compiler.mir.mir` (not `compiler.mir`). `tests/selfhost/bundle_common.py`'s `FULL_MODULE_ORDER` does not list `async_lower`. No other `tools/` or `tests/` manifest lists `compiler.mir.async_lower`.
+- Adding all 10 generator scripts to T563's `paths:` ensures zero remaining path gaps across both the compiler self-build (`gen_driver_tests.py`, `gen_interp_opt_tests.py`) and every selfhost test bundle (`bundles_current.test`).
+
+Workspace hygiene (parked T557):
+- Relocated untracked `compiler/interp/exec/reflect.ax` to `_workspaces/parked/T557-wip/compiler/interp/exec/reflect.ax` and removed the empty `compiler/interp/exec/` directory.
+- Left `compiler/types/check/reflect.ax` untouched because `compiler/types` is locked by concurrent `doing` task `T783`.
 
 Conflict check:
-- Concurrent `doing` task `T783` owns `paths: [compiler/driver/pipeline.ax, compiler/README.md]` and `locks: [compiler/driver/stages, compiler/syntax, compiler/hir, compiler/resolve, compiler/types, compiler/kernel, tests/perf/memory]`. Zero overlap with T563's expanded `paths:`.
+- Concurrent `doing` task `T783` owns `paths: [compiler/driver/pipeline.ax, compiler/README.md, compiler/hir/hir.ax, compiler/hir/lower.ax, compiler/resolve/symtab.ax, compiler/types/types.ax, tests/perf/memory]` and `locks: [compiler/driver/stages, compiler/syntax, compiler/hir, compiler/resolve, compiler/types, compiler/kernel, tests/perf/memory]`. Zero overlap with T563's expanded `paths:`.
 - No requirements changed (`covers:` preserved); `docs/` untouched; T224 stays deferred.
 
-Checks:
+Checks (Cycle 2):
 - `python .claude/skills/axiom-tasks/scripts/taskctl.py lint _workspaces/tasks/todo/T563-e14-3-generator-mir-state-machine-drop-oracle.md` -> `OK`
 - `python .claude/skills/axiom-tasks/scripts/taskctl.py unblock T563` -> `unblocked T563`
 - `python .claude/skills/axiom-tasks/scripts/taskctl.py validate` -> `OK (900 tasks)`
 - `python .claude/skills/axiom-tasks/scripts/harness_check.py` -> `HARNESS OK`
+
+### Cycle 1 (summary)
+- Expanded T563 `paths:` with `compiler/mir/mir.ax`, `compiler/mir/builder.ax`, `compiler/mir/mod.ax`, `compiler/mir/drop.ax`, `compiler/own_mir_verify/session.ax`, `compiler/own/init.ax`, `compiler/own/cap.ax`, and updated `## Scope` accordingly.
 
 ## Files changed
 - _workspaces/tasks/todo/T563-e14-3-generator-mir-state-machine-drop-oracle.md

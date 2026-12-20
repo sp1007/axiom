@@ -10,7 +10,7 @@ depends: [T782]
 priority: 51
 status: doing
 attempts: 1
-paths: [compiler/driver/pipeline.ax, compiler/README.md]
+paths: [compiler/driver/pipeline.ax, compiler/README.md, compiler/hir/hir.ax, compiler/hir/lower.ax, compiler/resolve/symtab.ax, compiler/types/types.ax, tests/perf/memory]
 locks: [compiler/driver/stages, compiler/syntax, compiler/hir, compiler/resolve, compiler/types, compiler/kernel, tests/perf/memory]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]

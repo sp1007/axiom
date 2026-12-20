@@ -10,11 +10,11 @@ depends: [T562]
 priority: 183
 status: todo
 attempts: 0
-paths: [compiler/mir/gen_lower.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/mir/mod.ax, compiler/mir/drop.ax, compiler/own_mir_verify/session.ax, compiler/own/init.ax, compiler/own/cap.ax, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators]
+paths: [compiler/mir/gen_lower.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/mir/mod.ax, compiler/mir/drop.ax, compiler/own_mir_verify/session.ax, compiler/own/init.ax, compiler/own/cap.ax, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/drop/gen_drop_tests.py, tests/selfhost/interp/gen_interp_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/lir/gen_lir_tests.py, tests/selfhost/mir/gen_mir_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py, tests/selfhost/verify/gen_verify_tests.py]
 spec: [spec/SPEC-62-generators.md, tasks/0512, tasks/0539]
 covers: [REQ-CORE-3008, REQ-CORE-3009, REQ-CORE-3010, REQ-CORE-3011, REQ-CORE-3012, REQ-CORE-3013, REQ-CORE-3014, REQ-CORE-3015, REQ-CORE-3016, REQ-CORE-3017, REQ-CORE-3018]
-started: 2026-12-20 11:16:53
-unblocks: 1
+started: 2026-12-20 11:21:14
+unblocks: 2
 ---
 # T563 — E14.3 — Generator MIR state-machine lowering, per-state Drop cleanup & oracle (--interp) execution
 
@@ -26,6 +26,7 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - Lower each generator body in `compiler/mir/gen_lower.ax` into a state-machine ADT (`state_tag: u32`, parameters, and only locals live across `YieldPointId`s) and generate its `next(self: mut_view<Self>) -> Option<T>` MIR body using a `SwitchInt` dispatch table (`0` = unstarted, `1..K` = suspended at yield `k`, `u32.MAX` = completed/poisoned; `AGEN-21..44`, `AMIR-38..48`).
 - Generate per-state `Drop` glue so dropping an in-progress generator at state `k` drops only the owned locals live in state `k` in reverse declaration order, and dropping an unstarted or completed generator drops only remaining live captures without double-drop (`AGEN-45..49`).
 - Extend `compiler/verify` and `compiler/interp` to validate generator state transitions and execute generator state machines in `--interp` and native codegen.
+- Register `compiler.mir.gen_lower` right after `compiler.mir.async_lower` in all 10 selfhost bundle generators that include `compiler.mir` (`tests/selfhost/{backend,driver,drop,interp,interp_opt,lir,mir,opt,own_mir_verify,verify}/gen_*_tests.py`).
 
 ## Acceptance
 - [ ] MIR golden tests in `tests/mir/generators` verify state-machine struct synthesis, `SwitchInt` dispatch, minimal captured locals, and per-state `Drop` cleanup blocks.
@@ -47,3 +48,6 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - 2026-12-20 11:16:53 started (attempt 1) T563-impl
 - 2026-12-20 11:18:30 block: missing required paths: compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/mir/mod.ax, compiler/own_mir_verify/session.ax, compiler/own/init.ax
 - 2026-12-20 11:19:58 unblocked (cycle 1) 
+- 2026-12-20 11:21:14 started (attempt 1) T563-impl
+- 2026-12-20 11:29:13 block: missing paths tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py; stale untracked T557 file compiler/interp/exec/reflect.ax
+- 2026-12-20 11:31:44 unblocked (cycle 2) 
