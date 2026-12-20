@@ -4029,9 +4029,13 @@ fn tc_report_misaligned_at(cx: mut_view<TypeckCtx>, sp: view<Span>, addr: u64, a
 }
 
 // Checks the object type `obj_ty` of an `@addr(E)` / `@at(E)` static or let (attribute `at`): a defined layout, and, when
-// `E` folds to the constant `addr` (`is_const`), a non-null address aligned to `align_of<T>()`. A dynamic `E` is checked
-// by the oracle when the address is bound (`AX_UNSAFE_INTERP_UB invalid_fixed_addr`).
+// `E` folds to the constant `addr` (`is_const`), an address aligned to `align_of<T>()` (and non-null for overlays,
+// `!is_placement`). A dynamic `E` is checked by the oracle when the address is bound (`AX_UNSAFE_INTERP_UB invalid_fixed_addr`).
 pub fn tc_check_addr_object(cx: mut_view<TypeckCtx>, at: *mut HirAttr, obj_ty: TypeId, is_const: bool, addr: u64) {
+    tc_check_addr_object_ex(mut_view(*cx), at, obj_ty, is_const, addr, false);
+}
+
+fn tc_check_addr_object_ex(cx: mut_view<TypeckCtx>, at: *mut HirAttr, obj_ty: TypeId, is_const: bool, addr: u64, is_placement: bool) {
     if obj_ty.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: obj_ty.v })) {
         return;
     }
@@ -4067,7 +4071,7 @@ pub fn tc_check_addr_object(cx: mut_view<TypeckCtx>, at: *mut HirAttr, obj_ty: T
     if al == 0u64 {
         al = 1u64;
     }
-    if addr == 0u64 || (addr % al) != 0u64 {
+    if (!is_placement && addr == 0u64) || (addr % al) != 0u64 {
         tc_report_misaligned_at(mut_view(*cx), unsafe { view((*at).span) }, addr, al);
     }
 }
@@ -4169,17 +4173,158 @@ fn tc_validate_addr_item(cx: mut_view<TypeckCtx>, it: *mut HirItem) {
         return;
     }
     // The `unsafe` modifier on the declaration (ADR-0001 section 2) is checked by the unsafe pass (compiler/own/unsafe.ax).
-    if ik == HIR_ITEM_STATIC && (unsafe { (*it).expr } as usize) != 0 {
-        // An initialiser makes the static a pinned placement (ADR-0001 section 1), which needs the object-model support of T526/T528.
-        let _ = unsafe { type_error(mut_view(*cx), view((*at).span), AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP) };
-        return;
-    }
     if ik == HIR_ITEM_STATIC {
-        // T501a: alignment and layout of the overlaid object (SPEC-50 AXS-UNS-024 rule 3).
+        // T501a / T526 (SPEC-55 AXS-ADR-001/014): both overlays (no init) and placements (`= init`) check layout and alignment.
+        let is_placement = (unsafe { (*it).expr } as usize) != 0;
         let obj_ty = unsafe { thir_get_item_type(view(*cx.thir), it) };
         let mut addr: u64 = 0u64;
         let is_const = tc_addr_item_const(mut_view(*cx), unsafe { (*it).addr_src }, mut_view(addr));
-        tc_check_addr_object(mut_view(*cx), at, (TypeId { v: obj_ty.v }), is_const, addr);
+        tc_check_addr_object_ex(mut_view(*cx), at, (TypeId { v: obj_ty.v }), is_const, addr, is_placement);
+    } else if ik == HIR_ITEM_FN {
+        let is_overlay_fn = (unsafe { (*it).body } as usize) == 0;
+        let mut faddr: u64 = 0u64;
+        let fis_const = tc_addr_item_const(mut_view(*cx), unsafe { (*it).addr_src }, mut_view(faddr));
+        if is_overlay_fn && fis_const && faddr == 0u64 {
+            tc_report_misaligned_at(mut_view(*cx), unsafe { view((*at).span) }, faddr, 1u64);
+        }
+    }
+}
+
+// T526 (SPEC-55 AXS-ADR-014 rule 3): overflow-safe half-open interval overlap check for `[a, a+sa)` and `[b, b+sb)`.
+fn tc_addr_ranges_overlap(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool {
+    if a_start <= b_start {
+        return (b_start - a_start) < a_size;
+    }
+    (a_start - b_start) < b_size
+}
+
+fn tc_addr_item_range(cx: mut_view<TypeckCtx>, it: *mut HirItem, out_start: mut_view<u64>, out_size: mut_view<u64>, out_sp: mut_view<Span>, out_is_placement: mut_view<bool>) -> bool {
+    if (it as usize) == 0 || (cx.str_in as usize) == 0 {
+        return false;
+    }
+    let ik = unsafe { (*it).kind };
+    if ik != HIR_ITEM_STATIC && ik != HIR_ITEM_FN {
+        return false;
+    }
+    if (unsafe { (*it).addr_src } as usize) == 0 {
+        return false;
+    }
+    let at = unsafe { tc_find_addr_attr(view(*cx.str_in), (*it).attrs) };
+    if (at as usize) == 0 {
+        return false;
+    }
+    let mut addr: u64 = 0u64;
+    if !tc_addr_item_const(mut_view(*cx), unsafe { (*it).addr_src }, mut_view(addr)) {
+        return false;
+    }
+    let is_placement = if ik == HIR_ITEM_STATIC {
+        (unsafe { (*it).expr } as usize) != 0
+    } else {
+        (unsafe { (*it).body } as usize) != 0
+    };
+    if !is_placement && addr == 0u64 {
+        return false;
+    }
+    let mut sz: u64 = 1u64;
+    if ik == HIR_ITEM_STATIC {
+        let obj_ty = unsafe { thir_get_item_type(view(*cx.thir), it) };
+        if obj_ty.v != 0u32 && !is_error(mut_view(*cx), (TypeId { v: obj_ty.v })) {
+            let r = resolve_ty(mut_view(*cx), (TypeId { v: obj_ty.v }));
+            let mut al: u64 = unsafe { type_align((TypeId { v: r.v }), view((*cx.thir).interner)) } as u64;
+            if al == 0u64 {
+                al = 1u64;
+            }
+            if (addr % al) != 0u64 {
+                return false;
+            }
+            let ts: u64 = unsafe { type_size((TypeId { v: r.v }), view((*cx.thir).interner)) } as u64;
+            if ts > 0u64 {
+                sz = ts;
+            }
+        }
+    }
+    *out_start = addr;
+    *out_size = sz;
+    *out_sp = Span { file: FileId { v: unsafe { (*at).span.file.v } }, start: unsafe { (*at).span.start }, end: unsafe { (*at).span.end } };
+    *out_is_placement = is_placement;
+    true
+}
+
+// Emits an overlap diagnostic for two constant-address `@addr`/`@at` items in the same module.
+// Uses existing `AX_UNSAFE_MISALIGNED_AT` (since `compiler/diag/` is outside T526's paths) with
+// `data.reason = "overlap"` and a label pointing to the earlier declaration.
+fn tc_report_at_overlap(cx: mut_view<TypeckCtx>, sp: view<Span>, prev_sp: view<Span>, addr: u64) {
+    if (cx.sink as usize) == 0 {
+        return;
+    }
+    let sink: *mut DiagSink = cx.sink;
+    let code = DiagCode { v: AX_UNSAFE_MISALIGNED_AT };
+    let msg_sv = unsafe { fre_arena_str(mut_view((*sink).arena), "@addr / @at address range overlaps an earlier fixed-address declaration") };
+    let lbls = unsafe { arena_alloc_raw(mut_view((*sink).arena), size_of<DiagLabel>(), align_of<DiagLabel>()) as *mut DiagLabel };
+    unsafe {
+        *lbls = DiagLabel {
+            span: Span { file: FileId { v: prev_sp.file.v }, start: prev_sp.start, end: prev_sp.end },
+            message: fre_arena_str(mut_view((*sink).arena), "earlier fixed-address declaration here"),
+        };
+    }
+    let data = unsafe {
+        arena_alloc_raw(mut_view((*sink).arena), mul_usize(2, size_of<DiagDataEntry>()), align_of<DiagDataEntry>()) as *mut DiagDataEntry
+    };
+    let e0 = unsafe { tc_int_data_entry(mut_view((*sink).arena), "address", addr) };
+    let reason_sv = unsafe { fre_arena_str(mut_view((*sink).arena), "overlap") };
+    let e1 = unsafe { fre_make_str_data_entry(mut_view((*sink).arena), "reason", reason_sv) };
+    unsafe {
+        *data = e0;
+        *(((data as usize) + size_of<DiagDataEntry>()) as *mut DiagDataEntry) = e1;
+    }
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: msg_sv,
+        primary: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+        labels: lbls,
+        label_count: 1,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: data,
+        data_count: 2,
+    };
+    unsafe { diag_sink_report(mut_view(*sink), view(d)); }
+}
+
+fn check_fixed_addr_overlaps(cx: mut_view<TypeckCtx>) {
+    if (cx.hir as usize) == 0 || (cx.str_in as usize) == 0 {
+        return;
+    }
+    let mut cur: *mut HirItem = unsafe { (*cx.hir).items };
+    while (cur as usize) != 0 {
+        let mut s1: u64 = 0u64;
+        let mut z1: u64 = 0u64;
+        let mut sp1 = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+        let mut p1 = false;
+        if tc_addr_item_range(mut_view(*cx), cur, mut_view(s1), mut_view(z1), mut_view(sp1), mut_view(p1)) {
+            let mut prev: *mut HirItem = unsafe { (*cx.hir).items };
+            while (prev as usize) != 0 && (prev as usize) != (cur as usize) {
+                let mut s0: u64 = 0u64;
+                let mut z0: u64 = 0u64;
+                let mut sp0 = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+                let mut p0 = false;
+                if tc_addr_item_range(mut_view(*cx), prev, mut_view(s0), mut_view(z0), mut_view(sp0), mut_view(p0)) {
+                    // Reject when at least one declaration is a placement (`= init` or `fn` body);
+                    // two overlays intentionally sharing an address remain allowed (see overlay_shared.ax).
+                    if (p0 || p1) && tc_addr_ranges_overlap(s0, z0, s1, z1) {
+                        tc_report_at_overlap(mut_view(*cx), view(sp1), view(sp0), s1);
+                        break;
+                    }
+                }
+                prev = unsafe { (*prev).next };
+            }
+        }
+        cur = unsafe { (*cur).next };
     }
 }
 
@@ -5729,6 +5874,7 @@ pub fn typeck_pass1b_and_2(
     check_layout_and_union_items(mut_view(*cx));
     check_thread_local_items(mut_view(*cx));
     check_freestanding_attrs_and_interrupts(mut_view(*cx));
+    check_fixed_addr_overlaps(mut_view(*cx));
     if (thir_ptr as usize) != 0 && (sink_ptr as usize) != 0 && (str_ptr as usize) != 0 {
         unsafe {
             check_intrinsic_hir(hir_file, view(*thir_ptr), mut_view(*sink_ptr), view(*str_ptr));

@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T501, T508, T512, T525, T537]
 priority: 175
-status: todo
-attempts: 0
-paths: [compiler/hir, compiler/types, compiler/mir, tests/ui/fixed_addr]
+status: done
+attempts: 1
+paths: [compiler/hir, compiler/types, compiler/mir, tests/ui/fixed_addr, tests/ui/unsafe/addr_attr_typeck_negative.ax]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0071, 0044, 0097, tasks/0328]
 covers: [REQ-OWNER-008, REQ-OWNER-003, REQ-ABI-055, REQ-ABI-056, REQ-ABI-083, REQ-RES-145, REQ-CAP-140, REQ-CAP-143]
+started: 2026-12-20 17:55:50
+finished: 2026-12-20 19:40:10
 ---
 # T526 — E13.6 — @at / @addr placement & overlay HIR/THIR/MIR lowering, fixed provenance, overlap & layout checks
 
@@ -40,3 +42,5 @@ Implement full `@at(<expr>)` and `@addr(<expr>)` overlay and placement semantics
 ## Log
 - 2026-11-03 02:05:00 created by T213 (P13 phase planning)
 - 2026-11-22 depends += T537 (architect, triage-1122)
+- 2026-12-20 17:55:50 started (attempt 1) T526-impl
+- 2026-12-20 19:40:10 accepted by QA -> done
