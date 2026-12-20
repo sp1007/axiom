@@ -1,0 +1,1000 @@
+// Compile-time reflection intrinsics in the comptime evaluator (T557 / E14.2, SPEC-61 AXS-RFL-002..012).
+//
+// A reflection query is an ordinary generic `comptime fn` that carries the marker attribute `@reflect_intrinsic` and
+// whose body is a placeholder:
+//
+//     @reflect_intrinsic comptime fn type_name<T>() -> str { "" }
+//     @reflect_intrinsic comptime fn fields_of<T>() -> view<[FieldInfo]> { ... }
+//
+// The comptime evaluator never runs the placeholder: `eval_call_into` hands the call to `interp_reflect_call`, which
+// answers it from the compiler's own semantic data (type table, resolved HIR declarations, layout engine, trait impls) and
+// writes the result as a value of the declared return type. The descriptor types (`TypeInfo`, `FieldInfo`,
+// `VariantInfo`, `AttributeInfo`, ...) are ordinary Axiom types declared by the library (`std.reflect`, T559); a
+// descriptor field is filled by its NAME and left zero when the declared type does not have such a field, so the
+// library may declare any subset of the SPEC-61 AXS-RFL-003 model. Reflection descriptors exist only inside the compile
+// time evaluation: nothing is emitted into the object code (AMETA-25..28, 38..39).
+//
+//   type_name<T>() -> str                       canonical qualified name (`demo.User`, `Vec<i32>`)
+//   type_info<T>() -> TypeInfo                  descriptor of T
+//   fields_of<T>() -> view<[FieldInfo]>         declaration-ordered fields of a struct (empty for other types)
+//   variants_of<T>() -> view<[VariantInfo]>     declaration-ordered variants of an enum (empty for other types)
+//   attributes_of<T>() -> view<[AttributeInfo]> attributes written on T's declaration
+//   offset_of<T>(field: str) -> usize           byte offset of a field (AX_REFLECT_UNSPECIFIED_LAYOUT if undefined)
+//   implements<T>(trait_name: str) -> bool      T has an impl / derive of the trait (BOOTSTRAP-SHORTCUT, T559: the trait
+//                                               is named by a string until trait paths are accepted as generic arguments)
+//   runtime_type_info<T>() -> TypeInfo          T must be marked `@reflect(runtime)` (AX_REFLECT_RUNTIME_NOT_ENABLED)
+module compiler.interp.exec.reflect
+
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.StrId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.kernel.interner.interner_intern_bytes
+use compiler.source.span.Span
+use compiler.diag.code.AX_REFLECT_PRIVATE_FIELD
+use compiler.diag.code.AX_REFLECT_UNSPECIFIED_LAYOUT
+use compiler.diag.code.AX_REFLECT_RUNTIME_NOT_ENABLED
+use compiler.hir.hir.HIR_ITEM_FN
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_ITEM_TRAIT
+use compiler.hir.hir.HIR_ITEM_CONST
+use compiler.hir.hir.HIR_ITEM_STATIC
+use compiler.hir.hir.HIR_VIS_PRIVATE
+use compiler.hir.hir.HirAttr
+use compiler.hir.hir.HirAttrArg
+use compiler.hir.hir.HirFieldDecl
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirType
+use compiler.hir.hir.HirVariantDecl
+use compiler.types.types.AxType
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_VIEW
+use compiler.types.types.thir_get_item_type
+use compiler.types.types.type_get
+use compiler.types.types.type_is_copy
+use compiler.types.types.typeid_at
+use compiler.types.types.typeid_ptr_at
+use compiler.types.types.usize_at
+use compiler.types.layout.type_align
+use compiler.types.layout.type_enum_field_offset
+use compiler.types.layout.type_field_offset
+use compiler.types.layout.type_size
+use compiler.types.check.reflect.RflBuf
+use compiler.types.check.reflect.RFL_ERR_UNSPECIFIED_LAYOUT
+use compiler.types.check.reflect.RFL_NO_FIELD
+use compiler.types.check.reflect.RFL_OK
+use compiler.types.check.reflect.RFL_REPR_C
+use compiler.types.check.reflect.RFL_REPR_DEFAULT
+use compiler.types.check.reflect.RFL_REPR_INT
+use compiler.types.check.reflect.RFL_REPR_PACKED
+use compiler.types.check.reflect.RFL_REPR_TRANSPARENT
+use compiler.types.check.reflect.rfl_attr_arg_sv
+use compiler.types.check.reflect.rfl_attr_name_sv
+use compiler.types.check.reflect.rfl_buf_new
+use compiler.types.check.reflect.rfl_derives
+use compiler.types.check.reflect.rfl_field_decl_at
+use compiler.types.check.reflect.rfl_field_decl_count
+use compiler.types.check.reflect.rfl_field_visible
+use compiler.types.check.reflect.rfl_find_attr
+use compiler.types.check.reflect.rfl_find_field
+use compiler.types.check.reflect.rfl_fmt_type
+use compiler.types.check.reflect.rfl_has_hidden_field
+use compiler.types.check.reflect.rfl_has_param
+use compiler.types.check.reflect.rfl_is_primitive_kind
+use compiler.types.check.reflect.rfl_lit_sv
+use compiler.types.check.reflect.rfl_offset_of
+use compiler.types.check.reflect.rfl_prim_variant
+use compiler.types.check.reflect.rfl_push_dotted
+use compiler.types.check.reflect.rfl_repr_of
+use compiler.types.check.reflect.rfl_sv_eq
+use compiler.types.check.reflect.rfl_sv_is
+use compiler.types.check.reflect.rfl_type_def
+use compiler.types.check.reflect.rfl_variant_decl_at
+use compiler.types.check.reflect.rfl_variant_decl_count
+use compiler.mir.mir.MirBody
+use compiler.mir.drop.mir_type_needs_drop_in
+use compiler.traits.solver.hir_type_path_name_sv
+use compiler.traits.solver.type_matches_impl_self_exact
+use compiler.traits.solver.type_satisfies_auto_trait
+use compiler.interp.value.INTERP_PERM_READONLY
+use compiler.interp.value.InterpCtInst
+use compiler.interp.value.InterpCtx
+use compiler.interp.value.InterpValue
+use compiler.interp.value.interp_comptime_fail
+use compiler.interp.value.interp_copy_bytes
+use compiler.interp.value.interp_ensure_const_str_alloc
+use compiler.interp.value.interp_register_alloc
+use compiler.interp.value.interp_resolve_synth_ptr
+use compiler.interp.value.interp_val_at
+use compiler.interp.value.interp_zero_bytes
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// What a descriptor value is built from.
+pub const RFL_K_TYPEINFO: u8 = 1u8;
+pub const RFL_K_STRUCTINFO: u8 = 2u8;
+pub const RFL_K_ENUMINFO: u8 = 3u8;
+pub const RFL_K_FIELD: u8 = 4u8;
+pub const RFL_K_VARIANT: u8 = 5u8;
+pub const RFL_K_ATTR: u8 = 6u8;
+pub const RFL_K_KINDDATA: u8 = 7u8;
+
+// The query a `@reflect_intrinsic` function stands for.
+pub const RFL_Q_NONE: u8 = 0u8;
+pub const RFL_Q_TYPE_NAME: u8 = 1u8;
+pub const RFL_Q_TYPE_INFO: u8 = 2u8;
+pub const RFL_Q_FIELDS_OF: u8 = 3u8;
+pub const RFL_Q_VARIANTS_OF: u8 = 4u8;
+pub const RFL_Q_ATTRIBUTES_OF: u8 = 5u8;
+pub const RFL_Q_OFFSET_OF: u8 = 6u8;
+pub const RFL_Q_IMPLEMENTS: u8 = 7u8;
+pub const RFL_Q_RUNTIME_TYPE_INFO: u8 = 8u8;
+
+// Authority of the reflection call: the declaration it is written in (null = unknown, treated as the defining module)
+// and whether `@derive` authority on the type's own declaration applies.
+@derive(Copy)
+pub struct RflCall {
+    pub caller: *const HirItem,
+    pub authority: bool,
+}
+
+@derive(Copy)
+pub struct RflSrc {
+    pub kind: u8,
+    pub ty: TypeId,
+    pub def: *const HirItem,
+    pub attrs: *mut HirAttr,
+    pub field: *mut HirFieldDecl,
+    pub variant: *mut HirVariantDecl,
+    pub attr: *mut HirAttr,
+    pub index: usize,
+    pub field_ty: TypeId,
+}
+
+fn rfl_src_new(kind: u8, ty: TypeId, def: *const HirItem) -> RflSrc {
+    RflSrc {
+        kind: kind,
+        ty: ty,
+        def: def,
+        attrs: 0 as *mut HirAttr,
+        field: 0 as *mut HirFieldDecl,
+        variant: 0 as *mut HirVariantDecl,
+        attr: 0 as *mut HirAttr,
+        index: 0,
+        field_ty: TypeId { v: 0u32 },
+    }
+}
+
+fn rfl_src_with(src: view<RflSrc>, kind: u8) -> RflSrc {
+    RflSrc {
+        kind: kind,
+        ty: TypeId { v: src.ty.v },
+        def: src.def,
+        attrs: src.attrs,
+        field: src.field,
+        variant: src.variant,
+        attr: src.attr,
+        index: src.index,
+        field_ty: TypeId { v: src.field_ty.v },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Value writers
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn rfl_write_uint(dst: *mut u8, sz: usize, v: u64) {
+    if sz == 1 {
+        unsafe { *dst = v as u8; }
+    } else if sz == 2 {
+        unsafe { *(dst as *mut u16) = v as u16; }
+    } else if sz == 4 {
+        unsafe { *(dst as *mut u32) = v as u32; }
+    } else if sz >= 8 {
+        unsafe { *(dst as *mut u64) = v; }
+    }
+}
+
+fn rfl_ti_size(ctx: mut_view<InterpCtx>, ty: TypeId) -> usize {
+    unsafe { type_size(TypeId { v: ty.v }, view((*ctx.thir).interner)) as usize }
+}
+
+fn rfl_alloc_zeroed(ctx: mut_view<InterpCtx>, size: usize, align: usize) -> *mut u8 {
+    let n: usize = if size > 0 { size } else { 8 };
+    let a: usize = if align > 8 { align } else { 8 };
+    let p = arena_alloc_raw(mut_view(ctx.arena), n, a);
+    unsafe { interp_zero_bytes(p, n); }
+    p
+}
+
+// A constant read-only block reachable through a host address (the data word of a `str` / slice value).
+fn rfl_register_const_block(ctx: mut_view<InterpCtx>, host: *mut u8, size: usize) {
+    let na = interp_register_alloc(mut_view(*ctx), host, size as u64, 8u32, 0);
+    unsafe {
+        (*na).perm = INTERP_PERM_READONLY;
+        (*na).host_view = (size as u64) + 1u64;
+    }
+}
+
+// Writes the `str` value `sv` (data word = host address of the bytes, length) at `dst`.
+fn rfl_write_sv(ctx: mut_view<InterpCtx>, dst: *mut u8, fsz: usize, sv: StrView) {
+    if fsz < 16 {
+        return;
+    }
+    let mut p: *const u8 = sv.ptr;
+    if (p as usize) == 0 {
+        p = ctx.dummy_ptr as *const u8;
+    } else {
+        let _ = interp_ensure_const_str_alloc(mut_view(*ctx), sv.ptr, sv.len);
+    }
+    unsafe {
+        *(dst as *mut u64) = (p as usize) as u64;
+        *((dst as *mut u64) + 1) = sv.len as u64;
+    }
+}
+
+fn rfl_intern_buf(ctx: mut_view<InterpCtx>, b: view<RflBuf>) -> StrView {
+    let id: StrId = unsafe { interner_intern_bytes(mut_view(*ctx.interner), address_of(b.data[0]) as *const u8, b.len) };
+    unsafe { interner_get(view(*ctx.interner), id) }
+}
+
+fn rfl_type_name_sv(ctx: mut_view<InterpCtx>, ty: TypeId) -> StrView {
+    let mut nb = rfl_buf_new();
+    unsafe {
+        rfl_fmt_type(mut_view(nb), TypeId { v: ty.v }, view((*ctx.thir).interner), view(*ctx.interner), 0u32);
+    }
+    rfl_intern_buf(mut_view(*ctx), view(nb))
+}
+
+fn rfl_module_path_sv(ctx: mut_view<InterpCtx>, def: *const HirItem) -> StrView {
+    let mut nb = rfl_buf_new();
+    if (def as usize) != 0 {
+        unsafe {
+            rfl_push_dotted(mut_view(nb), address_of((*def).module_path), view(*ctx.interner));
+        }
+    }
+    rfl_intern_buf(mut_view(*ctx), view(nb))
+}
+
+// Element type of a `view<[E]>` / `mut_view<[E]>` field (zero when the field is not one).
+fn rfl_view_elem(ctx: mut_view<InterpCtx>, fty: TypeId) -> TypeId {
+    let none = TypeId { v: 0u32 };
+    let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: fty.v }) };
+    if (t as usize) == 0 {
+        return none;
+    }
+    let k = unsafe { (*t).kind };
+    if k != TY_VIEW && k != TY_MUT_VIEW {
+        return none;
+    }
+    let st = unsafe { type_get(view((*ctx.thir).interner), (*t).pointee) };
+    if (st as usize) == 0 || (unsafe { (*st).kind }) != TY_SLICE {
+        return none;
+    }
+    TypeId { v: unsafe { (*st).elem.v } }
+}
+
+fn rfl_stride(ctx: mut_view<InterpCtx>, elem: TypeId) -> usize {
+    let sz = rfl_ti_size(mut_view(*ctx), TypeId { v: elem.v });
+    let al = unsafe { type_align(TypeId { v: elem.v }, view((*ctx.thir).interner)) as usize };
+    if al <= 1 {
+        return sz;
+    }
+    ((sz + al - 1) / al) * al
+}
+
+// Allocates the backing array of a `view<[E]>` value of `count` elements and writes (data word, length) at `dst`.
+fn rfl_make_view(ctx: mut_view<InterpCtx>, dst: *mut u8, fty: TypeId, count: usize) -> *mut u8 {
+    let elem = rfl_view_elem(mut_view(*ctx), TypeId { v: fty.v });
+    if elem.v == 0u32 {
+        return 0 as *mut u8;
+    }
+    let stride = rfl_stride(mut_view(*ctx), TypeId { v: elem.v });
+    let al = unsafe { type_align(TypeId { v: elem.v }, view((*ctx.thir).interner)) as usize };
+    let total = stride * count;
+    let base = rfl_alloc_zeroed(mut_view(*ctx), total, al);
+    rfl_register_const_block(mut_view(*ctx), base, if total > 0 { total } else { 8 });
+    unsafe {
+        *(dst as *mut u64) = (base as usize) as u64;
+        *((dst as *mut u64) + 1) = count as u64;
+    }
+    base
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Enum values built by variant name
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Index of the variant of the enum type `ety` spelled `name`, or RFL_NO_FIELD.
+fn rfl_variant_index(ctx: mut_view<InterpCtx>, ety: TypeId, name: view<StrView>) -> usize {
+    let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: ety.v }) };
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_ENUM {
+        return RFL_NO_FIELD;
+    }
+    let def = unsafe { (*t).def };
+    let n = rfl_variant_decl_count(def);
+    let mut i: usize = 0;
+    while i < n {
+        let vd = rfl_variant_decl_at(def, i);
+        let vn = unsafe { interner_get(view(*ctx.interner), (*vd).name) };
+        if rfl_sv_eq(view(vn), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    RFL_NO_FIELD
+}
+
+// Writes the tag of the variant `name` of the enum type `ety` at `dst`; false when the enum has no such variant.
+fn rfl_set_variant(ctx: mut_view<InterpCtx>, ety: TypeId, dst: *mut u8, name: view<StrView>) -> bool {
+    let idx = rfl_variant_index(mut_view(*ctx), TypeId { v: ety.v }, name);
+    if idx == RFL_NO_FIELD {
+        return false;
+    }
+    unsafe { *(dst as *mut u32) = idx as u32; }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Descriptor construction
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn rfl_attr_arg_total(at: *const HirAttr) -> usize {
+    let mut n: usize = 0;
+    let mut a: *mut HirAttrArg = unsafe { (*at).args };
+    while (a as usize) != 0 {
+        n = n + 1;
+        a = unsafe { (*a).next };
+    }
+    n
+}
+
+fn rfl_attr_at(first: *mut HirAttr, idx: usize) -> *mut HirAttr {
+    let mut at: *mut HirAttr = first;
+    let mut i: usize = 0;
+    while (at as usize) != 0 {
+        if i == idx {
+            return at;
+        }
+        i = i + 1;
+        at = unsafe { (*at).next };
+    }
+    0 as *mut HirAttr
+}
+
+fn rfl_attr_list_len(first: *mut HirAttr) -> usize {
+    let mut n: usize = 0;
+    let mut at: *mut HirAttr = first;
+    while (at as usize) != 0 {
+        n = n + 1;
+        at = unsafe { (*at).next };
+    }
+    n
+}
+
+// view<[AttributeInfo]> over the attribute list `first`.
+fn rfl_fill_attr_view(ctx: mut_view<InterpCtx>, rc: view<RflCall>, dst: *mut u8, fty: TypeId, first: *mut HirAttr, src: view<RflSrc>) {
+    let elem = rfl_view_elem(mut_view(*ctx), TypeId { v: fty.v });
+    if elem.v == 0u32 {
+        return;
+    }
+    let n = rfl_attr_list_len(first);
+    let base = rfl_make_view(mut_view(*ctx), dst, TypeId { v: fty.v }, n);
+    let stride = rfl_stride(mut_view(*ctx), TypeId { v: elem.v });
+    let mut i: usize = 0;
+    while i < n {
+        let mut s = rfl_src_with(src, RFL_K_ATTR);
+        s.attr = rfl_attr_at(first, i);
+        s.index = i;
+        rfl_fill_struct(mut_view(*ctx), rc, TypeId { v: elem.v }, unsafe { base + i * stride }, view(s));
+        i = i + 1;
+    }
+}
+
+// view<[str]> of the arguments of one attribute.
+fn rfl_fill_attr_args(ctx: mut_view<InterpCtx>, dst: *mut u8, fty: TypeId, at: *const HirAttr) {
+    let elem = rfl_view_elem(mut_view(*ctx), TypeId { v: fty.v });
+    if elem.v == 0u32 {
+        return;
+    }
+    let n = rfl_attr_arg_total(at);
+    let base = rfl_make_view(mut_view(*ctx), dst, TypeId { v: fty.v }, n);
+    let esz = rfl_ti_size(mut_view(*ctx), TypeId { v: elem.v });
+    let stride = rfl_stride(mut_view(*ctx), TypeId { v: elem.v });
+    let mut a: *mut HirAttrArg = unsafe { (*at).args };
+    let mut i: usize = 0;
+    while (a as usize) != 0 && i < n {
+        let sv = unsafe { rfl_attr_arg_sv(a as *const HirAttrArg, view(*ctx.interner)) };
+        rfl_write_sv(mut_view(*ctx), unsafe { base + i * stride }, esz, sv);
+        i = i + 1;
+        a = unsafe { (*a).next };
+    }
+}
+
+// view<[u64]> of type ids.
+fn rfl_fill_id_view(ctx: mut_view<InterpCtx>, dst: *mut u8, fty: TypeId, ids: *mut TypeId, n: usize) {
+    let elem = rfl_view_elem(mut_view(*ctx), TypeId { v: fty.v });
+    if elem.v == 0u32 {
+        return;
+    }
+    let base = rfl_make_view(mut_view(*ctx), dst, TypeId { v: fty.v }, n);
+    let esz = rfl_ti_size(mut_view(*ctx), TypeId { v: elem.v });
+    let stride = rfl_stride(mut_view(*ctx), TypeId { v: elem.v });
+    let mut i: usize = 0;
+    while i < n {
+        let id = unsafe { (*typeid_at(ids, i)).v };
+        rfl_write_uint(unsafe { base + i * stride }, esz, id as u64);
+        i = i + 1;
+    }
+}
+
+fn rfl_fill_fields_view(ctx: mut_view<InterpCtx>, rc: view<RflCall>, dst: *mut u8, fty: TypeId, src: view<RflSrc>) {
+    let elem = rfl_view_elem(mut_view(*ctx), TypeId { v: fty.v });
+    if elem.v == 0u32 {
+        return;
+    }
+    let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: src.ty.v }) };
+    let mut n: usize = 0;
+    let mut first: *mut HirFieldDecl = 0 as *mut HirFieldDecl;
+    if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_STRUCT && (src.def as usize) != 0 {
+        first = unsafe { (*src.def).struct_fields };
+        n = rfl_field_decl_count(first);
+    }
+    let base = rfl_make_view(mut_view(*ctx), dst, TypeId { v: fty.v }, n);
+    let stride = rfl_stride(mut_view(*ctx), TypeId { v: elem.v });
+    let mut i: usize = 0;
+    while i < n {
+        let mut s = rfl_src_with(src, RFL_K_FIELD);
+        s.field = rfl_field_decl_at(first, i);
+        s.index = i;
+        s.field_ty = TypeId { v: unsafe { (*typeid_at((*t).fields, i)).v } };
+        rfl_fill_struct(mut_view(*ctx), rc, TypeId { v: elem.v }, unsafe { base + i * stride }, view(s));
+        i = i + 1;
+    }
+}
+
+fn rfl_fill_variants_view(ctx: mut_view<InterpCtx>, rc: view<RflCall>, dst: *mut u8, fty: TypeId, src: view<RflSrc>) {
+    let elem = rfl_view_elem(mut_view(*ctx), TypeId { v: fty.v });
+    if elem.v == 0u32 {
+        return;
+    }
+    let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: src.ty.v }) };
+    let mut n: usize = 0;
+    if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_ENUM && (src.def as usize) != 0 {
+        n = rfl_variant_decl_count(src.def);
+    }
+    let base = rfl_make_view(mut_view(*ctx), dst, TypeId { v: fty.v }, n);
+    let stride = rfl_stride(mut_view(*ctx), TypeId { v: elem.v });
+    let mut i: usize = 0;
+    while i < n {
+        let mut s = rfl_src_with(src, RFL_K_VARIANT);
+        s.variant = rfl_variant_decl_at(src.def, i);
+        s.index = i;
+        rfl_fill_struct(mut_view(*ctx), rc, TypeId { v: elem.v }, unsafe { base + i * stride }, view(s));
+        i = i + 1;
+    }
+}
+
+// The discriminant of variant `idx`: the declaration index (fieldless variants carry no explicit value yet).
+fn rfl_fill_discriminant(ctx: mut_view<InterpCtx>, dst: *mut u8, fty: TypeId, idx: usize) {
+    let ft = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: fty.v }) };
+    if (ft as usize) == 0 {
+        return;
+    }
+    if (unsafe { (*ft).kind }) == TY_ENUM {
+        // Option<iN>: `Some(idx)`.
+        let some = rfl_lit_sv("Some");
+        let vi = rfl_variant_index(mut_view(*ctx), TypeId { v: fty.v }, view(some));
+        if vi == RFL_NO_FIELD {
+            return;
+        }
+        unsafe { *(dst as *mut u32) = vi as u32; }
+        let vfields = unsafe { *typeid_ptr_at((*ft).variant_fields, vi) };
+        let pty = TypeId { v: unsafe { (*typeid_at(vfields, 0)).v } };
+        let poff = unsafe { type_enum_field_offset(TypeId { v: fty.v }, vi as u32, 0, view((*ctx.thir).interner)) as usize };
+        let psz = rfl_ti_size(mut_view(*ctx), TypeId { v: pty.v });
+        rfl_write_uint(unsafe { dst + poff }, psz, idx as u64);
+        return;
+    }
+    let sz = rfl_ti_size(mut_view(*ctx), TypeId { v: fty.v });
+    rfl_write_uint(dst, sz, idx as u64);
+}
+
+fn rfl_all_fieldless(ctx: mut_view<InterpCtx>, t: *mut AxType) -> bool {
+    let n = unsafe { (*t).variant_count };
+    let counts = unsafe { (*t).variant_field_counts };
+    if (counts as usize) == 0 {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *usize_at(counts, i) }) != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn rfl_auto_trait(ctx: mut_view<InterpCtx>, ty: TypeId, auto_kind: u8, name: str) -> bool {
+    let nsv = rfl_lit_sv(name);
+    unsafe {
+        type_satisfies_auto_trait(
+            view(*ctx.hir),
+            view(*ctx.thir),
+            TypeId { v: ty.v },
+            auto_kind,
+            0u32,
+            view(nsv),
+            view(*ctx.interner),
+            view(*ctx.db),
+            0
+        )
+    }
+}
+
+// Fills the field `name` of a descriptor struct (declared type `fty`, stored at `dst`) from `src`; an unknown name stays zero.
+fn rfl_fill_named(ctx: mut_view<InterpCtx>, rc: view<RflCall>, name: view<StrView>, fty: TypeId, dst: *mut u8, src: view<RflSrc>) {
+    let fsz = rfl_ti_size(mut_view(*ctx), TypeId { v: fty.v });
+    let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: src.ty.v }) };
+    let k: u8 = if (t as usize) != 0 { unsafe { (*t).kind } } else { 0u8 };
+    if rfl_sv_is(name, "id") {
+        rfl_write_uint(dst, fsz, src.ty.v as u64);
+    } else if rfl_sv_is(name, "name") {
+        let mut sv = StrView { ptr: 0 as *const u8, len: 0 };
+        if src.kind == RFL_K_TYPEINFO || src.kind == RFL_K_KINDDATA {
+            sv = rfl_type_name_sv(mut_view(*ctx), TypeId { v: src.ty.v });
+        } else if src.kind == RFL_K_FIELD && (src.field as usize) != 0 {
+            sv = unsafe { interner_get(view(*ctx.interner), (*src.field).name) };
+        } else if src.kind == RFL_K_VARIANT && (src.variant as usize) != 0 {
+            sv = unsafe { interner_get(view(*ctx.interner), (*src.variant).name) };
+        } else if src.kind == RFL_K_ATTR && (src.attr as usize) != 0 {
+            sv = unsafe { rfl_attr_name_sv(src.attr as *const HirAttr, view(*ctx.interner)) };
+        }
+        rfl_write_sv(mut_view(*ctx), dst, fsz, sv);
+    } else if rfl_sv_is(name, "module_path") {
+        let sv = rfl_module_path_sv(mut_view(*ctx), src.def);
+        rfl_write_sv(mut_view(*ctx), dst, fsz, sv);
+    } else if rfl_sv_is(name, "kind") {
+        rfl_fill_kind(mut_view(*ctx), rc, TypeId { v: fty.v }, dst, src);
+    } else if rfl_sv_is(name, "size") {
+        rfl_write_uint(dst, fsz, rfl_ti_size(mut_view(*ctx), TypeId { v: src.ty.v }) as u64);
+    } else if rfl_sv_is(name, "align") {
+        rfl_write_uint(dst, fsz, unsafe { type_align(TypeId { v: src.ty.v }, view((*ctx.thir).interner)) } as u64);
+    } else if rfl_sv_is(name, "is_copy") {
+        let c = unsafe { type_is_copy(TypeId { v: src.ty.v }, view(*ctx.thir), view(*ctx.interner)) };
+        rfl_write_uint(dst, fsz, if c { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "needs_drop") {
+        let d = unsafe { mir_type_needs_drop_in(TypeId { v: src.ty.v }, view(*ctx.thir), view(*ctx.hir), ctx.db, view(*ctx.interner)) };
+        rfl_write_uint(dst, fsz, if d { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "is_send") {
+        let c = rfl_auto_trait(mut_view(*ctx), TypeId { v: src.ty.v }, 1u8, "Send");
+        rfl_write_uint(dst, fsz, if c { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "is_share") {
+        let c = rfl_auto_trait(mut_view(*ctx), TypeId { v: src.ty.v }, 2u8, "Share");
+        rfl_write_uint(dst, fsz, if c { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "attributes") {
+        let mut first = src.attrs;
+        if src.kind == RFL_K_TYPEINFO && (src.def as usize) != 0 {
+            first = unsafe { (*src.def).attrs };
+        } else if src.kind == RFL_K_FIELD && (src.field as usize) != 0 {
+            first = unsafe { (*src.field).attrs };
+        } else if src.kind == RFL_K_VARIANT && (src.variant as usize) != 0 {
+            first = unsafe { (*src.variant).attrs };
+        }
+        rfl_fill_attr_view(mut_view(*ctx), rc, dst, TypeId { v: fty.v }, first, src);
+    } else if rfl_sv_is(name, "args") {
+        if src.kind == RFL_K_ATTR && (src.attr as usize) != 0 {
+            rfl_fill_attr_args(mut_view(*ctx), dst, TypeId { v: fty.v }, src.attr as *const HirAttr);
+        }
+    } else if rfl_sv_is(name, "fields") {
+        rfl_fill_fields_view(mut_view(*ctx), rc, dst, TypeId { v: fty.v }, src);
+    } else if rfl_sv_is(name, "variants") {
+        rfl_fill_variants_view(mut_view(*ctx), rc, dst, TypeId { v: fty.v }, src);
+    } else if rfl_sv_is(name, "repr") {
+        let mut isv = StrView { ptr: 0 as *const u8, len: 0 };
+        let rk = unsafe { rfl_repr_of(src.def, view(*ctx.interner), mut_view(isv)) };
+        let mut vname = rfl_lit_sv("Default");
+        if rk == RFL_REPR_C { vname = rfl_lit_sv("C"); }
+        else if rk == RFL_REPR_PACKED { vname = rfl_lit_sv("Packed"); }
+        else if rk == RFL_REPR_TRANSPARENT { vname = rfl_lit_sv("Transparent"); }
+        else if rk == RFL_REPR_INT { vname = isv; }
+        let _ = rfl_set_variant(mut_view(*ctx), TypeId { v: fty.v }, dst, view(vname));
+    } else if rfl_sv_is(name, "is_generic") {
+        let g = (src.def as usize) != 0 && (unsafe { (*src.def).generic_params as usize }) != 0;
+        rfl_write_uint(dst, fsz, if g { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "type_params") {
+        if (t as usize) != 0 {
+            rfl_fill_id_view(mut_view(*ctx), dst, TypeId { v: fty.v }, unsafe { (*t).args }, unsafe { (*t).arg_count });
+        }
+    } else if rfl_sv_is(name, "is_fieldless") {
+        let fl = (t as usize) != 0 && k == TY_ENUM && rfl_all_fieldless(mut_view(*ctx), t);
+        rfl_write_uint(dst, fsz, if fl { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "index") {
+        rfl_write_uint(dst, fsz, src.index as u64);
+    } else if rfl_sv_is(name, "ty") {
+        rfl_write_uint(dst, fsz, src.field_ty.v as u64);
+    } else if rfl_sv_is(name, "is_pub") {
+        let p = (src.field as usize) != 0 && (unsafe { (*src.field).vis.kind }) != HIR_VIS_PRIVATE;
+        rfl_write_uint(dst, fsz, if p { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "payload_types") {
+        if (t as usize) != 0 && k == TY_ENUM && src.kind == RFL_K_VARIANT {
+            let counts = unsafe { (*t).variant_field_counts };
+            if (counts as usize) != 0 {
+                let cnt = unsafe { *usize_at(counts, src.index) };
+                let vf = unsafe { *typeid_ptr_at((*t).variant_fields, src.index) };
+                rfl_fill_id_view(mut_view(*ctx), dst, TypeId { v: fty.v }, vf, cnt);
+            }
+        }
+    } else if rfl_sv_is(name, "discriminant") {
+        rfl_fill_discriminant(mut_view(*ctx), dst, TypeId { v: fty.v }, src.index);
+    } else if src.kind == RFL_K_KINDDATA && (t as usize) != 0 {
+        rfl_fill_kind_data(mut_view(*ctx), name, TypeId { v: fty.v }, dst, src, t);
+    }
+}
+
+// Named payload fields of a `TypeKind` variant: `Array { elem, len }`, `View { inner, is_mut }`, `Function { ... }`, ...
+fn rfl_fill_kind_data(ctx: mut_view<InterpCtx>, name: view<StrView>, fty: TypeId, dst: *mut u8, src: view<RflSrc>, t: *mut AxType) {
+    let fsz = rfl_ti_size(mut_view(*ctx), TypeId { v: fty.v });
+    let k = unsafe { (*t).kind };
+    if rfl_sv_is(name, "elem") {
+        rfl_write_uint(dst, fsz, unsafe { (*t).elem.v } as u64);
+    } else if rfl_sv_is(name, "len") {
+        rfl_write_uint(dst, fsz, unsafe { (*t).array_len });
+    } else if rfl_sv_is(name, "inner") || rfl_sv_is(name, "pointee") {
+        rfl_write_uint(dst, fsz, unsafe { (*t).pointee.v } as u64);
+    } else if rfl_sv_is(name, "is_mut") {
+        let m = k == TY_MUT_VIEW || (k == TY_PTR && (unsafe { (*t).is_mut }));
+        rfl_write_uint(dst, fsz, if m { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "ret") {
+        rfl_write_uint(dst, fsz, unsafe { (*t).ret_type.v } as u64);
+    } else if rfl_sv_is(name, "is_unsafe") {
+        let us = unsafe { (*t).is_unsafe };
+        rfl_write_uint(dst, fsz, if us { 1u64 } else { 0u64 });
+    } else if rfl_sv_is(name, "params") {
+        rfl_fill_id_view(mut_view(*ctx), dst, TypeId { v: fty.v }, unsafe { (*t).param_types }, unsafe { (*t).param_count });
+    } else if rfl_sv_is(name, "types") || rfl_sv_is(name, "elems") {
+        rfl_fill_id_view(mut_view(*ctx), dst, TypeId { v: fty.v }, unsafe { (*t).fields }, unsafe { (*t).field_count });
+    }
+}
+
+// The `TypeKind` value of the reflected type: the variant is chosen by name (`Primitive`, `Struct`, `Enum`, `Tuple`, `Array`,
+// `Slice`, `View`, `Pointer`, `Function`) and its payload is filled from the type.
+fn rfl_fill_kind(ctx: mut_view<InterpCtx>, rc: view<RflCall>, fty: TypeId, dst: *mut u8, src: view<RflSrc>) {
+    let ft = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: fty.v }) };
+    let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: src.ty.v }) };
+    if (ft as usize) == 0 || (t as usize) == 0 || (unsafe { (*ft).kind }) != TY_ENUM {
+        return;
+    }
+    let k = unsafe { (*t).kind };
+    let mut vname = rfl_lit_sv("Other");
+    if rfl_is_primitive_kind(k) { vname = rfl_lit_sv("Primitive"); }
+    else if k == TY_STRUCT { vname = rfl_lit_sv("Struct"); }
+    else if k == TY_ENUM { vname = rfl_lit_sv("Enum"); }
+    else if k == TY_TUPLE { vname = rfl_lit_sv("Tuple"); }
+    else if k == TY_ARRAY { vname = rfl_lit_sv("Array"); }
+    else if k == TY_SLICE { vname = rfl_lit_sv("Slice"); }
+    else if k == TY_VIEW || k == TY_MUT_VIEW { vname = rfl_lit_sv("View"); }
+    else if k == TY_PTR { vname = rfl_lit_sv("Pointer"); }
+    else if k == TY_FN { vname = rfl_lit_sv("Function"); }
+    let vi = rfl_variant_index(mut_view(*ctx), TypeId { v: fty.v }, view(vname));
+    if vi == RFL_NO_FIELD {
+        return;
+    }
+    unsafe { *(dst as *mut u32) = vi as u32; }
+    let counts = unsafe { (*ft).variant_field_counts };
+    if (counts as usize) == 0 {
+        return;
+    }
+    let pc = unsafe { *usize_at(counts, vi) };
+    let vfields = unsafe { *typeid_ptr_at((*ft).variant_fields, vi) };
+    let vdecl = rfl_variant_decl_at(unsafe { (*ft).def }, vi);
+    let mut j: usize = 0;
+    while j < pc {
+        let pty = TypeId { v: unsafe { (*typeid_at(vfields, j)).v } };
+        let off = unsafe { type_enum_field_offset(TypeId { v: fty.v }, vi as u32, j, view((*ctx.thir).interner)) as usize };
+        let pdst = unsafe { dst + off };
+        if (vdecl as usize) != 0 && (unsafe { (*vdecl).is_struct }) {
+            // `Array { elem: u64, len: usize }`: payload fields are filled by name.
+            let fd = rfl_field_decl_at(unsafe { (*vdecl).struct_fields }, j);
+            if (fd as usize) != 0 {
+                let fname = unsafe { interner_get(view(*ctx.interner), (*fd).name) };
+                let mut s = rfl_src_with(src, RFL_K_KINDDATA);
+                rfl_fill_named(mut_view(*ctx), rc, view(fname), TypeId { v: pty.v }, pdst, view(s));
+            }
+        } else {
+            let pt = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: pty.v }) };
+            if (pt as usize) != 0 {
+                let pk = unsafe { (*pt).kind };
+                if pk == TY_ENUM {
+                    // `Primitive(PrimitiveKind)`: the variant of the primitive.
+                    let pv = rfl_lit_sv(rfl_prim_variant(k));
+                    let _ = rfl_set_variant(mut_view(*ctx), TypeId { v: pty.v }, pdst, view(pv));
+                } else if pk == TY_STRUCT {
+                    // `Struct(StructInfo)` / `Enum(EnumInfo)`.
+                    let sk = if k == TY_ENUM { RFL_K_ENUMINFO } else { RFL_K_STRUCTINFO };
+                    let s = rfl_src_with(src, sk);
+                    rfl_fill_struct(mut_view(*ctx), rc, TypeId { v: pty.v }, pdst, view(s));
+                } else if pk == TY_VIEW || pk == TY_MUT_VIEW {
+                    // `Tuple(view<[u64]>)`.
+                    rfl_fill_id_view(mut_view(*ctx), pdst, TypeId { v: pty.v }, unsafe { (*t).fields }, unsafe { (*t).field_count });
+                }
+            }
+        }
+        j = j + 1;
+    }
+}
+
+// Fills every declared field of the descriptor struct `sty` at `dst` from `src`.
+fn rfl_fill_struct(ctx: mut_view<InterpCtx>, rc: view<RflCall>, sty: TypeId, dst: *mut u8, src: view<RflSrc>) {
+    let st = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: sty.v }) };
+    if (st as usize) == 0 || (unsafe { (*st).kind }) != TY_STRUCT {
+        return;
+    }
+    let sdef = unsafe { (*st).def };
+    if (sdef as usize) == 0 {
+        return;
+    }
+    let mut f: *mut HirFieldDecl = unsafe { (*sdef).struct_fields };
+    let mut i: usize = 0;
+    while (f as usize) != 0 && i < (unsafe { (*st).field_count }) {
+        let fty = TypeId { v: unsafe { (*typeid_at((*st).fields, i)).v } };
+        let off = unsafe { type_field_offset(TypeId { v: sty.v }, i, view((*ctx.thir).interner)) as usize };
+        let fname = unsafe { interner_get(view(*ctx.interner), (*f).name) };
+        rfl_fill_named(mut_view(*ctx), rc, view(fname), TypeId { v: fty.v }, unsafe { dst + off }, src);
+        i = i + 1;
+        f = unsafe { (*f).next };
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The declaration (fn / const / static, also an impl or trait member) that contains `sp`, or the function of `sym`.
+fn rfl_caller_item(ctx: mut_view<InterpCtx>, body: *mut MirBody) -> *const HirItem {
+    if (body as usize) == 0 || (ctx.hir as usize) == 0 {
+        return 0 as *const HirItem;
+    }
+    let fsym = unsafe { (*body).fn_sym.v };
+    let sp: Span = unsafe { (*body).span };
+    let mut best: *const HirItem = 0 as *const HirItem;
+    let mut best_len: u32 = 0xFFFFFFFFu32;
+    let mut it: *mut HirItem = unsafe { (*ctx.hir).items };
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_IMPL || ik == HIR_ITEM_TRAIT {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                let mk = unsafe { (*m).kind };
+                if mk == HIR_ITEM_FN || mk == HIR_ITEM_CONST || mk == HIR_ITEM_STATIC {
+                    if fsym != 0u32 && (unsafe { (*m).symbol.v }) == fsym {
+                        return m as *const HirItem;
+                    }
+                    let msp: Span = unsafe { (*m).span };
+                    if sp.file.v != 0u32 && msp.file.v == sp.file.v && msp.start <= sp.start && msp.end >= sp.end {
+                        let l = msp.end - msp.start;
+                        if l < best_len {
+                            best_len = l;
+                            best = m as *const HirItem;
+                        }
+                    }
+                }
+                m = unsafe { (*m).next };
+            }
+        } else if ik == HIR_ITEM_FN || ik == HIR_ITEM_CONST || ik == HIR_ITEM_STATIC {
+            if fsym != 0u32 && (unsafe { (*it).symbol.v }) == fsym {
+                return it as *const HirItem;
+            }
+            let isp: Span = unsafe { (*it).span };
+            if sp.file.v != 0u32 && isp.file.v == sp.file.v && isp.start <= sp.start && isp.end >= sp.end {
+                let l = isp.end - isp.start;
+                if l < best_len {
+                    best_len = l;
+                    best = it as *const HirItem;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    best
+}
+
+fn rfl_query_of(ctx: mut_view<InterpCtx>, func: *const HirItem) -> u8 {
+    let at = rfl_find_attr(unsafe { (*func).attrs }, "reflect_intrinsic", unsafe { view(*ctx.interner) });
+    if (at as usize) == 0 {
+        return RFL_Q_NONE;
+    }
+    let nm = unsafe { interner_get(view(*ctx.interner), (*func).name) };
+    if rfl_sv_is(view(nm), "type_name") { return RFL_Q_TYPE_NAME; }
+    if rfl_sv_is(view(nm), "type_info") { return RFL_Q_TYPE_INFO; }
+    if rfl_sv_is(view(nm), "fields_of") { return RFL_Q_FIELDS_OF; }
+    if rfl_sv_is(view(nm), "variants_of") { return RFL_Q_VARIANTS_OF; }
+    if rfl_sv_is(view(nm), "attributes_of") { return RFL_Q_ATTRIBUTES_OF; }
+    if rfl_sv_is(view(nm), "offset_of") { return RFL_Q_OFFSET_OF; }
+    if rfl_sv_is(view(nm), "implements") { return RFL_Q_IMPLEMENTS; }
+    if rfl_sv_is(view(nm), "runtime_type_info") { return RFL_Q_RUNTIME_TYPE_INFO; }
+    RFL_Q_NONE
+}
+
+// True when `func` is a `@reflect_intrinsic` function.
+pub fn interp_reflect_is_intrinsic(ctx: mut_view<InterpCtx>, func: *const HirItem) -> bool {
+    if (func as usize) == 0 || (ctx.interner as usize) == 0 || !ctx.is_comptime {
+        return false;
+    }
+    rfl_query_of(mut_view(*ctx), func) != RFL_Q_NONE
+}
+
+// The generic arguments of the instance whose body is `ct_body`.
+fn rfl_instance_arg(ctx: mut_view<InterpCtx>, ct_body: *mut MirBody, idx: usize) -> TypeId {
+    let mut cur: *mut InterpCtInst = ctx.ct_insts;
+    while (cur as usize) != 0 {
+        if (unsafe { (*cur).body }) == ct_body && idx < (unsafe { (*cur).argc }) {
+            return TypeId { v: unsafe { (*typeid_at((*cur).args, idx)).v } };
+        }
+        cur = unsafe { (*cur).next };
+    }
+    TypeId { v: 0u32 }
+}
+
+// `implements<T>("Trait")`: an `@derive(Trait)` on T's declaration, a `Copy` rule, an auto trait, or an `impl Trait for T`.
+fn rfl_implements(ctx: mut_view<InterpCtx>, ty: TypeId, tr: view<StrView>) -> bool {
+    let def = unsafe { rfl_type_def(view((*ctx.thir).interner), TypeId { v: ty.v }) };
+    if (def as usize) != 0 && unsafe { rfl_derives(def, tr, view(*ctx.interner)) } {
+        return true;
+    }
+    if rfl_sv_is(tr, "Copy") {
+        return unsafe { type_is_copy(TypeId { v: ty.v }, view(*ctx.thir), view(*ctx.interner)) };
+    }
+    if rfl_sv_is(tr, "Send") {
+        return rfl_auto_trait(mut_view(*ctx), TypeId { v: ty.v }, 1u8, "Send");
+    }
+    if rfl_sv_is(tr, "Share") {
+        return rfl_auto_trait(mut_view(*ctx), TypeId { v: ty.v }, 2u8, "Share");
+    }
+    let mut it: *mut HirItem = unsafe { (*ctx.hir).items };
+    while (it as usize) != 0 {
+        let tp = unsafe { (*it).trait_path };
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (tp as usize) != 0 && !(unsafe { (*it).is_negative }) {
+            let nm = unsafe { hir_type_path_name_sv(tp as *const HirType, view(*ctx.interner), view(*ctx.db)) };
+            if rfl_sv_eq(view(nm), tr) {
+                let same_self = unsafe { type_matches_impl_self_exact(view(*ctx.thir), view(*ctx.interner), it as *const HirItem, TypeId { v: ty.v }) };
+                if same_self {
+                    return true;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// Entry point: answers the reflection call `func` (a `@reflect_intrinsic` function) and writes its result at `out_ret`.
+// Returns false when the call is not a reflection query (the evaluator then runs it normally).
+pub fn interp_reflect_call(
+    ctx: mut_view<InterpCtx>,
+    func: *mut HirItem,
+    ct_body: *mut MirBody,
+    args_raw: *mut InterpValue,
+    arg_count: usize,
+    caller_body: *mut MirBody,
+    out_ret: *mut u8,
+    out_ret_size: usize
+) -> bool {
+    let q = rfl_query_of(mut_view(*ctx), func as *const HirItem);
+    if q == RFL_Q_NONE {
+        return false;
+    }
+    let ty = rfl_instance_arg(mut_view(*ctx), ct_body, 0);
+    if ty.v == 0u32 {
+        // a reflection query needs the type argument: `type_info<T>()`, never a bare `type_info()`
+        interp_comptime_fail(mut_view(*ctx), AX_REFLECT_UNSPECIFIED_LAYOUT);
+        return true;
+    }
+    let def = unsafe { rfl_type_def(view((*ctx.thir).interner), TypeId { v: ty.v }) };
+    let caller = rfl_caller_item(mut_view(*ctx), caller_body);
+    let rc = RflCall { caller: caller, authority: false };
+
+    // The declared result type.
+    let fnt = unsafe { thir_get_item_type(view(*ctx.thir), func as *const HirItem) };
+    let mut ret_ty = TypeId { v: 0u32 };
+    if (fnt as usize) != 0 {
+        let ft = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: (*fnt).v }) };
+        if (ft as usize) != 0 {
+            ret_ty = TypeId { v: unsafe { (*ft).ret_type.v } };
+        }
+    }
+    let rsz = rfl_ti_size(mut_view(*ctx), TypeId { v: ret_ty.v });
+    let dummy_dst: *mut u8 = out_ret;
+
+    if q == RFL_Q_TYPE_NAME {
+        let sv = rfl_type_name_sv(mut_view(*ctx), TypeId { v: ty.v });
+        rfl_write_sv(mut_view(*ctx), dummy_dst, rsz, sv);
+        return true;
+    }
+
+    // `fields_of`, `type_info` and `offset_of` expose the fields of a struct: private fields are visible only to the
+    // defining module (AXS-RFL-010).
+    if (q == RFL_Q_FIELDS_OF || q == RFL_Q_TYPE_INFO || q == RFL_Q_RUNTIME_TYPE_INFO || q == RFL_Q_OFFSET_OF) &&
+       rfl_has_hidden_field(def, caller, rc.authority) {
+        interp_comptime_fail(mut_view(*ctx), AX_REFLECT_PRIVATE_FIELD);
+        return true;
+    }
+
+    if q == RFL_Q_OFFSET_OF {
+        let a0 = unsafe { interp_val_at(args_raw, 0) };
+        let mut name_sv = StrView { ptr: 0 as *const u8, len: 0 };
+        if arg_count > 0 && (args_raw as usize) != 0 {
+            let p = interp_resolve_synth_ptr(mut_view(*ctx), unsafe { (*a0).vals[0] });
+            name_sv = StrView { ptr: p as *const u8, len: unsafe { (*a0).vals[1] } as usize };
+        }
+        let idx = unsafe { rfl_find_field(def, view(name_sv), view(*ctx.interner)) };
+        let mut off: u64 = 0u64;
+        let st = unsafe { rfl_offset_of(view((*ctx.thir).interner), TypeId { v: ty.v }, idx, mut_view(off)) };
+        if st != RFL_OK {
+            interp_comptime_fail(mut_view(*ctx), AX_REFLECT_UNSPECIFIED_LAYOUT);
+            return true;
+        }
+        rfl_write_uint(dummy_dst, rsz, off);
+        return true;
+    }
+
+    if q == RFL_Q_IMPLEMENTS {
+        let a0 = unsafe { interp_val_at(args_raw, 0) };
+        let mut tr_sv = StrView { ptr: 0 as *const u8, len: 0 };
+        if arg_count > 0 && (args_raw as usize) != 0 {
+            let p = interp_resolve_synth_ptr(mut_view(*ctx), unsafe { (*a0).vals[0] });
+            tr_sv = StrView { ptr: p as *const u8, len: unsafe { (*a0).vals[1] } as usize };
+        }
+        let r = rfl_implements(mut_view(*ctx), TypeId { v: ty.v }, view(tr_sv));
+        rfl_write_uint(dummy_dst, rsz, if r { 1u64 } else { 0u64 });
+        return true;
+    }
+
+    if q == RFL_Q_RUNTIME_TYPE_INFO {
+        let rt = if (def as usize) != 0 {
+            unsafe { rfl_find_attr((*def).attrs, "reflect", view(*ctx.interner)) }
+        } else {
+            0 as *const HirAttr
+        };
+        let mut enabled = false;
+        if (rt as usize) != 0 {
+            let mut a: *mut HirAttrArg = unsafe { (*rt).args };
+            while (a as usize) != 0 {
+                let asv = unsafe { rfl_attr_arg_sv(a as *const HirAttrArg, view(*ctx.interner)) };
+                if rfl_sv_is(view(asv), "runtime") {
+                    enabled = true;
+                }
+                a = unsafe { (*a).next };
+            }
+        }
+        if !enabled {
+            interp_comptime_fail(mut_view(*ctx), AX_REFLECT_RUNTIME_NOT_ENABLED);
+            return true;
+        }
+    }
+
+    // Descriptor-valued queries.
+    let mut src = rfl_src_new(RFL_K_TYPEINFO, TypeId { v: ty.v }, def);
+    if q == RFL_Q_TYPE_INFO || q == RFL_Q_RUNTIME_TYPE_INFO {
+        rfl_fill_struct(mut_view(*ctx), view(rc), TypeId { v: ret_ty.v }, dummy_dst, view(src));
+    } else if q == RFL_Q_FIELDS_OF {
+        rfl_fill_fields_view(mut_view(*ctx), view(rc), dummy_dst, TypeId { v: ret_ty.v }, view(src));
+    } else if q == RFL_Q_VARIANTS_OF {
+        rfl_fill_variants_view(mut_view(*ctx), view(rc), dummy_dst, TypeId { v: ret_ty.v }, view(src));
+    } else if q == RFL_Q_ATTRIBUTES_OF {
+        let first: *mut HirAttr = if (def as usize) != 0 { unsafe { (*def).attrs } } else { 0 as *mut HirAttr };
+        rfl_fill_attr_view(mut_view(*ctx), view(rc), dummy_dst, TypeId { v: ret_ty.v }, first, view(src));
+    }
+    true
+}

@@ -1,0 +1,695 @@
+// Compile-time reflection queries over the semantic type table (T557 / E14.2, SPEC-61 AXS-RFL-003..012).
+//
+// This module is the `types`-layer half of compile-time reflection: pure, read-only queries over `TypeInterner` and the
+// resolved HIR declarations (`HirItem` of a struct / enum, its fields, variants and attributes). It never touches the
+// interpreter (ADR-0004 §8: `types` never includes `interp`); `compiler/interp/exec/reflect.ax` calls it and materialises the
+// descriptors as values of the user-declared descriptor types.
+//
+//   - declaration order     : `fields_of` / `variants_of` walk the declaration lists, never the physical layout
+//                             (AXS-RFL-011, AREFLECT-26..27);
+//   - visibility            : a field that the calling module may not access is a reflection error (AXS-RFL-010,
+//                             AX_REFLECT_PRIVATE_FIELD), using exactly the rule of a field access expression;
+//   - layout queries        : `offset_of` is answered from the same layout engine that places the fields, and refuses a
+//                             type without a deterministic field layout (AXS-RFL-012, AX_REFLECT_UNSPECIFIED_LAYOUT);
+//   - names                 : `type_name` renders the canonical qualified name of a type (`demo.User`, `Vec<i32>`).
+module compiler.types.check.reflect
+
+use compiler.kernel.id.StrId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.syntax.ast.AstDottedName
+use compiler.hir.hir.HIR_EXPR_LITERAL
+use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_VIS_PRIVATE
+use compiler.hir.hir.HIR_VIS_PUB_MODULE
+use compiler.hir.hir.HIR_VIS_PUB_PACKAGE
+use compiler.hir.hir.HirAttr
+use compiler.hir.hir.HirAttrArg
+use compiler.hir.hir.HirExpr
+use compiler.hir.hir.HirFieldDecl
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirVariantDecl
+use compiler.types.types.AxType
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_BOOL
+use compiler.types.types.TY_CHAR
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_F16
+use compiler.types.types.TY_F32
+use compiler.types.types.TY_F64
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_I8
+use compiler.types.types.TY_I16
+use compiler.types.types.TY_I32
+use compiler.types.types.TY_I64
+use compiler.types.types.TY_I128
+use compiler.types.types.TY_ISIZE
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_NEVER
+use compiler.types.types.TY_PARAM
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_STR
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_U8
+use compiler.types.types.TY_U16
+use compiler.types.types.TY_U32
+use compiler.types.types.TY_U64
+use compiler.types.types.TY_U128
+use compiler.types.types.TY_UNIT
+use compiler.types.types.TY_USIZE
+use compiler.types.types.TY_VIEW
+use compiler.types.types.TypeInterner
+use compiler.types.types.type_get
+use compiler.types.types.typeid_at
+use compiler.types.layout.type_field_offset
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// Outcome of a reflection query that can be refused.
+pub const RFL_OK: u8 = 0u8;
+pub const RFL_ERR_PRIVATE_FIELD: u8 = 1u8;
+pub const RFL_ERR_UNSPECIFIED_LAYOUT: u8 = 2u8;
+
+// `@repr(...)` classes of a struct / enum declaration (`ReprKind` variants are matched by these spellings).
+pub const RFL_REPR_DEFAULT: u8 = 0u8;
+pub const RFL_REPR_C: u8 = 1u8;
+pub const RFL_REPR_PACKED: u8 = 2u8;
+pub const RFL_REPR_TRANSPARENT: u8 = 3u8;
+pub const RFL_REPR_INT: u8 = 4u8;
+
+pub const RFL_NO_FIELD: usize = 4294967295usize;
+pub const RFL_NAME_CAP: usize = 1024;
+
+// A fixed byte buffer the canonical type name is rendered into (the caller interns the result).
+pub struct RflBuf {
+    pub data: [1024]u8,
+    pub len: usize,
+}
+
+pub fn rfl_buf_new() -> RflBuf {
+    RflBuf { data: [0u8; 1024], len: 0 }
+}
+
+pub fn rfl_lit_sv(lit: str) -> StrView {
+    unsafe { *(address_of(lit) as *const StrView) }
+}
+
+pub fn rfl_sv_eq(a: view<StrView>, b: view<StrView>) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    if a.len == 0 {
+        return true;
+    }
+    if (a.ptr as usize) == 0 || (b.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len {
+        if (unsafe { *(a.ptr + i) }) != (unsafe { *(b.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn rfl_sv_is(sv: view<StrView>, lit: str) -> bool {
+    let raw = rfl_lit_sv(lit);
+    rfl_sv_eq(sv, view(raw))
+}
+
+pub fn rfl_buf_push_bytes(b: mut_view<RflBuf>, p: *const u8, n: usize) {
+    let mut i: usize = 0;
+    while i < n && (RFL_NAME_CAP > b.len) {
+        b.data[b.len] = unsafe { *(p + i) };
+        b.len = b.len + 1;
+        i = i + 1;
+    }
+}
+
+pub fn rfl_buf_push_lit(b: mut_view<RflBuf>, lit: str) {
+    let raw = rfl_lit_sv(lit);
+    rfl_buf_push_bytes(mut_view(*b), raw.ptr, raw.len);
+}
+
+pub fn rfl_buf_push_sv(b: mut_view<RflBuf>, sv: view<StrView>) {
+    rfl_buf_push_bytes(mut_view(*b), sv.ptr, sv.len);
+}
+
+pub fn rfl_buf_push_u64(b: mut_view<RflBuf>, v: u64) {
+    if v == 0u64 {
+        rfl_buf_push_lit(mut_view(*b), "0");
+        return;
+    }
+    let mut tmp: [20]u8 = [0u8; 20];
+    let mut n: usize = 0;
+    let mut x: u64 = v;
+    while x > 0u64 && n < 20 {
+        tmp[n] = ((x % 10u64) as u8) + 48u8;
+        x = x / 10u64;
+        n = n + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        if (RFL_NAME_CAP > b.len) {
+            b.data[b.len] = tmp[n];
+            b.len = b.len + 1;
+        }
+    }
+}
+
+// Segment `i` of a dotted name as a string view.
+fn rfl_segment_sv(n: *const AstDottedName, i: usize, str_in: view<StrInterner>) -> StrView {
+    let seg = unsafe { *(typeid_seg_at((*n).segments, i)) };
+    interner_get(str_in, seg)
+}
+
+unsafe fn typeid_seg_at(base: *mut StrId, idx: usize) -> *mut StrId {
+    let off = ((idx as isize) * (size_of<StrId>() as isize)) as usize;
+    ((base as usize) + off) as *mut StrId
+}
+
+// `a.b.c` of a dotted name appended to `b`.
+pub fn rfl_push_dotted(b: mut_view<RflBuf>, n: *const AstDottedName, str_in: view<StrInterner>) {
+    if (n as usize) == 0 {
+        return;
+    }
+    let cnt = unsafe { (*n).count };
+    let mut i: usize = 0;
+    while i < cnt {
+        if i > 0 {
+            rfl_buf_push_lit(mut_view(*b), ".");
+        }
+        let sv = rfl_segment_sv(n, i, str_in);
+        rfl_buf_push_sv(mut_view(*b), view(sv));
+        i = i + 1;
+    }
+}
+
+pub fn rfl_dotted_eq(a: *const AstDottedName, b: *const AstDottedName) -> bool {
+    if (a as usize) == 0 || (b as usize) == 0 {
+        return (a as usize) == (b as usize);
+    }
+    let ca = unsafe { (*a).count };
+    if ca != (unsafe { (*b).count }) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < ca {
+        let sa = unsafe { (*typeid_seg_at((*a).segments, i)).v };
+        let sb = unsafe { (*typeid_seg_at((*b).segments, i)).v };
+        if sa != sb {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The struct / enum declaration behind a nominal type (null for every other type).
+pub fn rfl_type_def(ti: view<TypeInterner>, ty: TypeId) -> *const HirItem {
+    let t = type_get(ti, ty);
+    if (t as usize) == 0 {
+        return 0 as *const HirItem;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_STRUCT || k == TY_ENUM {
+        return unsafe { (*t).def };
+    }
+    0 as *const HirItem
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Visibility (AXS-RFL-010): the rule of a field access expression. `caller` is the declaration the reflection call is
+// written in (null: unknown, treated as the defining module); `authority` is `@derive` authority on the type's own
+// declaration (always allowed).
+// ---------------------------------------------------------------------------------------------------------------------
+
+pub fn rfl_field_visible(f: *const HirFieldDecl, def: *const HirItem, caller: *const HirItem, authority: bool) -> bool {
+    if authority || (caller as usize) == 0 || (def as usize) == 0 {
+        return true;
+    }
+    let vk = unsafe { (*f).vis.kind };
+    if vk == HIR_VIS_PRIVATE || vk == HIR_VIS_PUB_MODULE {
+        let cmp = unsafe { address_of((*caller).module_path) };
+        let dmp = unsafe { address_of((*def).module_path) };
+        return rfl_dotted_eq(cmp, dmp);
+    }
+    if vk == HIR_VIS_PUB_PACKAGE {
+        let c1 = unsafe { (*caller).module_path.count };
+        let c2 = unsafe { (*def).module_path.count };
+        if c1 == 0 || c2 == 0 {
+            return c1 == c2;
+        }
+        let s1 = unsafe { (*typeid_seg_at((*caller).module_path.segments, 0)).v };
+        let s2 = unsafe { (*typeid_seg_at((*def).module_path.segments, 0)).v };
+        return s1 == s2;
+    }
+    true
+}
+
+// True when some field of the struct `def` (or of a struct-like variant of an enum) is not visible to `caller`.
+pub fn rfl_has_hidden_field(def: *const HirItem, caller: *const HirItem, authority: bool) -> bool {
+    if (def as usize) == 0 || authority || (caller as usize) == 0 {
+        return false;
+    }
+    let mut f: *mut HirFieldDecl = unsafe { (*def).struct_fields };
+    while (f as usize) != 0 {
+        if !rfl_field_visible(f as *const HirFieldDecl, def, caller, authority) {
+            return true;
+        }
+        f = unsafe { (*f).next };
+    }
+    false
+}
+
+// Index of the field named `name` among the declared fields (declaration order), `RFL_NO_FIELD` if there is none.
+pub fn rfl_find_field(def: *const HirItem, name: view<StrView>, str_in: view<StrInterner>) -> usize {
+    if (def as usize) == 0 {
+        return RFL_NO_FIELD;
+    }
+    let mut f: *mut HirFieldDecl = unsafe { (*def).struct_fields };
+    let mut i: usize = 0;
+    while (f as usize) != 0 {
+        let fname = interner_get(str_in, unsafe { (*f).name });
+        if rfl_sv_eq(view(fname), name) {
+            return i;
+        }
+        i = i + 1;
+        f = unsafe { (*f).next };
+    }
+    RFL_NO_FIELD
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Layout queries (AXS-RFL-012)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// True when `ty` still mentions a generic parameter: its layout is not determined yet.
+pub fn rfl_has_param(ti: view<TypeInterner>, ty: TypeId, depth: u32) -> bool {
+    if depth > 16u32 || ty.v == 0u32 {
+        return false;
+    }
+    let t = type_get(ti, ty);
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_PARAM {
+        return true;
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_PTR || k == TY_VIEW || k == TY_MUT_VIEW {
+        let inner = if k == TY_ARRAY || k == TY_SLICE { unsafe { (*t).elem } } else { unsafe { (*t).pointee } };
+        return rfl_has_param(ti, inner, depth + 1u32);
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let n = unsafe { (*t).field_count };
+        let mut i: usize = 0;
+        while i < n {
+            let ft = TypeId { v: unsafe { (*typeid_at((*t).fields, i)).v } };
+            if rfl_has_param(ti, ft, depth + 1u32) {
+                return true;
+            }
+            i = i + 1;
+        }
+        let na = unsafe { (*t).arg_count };
+        let mut j: usize = 0;
+        while j < na {
+            let at = TypeId { v: unsafe { (*typeid_at((*t).args, j)).v } };
+            if rfl_has_param(ti, at, depth + 1u32) {
+                return true;
+            }
+            j = j + 1;
+        }
+    }
+    false
+}
+
+// `offset_of<T>("field")`: the byte offset of the declared field `idx` of the struct / tuple `ty`. A type without a
+// deterministic field layout (not a struct / tuple, still generic, or a field that does not exist) is refused with
+// RFL_ERR_UNSPECIFIED_LAYOUT. The offset is what the layout engine places the field at on the active target.
+pub fn rfl_offset_of(ti: view<TypeInterner>, ty: TypeId, idx: usize, out_off: mut_view<u64>) -> u8 {
+    let t = type_get(ti, TypeId { v: ty.v });
+    if (t as usize) == 0 || idx == RFL_NO_FIELD {
+        return RFL_ERR_UNSPECIFIED_LAYOUT;
+    }
+    let k = unsafe { (*t).kind };
+    if k != TY_STRUCT && k != TY_TUPLE {
+        return RFL_ERR_UNSPECIFIED_LAYOUT;
+    }
+    let has_param = rfl_has_param(ti, TypeId { v: ty.v }, 0u32);
+    let fcount = unsafe { (*t).field_count };
+    if idx >= fcount || has_param {
+        return RFL_ERR_UNSPECIFIED_LAYOUT;
+    }
+    *out_off = type_field_offset(TypeId { v: ty.v }, idx, ti) as u64;
+    RFL_OK
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The text of one attribute argument: a bare name (`Debug`, `C`), a path or a string literal (`"wire"`); empty when it
+// has no textual form.
+pub fn rfl_attr_arg_sv(a: *const HirAttrArg, str_in: view<StrInterner>) -> StrView {
+    let nm = unsafe { (*a).name.v };
+    if nm != 0u32 {
+        return interner_get(str_in, StrId { v: nm });
+    }
+    let e: *mut HirExpr = unsafe { (*a).expr };
+    if (e as usize) != 0 {
+        let ek = unsafe { (*e).kind };
+        if ek == HIR_EXPR_PATH {
+            let pn = unsafe { (*e).path.name.v };
+            if pn != 0u32 {
+                return interner_get(str_in, StrId { v: pn });
+            }
+        }
+        if ek == HIR_EXPR_LITERAL && (unsafe { (*e).literal.kind }) == 3u8 {
+            return StrView { ptr: unsafe { (*e).literal.str_ptr as *const u8 }, len: unsafe { (*e).literal.str_len } };
+        }
+    }
+    StrView { ptr: 0 as *const u8, len: 0 }
+}
+
+pub fn rfl_attr_name_sv(at: *const HirAttr, str_in: view<StrInterner>) -> StrView {
+    let nm = unsafe { (*at).name.v };
+    if nm == 0u32 {
+        return StrView { ptr: 0 as *const u8, len: 0 };
+    }
+    interner_get(str_in, StrId { v: nm })
+}
+
+pub fn rfl_find_attr(attrs: *mut HirAttr, name: str, str_in: view<StrInterner>) -> *const HirAttr {
+    let want = rfl_lit_sv(name);
+    let mut at: *mut HirAttr = attrs;
+    while (at as usize) != 0 {
+        let sv = rfl_attr_name_sv(at as *const HirAttr, str_in);
+        if rfl_sv_eq(view(sv), view(want)) {
+            return at as *const HirAttr;
+        }
+        at = unsafe { (*at).next };
+    }
+    0 as *const HirAttr
+}
+
+pub fn rfl_attr_count(attrs: *mut HirAttr) -> usize {
+    let mut n: usize = 0;
+    let mut at: *mut HirAttr = attrs;
+    while (at as usize) != 0 {
+        n = n + 1;
+        at = unsafe { (*at).next };
+    }
+    n
+}
+
+pub fn rfl_attr_arg_count(at: *const HirAttr) -> usize {
+    let mut n: usize = 0;
+    let mut a: *mut HirAttrArg = unsafe { (*at).args };
+    while (a as usize) != 0 {
+        n = n + 1;
+        a = unsafe { (*a).next };
+    }
+    n
+}
+
+// True when `@derive(..., <name>, ...)` is written on the declaration `def`.
+pub fn rfl_derives(def: *const HirItem, name: view<StrView>, str_in: view<StrInterner>) -> bool {
+    if (def as usize) == 0 {
+        return false;
+    }
+    let mut at: *mut HirAttr = unsafe { (*def).attrs };
+    while (at as usize) != 0 {
+        let sv = rfl_attr_name_sv(at as *const HirAttr, str_in);
+        if rfl_sv_is(view(sv), "derive") {
+            let mut a: *mut HirAttrArg = unsafe { (*at).args };
+            while (a as usize) != 0 {
+                let asv = rfl_attr_arg_sv(a as *const HirAttrArg, str_in);
+                if rfl_sv_eq(view(asv), name) {
+                    return true;
+                }
+                a = unsafe { (*a).next };
+            }
+        }
+        at = unsafe { (*at).next };
+    }
+    false
+}
+
+// The `@repr(...)` class of a declaration and, for `@repr(u8)` ... `@repr(i64)`, the spelling of the integer type.
+pub fn rfl_repr_of(def: *const HirItem, str_in: view<StrInterner>, out_int: mut_view<StrView>) -> u8 {
+    *out_int = StrView { ptr: 0 as *const u8, len: 0 };
+    if (def as usize) == 0 {
+        return RFL_REPR_DEFAULT;
+    }
+    let at = rfl_find_attr(unsafe { (*def).attrs }, "repr", str_in);
+    if (at as usize) == 0 {
+        return RFL_REPR_DEFAULT;
+    }
+    let mut a: *mut HirAttrArg = unsafe { (*at).args };
+    while (a as usize) != 0 {
+        let asv = rfl_attr_arg_sv(a as *const HirAttrArg, str_in);
+        if rfl_sv_is(view(asv), "C") {
+            return RFL_REPR_C;
+        }
+        if rfl_sv_is(view(asv), "packed") {
+            return RFL_REPR_PACKED;
+        }
+        if rfl_sv_is(view(asv), "transparent") {
+            return RFL_REPR_TRANSPARENT;
+        }
+        if asv.len > 0 {
+            *out_int = asv;
+            return RFL_REPR_INT;
+        }
+        a = unsafe { (*a).next };
+    }
+    RFL_REPR_DEFAULT
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The `PrimitiveKind` spelling of a primitive type kind (`I32`, `Bool`, ...), empty for a non-primitive kind.
+pub fn rfl_prim_variant(k: u8) -> str {
+    if k == TY_I8 { return "I8"; }
+    if k == TY_I16 { return "I16"; }
+    if k == TY_I32 { return "I32"; }
+    if k == TY_I64 { return "I64"; }
+    if k == TY_I128 { return "I128"; }
+    if k == TY_ISIZE { return "Isize"; }
+    if k == TY_U8 { return "U8"; }
+    if k == TY_U16 { return "U16"; }
+    if k == TY_U32 { return "U32"; }
+    if k == TY_U64 { return "U64"; }
+    if k == TY_U128 { return "U128"; }
+    if k == TY_USIZE { return "Usize"; }
+    if k == TY_F16 { return "F16"; }
+    if k == TY_F32 { return "F32"; }
+    if k == TY_F64 { return "F64"; }
+    if k == TY_BOOL { return "Bool"; }
+    if k == TY_CHAR { return "Char"; }
+    if k == TY_STR { return "Str"; }
+    if k == TY_UNIT { return "Unit"; }
+    if k == TY_NEVER { return "Never"; }
+    ""
+}
+
+pub fn rfl_is_primitive_kind(k: u8) -> bool {
+    let nm = rfl_prim_variant(k);
+    let sv = rfl_lit_sv(nm);
+    sv.len > 0
+}
+
+// Appends the canonical name of `ty`: nominal types are qualified with their module (`demo.User`), constructors keep
+// the source spelling (`Vec<i32>`, `[4]u8`, `view<[]u8>`, `(i32, bool)`).
+pub fn rfl_fmt_type(b: mut_view<RflBuf>, ty: TypeId, ti: view<TypeInterner>, str_in: view<StrInterner>, depth: u32) {
+    if ty.v == 0u32 || depth > 12u32 {
+        rfl_buf_push_lit(mut_view(*b), "_");
+        return;
+    }
+    let t = type_get(ti, ty);
+    if (t as usize) == 0 {
+        rfl_buf_push_lit(mut_view(*b), "_");
+        return;
+    }
+    let k = unsafe { (*t).kind };
+    if rfl_is_primitive_kind(k) {
+        if k == TY_I8 { rfl_buf_push_lit(mut_view(*b), "i8"); }
+        else if k == TY_I16 { rfl_buf_push_lit(mut_view(*b), "i16"); }
+        else if k == TY_I32 { rfl_buf_push_lit(mut_view(*b), "i32"); }
+        else if k == TY_I64 { rfl_buf_push_lit(mut_view(*b), "i64"); }
+        else if k == TY_I128 { rfl_buf_push_lit(mut_view(*b), "i128"); }
+        else if k == TY_ISIZE { rfl_buf_push_lit(mut_view(*b), "isize"); }
+        else if k == TY_U8 { rfl_buf_push_lit(mut_view(*b), "u8"); }
+        else if k == TY_U16 { rfl_buf_push_lit(mut_view(*b), "u16"); }
+        else if k == TY_U32 { rfl_buf_push_lit(mut_view(*b), "u32"); }
+        else if k == TY_U64 { rfl_buf_push_lit(mut_view(*b), "u64"); }
+        else if k == TY_U128 { rfl_buf_push_lit(mut_view(*b), "u128"); }
+        else if k == TY_USIZE { rfl_buf_push_lit(mut_view(*b), "usize"); }
+        else if k == TY_F16 { rfl_buf_push_lit(mut_view(*b), "f16"); }
+        else if k == TY_F32 { rfl_buf_push_lit(mut_view(*b), "f32"); }
+        else if k == TY_F64 { rfl_buf_push_lit(mut_view(*b), "f64"); }
+        else if k == TY_BOOL { rfl_buf_push_lit(mut_view(*b), "bool"); }
+        else if k == TY_CHAR { rfl_buf_push_lit(mut_view(*b), "char"); }
+        else if k == TY_STR { rfl_buf_push_lit(mut_view(*b), "str"); }
+        else if k == TY_UNIT { rfl_buf_push_lit(mut_view(*b), "()"); }
+        else { rfl_buf_push_lit(mut_view(*b), "!"); }
+        return;
+    }
+    if k == TY_STRUCT || k == TY_ENUM {
+        let def = unsafe { (*t).def };
+        if (def as usize) != 0 {
+            let mp = unsafe { address_of((*def).module_path) };
+            if (unsafe { (*def).module_path.count }) > 0 {
+                rfl_push_dotted(mut_view(*b), mp, str_in);
+                rfl_buf_push_lit(mut_view(*b), ".");
+            }
+            let nsv = interner_get(str_in, unsafe { (*def).name });
+            rfl_buf_push_sv(mut_view(*b), view(nsv));
+        } else {
+            rfl_buf_push_lit(mut_view(*b), "<type>");
+        }
+        let na = unsafe { (*t).arg_count };
+        if na > 0 {
+            rfl_buf_push_lit(mut_view(*b), "<");
+            let mut i: usize = 0;
+            while i < na {
+                if i > 0 {
+                    rfl_buf_push_lit(mut_view(*b), ", ");
+                }
+                rfl_fmt_type(mut_view(*b), TypeId { v: unsafe { (*typeid_at((*t).args, i)).v } }, ti, str_in, depth + 1u32);
+                i = i + 1;
+            }
+            rfl_buf_push_lit(mut_view(*b), ">");
+        }
+        return;
+    }
+    if k == TY_VIEW || k == TY_MUT_VIEW {
+        if k == TY_VIEW {
+            rfl_buf_push_lit(mut_view(*b), "view<");
+        } else {
+            rfl_buf_push_lit(mut_view(*b), "mut_view<");
+        }
+        rfl_fmt_type(mut_view(*b), unsafe { (*t).pointee }, ti, str_in, depth + 1u32);
+        rfl_buf_push_lit(mut_view(*b), ">");
+        return;
+    }
+    if k == TY_PTR {
+        if unsafe { (*t).is_mut } {
+            rfl_buf_push_lit(mut_view(*b), "*mut ");
+        } else {
+            rfl_buf_push_lit(mut_view(*b), "*const ");
+        }
+        rfl_fmt_type(mut_view(*b), unsafe { (*t).pointee }, ti, str_in, depth + 1u32);
+        return;
+    }
+    if k == TY_ARRAY {
+        rfl_buf_push_lit(mut_view(*b), "[");
+        rfl_buf_push_u64(mut_view(*b), unsafe { (*t).array_len });
+        rfl_buf_push_lit(mut_view(*b), "]");
+        rfl_fmt_type(mut_view(*b), unsafe { (*t).elem }, ti, str_in, depth + 1u32);
+        return;
+    }
+    if k == TY_SLICE {
+        rfl_buf_push_lit(mut_view(*b), "[]");
+        rfl_fmt_type(mut_view(*b), unsafe { (*t).elem }, ti, str_in, depth + 1u32);
+        return;
+    }
+    if k == TY_TUPLE {
+        rfl_buf_push_lit(mut_view(*b), "(");
+        let n = unsafe { (*t).field_count };
+        let mut i: usize = 0;
+        while i < n {
+            if i > 0 {
+                rfl_buf_push_lit(mut_view(*b), ", ");
+            }
+            rfl_fmt_type(mut_view(*b), TypeId { v: unsafe { (*typeid_at((*t).fields, i)).v } }, ti, str_in, depth + 1u32);
+            i = i + 1;
+        }
+        rfl_buf_push_lit(mut_view(*b), ")");
+        return;
+    }
+    if k == TY_FN {
+        rfl_buf_push_lit(mut_view(*b), "fn(");
+        let n = unsafe { (*t).param_count };
+        let mut i: usize = 0;
+        while i < n {
+            if i > 0 {
+                rfl_buf_push_lit(mut_view(*b), ", ");
+            }
+            rfl_fmt_type(mut_view(*b), TypeId { v: unsafe { (*typeid_at((*t).param_types, i)).v } }, ti, str_in, depth + 1u32);
+            i = i + 1;
+        }
+        rfl_buf_push_lit(mut_view(*b), ") -> ");
+        rfl_fmt_type(mut_view(*b), unsafe { (*t).ret_type }, ti, str_in, depth + 1u32);
+        return;
+    }
+    if k == TY_PARAM {
+        let nsv = interner_get(str_in, unsafe { (*t).name });
+        rfl_buf_push_sv(mut_view(*b), view(nsv));
+        return;
+    }
+    rfl_buf_push_lit(mut_view(*b), "<type>");
+}
+
+// The first field type of a variant payload list (used when a descriptor's payload is a single value).
+pub fn rfl_variant_decl_at(def: *const HirItem, idx: usize) -> *mut HirVariantDecl {
+    if (def as usize) == 0 {
+        return 0 as *mut HirVariantDecl;
+    }
+    let mut v: *mut HirVariantDecl = unsafe { (*def).variants };
+    let mut i: usize = 0;
+    while (v as usize) != 0 {
+        if i == idx {
+            return v;
+        }
+        i = i + 1;
+        v = unsafe { (*v).next };
+    }
+    0 as *mut HirVariantDecl
+}
+
+pub fn rfl_field_decl_at(first: *mut HirFieldDecl, idx: usize) -> *mut HirFieldDecl {
+    let mut f: *mut HirFieldDecl = first;
+    let mut i: usize = 0;
+    while (f as usize) != 0 {
+        if i == idx {
+            return f;
+        }
+        i = i + 1;
+        f = unsafe { (*f).next };
+    }
+    0 as *mut HirFieldDecl
+}
+
+pub fn rfl_field_decl_count(first: *mut HirFieldDecl) -> usize {
+    let mut f: *mut HirFieldDecl = first;
+    let mut n: usize = 0;
+    while (f as usize) != 0 {
+        n = n + 1;
+        f = unsafe { (*f).next };
+    }
+    n
+}
+
+pub fn rfl_variant_decl_count(def: *const HirItem) -> usize {
+    if (def as usize) == 0 {
+        return 0;
+    }
+    let mut v: *mut HirVariantDecl = unsafe { (*def).variants };
+    let mut n: usize = 0;
+    while (v as usize) != 0 {
+        n = n + 1;
+        v = unsafe { (*v).next };
+    }
+    n
+}

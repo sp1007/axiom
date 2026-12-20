@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T782, T783]
 priority: 52
-status: todo
-attempts: 0
-paths: [compiler/driver/pipeline.ax, compiler/driver/ctm_cache.ax]
+status: doing
+attempts: 1
+paths: [compiler/driver/pipeline.ax, compiler/driver/ctm_cache.ax, compiler/opt/mod.ax, tests/perf/memory/caps.json, tests/perf/memory/baseline.json, tests/perf/memory/mir_release]
 locks: [compiler/driver/stages, compiler/mir, compiler/opt, tests/perf/memory]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-20-selfhost.md, spec/SPEC-73-inlining-specialization-devirt.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-20 14:05:16
+agent: T784-impl
 ---
 # T784 — E18.8 — Release MIR bodies after codegen (callee-first, remaining-caller count), cap the comptime cache; milestone M1 (self-build <= 2 GB)
 
@@ -47,3 +49,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-20 14:05:16 started (attempt 1) T784-impl

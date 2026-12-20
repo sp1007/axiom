@@ -31,6 +31,7 @@ UNIT_MODULES = [
     ("compiler.hir.hir", "compiler"),
     ("compiler.types.types", "compiler"),
     ("compiler.types.layout", "compiler"),
+    ("compiler.types.check.reflect", "compiler"),
     ("compiler.traits.solver", "compiler"),
     ("compiler.traits.mono", "compiler"),
     ("compiler.mir.mir", "compiler"),
