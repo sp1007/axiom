@@ -10,9 +10,11 @@ depends: [T562]
 priority: 183
 status: todo
 attempts: 0
-paths: [compiler/mir/gen_lower.ax, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators]
+paths: [compiler/mir/gen_lower.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/mir/mod.ax, compiler/mir/drop.ax, compiler/own_mir_verify/session.ax, compiler/own/init.ax, compiler/own/cap.ax, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators]
 spec: [spec/SPEC-62-generators.md, tasks/0512, tasks/0539]
 covers: [REQ-CORE-3008, REQ-CORE-3009, REQ-CORE-3010, REQ-CORE-3011, REQ-CORE-3012, REQ-CORE-3013, REQ-CORE-3014, REQ-CORE-3015, REQ-CORE-3016, REQ-CORE-3017, REQ-CORE-3018]
+started: 2026-12-20 11:16:53
+unblocks: 1
 ---
 # T563 — E14.3 — Generator MIR state-machine lowering, per-state Drop cleanup & oracle (--interp) execution
 
@@ -20,6 +22,7 @@ covers: [REQ-CORE-3008, REQ-CORE-3009, REQ-CORE-3010, REQ-CORE-3011, REQ-CORE-30
 Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminator.Yield`) into zero-heap stack-allocatable state-machine structs implementing `Iterator<Item = T>` with per-state `Drop` glue, MIR verification (`compiler/verify`), and oracle (`--interp`) execution.
 
 ## Scope
+- Wire `MIR_TERM_YIELD` (`compiler/mir/mir.ax`), `HIR_EXPR_YIELD` / `is_gen` MIR building (`compiler/mir/builder.ax`), `compiler.mir.gen_lower` module export (`compiler/mir/mod.ax`), `session.ax` generator lowering hook (`compiler/own_mir_verify/session.ax`), and `MIR_TERM_YIELD` handling / T562 unlowered-`gen` bypass cleanup (`compiler/own/init.ax`, and `compiler/own/cap.ax` / `compiler/mir/drop.ax` as needed).
 - Lower each generator body in `compiler/mir/gen_lower.ax` into a state-machine ADT (`state_tag: u32`, parameters, and only locals live across `YieldPointId`s) and generate its `next(self: mut_view<Self>) -> Option<T>` MIR body using a `SwitchInt` dispatch table (`0` = unstarted, `1..K` = suspended at yield `k`, `u32.MAX` = completed/poisoned; `AGEN-21..44`, `AMIR-38..48`).
 - Generate per-state `Drop` glue so dropping an in-progress generator at state `k` drops only the owned locals live in state `k` in reverse declaration order, and dropping an unstarted or completed generator drops only remaining live captures without double-drop (`AGEN-45..49`).
 - Extend `compiler/verify` and `compiler/interp` to validate generator state transitions and execute generator state machines in `--interp` and native codegen.
@@ -41,3 +44,6 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 
 ## Log
 - 2026-11-03 02:22:30 created by T214 (P14 phase planning)
+- 2026-12-20 11:16:53 started (attempt 1) T563-impl
+- 2026-12-20 11:18:30 block: missing required paths: compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/mir/mod.ax, compiler/own_mir_verify/session.ax, compiler/own/init.ax
+- 2026-12-20 11:19:58 unblocked (cycle 1) 
