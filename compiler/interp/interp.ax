@@ -32,7 +32,12 @@ use compiler.syntax.ast.ITEM_IMPL
 use compiler.syntax.ast.ITEM_TRAIT
 use compiler.resolve.symtab.ResolveMap
 use compiler.resolve.symtab.nodemap_get
+use compiler.hir.hir.HIR_EXPR_ARRAY
+use compiler.hir.hir.HIR_EXPR_CAST
 use compiler.hir.hir.HIR_EXPR_LITERAL
+use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_EXPR_TUPLE
+use compiler.hir.hir.HIR_ITEM_CONST
 use compiler.hir.hir.HIR_ITEM_EXTERN_BLOCK
 use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HIR_ITEM_IMPL
@@ -351,6 +356,8 @@ use compiler.interp.value.INTERP_MSG_PANIC_UNRESOLVED_CALL
 use compiler.interp.value.INTERP_MSG_PANIC_UNSUPPORTED_TERM
 use compiler.interp.value.INTERP_FNCODE_BASE
 use compiler.interp.value.INTERP_FNCODE_STRIDE
+use compiler.interp.value.INTERP_UART0_BASE
+use compiler.interp.value.INTERP_UART0_OFF_DATA
 use compiler.interp.value.INTERP_MSG_UB_INVALID_FIXED_ADDR
 use compiler.interp.value.INTERP_MSG_UB_INVALID_PROVENANCE
 use compiler.interp.value.INTERP_MSG_UB_MISALIGNED
@@ -368,7 +375,9 @@ use compiler.interp.value.interp_alloc_at
 use compiler.interp.value.interp_check_step_limit
 use compiler.interp.value.interp_check_write_perm
 use compiler.interp.value.interp_find_fixed
+use compiler.interp.value.interp_mmio_on_write
 use compiler.interp.value.interp_register_fixed
+use compiler.interp.value.interp_register_fixed_ex
 use compiler.interp.value.interp_arg_store
 use compiler.interp.value.interp_copy_bytes
 use compiler.interp.value.interp_ctx_alloc_zeroed
@@ -1934,7 +1943,7 @@ fn interp_current_is_placement(ctx: mut_view<InterpCtx>) -> bool {
 // past its end (a partial overlap). Shared by the int-to-pointer cast check and the item-scope placement bind (T501b).
 fn interp_addr_is_known(ctx: mut_view<InterpCtx>, addr: u64, pt_size: u64, partial_fixed: mut_view<bool>) -> bool {
     let mut known = false;
-    if addr != 0u64 {
+    if addr != 0u64 || ctx.fixed_zero_mapped {
         let mut i: usize = 0;
         while i < ctx.alloc_count {
             let a = unsafe { interp_alloc_at(ctx.allocs, i) };
@@ -2005,6 +2014,127 @@ fn interp_bind_item_placement(ctx: mut_view<InterpCtx>, it: *mut HirItem, src: *
     }
 }
 
+// T527 (SPEC-55 AXS-ADR-024): writes the constant initializer expression of an `@at(A)` / `@addr(A)` static placement
+// into the simulated fixed-address backing store before `main` runs (supports scalars, const/fn item paths, arrays,
+// array repeats, tuples, and casts — e.g., `@at(0x0) unsafe static VECTORS: [2]fn() -> u32 = [timer_isr, timer_isr]`).
+fn interp_write_placed_init(ctx: view<InterpCtx>, expr: *mut HirExpr, dst: *mut u8, ty_v: u32) {
+    if (expr as usize) == 0 || (dst as usize) == 0 || ty_v == 0u32 || (ctx.thir as usize) == 0 {
+        return;
+    }
+    let ek = unsafe { (*expr).kind };
+    let sz = unsafe { type_size(TypeId { v: ty_v }, view((*ctx.thir).interner)) };
+    if sz == 0u32 {
+        return;
+    }
+    if ek == HIR_EXPR_LITERAL {
+        let tk = unsafe { (*expr).literal.kind };
+        if tk == 1u8 {
+            // TOK_INT
+            write_scalar_to_ptr(dst, sz, unsafe { (*expr).literal.int_val });
+        } else if tk == 40u8 {
+            // TOK_KW_TRUE
+            write_scalar_to_ptr(dst, sz, 1u64);
+        } else if tk == 21u8 {
+            // TOK_KW_FALSE
+            write_scalar_to_ptr(dst, sz, 0u64);
+        }
+        return;
+    }
+    if ek == HIR_EXPR_CAST {
+        let inner = unsafe { (*expr).inner };
+        interp_write_placed_init(ctx, inner, dst, ty_v);
+        return;
+    }
+    if ek == HIR_EXPR_PATH {
+        let sym_v = unsafe { (*expr).path.symbol.v };
+        if sym_v == 0u32 {
+            return;
+        }
+        let fitem = find_func_by_symbol(ctx, sym_v as u64);
+        if (fitem as usize) != 0 {
+            let faddr = interp_fn_code_addr(ctx, sym_v as u64);
+            write_scalar_to_ptr(dst, sz, faddr);
+            return;
+        }
+        let cv = unsafe { sym_constmap_get(view((*ctx.thir).symbol_consts), SymbolId { v: sym_v }) };
+        if (cv as usize) != 0 && (unsafe { (*cv).kind }) == CONST_INT {
+            write_scalar_to_ptr(dst, sz, unsafe { (*cv).int_val });
+        }
+        return;
+    }
+    if ek == HIR_EXPR_ARRAY {
+        let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: ty_v }) };
+        if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_ARRAY {
+            return;
+        }
+        let elem_ty_v = unsafe { (*t).elem.v };
+        let elem_sz = unsafe { type_size(TypeId { v: elem_ty_v }, view((*ctx.thir).interner)) };
+        let mut el: *mut HirExpr = unsafe { (*expr).elems };
+        let cnt_expr: *mut HirExpr = unsafe { (*expr).count_expr };
+        if (cnt_expr as usize) != 0 && (el as usize) != 0 {
+            let arr_len = unsafe { (*t).array_len } as usize;
+            let mut i: usize = 0;
+            while i < arr_len {
+                let off = interp_mul_usize(i, elem_sz as usize);
+                interp_write_placed_init(ctx, el, unsafe { dst + off }, elem_ty_v);
+                i = i + 1;
+            }
+            return;
+        }
+        let mut i: usize = 0;
+        let max_len = unsafe { (*t).array_len } as usize;
+        while (el as usize) != 0 && i < max_len {
+            let off = interp_mul_usize(i, elem_sz as usize);
+            interp_write_placed_init(ctx, el, unsafe { dst + off }, elem_ty_v);
+            i = i + 1;
+            el = unsafe { (*el).next };
+        }
+        return;
+    }
+    if ek == HIR_EXPR_TUPLE {
+        let mut el: *mut HirExpr = unsafe { (*expr).elems };
+        let mut f_idx: usize = 0;
+        let t = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: ty_v }) };
+        while (el as usize) != 0 && (t as usize) != 0 {
+            let off = unsafe { type_field_offset(TypeId { v: ty_v }, f_idx, view((*ctx.thir).interner)) } as usize;
+            let fty_v = unsafe { (*typeid_at((*t).fields, f_idx)).v };
+            interp_write_placed_init(ctx, el, unsafe { dst + off }, fty_v);
+            f_idx = f_idx + 1;
+            el = unsafe { (*el).next };
+        }
+    }
+}
+
+// T527 (SPEC-55 AXS-ADR-024): maps and initializes a constant `@at(A)` / `@addr(A)` static item before `main` runs.
+// Address `0x0` is allowed exclusively for initialized placements (e.g., freestanding interrupt vector tables).
+fn interp_bind_const_item_placement(ctx: mut_view<InterpCtx>, it: *mut HirItem, src: *mut HirItem) {
+    let mut addr: u64 = 0u64;
+    if !interp_placement_const(view(*ctx), src, mut_view(addr)) {
+        return;
+    }
+    let init_expr: *mut HirExpr = unsafe { (*it).expr };
+    let is_placement = (init_expr as usize) != 0;
+    if addr == 0u64 && !is_placement {
+        return;
+    }
+    let mut pt_size: u64 = 1u64;
+    let mut ty_v: u32 = 0u32;
+    let ty_ptr = unsafe { thir_get_item_type(view(*ctx.thir), it as *const HirItem) };
+    if (ty_ptr as usize) != 0 {
+        ty_v = unsafe { (*ty_ptr).v };
+        if ty_v != 0u32 {
+            pt_size = unsafe { type_size(TypeId { v: ty_v }, view((*ctx.thir).interner)) } as u64;
+        }
+    }
+    let alloc = interp_register_fixed_ex(mut_view(*ctx), addr, pt_size, is_placement);
+    if (alloc as usize) != 0 && is_placement && ty_v != 0u32 {
+        let base = unsafe { (*alloc).base_addr };
+        let off = (addr - base) as usize;
+        let hp = unsafe { (*alloc).host_ptr + off };
+        interp_write_placed_init(view(*ctx), init_expr, hp, ty_v);
+    }
+}
+
 // T501b: binds every module-level dynamic `@addr` static in item order (the module initialiser of AXS-UNS-024 rule 2).
 fn interp_bind_item_placements(ctx: mut_view<InterpCtx>) {
     if (ctx.hir as usize) == 0 || (ctx.thir as usize) == 0 {
@@ -2014,8 +2144,12 @@ fn interp_bind_item_placements(ctx: mut_view<InterpCtx>) {
     while (it as usize) != 0 && !ctx.failed {
         if (unsafe { (*it).kind }) == HIR_ITEM_STATIC {
             let src: *mut HirItem = unsafe { (*it).addr_src };
-            if (src as usize) != 0 && (unsafe { (*src).kind }) == HIR_ITEM_FN {
-                interp_bind_item_placement(mut_view(*ctx), it, src);
+            if (src as usize) != 0 {
+                if (unsafe { (*src).kind }) == HIR_ITEM_FN {
+                    interp_bind_item_placement(mut_view(*ctx), it, src);
+                } else if (unsafe { (*src).kind }) == HIR_ITEM_CONST {
+                    interp_bind_const_item_placement(mut_view(*ctx), it, src);
+                }
             }
         }
         it = unsafe { (*it).next };
@@ -2069,6 +2203,13 @@ fn interp_check_int_to_ptr(ctx: mut_view<InterpCtx>, stmt: *mut MirStmt, dest_ty
     if slot_bind && (addr == 0u64 || !aligned) {
         interp_report_ub(mut_view(*ctx), INTERP_MSG_UB_INVALID_FIXED_ADDR);
         return;
+    }
+    if addr == 0u64 && is_const_op {
+        let zplaced = interp_find_placed_item(view(*ctx), HIR_ITEM_STATIC, 0u64);
+        if (zplaced as usize) != 0 && (unsafe { (*zplaced).expr } as usize) != 0 {
+            let _ = interp_register_fixed_ex(mut_view(*ctx), 0u64, pt_size, true);
+            return;
+        }
     }
     if addr == 0u64 || (known && !partial_fixed) {
         return;
@@ -3755,7 +3896,25 @@ fn exec_assign_ref(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut 
     if tk == TY_PTR {
         let mut synth = interp_find_synth_addr(view(*ctx), src);
         if synth == 0u64 && (src as usize) != 0 {
-            synth = (src as usize) as u64;
+            let mut in_fixed_zero = false;
+            if ctx.fixed_zero_mapped {
+                let mut fi: usize = 0;
+                let s_addr = src as usize;
+                while fi < ctx.fixed_count {
+                    let fa = unsafe { interp_alloc_at(ctx.fixed, fi) };
+                    let fbase = unsafe { (*fa).base_addr };
+                    let fhost = unsafe { (*fa).host_ptr as usize };
+                    let fsz = unsafe { (*fa).size as usize };
+                    if (unsafe { (*fa).is_live }) && fbase == 0u64 && fhost != 0 && s_addr == fhost && fsz > 0 {
+                        in_fixed_zero = true;
+                        break;
+                    }
+                    fi = fi + 1;
+                }
+            }
+            if !in_fixed_zero {
+                synth = (src as usize) as u64;
+            }
         }
         unsafe {
             *(dest as *mut u64) = synth;
@@ -4790,7 +4949,8 @@ fn exec_atomic_stmt(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut
         let al = if is_nt { sz } else if is_unal { 1u32 } else if ty_v != 0u32 && (ctx.thir as usize) != 0 { unsafe { type_align(TypeId { v: ty_v }, view((*ctx.thir).interner)) } } else { sz };
         let addr = eval_operand_u64_raw(mut_view(*ctx), frame, unsafe { view((*stmt).rvalue.use_op) });
         if ctx.failed { return false; }
-        let hp = if is_nt || addr == 0u64 || (addr >= INTERP_SYNTH_BASE_RUNTIME && addr < ctx.next_synth_addr) {
+        let in_fixed = (interp_find_fixed(view(*ctx), addr, false) as usize) != 0;
+        let hp = if is_nt || addr == 0u64 || in_fixed || (addr >= INTERP_SYNTH_BASE_RUNTIME && addr < ctx.next_synth_addr) {
             interp_validate_raw_ptr(mut_view(*ctx), addr, sz as u64, al)
         } else {
             let p = interp_resolve_synth_ptr(mut_view(*ctx), addr);
@@ -4818,10 +4978,18 @@ fn exec_atomic_stmt(ctx: mut_view<InterpCtx>, frame: view<CallFrame>, stmt: *mut
                         unsafe { *(hp + ci) = *(sp + ci); }
                         ci = ci + 1;
                     }
+                    if in_fixed && addr == INTERP_UART0_BASE + INTERP_UART0_OFF_DATA {
+                        interp_mmio_on_write(mut_view(*ctx), addr, unsafe { *hp });
+                    }
                 }
             } else {
                 let v = eval_operand_u64(mut_view(*ctx), frame, unsafe { view((*stmt).rvalue.lhs) });
-                if !ctx.failed { write_scalar_to_ptr(hp, sz, v); }
+                if !ctx.failed {
+                    write_scalar_to_ptr(hp, sz, v);
+                    if in_fixed && addr == INTERP_UART0_BASE + INTERP_UART0_OFF_DATA {
+                        interp_mmio_on_write(mut_view(*ctx), addr, (v & 0xFFu64) as u8);
+                    }
+                }
             }
         }
         return false;
@@ -7260,7 +7428,13 @@ fn exec_task_terminator(
             *out_next_bb = next_bb;
         } else {
             let func_val = eval_operand_u64(mut_view(*ctx), frame, unsafe { view((*term).func) });
-            let callee_found = find_func_by_symbol(view(*ctx), func_val);
+            let mut callee_found = find_func_by_symbol(view(*ctx), func_val);
+            if (callee_found as usize) == 0 {
+                let fsym = interp_fn_from_code_addr(view(*ctx), func_val);
+                if fsym != 0u64 {
+                    callee_found = find_func_by_symbol(view(*ctx), fsym);
+                }
+            }
             if (callee_found as usize) == 0 {
                 interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
                 *out_done = true;
@@ -7926,7 +8100,13 @@ pub fn exec_mir_body(
                 current_bb = next_bb;
             } else {
                 let func_val = eval_operand_u64(mut_view(*ctx), view(frame), unsafe { view((*term).func) });
-                let callee_found = find_func_by_symbol(view(*ctx), func_val);
+                let mut callee_found = find_func_by_symbol(view(*ctx), func_val);
+                if (callee_found as usize) == 0 {
+                    let fsym = interp_fn_from_code_addr(view(*ctx), func_val);
+                    if fsym != 0u64 {
+                        callee_found = find_func_by_symbol(view(*ctx), fsym);
+                    }
+                }
                 if (callee_found as usize) == 0 {
                     interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
                     break;
@@ -10041,7 +10221,13 @@ fn sched_step_thread(ctx: mut_view<InterpCtx>, sched: *mut InterpThreadSched, t_
             sched_handle_panic_leave_frame(mut_view(*ctx), sched, t_idx, saved_panicked, saved_panic_ptr, saved_panic_len, saved_exit_code);
             return;
         }
-        let callee_raw = find_func_by_symbol(view(*ctx), func_val);
+        let mut callee_raw = find_func_by_symbol(view(*ctx), func_val);
+        if (callee_raw as usize) == 0 {
+            let fsym = interp_fn_from_code_addr(view(*ctx), func_val);
+            if fsym != 0u64 {
+                callee_raw = find_func_by_symbol(view(*ctx), fsym);
+            }
+        }
         let callee = resolve_callee_impl_fn(view(*ctx), callee_raw);
         if (callee as usize) == 0 {
             interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);

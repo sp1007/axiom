@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T784, T779]
 priority: 60
-status: todo
-attempts: 0
-paths: [compiler/driver/pipeline.ax]
+status: doing
+attempts: 1
+paths: [compiler/driver/pipeline.ax, compiler/hir/hir.ax, compiler/hir/lower.ax, compiler/mir/builder.ax, compiler/mir/mir.ax, compiler/types/types.ax, tests/perf/memory/baseline.json, tests/perf/memory/compact_ir]
 locks: [compiler/driver/stages, compiler/syntax, compiler/hir, compiler/types, compiler/mir, compiler/kernel, tests/perf/memory]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-20 21:23:16
+agent: T787-impl
 ---
 # T787 — E18.8 — Compact IR and interning: 32-bit ids, shared strings/types, trimmed buffers (AXS-MEM-011)
 
@@ -45,3 +47,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-20 21:23:16 started (attempt 1) T787-impl
