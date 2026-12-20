@@ -11,6 +11,8 @@
 // never timestamp driven). A hit returns the bytes stored by the fresh evaluation, so the lifted value is identical.
 module compiler.driver.ctm_cache
 
+use std.core.host.heap_alloc
+use std.core.host.heap_free
 use compiler.kernel.arena.Arena
 use compiler.kernel.arena.arena_alloc_raw
 use compiler.kernel.hash.AxHasher
@@ -66,6 +68,8 @@ use compiler.mir.mir.mir_u64_at
 @intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
 
 pub const CTM_CACHE_MAGIC: u64 = 0x31204D5458434158u64;
+// ADR-0064 D3 / SPEC-76 AXS-MEM-012 (T784): default comptime cache byte cap (64 MiB).
+pub const CTM_CACHE_DEFAULT_MAX_BYTES: usize = 67108864;
 
 @derive(Copy)
 pub struct CtmDigest {
@@ -516,62 +520,167 @@ pub struct CtmEntry {
     pub key: CtmDigest,
     pub data: *mut u8,
     pub len: usize,
+    pub alloc_len: usize,
     pub checksum: u64,
+    pub last_access: u64,
 }
 
 pub struct CtmCache {
     pub entries: *mut CtmEntry,
     pub count: usize,
     pub cap: usize,
+    pub max_bytes: usize,
+    pub bytes_used: usize,
+    pub access_clock: u64,
+    pub evictions: u32,
     pub hits: u32,
     pub misses: u32,
     pub stores: u32,
     pub corrupt: u32,
 }
 
-pub fn ctm_cache_new(arena: mut_view<Arena>, cap: usize) -> CtmCache {
+pub fn ctm_cache_new_with_cap_bytes(arena: mut_view<Arena>, cap: usize, max_bytes: usize) -> CtmCache {
     let p = arena_alloc_raw(mut_view(*arena), ctm_mul(if cap == 0 { 1 } else { cap }, size_of<CtmEntry>()), align_of<CtmEntry>()) as *mut CtmEntry;
-    CtmCache { entries: p, count: 0, cap: cap, hits: 0u32, misses: 0u32, stores: 0u32, corrupt: 0u32 }
+    CtmCache {
+        entries: p,
+        count: 0,
+        cap: cap,
+        max_bytes: max_bytes,
+        bytes_used: 0,
+        access_clock: 0u64,
+        evictions: 0u32,
+        hits: 0u32,
+        misses: 0u32,
+        stores: 0u32,
+        corrupt: 0u32,
+    }
+}
+
+pub fn ctm_cache_new(arena: mut_view<Arena>, cap: usize) -> CtmCache {
+    ctm_cache_new_with_cap_bytes(arena, cap, CTM_CACHE_DEFAULT_MAX_BYTES)
+}
+
+pub fn ctm_cache_bytes_used(cache: view<CtmCache>) -> usize {
+    cache.bytes_used
 }
 
 unsafe fn ctm_entry_at(base: *mut CtmEntry, i: usize) -> *mut CtmEntry {
     ((base as usize) + ctm_mul(i, size_of<CtmEntry>())) as *mut CtmEntry
 }
 
-// Stores `len` bytes under `key` (replacing an equal key). The bytes are copied into `arena` with a checksum.
+fn ctm_entry_free_buf(e: *mut CtmEntry) {
+    let p = unsafe { (*e).data };
+    let al = unsafe { (*e).alloc_len };
+    if (p as usize) != 0 && al > 0 {
+        unsafe { heap_free(p, al, 1); }
+    }
+    unsafe {
+        (*e).data = 0 as *mut u8;
+        (*e).len = 0;
+        (*e).alloc_len = 0;
+    }
+}
+
+pub fn ctm_cache_free(cache: mut_view<CtmCache>) {
+    let mut i: usize = 0;
+    while i < cache.count {
+        ctm_entry_free_buf(unsafe { ctm_entry_at(cache.entries, i) });
+        i = i + 1;
+    }
+    cache.count = 0;
+    cache.bytes_used = 0;
+}
+
+fn ctm_cache_remove_at(cache: mut_view<CtmCache>, idx: usize) {
+    if idx >= cache.count {
+        return;
+    }
+    let e = unsafe { ctm_entry_at(cache.entries, idx) };
+    let elen = unsafe { (*e).len };
+    if cache.bytes_used >= elen {
+        cache.bytes_used = cache.bytes_used - elen;
+    } else {
+        cache.bytes_used = 0;
+    }
+    ctm_entry_free_buf(e);
+    let mut k: usize = idx + 1;
+    while k < cache.count {
+        unsafe { *ctm_entry_at(cache.entries, k - 1) = *ctm_entry_at(cache.entries, k); }
+        k = k + 1;
+    }
+    cache.count = cache.count - 1;
+}
+
+// Deterministic LRU eviction: removes the entry with the smallest `last_access` counter (ties broken by lowest index).
+fn ctm_cache_evict_lru(cache: mut_view<CtmCache>) -> bool {
+    if cache.count == 0 {
+        return false;
+    }
+    let mut victim: usize = 0;
+    let mut best_ts: u64 = unsafe { (*ctm_entry_at(cache.entries, 0)).last_access };
+    let mut i: usize = 1;
+    while i < cache.count {
+        let ts = unsafe { (*ctm_entry_at(cache.entries, i)).last_access };
+        if ts < best_ts {
+            best_ts = ts;
+            victim = i;
+        }
+        i = i + 1;
+    }
+    ctm_cache_remove_at(mut_view(*cache), victim);
+    cache.evictions = cache.evictions + 1u32;
+    true
+}
+
+// Stores `len` bytes under `key` (replacing an equal key). Enforces `max_bytes` (default 64 MiB) and slot `cap` by
+// evicting least-recently-used entries (deterministic access counter). Payload bytes are heap-owned so evicted entries
+// release their memory immediately.
 pub fn ctm_cache_store(cache: mut_view<CtmCache>, arena: mut_view<Arena>, key: CtmDigest, data: *const u8, len: usize) -> bool {
-    let mut slot: usize = cache.count;
+    let _ = arena;
     let mut i: usize = 0;
     while i < cache.count {
         if ctm_digest_eq(unsafe { (*ctm_entry_at(cache.entries, i)).key }, key) {
-            slot = i;
+            ctm_cache_remove_at(mut_view(*cache), i);
             break;
         }
         i = i + 1;
     }
-    if slot == cache.count {
-        if cache.count >= cache.cap {
+    if cache.cap == 0 || (cache.max_bytes > 0 && len > cache.max_bytes) {
+        return false;
+    }
+    while (cache.max_bytes > 0 && cache.bytes_used + len > cache.max_bytes) || cache.count >= cache.cap {
+        if !ctm_cache_evict_lru(mut_view(*cache)) {
             return false;
         }
-        cache.count = cache.count + 1;
     }
-    let buf = arena_alloc_raw(mut_view(*arena), if len == 0 { 1 } else { len }, 1);
+    let alloc_len: usize = if len == 0 { 1 } else { len };
+    let buf = unsafe { heap_alloc(alloc_len, 1) };
+    if (buf as usize) == 0 {
+        return false;
+    }
     if len > 0 {
         unsafe { ptr_copy_nonoverlapping<u8>(data, buf, len); }
     }
+    cache.access_clock = cache.access_clock + 1u64;
+    let slot = cache.count;
+    cache.count = cache.count + 1;
     let e = unsafe { ctm_entry_at(cache.entries, slot) };
     unsafe {
         (*e).key = key;
         (*e).data = buf;
         (*e).len = len;
+        (*e).alloc_len = alloc_len;
         (*e).checksum = ctm_digest_of_bytes(buf as *const u8, len).a;
+        (*e).last_access = cache.access_clock;
     }
+    cache.bytes_used = cache.bytes_used + len;
     cache.stores = cache.stores + 1u32;
     true
 }
 
 // Looks `key` up. A hit whose bytes no longer match their checksum is dropped (counted in `corrupt`) and reported as a
-// miss, so a damaged entry can never produce a wrong value. On a hit `out_data` / `out_len` point at the stored bytes.
+// miss, so a damaged entry can never produce a wrong value. On a hit `out_data` / `out_len` point at the stored bytes
+// and the entry's LRU access counter is updated.
 pub fn ctm_cache_lookup(cache: mut_view<CtmCache>, key: CtmDigest, out_data: mut_view<*mut u8>, out_len: mut_view<usize>) -> bool {
     let mut i: usize = 0;
     while i < cache.count {
@@ -579,10 +688,13 @@ pub fn ctm_cache_lookup(cache: mut_view<CtmCache>, key: CtmDigest, out_data: mut
         if ctm_digest_eq(unsafe { (*e).key }, key) {
             let ok = (unsafe { ctm_digest_of_bytes((*e).data as *const u8, (*e).len).a }) == (unsafe { (*e).checksum });
             if !ok {
+                ctm_cache_remove_at(mut_view(*cache), i);
                 cache.corrupt = cache.corrupt + 1u32;
                 cache.misses = cache.misses + 1u32;
                 return false;
             }
+            cache.access_clock = cache.access_clock + 1u64;
+            unsafe { (*e).last_access = cache.access_clock; }
             *out_data = unsafe { (*e).data };
             *out_len = unsafe { (*e).len };
             cache.hits = cache.hits + 1u32;
@@ -614,6 +726,14 @@ pub fn ctm_cache_retain(cache: mut_view<CtmCache>, live: *const CtmDigest, live_
                 unsafe { *ctm_entry_at(cache.entries, kept) = *e; }
             }
             kept = kept + 1;
+        } else {
+            let elen = unsafe { (*e).len };
+            if cache.bytes_used >= elen {
+                cache.bytes_used = cache.bytes_used - elen;
+            } else {
+                cache.bytes_used = 0;
+            }
+            ctm_entry_free_buf(e);
         }
         i = i + 1;
     }
@@ -653,7 +773,7 @@ pub fn ctm_cache_deserialize(cache: mut_view<CtmCache>, arena: mut_view<Arena>, 
     let mut loaded: usize = 0;
     while loaded < cnt {
         if off + 32 > n {
-            cache.count = 0;
+            ctm_cache_free(mut_view(*cache));
             return false;
         }
         let key = CtmDigest { a: ctm_read_u64(p, off), b: ctm_read_u64(p, off + 8) };
@@ -661,15 +781,15 @@ pub fn ctm_cache_deserialize(cache: mut_view<CtmCache>, arena: mut_view<Arena>, 
         let sum = ctm_read_u64(p, off + 24);
         off = off + 32;
         if len > n - off {
-            cache.count = 0;
+            ctm_cache_free(mut_view(*cache));
             return false;
         }
         if (unsafe { ctm_digest_of_bytes(p + off, len) }).a != sum {
-            cache.count = 0;
+            ctm_cache_free(mut_view(*cache));
             return false;
         }
         if !ctm_cache_store(mut_view(*cache), mut_view(*arena), key, unsafe { p + off }, len) {
-            cache.count = 0;
+            ctm_cache_free(mut_view(*cache));
             return false;
         }
         off = off + len;

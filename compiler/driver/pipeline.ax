@@ -14,6 +14,7 @@ use std.core.host.write
 use compiler.kernel.arena.Arena
 use compiler.kernel.arena.ArenaChunk
 use compiler.kernel.arena.arena_new
+use compiler.kernel.arena.arena_with_chunk_size
 use compiler.kernel.arena.arena_alloc_raw
 use compiler.kernel.arena.arena_bytes_requested
 use compiler.kernel.arena.arena_destroy
@@ -1028,8 +1029,8 @@ fn mem_push_heap_fields(out: mut_view<DiagBuffer>, s: view<MemSample>) {
 }
 
 // `mem: <slot> arenas=<bytes> lex=.. parse=.. resolve=.. hir=.. mir=.. backend=.. thir=.. sess=.. proj=..
-//  [heap fields] ws_peak=<MiB> commit_peak=<MiB>` (+ `peak_rss=<MiB>` on the total line). Deterministic fields first.
-fn mem_push_line(out: mut_view<DiagBuffer>, slot: usize, s: view<MemSample>) {
+//  [heap fields] ws_peak=<MiB> commit_peak=<MiB>` (+ `peak_rss=<MiB>` and optional `ctm_cache=<bytes>` on total).
+fn mem_push_line(out: mut_view<DiagBuffer>, slot: usize, s: view<MemSample>, ctm_cache_bytes: u64) {
     mem_push_lit(mut_view(*out), "mem: ");
     mem_push_slot_name(mut_view(*out), slot);
     mem_push_kv(mut_view(*out), "arenas", s.arenas);
@@ -1047,6 +1048,9 @@ fn mem_push_line(out: mut_view<DiagBuffer>, slot: usize, s: view<MemSample>) {
     mem_push_kv_mb(mut_view(*out), "commit_peak", s.commit_peak);
     if slot == MEM_SLOT_TOTAL {
         mem_push_kv_mb(mut_view(*out), "peak_rss", mem_u64_max(s.ws_peak, s.commit_peak));
+        if ctm_cache_bytes > 0u64 {
+            mem_push_kv(mut_view(*out), "ctm_cache", ctm_cache_bytes);
+        }
     }
     diag_buf_push_byte(mut_view(*out), 10u8);
 }
@@ -1106,6 +1110,7 @@ fn pipe_mem_json(ctx: view<PipelineCtx>, dopts: view<DriverOptions>, total: view
     mem_json_key(mut_view(*out), "peak_mem", if total.heap_peak > 0u64 { total.heap_peak } else { mem_u64_max(total.ws_peak, total.commit_peak) });
     mem_json_key(mut_view(*out), "heap_peak_bytes", total.heap_peak);
     mem_json_key(mut_view(*out), "arenas", total.arenas);
+    mem_json_key(mut_view(*out), "ctm_cache_bytes", ctx.ctm_cache_bytes);
     mem_push_lit(mut_view(*out), ",\"stages\":[");
     let mut first: bool = true;
     let mut slot: usize = 0;
@@ -1142,7 +1147,7 @@ fn pipe_mem_finish(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>, out: 
     while slot < MEM_SLOT_COUNT {
         let sp = unsafe { mem_sample_at(ctx.mem_samples, slot) };
         if (unsafe { (*sp).valid }) != 0u32 {
-            mem_push_line(mut_view(*out), slot, unsafe { view(*sp) });
+            mem_push_line(mut_view(*out), slot, unsafe { view(*sp) }, ctx.ctm_cache_bytes);
         }
         slot = slot + 1;
     }
@@ -1346,6 +1351,8 @@ pub struct PipelineCtx {
     // `debug_poison_arenas` caches `AXIOM_DEBUG_POISON_ARENA` once per context and fills released chunks with 0xDD.
     pub keep_frontend_arenas: bool,
     pub debug_poison_arenas: bool,
+    // T784 (ADR-0064 D3, AXS-MEM-012): live comptime cache bytes reported in `--mem-report`.
+    pub ctm_cache_bytes: u64,
 }
 
 pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
@@ -1433,6 +1440,7 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.mem_peak_arenas = 0u64;
     ctx.keep_frontend_arenas = false;
     ctx.debug_poison_arenas = backend_read_debug_poison_arena();
+    ctx.ctm_cache_bytes = 0u64;
 }
 
 // T783 (ADR-0064 D3): poisons every chunk of `a` with 0xDD (`BACKEND_ARENA_POISON_BYTE`) before freeing so any
@@ -3885,6 +3893,14 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
     );
     t = ot_add(mut_view(*ctx), OT_ASYNC, t);
 
+    // T784 (ADR-0064 D3): `pipeline_stage_own` builds and verifies MIR bodies one function at a time and
+    // discards each non-prebuilt body immediately after checking it. Use a per-function scratch arena when
+    // no async prebuilt bodies exist (so `mb_drain_mono_worklist` cannot rewrite a prebuilt body into the
+    // scratch arena), preventing a full duplicate copy of all MIR bodies from staying pinned in `ctx.mir_arena`.
+    let has_async_prebuilt = arena_bytes_requested(view(ctx.mir_arena)) > 0;
+    let mut own_mir_arena = arena_new();
+    let poison_own = ctx.debug_poison_arenas;
+
     let thir_ptr = unsafe { ptr_from_mut(mut_view(ctx.thir)) };
     let hir_ptr = unsafe { address_of(ctx.hir.items) as *const HirFile };
     let str_in_ptr = unsafe { ptr_from_mut(mut_view(ctx.sess.interner)) };
@@ -3909,18 +3925,31 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
                 );
             } else {
                 let pre = mir_prebuilt_get(it as *const HirItem);
+                let use_own_scratch = (pre as usize) == 0 && !has_async_prebuilt;
                 let mut body = pre;
                 if (body as usize) == 0 {
                     t = monotonic_ns();
-                    body = mir_build_fn(
-                        mut_view(ctx.mir_arena),
-                        it,
-                        thir_ptr,
-                        hir_ptr,
-                        str_in_ptr,
-                        db_ptr,
-                        mono_ptr
-                    );
+                    if use_own_scratch {
+                        body = mir_build_fn(
+                            mut_view(own_mir_arena),
+                            it,
+                            thir_ptr,
+                            hir_ptr,
+                            str_in_ptr,
+                            db_ptr,
+                            mono_ptr
+                        );
+                    } else {
+                        body = mir_build_fn(
+                            mut_view(ctx.mir_arena),
+                            it,
+                            thir_ptr,
+                            hir_ptr,
+                            str_in_ptr,
+                            db_ptr,
+                            mono_ptr
+                        );
+                    }
                     t = ot_add(mut_view(*ctx), OT_MIR_BUILD, t);
                 }
                 if (body as usize) != 0 {
@@ -3966,13 +3995,23 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
 
                     if (pre as usize) == 0 && !session_has_errors(view(ctx.sess)) {
                         t = monotonic_ns();
-                        session_drop_elaborate_body(
-                            mut_view(ctx.sess),
-                            mut_view(ctx.mir_arena),
-                            unsafe { mut_view(*body) },
-                            mut_view(ctx.thir),
-                            view(ctx.hir)
-                        );
+                        if use_own_scratch {
+                            session_drop_elaborate_body(
+                                mut_view(ctx.sess),
+                                mut_view(own_mir_arena),
+                                unsafe { mut_view(*body) },
+                                mut_view(ctx.thir),
+                                view(ctx.hir)
+                            );
+                        } else {
+                            session_drop_elaborate_body(
+                                mut_view(ctx.sess),
+                                mut_view(ctx.mir_arena),
+                                unsafe { mut_view(*body) },
+                                mut_view(ctx.thir),
+                                view(ctx.hir)
+                            );
+                        }
                         if !session_has_errors(view(ctx.sess)) {
                             verify_mir_drop_flags(
                                 unsafe { view(*body) },
@@ -3984,10 +4023,14 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
                         t = ot_add(mut_view(*ctx), OT_MIR_DROP, t);
                     }
                 }
+                if use_own_scratch {
+                    backend_fn_arena_reset(mut_view(own_mir_arena), poison_own);
+                }
             }
         }
         it = unsafe { (*it).next };
     }
+    pipe_poison_and_destroy_arena(mut_view(own_mir_arena), poison_own);
     if !session_has_errors(view(ctx.sess)) {
         pipe_check_spawn_send(ctx);
     }
@@ -5203,6 +5246,16 @@ unsafe fn pipe_hir_item_ptr_at(base: *mut *mut HirItem, idx: usize) -> *mut *mut
     ((base as usize) + off) as *mut *mut HirItem
 }
 
+unsafe fn pipe_arena_at(base: *mut Arena, idx: usize) -> *mut Arena {
+    let off = opts_mul_usize(idx, size_of<Arena>());
+    ((base as usize) + off) as *mut Arena
+}
+
+unsafe fn pipe_ax_type_ptr_at(base: *mut *const AxType, idx: usize) -> *mut *const AxType {
+    let off = opts_mul_usize(idx, size_of<*const AxType>());
+    ((base as usize) + off) as *mut *const AxType
+}
+
 unsafe fn pipe_mir_body_ptr_at(base: *mut *mut MirBody, idx: usize) -> *mut *mut MirBody {
     let off = opts_mul_usize(idx, size_of<*mut MirBody>());
     ((base as usize) + off) as *mut *mut MirBody
@@ -5543,6 +5596,7 @@ fn pipe_pe_arg_const(body: *const MirBody, op: *const MirOperand, out: *mut MirO
 fn pipe_pe_try_call(
     ctx: mut_view<PipelineCtx>,
     body: *mut MirBody,
+    body_arena: mut_view<Arena>,
     bb_idx: usize,
     it: *const HirItem,
     thir_ptr: *mut Thir,
@@ -5594,8 +5648,10 @@ fn pipe_pe_try_call(
     if pcount != argc || ct_mask == 0u64 {
         return false;
     }
+    let mut pe_tmp_arena = arena_with_chunk_size(4096);
+    let poison_pe = ctx.debug_poison_arenas;
     let bound = arena_alloc_raw(
-        mut_view(ctx.mir_arena),
+        mut_view(pe_tmp_arena),
         mir_mul_usize(if argc == 0 { 1 } else { argc }, size_of<MirOperand>()),
         align_of<MirOperand>()
     ) as *mut MirOperand;
@@ -5609,15 +5665,17 @@ fn pipe_pe_try_call(
         ai = ai + 1;
     }
     if (bound_mask & ct_mask) == 0u64 {
+        pipe_poison_and_destroy_arena(mut_view(pe_tmp_arena), poison_pe);
         return false;
     }
     pipe_pe_log(mut_view(*ctx), "// pe: bb");
     pipe_pe_log_u32(mut_view(*ctx), bb_idx as u32);
     pipe_pe_log(mut_view(*ctx), " call fn#");
     pipe_pe_log_u32(mut_view(*ctx), sym_v);
-    let callee = mir_build_fn(mut_view(ctx.mir_arena), callee_it, thir_ptr, hir_ptr, str_in_ptr, db_ptr, 0 as *mut MonoEngine);
+    let callee = mir_build_fn(mut_view(pe_tmp_arena), callee_it, thir_ptr, hir_ptr, str_in_ptr, db_ptr, 0 as *mut MonoEngine);
     if (callee as usize) == 0 {
         pipe_pe_log(mut_view(*ctx), " kept arity\n");
+        pipe_poison_and_destroy_arena(mut_view(pe_tmp_arena), poison_pe);
         return false;
     }
     backend_promote_const_aggregates(unsafe { mut_view(*callee) }, view(ctx.thir));
@@ -5646,6 +5704,7 @@ fn pipe_pe_try_call(
         pipe_pe_log(mut_view(*ctx), " kept ");
         pipe_pe_log_reason(mut_view(*ctx), reason);
         pipe_pe_log(mut_view(*ctx), "\n");
+        pipe_poison_and_destroy_arena(mut_view(pe_tmp_arena), poison_pe);
         return false;
     }
     let first = opt_pe_inline_call(
@@ -5655,8 +5714,9 @@ fn pipe_pe_try_call(
         bound as *const MirOperand,
         bound_mask,
         thir_ptr as *const Thir,
-        mut_view(ctx.mir_arena)
+        mut_view(*body_arena)
     );
+    pipe_poison_and_destroy_arena(mut_view(pe_tmp_arena), poison_pe);
     if first == 0xFFFFFFFFu32 {
         pipe_pe_log(mut_view(*ctx), " kept arity\n");
         return false;
@@ -5676,6 +5736,7 @@ fn pipe_pe_try_call(
 fn pipe_pe_specialize(
     ctx: mut_view<PipelineCtx>,
     body: *mut MirBody,
+    body_arena: mut_view<Arena>,
     it: *const HirItem,
     thir_ptr: *mut Thir,
     hir_ptr: *const HirFile,
@@ -5690,7 +5751,7 @@ fn pipe_pe_specialize(
     while round < PE_MAX_ROUNDS && lo < hi {
         let mut b: usize = lo;
         while b < hi {
-            if pipe_pe_try_call(mut_view(*ctx), body, b, it, thir_ptr, hir_ptr, str_in_ptr, db_ptr, mut_view(grown)) {
+            if pipe_pe_try_call(mut_view(*ctx), body, mut_view(*body_arena), b, it, thir_ptr, hir_ptr, str_in_ptr, db_ptr, mut_view(grown)) {
                 done = done + 1u32;
             }
             b = b + 1;
@@ -5704,8 +5765,12 @@ fn pipe_pe_specialize(
 
 // Builds the MIR of one function item for the object writer: MIR build, constant promotion, drop elaboration
 // plus ownership re-verification, optional -O1 and call-type resolution. Null when the item has no body.
+// T784 (ADR-0064 D3): non-prebuilt bodies are built into their own per-body `body_arena` (and optimizer scratch
+// uses `opt_scratch`, reset after each function) so each body can be released after codegen and last caller.
 fn pipe_build_item_body(
     ctx: mut_view<PipelineCtx>,
+    body_arena: mut_view<Arena>,
+    opt_scratch: mut_view<Arena>,
     run_drop_elab: bool,
     run_opt: bool,
     it: *mut HirItem,
@@ -5735,7 +5800,7 @@ fn pipe_build_item_body(
                 opt_run_in_arena(
                     unsafe { mut_view(*pre) },
                     thir_ptr as *const Thir,
-                    mut_view(ctx.mir_arena),
+                    mut_view(*opt_scratch),
                     mut_view(ctx.sess.diag_sink),
                     false,
                     it as *const HirItem
@@ -5754,7 +5819,7 @@ fn pipe_build_item_body(
     }
     let mut tb = monotonic_ns();
     let body = mir_build_fn(
-        mut_view(ctx.mir_arena),
+        mut_view(*body_arena),
         it,
         thir_ptr,
         hir_ptr,
@@ -5775,7 +5840,7 @@ fn pipe_build_item_body(
             view(ctx.hir),
             db_ptr,
             view(ctx.sess.interner),
-            mut_view(ctx.mir_arena)
+            mut_view(*body_arena)
         );
         if !session_has_errors(view(ctx.sess)) {
             verify_mir_own(
@@ -5791,32 +5856,32 @@ fn pipe_build_item_body(
         opt_run_in_arena(
             unsafe { mut_view(*body) },
             thir_ptr as *const Thir,
-            mut_view(ctx.mir_arena),
+            mut_view(*opt_scratch),
             mut_view(ctx.sess.diag_sink),
             false,
             it as *const HirItem
         );
         // T553: calls that pass constants to `comptime` parameters are specialised, then the passes fold what is decided.
-        if pipe_pe_specialize(mut_view(*ctx), body, it as *const HirItem, thir_ptr, hir_ptr, str_in_ptr, db_ptr) > 0u32 {
+        if pipe_pe_specialize(mut_view(*ctx), body, mut_view(*body_arena), it as *const HirItem, thir_ptr, hir_ptr, str_in_ptr, db_ptr) > 0u32 {
             let mut pr: u32 = 0u32;
             let mut moved: u32 = 1u32;
             while moved > 0u32 && pr < 4u32 {
                 opt_run_with_merge(
                     unsafe { mut_view(*body) },
                     thir_ptr as *const Thir,
-                    mut_view(ctx.mir_arena),
+                    mut_view(*body_arena),
                     mut_view(ctx.sess.diag_sink),
                     false,
                     it as *const HirItem
                 );
-                moved = opt_pe_const_propagate(unsafe { mut_view(*body) }, mut_view(ctx.mir_arena));
+                moved = opt_pe_const_propagate(unsafe { mut_view(*body) }, mut_view(*body_arena));
                 pr = pr + 1u32;
             }
             if moved > 0u32 {
                 opt_run_with_merge(
                     unsafe { mut_view(*body) },
                     thir_ptr as *const Thir,
-                    mut_view(ctx.mir_arena),
+                    mut_view(*body_arena),
                     mut_view(ctx.sess.diag_sink),
                     false,
                     it as *const HirItem
@@ -6881,8 +6946,9 @@ fn pipe_emit_tls_statics(
 
 fn pipe_emit_statics(
     ctx: mut_view<PipelineCtx>,
-    bodies_buf: *mut *mut MirBody,
-    fn_count: usize,
+    std_stat_cap: usize,
+    std_stat_keys: *mut u32,
+    std_stat_hit: *mut u8,
     is_build_mode: bool,
     for_lib: bool,
     for_obj: bool,
@@ -6913,7 +6979,7 @@ fn pipe_emit_statics(
             } else {
                 !for_lib &&
                 (filter_fid_v == 0u32 || include_std_weak) &&
-                pipe_bodies_ref_sym(bodies_buf, fn_count, unsafe { (*sit).symbol.v })
+                pipe_std_sym_is_hit(std_stat_cap, std_stat_keys, std_stat_hit, unsafe { (*sit).symbol.v })
             };
             if should_emit {
                 let mut has_export: bool = false;
@@ -8111,7 +8177,7 @@ fn pipe_find_hir_fn_for_sym(
 fn pipe_emit_axmeta_section(
     ctx: mut_view<PipelineCtx>,
     items_buf: *const *mut HirItem,
-    bodies_buf: *const *mut MirBody,
+    fn_tys_buf: *const *const AxType,
     fn_count: usize,
     for_lib: bool,
     for_obj: bool,
@@ -8145,7 +8211,7 @@ fn pipe_emit_axmeta_section(
     let mut fi: usize = 0;
     while fi < fn_count {
         let fn_item = unsafe { *pipe_hir_item_ptr_at(items_buf as *mut *mut HirItem, fi) };
-        let mir_body = unsafe { *pipe_mir_body_ptr_at(bodies_buf as *mut *mut MirBody, fi) };
+        let fn_ty = unsafe { *pipe_ax_type_ptr_at(fn_tys_buf as *mut *const AxType, fi) };
         if (fn_item as usize) != 0 {
             let fname_id_v = unsafe { (*fn_item).name.v };
             let fname_sv = if fname_id_v == 0u32 {
@@ -8171,12 +8237,6 @@ fn pipe_emit_axmeta_section(
                 has_export ||
                 pipe_sv_has_dollar(view(fname_sv));
             if is_global && fname_sv.len > 0 {
-                let fn_ty = backend_resolve_item_fn_ty(
-                    mut_view(ctx.backend_arena),
-                    view(ctx.thir),
-                    fn_item as *const HirItem,
-                    mir_body as *const MirBody
-                );
                 let cc = pipe_item_get_call_conv(fn_item as *const HirItem, view(ctx.sess.interner));
                 let mut p_cnt: u32 = 0u32;
                 let mut r_sz: u32 = 0u32;
@@ -8783,6 +8843,296 @@ fn pipe_std_sym_is_hit(cap: usize, keys: *mut u32, hit: *mut u8, sym_v: u32) -> 
     false
 }
 
+// T784 (ADR-0064 D3): pre-scan MIR bodies for referenced std-static symbols before bodies are released during codegen.
+fn pipe_mark_body_static_refs(cap: usize, keys: *mut u32, hit: *mut u8, body: *const MirBody) {
+    if cap == 0 || (body as usize) == 0 {
+        return;
+    }
+    let lcnt = unsafe { (*body).local_count };
+    let locs = unsafe { (*body).locals };
+    let mut li: usize = 0;
+    while li < lcnt && (locs as usize) != 0 {
+        let ldecl = unsafe { mir_local_at(locs, li) };
+        let lk = unsafe { (*ldecl).kind };
+        if lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS || lk == MIR_LOCAL_CONST {
+            pipe_std_sym_mark_val(cap, keys, hit, unsafe { (*ldecl).const_sym.v });
+        }
+        li = li + 1;
+    }
+    let bbs = unsafe { (*body).bbs };
+    let bb_cnt = unsafe { (*body).bb_count };
+    let mut b: usize = 0;
+    while b < bb_cnt && (bbs as usize) != 0 {
+        let bb = unsafe { mir_bb_at(bbs, b) };
+        let stmts = unsafe { (*bb).stmts };
+        let stmt_cnt = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < stmt_cnt && (stmts as usize) != 0 {
+            let st = unsafe { mir_stmt_at(stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                let rvk = unsafe { (*st).rvalue.kind };
+                if rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_CAST || rvk == MIR_RVALUE_UNARY_OP {
+                    if (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_CONST {
+                        pipe_std_sym_mark_val(cap, keys, hit, unsafe { (*st).rvalue.use_op.constant.sym.v });
+                    }
+                } else if rvk == MIR_RVALUE_BINARY_OP {
+                    if (unsafe { (*st).rvalue.lhs.kind }) == MIR_OP_CONST {
+                        pipe_std_sym_mark_val(cap, keys, hit, unsafe { (*st).rvalue.lhs.constant.sym.v });
+                    }
+                    if (unsafe { (*st).rvalue.rhs.kind }) == MIR_OP_CONST {
+                        pipe_std_sym_mark_val(cap, keys, hit, unsafe { (*st).rvalue.rhs.constant.sym.v });
+                    }
+                } else if rvk == MIR_RVALUE_AGGREGATE {
+                    let ops = unsafe { (*st).rvalue.operands };
+                    let oc = unsafe { (*st).rvalue.operand_count };
+                    let mut oi: usize = 0;
+                    while oi < oc && (ops as usize) != 0 {
+                        let op = unsafe { mir_op_at(ops, oi) };
+                        if (unsafe { (*op).kind }) == MIR_OP_CONST {
+                            pipe_std_sym_mark_val(cap, keys, hit, unsafe { (*op).constant.sym.v });
+                        }
+                        oi = oi + 1;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            if (unsafe { (*bb).terminator.func.kind }) == MIR_OP_CONST {
+                pipe_std_sym_mark_val(cap, keys, hit, unsafe { (*bb).terminator.func.constant.sym.v });
+            }
+            let args = unsafe { (*bb).terminator.args };
+            let ac = unsafe { (*bb).terminator.arg_count };
+            let mut ai: usize = 0;
+            while ai < ac && (args as usize) != 0 {
+                let aop = unsafe { mir_op_at(args, ai) };
+                if (unsafe { (*aop).kind }) == MIR_OP_CONST {
+                    pipe_std_sym_mark_val(cap, keys, hit, unsafe { (*aop).constant.sym.v });
+                }
+                ai = ai + 1;
+            }
+        }
+        b = b + 1;
+    }
+}
+
+// T784 (ADR-0064 D3): symbol -> (body_index + 1) hash table for remaining-caller counting and callee-first MIR release.
+fn pipe_body_sym_tab_insert(cap: usize, keys: *mut u32, vals: *mut u32, sym_v: u32, idx: usize) {
+    if cap == 0 || sym_v == 0u32 || (keys as usize) == 0 {
+        return;
+    }
+    let mask = cap - 1;
+    let mut slot = pipe_ptr_hash(sym_v as usize) & mask;
+    while true {
+        let kp = unsafe { pipe_u32_at(keys, slot) };
+        let cur = unsafe { *kp };
+        if cur == sym_v {
+            return;
+        }
+        if cur == 0u32 {
+            unsafe {
+                *kp = sym_v;
+                *pipe_u32_at(vals, slot) = (idx + 1) as u32;
+            }
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn pipe_body_sym_tab_find(cap: usize, keys: *mut u32, vals: *mut u32, sym_v: u32) -> u32 {
+    if cap == 0 || sym_v == 0u32 || (keys as usize) == 0 {
+        return 0u32;
+    }
+    let mask = cap - 1;
+    let mut slot = pipe_ptr_hash(sym_v as usize) & mask;
+    while true {
+        let cur = unsafe { *pipe_u32_at(keys, slot) };
+        if cur == 0u32 {
+            return 0u32;
+        }
+        if cur == sym_v {
+            return unsafe { *pipe_u32_at(vals, slot) };
+        }
+        slot = (slot + 1) & mask;
+    }
+    0u32
+}
+
+// Releases the per-body MIR arena for `slot_idx` if it is owned and still alive; poisons chunks when `poison` is set.
+fn pipe_release_mir_body_slot(
+    bodies_buf: *mut *mut MirBody,
+    body_arenas_buf: *mut Arena,
+    body_owned_buf: *mut u8,
+    slot_idx: usize,
+    poison: bool
+) {
+    if (unsafe { *(body_owned_buf + slot_idx) }) == 0u8 {
+        return;
+    }
+    let bp = unsafe { pipe_mir_body_ptr_at(bodies_buf, slot_idx) };
+    if (unsafe { *bp } as usize) == 0 {
+        return;
+    }
+    let ap = unsafe { pipe_arena_at(body_arenas_buf, slot_idx) };
+    pipe_poison_and_destroy_arena(unsafe { mut_view(*ap) }, poison);
+    unsafe {
+        *bp = 0 as *mut MirBody;
+        *(body_owned_buf + slot_idx) = 0u8;
+    }
+}
+
+fn pipe_release_all_mir_bodies(
+    bodies_buf: *mut *mut MirBody,
+    body_arenas_buf: *mut Arena,
+    body_owned_buf: *mut u8,
+    fn_count: usize,
+    poison: bool
+) {
+    let mut i: usize = 0;
+    while i < fn_count {
+        pipe_release_mir_body_slot(bodies_buf, body_arenas_buf, body_owned_buf, i, poison);
+        i = i + 1;
+    }
+}
+
+// Counts direct call sites in `caller_body` targeting other bodies in `body_sym_tab`, incrementing `rem_callers_buf`.
+fn pipe_count_body_callees(
+    caller_idx: usize,
+    caller_body: *const MirBody,
+    ti: *const TypeInterner,
+    sym_cap: usize,
+    sym_keys: *mut u32,
+    sym_vals: *mut u32,
+    rem_callers_buf: *mut u32
+) {
+    if (caller_body as usize) == 0 || sym_cap == 0 {
+        return;
+    }
+    let bbs = unsafe { (*caller_body).bbs };
+    let bb_cnt = unsafe { (*caller_body).bb_count };
+    let mut b: usize = 0;
+    while b < bb_cnt && (bbs as usize) != 0 {
+        let bb = unsafe { mir_bb_at(bbs, b) };
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            if (unsafe { (*bb).terminator.func.kind }) == MIR_OP_CONST &&
+               pipe_const_names_symbol(ti, unsafe { view((*bb).terminator.func.constant) }) {
+                let csym = unsafe { (*bb).terminator.func.constant.sym.v };
+                let found_p1 = pipe_body_sym_tab_find(sym_cap, sym_keys, sym_vals, csym);
+                if found_p1 != 0u32 {
+                    let callee_idx = (found_p1 - 1u32) as usize;
+                    if callee_idx != caller_idx {
+                        let rc_p = unsafe { pipe_u32_at(rem_callers_buf, callee_idx) };
+                        unsafe { *rc_p = (*rc_p) + 1u32; }
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+}
+
+// Marks `caller_idx` emitted, decrements `rem_callers_buf` for every direct callee it calls (releasing any callee
+// that is already emitted and now has zero remaining callers), and releases `caller_idx` if its own count is zero.
+fn pipe_on_caller_emitted(
+    caller_idx: usize,
+    bodies_buf: *mut *mut MirBody,
+    body_arenas_buf: *mut Arena,
+    body_owned_buf: *mut u8,
+    body_emitted_buf: *mut u8,
+    rem_callers_buf: *mut u32,
+    ti: *const TypeInterner,
+    sym_cap: usize,
+    sym_keys: *mut u32,
+    sym_vals: *mut u32,
+    poison: bool
+) {
+    unsafe { *(body_emitted_buf + caller_idx) = 1u8; }
+    let caller_body = unsafe { *pipe_mir_body_ptr_at(bodies_buf, caller_idx) };
+    if (caller_body as usize) != 0 && sym_cap != 0 {
+        let bbs = unsafe { (*caller_body).bbs };
+        let bb_cnt = unsafe { (*caller_body).bb_count };
+        let mut b: usize = 0;
+        while b < bb_cnt && (bbs as usize) != 0 {
+            let bb = unsafe { mir_bb_at(bbs, b) };
+            if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+                if (unsafe { (*bb).terminator.func.kind }) == MIR_OP_CONST &&
+                   pipe_const_names_symbol(ti, unsafe { view((*bb).terminator.func.constant) }) {
+                    let csym = unsafe { (*bb).terminator.func.constant.sym.v };
+                    let found_p1 = pipe_body_sym_tab_find(sym_cap, sym_keys, sym_vals, csym);
+                    if found_p1 != 0u32 {
+                        let callee_idx = (found_p1 - 1u32) as usize;
+                        if callee_idx != caller_idx {
+                            let rc_p = unsafe { pipe_u32_at(rem_callers_buf, callee_idx) };
+                            let cur = unsafe { *rc_p };
+                            if cur > 0u32 {
+                                let nxt = cur - 1u32;
+                                unsafe { *rc_p = nxt; }
+                                if nxt == 0u32 && (unsafe { *(body_emitted_buf + callee_idx) }) != 0u8 {
+                                    pipe_release_mir_body_slot(
+                                        bodies_buf,
+                                        body_arenas_buf,
+                                        body_owned_buf,
+                                        callee_idx,
+                                        poison
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b = b + 1;
+        }
+    }
+    if (unsafe { *pipe_u32_at(rem_callers_buf, caller_idx) }) == 0u32 {
+        pipe_release_mir_body_slot(bodies_buf, body_arenas_buf, body_owned_buf, caller_idx, poison);
+    }
+}
+
+// Builds one function slot into its own per-body arena (4 KiB initial chunk) unless `it` has a shared prebuilt async
+// MIR body (which lives in `ctx.mir_arena`), then resets `opt_scratch`.
+fn pipe_build_slot_body(
+    ctx: mut_view<PipelineCtx>,
+    body_arenas_buf: *mut Arena,
+    body_owned_buf: *mut u8,
+    slot_idx: usize,
+    opt_scratch: mut_view<Arena>,
+    run_drop_elab: bool,
+    run_opt: bool,
+    it: *mut HirItem,
+    thir_ptr: *mut Thir,
+    hir_ptr: *const HirFile,
+    str_in_ptr: *mut StrInterner,
+    db_ptr: *mut SourceDatabase
+) -> *mut MirBody {
+    let ap = unsafe { pipe_arena_at(body_arenas_buf, slot_idx) };
+    let is_prebuilt = (mir_prebuilt_get(it as *const HirItem) as usize) != 0;
+    unsafe {
+        *ap = arena_with_chunk_size(4096);
+        *(body_owned_buf + slot_idx) = if is_prebuilt { 0u8 } else { 1u8 };
+    }
+    let body = pipe_build_item_body(
+        mut_view(*ctx),
+        unsafe { mut_view(*ap) },
+        mut_view(*opt_scratch),
+        run_drop_elab,
+        run_opt,
+        it,
+        thir_ptr,
+        hir_ptr,
+        str_in_ptr,
+        db_ptr
+    );
+    let poison_s = ctx.debug_poison_arenas;
+    backend_fn_arena_reset(mut_view(*opt_scratch), poison_s);
+    if (body as usize) == 0 && !is_prebuilt {
+        pipe_poison_and_destroy_arena(unsafe { mut_view(*ap) }, poison_s);
+        unsafe { *(body_owned_buf + slot_idx) = 0u8; }
+    }
+    body
+}
+
 fn pipe_mark_body_std_refs(cap: usize, keys: *mut u32, hit: *mut u8, ti: *const TypeInterner, body: *const MirBody) {
     if (body as usize) == 0 || cap == 0 {
         return;
@@ -8983,6 +9333,28 @@ fn driver_emit_objmodel_filtered_ex(
         opts_mul_usize(alloc_fn_cap, size_of<*mut MirBody>()),
         align_of<*mut MirBody>()
     ) as *mut *mut MirBody;
+    // T784 (ADR-0064 D3): each non-prebuilt MIR body owns its own per-body arena so it can be released as soon as
+    // codegen emits it and its remaining-caller count reaches zero.
+    let body_arenas_buf = arena_alloc_raw(
+        mut_view(ctx.backend_arena),
+        opts_mul_usize(alloc_fn_cap, size_of<Arena>()),
+        align_of<Arena>()
+    ) as *mut Arena;
+    let body_owned_buf = arena_alloc_raw(mut_view(ctx.backend_arena), alloc_fn_cap, 1);
+    let fn_tys_buf = arena_alloc_raw(
+        mut_view(ctx.backend_arena),
+        opts_mul_usize(alloc_fn_cap, size_of<*const AxType>()),
+        align_of<*const AxType>()
+    ) as *mut *const AxType;
+    let mut zbi: usize = 0;
+    while zbi < alloc_fn_cap {
+        unsafe {
+            *(body_owned_buf + zbi) = 0u8;
+            *pipe_ax_type_ptr_at(fn_tys_buf, zbi) = 0 as *const AxType;
+        }
+        zbi = zbi + 1;
+    }
+    let mut opt_scratch = arena_new();
     let items_tab_cap = pipe_pow2_cap(alloc_fn_cap);
     let items_tab_keys = arena_alloc_raw(
         mut_view(ctx.backend_arena),
@@ -9017,8 +9389,19 @@ fn driver_emit_objmodel_filtered_ex(
             let include_it: bool = !pipe_item_has_own_generics(ctx.mono.instances_head, it as *const HirItem) &&
                 (is_mono || (!is_std_it && (filter_fid_v == 0u32 || it_fid_v == filter_fid_v)));
             if include_it {
-                let body = pipe_build_item_body(
-                    mut_view(*ctx), run_drop_elab, run_opt, it, thir_ptr, hir_ptr, str_in_ptr, db_ptr
+                let body = pipe_build_slot_body(
+                    mut_view(*ctx),
+                    body_arenas_buf,
+                    body_owned_buf,
+                    fn_count,
+                    mut_view(opt_scratch),
+                    run_drop_elab,
+                    run_opt,
+                    it,
+                    thir_ptr,
+                    hir_ptr,
+                    str_in_ptr,
+                    db_ptr
                 );
                 if (body as usize) != 0 {
                     unsafe {
@@ -9052,11 +9435,23 @@ fn driver_emit_objmodel_filtered_ex(
             if (unsafe { (*ei).mir_body }) != 0 && (ni as usize) != 0 && (unsafe { (*ni).kind }) == HIR_ITEM_FN &&
                 (filter_fid_v == 0u32 || !for_lib || (unsafe { (*ni).span.file.v }) == filter_fid_v) &&
                 (pipe_has_trait_member_in_tab(trait_cap, trait_keys, ni as *const HirItem) || tc_is_default_inst(ni as *const HirItem)) &&
-                pipe_items_tab_find(items_tab_cap, items_tab_keys, items_tab_vals, ni as *const HirItem) == 0u32 {
-                let body = pipe_build_item_body(
-                    mut_view(*ctx), run_drop_elab, run_opt, ni, thir_ptr, hir_ptr, str_in_ptr, db_ptr
+                pipe_items_tab_find(items_tab_cap, items_tab_keys, items_tab_vals, ni as *const HirItem) == 0u32 &&
+                fn_count < fn_cap {
+                let body = pipe_build_slot_body(
+                    mut_view(*ctx),
+                    body_arenas_buf,
+                    body_owned_buf,
+                    fn_count,
+                    mut_view(opt_scratch),
+                    run_drop_elab,
+                    run_opt,
+                    ni,
+                    thir_ptr,
+                    hir_ptr,
+                    str_in_ptr,
+                    db_ptr
                 );
-                if (body as usize) != 0 && fn_count < fn_cap {
+                if (body as usize) != 0 {
                     unsafe {
                         *pipe_hir_item_ptr_at(items_buf, fn_count) = ni;
                         *pipe_mir_body_ptr_at(bodies_buf, fn_count) = body;
@@ -9142,8 +9537,19 @@ fn driver_emit_objmodel_filtered_ex(
                        fn_count < fn_cap &&
                        pipe_items_tab_find(items_tab_cap, items_tab_keys, items_tab_vals, sit as *const HirItem) == 0u32 &&
                        (via_host || pipe_std_sym_is_hit(std_sym_cap, std_sym_keys, std_sym_hit, unsafe { (*sit).symbol.v })) {
-                        let sbody = pipe_build_item_body(
-                            mut_view(*ctx), run_drop_elab, run_opt, sit, thir_ptr, hir_ptr, str_in_ptr, db_ptr
+                        let sbody = pipe_build_slot_body(
+                            mut_view(*ctx),
+                            body_arenas_buf,
+                            body_owned_buf,
+                            fn_count,
+                            mut_view(opt_scratch),
+                            run_drop_elab,
+                            run_opt,
+                            sit,
+                            thir_ptr,
+                            hir_ptr,
+                            str_in_ptr,
+                            db_ptr
                         );
                         if (sbody as usize) != 0 {
                             unsafe {
@@ -9209,6 +9615,7 @@ fn driver_emit_objmodel_filtered_ex(
         }
     }
 
+    pipe_poison_and_destroy_arena(mut_view(opt_scratch), ctx.debug_poison_arenas);
     bt0 = bt_add(mut_view(*ctx), BT_COLLECT, bt0);
     // T783 (ADR-0064 D3): MIR build (`build.collect`) is the last consumer of the expression/pattern/param
     // THIR side tables when emitting the whole program in a single pass (`filter_fid_v == 0`).
@@ -9244,18 +9651,128 @@ fn driver_emit_objmodel_filtered_ex(
 
     let mv_force = backend_read_debug_force_mverify(mut_view(ctx.backend_arena));
     let mut drectve_buf = coff_buf_with_capacity(64);
-    let mut fi: usize = 0;
     let poison_fn_arena = backend_read_debug_poison_arena();
+
+    // T784 (ADR-0064 D3): precompute referenced std-static symbols before MIR bodies are released during codegen.
+    let mut std_stat_cap: usize = 0;
+    let mut std_stat_keys: *mut u32 = 0 as *mut u32;
+    let mut std_stat_hit: *mut u8 = 0 as *mut u8;
+    if !for_lib && (filter_fid_v == 0u32 || include_std_weak) {
+        let mut std_stat_n: usize = 0;
+        let mut ss0: *mut HirItem = ctx.hir.items;
+        while (ss0 as usize) != 0 {
+            if (unsafe { (*ss0).kind }) == HIR_ITEM_STATIC &&
+               !(unsafe { (*ss0).is_tls }) &&
+               (unsafe { (*ss0).abi.v }) == 0u32 &&
+               pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unsafe { (*ss0).span.file.v }) {
+                std_stat_n = std_stat_n + 1;
+            }
+            ss0 = unsafe { (*ss0).next };
+        }
+        if std_stat_n > 0 {
+            std_stat_cap = pipe_pow2_cap(std_stat_n);
+            std_stat_keys = arena_alloc_raw(
+                mut_view(ctx.backend_arena),
+                opts_mul_usize(std_stat_cap, size_of<u32>()),
+                align_of<u32>()
+            ) as *mut u32;
+            pipe_zero_u32_slice(std_stat_keys, std_stat_cap);
+            std_stat_hit = arena_alloc_raw(mut_view(ctx.backend_arena), std_stat_cap, 1);
+            let mut zsi: usize = 0;
+            while zsi < std_stat_cap {
+                unsafe { *(std_stat_hit + zsi) = 0u8; }
+                zsi = zsi + 1;
+            }
+            let mut ss1: *mut HirItem = ctx.hir.items;
+            while (ss1 as usize) != 0 {
+                if (unsafe { (*ss1).kind }) == HIR_ITEM_STATIC &&
+                   !(unsafe { (*ss1).is_tls }) &&
+                   (unsafe { (*ss1).abi.v }) == 0u32 &&
+                   pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unsafe { (*ss1).span.file.v }) {
+                    pipe_std_sym_insert(std_stat_cap, std_stat_keys, unsafe { (*ss1).symbol.v });
+                }
+                ss1 = unsafe { (*ss1).next };
+            }
+            let mut sbi: usize = 0;
+            while sbi < fn_count {
+                let sb_ptr = unsafe { *pipe_mir_body_ptr_at(bodies_buf, sbi) };
+                pipe_mark_body_static_refs(std_stat_cap, std_stat_keys, std_stat_hit, sb_ptr as *const MirBody);
+                sbi = sbi + 1;
+            }
+        }
+    }
+
+    // T784 (ADR-0064 D3): build symbol -> body index table and remaining-caller counts so each MIR body is released
+    // after codegen emits it and its remaining-caller count reaches zero (callee-first order).
+    let body_sym_cap = if fn_count > 0 { pipe_pow2_cap(fn_count) } else { 0 };
+    let body_sym_keys = if body_sym_cap > 0 {
+        arena_alloc_raw(
+            mut_view(ctx.backend_arena),
+            opts_mul_usize(body_sym_cap, size_of<u32>()),
+            align_of<u32>()
+        ) as *mut u32
+    } else {
+        0 as *mut u32
+    };
+    let body_sym_vals = if body_sym_cap > 0 {
+        arena_alloc_raw(
+            mut_view(ctx.backend_arena),
+            opts_mul_usize(body_sym_cap, size_of<u32>()),
+            align_of<u32>()
+        ) as *mut u32
+    } else {
+        0 as *mut u32
+    };
+    if body_sym_cap > 0 {
+        pipe_zero_u32_slice(body_sym_keys, body_sym_cap);
+        pipe_zero_u32_slice(body_sym_vals, body_sym_cap);
+        let mut bsi: usize = 0;
+        while bsi < fn_count {
+            let bs_it = unsafe { *pipe_hir_item_ptr_at(items_buf, bsi) };
+            pipe_body_sym_tab_insert(body_sym_cap, body_sym_keys, body_sym_vals, unsafe { (*bs_it).symbol.v }, bsi);
+            bsi = bsi + 1;
+        }
+    }
+    let rem_callers_buf = arena_alloc_raw(
+        mut_view(ctx.backend_arena),
+        opts_mul_usize(alloc_fn_cap, size_of<u32>()),
+        align_of<u32>()
+    ) as *mut u32;
+    let body_emitted_buf = arena_alloc_raw(mut_view(ctx.backend_arena), alloc_fn_cap, 1);
+    pipe_zero_u32_slice(rem_callers_buf, alloc_fn_cap);
+    let mut zei: usize = 0;
+    while zei < alloc_fn_cap {
+        unsafe { *(body_emitted_buf + zei) = 0u8; }
+        zei = zei + 1;
+    }
+    let cg_ti = ti_ptr as *const TypeInterner;
+    let mut cci: usize = 0;
+    while cci < fn_count {
+        let cb_ptr = unsafe { *pipe_mir_body_ptr_at(bodies_buf, cci) };
+        pipe_count_body_callees(
+            cci,
+            cb_ptr as *const MirBody,
+            cg_ti,
+            body_sym_cap,
+            body_sym_keys,
+            body_sym_vals,
+            rem_callers_buf
+        );
+        cci = cci + 1;
+    }
+
+    let mut fi: usize = 0;
     while fi < fn_count {
         let idx = (unsafe { *pipe_u32_at(order_buf, fi) }) as usize;
         let fn_item = unsafe { *pipe_hir_item_ptr_at(items_buf, idx) };
         let mir_body = unsafe { *pipe_mir_body_ptr_at(bodies_buf, idx) };
         let fn_ty = backend_resolve_item_fn_ty(
-            mut_view(ctx.backend_fn_arena),
+            mut_view(ctx.backend_arena),
             view(ctx.thir),
             fn_item as *const HirItem,
             mir_body as *const MirBody
         );
+        unsafe { *pipe_ax_type_ptr_at(fn_tys_buf, idx) = fn_ty; }
         let lir_fn_ty = fn_ty;
 
         let mut layout = X64FrameLayout {
@@ -9293,6 +9810,7 @@ fn driver_emit_objmodel_filtered_ex(
             v_err = backend_apply_debug_force_mverify(view(mv_force), err_fname_sv, v_err);
             if v_err != X64_VERIFY_OK {
                 backend_report_mverify_ice(mut_view(ctx.sess), unsafe { (*fn_item).span }, err_fname_sv, v_err);
+                pipe_release_all_mir_bodies(bodies_buf, body_arenas_buf, body_owned_buf, fn_count, poison_fn_arena);
                 coff_buf_free(mut_view(drectve_buf));
                 return false;
             }
@@ -9464,8 +9982,24 @@ fn driver_emit_objmodel_filtered_ex(
         // T782 (ADR-0064 D4): the function's bytes, relocations and symbols are in `obj` (which copies every name); its
         // LIR, machine IR, frame layout and fixups are dead - release them before the next function.
         backend_fn_arena_reset(mut_view(ctx.backend_fn_arena), poison_fn_arena);
+        // T784 (ADR-0064 D3): release this function's MIR body (and any already-emitted callees whose remaining-caller
+        // count just dropped to zero).
+        pipe_on_caller_emitted(
+            idx,
+            bodies_buf,
+            body_arenas_buf,
+            body_owned_buf,
+            body_emitted_buf,
+            rem_callers_buf,
+            cg_ti,
+            body_sym_cap,
+            body_sym_keys,
+            body_sym_vals,
+            poison_fn_arena
+        );
         fi = fi + 1;
     }
+    pipe_release_all_mir_bodies(bodies_buf, body_arenas_buf, body_owned_buf, fn_count, poison_fn_arena);
     // The last function is done: give the kept first chunk back too, so it is not live during object finishing and
     // the link (where small programs reach their heap peak). The arena stays usable (`arena_alloc_raw` re-creates it).
     arena_destroy(mut_view(ctx.backend_fn_arena));
@@ -9607,8 +10141,9 @@ fn driver_emit_objmodel_filtered_ex(
 
     pipe_emit_statics(
         mut_view(*ctx),
-        bodies_buf,
-        fn_count,
+        std_stat_cap,
+        std_stat_keys,
+        std_stat_hit,
         is_build_mode,
         for_lib,
         for_obj,
@@ -9841,7 +10376,7 @@ fn driver_emit_objmodel_filtered_ex(
             pipe_emit_axmeta_section(
                 mut_view(*ctx),
                 items_buf as *const *mut HirItem,
-                bodies_buf as *const *mut MirBody,
+                fn_tys_buf as *const *const AxType,
                 fn_count,
                 for_lib,
                 for_obj,

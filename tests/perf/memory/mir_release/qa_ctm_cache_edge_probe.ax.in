@@ -1,0 +1,131 @@
+// QA adversarial probe for T784 (ADR-0064 D3, SPEC-76 AXS-MEM-012):
+// exercises multi-entry LRU eviction, slot-cap eviction, key replacement with size change,
+// zero-length entry, `ctm_cache_retain`, corrupt-entry eviction on lookup, and heap accounting.
+module main
+
+use std.core.host.heap_stats
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_new
+use compiler.kernel.arena.arena_destroy
+use compiler.driver.ctm_cache.CtmDigest
+use compiler.driver.ctm_cache.CtmCache
+use compiler.driver.ctm_cache.ctm_cache_new_with_cap_bytes
+use compiler.driver.ctm_cache.ctm_cache_bytes_used
+use compiler.driver.ctm_cache.ctm_cache_store
+use compiler.driver.ctm_cache.ctm_cache_lookup
+use compiler.driver.ctm_cache.ctm_cache_retain
+use compiler.driver.ctm_cache.ctm_cache_free
+
+@intrinsic fn address_of_mut<T>(x: mut_view<T>) -> *mut T { 0 as *mut T }
+
+fn heap_live_now() -> u64 {
+    let mut raw: [4]u64 = [0u64; 4];
+    let _ = unsafe { heap_stats(address_of_mut(raw[0]) as *mut u64) };
+    raw[0]
+}
+
+pub fn main() -> i32 {
+    let mut arena = arena_new();
+    let live0 = heap_live_now();
+
+    let k1 = CtmDigest { a: 101u64, b: 1u64 };
+    let k2 = CtmDigest { a: 102u64, b: 2u64 };
+    let k3 = CtmDigest { a: 103u64, b: 3u64 };
+    let k4 = CtmDigest { a: 104u64, b: 4u64 };
+
+    let mut b48a: [48]u8 = [1u8; 48];
+    let mut b48b: [48]u8 = [2u8; 48];
+    let mut b96: [96]u8 = [3u8; 96];
+    let mut b16: [16]u8 = [4u8; 16];
+    let mut out_p: *mut u8 = 0 as *mut u8;
+    let mut out_n: usize = 0;
+
+    // 1. Multi-entry eviction in a single store: 48 + 48 = 96 <= 128; storing 96 must evict BOTH entries.
+    let mut c1 = ctm_cache_new_with_cap_bytes(mut_view(arena), 8, 128);
+    if !ctm_cache_store(mut_view(c1), mut_view(arena), k1, unsafe { address_of_mut(b48a[0]) as *const u8 }, 48) {
+        return 10;
+    }
+    if !ctm_cache_store(mut_view(c1), mut_view(arena), k2, unsafe { address_of_mut(b48b[0]) as *const u8 }, 48) {
+        return 11;
+    }
+    if !ctm_cache_store(mut_view(c1), mut_view(arena), k3, unsafe { address_of_mut(b96[0]) as *const u8 }, 96) {
+        return 12;
+    }
+    if ctm_cache_bytes_used(view(c1)) != 96 || c1.count != 1 || c1.evictions != 2u32 {
+        return 13;
+    }
+    if ctm_cache_lookup(mut_view(c1), k1, mut_view(out_p), mut_view(out_n)) {
+        return 14;
+    }
+    if ctm_cache_lookup(mut_view(c1), k2, mut_view(out_p), mut_view(out_n)) {
+        return 15;
+    }
+    if !ctm_cache_lookup(mut_view(c1), k3, mut_view(out_p), mut_view(out_n)) || out_n != 96 || (unsafe { *out_p }) != 3u8 {
+        return 16;
+    }
+
+    // 2. Replace existing key with smaller payload (96 -> 16) updates bytes_used accurately.
+    if !ctm_cache_store(mut_view(c1), mut_view(arena), k3, unsafe { address_of_mut(b16[0]) as *const u8 }, 16) {
+        return 17;
+    }
+    if ctm_cache_bytes_used(view(c1)) != 16 || c1.count != 1 {
+        return 18;
+    }
+
+    // 3. Zero-length entry stores, looks up, and frees cleanly.
+    if !ctm_cache_store(mut_view(c1), mut_view(arena), k4, unsafe { address_of_mut(b16[0]) as *const u8 }, 0) {
+        return 19;
+    }
+    if ctm_cache_bytes_used(view(c1)) != 16 || c1.count != 2 {
+        return 20;
+    }
+    if !ctm_cache_lookup(mut_view(c1), k4, mut_view(out_p), mut_view(out_n)) || out_n != 0 {
+        return 21;
+    }
+
+    // 4. Corrupt entry detected on lookup is removed and bytes_used drops.
+    if !ctm_cache_lookup(mut_view(c1), k3, mut_view(out_p), mut_view(out_n)) {
+        return 22;
+    }
+    unsafe { *out_p = 99u8; }
+    if ctm_cache_lookup(mut_view(c1), k3, mut_view(out_p), mut_view(out_n)) {
+        return 23;
+    }
+    if c1.corrupt != 1u32 || ctm_cache_bytes_used(view(c1)) != 0 || c1.count != 1 {
+        return 24;
+    }
+    ctm_cache_free(mut_view(c1));
+
+    // 5. Slot-cap eviction (cap=2, generous max_bytes=1024) + retain drops non-live entries.
+    let mut c2 = ctm_cache_new_with_cap_bytes(mut_view(arena), 2, 1024);
+    if !ctm_cache_store(mut_view(c2), mut_view(arena), k1, unsafe { address_of_mut(b16[0]) as *const u8 }, 16) {
+        return 30;
+    }
+    if !ctm_cache_store(mut_view(c2), mut_view(arena), k2, unsafe { address_of_mut(b16[0]) as *const u8 }, 16) {
+        return 31;
+    }
+    // Touch k1 so k2 is LRU, then store k3 -> must evict k2 by slot cap.
+    if !ctm_cache_lookup(mut_view(c2), k1, mut_view(out_p), mut_view(out_n)) {
+        return 32;
+    }
+    if !ctm_cache_store(mut_view(c2), mut_view(arena), k3, unsafe { address_of_mut(b48a[0]) as *const u8 }, 48) {
+        return 33;
+    }
+    if c2.count != 2 || c2.evictions != 1u32 || ctm_cache_bytes_used(view(c2)) != 64 {
+        return 34;
+    }
+    let mut live_keys: [1]CtmDigest = [k1];
+    let removed = ctm_cache_retain(mut_view(c2), unsafe { address_of_mut(live_keys[0]) as *const CtmDigest }, 1);
+    if removed != 1 || c2.count != 1 || ctm_cache_bytes_used(view(c2)) != 16 {
+        return 35;
+    }
+    ctm_cache_free(mut_view(c2));
+    arena_destroy(mut_view(arena));
+
+    let live1 = heap_live_now();
+    if live1 > live0 {
+        return 40;
+    }
+    print("QA_CTM_CACHE_EDGE=OK\n");
+    0
+}
