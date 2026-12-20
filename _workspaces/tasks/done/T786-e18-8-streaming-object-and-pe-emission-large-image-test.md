@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T785, T781, T554]
 priority: 55
-status: doing
+status: done
 attempts: 1
 paths: [compiler/link, compiler/driver/pipeline.ax, tests/link/large_image, tools/gen_coff_obj.py]
 locks: [compiler/driver/stages, compiler/obj, tests/perf/memory]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-27-separate-compilation-linker-v2.md]
 covers: [REQ-OWNER-012, REQ-LNK-627]
 started: 2026-12-20 17:55:50
-agent: T786-impl
+finished: 2026-12-20 21:22:35
 ---
 # T786 — E18.8 — Streaming emission: link from the object model without a full COFF copy, PE written section by section; 300 MB image test
 
@@ -52,3 +52,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
 - 2026-12-20 17:55:50 started (attempt 1) T786-impl
+- 2026-12-20 21:22:35 accepted by QA -> done

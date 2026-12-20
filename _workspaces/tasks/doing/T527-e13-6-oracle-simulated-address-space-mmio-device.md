@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T502, T526]
 priority: 176
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/interp, tests/run/fixed_addr_oracle]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0071, 0097, tasks/0328]
 covers: [REQ-OWNER-008, REQ-OWNER-003]
+started: 2026-12-20 19:40:51
+agent: T527-impl
 ---
 # T527 — E13.6 — Oracle simulated address space & scriptable MMIO/UART/vector-table device model for @at / @addr
 
@@ -39,3 +41,4 @@ Implement the MIR oracle (`--interp`) simulated physical/virtual address space a
 
 ## Log
 - 2026-11-03 02:05:00 created by T213 (P13 phase planning)
+- 2026-12-20 19:40:51 started (attempt 1) T527-impl

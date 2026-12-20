@@ -26,6 +26,7 @@ Sizes accept decimal or 0x-hex. Python 3 standard library only; deterministic ou
 """
 
 import argparse
+import random
 import struct
 import sys
 
@@ -129,6 +130,149 @@ def build(mode, bss_name, bss_size, target_offset):
     return build_coff(sections, symbols)
 
 
+FNV_OFFSET_BASIS = 14695981039346656037
+FNV_PRIME = 1099511628211
+FNV_MASK = 0xFFFFFFFFFFFFFFFF
+LARGE_CHUNK = 1 << 20  # 1 MiB streaming chunk
+BOUNDARY_FN_OFF = (1 << 20) - 5  # +3 -> 0xFFFFE, straddles the 1 MiB boundary
+
+
+def large_sample_offsets(rdata_size):
+    """Fixed byte offsets sampled across `.rdata` by the large-image test (all within [0, rdata_size))."""
+    q1 = rdata_size // 4
+    mid = rdata_size // 2
+    q3 = (rdata_size * 3) // 4
+    end = rdata_size - 64
+    return [
+        0, 1, 7, 63, 4095, 4096,
+        (1 << 20) - 1, 1 << 20, (1 << 20) + 1,
+        q1, q1 + 17, q1 + 63,
+        mid, mid + 31, mid + 63,
+        q3, q3 + 19, q3 + 63,
+        end, end + 15, end + 63,
+    ]
+
+
+def fnv1a_step(h, byte_val):
+    return ((h ^ (byte_val & 0xFF)) * FNV_PRIME) & FNV_MASK
+
+
+def write_large_coff(out_path, rdata_size, text_size, seed):
+    """Stream-writes a COFF x64 object with `text_size` bytes of `.text` and `rdata_size` bytes of pseudo-random
+    `.rdata` (T786, ADR-0064 D4). Never holds the whole image in memory. Returns the expected 64-bit FNV-1a checksum."""
+    assert text_size >= (1 << 20) + 64, "text_size must be at least 1 MiB + 64 bytes"
+    assert rdata_size >= 1 << 20, "rdata_size must be at least 1 MiB"
+    assert text_size + rdata_size <= 0x70000000, "combined size must fit in 32-bit COFF offsets and < 2 GiB PE"
+
+    q1 = rdata_size // 4
+    mid = rdata_size // 2
+    q3 = (rdata_size * 3) // 4
+    end = rdata_size - 64
+    tail_off = text_size - 16
+
+    lea_ret = bytes([0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3])                 # lea rax,[rip+sym]; ret
+    lea_load_ret = bytes([0x48, 0x8D, 0x05, 0, 0, 0, 0, 0x0F, 0xB6, 0x00, 0xC3])  # lea rax,[rip+sym]; movzx eax,[rax]; ret
+
+    # Symbols (all <= 8 ASCII chars -> no string table needed):
+    #   0: lg_r0   (.rdata + 0)
+    #   1: lg_rq1  (.rdata + q1)
+    #   2: lg_rmid (.rdata + mid)
+    #   3: lg_rq3  (.rdata + q3)
+    #   4: lg_rend (.rdata + end)
+    #   5: lg_p0   (.text + 0)
+    #   6: lg_pmid (.text + 16)
+    #   7: lg_pend (.text + 32)
+    #   8: lg_bnd  (.text + BOUNDARY_FN_OFF)
+    #   9: lg_tail (.text + tail_off)
+    symbols = [
+        sym_record("lg_r0", 0, 2, IMAGE_SYM_CLASS_EXTERNAL),
+        sym_record("lg_rq1", q1, 2, IMAGE_SYM_CLASS_EXTERNAL),
+        sym_record("lg_rmid", mid, 2, IMAGE_SYM_CLASS_EXTERNAL),
+        sym_record("lg_rq3", q3, 2, IMAGE_SYM_CLASS_EXTERNAL),
+        sym_record("lg_rend", end, 2, IMAGE_SYM_CLASS_EXTERNAL),
+        sym_record("lg_p0", 0, 1, IMAGE_SYM_CLASS_EXTERNAL, 0x20),
+        sym_record("lg_pmid", 16, 1, IMAGE_SYM_CLASS_EXTERNAL, 0x20),
+        sym_record("lg_pend", 32, 1, IMAGE_SYM_CLASS_EXTERNAL, 0x20),
+        sym_record("lg_bnd", BOUNDARY_FN_OFF, 1, IMAGE_SYM_CLASS_EXTERNAL, 0x20),
+        sym_record("lg_tail", tail_off, 1, IMAGE_SYM_CLASS_EXTERNAL, 0x20),
+    ]
+    text_relocs = [
+        (3, 0, IMAGE_REL_AMD64_REL32),
+        (19, 2, IMAGE_REL_AMD64_REL32),
+        (35, 4, IMAGE_REL_AMD64_REL32),
+        (BOUNDARY_FN_OFF + 3, 1, IMAGE_REL_AMD64_REL32),
+        (tail_off + 3, 4, IMAGE_REL_AMD64_REL32),
+    ]
+
+    hdr_size = 20 + 40 * 2
+    text_raw_ptr = hdr_size
+    rdata_raw_ptr = text_raw_ptr + text_size
+    reloc_ptr = rdata_raw_ptr + rdata_size
+    sym_ptr = reloc_ptr + 10 * len(text_relocs)
+
+    offsets = large_sample_offsets(rdata_size)
+    offset_set = set(offsets)
+    sampled = {}
+
+    rng = random.Random(seed)
+    with open(out_path, "wb") as f:
+        # 1. File header + 2 section headers
+        f.write(struct.pack("<HHIIIHH", IMAGE_FILE_MACHINE_AMD64, 2, 0, sym_ptr, len(symbols), 0, 0))
+        f.write(struct.pack("<8sIIIIIIHHI", b".text".ljust(8, b"\0"), 0, 0, text_size, text_raw_ptr,
+                            reloc_ptr, 0, len(text_relocs), 0, SCN_CODE_X16_RX))
+        f.write(struct.pack("<8sIIIIIIHHI", b".rdata".ljust(8, b"\0"), 0, 0, rdata_size, rdata_raw_ptr,
+                            0, 0, 0, 0, SCN_RDATA_X4_R))
+
+        # 2. `.text` (streamed in 1 MiB chunks, patched with the 5 tiny functions)
+        patches = [
+            (0, lea_ret),
+            (16, lea_ret),
+            (32, lea_ret),
+            (BOUNDARY_FN_OFF, lea_load_ret),
+            (tail_off, lea_load_ret),
+        ]
+        pos = 0
+        while pos < text_size:
+            n = min(LARGE_CHUNK, text_size - pos)
+            buf = bytearray(b"\x90" * n)
+            for p_off, p_bytes in patches:
+                p_end = p_off + len(p_bytes)
+                if p_end > pos and p_off < pos + n:
+                    s0 = max(p_off, pos)
+                    s1 = min(p_end, pos + n)
+                    buf[s0 - pos:s1 - pos] = p_bytes[s0 - p_off:s1 - p_off]
+            f.write(buf)
+            pos += n
+
+        # 3. `.rdata` (streamed in 1 MiB deterministic pseudo-random chunks)
+        pos = 0
+        while pos < rdata_size:
+            n = min(LARGE_CHUNK, rdata_size - pos)
+            chunk = rng.randbytes(n)
+            for off in offset_set:
+                if pos <= off < pos + n:
+                    sampled[off] = chunk[off - pos]
+            f.write(chunk)
+            pos += n
+
+        # 4. Relocations + Symbol Table + empty String Table
+        for (o, idx, typ) in text_relocs:
+            f.write(struct.pack("<IIH", o, idx, typ))
+        for rec in symbols:
+            f.write(rec)
+        f.write(struct.pack("<I", 4))
+
+    h = FNV_OFFSET_BASIS
+    for off in offsets:
+        h = fnv1a_step(h, sampled[off])
+    # Also fold in the 3 extra reads checked by main: mid[0], end[0], lg_bnd(), lg_tail()
+    h = fnv1a_step(h, sampled[mid])
+    h = fnv1a_step(h, sampled[end])
+    h = fnv1a_step(h, sampled[q1])
+    h = fnv1a_step(h, sampled[end])
+    return h
+
+
 def parse_size(text):
     return int(text, 0)
 
@@ -136,11 +280,20 @@ def parse_size(text):
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("out")
-    ap.add_argument("--mode", choices=("ref", "noref"), default="ref")
+    ap.add_argument("--mode", choices=("ref", "noref", "large"), default="ref")
     ap.add_argument("--bss-size", type=parse_size, default=0x1000)
     ap.add_argument("--target-offset", type=parse_size, default=0)
     ap.add_argument("--bss-name", default=".bss")
+    ap.add_argument("--rdata-size", type=parse_size, default=300 * 1024 * 1024)
+    ap.add_argument("--text-size", type=parse_size, default=4 * 1024 * 1024)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--print-checksum", action="store_true")
     args = ap.parse_args(argv[1:])
+    if args.mode == "large":
+        csum = write_large_coff(args.out, args.rdata_size, args.text_size, args.seed)
+        if args.print_checksum:
+            print("%016x" % csum)
+        return 0
     data = build(args.mode, args.bss_name, args.bss_size, args.target_offset)
     with open(args.out, "wb") as f:
         f.write(data)
