@@ -302,6 +302,8 @@ use compiler.backend.session.backend_alloc_anon_fn_sym
 use compiler.backend.session.backend_report_ice
 use compiler.backend.session.backend_report_mverify_ice
 use compiler.backend.session.backend_read_debug_force_mverify
+use compiler.backend.session.backend_read_debug_poison_arena
+use compiler.backend.session.backend_fn_arena_reset
 use compiler.backend.session.backend_apply_debug_force_mverify
 use compiler.source.span.span_none
 use compiler.backend.session.backend_resolve_item_fn_ty
@@ -824,6 +826,7 @@ fn pipe_mem_wanted(dopts: view<DriverOptions>) -> bool {
 // Arenas counted in `arenas` (everything the context owns; the lists are the `a_*` fields of `MemSample`):
 //   lex    = `lex_res.arena` (token strings)          parse   = `parse_arena`         resolve = `resolve_arena`
 //   hir    = `hir_arena` (HIR + mono instances)       mir     = `mir_arena`           backend = `backend_arena`
+//            + `backend_fn_arena` (T782: per-function, reset after each function; 0 between functions)
 //   thir   = `thir.interner.arena` (type interner)    sess    = `sess.arena` + `sess.interner.bytes` (strings)
 //            + `sess.source_db.arena` (source text)   proj    = `proj.arena` (paths, manifest, std index)
 fn mem_take_arenas(ctx: mut_view<PipelineCtx>, s: mut_view<MemSample>) {
@@ -832,7 +835,8 @@ fn mem_take_arenas(ctx: mut_view<PipelineCtx>, s: mut_view<MemSample>) {
     s.a_resolve = arena_bytes_requested(view(ctx.resolve_arena)) as u64;
     s.a_hir = arena_bytes_requested(view(ctx.hir_arena)) as u64;
     s.a_mir = arena_bytes_requested(view(ctx.mir_arena)) as u64;
-    s.a_backend = arena_bytes_requested(view(ctx.backend_arena)) as u64;
+    s.a_backend = (arena_bytes_requested(view(ctx.backend_arena)) as u64) +
+        (arena_bytes_requested(view(ctx.backend_fn_arena)) as u64);
     s.a_thir = arena_bytes_requested(view(ctx.thir.interner.arena)) as u64;
     s.a_sess = (arena_bytes_requested(view(ctx.sess.arena)) as u64) +
         (arena_bytes_requested(view(ctx.sess.interner.bytes)) as u64) +
@@ -1301,6 +1305,9 @@ pub struct PipelineCtx {
     pub hir_arena: Arena,
     pub mir_arena: Arena,
     pub backend_arena: Arena,
+    // T782 (ADR-0064 D3/D4): per-function backend data (LIR, machine IR, frame layout, regalloc tables, branch fixups),
+    // reset after each function is appended to the object model; `backend_arena` keeps what outlives one function.
+    pub backend_fn_arena: Arena,
     pub ast: Ast,
     pub rmap: ResolveMap,
     pub hir: HirFile,
@@ -1352,6 +1359,7 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     opts_arena_init(mut_view(ctx.hir_arena));
     opts_arena_init(mut_view(ctx.mir_arena));
     opts_arena_init(mut_view(ctx.backend_arena));
+    opts_arena_init(mut_view(ctx.backend_fn_arena));
     ctx.ast.items = 0 as *mut AstItem;
     ctx.rmap.node_map.keys = 0 as *mut usize;
     ctx.rmap.node_map.vals = 0 as *mut SymbolId;
@@ -1422,6 +1430,7 @@ pub fn pipeline_ctx_free(ctx: mut_view<PipelineCtx>) {
     }
     resolve_map_free(mut_view(ctx.rmap));
     thir_free(mut_view(ctx.thir));
+    arena_destroy(mut_view(ctx.backend_fn_arena));
     arena_destroy(mut_view(ctx.backend_arena));
     arena_destroy(mut_view(ctx.mir_arena));
     arena_destroy(mut_view(ctx.hir_arena));
@@ -9167,12 +9176,13 @@ fn driver_emit_objmodel_filtered_ex(
     let mv_force = backend_read_debug_force_mverify(mut_view(ctx.backend_arena));
     let mut drectve_buf = coff_buf_with_capacity(64);
     let mut fi: usize = 0;
+    let poison_fn_arena = backend_read_debug_poison_arena();
     while fi < fn_count {
         let idx = (unsafe { *pipe_u32_at(order_buf, fi) }) as usize;
         let fn_item = unsafe { *pipe_hir_item_ptr_at(items_buf, idx) };
         let mir_body = unsafe { *pipe_mir_body_ptr_at(bodies_buf, idx) };
         let fn_ty = backend_resolve_item_fn_ty(
-            mut_view(ctx.backend_arena),
+            mut_view(ctx.backend_fn_arena),
             view(ctx.thir),
             fn_item as *const HirItem,
             mir_body as *const MirBody
@@ -9188,7 +9198,7 @@ fn driver_emit_objmodel_filtered_ex(
         let mut mi_body: *mut X64MIBody = 0 as *mut X64MIBody;
         bt0 = bt_add(mut_view(*ctx), BT_ENCODE, bt0);
         let mut v_err = backend_lower_fn_to_mc_checked_hardened(
-            mut_view(ctx.backend_arena),
+            mut_view(ctx.backend_fn_arena),
             mir_body,
             hir_ptr,
             ti_ptr,
@@ -9207,7 +9217,7 @@ fn driver_emit_objmodel_filtered_ex(
         if v_err != X64_VERIFY_OK || mv_force.code != X64_VERIFY_OK {
             let err_fname_id_v = unsafe { (*fn_item).name.v };
             let err_fname_sv = if err_fname_id_v == 0u32 {
-                backend_alloc_anon_fn_sym(mut_view(ctx.backend_arena), unsafe { (*fn_item).symbol.v })
+                backend_alloc_anon_fn_sym(mut_view(ctx.backend_fn_arena), unsafe { (*fn_item).symbol.v })
             } else {
                 interner_get(view(ctx.sess.interner), StrId { v: err_fname_id_v })
             };
@@ -9220,16 +9230,16 @@ fn driver_emit_objmodel_filtered_ex(
         }
         // T513: `@section("...")` places the function in a custom code section; `@naked` / `extern "interrupt"` select the frame kind.
         let fn_sec_v: u32 = pipe_fn_section_id_v(
-            mut_view(ctx.backend_arena),
+            mut_view(ctx.backend_fn_arena),
             mut_view(*obj),
             fn_item as *const HirItem,
             view(ctx.sess.interner),
             text_id_v
         );
-        pipe_apply_frame_kind(mut_view(ctx.backend_arena), fn_item as *const HirItem, view(ctx.sess.interner), mut_view(layout));
+        pipe_apply_frame_kind(mut_view(ctx.backend_fn_arena), fn_item as *const HirItem, view(ctx.sess.interner), mut_view(layout));
 
         backend_emit_fn_strings_rdata(
-            mut_view(ctx.backend_arena),
+            mut_view(ctx.backend_fn_arena),
             unsafe { mut_view(*mi_body) },
             mut_view(*obj),
             SectionId { v: rdata_id_v },
@@ -9259,7 +9269,7 @@ fn driver_emit_objmodel_filtered_ex(
 
         if is_build_mode {
             driver_emit_build_mi_body_obj(
-                mut_view(ctx.backend_arena),
+                mut_view(ctx.backend_fn_arena),
                 SectionId { v: fn_sec_v },
                 SectionId { v: rdata_id_v },
                 unsafe { view(*mi_body) },
@@ -9295,7 +9305,7 @@ fn driver_emit_objmodel_filtered_ex(
         let func_size = func_end - func_start;
         let fname_id_v = unsafe { (*fn_item).name.v };
         let fname_sv = if fname_id_v == 0u32 {
-            backend_alloc_anon_fn_sym(mut_view(ctx.backend_arena), unsafe { (*fn_item).symbol.v })
+            backend_alloc_anon_fn_sym(mut_view(ctx.backend_fn_arena), unsafe { (*fn_item).symbol.v })
         } else {
             interner_get(view(ctx.sess.interner), StrId { v: fname_id_v })
         };
@@ -9360,7 +9370,7 @@ fn driver_emit_objmodel_filtered_ex(
         }
         if is_build_mode && !for_lib && pipe_item_has_entry_attr(fn_item as *const HirItem, view(ctx.sess.interner)) {
             pipe_emit_dll_entry_alias(
-                mut_view(ctx.backend_arena),
+                mut_view(ctx.backend_fn_arena),
                 fn_ty,
                 view(ctx.thir.interner),
                 mut_view(*obj),
@@ -9370,7 +9380,7 @@ fn driver_emit_objmodel_filtered_ex(
             );
         }
         if is_build_mode && !for_lib && pipe_sv_is_main(view(fname_sv)) {
-            let ax_main_sv = pipe_str_in_arena(mut_view(ctx.backend_arena), 119, 7);
+            let ax_main_sv = pipe_str_in_arena(mut_view(ctx.backend_fn_arena), 119, 7);
             let _ = objmodel_add_symbol_bytes(
                 mut_view(*obj),
                 ax_main_sv.ptr,
@@ -9382,8 +9392,14 @@ fn driver_emit_objmodel_filtered_ex(
             );
         }
 
+        // T782 (ADR-0064 D4): the function's bytes, relocations and symbols are in `obj` (which copies every name); its
+        // LIR, machine IR, frame layout and fixups are dead - release them before the next function.
+        backend_fn_arena_reset(mut_view(ctx.backend_fn_arena), poison_fn_arena);
         fi = fi + 1;
     }
+    // The last function is done: give the kept first chunk back too, so it is not live during object finishing and
+    // the link (where small programs reach their heap peak). The arena stays usable (`arena_alloc_raw` re-creates it).
+    arena_destroy(mut_view(ctx.backend_fn_arena));
 
     // T513 (SPEC-52 AXS-FRE-011): a freestanding / kernel image with a `@panic_handler` defines `axiom_panic(ptr, len)` as
     // a thunk that builds the `PanicInfo` descriptor and calls the user handler (without it the linker defines the `ud2` trap).

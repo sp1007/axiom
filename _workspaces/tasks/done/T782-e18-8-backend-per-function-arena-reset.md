@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T781]
 priority: 50
-status: doing
+status: done
 attempts: 1
 paths: [compiler/backend, compiler/driver/pipeline.ax, tests/perf/memory]
 locks: [compiler/driver/stages, compiler/kernel/arena.ax]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
 started: 2026-12-20 02:25:47
-agent: T782-impl
+finished: 2026-12-20 08:02:39
 ---
 # T782 — E18.8 — Function-at-a-time backend: per-function arena reset after encode (AXS-MEM-005)
 
@@ -51,3 +51,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
 - 2026-12-20 02:25:47 started (attempt 1) T782-impl
+- 2026-12-20 08:02:39 accepted by QA -> done
