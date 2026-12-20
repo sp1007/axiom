@@ -16,6 +16,9 @@ use std.text.string.string_new
 use std.text.string.string_with_capacity
 use std.text.string.string_clone
 use std.time.Duration
+use std.core.result.Result
+use std.panic.catch_unwind
+use std.panic.PanicError
 pub use std.thread.local.LocalKey
 pub use std.thread.local.local_key_new
 pub use std.thread.local.local_key_new_with_drop
@@ -156,6 +159,26 @@ impl ThreadPanic {
     }
 }
 
+// Owned copy of the `{ ptr, len }` panic message of a caught panic (the payload may point into storage of the
+// thread that is about to end).
+fn panic_message_to_string(m: Str) -> String {
+    let p = unsafe { *(address_of(m) as *const usize) } as *const u8;
+    let n = unsafe { *((address_of(m) as usize + 8usize) as *const usize) };
+    if n == 0 || (p as usize) == 0 {
+        return string_new();
+    }
+    let mut out = string_with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        unsafe {
+            *(out.ptr + i) = *((p as usize + i) as *const u8);
+        }
+        i = i + 1;
+    }
+    out.len = n;
+    out
+}
+
 fn make_thread_panic(tid: ThreadId) -> ThreadPanic {
     ThreadPanic {
         message: str_to_owned_string("child thread panicked"),
@@ -203,6 +226,25 @@ unsafe fn spawn_slot_new(stack_size: usize, closure_ptr: *mut u8) -> *mut SpawnS
     (*s).val_ptr = 0 as *mut u8;
     (*s).cleanup_fn = __ax_thread_self_entry;
     s
+}
+
+// Hand-off of the boxed closure to `ax_spawn_run_closure` (`catch_unwind` takes a capture-less `fn() -> T`). Per
+// thread: written by the thread's own trampoline right before the boundary and read once inside it.
+@thread_local
+static mut SPAWN_RUN_CLOSURE: *mut u8 = 0 as *mut u8;
+
+// The body run inside the thread-root catch boundary: moves the closure out of its box, frees the box, calls it.
+fn ax_spawn_run_closure<F: FnOnce<T> + Send, T: Send>() -> T {
+    let c_ptr = unsafe { SPAWN_RUN_CLOSURE };
+    unsafe {
+        SPAWN_RUN_CLOSURE = 0 as *mut u8;
+    }
+    let f_box = c_ptr as *mut F;
+    let f_val = unsafe { *f_box };
+    unsafe {
+        heap_free(c_ptr, box_size(size_of<F>()), box_align(align_of<F>()));
+    }
+    f_val()
 }
 
 unsafe fn ax_spawn_trampoline<F: FnOnce<T> + Send, T: Send>(raw_typed: *mut (F, T)) -> i64 {
@@ -274,17 +316,29 @@ unsafe fn ax_spawn_trampoline<F: FnOnce<T> + Send, T: Send>(raw_typed: *mut (F, 
         return 0i64;
     }
 
-    let c_ptr = (*slot).closure_ptr;
+    // Thread root (T586, SPEC-54 AXS-PAN-004 item 3): the closure runs inside a catch boundary. Under `--panic unwind` a
+    // panic that escapes it has already unwound the closure's frames (their `Drop`s ran); the thread then ends normally
+    // with `Err(ThreadPanic)` carrying the panic message as its result and the status 101, which `join` reports and the
+    // scope drain counts as a panicked thread. Under `--panic abort` `catch_unwind` is a plain call and a panic is
+    // contained by the thread runtime's panic hook (std/sys/windows/thread.ax, phase 3 below).
+    SPAWN_RUN_CLOSURE = (*slot).closure_ptr;
     (*slot).closure_ptr = 0 as *mut u8;
-    let f_box = c_ptr as *mut F;
-    let f_val = *f_box;
-    heap_free(c_ptr, box_size(size_of<F>()), box_align(align_of<F>()));
-
-    let out_val: T = f_val();
+    let caught: Result<T, PanicError> = catch_unwind<T>(ax_spawn_run_closure<F, T>);
+    let mut status: i64 = 0i64;
+    let res: Result<T, ThreadPanic> = match caught {
+        Result.Ok(out_val) => Result.Ok(out_val),
+        Result.Err(e) => {
+            status = 101i64;
+            Result.Err(ThreadPanic {
+                message: panic_message_to_string(e.message),
+                thread_id: ThreadId { id: (*slot).assigned_tid },
+            })
+        },
+    };
     thread_local_cleanup();
     let v_raw = heap_alloc(res_sz, res_al);
     let v_box = v_raw as *mut Result<T, ThreadPanic>;
-    *v_box = Result.Ok(out_val);
+    *v_box = res;
     (*slot).val_ptr = v_raw;
 
     let prev = (*slot).lifecycle.fetch_or(FLAG_CHILD_DONE, Ordering.AcqRel);
@@ -297,7 +351,7 @@ unsafe fn ax_spawn_trampoline<F: FnOnce<T> + Send, T: Send>(raw_typed: *mut (F, 
         (*slot).magic = 0u64;
         heap_free(raw, size_of<SpawnSlot>(), align_of<SpawnSlot>());
     }
-    0i64
+    status
 }
 
 unsafe fn spawn_raw_slot<F: FnOnce<T> + Send, T: Send>(f: F, stack_size: usize, _t_tag: *const T) -> *mut SpawnSlot {
@@ -383,7 +437,9 @@ impl<T> JoinHandle<T> {
         let rc = unsafe { thread_join(h, address_of_mut(ret_code)) };
         let s = raw as *mut SpawnSlot;
         let cfn = unsafe { (*s).cleanup_fn };
-        if rc != 0i64 || ret_code != 0i64 || (unsafe { (*s).val_ptr } as usize) == 0 {
+        // A stored result wins: a thread whose panic was caught at its root (unwind mode) ends with status 101 and an
+        // `Err(ThreadPanic)` result; one contained by the panic hook (abort mode) stored none.
+        if rc != 0i64 || (unsafe { (*s).val_ptr } as usize) == 0 {
             unsafe {
                 (*s).phase = 3u32;
                 let _ = cfn(raw);
@@ -553,7 +609,7 @@ impl<T> ScopedJoinHandle<T> {
         let mut ret_code: i64 = 0i64;
         let rc = unsafe { thread_join(h, address_of_mut(ret_code)) };
         let cfn = unsafe { (*sp).cleanup_fn };
-        if rc != 0i64 || ret_code != 0i64 || (unsafe { (*sp).val_ptr } as usize) == 0 {
+        if rc != 0i64 || (unsafe { (*sp).val_ptr } as usize) == 0 {
             unsafe {
                 (*sp).phase = 3u32;
                 let _ = cfn(sp as *mut u8);

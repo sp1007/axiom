@@ -8,14 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T577, T585, T536b]
 priority: 35
-status: doing
+status: done
 attempts: 1
 paths: [std/sys/windows/thread.ax, std/thread/mod.ax, compiler/link/import.ax, tests/run/thread_panic_unwind]
 locks: [std/core/host.ax]
 spec: [spec/SPEC-54-panic-unwinding.md, spec/SPEC-32-threads-sync.md, spec/decisions/ADR-0063-async-task-panic-payload-accessor.md, _workspaces/reports/T577-qa.md]
 covers: [REQ-CONC-037, REQ-CONC-081, REQ-ERR-049]
 started: 2026-12-20 07:49:10
-agent: T586-impl
+finished: 2026-12-20 10:39:08
 ---
 # T586 — Contain an uncaught panic of a spawned OS thread under `--panic unwind`
 
@@ -84,3 +84,4 @@ status 127 (unhandled SEH exception outside `__ax_main_guard`, which guards `mai
 ## Log
 - 2026-12-18 created by architect (T577 follow-up: QA Follow-up 2; semantics decided = thread death contained, SPEC-54 AXS-PAN-004.3)
 - 2026-12-20 07:49:10 started (attempt 1) T586-impl
+- 2026-12-20 10:39:08 accepted by QA -> done

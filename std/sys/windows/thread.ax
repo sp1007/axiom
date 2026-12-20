@@ -19,6 +19,18 @@ module std.sys.windows.thread
 // Under `--panic unwind` the executor's task-boundary `catch_unwind` (tcb_poll_fn) catches first, so the flag only
 // decides the abort-mode outcome. The MIR interpreter's thread scheduler honours the same tag
 // (compiler/interp/interp.ax sched_thread_panic_death).
+//
+// Thread root guard under `--panic unwind` (T586, SPEC-54 AXS-PAN-004 item 3, REQ-CONC-037): a panic raises an SEH
+// exception and never reaches the panic hook, so win_thread_trampoline runs the entry of every contained thread inside
+// `std.panic.catch_unwind` (win_thread_run_entry). A panic that escapes the entry has unwound the thread's frames
+// (their `Drop`s ran, inner to outer); the trampoline then marks the slot exactly as win_thread_panic_contain does
+// (panicked, ret_val = -101, std.thread packet DONE bit, detached cleanup) and returns, ending only that thread. Under
+// `--panic abort` `catch_unwind` is a plain call: the hook path above is unchanged. An `uncontained` thread (executor
+// worker) calls its entry directly in both modes.
+
+use std.core.result.Result
+use std.panic.catch_unwind
+use std.panic.PanicError
 
 @link("kernel32")
 extern "system" {
@@ -216,6 +228,33 @@ unsafe fn win_rt_get() -> *mut WinThreadRt {
     rt
 }
 
+// Body of the thread-root catch boundary (`catch_unwind` takes a capture-less `fn() -> T`): finds the calling
+// thread's slot (its `win_tid` is set by the trampoline before the boundary) and calls the slot's entry.
+fn win_thread_run_entry() -> i64 {
+    unsafe {
+        let rt = win_rt_peek();
+        if (rt as usize) == 0 {
+            return 1i64;
+        }
+        let cur_tid = GetCurrentThreadId();
+        let cs_ptr = address_of_mut((*rt).cs[0]) as *mut u8;
+        EnterCriticalSection(cs_ptr);
+        let mut idx: usize = 1;
+        while idx < (*rt).slot_cap {
+            let s = *slot_ptr_at((*rt).slots, idx);
+            if (s as usize) != 0 && (*s).in_use != 0u32 && (*s).finished == 0u32 && (*s).win_tid == cur_tid {
+                let entry = (*s).entry;
+                let ctx = (*s).ctx;
+                LeaveCriticalSection(cs_ptr);
+                return entry(ctx);
+            }
+            idx = idx + 1;
+        }
+        LeaveCriticalSection(cs_ptr);
+        1i64
+    }
+}
+
 fn win_thread_trampoline(param: *mut u8) -> u32 {
     unsafe {
         let rt = win_rt_peek();
@@ -228,12 +267,37 @@ fn win_thread_trampoline(param: *mut u8) -> u32 {
         (*s).win_tid = GetCurrentThreadId();
         let entry = (*s).entry;
         let ctx = (*s).ctx;
+        let uncontained = (*s).uncontained != 0u32;
         LeaveCriticalSection(cs_ptr);
 
-        let rv = entry(ctx);
+        let mut rv: i64 = 0i64;
+        let mut panicked = false;
+        if uncontained {
+            rv = entry(ctx);
+        } else {
+            let caught: Result<i64, PanicError> = catch_unwind<i64>(win_thread_run_entry);
+            match caught {
+                Result.Ok(v) => {
+                    rv = v;
+                },
+                Result.Err(_) => {
+                    panicked = true;
+                },
+            }
+        }
 
         EnterCriticalSection(cs_ptr);
-        (*s).ret_val = rv;
+        if panicked {
+            // Uncaught panic of this thread under `--panic unwind`: same slot protocol as win_thread_panic_contain.
+            (*s).panicked = 1u32;
+            (*s).ret_val = -101i64;
+            if (ctx as usize) != 0 && *(ctx as *const u64) == 0x4158544852504B54u64 {
+                let lw = (ctx + 8) as *mut u32;
+                *lw = (*lw) | 1u32;
+            }
+        } else {
+            (*s).ret_val = rv;
+        }
         (*s).finished = 1u32;
         (*s).win_tid = 0u32;
         if (*s).detached != 0u32 {
