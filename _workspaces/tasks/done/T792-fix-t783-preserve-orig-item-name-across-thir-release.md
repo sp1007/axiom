@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T783]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/types/types.ax, compiler/driver/pipeline.ax, compiler/README.md]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-26-windows-artifact-kinds.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-21 04:19:52
+finished: 2026-12-21 04:59:35
 ---
 # T792 — Fix T783 — preserve orig_item_name across thir_release_expr_tables so bare @export on impl methods keeps unmangled name
 
@@ -44,3 +46,5 @@ Fix the DLL bare-export regression introduced by T783 (`6dc89229`) where `thir_r
 
 ## Log
 - 2026-12-20 created by architect (fullrun-14 triage, T783 regression)
+- 2026-12-21 04:19:52 started (attempt 1) T792-impl
+- 2026-12-21 04:59:35 accepted by QA -> done
