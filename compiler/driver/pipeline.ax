@@ -4,6 +4,7 @@ module compiler.driver.pipeline
 
 use std.core.host.arg
 use std.core.host.args_count
+use std.core.host.env_get
 use std.core.host.heap_alloc
 use std.core.host.heap_free
 use std.core.host.heap_stats
@@ -137,8 +138,20 @@ use compiler.hir.hir.HIR_STMT_LET
 use compiler.hir.hir.HIR_STMT_ASSIGN
 use compiler.hir.hir.HIR_STMT_EXPR
 use compiler.hir.hir.HirFieldInit
+use compiler.hir.hir.HirFieldDecl
+use compiler.hir.hir.HirVariantDecl
 use compiler.hir.hir.HirMatchArm
 use compiler.hir.hir.HirStmt
+use compiler.hir.hir.HirType
+use compiler.hir.hir.HirPat
+use compiler.hir.hir.HirPatField
+use compiler.hir.hir.HirPath
+use compiler.hir.hir.HirGenericArg
+use compiler.hir.hir.HirGenericArgs
+use compiler.hir.hir.HirGenericParam
+use compiler.hir.hir.HirWherePred
+use compiler.hir.hir.HirWhereClause
+use compiler.hir.hir.HirUseTree
 use compiler.types.types.GenericArgsSlice
 use compiler.types.types.TY_COROUTINE
 use compiler.types.types.thir_get_expr_method
@@ -207,6 +220,8 @@ use compiler.types.types.CONST_INT
 use compiler.types.types.CONST_FLOAT
 use compiler.types.types.CONST_STR
 use compiler.types.types.CONST_AGGREGATE
+use compiler.types.types.ConstValue
+use compiler.types.types.TryExprInfo
 use compiler.types.types.TypeInterner
 use compiler.types.types.Thir
 use compiler.types.types.thir_init
@@ -233,6 +248,10 @@ use compiler.traits.mono.MonoEngine
 use compiler.traits.mono.mono_engine_init
 use compiler.typeck_traits.session.session_typeck_and_seed_mono
 use compiler.mir.mir.MirBody
+use compiler.mir.mir.MirLocalDecl
+use compiler.mir.mir.MirBb
+use compiler.mir.mir.MirStmt
+use compiler.mir.mir.MirProjection
 use compiler.mir.mir.MirOperand
 use compiler.mir.mir.MirConst
 use compiler.mir.mir.MIR_CONST_FN
@@ -252,6 +271,8 @@ use compiler.mir.mir.mir_bb_at
 use compiler.mir.mir.mir_stmt_at
 use compiler.mir.mir.mir_op_at
 use compiler.mir.mir.mir_print
+use compiler.mir.mir.mir_body_compact_bytes
+use compiler.mir.mir.mir_body_compact
 use compiler.mir.builder.mir_build_fn
 use compiler.types.typeck.tc_is_default_inst
 use compiler.mir.drop.mir_drop_elaborate
@@ -1153,6 +1174,479 @@ fn pipe_mem_finish(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>, out: 
         }
         slot = slot + 1;
     }
+    if ctx.mem_detail && ctx.mem_detail_buf.len > 0 {
+        diag_buf_push_bytes(mut_view(*out), ctx.mem_detail_buf.ptr as *const u8, ctx.mem_detail_buf.len);
+    }
+}
+
+// T787 (ADR-0064 D2/D3, AXS-MEM-011): `--mem-report` detail mode (`AXIOM_MEM_REPORT_DETAIL=1`).
+// Reports per-structure `count x sizeof = bytes` at the peak point (`build.collect`) behind an env flag so
+// default `--mem-report` output is byte-for-byte unchanged.
+fn pipe_detail_str_to_sv(s: str) -> StrView {
+    unsafe { *(address_of(s) as *const StrView) }
+}
+
+fn pipe_read_mem_report_detail() -> bool {
+    let sv = pipe_detail_str_to_sv("AXIOM_MEM_REPORT_DETAIL");
+    let mut buf: [8]u8 = [0u8; 8];
+    let got = unsafe { env_get(sv.ptr, sv.len, address_of_mut(buf[0]) as *mut u8, 8) };
+    if got <= 0i64 {
+        return false;
+    }
+    !(got == 1i64 && buf[0] == 48u8)
+}
+
+struct MemDetailCounts {
+    hir_item: u64,
+    hir_expr: u64,
+    hir_stmt: u64,
+    hir_type: u64,
+    hir_pat: u64,
+    hir_pat_field: u64,
+    hir_param: u64,
+    hir_field_init: u64,
+    hir_field_decl: u64,
+    hir_variant_decl: u64,
+    hir_match_arm: u64,
+    hir_block: u64,
+    hir_attr: u64,
+    hir_attr_arg: u64,
+    hir_generic_arg: u64,
+    hir_generic_args: u64,
+    hir_generic_param: u64,
+    hir_generic_params: u64,
+    hir_where_pred: u64,
+    hir_where_clause: u64,
+    hir_use_tree: u64,
+    hir_path_def_bytes: u64,
+}
+
+fn md_count_path(c: mut_view<MemDetailCounts>, p: view<HirPath>) {
+    if p.def_dom != 0u8 {
+        c.hir_path_def_bytes = c.hir_path_def_bytes + (p.def_mod.len as u64) + (p.def_name.len as u64);
+    }
+    let pgargs: *mut HirGenericArgs = p.generic_args;
+    if (pgargs as usize) != 0 {
+        c.hir_generic_args = c.hir_generic_args + 1u64;
+        let mut ga: *mut HirGenericArg = unsafe { (*pgargs).args };
+        while (ga as usize) != 0 {
+            c.hir_generic_arg = c.hir_generic_arg + 1u64;
+            md_count_type(mut_view(*c), unsafe { (*ga).ty });
+            ga = unsafe { (*ga).next };
+        }
+    }
+}
+
+fn md_count_attrs(c: mut_view<MemDetailCounts>, a0: *mut HirAttr) {
+    let mut a = a0;
+    while (a as usize) != 0 {
+        c.hir_attr = c.hir_attr + 1u64;
+        let mut aa: *mut HirAttrArg = unsafe { (*a).args };
+        while (aa as usize) != 0 {
+            c.hir_attr_arg = c.hir_attr_arg + 1u64;
+            md_count_expr(mut_view(*c), unsafe { (*aa).expr });
+            aa = unsafe { (*aa).next };
+        }
+        a = unsafe { (*a).next };
+    }
+}
+
+fn md_count_type(c: mut_view<MemDetailCounts>, t0: *mut HirType) {
+    let mut t = t0;
+    while (t as usize) != 0 {
+        c.hir_type = c.hir_type + 1u64;
+        md_count_path(mut_view(*c), unsafe { view((*t).path) });
+        md_count_type(mut_view(*c), unsafe { (*t).elem_types });
+        md_count_expr(mut_view(*c), unsafe { (*t).count_expr });
+        md_count_type(mut_view(*c), unsafe { (*t).elem });
+        md_count_type(mut_view(*c), unsafe { (*t).param_types });
+        md_count_type(mut_view(*c), unsafe { (*t).ret_type });
+        md_count_type(mut_view(*c), unsafe { (*t).bounds });
+        t = unsafe { (*t).next };
+    }
+}
+
+fn md_count_pat(c: mut_view<MemDetailCounts>, p0: *mut HirPat) {
+    let mut p = p0;
+    while (p as usize) != 0 {
+        c.hir_pat = c.hir_pat + 1u64;
+        md_count_pat(mut_view(*c), unsafe { (*p).start_pat });
+        md_count_pat(mut_view(*c), unsafe { (*p).end_pat });
+        md_count_path(mut_view(*c), unsafe { view((*p).path) });
+        md_count_pat(mut_view(*c), unsafe { (*p).payload });
+        md_count_pat(mut_view(*c), unsafe { (*p).elems });
+        md_count_pat(mut_view(*c), unsafe { (*p).pats });
+        let mut f: *mut HirPatField = unsafe { (*p).fields };
+        while (f as usize) != 0 {
+            c.hir_pat_field = c.hir_pat_field + 1u64;
+            md_count_pat(mut_view(*c), unsafe { (*f).pat });
+            f = unsafe { (*f).next };
+        }
+        p = unsafe { (*p).next };
+    }
+}
+
+fn md_count_params(c: mut_view<MemDetailCounts>, pr0: *mut HirParam) {
+    let mut pr = pr0;
+    while (pr as usize) != 0 {
+        c.hir_param = c.hir_param + 1u64;
+        md_count_attrs(mut_view(*c), unsafe { (*pr).attrs });
+        md_count_type(mut_view(*c), unsafe { (*pr).ty });
+        pr = unsafe { (*pr).next };
+    }
+}
+
+fn md_count_block(c: mut_view<MemDetailCounts>, b: *mut HirBlock) {
+    if (b as usize) == 0 {
+        return;
+    }
+    c.hir_block = c.hir_block + 1u64;
+    let mut s: *mut HirStmt = unsafe { (*b).stmts };
+    while (s as usize) != 0 {
+        c.hir_stmt = c.hir_stmt + 1u64;
+        md_count_attrs(mut_view(*c), unsafe { (*s).attrs });
+        md_count_pat(mut_view(*c), unsafe { (*s).pat });
+        md_count_type(mut_view(*c), unsafe { (*s).ty });
+        md_count_expr(mut_view(*c), unsafe { (*s).expr });
+        md_count_block(mut_view(*c), unsafe { (*s).else_block });
+        md_count_expr(mut_view(*c), unsafe { (*s).left });
+        md_count_expr(mut_view(*c), unsafe { (*s).right });
+        s = unsafe { (*s).next };
+    }
+}
+
+fn md_count_expr(c: mut_view<MemDetailCounts>, e0: *mut HirExpr) {
+    let mut e = e0;
+    while (e as usize) != 0 {
+        c.hir_expr = c.hir_expr + 1u64;
+        md_count_path(mut_view(*c), unsafe { view((*e).path) });
+        md_count_expr(mut_view(*c), unsafe { (*e).elems });
+        md_count_expr(mut_view(*c), unsafe { (*e).count_expr });
+        let mut fi: *mut HirFieldInit = unsafe { (*e).fields };
+        while (fi as usize) != 0 {
+            c.hir_field_init = c.hir_field_init + 1u64;
+            md_count_expr(mut_view(*c), unsafe { (*fi).expr });
+            fi = unsafe { (*fi).next };
+        }
+        md_count_block(mut_view(*c), unsafe { (*e).block });
+        md_count_pat(mut_view(*c), unsafe { (*e).let_pat });
+        md_count_expr(mut_view(*c), unsafe { (*e).cond });
+        md_count_expr(mut_view(*c), unsafe { (*e).else_branch });
+        let mut arm: *mut HirMatchArm = unsafe { (*e).arms };
+        while (arm as usize) != 0 {
+            c.hir_match_arm = c.hir_match_arm + 1u64;
+            md_count_pat(mut_view(*c), unsafe { (*arm).pat });
+            md_count_expr(mut_view(*c), unsafe { (*arm).guard });
+            md_count_expr(mut_view(*c), unsafe { (*arm).body });
+            arm = unsafe { (*arm).next };
+        }
+        md_count_pat(mut_view(*c), unsafe { (*e).pat });
+        md_count_expr(mut_view(*c), unsafe { (*e).iter });
+        md_count_expr(mut_view(*c), unsafe { (*e).inner });
+        md_count_params(mut_view(*c), unsafe { (*e).params });
+        md_count_type(mut_view(*c), unsafe { (*e).ret_type });
+        md_count_expr(mut_view(*c), unsafe { (*e).body });
+        md_count_expr(mut_view(*c), unsafe { (*e).start_expr });
+        md_count_expr(mut_view(*c), unsafe { (*e).end_expr });
+        md_count_expr(mut_view(*c), unsafe { (*e).left });
+        md_count_expr(mut_view(*c), unsafe { (*e).right });
+        md_count_type(mut_view(*c), unsafe { (*e).cast_ty });
+        md_count_expr(mut_view(*c), unsafe { (*e).base });
+        let egargs: *mut HirGenericArgs = unsafe { (*e).generic_args };
+        if (egargs as usize) != 0 {
+            c.hir_generic_args = c.hir_generic_args + 1u64;
+            let mut ga: *mut HirGenericArg = unsafe { (*egargs).args };
+            while (ga as usize) != 0 {
+                c.hir_generic_arg = c.hir_generic_arg + 1u64;
+                md_count_type(mut_view(*c), unsafe { (*ga).ty });
+                ga = unsafe { (*ga).next };
+            }
+        }
+        md_count_expr(mut_view(*c), unsafe { (*e).callee });
+        md_count_expr(mut_view(*c), unsafe { (*e).args });
+        md_count_expr(mut_view(*c), unsafe { (*e).receiver });
+        md_count_expr(mut_view(*c), unsafe { (*e).index_arg });
+        e = unsafe { (*e).next };
+    }
+}
+
+fn md_count_use_tree(c: mut_view<MemDetailCounts>, u0: *mut HirUseTree) {
+    let mut u = u0;
+    while (u as usize) != 0 {
+        c.hir_use_tree = c.hir_use_tree + 1u64;
+        md_count_use_tree(mut_view(*c), unsafe { (*u).subtrees });
+        u = unsafe { (*u).next };
+    }
+}
+
+fn md_count_items(c: mut_view<MemDetailCounts>, it0: *mut HirItem) {
+    let mut it = it0;
+    while (it as usize) != 0 {
+        c.hir_item = c.hir_item + 1u64;
+        md_count_attrs(mut_view(*c), unsafe { (*it).attrs });
+        md_count_use_tree(mut_view(*c), unsafe { (*it).use_tree });
+        let igparams: *mut HirGenericParams = unsafe { (*it).generic_params };
+        if (igparams as usize) != 0 {
+            c.hir_generic_params = c.hir_generic_params + 1u64;
+            let mut gp: *mut HirGenericParam = unsafe { (*igparams).params };
+            while (gp as usize) != 0 {
+                c.hir_generic_param = c.hir_generic_param + 1u64;
+                md_count_type(mut_view(*c), unsafe { (*gp).bounds });
+                md_count_type(mut_view(*c), unsafe { (*gp).const_ty });
+                gp = unsafe { (*gp).next };
+            }
+        }
+        md_count_params(mut_view(*c), unsafe { (*it).params });
+        md_count_type(mut_view(*c), unsafe { (*it).ret_type });
+        let iwcl: *mut HirWhereClause = unsafe { (*it).where_clause };
+        if (iwcl as usize) != 0 {
+            c.hir_where_clause = c.hir_where_clause + 1u64;
+            let mut wp: *mut HirWherePred = unsafe { (*iwcl).preds };
+            while (wp as usize) != 0 {
+                c.hir_where_pred = c.hir_where_pred + 1u64;
+                md_count_type(mut_view(*c), unsafe { (*wp).ty });
+                md_count_type(mut_view(*c), unsafe { (*wp).bounds });
+                wp = unsafe { (*wp).next };
+            }
+        }
+        md_count_block(mut_view(*c), unsafe { (*it).body });
+        let mut fd: *mut HirFieldDecl = unsafe { (*it).struct_fields };
+        while (fd as usize) != 0 {
+            c.hir_field_decl = c.hir_field_decl + 1u64;
+            md_count_attrs(mut_view(*c), unsafe { (*fd).attrs });
+            md_count_type(mut_view(*c), unsafe { (*fd).ty });
+            fd = unsafe { (*fd).next };
+        }
+        md_count_type(mut_view(*c), unsafe { (*it).tuple_types });
+        let mut vd: *mut HirVariantDecl = unsafe { (*it).variants };
+        while (vd as usize) != 0 {
+            c.hir_variant_decl = c.hir_variant_decl + 1u64;
+            md_count_attrs(mut_view(*c), unsafe { (*vd).attrs });
+            let mut vfd: *mut HirFieldDecl = unsafe { (*vd).struct_fields };
+            while (vfd as usize) != 0 {
+                c.hir_field_decl = c.hir_field_decl + 1u64;
+                md_count_attrs(mut_view(*c), unsafe { (*vfd).attrs });
+                md_count_type(mut_view(*c), unsafe { (*vfd).ty });
+                vfd = unsafe { (*vfd).next };
+            }
+            md_count_type(mut_view(*c), unsafe { (*vd).tuple_types });
+            vd = unsafe { (*vd).next };
+        }
+        md_count_type(mut_view(*c), unsafe { (*it).supertraits });
+        md_count_type(mut_view(*c), unsafe { (*it).trait_path });
+        md_count_type(mut_view(*c), unsafe { (*it).self_type });
+        md_count_items(mut_view(*c), unsafe { (*it).members });
+        md_count_type(mut_view(*c), unsafe { (*it).ty });
+        md_count_expr(mut_view(*c), unsafe { (*it).expr });
+        it = unsafe { (*it).next };
+    }
+}
+
+fn md_arena_chunks_cap(a: view<Arena>) -> u64 {
+    let mut sum: u64 = 0u64;
+    let mut c: *mut ArenaChunk = a.head;
+    while (c as usize) != 0 {
+        sum = sum + (unsafe { (*c).cap } as u64);
+        c = unsafe { (*c).next };
+    }
+    sum
+}
+
+fn md_push_row(out: mut_view<DiagBuffer>, name: str, count: u64, elem_sz: u64, bytes: u64) {
+    mem_push_lit(mut_view(*out), "mem-detail: ");
+    mem_push_lit(mut_view(*out), name);
+    mem_push_kv(mut_view(*out), "count", count);
+    mem_push_kv(mut_view(*out), "sizeof", elem_sz);
+    mem_push_kv(mut_view(*out), "bytes", bytes);
+    diag_buf_push_byte(mut_view(*out), 10u8);
+}
+
+fn pipe_mem_detail_capture(
+    ctx: mut_view<PipelineCtx>,
+    bodies_buf: *mut *mut MirBody,
+    body_arenas_buf: *mut Arena,
+    body_owned_buf: *const u8,
+    fn_count: usize
+) {
+    if !ctx.mem_on || !ctx.mem_detail {
+        return;
+    }
+    let mut c = MemDetailCounts {
+        hir_item: 0u64, hir_expr: 0u64, hir_stmt: 0u64, hir_type: 0u64, hir_pat: 0u64,
+        hir_pat_field: 0u64, hir_param: 0u64, hir_field_init: 0u64, hir_field_decl: 0u64,
+        hir_variant_decl: 0u64, hir_match_arm: 0u64, hir_block: 0u64, hir_attr: 0u64,
+        hir_attr_arg: 0u64, hir_generic_arg: 0u64, hir_generic_args: 0u64, hir_generic_param: 0u64,
+        hir_generic_params: 0u64, hir_where_pred: 0u64, hir_where_clause: 0u64,
+        hir_use_tree: 0u64, hir_path_def_bytes: 0u64,
+    };
+    md_count_items(mut_view(c), ctx.hir.items);
+
+    let mut mir_locals_live: u64 = 0u64;
+    let mut mir_locals_cap: u64 = 0u64;
+    let mut mir_bbs_live: u64 = 0u64;
+    let mut mir_bbs_cap: u64 = 0u64;
+    let mut mir_stmts_live: u64 = 0u64;
+    let mut mir_stmts_cap: u64 = 0u64;
+    let mut mir_projs: u64 = 0u64;
+    let mut mir_extra_ops: u64 = 0u64;
+    let mut mir_arena_req: u64 = 0u64;
+    let mut mir_arena_cap: u64 = 0u64;
+    let mut mir_owned_bodies: u64 = 0u64;
+    let mut fi: usize = 0;
+    while fi < fn_count {
+        let bp = unsafe { *pipe_mir_body_ptr_at(bodies_buf, fi) };
+        if (bp as usize) != 0 {
+            mir_locals_live = mir_locals_live + (unsafe { (*bp).local_count } as u64);
+            mir_locals_cap = mir_locals_cap + (unsafe { (*bp).local_cap } as u64);
+            let bbc = unsafe { (*bp).bb_count };
+            mir_bbs_live = mir_bbs_live + (bbc as u64);
+            mir_bbs_cap = mir_bbs_cap + (unsafe { (*bp).bb_cap } as u64);
+            let bbs = unsafe { (*bp).bbs };
+            let mut bi: usize = 0;
+            while bi < bbc {
+                let bb = unsafe { mir_bb_at(bbs, bi) };
+                let sc = unsafe { (*bb).stmt_count };
+                mir_stmts_live = mir_stmts_live + (sc as u64);
+                mir_stmts_cap = mir_stmts_cap + (unsafe { (*bb).stmt_cap } as u64);
+                let stmts = unsafe { (*bb).stmts };
+                let mut si: usize = 0;
+                while si < sc {
+                    let st = unsafe { mir_stmt_at(stmts, si) };
+                    mir_projs = mir_projs + (unsafe { (*st).place.proj_count } as u64);
+                    mir_projs = mir_projs + (unsafe { (*st).rvalue.place.proj_count } as u64);
+                    mir_projs = mir_projs + (unsafe { (*st).rvalue.use_op.place.proj_count } as u64);
+                    mir_projs = mir_projs + (unsafe { (*st).rvalue.lhs.place.proj_count } as u64);
+                    mir_projs = mir_projs + (unsafe { (*st).rvalue.rhs.place.proj_count } as u64);
+                    mir_extra_ops = mir_extra_ops + (unsafe { (*st).rvalue.operand_count } as u64);
+                    si = si + 1;
+                }
+                mir_extra_ops = mir_extra_ops + (unsafe { (*bb).terminator.arg_count } as u64);
+                mir_projs = mir_projs + (unsafe { (*bb).terminator.discr.place.proj_count } as u64);
+                mir_projs = mir_projs + (unsafe { (*bb).terminator.drop_place.proj_count } as u64);
+                mir_projs = mir_projs + (unsafe { (*bb).terminator.func.place.proj_count } as u64);
+                mir_projs = mir_projs + (unsafe { (*bb).terminator.destination.proj_count } as u64);
+                mir_projs = mir_projs + (unsafe { (*bb).terminator.cond.place.proj_count } as u64);
+                bi = bi + 1;
+            }
+        }
+        if (unsafe { *(body_owned_buf + fi) }) != 0u8 {
+            mir_owned_bodies = mir_owned_bodies + 1u64;
+            let ap = unsafe { pipe_arena_at(body_arenas_buf, fi) };
+            mir_arena_req = mir_arena_req + (unsafe { (*ap).bytes_requested } as u64);
+            mir_arena_cap = mir_arena_cap + md_arena_chunks_cap(unsafe { view(*ap) });
+        }
+        fi = fi + 1;
+    }
+
+    ctx.mem_detail_buf.len = 0;
+    let sz_hir_expr = size_of<HirExpr>() as u64;
+    let sz_hir_stmt = size_of<HirStmt>() as u64;
+    let sz_hir_type = size_of<HirType>() as u64;
+    let sz_hir_pat = size_of<HirPat>() as u64;
+    let sz_hir_item = size_of<HirItem>() as u64;
+    let sz_hir_param = size_of<HirParam>() as u64;
+    let sz_hir_finit = size_of<HirFieldInit>() as u64;
+    let sz_hir_fdecl = size_of<HirFieldDecl>() as u64;
+    let sz_hir_vdecl = size_of<HirVariantDecl>() as u64;
+    let sz_hir_arm = size_of<HirMatchArm>() as u64;
+    let sz_hir_blk = size_of<HirBlock>() as u64;
+    let sz_hir_attr = size_of<HirAttr>() as u64;
+    let sz_hir_aarg = size_of<HirAttrArg>() as u64;
+    let sz_hir_garg = size_of<HirGenericArg>() as u64;
+    let sz_hir_gargs = size_of<HirGenericArgs>() as u64;
+    let sz_hir_gparam = size_of<HirGenericParam>() as u64;
+    let sz_hir_gparams = size_of<HirGenericParams>() as u64;
+    let sz_hir_wpred = size_of<HirWherePred>() as u64;
+    let sz_hir_wcl = size_of<HirWhereClause>() as u64;
+    let sz_hir_use = size_of<HirUseTree>() as u64;
+    let sz_hir_pfield = size_of<HirPatField>() as u64;
+
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirExpr", c.hir_expr, sz_hir_expr, c.hir_expr * sz_hir_expr);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirStmt", c.hir_stmt, sz_hir_stmt, c.hir_stmt * sz_hir_stmt);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirType", c.hir_type, sz_hir_type, c.hir_type * sz_hir_type);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirPat", c.hir_pat, sz_hir_pat, c.hir_pat * sz_hir_pat);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirPatField", c.hir_pat_field, sz_hir_pfield, c.hir_pat_field * sz_hir_pfield);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirItem", c.hir_item, sz_hir_item, c.hir_item * sz_hir_item);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirParam", c.hir_param, sz_hir_param, c.hir_param * sz_hir_param);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirFieldInit", c.hir_field_init, sz_hir_finit, c.hir_field_init * sz_hir_finit);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirFieldDecl", c.hir_field_decl, sz_hir_fdecl, c.hir_field_decl * sz_hir_fdecl);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirVariantDecl", c.hir_variant_decl, sz_hir_vdecl, c.hir_variant_decl * sz_hir_vdecl);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirMatchArm", c.hir_match_arm, sz_hir_arm, c.hir_match_arm * sz_hir_arm);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirBlock", c.hir_block, sz_hir_blk, c.hir_block * sz_hir_blk);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirAttr", c.hir_attr, sz_hir_attr, c.hir_attr * sz_hir_attr);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirAttrArg", c.hir_attr_arg, sz_hir_aarg, c.hir_attr_arg * sz_hir_aarg);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirGenericArg", c.hir_generic_arg, sz_hir_garg, c.hir_generic_arg * sz_hir_garg);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirGenericArgs", c.hir_generic_args, sz_hir_gargs, c.hir_generic_args * sz_hir_gargs);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirGenericParam", c.hir_generic_param, sz_hir_gparam, c.hir_generic_param * sz_hir_gparam);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirGenericParams", c.hir_generic_params, sz_hir_gparams, c.hir_generic_params * sz_hir_gparams);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirWherePred", c.hir_where_pred, sz_hir_wpred, c.hir_where_pred * sz_hir_wpred);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirWhereClause", c.hir_where_clause, sz_hir_wcl, c.hir_where_clause * sz_hir_wcl);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirUseTree", c.hir_use_tree, sz_hir_use, c.hir_use_tree * sz_hir_use);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirPath_def_strings", 1u64, c.hir_path_def_bytes, c.hir_path_def_bytes);
+
+    let sz_mbody = size_of<MirBody>() as u64;
+    let sz_mloc = size_of<MirLocalDecl>() as u64;
+    let sz_mbb = size_of<MirBb>() as u64;
+    let sz_mstmt = size_of<MirStmt>() as u64;
+    let sz_mproj = size_of<MirProjection>() as u64;
+    let sz_mop = size_of<MirOperand>() as u64;
+    let mbody_bytes = (fn_count as u64) * sz_mbody;
+    let mloc_live_b = mir_locals_live * sz_mloc;
+    let mloc_slack_b = (mir_locals_cap - mir_locals_live) * sz_mloc;
+    let mbb_live_b = mir_bbs_live * sz_mbb;
+    let mbb_slack_b = (mir_bbs_cap - mir_bbs_live) * sz_mbb;
+    let mstmt_live_b = mir_stmts_live * sz_mstmt;
+    let mstmt_slack_b = (mir_stmts_cap - mir_stmts_live) * sz_mstmt;
+    let mproj_b = mir_projs * sz_mproj;
+    let mop_b = mir_extra_ops * sz_mop;
+    let mir_accounted = mbody_bytes + mloc_live_b + mloc_slack_b + mbb_live_b + mbb_slack_b + mstmt_live_b + mstmt_slack_b + mproj_b + mop_b;
+    let mir_abandoned = if mir_arena_req > mir_accounted { mir_arena_req - mir_accounted } else { 0u64 };
+    let mir_chunk_slack = if mir_arena_cap > mir_arena_req { mir_arena_cap - mir_arena_req } else { 0u64 };
+
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirBody", fn_count as u64, sz_mbody, mbody_bytes);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirLocalDecl_live", mir_locals_live, sz_mloc, mloc_live_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirLocalDecl_cap_slack", mir_locals_cap - mir_locals_live, sz_mloc, mloc_slack_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirBb_live", mir_bbs_live, sz_mbb, mbb_live_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirBb_cap_slack", mir_bbs_cap - mir_bbs_live, sz_mbb, mbb_slack_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirStmt_live", mir_stmts_live, sz_mstmt, mstmt_live_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirStmt_cap_slack", mir_stmts_cap - mir_stmts_live, sz_mstmt, mstmt_slack_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirProjection", mir_projs, sz_mproj, mproj_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirOperand_extra", mir_extra_ops, sz_mop, mop_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirArena_abandoned_growth", mir_owned_bodies, 1u64, mir_abandoned);
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirArena_chunk_slack", mir_owned_bodies, 1u64, mir_chunk_slack);
+
+    let sz_axtype = size_of<AxType>() as u64;
+    let ty_len = ctx.thir.interner.len as u64;
+    md_push_row(mut_view(ctx.mem_detail_buf), "AxType", ty_len, sz_axtype, ty_len * sz_axtype);
+    let ty_tab_b = ((ctx.thir.interner.cap as u64) * 8u64) + ((ctx.thir.interner.map.cap as u64) * 13u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "TypeInterner_tables", ctx.thir.interner.map.cap as u64, 13u64, ty_tab_b);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_expr_types", ctx.thir.expr_types.cap as u64, 13u64, (ctx.thir.expr_types.cap as u64) * 13u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_pat_types", ctx.thir.pat_types.cap as u64, 13u64, (ctx.thir.pat_types.cap as u64) * 13u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_expr_variants", ctx.thir.expr_variants.cap as u64, 13u64, (ctx.thir.expr_variants.cap as u64) * 13u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_pat_variants", ctx.thir.pat_variants.cap as u64, 13u64, (ctx.thir.pat_variants.cap as u64) * 13u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_expr_methods", ctx.thir.expr_methods.cap as u64, 17u64, (ctx.thir.expr_methods.cap as u64) * 17u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_item_types", ctx.thir.item_types.cap as u64, 13u64, (ctx.thir.item_types.cap as u64) * 13u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_param_types", ctx.thir.param_types.cap as u64, 13u64, (ctx.thir.param_types.cap as u64) * 13u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_symbol_types", ctx.thir.symbol_types.cap as u64, 9u64, (ctx.thir.symbol_types.cap as u64) * 9u64);
+    let sz_cval = size_of<ConstValue>() as u64;
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_symbol_consts", ctx.thir.symbol_consts.cap as u64, sz_cval + 5u64, (ctx.thir.symbol_consts.cap as u64) * (sz_cval + 5u64));
+    let sz_gslice = size_of<GenericArgsSlice>() as u64;
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_expr_substs", ctx.thir.expr_substs.cap as u64, sz_gslice + 9u64, (ctx.thir.expr_substs.cap as u64) * (sz_gslice + 9u64));
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_pat_substs", ctx.thir.pat_substs.cap as u64, sz_gslice + 9u64, (ctx.thir.pat_substs.cap as u64) * (sz_gslice + 9u64));
+    let sz_try = size_of<TryExprInfo>() as u64;
+    md_push_row(mut_view(ctx.mem_detail_buf), "Thir_expr_try_info", ctx.thir.expr_try_info.cap as u64, sz_try + 9u64, (ctx.thir.expr_try_info.cap as u64) * (sz_try + 9u64));
+
+    let str_bytes = arena_bytes_requested(view(ctx.sess.interner.bytes)) as u64;
+    let str_tab = ((ctx.sess.interner.cap as u64) * 16u64) + ((ctx.sess.interner.map_cap as u64) * 12u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "StrInterner_bytes", ctx.sess.interner.len as u64, 1u64, str_bytes);
+    md_push_row(mut_view(ctx.mem_detail_buf), "StrInterner_tables", ctx.sess.interner.map_cap as u64, 12u64, str_tab);
+    md_push_row(mut_view(ctx.mem_detail_buf), "SourceDb_arena", 1u64, 1u64, arena_bytes_requested(view(ctx.sess.source_db.arena)) as u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "Project_arena", 1u64, 1u64, arena_bytes_requested(view(ctx.proj.arena)) as u64);
+    md_push_row(mut_view(ctx.mem_detail_buf), "HirArena_total_cap", 1u64, 1u64, md_arena_chunks_cap(view(ctx.hir_arena)));
+    md_push_row(mut_view(ctx.mem_detail_buf), "MirArena_total_cap", mir_owned_bodies, 1u64, mir_arena_cap);
+    md_push_row(mut_view(ctx.mem_detail_buf), "BackendArena_total_cap", 1u64, 1u64, md_arena_chunks_cap(view(ctx.backend_arena)));
+    md_push_row(mut_view(ctx.mem_detail_buf), "OwnStage_max_arena_cap", 1u64, 1u64, ctx.own_max_arena_cap);
+    md_push_row(mut_view(ctx.mem_detail_buf), "OwnStage_after_reset_cap", 1u64, 1u64, ctx.own_after_reset_cap);
 }
 
 // Adds the time since `t0` to sub-timer `k` and returns the current time.
@@ -1355,6 +1849,11 @@ pub struct PipelineCtx {
     pub debug_poison_arenas: bool,
     // T784 (ADR-0064 D3, AXS-MEM-012): live comptime cache bytes reported in `--mem-report`.
     pub ctm_cache_bytes: u64,
+    // T787 (ADR-0064 D2/D3, AXS-MEM-011): `AXIOM_MEM_REPORT_DETAIL=1` per-structure breakdown.
+    pub mem_detail: bool,
+    pub mem_detail_buf: DiagBuffer,
+    pub own_max_arena_cap: u64,
+    pub own_after_reset_cap: u64,
 }
 
 pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
@@ -1443,6 +1942,10 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.keep_frontend_arenas = false;
     ctx.debug_poison_arenas = backend_read_debug_poison_arena();
     ctx.ctm_cache_bytes = 0u64;
+    ctx.mem_detail = pipe_read_mem_report_detail();
+    ctx.mem_detail_buf = DiagBuffer { ptr: 0 as *mut u8, len: 0, cap: 0 };
+    ctx.own_max_arena_cap = 0u64;
+    ctx.own_after_reset_cap = 0u64;
 }
 
 // T783 (ADR-0064 D3): poisons every chunk of `a` with 0xDD (`BACKEND_ARENA_POISON_BYTE`) before freeing so any
@@ -1506,6 +2009,7 @@ pub fn pipeline_ctx_free(ctx: mut_view<PipelineCtx>) {
         ctx.mem_samples = 0 as *mut MemSample;
         ctx.mem_on = false;
     }
+    diag_buf_free(mut_view(ctx.mem_detail_buf));
 }
 
 pub fn pipeline_ctx_alloc() -> *mut PipelineCtx {
@@ -4026,7 +4530,19 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
                     }
                 }
                 if use_own_scratch {
+                    if ctx.mem_detail {
+                        let cap_now = md_arena_chunks_cap(view(own_mir_arena));
+                        if cap_now > ctx.own_max_arena_cap {
+                            ctx.own_max_arena_cap = cap_now;
+                        }
+                    }
                     backend_fn_arena_reset(mut_view(own_mir_arena), poison_own);
+                    if ctx.mem_detail {
+                        let cap_after = md_arena_chunks_cap(view(own_mir_arena));
+                        if cap_after > ctx.own_after_reset_cap {
+                            ctx.own_after_reset_cap = cap_after;
+                        }
+                    }
                 }
             }
         }
@@ -9092,8 +9608,9 @@ fn pipe_on_caller_emitted(
     }
 }
 
-// Builds one function slot into its own per-body arena (4 KiB initial chunk) unless `it` has a shared prebuilt async
-// MIR body (which lives in `ctx.mir_arena`), then resets `opt_scratch`.
+// Builds one function slot into a scratch arena and compacts the finished `MirBody` into an exact-size per-body
+// arena (zero capacity slack, zero abandoned growth copies, zero chunk slack) unless `it` has a shared prebuilt
+// async MIR body (which lives in `ctx.mir_arena`), then resets `opt_scratch`.
 fn pipe_build_slot_body(
     ctx: mut_view<PipelineCtx>,
     body_arenas_buf: *mut Arena,
@@ -9110,13 +9627,31 @@ fn pipe_build_slot_body(
 ) -> *mut MirBody {
     let ap = unsafe { pipe_arena_at(body_arenas_buf, slot_idx) };
     let is_prebuilt = (mir_prebuilt_get(it as *const HirItem) as usize) != 0;
-    unsafe {
-        *ap = arena_with_chunk_size(4096);
-        *(body_owned_buf + slot_idx) = if is_prebuilt { 0u8 } else { 1u8 };
+    let poison_s = ctx.debug_poison_arenas;
+    if is_prebuilt {
+        unsafe {
+            *ap = arena_with_chunk_size(4096);
+            *(body_owned_buf + slot_idx) = 0u8;
+        }
+        let body = pipe_build_item_body(
+            mut_view(*ctx),
+            unsafe { mut_view(*ap) },
+            mut_view(*opt_scratch),
+            run_drop_elab,
+            run_opt,
+            it,
+            thir_ptr,
+            hir_ptr,
+            str_in_ptr,
+            db_ptr
+        );
+        backend_fn_arena_reset(mut_view(*opt_scratch), poison_s);
+        return body;
     }
-    let body = pipe_build_item_body(
+    let mut raw_arena = arena_with_chunk_size(4096);
+    let raw_body = pipe_build_item_body(
         mut_view(*ctx),
-        unsafe { mut_view(*ap) },
+        mut_view(raw_arena),
         mut_view(*opt_scratch),
         run_drop_elab,
         run_opt,
@@ -9126,13 +9661,23 @@ fn pipe_build_slot_body(
         str_in_ptr,
         db_ptr
     );
-    let poison_s = ctx.debug_poison_arenas;
     backend_fn_arena_reset(mut_view(*opt_scratch), poison_s);
-    if (body as usize) == 0 && !is_prebuilt {
-        pipe_poison_and_destroy_arena(unsafe { mut_view(*ap) }, poison_s);
-        unsafe { *(body_owned_buf + slot_idx) = 0u8; }
+    if (raw_body as usize) == 0 {
+        pipe_poison_and_destroy_arena(mut_view(raw_arena), poison_s);
+        unsafe {
+            *ap = arena_with_chunk_size(4096);
+            *(body_owned_buf + slot_idx) = 0u8;
+        }
+        return 0 as *mut MirBody;
     }
-    body
+    let exact_sz = mir_body_compact_bytes(unsafe { view(*raw_body) });
+    unsafe {
+        *ap = arena_with_chunk_size(exact_sz);
+        *(body_owned_buf + slot_idx) = 1u8;
+    }
+    let compact_body = mir_body_compact(raw_body as *const MirBody, unsafe { mut_view(*ap) });
+    pipe_poison_and_destroy_arena(mut_view(raw_arena), poison_s);
+    compact_body
 }
 
 fn pipe_mark_body_std_refs(cap: usize, keys: *mut u32, hit: *mut u8, ti: *const TypeInterner, body: *const MirBody) {
@@ -9619,6 +10164,15 @@ fn driver_emit_objmodel_filtered_ex(
 
     pipe_poison_and_destroy_arena(mut_view(opt_scratch), ctx.debug_poison_arenas);
     bt0 = bt_add(mut_view(*ctx), BT_COLLECT, bt0);
+    if ctx.mem_on && ctx.mem_detail {
+        pipe_mem_detail_capture(
+            mut_view(*ctx),
+            bodies_buf,
+            body_arenas_buf,
+            body_owned_buf as *const u8,
+            fn_count
+        );
+    }
     // T783 (ADR-0064 D3): MIR build (`build.collect`) is the last consumer of the expression/pattern/param
     // THIR side tables when emitting the whole program in a single pass (`filter_fid_v == 0`).
     if !ctx.keep_frontend_arenas && filter_fid_v == 0u32 {
