@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T783]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/syntax/parse.ax, compiler/hir/hir.ax, tests/perf/memory/phase_lifetimes]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-21 02:01:38
+finished: 2026-12-21 04:19:20
 ---
 # T791 — Fix T783 — deep-copy Token.str_ptr into parse_arena during parsing to eliminate UAF in hir_clone_token
 
@@ -46,3 +48,5 @@ Eliminate the use-after-free introduced by T783 (`6dc89229`) where `hir_clone_to
 
 ## Log
 - 2026-12-20 created by architect (fullrun-14 triage, T783 regression)
+- 2026-12-21 02:01:38 started (attempt 1) T791-impl
+- 2026-12-21 04:19:20 accepted by QA -> done

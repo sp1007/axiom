@@ -25,6 +25,7 @@ ROOT = sys.argv[2]
 TMP = sys.argv[3]
 
 FIXTURE = os.path.join(ROOT, "tests", "perf", "memory", "phase_lifetimes", "lifetimes_fixture.ax")
+ADVERSARIAL_FIXTURE = os.path.join(ROOT, "tests", "perf", "memory", "phase_lifetimes", "pattern_and_comptime_poison.ax")
 JSON_FMT = os.path.join(ROOT, "examples", "json_fmt", "main.ax")
 
 PARTS = ("lex", "parse", "resolve", "hir", "mir", "backend", "thir", "sess", "proj")
@@ -128,6 +129,21 @@ def check_poison_build_check_run():
     r_poison = run_compiler(["run", FIXTURE], poison=True, expect_rc=42)
     if r_plain.stdout != b"beta_literal\n" or r_poison.stdout != b"beta_literal\n":
         fail("run output mismatch: plain=%r poison=%r" % (r_plain.stdout, r_poison.stdout))
+
+    # T791: adversarial string/byte-string/empty-string/float/pattern literal fixture under poisoning
+    adv_plain = os.path.join(TMP, "adv_plain.exe")
+    adv_poison = os.path.join(TMP, "adv_poison.exe")
+    run_compiler(["build", "-O0", "-o", adv_plain, ADVERSARIAL_FIXTURE], poison=False)
+    run_compiler(["build", "-O0", "-o", adv_poison, ADVERSARIAL_FIXTURE], poison=True)
+    if sha(adv_plain) != sha(adv_poison):
+        fail("pattern_and_comptime_poison -O0 differs with AXIOM_DEBUG_POISON_ARENA=1")
+    r_adv = subprocess.run([adv_poison], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r_adv.returncode != 37 or b"poison_ok:bx:37" not in r_adv.stdout:
+        fail("pattern_and_comptime_poison -O0 runtime: rc=%d stdout=%r" % (r_adv.returncode, r_adv.stdout))
+    run_compiler(["check", ADVERSARIAL_FIXTURE], poison=True)
+    r_adv_run = run_compiler(["run", ADVERSARIAL_FIXTURE], poison=True, expect_rc=37)
+    if b"poison_ok:bx:37" not in r_adv_run.stdout:
+        fail("pattern_and_comptime_poison run output mismatch: %r" % (r_adv_run.stdout,))
     print("poison build/check/run: byte-identical and runtime verified")
 
 
