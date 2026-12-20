@@ -8,12 +8,14 @@ model: opus
 gate_model: sonnet
 depends: [T536]
 priority: 31
-status: todo
-attempts: 0
-paths: [std/sys/windows/thread.ax, std/thread/mod.ax, std/async/executor.ax, tests/std/async/abort_worker_panic]
-locks: [compiler/interp/interp.ax, compiler/interp/oracle.ax]
+status: done
+attempts: 1
+paths: [std/sys/windows/thread.ax, std/thread/mod.ax, std/async/executor.ax, tests/std/async/abort_worker_panic, compiler/interp/interp.ax, tests/ui/comptime/qa_t575_handle_names_err.ax, tests/ui/comptime/qa_t575_std_audit_err.ax]
+locks: [compiler/interp/oracle.ax]
 spec: [spec/decisions/ADR-0063-async-task-panic-payload-accessor.md, spec/SPEC-34-executors-fibers.md, spec/SPEC-54-panic-unwinding.md, spec/SPEC-32-threads-sync.md, _workspaces/reports/T536-report.md]
 covers: [REQ-ASY-051]
+started: 2026-12-20 04:47:11
+finished: 2026-12-20 07:48:34
 ---
 # T536b — Abort-mode panic on an `Executor` worker terminates the process with 101
 
@@ -60,3 +62,5 @@ Expected: stderr `panic: division by zero`, exit 101, no further output.
 
 ## Log
 - 2026-12-17 created by architect (T536 unblock, ADR-0063 §3; T536 report Follow-up 3)
+- 2026-12-20 04:47:11 started (attempt 1) T536b-impl
+- 2026-12-20 07:48:34 accepted by QA -> done

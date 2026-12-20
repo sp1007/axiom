@@ -11,6 +11,14 @@ module std.sys.windows.thread
 // replaces the hook with one that first handles a panic on a running user fiber and otherwise calls
 // win_thread_panic_contain. The process exit import is never patched, so a user exit code (including 101) always
 // ends the process unchanged.
+//
+// Containment opt-out (T536b, ADR-0063 §3, SPEC-34 AXS-EXEC-007 item 1): a thread whose spawn context starts with
+// the u64 EXEC_WORKER_CTX_MAGIC (the worker threads of the multi-threaded `std.asyn.executor.Executor`, whose
+// `WorkerData` begins with that tag) is marked `uncontained` in its slot at spawn. A panic on such a thread is not
+// contained: win_thread_panic_contain returns, the hook returns, and `axiom_panic` ends the whole process with 101.
+// Under `--panic unwind` the executor's task-boundary `catch_unwind` (tcb_poll_fn) catches first, so the flag only
+// decides the abort-mode outcome. The MIR interpreter's thread scheduler honours the same tag
+// (compiler/interp/interp.ax sched_thread_panic_death).
 
 @link("kernel32")
 extern "system" {
@@ -65,7 +73,8 @@ struct WinThreadSlot {
     panicked: u32,
     win_tid: u32,
     generation: u32,
-    pad0: u32,
+    // 1 when the thread opted out of panic containment at spawn (see EXEC_WORKER_CTX_MAGIC).
+    uncontained: u32,
     logical_id: u64,
     os_handle: *mut u8,
     entry: fn(*mut u8) -> i64,
@@ -82,6 +91,10 @@ struct WinThreadRt {
     slots: *mut *mut WinThreadSlot,
     slot_cap: usize,
 }
+
+// Spawn-context tag of a thread that opts out of panic containment ("AXEXWRKR"; the same value is
+// EXEC_WORKER_MAGIC in std/async/executor.ax). See the module comment.
+const EXEC_WORKER_CTX_MAGIC: u64 = 0x4158455857524B52u64;
 
 // Process-wide thread runtime (T537 process-wide statics); null until the first thread call.
 static mut WIN_THREAD_RT: *mut WinThreadRt = 0 as *mut WinThreadRt;
@@ -112,8 +125,9 @@ unsafe fn win_rt_peek() -> *mut WinThreadRt {
 
 // Panic containment for spawned threads. Called on the panicking thread by the panic hook: when it is
 // a live spawned thread of this runtime, the slot is marked panicked (join returns Err) and the
-// thread ends with ExitThread(101). Returns on the main thread or on threads the runtime does not own;
-// the caller then lets `axiom_panic` exit the process with 101.
+// thread ends with ExitThread(101). Returns on the main thread, on threads the runtime does not own and
+// on threads spawned `uncontained` (executor workers, T536b); the caller then lets `axiom_panic` exit the
+// process with 101.
 pub unsafe fn win_thread_panic_contain() {
     let rt = WIN_THREAD_RT;
     if (rt as usize) == 0 {
@@ -129,6 +143,11 @@ pub unsafe fn win_thread_panic_contain() {
     while idx < (*rt).slot_cap {
         let s = *slot_ptr_at((*rt).slots, idx);
         if (s as usize) != 0 && (*s).in_use != 0u32 && (*s).finished == 0u32 && (*s).win_tid == cur_tid {
+            if (*s).uncontained != 0u32 {
+                // Opted out at spawn: the panic ends the process, not just this thread.
+                LeaveCriticalSection(cs_ptr);
+                return;
+            }
             (*s).panicked = 1u32;
             (*s).ret_val = -101i64;
             (*s).finished = 1u32;
@@ -305,8 +324,12 @@ pub unsafe fn __ax_host_thread_spawn(entry: fn(*mut u8) -> i64, ctx: *mut u8, st
     (*s).entry = entry;
     (*s).ctx = ctx;
     (*s).ret_val = 0i64;
+    (*s).uncontained = 0u32;
     if (ctx as usize) != 0 && *(ctx as *const u64) == 0x4158544852504B54u64 {
         *((ctx + 32) as *mut u64) = (*s).logical_id;
+    }
+    if (ctx as usize) != 0 && *(ctx as *const u64) == EXEC_WORKER_CTX_MAGIC {
+        (*s).uncontained = 1u32;
     }
 
     let mut tid: [1]u32 = [0u32];

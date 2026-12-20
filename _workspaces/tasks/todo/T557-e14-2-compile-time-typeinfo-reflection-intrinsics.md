@@ -43,3 +43,6 @@ Implement compile-time type reflection intrinsics (`type_info<T>()`, `type_name<
 - 2026-11-03 02:21:00 created by T214 (P14 phase planning)
 - 2026-12-17 06:06:57 started (attempt 1) 
 - 2026-12-17 10:31:11 requeue:  (not charged: attempt refunded)
+
+## Orchestrator note (2026-12-20)
+Earlier uncommitted WIP of this task exists: interp.ax hunks parked in `_workspaces/parked/T557-wip/` (see README there); `compiler/interp/exec/`, `compiler/types/check/reflect.ax`, `compiler/diag/code.ax`, `compiler/own_mir_verify/session.ax`, `tests/run/reflect/`, `tests/ui/reflect/` are still in the main tree. Restore/reuse them before starting.
