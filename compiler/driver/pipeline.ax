@@ -12,6 +12,7 @@ use std.core.host.stdio
 use std.core.host.write
 
 use compiler.kernel.arena.Arena
+use compiler.kernel.arena.ArenaChunk
 use compiler.kernel.arena.arena_new
 use compiler.kernel.arena.arena_alloc_raw
 use compiler.kernel.arena.arena_bytes_requested
@@ -100,6 +101,7 @@ use compiler.resolve.symtab.NodeMap
 use compiler.resolve.symtab.NamingCtx
 use compiler.resolve.symtab.ResolveMap
 use compiler.resolve.symtab.resolve_map_free
+use compiler.resolve.symtab.resolve_map_release_node_maps
 use compiler.resolve.symtab.resolve_symbol_canonical_name
 use compiler.resolve.symtab.resolve_symbol_module_path
 use compiler.hir.hir.HIR_EXPR_LITERAL
@@ -139,6 +141,7 @@ use compiler.hir.hir.HirStmt
 use compiler.types.types.GenericArgsSlice
 use compiler.types.types.TY_COROUTINE
 use compiler.types.types.thir_get_expr_method
+use compiler.types.types.thir_release_expr_tables
 use compiler.types.types.usize_at
 use compiler.types.typeck.thir_get_expr_type
 use compiler.traits.solver.check_item_bounds
@@ -302,6 +305,7 @@ use compiler.backend.session.backend_alloc_anon_fn_sym
 use compiler.backend.session.backend_report_ice
 use compiler.backend.session.backend_report_mverify_ice
 use compiler.backend.session.backend_read_debug_force_mverify
+use compiler.backend.session.BACKEND_ARENA_POISON_BYTE
 use compiler.backend.session.backend_read_debug_poison_arena
 use compiler.backend.session.backend_fn_arena_reset
 use compiler.backend.session.backend_apply_debug_force_mverify
@@ -1336,6 +1340,12 @@ pub struct PipelineCtx {
     pub mem_on: bool,
     pub mem_samples: *mut MemSample,
     pub mem_peak_arenas: u64,
+    // T783 (ADR-0064 D3, AXS-MEM-004): front-end arenas (`lex_res`, `resolve_arena`, `parse_arena` + AST-keyed
+    // resolve maps, and expression-level THIR maps) are released after their last consumer by default on
+    // `build`/`check`/`run`. Entry points that need the AST/tokens/THIR later (`inspect`) set `keep_frontend_arenas`.
+    // `debug_poison_arenas` caches `AXIOM_DEBUG_POISON_ARENA` once per context and fills released chunks with 0xDD.
+    pub keep_frontend_arenas: bool,
+    pub debug_poison_arenas: bool,
 }
 
 pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
@@ -1421,6 +1431,47 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.mem_on = false;
     ctx.mem_samples = 0 as *mut MemSample;
     ctx.mem_peak_arenas = 0u64;
+    ctx.keep_frontend_arenas = false;
+    ctx.debug_poison_arenas = backend_read_debug_poison_arena();
+}
+
+// T783 (ADR-0064 D3): poisons every chunk of `a` with 0xDD (`BACKEND_ARENA_POISON_BYTE`) before freeing so any
+// dangling pointer into a released phase arena deterministically reads 0xDD garbage in debug poison runs.
+fn pipe_poison_arena_chunks(a: mut_view<Arena>) {
+    let mut c: *mut ArenaChunk = a.head;
+    while (c as usize) != 0 {
+        let cap: usize = unsafe { (*c).cap };
+        let data: *mut u8 = unsafe { (*c).data };
+        let mut i: usize = 0;
+        while i < cap {
+            unsafe { *(data + i) = BACKEND_ARENA_POISON_BYTE; }
+            i = i + 1;
+        }
+        c = unsafe { (*c).next };
+    }
+}
+
+fn pipe_poison_and_destroy_arena(a: mut_view<Arena>, poison: bool) {
+    if poison {
+        pipe_poison_arena_chunks(mut_view(*a));
+    }
+    arena_destroy(mut_view(*a));
+}
+
+fn pipe_release_lex_result(ctx: mut_view<PipelineCtx>) {
+    if ctx.lex_res_active {
+        if ctx.debug_poison_arenas {
+            pipe_poison_arena_chunks(mut_view(ctx.lex_res.arena));
+        }
+        ax_lex_result_free(mut_view(ctx.lex_res));
+        ctx.lex_res_active = false;
+    }
+}
+
+fn pipe_release_parse_and_resolve_maps(ctx: mut_view<PipelineCtx>) {
+    pipe_poison_and_destroy_arena(mut_view(ctx.parse_arena), ctx.debug_poison_arenas);
+    ctx.ast.items = 0 as *mut AstItem;
+    resolve_map_release_node_maps(mut_view(ctx.rmap));
 }
 
 pub fn pipeline_ctx_free(ctx: mut_view<PipelineCtx>) {
@@ -1820,8 +1871,8 @@ fn pipe_tc_new() -> PipeTokCache {
     PipeTokCache { arena: arena_new(), entries: 0 as *mut *mut PipeCodeToks, count: 0, cap: 0 }
 }
 
-fn pipe_tc_free(tc: mut_view<PipeTokCache>) {
-    arena_destroy(mut_view(tc.arena));
+fn pipe_tc_free(tc: mut_view<PipeTokCache>, poison: bool) {
+    pipe_poison_and_destroy_arena(mut_view(tc.arena), poison);
     tc.entries = 0 as *mut *mut PipeCodeToks;
     tc.count = 0;
     tc.cap = 0;
@@ -3229,7 +3280,7 @@ pub fn pipeline_stage_source(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptio
     // ADR-0048 (T423h): std modules named by `use std.…` (transitively) and, for a linked native image, the host
     // provider modules.
     let on_demand_ok = pipe_std_on_demand(mut_view(*ctx), dopts, mut_view(tc));
-    pipe_tc_free(mut_view(tc));
+    pipe_tc_free(mut_view(tc), ctx.debug_poison_arenas);
     if !on_demand_ok {
         return false;
     }
@@ -3372,6 +3423,9 @@ pub fn pipeline_stage_parse(ctx: mut_view<PipelineCtx>) {
                 f_lex.tokens,
                 f_lex.token_count
             );
+            if ctx.debug_poison_arenas {
+                pipe_poison_arena_chunks(mut_view(f_lex.arena));
+            }
             ax_lex_result_free(mut_view(f_lex));
             file_items = pres.ast.items;
         }
@@ -4395,10 +4449,19 @@ pub fn pipeline_run_stages(
             pipeline_stage_lex(mut_view(*ctx));
         } else if s == STAGE_PARSE {
             pipeline_stage_parse(mut_view(*ctx));
+            if !ctx.keep_frontend_arenas {
+                pipe_release_lex_result(mut_view(*ctx));
+            }
         } else if s == STAGE_RESOLVE {
             pipeline_stage_resolve(mut_view(*ctx));
+            if !ctx.keep_frontend_arenas {
+                pipe_poison_and_destroy_arena(mut_view(ctx.resolve_arena), ctx.debug_poison_arenas);
+            }
         } else if s == STAGE_HIR {
             pipeline_stage_hir(mut_view(*ctx));
+            if !ctx.keep_frontend_arenas {
+                pipe_release_parse_and_resolve_maps(mut_view(*ctx));
+            }
         } else if s == STAGE_TYPECK {
             pipeline_stage_typeck(mut_view(*ctx), dopts);
         } else if s == STAGE_OWN {
@@ -4596,6 +4659,7 @@ fn driver_execute_inspect_ctx(
     out_buf: mut_view<DiagBuffer>,
     err_buf: mut_view<DiagBuffer>
 ) -> i32 {
+    ctx.keep_frontend_arenas = true;
     let ek = dopts.emit_kind;
     let mut rc: i32 = AX_EXIT_OK;
 
@@ -9146,6 +9210,11 @@ fn driver_emit_objmodel_filtered_ex(
     }
 
     bt0 = bt_add(mut_view(*ctx), BT_COLLECT, bt0);
+    // T783 (ADR-0064 D3): MIR build (`build.collect`) is the last consumer of the expression/pattern/param
+    // THIR side tables when emitting the whole program in a single pass (`filter_fid_v == 0`).
+    if !ctx.keep_frontend_arenas && filter_fid_v == 0u32 {
+        thir_release_expr_tables(mut_view(ctx.thir));
+    }
     let mut cstr_counter: u32 = 0u32;
     let mut panic_counter: u32 = 0u32;
     let mut data_sec_id_v: u32 = 0u32;

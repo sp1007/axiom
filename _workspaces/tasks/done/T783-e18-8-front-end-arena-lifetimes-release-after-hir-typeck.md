@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T782]
 priority: 51
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/README.md, compiler/hir/hir.ax, compiler/hir/lower.ax, compiler/resolve/symtab.ax, compiler/types/types.ax, tests/perf/memory]
 locks: [compiler/driver/stages, compiler/syntax, compiler/hir, compiler/resolve, compiler/types, compiler/kernel, tests/perf/memory]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]
 started: 2026-12-20 11:16:52
-agent: T783-impl
+finished: 2026-12-20 14:04:21
 ---
 # T783 — E18.8 — Phase lifetimes: audit and release token/parse/resolve/THIR arenas after their last consumer (AXS-MEM-004)
 
@@ -52,3 +52,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
 - 2026-12-20 11:16:52 started (attempt 1) T783-impl
+- 2026-12-20 14:04:21 accepted by QA -> done

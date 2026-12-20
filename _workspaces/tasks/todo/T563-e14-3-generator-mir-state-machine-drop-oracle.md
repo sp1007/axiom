@@ -8,12 +8,12 @@ model: sonnet
 gate_model: sonnet
 depends: [T562]
 priority: 183
-status: todo
-attempts: 0
+status: parked
+attempts: 1
 paths: [compiler/mir/gen_lower.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/mir/mod.ax, compiler/mir/drop.ax, compiler/own_mir_verify/session.ax, compiler/own/init.ax, compiler/own/cap.ax, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/drop/gen_drop_tests.py, tests/selfhost/interp/gen_interp_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/lir/gen_lir_tests.py, tests/selfhost/mir/gen_mir_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py, tests/selfhost/verify/gen_verify_tests.py]
 spec: [spec/SPEC-62-generators.md, tasks/0512, tasks/0539]
 covers: [REQ-CORE-3008, REQ-CORE-3009, REQ-CORE-3010, REQ-CORE-3011, REQ-CORE-3012, REQ-CORE-3013, REQ-CORE-3014, REQ-CORE-3015, REQ-CORE-3016, REQ-CORE-3017, REQ-CORE-3018]
-started: 2026-12-20 11:21:14
+started: 2026-12-20 11:32:54
 unblocks: 2
 ---
 # T563 — E14.3 — Generator MIR state-machine lowering, per-state Drop cleanup & oracle (--interp) execution
@@ -51,3 +51,6 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - 2026-12-20 11:21:14 started (attempt 1) T563-impl
 - 2026-12-20 11:29:13 block: missing paths tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py; stale untracked T557 file compiler/interp/exec/reflect.ax
 - 2026-12-20 11:31:44 unblocked (cycle 2) 
+- 2026-12-20 11:32:54 started (attempt 1) T563-impl
+- 2026-12-20 13:16:53 block: compiler/types/* missing Iterator.next / for-loop resolution on TY_COROUTINE (AX_TYPE_UNKNOWN_FIELD) outside T563 paths; T783 currently locks compiler/types
+- 2026-12-20 13:16:57 parked: unblock cap reached (unblocks=2, failed unblock agents=0); needs the owner
