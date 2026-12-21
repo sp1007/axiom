@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T786, T787, T788, T789]
 priority: 63
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/perf/memory, _workspaces/reports/T790-memory-certification.md]
 locks: []
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-21 21:20:30
+finished: 2026-12-22 00:32:03
 ---
 # T790 — E18.8 — Memory budget certification (milestone M2: final ADR-0064 budgets)
 
@@ -41,3 +43,5 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
+- 2026-12-21 21:20:30 started (attempt 1) T790-impl
+- 2026-12-22 00:32:03 accepted by QA -> done
