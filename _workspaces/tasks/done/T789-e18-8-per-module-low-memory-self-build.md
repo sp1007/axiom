@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T788, T787]
 priority: 62
-status: doing
+status: done
 attempts: 1
-paths: [compiler/driver/pipeline.ax, tools/build_axiomc.py, tools/bootstrap.py, tests/build/low_memory]
+paths: [compiler/driver/pipeline.ax, tools/build_axiomc.py, tools/bootstrap.py, tests/build/low_memory, tests/smoke.list]
 locks: [compiler/driver/stages, compiler/build, compiler/incremental, compiler/link, tests/perf/memory]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-27-separate-compilation-linker-v2.md, spec/SPEC-24-artifact-format-module-interfaces.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]
 started: 2026-12-21 07:00:33
-agent: T789-impl
+finished: 2026-12-21 13:51:15
 ---
 # T789 — E18.8 — Per-module compilation in `--low-memory` and `build_axiomc.py --low-memory` (self-build <= 512 MB)
 
@@ -46,3 +46,4 @@ Epic E18.8 (ADR-0064). Measure heavy compiles one at a time (`-j 1`) and state m
 ## Log
 - 2026-12-17 created by architect (ADR-0064, owner request: compiler memory)
 - 2026-12-21 07:00:33 started (attempt 1) T789-impl
+- 2026-12-21 13:51:15 accepted by QA -> done

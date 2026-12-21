@@ -9,6 +9,7 @@ use std.core.host.heap_alloc
 use std.core.host.heap_free
 use std.core.host.heap_stats
 use std.core.host.monotonic_ns
+use std.core.host.remove
 use std.core.host.stdio
 use std.core.host.write
 
@@ -80,6 +81,11 @@ use compiler.lex.token.TOK_UNDERSCORE
 use compiler.lex.token.TOK_LABEL
 use compiler.lex.token.TOK_EOF
 use compiler.lex.token.TOK_KW_AS
+use compiler.lex.token.TOK_KW_ASYNC
+use compiler.lex.token.TOK_KW_COMPTIME
+use compiler.lex.token.TOK_KW_EXTERN
+use compiler.lex.token.TOK_KW_IMPL
+use compiler.lex.token.TOK_KW_TRAIT
 use compiler.lex.token.TOK_KW_YIELD
 use compiler.lex.token.TOK_KW_MODULE
 use compiler.lex.token.TOK_KW_USE
@@ -93,6 +99,9 @@ use compiler.lex.token.TOK_LBRACE
 use compiler.lex.token.TOK_RBRACE
 use compiler.lex.token.TOK_SEMI
 use compiler.lex.token.TOK_STAR
+use compiler.lex.token.TOK_LT
+use compiler.lex.token.TOK_GT
+use compiler.lex.token.TOK_SHR
 use compiler.lexer.session.session_lex_file
 use compiler.lexer.session.session_render_tokens_into
 use compiler.syntax.ast.Ast
@@ -793,6 +802,25 @@ const BUILD_SUB_MISC: [22]u8 = [
 extern "system" {
     fn GetCurrentProcess() -> *mut u8;
     fn K32GetProcessMemoryInfo(process: *mut u8, counters: *mut u8, cb: u32) -> i32;
+    fn GetModuleFileNameW(hModule: *mut u8, lpFilename: *mut u16, nSize: u32) -> u32;
+    fn GetCommandLineW() -> *const u16;
+    fn GetEnvironmentVariableA(lpName: *const u8, lpBuffer: *mut u8, nSize: u32) -> u32;
+    fn SetEnvironmentVariableA(lpName: *const u8, lpValue: *const u8) -> i32;
+    fn CreateProcessW(
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *mut u8,
+        lpThreadAttributes: *mut u8,
+        bInheritHandles: i32,
+        dwCreationFlags: u32,
+        lpEnvironment: *mut u8,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *mut u8,
+        lpProcessInformation: *mut u8
+    ) -> i32;
+    fn WaitForSingleObject(hHandle: *mut u8, dwMilliseconds: u32) -> u32;
+    fn GetExitCodeProcess(hProcess: *mut u8, lpExitCode: *mut u32) -> i32;
+    fn CloseHandle(hObject: *mut u8) -> i32;
 }
 
 // Slots: 0..9 = pipeline stages (`STAGE_*`, 9 = build), 10..15 = build sub-phase groups, 16 = total.
@@ -1161,9 +1189,21 @@ fn pipe_mem_finish(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>, out: 
     if !pipe_mem_wanted(dopts) {
         return;
     }
+    let mut is_lm_child: bool = false;
+    let _ = lm_read_unit_idx_env(mut_view(is_lm_child));
+    if is_lm_child {
+        return;
+    }
     pipe_mem_enable(mut_view(*ctx));
     pipe_mem_sample_slot(mut_view(*ctx), MEM_SLOT_TOTAL);
     let tp = unsafe { mem_sample_at(ctx.mem_samples, MEM_SLOT_TOTAL) };
+    let bp = unsafe { mem_sample_at(ctx.mem_samples, MEM_SLOT_BUILD) };
+    if (unsafe { (*bp).valid }) != 0u32 {
+        unsafe {
+            (*tp).ws_peak = mem_u64_max((*tp).ws_peak, (*bp).ws_peak);
+            (*tp).commit_peak = mem_u64_max((*tp).commit_peak, (*bp).commit_peak);
+        }
+    }
     if dopts.json {
         pipe_mem_json(view(*ctx), dopts, unsafe { view(*tp) }, mut_view(*out));
         return;
@@ -1994,6 +2034,9 @@ pub struct PipelineCtx {
     pub low_mem_applied: bool,
     pub max_memory_bytes: u64,
     pub mem_limit_hit: bool,
+    // T789 (ADR-0064 D5/B6): active FileId range `[lo, hi]` for per-module `--low-memory` unit compilation.
+    pub lm_active_fid_lo: u32,
+    pub lm_active_fid_hi: u32,
 }
 
 pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
@@ -2090,6 +2133,8 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.low_mem_applied = false;
     ctx.max_memory_bytes = 0u64;
     ctx.mem_limit_hit = false;
+    ctx.lm_active_fid_lo = 0u32;
+    ctx.lm_active_fid_hi = 0u32;
 }
 
 // T783 (ADR-0064 D3): poisons every chunk of `a` with 0xDD (`BACKEND_ARENA_POISON_BYTE`) before freeing so any
@@ -4560,7 +4605,12 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
     while (it as usize) != 0 {
         let it_file = unsafe { (*it).span.file.v };
         let is_fn = (unsafe { (*it).kind }) == HIR_ITEM_FN;
-        if is_fn && (filter_fid.v == 0u32 || it_file == 0u32 || it_file == filter_fid.v) {
+        let own_in_scope: bool = if ctx.lm_active_fid_lo != 0u32 {
+            it_file == 0u32 || (it_file >= ctx.lm_active_fid_lo && it_file <= ctx.lm_active_fid_hi)
+        } else {
+            filter_fid.v == 0u32 || it_file == 0u32 || it_file == filter_fid.v
+        };
+        if is_fn && own_in_scope {
             if unsafe { (*it).is_async } {
                 let _ = session_own_mir_verify_fn(
                     mut_view(ctx.sess),
@@ -7570,6 +7620,13 @@ fn pipe_emit_one_tls_item(
     }
 }
 
+fn pipe_fid_matches_filter(ctx: view<PipelineCtx>, filter_fid_v: u32, fid_v: u32) -> bool {
+    if ctx.lm_active_fid_lo != 0u32 {
+        return fid_v >= ctx.lm_active_fid_lo && fid_v <= ctx.lm_active_fid_hi;
+    }
+    filter_fid_v == 0u32 || fid_v == filter_fid_v
+}
+
 fn pipe_emit_tls_statics(
     ctx: mut_view<PipelineCtx>,
     filter_fid_v: u32,
@@ -7602,7 +7659,7 @@ fn pipe_emit_tls_statics(
     let mut it2: *mut HirItem = ctx.hir.items;
     while (it2 as usize) != 0 {
         if (unsafe { (*it2).kind }) == HIR_ITEM_STATIC && (unsafe { (*it2).is_tls }) {
-            if filter_fid_v == 0u32 || (unsafe { (*it2).span.file.v }) == filter_fid_v {
+            if pipe_fid_matches_filter(view(*ctx), filter_fid_v, unsafe { (*it2).span.file.v }) {
                 pipe_emit_one_tls_item(mut_view(*ctx), it2, mut_view(*obj), tls_sec_id_v);
             }
         }
@@ -7641,7 +7698,7 @@ fn pipe_emit_statics(
             let sit_fid_v = unsafe { (*sit).span.file.v };
             let is_std_sit = pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, sit_fid_v);
             let should_emit: bool = if !is_std_sit {
-                filter_fid_v == 0u32 || sit_fid_v == filter_fid_v
+                pipe_fid_matches_filter(view(*ctx), filter_fid_v, sit_fid_v)
             } else {
                 !for_lib &&
                 (filter_fid_v == 0u32 || include_std_weak) &&
@@ -7745,7 +7802,7 @@ fn pipe_emit_exported_consts(
     let mut cit: *mut HirItem = ctx.hir.items;
     while (cit as usize) != 0 {
         if (unsafe { (*cit).kind }) == HIR_ITEM_CONST &&
-           (filter_fid_v == 0u32 || (unsafe { (*cit).span.file.v }) == filter_fid_v) {
+           pipe_fid_matches_filter(view(*ctx), filter_fid_v, unsafe { (*cit).span.file.v }) {
             let mut has_export: bool = false;
             let export_sv = pipe_item_get_export_info(
                 cit as *const HirItem,
@@ -8992,7 +9049,7 @@ fn pipe_emit_axmeta_section(
     while (cit as usize) != 0 {
         if ((unsafe { (*cit).kind }) == HIR_ITEM_CONST ||
             ((unsafe { (*cit).kind }) == HIR_ITEM_STATIC && !(unsafe { (*cit).is_tls }))) &&
-           (filter_fid_v == 0u32 || (unsafe { (*cit).span.file.v }) == filter_fid_v) {
+           pipe_fid_matches_filter(view(*ctx), filter_fid_v, unsafe { (*cit).span.file.v }) {
             let mut has_export: bool = false;
             let export_sv = pipe_item_get_export_info(
                 cit as *const HirItem,
@@ -9039,6 +9096,42 @@ fn pipe_emit_axmeta_section(
                     );
                     entry_count = entry_count + 1u32;
                 }
+            }
+        } else if (unsafe { (*cit).kind }) == HIR_ITEM_STATIC &&
+                  !(unsafe { (*cit).is_tls }) &&
+                  (unsafe { (*cit).abi.v }) == 0u32 &&
+                  pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unsafe { (*cit).span.file.v }) {
+            let internal_sv = backend_format_static_sym_name(
+                mut_view(ctx.backend_arena),
+                unsafe { address_of(ctx.hir.items) as *const HirFile },
+                unsafe { address_of(ctx.sess.interner.bytes.head) as *const StrInterner },
+                unsafe { (*cit).symbol.v }
+            );
+            if internal_sv.len > 0 && objmodel_find_symbol_bytes(view(*obj), internal_sv.ptr, internal_sv.len).v != 0u32 {
+                let dem_sv = pipe_format_demangled_sym(mut_view(*ctx), cit as *const HirItem, view(internal_sv));
+                let sp = unsafe { (*cit).span };
+                let fid_out: u32 = if axmeta_keep_file_id { sp.file.v } else { 0u32 };
+                axmeta_put_entry(
+                    mut_view(entries_buf),
+                    internal_sv.ptr,
+                    internal_sv.len,
+                    dem_sv.ptr,
+                    dem_sv.len,
+                    unsafe { address_of(data_sig_b[0]) },
+                    4,
+                    0 as *const u8,
+                    0,
+                    AXMETA_ENTRY_DEF,
+                    SYM_BIND_WEAK,
+                    SYM_ABI_KIND_DATA,
+                    SYM_CC_WIN64,
+                    0u32,
+                    8u32,
+                    fid_out,
+                    sp.start,
+                    sp.end
+                );
+                entry_count = entry_count + 1u32;
             }
         }
         cit = unsafe { (*cit).next };
@@ -10284,7 +10377,7 @@ fn driver_emit_objmodel_filtered_ex(
             let is_mono: bool = !for_lib && pipe_is_mono_clone(ctx.mono.instances_head, it as *const HirItem);
             let is_std_it: bool = pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, it_fid_v);
             let include_it: bool = !pipe_item_has_own_generics(ctx.mono.instances_head, it as *const HirItem) &&
-                (is_mono || (!is_std_it && (filter_fid_v == 0u32 || it_fid_v == filter_fid_v)));
+                (is_mono || (!is_std_it && pipe_fid_matches_filter(view(*ctx), filter_fid_v, it_fid_v)));
             if include_it {
                 if use_low_mem_stream {
                     let is_pre = (mir_prebuilt_get(it as *const HirItem) as usize) != 0;
@@ -10373,7 +10466,7 @@ fn driver_emit_objmodel_filtered_ex(
         while (ei as usize) != 0 {
             let ni: *mut HirItem = unsafe { (*ei).new_item };
             if (unsafe { (*ei).mir_body }) != 0 && (ni as usize) != 0 && (unsafe { (*ni).kind }) == HIR_ITEM_FN &&
-                (filter_fid_v == 0u32 || !for_lib || (unsafe { (*ni).span.file.v }) == filter_fid_v) &&
+                (!for_lib || pipe_fid_matches_filter(view(*ctx), filter_fid_v, unsafe { (*ni).span.file.v })) &&
                 (pipe_has_trait_member_in_tab(trait_cap, trait_keys, ni as *const HirItem) || tc_is_default_inst(ni as *const HirItem)) &&
                 pipe_items_tab_find(items_tab_cap, items_tab_keys, items_tab_vals, ni as *const HirItem) == 0u32 &&
                 fn_count < fn_cap {
@@ -11913,6 +12006,1615 @@ fn pipe_find_target_fid_for_input(files: *const ProjectFile, file_count: usize, 
     0u32
 }
 
+// =============================================================================
+// 8b. T789 (ADR-0064 D5 / B6): Per-Module `--low-memory` Compilation & Link
+// =============================================================================
+//
+// In `--low-memory` mode, multi-module builds compile in dependency order through the SPEC-27
+// separate-compilation contract: each module's public/item interface is extracted once (stripping
+// non-generic, non-comptime, non-async function bodies to `{ loop {} }` so every top-level SymbolId
+// and signature matches identically across units), then each unit is compiled in an isolated
+// `PipelineCtx` to a temporary `.obj` on disk and its AST/HIR/THIR/MIR/backend arenas are fully
+// destroyed before the next unit begins. Finally, the streaming PE linker links all `.obj` files
+// from disk directly to the output executable and removes the temporary `.obj` files.
+
+const LOW_MEM_UNIT_MAX_BYTES: usize = 650000;
+
+struct LmModuleRec {
+    pub disk_path: StrView,
+    pub display_path: StrView,
+    pub mod_path: StrView,
+    pub full_text: StrView,
+    pub iface_text: StrView,
+    pub is_main: bool,
+    pub orig_idx: usize,
+}
+
+struct LmStdRec {
+    pub disk_path: StrView,
+    pub display_path: StrView,
+    pub mod_path: StrView,
+    pub text: StrView,
+    pub is_host: bool,
+}
+
+struct LmUnitRec {
+    pub mod_lo: usize,
+    pub mod_hi: usize,
+}
+
+unsafe fn lm_mod_at(base: *mut LmModuleRec, idx: usize) -> *mut LmModuleRec {
+    ((base as usize) + opts_mul_usize(idx, size_of<LmModuleRec>())) as *mut LmModuleRec
+}
+
+unsafe fn lm_std_at(base: *mut LmStdRec, idx: usize) -> *mut LmStdRec {
+    ((base as usize) + opts_mul_usize(idx, size_of<LmStdRec>())) as *mut LmStdRec
+}
+
+unsafe fn lm_unit_at(base: *mut LmUnitRec, idx: usize) -> *mut LmUnitRec {
+    ((base as usize) + opts_mul_usize(idx, size_of<LmUnitRec>())) as *mut LmUnitRec
+}
+
+fn lm_sv_cmp(a: view<StrView>, b: view<StrView>) -> i32 {
+    let min_len: usize = if (a.len) < (b.len) { a.len } else { b.len };
+    let mut i: usize = 0;
+    while i < min_len {
+        let ca = unsafe { *(a.ptr + i) };
+        let cb = unsafe { *(b.ptr + i) };
+        if ca < cb { return -1; }
+        if ca > cb { return 1; }
+        i = i + 1;
+    }
+    if (a.len) < (b.len) { return -1; }
+    if (a.len) > (b.len) { return 1; }
+    0
+}
+
+fn lm_sv_eq_bytes(src: view<StrView>, start: usize, end: usize, lit: str) -> bool {
+    let lsv = pipe_detail_str_to_sv(lit);
+    if end < start || (end - start) != lsv.len || end > src.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < lsv.len {
+        if (unsafe { *(src.ptr + start + i) }) != (unsafe { *(lsv.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn lm_skip_balanced_braces(tokens: *mut Token, n: usize, lb_idx: usize) -> usize {
+    let mut k: usize = lb_idx + 1;
+    let mut bd: usize = 1;
+    while k < n && bd > 0 {
+        let tk = unsafe { (*lex_token_ptr(tokens, k)).kind };
+        if tk == TOK_LBRACE {
+            bd = bd + 1;
+        } else if tk == TOK_RBRACE {
+            bd = bd - 1;
+        }
+        k = k + 1;
+    }
+    k
+}
+
+// Extracts the compact module interface (`.axmi` contract) from `src` by replacing non-generic,
+// non-comptime, non-async, non-gen function bodies with `{ loop {} }`, preserving all top-level
+// declarations, types, consts, statics, traits, generic definitions, and SymbolId order.
+fn pipe_extract_module_interface(
+    arena: mut_view<Arena>,
+    src: view<StrView>,
+    poison: bool
+) -> StrView {
+    if src.len == 0 || (src.ptr as usize) == 0 {
+        return sv_empty();
+    }
+    let mut lex = LexResult {
+        arena: arena_with_chunk_size(LOW_MEM_ARENA_CHUNK),
+        tokens: 0 as *mut Token,
+        token_count: 0,
+        token_cap: 0,
+        comments: 0 as *mut Comment,
+        comment_count: 0,
+        comment_cap: 0,
+    };
+    let mut dummy_sink = diag_sink_new();
+    let mut dummy_interner = interner_new();
+    ax_lex_into(
+        FileId { v: 1u32 },
+        StrView { ptr: src.ptr, len: src.len },
+        mut_view(dummy_sink),
+        mut_view(dummy_interner),
+        mut_view(lex)
+    );
+
+    let mut out = diag_buf_new();
+    let n = lex.token_count;
+    let toks = lex.tokens;
+    let mut copy_pos: usize = 0;
+    let mut depth: usize = 0;
+    let mut in_nongen_impl: bool = false;
+    let mut i: usize = 0;
+    let stub_sv = pipe_detail_str_to_sv(" loop {} }");
+
+    while i < n {
+        let tk = unsafe { (*lex_token_ptr(toks, i)).kind };
+        if tk == TOK_EOF {
+            break;
+        }
+        if depth == 0 && tk == TOK_KW_TRAIT {
+            let mut j: usize = i + 1;
+            while j < n {
+                let jk = unsafe { (*lex_token_ptr(toks, j)).kind };
+                if jk == TOK_LBRACE {
+                    i = lm_skip_balanced_braces(toks, n, j);
+                    break;
+                }
+                if jk == TOK_SEMI || jk == TOK_EOF {
+                    i = j + 1;
+                    break;
+                }
+                j = j + 1;
+            }
+            if j >= n { break; }
+            continue;
+        }
+        if depth == 0 && tk == TOK_KW_IMPL {
+            let mut j: usize = i + 1;
+            let mut has_gen_impl: bool = false;
+            while j < n {
+                let jk = unsafe { (*lex_token_ptr(toks, j)).kind };
+                if jk == TOK_LT {
+                    has_gen_impl = true;
+                } else if jk == TOK_LBRACE {
+                    if has_gen_impl {
+                        i = lm_skip_balanced_braces(toks, n, j);
+                    } else {
+                        depth = 1;
+                        in_nongen_impl = true;
+                        i = j + 1;
+                    }
+                    break;
+                } else if jk == TOK_SEMI || jk == TOK_EOF {
+                    i = j + 1;
+                    break;
+                }
+                j = j + 1;
+            }
+            if j >= n { break; }
+            continue;
+        }
+        if (depth == 0 || (depth == 1 && in_nongen_impl)) && tk == TOK_KW_FN && (i + 1) < n {
+            let next_k = unsafe { (*lex_token_ptr(toks, i + 1)).kind };
+            if next_k == TOK_IDENT {
+                let mut is_special: bool = false;
+                let mut back: usize = 1;
+                while back <= 4 && i >= back {
+                    let pk = unsafe { (*lex_token_ptr(toks, i - back)).kind };
+                    if pk == TOK_SEMI || pk == TOK_RBRACE || pk == TOK_LBRACE || pk == TOK_RBRACKET {
+                        break;
+                    }
+                    if pk == TOK_KW_ASYNC || pk == TOK_KW_COMPTIME {
+                        is_special = true;
+                        break;
+                    }
+                    if pk == TOK_IDENT {
+                        let psp = unsafe { (*lex_token_ptr(toks, i - back)).span };
+                        if lm_sv_eq_bytes(src, psp.start as usize, psp.end as usize, "gen") {
+                            is_special = true;
+                            break;
+                        }
+                    }
+                    back = back + 1;
+                }
+                let is_gen_fn: bool = (i + 2) < n && (unsafe { (*lex_token_ptr(toks, i + 2)).kind }) == TOK_LT;
+                if !is_special && !is_gen_fn {
+                    let mut j: usize = i + 2;
+                    let mut pdepth: usize = 0;
+                    let mut bdepth: usize = 0;
+                    while j < n {
+                        let jk = unsafe { (*lex_token_ptr(toks, j)).kind };
+                        if jk == TOK_LPAREN {
+                            pdepth = pdepth + 1;
+                        } else if jk == TOK_RPAREN {
+                            if pdepth > 0 { pdepth = pdepth - 1; }
+                        } else if jk == TOK_LBRACKET {
+                            bdepth = bdepth + 1;
+                        } else if jk == TOK_RBRACKET {
+                            if bdepth > 0 { bdepth = bdepth - 1; }
+                        } else if pdepth == 0 && bdepth == 0 && (jk == TOK_LBRACE || jk == TOK_SEMI || jk == TOK_EOF) {
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                    if j < n && (unsafe { (*lex_token_ptr(toks, j)).kind }) == TOK_LBRACE {
+                        let lb_end = unsafe { (*lex_token_ptr(toks, j)).span.end as usize };
+                        let after_rb = lm_skip_balanced_braces(toks, n, j);
+                        let rb_end = if after_rb > 0 && after_rb <= n {
+                            unsafe { (*lex_token_ptr(toks, after_rb - 1)).span.end as usize }
+                        } else {
+                            src.len
+                        };
+                        if lb_end >= copy_pos && lb_end <= src.len {
+                            diag_buf_push_bytes(mut_view(out), unsafe { src.ptr + copy_pos }, lb_end - copy_pos);
+                        }
+                        diag_buf_push_bytes(mut_view(out), stub_sv.ptr, stub_sv.len);
+                        copy_pos = if rb_end <= src.len { rb_end } else { src.len };
+                        i = after_rb;
+                        continue;
+                    }
+                }
+            }
+        }
+        if tk == TOK_LBRACE {
+            depth = depth + 1;
+        } else if tk == TOK_RBRACE {
+            if depth > 0 {
+                depth = depth - 1;
+                if depth == 0 {
+                    in_nongen_impl = false;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    if copy_pos < src.len {
+        diag_buf_push_bytes(mut_view(out), unsafe { src.ptr + copy_pos }, src.len - copy_pos);
+    }
+    let tmp_sv = StrView { ptr: out.ptr as *const u8, len: out.len };
+    let res = arena_clone_sv(mut_view(*arena), view(tmp_sv));
+    diag_buf_free(mut_view(out));
+    if poison {
+        pipe_poison_arena_chunks(mut_view(lex.arena));
+    }
+    ax_lex_result_free(mut_view(lex));
+    interner_free(mut_view(dummy_interner));
+    diag_sink_free(mut_view(dummy_sink));
+    res
+}
+
+// Splits a single multi-module `.ax` source file (e.g. `axiomc_bundle.ax`) into per-module slices
+// at each top-level `module <path>` declaration. Returns the number of modules found.
+fn pipe_split_single_file_modules(
+    arena: mut_view<Arena>,
+    src: view<StrView>,
+    disk_path: view<StrView>,
+    display_path: view<StrView>,
+    poison: bool,
+    mods_out: mut_view<*mut LmModuleRec>
+) -> usize {
+    *mods_out = 0 as *mut LmModuleRec;
+    if src.len == 0 || (src.ptr as usize) == 0 {
+        return 0;
+    }
+    let mut lex = LexResult {
+        arena: arena_with_chunk_size(LOW_MEM_ARENA_CHUNK),
+        tokens: 0 as *mut Token,
+        token_count: 0,
+        token_cap: 0,
+        comments: 0 as *mut Comment,
+        comment_count: 0,
+        comment_cap: 0,
+    };
+    let mut dummy_sink = diag_sink_new();
+    let mut dummy_interner = interner_new();
+    ax_lex_into(
+        FileId { v: 1u32 },
+        StrView { ptr: src.ptr, len: src.len },
+        mut_view(dummy_sink),
+        mut_view(dummy_interner),
+        mut_view(lex)
+    );
+
+    let n = lex.token_count;
+    let toks = lex.tokens;
+    let mut mod_count: usize = 0;
+    let mut depth: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let tk = unsafe { (*lex_token_ptr(toks, i)).kind };
+        if tk == TOK_EOF { break; }
+        if depth == 0 && tk == TOK_KW_MODULE {
+            mod_count = mod_count + 1;
+        } else if tk == TOK_LBRACE {
+            depth = depth + 1;
+        } else if tk == TOK_RBRACE && depth > 0 {
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+
+    if mod_count <= 1 {
+        if poison {
+            pipe_poison_arena_chunks(mut_view(lex.arena));
+        }
+        ax_lex_result_free(mut_view(lex));
+        interner_free(mut_view(dummy_interner));
+        diag_sink_free(mut_view(dummy_sink));
+        return mod_count;
+    }
+
+    let mods = arena_alloc_raw(
+        mut_view(*arena),
+        opts_mul_usize(mod_count, size_of<LmModuleRec>()),
+        align_of<LmModuleRec>()
+    ) as *mut LmModuleRec;
+    let starts = arena_alloc_raw(
+        mut_view(*arena),
+        opts_mul_usize(mod_count + 1, size_of<usize>()),
+        align_of<usize>()
+    ) as *mut usize;
+
+    let mut cur_m: usize = 0;
+    depth = 0;
+    i = 0;
+    while i < n {
+        let tk = unsafe { (*lex_token_ptr(toks, i)).kind };
+        if tk == TOK_EOF { break; }
+        if depth == 0 && tk == TOK_KW_MODULE && cur_m < mod_count {
+            let sp = unsafe { (*lex_token_ptr(toks, i)).span };
+            let off: usize = if cur_m == 0 { 0 } else { sp.start as usize };
+            unsafe { *pipe_usize_at(starts, cur_m) = off; }
+            let mut mpath_buf = diag_buf_new();
+            let mut j: usize = i + 1;
+            while j < n {
+                let jk = unsafe { (*lex_token_ptr(toks, j)).kind };
+                if jk == TOK_IDENT {
+                    let jsp = unsafe { (*lex_token_ptr(toks, j)).span };
+                    if (jsp.end as usize) <= src.len && (jsp.end as usize) >= (jsp.start as usize) {
+                        diag_buf_push_bytes(mut_view(mpath_buf), unsafe { src.ptr + (jsp.start as usize) }, (jsp.end - jsp.start) as usize);
+                    }
+                    j = j + 1;
+                } else if jk == TOK_DOT {
+                    diag_buf_push_byte(mut_view(mpath_buf), 46u8);
+                    j = j + 1;
+                } else {
+                    break;
+                }
+            }
+            let mp_tmp = StrView { ptr: mpath_buf.ptr as *const u8, len: mpath_buf.len };
+            let mp_sv = arena_clone_sv(mut_view(*arena), view(mp_tmp));
+            diag_buf_free(mut_view(mpath_buf));
+            let mut vdisp_buf = diag_buf_new();
+            diag_buf_push_bytes(mut_view(vdisp_buf), display_path.ptr, display_path.len);
+            diag_buf_push_byte(mut_view(vdisp_buf), 35u8); // '#'
+            diag_buf_push_u32(mut_view(vdisp_buf), cur_m as u32);
+            let vdisp_tmp = StrView { ptr: vdisp_buf.ptr as *const u8, len: vdisp_buf.len };
+            let vdisp_sv = arena_clone_sv(mut_view(*arena), view(vdisp_tmp));
+            diag_buf_free(mut_view(vdisp_buf));
+            let mslot = unsafe { lm_mod_at(mods, cur_m) };
+            unsafe {
+                (*mslot).disk_path = StrView { ptr: disk_path.ptr, len: disk_path.len };
+                (*mslot).display_path = vdisp_sv;
+                (*mslot).mod_path = mp_sv;
+                (*mslot).full_text = sv_empty();
+                (*mslot).iface_text = sv_empty();
+                (*mslot).is_main = false;
+                (*mslot).orig_idx = cur_m;
+            }
+            cur_m = cur_m + 1;
+        } else if depth == 0 && tk == TOK_KW_FN && (i + 1) < n && cur_m > 0 {
+            let nk = unsafe { (*lex_token_ptr(toks, i + 1)).kind };
+            if nk == TOK_IDENT {
+                let nsp = unsafe { (*lex_token_ptr(toks, i + 1)).span };
+                if lm_sv_eq_bytes(src, nsp.start as usize, nsp.end as usize, "main") {
+                    let mslot = unsafe { lm_mod_at(mods, cur_m - 1) };
+                    unsafe { (*mslot).is_main = true; }
+                }
+            }
+        } else if tk == TOK_LBRACE {
+            depth = depth + 1;
+        } else if tk == TOK_RBRACE && depth > 0 {
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+    unsafe { *pipe_usize_at(starts, mod_count) = src.len; }
+
+    let mut mi: usize = 0;
+    let mut any_main: bool = false;
+    while mi < mod_count {
+        let s0 = unsafe { *pipe_usize_at(starts, mi) };
+        let s1 = unsafe { *pipe_usize_at(starts, mi + 1) };
+        let mslot = unsafe { lm_mod_at(mods, mi) };
+        let slen = if s1 >= s0 { s1 - s0 } else { 0 };
+        unsafe {
+            (*mslot).full_text = StrView { ptr: src.ptr + s0, len: slen };
+            if (*mslot).is_main {
+                any_main = true;
+            }
+        }
+        mi = mi + 1;
+    }
+    if !any_main && mod_count > 0 {
+        let last_m = unsafe { lm_mod_at(mods, mod_count - 1) };
+        unsafe { (*last_m).is_main = true; }
+    }
+
+    if poison {
+        pipe_poison_arena_chunks(mut_view(lex.arena));
+    }
+    ax_lex_result_free(mut_view(lex));
+    interner_free(mut_view(dummy_interner));
+    diag_sink_free(mut_view(dummy_sink));
+    *mods_out = mods;
+    mod_count
+}
+
+fn lm_use_matches_mod(use_path: view<StrView>, mod_path: view<StrView>) -> bool {
+    if mod_path.len == 0 || (use_path.len) < (mod_path.len) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < mod_path.len {
+        if (unsafe { *(use_path.ptr + i) }) != (unsafe { *(mod_path.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    use_path.len == mod_path.len || (unsafe { *(use_path.ptr + mod_path.len) }) == 46u8
+}
+
+// Deterministically sorts multi-file modules in topological dependency order (SPEC-27 AXS-LNK-003):
+// Kahn's algorithm breaking ties (and any SCC cycle) by ascending canonical `mod_path`.
+fn pipe_sort_modules_topo(
+    arena: mut_view<Arena>,
+    mods: *mut LmModuleRec,
+    mod_count: usize,
+    poison: bool
+) {
+    if mod_count <= 1 {
+        return;
+    }
+    // Adjacency matrix `edges[dep * mod_count + user] = 1`
+    let edge_bytes = opts_mul_usize(mod_count, mod_count);
+    let edges = arena_alloc_raw(mut_view(*arena), edge_bytes, 1);
+    let mut ei: usize = 0;
+    while ei < edge_bytes {
+        unsafe { *(edges + ei) = 0u8; }
+        ei = ei + 1;
+    }
+    let in_deg = arena_alloc_raw(mut_view(*arena), opts_mul_usize(mod_count, size_of<usize>()), align_of<usize>()) as *mut usize;
+    let visited = arena_alloc_raw(mut_view(*arena), mod_count, 1);
+    let mut zi: usize = 0;
+    while zi < mod_count {
+        unsafe {
+            *pipe_usize_at(in_deg, zi) = 0;
+            *(visited + zi) = 0u8;
+        }
+        zi = zi + 1;
+    }
+
+    let mut ui: usize = 0;
+    while ui < mod_count {
+        let um = unsafe { lm_mod_at(mods, ui) };
+        let src = unsafe { (*um).full_text };
+        let mut lex = LexResult {
+            arena: arena_with_chunk_size(LOW_MEM_ARENA_CHUNK),
+            tokens: 0 as *mut Token,
+            token_count: 0,
+            token_cap: 0,
+            comments: 0 as *mut Comment,
+            comment_count: 0,
+            comment_cap: 0,
+        };
+        let mut ds = diag_sink_new();
+        let mut di = interner_new();
+        ax_lex_into(FileId { v: 1u32 }, src, mut_view(ds), mut_view(di), mut_view(lex));
+        let n = lex.token_count;
+        let toks = lex.tokens;
+        let mut ti: usize = 0;
+        while ti < n {
+            let tk = unsafe { (*lex_token_ptr(toks, ti)).kind };
+            if tk == TOK_EOF { break; }
+            if tk == TOK_KW_USE {
+                let mut ub = diag_buf_new();
+                let mut j: usize = ti + 1;
+                while j < n {
+                    let jk = unsafe { (*lex_token_ptr(toks, j)).kind };
+                    if jk == TOK_IDENT {
+                        let jsp = unsafe { (*lex_token_ptr(toks, j)).span };
+                        if (jsp.end as usize) <= src.len && (jsp.end as usize) >= (jsp.start as usize) {
+                            diag_buf_push_bytes(mut_view(ub), unsafe { src.ptr + (jsp.start as usize) }, (jsp.end - jsp.start) as usize);
+                        }
+                        j = j + 1;
+                    } else if jk == TOK_DOT {
+                        diag_buf_push_byte(mut_view(ub), 46u8);
+                        j = j + 1;
+                    } else {
+                        break;
+                    }
+                }
+                let usv = StrView { ptr: ub.ptr as *const u8, len: ub.len };
+                let mut best_dep: usize = mod_count;
+                let mut best_len: usize = 0;
+                let mut dj: usize = 0;
+                while dj < mod_count {
+                    if dj != ui {
+                        let dm = unsafe { lm_mod_at(mods, dj) };
+                        let dmp = unsafe { (*dm).mod_path };
+                        if lm_use_matches_mod(view(usv), view(dmp)) && dmp.len > best_len {
+                            best_len = dmp.len;
+                            best_dep = dj;
+                        }
+                    }
+                    dj = dj + 1;
+                }
+                if best_dep < mod_count {
+                    let eidx = opts_mul_usize(best_dep, mod_count) + ui;
+                    if (unsafe { *(edges + eidx) }) == 0u8 {
+                        unsafe {
+                            *(edges + eidx) = 1u8;
+                            let cur_d = *pipe_usize_at(in_deg, ui);
+                            *pipe_usize_at(in_deg, ui) = cur_d + 1;
+                        }
+                    }
+                }
+                diag_buf_free(mut_view(ub));
+                ti = j;
+                continue;
+            }
+            ti = ti + 1;
+        }
+        if poison {
+            pipe_poison_arena_chunks(mut_view(lex.arena));
+        }
+        ax_lex_result_free(mut_view(lex));
+        interner_free(mut_view(di));
+        diag_sink_free(mut_view(ds));
+        ui = ui + 1;
+    }
+
+    let sorted = arena_alloc_raw(
+        mut_view(*arena),
+        opts_mul_usize(mod_count, size_of<LmModuleRec>()),
+        align_of<LmModuleRec>()
+    ) as *mut LmModuleRec;
+    let mut placed: usize = 0;
+    while placed < mod_count {
+        let mut pick: usize = mod_count;
+        let mut ci: usize = 0;
+        while ci < mod_count {
+            if (unsafe { *(visited + ci) }) == 0u8 && (unsafe { *pipe_usize_at(in_deg, ci) }) == 0 {
+                if pick == mod_count {
+                    pick = ci;
+                } else {
+                    let ma = unsafe { (*lm_mod_at(mods, ci)).mod_path };
+                    let mb = unsafe { (*lm_mod_at(mods, pick)).mod_path };
+                    if lm_sv_cmp(view(ma), view(mb)) < 0 {
+                        pick = ci;
+                    }
+                }
+            }
+            ci = ci + 1;
+        }
+        if pick == mod_count {
+            // Cycle tie-break: smallest canonical `mod_path`
+            ci = 0;
+            while ci < mod_count {
+                if (unsafe { *(visited + ci) }) == 0u8 {
+                    if pick == mod_count {
+                        pick = ci;
+                    } else {
+                        let ma = unsafe { (*lm_mod_at(mods, ci)).mod_path };
+                        let mb = unsafe { (*lm_mod_at(mods, pick)).mod_path };
+                        if lm_sv_cmp(view(ma), view(mb)) < 0 {
+                            pick = ci;
+                        }
+                    }
+                }
+                ci = ci + 1;
+            }
+        }
+        unsafe {
+            *(visited + pick) = 1u8;
+            *lm_mod_at(sorted, placed) = *lm_mod_at(mods, pick);
+        }
+        let mut nb: usize = 0;
+        while nb < mod_count {
+            let eidx = opts_mul_usize(pick, mod_count) + nb;
+            if (unsafe { *(edges + eidx) }) != 0u8 {
+                let d0 = unsafe { *pipe_usize_at(in_deg, nb) };
+                if d0 > 0 {
+                    unsafe { *pipe_usize_at(in_deg, nb) = d0 - 1; }
+                }
+            }
+            nb = nb + 1;
+        }
+        placed = placed + 1;
+    }
+
+    let mut cp: usize = 0;
+    while cp < mod_count {
+        unsafe { *lm_mod_at(mods, cp) = *lm_mod_at(sorted, cp); }
+        cp = cp + 1;
+    }
+}
+
+fn pipe_group_modules_into_units(
+    arena: mut_view<Arena>,
+    mods: *const LmModuleRec,
+    mod_count: usize,
+    is_single_bundle: bool,
+    units_out: mut_view<*mut LmUnitRec>
+) -> usize {
+    let units = arena_alloc_raw(
+        mut_view(*arena),
+        opts_mul_usize(mod_count, size_of<LmUnitRec>()),
+        align_of<LmUnitRec>()
+    ) as *mut LmUnitRec;
+    if !is_single_bundle && mod_count <= 32 {
+        let mut i: usize = 0;
+        while i < mod_count {
+            unsafe {
+                let u = lm_unit_at(units, i);
+                (*u).mod_lo = i;
+                (*u).mod_hi = i;
+            }
+            i = i + 1;
+        }
+        *units_out = units;
+        return mod_count;
+    }
+    let mut u_cnt: usize = 0;
+    let mut i: usize = 0;
+    while i < mod_count {
+        let lo = i;
+        let mut acc: usize = unsafe { (*lm_mod_at(mods as *mut LmModuleRec, i)).full_text.len };
+        i = i + 1;
+        while i < mod_count {
+            let nxt_len = unsafe { (*lm_mod_at(mods as *mut LmModuleRec, i)).full_text.len };
+            if acc + nxt_len > LOW_MEM_UNIT_MAX_BYTES {
+                break;
+            }
+            acc = acc + nxt_len;
+            i = i + 1;
+        }
+        unsafe {
+            let u = lm_unit_at(units, u_cnt);
+            (*u).mod_lo = lo;
+            (*u).mod_hi = i - 1;
+        }
+        u_cnt = u_cnt + 1;
+    }
+    *units_out = units;
+    u_cnt
+}
+
+fn lm_make_temp_obj_path(arena: mut_view<Arena>, out_path: view<StrView>, unit_idx: usize) -> StrView {
+    let mut b = diag_buf_new();
+    diag_buf_push_bytes(mut_view(b), out_path.ptr, out_path.len);
+    mem_push_lit(mut_view(b), ".lm.");
+    diag_buf_push_u32(mut_view(b), unit_idx as u32);
+    mem_push_lit(mut_view(b), ".obj");
+    let tmp_sv = StrView { ptr: b.ptr as *const u8, len: b.len };
+    let res = arena_clone_sv(mut_view(*arena), view(tmp_sv));
+    diag_buf_free(mut_view(b));
+    res
+}
+
+fn lm_cleanup_temp_objs(obj_paths: *const StrView, count: usize) {
+    let mut i: usize = 0;
+    while i < count {
+        let p = sv_slot_get(obj_paths, i);
+        if p.len > 0 && (p.ptr as usize) != 0 {
+            let _ = unsafe { remove(p.ptr, p.len) };
+        }
+        i = i + 1;
+    }
+}
+
+fn lm_read_unit_idx_env(has_out: mut_view<bool>) -> usize {
+    *has_out = false;
+    let ksv = pipe_detail_str_to_sv("AXIOM_LM_UNIT_IDX");
+    let mut buf: [32]u8 = [0u8; 32];
+    let n = unsafe { env_get(ksv.ptr, ksv.len, address_of_mut(buf[0]), 31) };
+    if n <= 0i64 {
+        return 0;
+    }
+    let len = n as usize;
+    let mut v: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let ch = buf[i];
+        if ch < 48u8 || ch > 57u8 {
+            return 0;
+        }
+        v = opts_mul_usize(v, 10) + ((ch - 48u8) as usize);
+        i = i + 1;
+    }
+    *has_out = true;
+    v
+}
+
+fn lm_append_attr_lib_dedup(
+    arena: mut_view<Arena>,
+    lib_sv: view<StrView>,
+    ptrs_out: mut_view<*mut *const u8>,
+    count_out: mut_view<usize>,
+    cap_out: mut_view<usize>
+) {
+    if lib_sv.len == 0 || (lib_sv.ptr as usize) == 0 {
+        return;
+    }
+    let cur_ptrs = *ptrs_out;
+    let cur_cnt = *count_out;
+    let mut j: usize = 0;
+    while j < cur_cnt {
+        let ep = unsafe { *pipe_cstr_ptr_at(cur_ptrs, j) };
+        let mut elen: usize = 0;
+        while (unsafe { *(ep + elen) }) != 0u8 { elen = elen + 1; }
+        let esv = StrView { ptr: ep, len: elen };
+        if sv_eq(lib_sv, view(esv)) {
+            return;
+        }
+        j = j + 1;
+    }
+    let mut ptrs = cur_ptrs;
+    let mut cap = *cap_out;
+    if cur_cnt >= cap {
+        let new_cap: usize = if cap == 0 { 16 } else { opts_mul_usize(cap, 2) };
+        let new_arr = arena_alloc_raw(
+            mut_view(*arena),
+            opts_mul_usize(new_cap, size_of<*const u8>()),
+            align_of<*const u8>()
+        ) as *mut *const u8;
+        let mut k: usize = 0;
+        while k < cur_cnt {
+            unsafe { *pipe_cstr_ptr_at(new_arr, k) = *pipe_cstr_ptr_at(ptrs, k); }
+            k = k + 1;
+        }
+        ptrs = new_arr;
+        cap = new_cap;
+        *ptrs_out = ptrs;
+        *cap_out = cap;
+    }
+    let cloned = pipe_sv_to_cstr_in_arena(mut_view(*arena), lib_sv);
+    unsafe { *pipe_cstr_ptr_at(ptrs, cur_cnt) = cloned; }
+    *count_out = cur_cnt + 1;
+}
+
+// Scans `src` for `@link("...")` attributes (outside `//` comments) so the parent process collects
+// every required native library before spawning isolated per-unit child processes.
+fn lm_scan_attr_libs_in_text(
+    arena: mut_view<Arena>,
+    src: view<StrView>,
+    ptrs_out: mut_view<*mut *const u8>,
+    count_out: mut_view<usize>,
+    cap_out: mut_view<usize>
+) {
+    if (src.len) < 9 || (src.ptr as usize) == 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    let mut in_line_cmt: bool = false;
+    while i < src.len {
+        let ch = unsafe { *(src.ptr + i) };
+        if in_line_cmt {
+            if ch == 10u8 { in_line_cmt = false; }
+            i = i + 1;
+            continue;
+        }
+        if ch == 47u8 && (i + 1) < src.len && (unsafe { *(src.ptr + i + 1) }) == 47u8 {
+            in_line_cmt = true;
+            i = i + 2;
+            continue;
+        }
+        // Match `@link("` (7 bytes: 64 108 105 110 107 40 34)
+        if ch == 64u8 && (i + 7) < src.len &&
+           (unsafe { *(src.ptr + i + 1) }) == 108u8 &&
+           (unsafe { *(src.ptr + i + 2) }) == 105u8 &&
+           (unsafe { *(src.ptr + i + 3) }) == 110u8 &&
+           (unsafe { *(src.ptr + i + 4) }) == 107u8 &&
+           (unsafe { *(src.ptr + i + 5) }) == 40u8 &&
+           (unsafe { *(src.ptr + i + 6) }) == 34u8 {
+            let start = i + 7;
+            let mut end = start;
+            while end < src.len {
+                let ec = unsafe { *(src.ptr + end) };
+                if ec == 34u8 || ec == 10u8 {
+                    break;
+                }
+                end = end + 1;
+            }
+            if end < src.len && (unsafe { *(src.ptr + end) }) == 34u8 && end > start {
+                let lsv = StrView { ptr: unsafe { src.ptr + start }, len: end - start };
+                lm_append_attr_lib_dedup(mut_view(*arena), view(lsv), mut_view(*ptrs_out), mut_view(*count_out), mut_view(*cap_out));
+                i = end + 1;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// Spawns an isolated child process of the current compiler executable with `AXIOM_LM_UNIT_IDX=<ui>`
+// so the OS reclaims 100% of per-unit heap allocations (including typeck tables) when the unit finishes.
+fn lm_spawn_unit_child(
+    unit_idx: usize,
+    ws_peak_out: mut_view<u64>,
+    commit_peak_out: mut_view<u64>
+) -> i32 {
+    let env_name_sv = pipe_detail_str_to_sv("AXIOM_LM_UNIT_IDX");
+    let mut name_c: [24]u8 = [0u8; 24];
+    let mut ni: usize = 0;
+    while ni < env_name_sv.len {
+        name_c[ni] = unsafe { *(env_name_sv.ptr + ni) };
+        ni = ni + 1;
+    }
+    name_c[env_name_sv.len] = 0u8;
+
+    let mut val_buf = diag_buf_new();
+    diag_buf_push_u32(mut_view(val_buf), unit_idx as u32);
+    diag_buf_push_byte(mut_view(val_buf), 0u8);
+
+    let wexe_cap: usize = 32768;
+    let wexe = unsafe { heap_alloc(opts_mul_usize(wexe_cap, 2), 2) as *mut u16 };
+    let exe_n = unsafe { GetModuleFileNameW(0 as *mut u8, wexe, (wexe_cap - 1) as u32) };
+    if exe_n == 0u32 {
+        unsafe { heap_free(wexe as *mut u8, opts_mul_usize(wexe_cap, 2), 2); }
+        diag_buf_free(mut_view(val_buf));
+        return AX_EXIT_DIAG;
+    }
+    unsafe { *((wexe as usize + opts_mul_usize(exe_n as usize, 2)) as *mut u16) = 0u16; }
+
+    let raw_cmd = unsafe { GetCommandLineW() };
+    let mut cmd_len: usize = 0;
+    while (unsafe { *((raw_cmd as usize + opts_mul_usize(cmd_len, 2)) as *const u16) }) != 0u16 {
+        cmd_len = cmd_len + 1;
+    }
+    let wcmd_bytes = opts_mul_usize(cmd_len + 1, 2);
+    let wcmd = unsafe { heap_alloc(wcmd_bytes, 2) as *mut u16 };
+    let mut ci: usize = 0;
+    while ci <= cmd_len {
+        unsafe {
+            *((wcmd as usize + opts_mul_usize(ci, 2)) as *mut u16) =
+                *((raw_cmd as usize + opts_mul_usize(ci, 2)) as *const u16);
+        }
+        ci = ci + 1;
+    }
+
+    let mut si: [13]u64 = [0u64; 13];
+    si[0] = 104u64; // STARTUPINFOW.cb = 104
+    let mut pi: [3]u64 = [0u64; 3];
+
+    let mut ft_name: [6]u8 = [65u8, 88u8, 95u8, 70u8, 84u8, 0u8]; // "AX_FT\0"
+    let mut dt_name: [6]u8 = [65u8, 88u8, 95u8, 68u8, 84u8, 0u8]; // "AX_DT\0"
+    let mut saved_ft: [32]u8 = [0u8; 32];
+    let mut saved_dt: [32]u8 = [0u8; 32];
+    let ft_ptr = unsafe { address_of_mut(ft_name[0]) as *const u8 };
+    let dt_ptr = unsafe { address_of_mut(dt_name[0]) as *const u8 };
+    let saved_ft_len = unsafe { GetEnvironmentVariableA(ft_ptr, address_of_mut(saved_ft[0]), 32u32) };
+    let saved_dt_len = unsafe { GetEnvironmentVariableA(dt_ptr, address_of_mut(saved_dt[0]), 32u32) };
+
+    let name_ptr = unsafe { address_of_mut(name_c[0]) as *const u8 };
+    // Clear process-local host file/dir table pointers so the child allocates its own tables.
+    let _ = unsafe { SetEnvironmentVariableA(ft_ptr, 0 as *const u8) };
+    let _ = unsafe { SetEnvironmentVariableA(dt_ptr, 0 as *const u8) };
+    let _ = unsafe { SetEnvironmentVariableA(name_ptr, val_buf.ptr as *const u8) };
+    let ok_cp = unsafe {
+        CreateProcessW(
+            wexe as *const u16,
+            wcmd,
+            0 as *mut u8,
+            0 as *mut u8,
+            1,
+            0u32,
+            0 as *mut u8,
+            0 as *const u16,
+            address_of_mut(si[0]) as *mut u8,
+            address_of_mut(pi[0]) as *mut u8
+        )
+    };
+    let _ = unsafe { SetEnvironmentVariableA(name_ptr, 0 as *const u8) };
+    if saved_ft_len > 0u32 && saved_ft_len < 32u32 {
+        let _ = unsafe { SetEnvironmentVariableA(ft_ptr, address_of_mut(saved_ft[0]) as *const u8) };
+    }
+    if saved_dt_len > 0u32 && saved_dt_len < 32u32 {
+        let _ = unsafe { SetEnvironmentVariableA(dt_ptr, address_of_mut(saved_dt[0]) as *const u8) };
+    }
+
+    diag_buf_free(mut_view(val_buf));
+    unsafe {
+        heap_free(wcmd as *mut u8, wcmd_bytes, 2);
+        heap_free(wexe as *mut u8, opts_mul_usize(wexe_cap, 2), 2);
+    }
+
+    if ok_cp == 0 {
+        return AX_EXIT_DIAG;
+    }
+
+    let h_proc = (pi[0] as usize) as *mut u8;
+    let h_thread = (pi[1] as usize) as *mut u8;
+    let _ = unsafe { WaitForSingleObject(h_proc, 0xFFFFFFFFu32) };
+
+    let mut pmc: [9]u64 = [0u64; 9];
+    pmc[0] = 72u64;
+    if unsafe { K32GetProcessMemoryInfo(h_proc, address_of_mut(pmc[0]) as *mut u8, 72u32) } != 0 {
+        *ws_peak_out = mem_u64_max(*ws_peak_out, pmc[1]);
+        *commit_peak_out = mem_u64_max(*commit_peak_out, pmc[8]);
+    }
+
+    let mut exit_code: [1]u32 = [1u32];
+    let _ = unsafe { GetExitCodeProcess(h_proc, address_of_mut(exit_code[0])) };
+    let _ = unsafe { CloseHandle(h_thread) };
+    let _ = unsafe { CloseHandle(h_proc) };
+    exit_code[0] as i32
+}
+
+// Runs per-module `--low-memory` build when eligible (> 1 module/unit, native EXE to disk).
+// Returns `false` if the build is single-module or otherwise ineligible (caller falls through to
+// the single-module T788 `--low-memory` path unchanged).
+fn driver_build_low_memory_per_module(
+    ctx: mut_view<PipelineCtx>,
+    dopts: view<DriverOptions>,
+    out_buf: mut_view<DiagBuffer>,
+    err_buf: mut_view<DiagBuffer>,
+    rc_out: mut_view<i32>
+) -> bool {
+    let t_start = monotonic_ns();
+    let poison = ctx.debug_poison_arenas;
+    let mut is_child_unit: bool = false;
+    let child_unit_idx: usize = lm_read_unit_idx_env(mut_view(is_child_unit));
+    if !is_child_unit && pipe_mem_wanted(dopts) {
+        pipe_mem_enable(mut_view(*ctx));
+    }
+
+    // 1. Lightweight discovery pass in a temporary PipelineCtx (freed before any unit compiles).
+    let disc_ptr = pipeline_ctx_alloc();
+    pipeline_ctx_apply_opts(unsafe { mut_view(*disc_ptr) }, dopts);
+    let src_ok = pipeline_stage_source(unsafe { mut_view(*disc_ptr) }, dopts);
+    if !is_child_unit {
+        pipe_write_dep_file(unsafe { view(*disc_ptr) }, dopts);
+    }
+    if (unsafe { (*disc_ptr).invalid_profile }) {
+        driver_flush_diagnostics(unsafe { mut_view(*disc_ptr) }, dopts, mut_view(*out_buf), mut_view(*err_buf));
+        pipeline_ctx_dealloc(disc_ptr);
+        *rc_out = AX_EXIT_USAGE;
+        return true;
+    }
+    if !src_ok || session_has_errors(unsafe { view((*disc_ptr).sess) }) || !pipe_check_mem_limit(unsafe { mut_view(*disc_ptr) }, STAGE_SOURCE) {
+        driver_flush_diagnostics(unsafe { mut_view(*disc_ptr) }, dopts, mut_view(*out_buf), mut_view(*err_buf));
+        let has_ice = pipe_session_has_ice(unsafe { view((*disc_ptr).sess) });
+        pipeline_ctx_dealloc(disc_ptr);
+        *rc_out = if has_ice { AX_EXIT_ICE } else { AX_EXIT_DIAG };
+        return true;
+    }
+
+    let mut manifest_kind: u32 = ARTIFACT_EXE;
+    if (unsafe { (*disc_ptr).proj.has_manifest }) && (unsafe { (*disc_ptr).proj.manifest.kind.len }) > 0 {
+        if !driver_parse_artifact_kind(unsafe { view((*disc_ptr).proj.manifest.kind) }, mut_view(manifest_kind)) {
+            emit_driver_diag(unsafe { mut_view((*disc_ptr).sess.diag_sink) }, AX_DRIVER_INVALID_ARTIFACT_KIND, 42, 48);
+            driver_flush_diagnostics(unsafe { mut_view(*disc_ptr) }, dopts, mut_view(*out_buf), mut_view(*err_buf));
+            pipeline_ctx_dealloc(disc_ptr);
+            *rc_out = AX_EXIT_USAGE;
+            return true;
+        }
+    }
+    let mut eff_kind: u32 = dopts.artifact_kind;
+    if dopts.emit_kind == EMIT_OBJ {
+        eff_kind = ARTIFACT_OBJ;
+    } else if !dopts.has_explicit_kind && (unsafe { (*disc_ptr).proj.has_manifest }) && (unsafe { (*disc_ptr).proj.manifest.kind.len }) > 0 {
+        eff_kind = manifest_kind;
+    }
+    let eff_profile = unsafe { (*disc_ptr).eff_profile };
+    if eff_kind != ARTIFACT_EXE || eff_profile == PROFILE_FREESTANDING || eff_profile == PROFILE_KERNEL {
+        pipeline_ctx_dealloc(disc_ptr);
+        return false;
+    }
+
+    let disc_fc = unsafe { (*disc_ptr).proj.file_count };
+    let mut user_file_count: usize = 0;
+    let mut std_file_count: usize = 0;
+    let mut di0: usize = 0;
+    while di0 < disc_fc {
+        let pf0 = unsafe { project_file_const_at((*disc_ptr).proj.files as *const ProjectFile, di0) };
+        if pf_is_std(pf0) {
+            std_file_count = std_file_count + 1;
+        } else {
+            user_file_count = user_file_count + 1;
+        }
+        di0 = di0 + 1;
+    }
+
+    let mut lm_arena = arena_with_chunk_size(LOW_MEM_ARENA_CHUNK);
+    let mut mods: *mut LmModuleRec = 0 as *mut LmModuleRec;
+    let mut mod_count: usize = 0;
+    let mut is_single_bundle: bool = false;
+
+    if user_file_count == 1 {
+        let mut single_pf: *const ProjectFile = 0 as *const ProjectFile;
+        let mut fi0: usize = 0;
+        while fi0 < disc_fc {
+            let pf = unsafe { project_file_const_at((*disc_ptr).proj.files as *const ProjectFile, fi0) };
+            if !pf_is_std(pf) {
+                single_pf = pf;
+                break;
+            }
+            fi0 = fi0 + 1;
+        }
+        if (single_pf as usize) != 0 {
+            let raw_txt = pf_get_text(single_pf);
+            let cloned_txt = arena_clone_sv(mut_view(lm_arena), view(raw_txt));
+            let raw_disk = pf_get_disk_path(single_pf);
+            let disk_sv = arena_clone_sv(mut_view(lm_arena), view(raw_disk));
+            let raw_disp = pf_get_display_path(single_pf);
+            let disp_sv = arena_clone_sv(mut_view(lm_arena), view(raw_disp));
+            mod_count = pipe_split_single_file_modules(
+                mut_view(lm_arena),
+                view(cloned_txt),
+                view(disk_sv),
+                view(disp_sv),
+                poison,
+                mut_view(mods)
+            );
+            is_single_bundle = true;
+        }
+    } else if user_file_count > 1 {
+        mods = arena_alloc_raw(
+            mut_view(lm_arena),
+            opts_mul_usize(user_file_count, size_of<LmModuleRec>()),
+            align_of<LmModuleRec>()
+        ) as *mut LmModuleRec;
+        let mut fi1: usize = 0;
+        let mut mi1: usize = 0;
+        while fi1 < disc_fc {
+            let pf = unsafe { project_file_const_at((*disc_ptr).proj.files as *const ProjectFile, fi1) };
+            if !pf_is_std(pf) && mi1 < user_file_count {
+                let mslot = unsafe { lm_mod_at(mods, mi1) };
+                let p_disk = pf_get_disk_path(pf);
+                let p_disp = pf_get_display_path(pf);
+                let p_mod = pf_get_module_path(pf);
+                let p_txt = pf_get_text(pf);
+                unsafe {
+                    (*mslot).disk_path = arena_clone_sv(mut_view(lm_arena), view(p_disk));
+                    (*mslot).display_path = arena_clone_sv(mut_view(lm_arena), view(p_disp));
+                    (*mslot).mod_path = arena_clone_sv(mut_view(lm_arena), view(p_mod));
+                    (*mslot).full_text = arena_clone_sv(mut_view(lm_arena), view(p_txt));
+                    (*mslot).iface_text = sv_empty();
+                    (*mslot).is_main = pf_is_main(pf);
+                    (*mslot).orig_idx = mi1;
+                }
+                mi1 = mi1 + 1;
+            }
+            fi1 = fi1 + 1;
+        }
+        mod_count = mi1;
+    }
+
+    if mod_count <= 1 {
+        pipe_poison_and_destroy_arena(mut_view(lm_arena), poison);
+        pipeline_ctx_dealloc(disc_ptr);
+        return false;
+    }
+
+    // Copy std file list & project settings from discovery ctx, then release `disc_ptr` immediately.
+    let stds = if std_file_count > 0 {
+        arena_alloc_raw(
+            mut_view(lm_arena),
+            opts_mul_usize(std_file_count, size_of<LmStdRec>()),
+            align_of<LmStdRec>()
+        ) as *mut LmStdRec
+    } else {
+        0 as *mut LmStdRec
+    };
+    let disc_host_fid_v = unsafe { (*disc_ptr).host_fid.v };
+    let mut si0: usize = 0;
+    let mut std_idx: usize = 0;
+    while si0 < disc_fc {
+        let pf = unsafe { project_file_const_at((*disc_ptr).proj.files as *const ProjectFile, si0) };
+        if pf_is_std(pf) && std_idx < std_file_count {
+            let sslot = unsafe { lm_std_at(stds, std_idx) };
+            let s_disk = pf_get_disk_path(pf);
+            let s_disp = pf_get_display_path(pf);
+            let s_mod = pf_get_module_path(pf);
+            let s_txt = pf_get_text(pf);
+            unsafe {
+                (*sslot).disk_path = arena_clone_sv(mut_view(lm_arena), view(s_disk));
+                (*sslot).display_path = arena_clone_sv(mut_view(lm_arena), view(s_disp));
+                (*sslot).mod_path = arena_clone_sv(mut_view(lm_arena), view(s_mod));
+                (*sslot).text = arena_clone_sv(mut_view(lm_arena), view(s_txt));
+                (*sslot).is_host = disc_host_fid_v != 0u32 && pf_get_fid_v(pf) == disc_host_fid_v;
+            }
+            std_idx = std_idx + 1;
+        }
+        si0 = si0 + 1;
+    }
+
+    let proj_is_package = unsafe { (*disc_ptr).proj.is_package };
+    let proj_has_manifest = unsafe { (*disc_ptr).proj.has_manifest };
+    let proj_manifest_name = if proj_has_manifest && (unsafe { (*disc_ptr).proj.manifest.name.len }) > 0 {
+        arena_clone_sv(mut_view(lm_arena), unsafe { view((*disc_ptr).proj.manifest.name) })
+    } else {
+        sv_empty()
+    };
+    let eff_safety_profile = unsafe { (*disc_ptr).eff_safety_profile };
+    let eff_panic_strategy = unsafe { (*disc_ptr).eff_panic_strategy };
+    let pkg_forbid_unsafe = unsafe { (*disc_ptr).pkg_forbid_unsafe };
+    let eff_target_features = unsafe { (*disc_ptr).eff_target_features };
+    let hardening_flags = unsafe { (*disc_ptr).hardening_flags };
+    let uses_host = unsafe { (*disc_ptr).uses_host };
+
+    // Release discovery context before extracting interfaces or compiling units.
+    pipeline_ctx_dealloc(disc_ptr);
+
+    // Derive final output path (matching `driver_execute_build_into_ctx`).
+    let mut out_path = StrView { ptr: dopts.output.ptr, len: dopts.output.len };
+    if (eff_kind != dopts.artifact_kind && !dopts.has_explicit_kind) ||
+       (proj_has_manifest && proj_manifest_name.len > 0) {
+        let stem = derive_file_stem_sv(view(dopts.input_file));
+        let def_from_in = derive_default_output_path(mut_view(lm_arena), view(stem), dopts.artifact_kind);
+        if sv_eq(view(out_path), view(def_from_in)) {
+            let eff_stem = if proj_has_manifest && proj_manifest_name.len > 0 { proj_manifest_name } else { stem };
+            out_path = derive_default_output_path(mut_view(lm_arena), view(eff_stem), eff_kind);
+        }
+    }
+
+    // 2. Sort multi-file modules in deterministic dependency order (SPEC-27 AXS-LNK-003).
+    if !is_single_bundle {
+        pipe_sort_modules_topo(mut_view(lm_arena), mods, mod_count, poison);
+    }
+
+    // 3. Partition modules into compilation units.
+    let mut units: *mut LmUnitRec = 0 as *mut LmUnitRec;
+    let unit_count = pipe_group_modules_into_units(mut_view(lm_arena), mods as *const LmModuleRec, mod_count, is_single_bundle, mut_view(units));
+
+    // Parent path: collect `@link` libs + temp `.obj` paths into a tiny `link_arena`, release `lm_arena`
+    // (freeing all module/std texts) BEFORE spawning isolated per-unit child processes, then streaming-link.
+    if !is_child_unit {
+        let mut link_arena = arena_with_chunk_size(LOW_MEM_ARENA_CHUNK);
+        let out_path_link = arena_clone_sv(mut_view(link_arena), view(out_path));
+        let temp_obj_svs = arena_alloc_raw(
+            mut_view(link_arena),
+            opts_mul_usize(unit_count, size_of<StrView>()),
+            align_of<StrView>()
+        ) as *mut StrView;
+        let mut extra_input_count: usize = 0;
+        let mut pi0: usize = 1;
+        while pi0 < dopts.pos_argc {
+            let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, pi0);
+            if sv_is_obj_or_archive(view(arg_sv)) {
+                extra_input_count = extra_input_count + 1;
+            }
+            pi0 = pi0 + 1;
+        }
+        let total_in_cap = unit_count + extra_input_count;
+        let in_ptrs = arena_alloc_raw(
+            mut_view(link_arena),
+            opts_mul_usize(total_in_cap, size_of<*const u8>()),
+            align_of<*const u8>()
+        ) as *mut *const u8;
+        let mut attr_lib_cap: usize = 16;
+        let mut attr_lib_ptrs = arena_alloc_raw(
+            mut_view(link_arena),
+            opts_mul_usize(attr_lib_cap, size_of<*const u8>()),
+            align_of<*const u8>()
+        ) as *mut *const u8;
+        let mut attr_lib_count: usize = 0;
+
+        let mut smi: usize = 0;
+        while smi < mod_count {
+            let ftxt = unsafe { (*lm_mod_at(mods, smi)).full_text };
+            lm_scan_attr_libs_in_text(mut_view(link_arena), view(ftxt), mut_view(attr_lib_ptrs), mut_view(attr_lib_count), mut_view(attr_lib_cap));
+            smi = smi + 1;
+        }
+        let mut ssi: usize = 0;
+        while ssi < std_file_count {
+            let stxt = unsafe { (*lm_std_at(stds, ssi)).text };
+            lm_scan_attr_libs_in_text(mut_view(link_arena), view(stxt), mut_view(attr_lib_ptrs), mut_view(attr_lib_count), mut_view(attr_lib_cap));
+            ssi = ssi + 1;
+        }
+        let mut ui0: usize = 0;
+        while ui0 < unit_count {
+            let op = lm_make_temp_obj_path(mut_view(link_arena), view(out_path_link), ui0);
+            sv_slot_set(temp_obj_svs, ui0, view(op));
+            unsafe { *pipe_cstr_ptr_at(in_ptrs, ui0) = pipe_sv_to_cstr_in_arena(mut_view(link_arena), view(op)); }
+            ui0 = ui0 + 1;
+        }
+
+        // Release all source texts before spawning child processes.
+        pipe_poison_and_destroy_arena(mut_view(lm_arena), poison);
+
+        let mut rc: i32 = AX_EXIT_OK;
+        let mut built_objs: usize = 0;
+        let mut child_ws_peak: u64 = 0u64;
+        let mut child_commit_peak: u64 = 0u64;
+        let mut ui: usize = 0;
+        while ui < unit_count && rc == AX_EXIT_OK {
+            let crc = lm_spawn_unit_child(ui, mut_view(child_ws_peak), mut_view(child_commit_peak));
+            built_objs = ui + 1;
+            if crc != AX_EXIT_OK {
+                rc = crc;
+                break;
+            }
+            ui = ui + 1;
+        }
+
+        if rc == AX_EXIT_OK {
+            let mut in_idx: usize = unit_count;
+            let mut pi2: usize = 1;
+            while pi2 < dopts.pos_argc {
+                let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, pi2);
+                if sv_is_obj_or_archive(view(arg_sv)) {
+                    let cstr = pipe_sv_to_cstr_in_arena(mut_view(link_arena), view(arg_sv));
+                    unsafe { *pipe_cstr_ptr_at(in_ptrs, in_idx) = cstr; }
+                    in_idx = in_idx + 1;
+                }
+                pi2 = pi2 + 1;
+            }
+            let dir_ptrs = if dopts.lib_dir_count > 0 {
+                arena_alloc_raw(mut_view(link_arena), opts_mul_usize(dopts.lib_dir_count, size_of<*const u8>()), align_of<*const u8>()) as *mut *const u8
+            } else {
+                0 as *mut *const u8
+            };
+            let mut di: usize = 0;
+            while di < dopts.lib_dir_count {
+                let d_sv = sv_slot_get(dopts.lib_dirs as *const StrView, di);
+                unsafe { *pipe_cstr_ptr_at(dir_ptrs, di) = pipe_sv_to_cstr_in_arena(mut_view(link_arena), view(d_sv)); }
+                di = di + 1;
+            }
+            let lib_ptrs = if dopts.lib_name_count > 0 {
+                arena_alloc_raw(mut_view(link_arena), opts_mul_usize(dopts.lib_name_count, size_of<*const u8>()), align_of<*const u8>()) as *mut *const u8
+            } else {
+                0 as *mut *const u8
+            };
+            let mut li: usize = 0;
+            while li < dopts.lib_name_count {
+                let l_sv = sv_slot_get(dopts.lib_names as *const StrView, li);
+                unsafe { *pipe_cstr_ptr_at(lib_ptrs, li) = pipe_sv_to_cstr_in_arena(mut_view(link_arena), view(l_sv)); }
+                li = li + 1;
+            }
+            let stack_res: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 1048576u32);
+            let guard_cf_exe = (hardening_flags & HARDEN_CET) != 0u32;
+            let sink_ptr = unsafe { ptr_from_mut(mut_view(ctx.sess.diag_sink)) };
+            if !pe_link_multi_objs_and_libs_to_file_hardened(
+                0 as *const *const u8,
+                0 as *const usize,
+                0 as *const *const u8,
+                0,
+                in_ptrs as *const *const u8,
+                in_idx,
+                dir_ptrs as *const *const u8,
+                dopts.lib_dir_count,
+                lib_ptrs as *const *const u8,
+                dopts.lib_name_count,
+                attr_lib_ptrs as *const *const u8,
+                attr_lib_count,
+                0 as *const u8,
+                stack_res,
+                guard_cf_exe,
+                out_path_link.ptr,
+                out_path_link.len,
+                sink_ptr
+            ) {
+                rc = AX_EXIT_DIAG;
+            }
+        }
+
+        lm_cleanup_temp_objs(temp_obj_svs as *const StrView, built_objs);
+        pipe_poison_and_destroy_arena(mut_view(link_arena), poison);
+
+        let t_end = monotonic_ns();
+        let elapsed: u64 = if t_end >= t_start { t_end - t_start } else { 0u64 };
+        ctx.time_ns[MEM_SLOT_BUILD] = elapsed;
+        if ctx.mem_on {
+            pipe_mem_sample_slot(mut_view(*ctx), MEM_SLOT_BUILD);
+            if (ctx.mem_samples as usize) != 0 {
+                let bs = unsafe { mem_sample_at(ctx.mem_samples, MEM_SLOT_BUILD) };
+                unsafe {
+                    (*bs).ws_peak = mem_u64_max((*bs).ws_peak, child_ws_peak);
+                    (*bs).commit_peak = mem_u64_max((*bs).commit_peak, child_commit_peak);
+                }
+            }
+        }
+        if dopts.time_passes && !dopts.json {
+            format_pass_time(mut_view(*out_buf), 9u32, elapsed);
+        }
+        if rc != AX_EXIT_OK {
+            driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+            if pipe_session_has_ice(view(ctx.sess)) {
+                rc = AX_EXIT_ICE;
+            }
+        }
+        *rc_out = rc;
+        return true;
+    }
+
+    // Child path (`AXIOM_LM_UNIT_IDX=<child_unit_idx>`): extract interfaces for non-active modules only,
+    // compile this single unit to `<out_path>.lm.<child_unit_idx>.obj`, and exit cleanly.
+    if child_unit_idx >= unit_count {
+        pipe_poison_and_destroy_arena(mut_view(lm_arena), poison);
+        *rc_out = AX_EXIT_DIAG;
+        return true;
+    }
+    let child_urec = unsafe { *lm_unit_at(units, child_unit_idx) };
+    let mut im: usize = 0;
+    while im < mod_count {
+        if im < child_urec.mod_lo || im > child_urec.mod_hi {
+            let mslot = unsafe { lm_mod_at(mods, im) };
+            let ftxt = unsafe { (*mslot).full_text };
+            let itxt = pipe_extract_module_interface(mut_view(lm_arena), view(ftxt), poison);
+            unsafe { (*mslot).iface_text = itxt; }
+        }
+        im = im + 1;
+    }
+
+    let temp_obj_svs = arena_alloc_raw(
+        mut_view(lm_arena),
+        opts_mul_usize(unit_count, size_of<StrView>()),
+        align_of<StrView>()
+    ) as *mut StrView;
+    let in_ptrs = arena_alloc_raw(
+        mut_view(lm_arena),
+        opts_mul_usize(unit_count, size_of<*const u8>()),
+        align_of<*const u8>()
+    ) as *mut *const u8;
+    let mut attr_lib_cap: usize = 16;
+    let mut attr_lib_ptrs = arena_alloc_raw(
+        mut_view(lm_arena),
+        opts_mul_usize(attr_lib_cap, size_of<*const u8>()),
+        align_of<*const u8>()
+    ) as *mut *const u8;
+    let mut attr_lib_count: usize = 0;
+
+    let mut rc: i32 = AX_EXIT_OK;
+    let mut built_objs: usize = 0;
+    let mut max_arenas: u64 = 0u64;
+    let mut ui: usize = child_unit_idx;
+
+    // Compile the single assigned unit `child_unit_idx`, writing `<out>.lm.<u>.obj` to disk.
+    while ui <= child_unit_idx && rc == AX_EXIT_OK {
+        let urec = unsafe { *lm_unit_at(units, ui) };
+        let uctx_ptr = pipeline_ctx_alloc();
+        pipeline_ctx_apply_opts(unsafe { mut_view(*uctx_ptr) }, dopts);
+        unsafe {
+            (*uctx_ptr).proj.is_package = proj_is_package && !is_single_bundle;
+            (*uctx_ptr).proj.has_manifest = proj_has_manifest;
+            (*uctx_ptr).eff_profile = eff_profile;
+            (*uctx_ptr).eff_safety_profile = eff_safety_profile;
+            (*uctx_ptr).eff_panic_strategy = eff_panic_strategy;
+            (*uctx_ptr).pkg_forbid_unsafe = pkg_forbid_unsafe;
+            (*uctx_ptr).eff_target_features = eff_target_features;
+            (*uctx_ptr).hardening_flags = hardening_flags;
+            (*uctx_ptr).uses_host = uses_host;
+            (*uctx_ptr).lex_res_active = false;
+        }
+
+        // Populate `uctx.proj` and `uctx.sess.source_db`: active unit gets full_text; others get iface_text.
+        let mut active_fid_lo: u32 = 0u32;
+        let mut active_fid_hi: u32 = 0u32;
+        let mut mi: usize = 0;
+        while mi < mod_count {
+            let mslot = unsafe { lm_mod_at(mods, mi) };
+            let is_active = mi >= urec.mod_lo && mi <= urec.mod_hi;
+            let txt = if is_active { unsafe { (*mslot).full_text } } else { unsafe { (*mslot).iface_text } };
+            let disk = unsafe { (*mslot).disk_path };
+            let disp = unsafe { (*mslot).display_path };
+            let mpath = if is_single_bundle { sv_empty() } else { unsafe { (*mslot).mod_path } };
+            let is_m = unsafe { (*mslot).is_main };
+            project_add_file(
+                unsafe { mut_view((*uctx_ptr).proj) },
+                disk,
+                disp,
+                mpath,
+                txt,
+                is_m,
+                false
+            );
+            let fid = session_add_virtual_file(unsafe { mut_view((*uctx_ptr).sess) }, disp, txt);
+            let pf_new = unsafe { project_file_at((*uctx_ptr).proj.files, (*uctx_ptr).proj.file_count - 1) };
+            pf_set_fid_v(pf_new, fid.v);
+            if is_active {
+                if active_fid_lo == 0u32 { active_fid_lo = fid.v; }
+                active_fid_hi = fid.v;
+            }
+            if is_m {
+                unsafe { (*uctx_ptr).main_fid.v = fid.v; }
+            }
+            mi = mi + 1;
+        }
+        if (unsafe { (*uctx_ptr).main_fid.v }) == 0u32 && mod_count > 0 {
+            unsafe { (*uctx_ptr).main_fid.v = 1u32; }
+        }
+        unsafe {
+            (*uctx_ptr).lm_active_fid_lo = active_fid_lo;
+            (*uctx_ptr).lm_active_fid_hi = active_fid_hi;
+        }
+
+        let mut si: usize = 0;
+        while si < std_file_count {
+            let sslot = unsafe { lm_std_at(stds, si) };
+            let stxt = unsafe { (*sslot).text };
+            let sdisk = unsafe { (*sslot).disk_path };
+            let sdisp = unsafe { (*sslot).display_path };
+            let smod = unsafe { (*sslot).mod_path };
+            project_add_file(
+                unsafe { mut_view((*uctx_ptr).proj) },
+                sdisk,
+                sdisp,
+                smod,
+                stxt,
+                false,
+                true
+            );
+            let sfid = session_add_virtual_file(unsafe { mut_view((*uctx_ptr).sess) }, sdisp, stxt);
+            let spf = unsafe { project_file_at((*uctx_ptr).proj.files, (*uctx_ptr).proj.file_count - 1) };
+            pf_set_fid_v(spf, sfid.v);
+            if unsafe { (*sslot).is_host } {
+                unsafe { (*uctx_ptr).host_fid.v = sfid.v; }
+            }
+            si = si + 1;
+        }
+
+        // Run Parse -> Resolve -> HIR -> Typeck -> Own on `uctx_ptr` with immediate phase arena release.
+        pipeline_stage_parse(unsafe { mut_view(*uctx_ptr) });
+        pipe_release_lex_result(unsafe { mut_view(*uctx_ptr) });
+        if session_has_errors(unsafe { view((*uctx_ptr).sess) }) || !pipe_check_mem_limit(unsafe { mut_view(*uctx_ptr) }, STAGE_PARSE) {
+            rc = AX_EXIT_DIAG;
+        }
+        if rc == AX_EXIT_OK {
+            pipeline_stage_resolve(unsafe { mut_view(*uctx_ptr) });
+            pipe_poison_and_destroy_arena(unsafe { mut_view((*uctx_ptr).resolve_arena) }, poison);
+            if session_has_errors(unsafe { view((*uctx_ptr).sess) }) || !pipe_check_mem_limit(unsafe { mut_view(*uctx_ptr) }, STAGE_RESOLVE) {
+                rc = AX_EXIT_DIAG;
+            }
+        }
+        if rc == AX_EXIT_OK {
+            pipeline_stage_hir(unsafe { mut_view(*uctx_ptr) });
+            pipe_release_parse_and_resolve_maps(unsafe { mut_view(*uctx_ptr) });
+            if session_has_errors(unsafe { view((*uctx_ptr).sess) }) || !pipe_check_mem_limit(unsafe { mut_view(*uctx_ptr) }, STAGE_HIR) {
+                rc = AX_EXIT_DIAG;
+            }
+        }
+        if rc == AX_EXIT_OK {
+            pipeline_stage_typeck(unsafe { mut_view(*uctx_ptr) }, dopts);
+            pipe_sync_fixed_unhosted(unsafe { mut_view(*uctx_ptr) });
+            if session_has_errors(unsafe { view((*uctx_ptr).sess) }) || !pipe_check_mem_limit(unsafe { mut_view(*uctx_ptr) }, STAGE_TYPECK) {
+                rc = AX_EXIT_DIAG;
+            }
+        }
+        if rc == AX_EXIT_OK {
+            pipeline_stage_own(unsafe { mut_view(*uctx_ptr) });
+            if session_has_errors(unsafe { view((*uctx_ptr).sess) }) || !pipe_check_mem_limit(unsafe { mut_view(*uctx_ptr) }, STAGE_OWN) {
+                rc = AX_EXIT_DIAG;
+            }
+        }
+
+        if rc == AX_EXIT_OK {
+            if (unsafe { (*uctx_ptr).host_fid.v }) != 0u32 {
+                let mut hit = unsafe { (*uctx_ptr).hir.items };
+                let hf_v = unsafe { (*uctx_ptr).host_fid.v };
+                while (hit as usize) != 0 {
+                    unsafe {
+                        if (*hit).span.file.v == hf_v {
+                            (*hit).body = 0 as *mut HirBlock;
+                        }
+                        hit = (*hit).next;
+                    }
+                }
+            }
+
+            // Collect any `@link("...")` libraries declared in this unit (deduplicated).
+            let mut u_attr_n: usize = 0;
+            let u_attr_ptrs = pipe_collect_attr_libs(unsafe { mut_view(*uctx_ptr) }, mut_view(u_attr_n));
+            let mut ai: usize = 0;
+            while ai < u_attr_n {
+                let ap = unsafe { *pipe_cstr_ptr_at(u_attr_ptrs, ai) };
+                if (ap as usize) != 0 {
+                    let mut alen: usize = 0;
+                    while (unsafe { *(ap + alen) }) != 0u8 { alen = alen + 1; }
+                    let asv = StrView { ptr: ap, len: alen };
+                    let mut dup: bool = false;
+                    let mut aj: usize = 0;
+                    while aj < attr_lib_count {
+                        let ep = unsafe { *pipe_cstr_ptr_at(attr_lib_ptrs, aj) };
+                        let mut elen: usize = 0;
+                        while (unsafe { *(ep + elen) }) != 0u8 { elen = elen + 1; }
+                        let esv = StrView { ptr: ep, len: elen };
+                        if sv_eq(view(asv), view(esv)) {
+                            dup = true;
+                            break;
+                        }
+                        aj = aj + 1;
+                    }
+                    if !dup {
+                        if attr_lib_count >= attr_lib_cap {
+                            let new_cap = opts_mul_usize(attr_lib_cap, 2);
+                            let new_arr = arena_alloc_raw(
+                                mut_view(lm_arena),
+                                opts_mul_usize(new_cap, size_of<*const u8>()),
+                                align_of<*const u8>()
+                            ) as *mut *const u8;
+                            let mut ak: usize = 0;
+                            while ak < attr_lib_count {
+                                unsafe { *pipe_cstr_ptr_at(new_arr, ak) = *pipe_cstr_ptr_at(attr_lib_ptrs, ak); }
+                                ak = ak + 1;
+                            }
+                            attr_lib_ptrs = new_arr;
+                            attr_lib_cap = new_cap;
+                        }
+                        let cloned_lib = pipe_sv_to_cstr_in_arena(mut_view(lm_arena), view(asv));
+                        unsafe { *pipe_cstr_ptr_at(attr_lib_ptrs, attr_lib_count) = cloned_lib; }
+                        attr_lib_count = attr_lib_count + 1;
+                    }
+                }
+                ai = ai + 1;
+            }
+
+            let mut mod_obj = objmodel_new();
+            let ok_m = driver_emit_objmodel_filtered_ex(
+                unsafe { mut_view(*uctx_ptr) },
+                true,
+                dopts.opt_O1,
+                true,
+                false,
+                false,
+                active_fid_lo,
+                true,
+                true,
+                true,
+                mut_view(mod_obj)
+            );
+            if !ok_m || session_has_errors(unsafe { view((*uctx_ptr).sess) }) || !pipe_check_mem_limit(unsafe { mut_view(*uctx_ptr) }, 9u32) {
+                rc = AX_EXIT_DIAG;
+            } else {
+                let rdata_sec = objmodel_get_section_mut(mut_view(mod_obj), SectionId { v: 1u32 });
+                if (rdata_sec as usize) != 0 && (unsafe { (*rdata_sec).bytes_len }) == 0 {
+                    section_add_byte(unsafe { mut_view(*rdata_sec) }, 0u8);
+                }
+                let obj_path = lm_make_temp_obj_path(mut_view(lm_arena), view(out_path), ui);
+                sv_slot_set(temp_obj_svs, ui, view(obj_path));
+                if !coff_write_path_bytes(view(mod_obj), obj_path.ptr, obj_path.len) {
+                    rc = AX_EXIT_DIAG;
+                } else {
+                    let obj_cstr = pipe_sv_to_cstr_in_arena(mut_view(lm_arena), view(obj_path));
+                    unsafe { *pipe_cstr_ptr_at(in_ptrs, ui) = obj_cstr; }
+                    built_objs = ui + 1;
+                }
+            }
+            objmodel_free(mut_view(mod_obj));
+        }
+
+        if ctx.mem_on {
+            let mut u_s = MemSample {
+                valid: 0u32, calls: 0u64, arenas: 0u64, peak_arenas: 0u64,
+                a_lex: 0u64, a_parse: 0u64, a_resolve: 0u64, a_hir: 0u64,
+                a_mir: 0u64, a_backend: 0u64, a_thir: 0u64, a_sess: 0u64, a_proj: 0u64,
+                ws: 0u64, ws_peak: 0u64, commit: 0u64, commit_peak: 0u64,
+                heap_live: 0u64, heap_peak: 0u64,
+            };
+            mem_take_arenas(unsafe { mut_view(*uctx_ptr) }, mut_view(u_s));
+            if u_s.arenas > max_arenas {
+                max_arenas = u_s.arenas;
+            }
+        }
+
+        if rc != AX_EXIT_OK {
+            driver_flush_diagnostics(unsafe { mut_view(*uctx_ptr) }, dopts, mut_view(*out_buf), mut_view(*err_buf));
+            if pipe_session_has_ice(unsafe { view((*uctx_ptr).sess) }) {
+                rc = AX_EXIT_ICE;
+            }
+        }
+        pipeline_ctx_dealloc(uctx_ptr);
+        ui = ui + 1;
+    }
+
+    // Child exits after writing its `.obj` (parent owns linking and temp `.obj` cleanup).
+    let _ = built_objs;
+    let _ = max_arenas;
+    let _ = temp_obj_svs;
+    let _ = in_ptrs;
+    let _ = attr_lib_ptrs;
+    let _ = attr_lib_count;
+    let _ = attr_lib_cap;
+    pipe_poison_and_destroy_arena(mut_view(lm_arena), poison);
+    *rc_out = rc;
+    true
+}
+
 fn driver_execute_build_into_ctx(
     ctx: mut_view<PipelineCtx>,
     dopts: view<DriverOptions>,
@@ -11956,6 +13658,20 @@ fn driver_execute_build_into_ctx(
                 }
                 pi = pi + 1;
             }
+        }
+    }
+
+    if has_ax_sources &&
+       dopts.low_memory &&
+       write_to_disk &&
+       (out_artifact as usize) == 0 &&
+       ctx.main_text.len == 0 &&
+       !sv_ends_with_mir(view(dopts.input_file)) &&
+       dopts.emit_kind != EMIT_OBJ &&
+       (!dopts.has_explicit_kind || dopts.artifact_kind == ARTIFACT_EXE) {
+        let mut lm_rc: i32 = AX_EXIT_OK;
+        if driver_build_low_memory_per_module(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf), mut_view(lm_rc)) {
+            return lm_rc;
         }
     }
 

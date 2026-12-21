@@ -266,6 +266,11 @@ def main(argv=None):
     )
     ap.add_argument("--force", action="store_true", help="Rebuild every stage even when the input manifests match")
     ap.add_argument("--time-passes", action="store_true", help="Report per-pass timings")
+    ap.add_argument(
+        "--low-memory",
+        action="store_true",
+        help="Build self-hosted stages with --low-memory per-module compilation (ADR-0064 D5 / B6)",
+    )
     args = ap.parse_args(argv)
 
     root = os.path.abspath(args.root)
@@ -330,6 +335,8 @@ def main(argv=None):
         boot_argv.append("--reuse-existing")
     if args.time_passes:
         boot_argv.append("--time-passes")
+    if args.low_memory:
+        boot_argv.append("--low-memory")
 
     # T423f: only an `auto` seed (the cached one, not a path the caller chose) may fall back to the full chain.
     fallback_ok = eff_seed == "auto" and not args.full_chain and not args.trust_root

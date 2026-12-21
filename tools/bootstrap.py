@@ -82,6 +82,91 @@ def query_peak_memory_bytes(handle_int):
     return (int(pmc.PeakWorkingSetSize), int(pmc.PeakPagefileUsage))
 
 
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _create_win32_job():
+    if os.name != "nt":
+        return None
+    try:
+        fn = ctypes.windll.kernel32.CreateJobObjectW
+        fn.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        fn.restype = wintypes.HANDLE
+        h = fn(None, None)
+        return h if h else None
+    except Exception:
+        return None
+
+
+def _assign_win32_job(job_handle, proc_handle):
+    if not job_handle or not proc_handle:
+        return False
+    try:
+        fn = ctypes.windll.kernel32.AssignProcessToJobObject
+        fn.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        fn.restype = wintypes.BOOL
+        return bool(fn(wintypes.HANDLE(job_handle), wintypes.HANDLE(proc_handle)))
+    except Exception:
+        return False
+
+
+def _query_and_close_win32_job(job_handle):
+    """Return (peak_process_commit_bytes, peak_job_commit_bytes) and close the job handle."""
+    if not job_handle:
+        return (0, 0)
+    res = (0, 0)
+    try:
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        qfn = ctypes.windll.kernel32.QueryInformationJobObject
+        qfn.argtypes = [wintypes.HANDLE, wintypes.INT, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        qfn.restype = wintypes.BOOL
+        if qfn(wintypes.HANDLE(job_handle), 9, ctypes.byref(info), ctypes.sizeof(info), None):
+            res = (int(info.PeakProcessMemoryUsed), int(info.PeakJobMemoryUsed))
+    except Exception:
+        pass
+    try:
+        cfn = ctypes.windll.kernel32.CloseHandle
+        cfn.argtypes = [wintypes.HANDLE]
+        cfn.restype = wintypes.BOOL
+        cfn(wintypes.HANDLE(job_handle))
+    except Exception:
+        pass
+    return res
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Memory awareness (T780, ADR-0064 D6, REQ-OWNER-012)
 #
@@ -562,6 +647,7 @@ def run_stage_build(
     time_passes,
     cwd,
     env,
+    low_memory=False,
 ):
     cmd = [
         compiler_path,
@@ -578,6 +664,8 @@ def run_stage_build(
         cmd.append("-O1")
     elif opt_level == "O0":
         cmd.append("-O0")
+    if low_memory:
+        cmd.append("--low-memory")
     if time_passes:
         cmd.append("--time-passes")
 
@@ -590,7 +678,10 @@ def run_stage_build(
     # T780: a compile stage is heavy (about 5 GB for the self-build): never concurrent with another one, and it waits
     # while free RAM is below its last recorded peak + 10 % (`heavy_stage`; the key is `<stage>-<opt>`).
     stage_key = stage_label if (not opt_level or stage_label.endswith(opt_level)) else "%s-%s" % (stage_label, opt_level)
+    if low_memory:
+        stage_key = stage_key + "-lowmem"
     with heavy_stage(stage_key):
+        job_h = _create_win32_job() if low_memory else None
         t0 = time.perf_counter()
         proc = subprocess.Popen(
             cmd,
@@ -600,9 +691,15 @@ def run_stage_build(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        if job_h and hasattr(proc, "_handle"):
+            _assign_win32_job(job_h, int(proc._handle))
         out_bytes, err_bytes = proc.communicate()
         wall_s = time.perf_counter() - t0
         peak_ws, peak_commit = query_peak_memory_bytes(int(proc._handle) if hasattr(proc, "_handle") else 0)
+        if job_h:
+            job_proc_peak, job_total_peak = _query_and_close_win32_job(job_h)
+            peak_ws = max(peak_ws, job_proc_peak)
+            peak_commit = max(peak_commit, job_total_peak)
     if proc.returncode == 0:
         record_stage_peak(stage_key, max(peak_ws, peak_commit))
     rc = proc.returncode
@@ -767,7 +864,8 @@ def store_compiler_cache(cache_dir, binary_path, source_files, bundle_sha, flags
     os.makedirs(cache_dir, exist_ok=True)
     exp = seed_cache_inputs(source_files, bundle_sha, flags)
     opt = (flags or {}).get("opt", "O1")
-    cached_bin = os.path.join(cache_dir, "axiomc2_%s_%s.exe" % (opt, exp["inputs_hash"][:16]))
+    lm_tag = "_lowmem" if (flags or {}).get("low_memory") else ""
+    cached_bin = os.path.join(cache_dir, "axiomc2_%s%s_%s.exe" % (opt, lm_tag, exp["inputs_hash"][:16]))
     out_sha = output_sha256 or sha256_file(binary_path)
     if not files_byte_identical(binary_path, cached_bin):
         tmp_bin = cached_bin + ".%d.tmp" % os.getpid()
@@ -868,6 +966,7 @@ def resolve_seed_compiler(
     bundle_sha,
     stack_reserve,
     preferred_opt="O1",
+    low_memory=False,
 ):
     """Resolve the Stage-2 seed compiler binary from explicit `--seed <path>` or `cache_dir`.
 
@@ -910,8 +1009,12 @@ def resolve_seed_compiler(
 
     # 1. Exact current-source input manifest match in cache_dir
     for opt in opts_order:
-        exp = seed_cache_inputs(source_files, bundle_sha, {"opt": opt, "stack_reserve": stack_reserve})
-        cand = os.path.join(eff_cache, "axiomc2_%s_%s.exe" % (opt, exp["inputs_hash"][:16]))
+        fl = {"opt": opt, "stack_reserve": stack_reserve}
+        if low_memory:
+            fl["low_memory"] = True
+        exp = seed_cache_inputs(source_files, bundle_sha, fl)
+        lm_tag = "_lowmem" if low_memory else ""
+        cand = os.path.join(eff_cache, "axiomc2_%s%s_%s.exe" % (opt, lm_tag, exp["inputs_hash"][:16]))
         if reuse_blocker(cand, exp) is None:
             return cand, "cache hit (exact inputs %s)" % exp["inputs_hash"][:16]
 
@@ -927,6 +1030,8 @@ def resolve_seed_compiler(
         cand = os.path.join(eff_cache, fn)
         m = _valid_cached_stage2_manifest(cand, stack_reserve=stack_reserve)
         if m is not None:
+            if not low_memory and (m.get("flags") or {}).get("low_memory"):
+                continue
             try:
                 mt = os.path.getmtime(cand)
             except OSError:
@@ -1120,6 +1225,7 @@ def run_seeded_for_opt(
     source_files=None,
     cache_dir=None,
     publish_queue=None,
+    low_memory=False,
 ):
     """Seeded fast bootstrap for `opt_level` (T487 Scope 2):
       A = seed(new source)   in dir_seed_A_<opt>/axiomc_A.exe
@@ -1156,6 +1262,8 @@ def run_seeded_for_opt(
 
     source_files = source_files if source_files is not None else {}
     flags = {"opt": opt_level, "stack_reserve": stack_reserve}
+    if low_memory:
+        flags["low_memory"] = True
     bundle_sha = sha256_bytes(bundle_bytes)
     seed_sha = sha256_file(seed_compiler)
 
@@ -1203,6 +1311,7 @@ def run_seeded_for_opt(
             time_passes,
             dir_a,
             env,
+            **({"low_memory": True} if low_memory else {}),
         )
         if r_a["rc"] == 0 and os.path.isfile(a_out):
             print("REBUILT %s (%s)" % (a_out, why_a))
@@ -1247,6 +1356,7 @@ def run_seeded_for_opt(
             time_passes,
             dir_s2,
             env,
+            **({"low_memory": True} if low_memory else {}),
         )
         if r_b["rc"] == 0 and os.path.isfile(s2_out_in_dir):
             print("REBUILT %s (%s)" % (s2_out_in_dir, why_b))
@@ -1301,6 +1411,7 @@ def run_seeded_for_opt(
             time_passes,
             dir_s3,
             env,
+            **({"low_memory": True} if low_memory else {}),
         )
         if r_c["rc"] == 0 and os.path.isfile(s3_out_in_dir):
             print("REBUILT %s (%s)" % (s3_out_in_dir, why_c))
@@ -1417,6 +1528,7 @@ def run_stage2_and_stage3_for_opt(
     source_files=None,
     allow_seeded_reuse=True,
     cache_dir=None,
+    low_memory=False,
 ):
     """Run Stage-2 in dir_stage2_<opt> and (if max_stage >= 3) Stage-3 in dir_stage3_<opt>.
 
@@ -1451,6 +1563,8 @@ def run_stage2_and_stage3_for_opt(
 
     source_files = source_files if source_files is not None else {}
     flags = {"opt": opt_level, "stack_reserve": stack_reserve}
+    if low_memory:
+        flags["low_memory"] = True
     bundle_sha = sha256_bytes(bundle_bytes)
     s2_copies = [s2_out_in_dir, top_s2_opt]
     if opt_level == "O1":
@@ -1489,6 +1603,7 @@ def run_stage2_and_stage3_for_opt(
             time_passes,
             dir_s2,
             env,
+            **({"low_memory": True} if low_memory else {}),
         )
         if r2["rc"] == 0 and os.path.isfile(s2_out_in_dir):
             print("REBUILT %s (%s)" % (s2_out_in_dir, why2))
@@ -1550,6 +1665,7 @@ def run_stage2_and_stage3_for_opt(
                 time_passes,
                 dir_s3,
                 env,
+                **({"low_memory": True} if low_memory else {}),
             )
             if r3["rc"] == 0 and os.path.isfile(s3_out_in_dir):
                 print("REBUILT %s (%s)" % (s3_out_in_dir, why3))
@@ -1617,6 +1733,7 @@ def verify_trust_root_c2_equals_seeded_b(
     env,
     reuse_existing=False,
     source_files=None,
+    low_memory=False,
 ):
     """Build or reuse `A = seed(new source)` and `B = A(new source)` in `dir_seed_A_<opt>` / `dir_seed_B_<opt>`
     and verify `c2 == B` byte-identical against `dir_stage2_<opt>/axiomc2.exe` (T487 Scope 4)."""
@@ -1640,6 +1757,8 @@ def verify_trust_root_c2_equals_seeded_b(
     sb_out = os.path.join(dir_sb, "axiomc_B.exe")
     source_files = source_files if source_files is not None else {}
     flags = {"opt": opt_level, "stack_reserve": stack_reserve}
+    if low_memory:
+        flags["low_memory"] = True
     bundle_sha = sha256_bytes(bundle_bytes)
     seed_sha = sha256_file(seed_compiler)
     results = []
@@ -1664,6 +1783,7 @@ def verify_trust_root_c2_equals_seeded_b(
             time_passes,
             dir_a,
             env,
+            **({"low_memory": True} if low_memory else {}),
         )
         if r_a["rc"] == 0 and os.path.isfile(a_out):
             write_manifest(a_out, exp_a, r_a["sha256"])
@@ -1693,6 +1813,7 @@ def verify_trust_root_c2_equals_seeded_b(
             time_passes,
             dir_sb,
             env,
+            **({"low_memory": True} if low_memory else {}),
         )
         if r_b["rc"] == 0 and os.path.isfile(sb_out):
             write_manifest(sb_out, exp_b, r_b["sha256"])
@@ -1783,6 +1904,11 @@ def main(argv=None):
     ap.add_argument("--time-passes", action="store_true", help="Pass --time-passes and report per-pass timings")
     ap.add_argument("--perf-csv", default=None, help="Write self-host timing and memory CSV to this path")
     ap.add_argument("--check-budget", action="store_true", help="Enforce SPEC-20 §6.2 wall-time and RAM budgets")
+    ap.add_argument(
+        "--low-memory",
+        action="store_true",
+        help="Build stage-2/3 with --low-memory per-module compilation (ADR-0064 D5 / B6)",
+    )
     args = ap.parse_args(argv)
 
     if args.check_both_opt or args.trust_root:
@@ -1909,6 +2035,8 @@ def main(argv=None):
             if args.reuse_existing and not args.trust_root and not args.full_chain:
                 for opt_lvl in opt_levels:
                     fl = {"opt": opt_lvl, "stack_reserve": args.stack_reserve}
+                    if args.low_memory:
+                        fl["low_memory"] = True
                     s2_p = os.path.join(base_dir, "dir_stage2_%s" % opt_lvl, "axiomc2.exe")
                     s2_cands = [
                         s2_p,
@@ -1958,6 +2086,7 @@ def main(argv=None):
                     bundle_sha,
                     args.stack_reserve,
                     preferred_opt=opt_levels[0],
+                    low_memory=args.low_memory,
                 )
                 if seed_compiler is not None:
                     print("SEED: hit %s (%s, sha256=%s)" % (seed_compiler, seed_reason, sha256_file(seed_compiler)[:16]))
@@ -1982,6 +2111,7 @@ def main(argv=None):
                             source_files=source_files,
                             allow_seeded_reuse=True,
                             cache_dir=eff_cache_dir,
+                            low_memory=args.low_memory,
                         )
                     else:
                         ok_opt, opt_results = run_seeded_for_opt(
@@ -1997,6 +2127,7 @@ def main(argv=None):
                             source_files=source_files,
                             cache_dir=None,
                             publish_queue=pending_seeded_pubs,
+                            low_memory=args.low_memory,
                         )
                     stage_results.extend(opt_results)
                     if not ok_opt:
@@ -2032,6 +2163,7 @@ def main(argv=None):
                         bundle_sha,
                         args.stack_reserve,
                         preferred_opt=opt_levels[0],
+                        low_memory=args.low_memory,
                     )
                 for opt_lvl in opt_levels:
                     ok_opt, opt_results = run_stage2_and_stage3_for_opt(
@@ -2048,6 +2180,7 @@ def main(argv=None):
                         source_files=source_files,
                         allow_seeded_reuse=not (args.full_chain or args.trust_root),
                         cache_dir=None if args.trust_root else eff_cache_dir,
+                        low_memory=args.low_memory,
                     )
                     stage_results.extend(opt_results)
                     if not ok_opt:
@@ -2068,6 +2201,7 @@ def main(argv=None):
                                 env,
                                 reuse_existing=args.reuse_existing,
                                 source_files=source_files,
+                                low_memory=args.low_memory,
                             )
                             stage_results.extend(tr_results)
                             if not ok_tr:
@@ -2078,6 +2212,8 @@ def main(argv=None):
                         for opt_lvl in opt_levels:
                             c2_bin = os.path.join(base_dir, "dir_stage2_%s" % opt_lvl, "axiomc2.exe")
                             fl = {"opt": opt_lvl, "stack_reserve": args.stack_reserve}
+                            if args.low_memory:
+                                fl["low_memory"] = True
                             store_compiler_cache(eff_cache_dir, c2_bin, source_files, bundle_sha, fl)
 
         if args.perf_csv:
