@@ -437,7 +437,8 @@ phóng khi giai đoạn tiêu thụ cuối cùng xong; sinh mã từng hàm, lin
 - **AXS-MEM-003 — Ratchet.** `tools/memgate.py` compares against `tests/perf/memory/baseline.json`: failure when
   `heap_peak_bytes` > baseline × 1.02, RSS > baseline × 1.15, or above the active milestone cap; improvements lower the
   baseline in the same accept; raising a baseline needs an ADR amendment. Task gates run B1–B4; full runs and phase gates
-  add B5. (T781)
+  add B5 and B6 (`--low-memory` self-build: 512 MB cap, no wall-time verdict on a loaded machine; T793). axiom0 → axiomc1 keeps
+  its 4608 MB cap and warns above 4400 MB (T794). (T781, T793)
 - **AXS-MEM-004 — Phase lifetime.** Every arena/buffer belongs to one phase and is released after its last consumer
   (ADR-0064 D3); the lifetime table lives in `compiler/README.md`. Use of a released arena is a compiler bug. (T783, T784)
 - **AXS-MEM-005 — Per-function backend.** LIR, machine IR, frame and regalloc data are allocated in a per-function arena

@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
 gate_model: sonnet
-depends: [T214, T566]
+depends: [T214, T566, T558]
 priority: 187
 status: todo
 attempts: 0
@@ -42,3 +42,4 @@ Implement `dyn Trait` object-safety verification, unsizing coercion (`view<T>` /
 
 ## Log
 - 2026-11-03 02:23:30 refined scope, phase (`P14-comptime-2-0-reflection-genera`), covers, and dependencies in T214 (P14 phase planning)
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks

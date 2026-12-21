@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T557, T558, T559]
+depends: [T557, T558, T559, T558a, T558b, T559a]
 priority: 180
 status: todo
 attempts: 0
@@ -40,3 +40,4 @@ Certify E14.2 exit criteria with an end-to-end conformance suite covering compil
 
 ## Log
 - 2026-11-03 02:21:00 created by T214 (P14 phase planning)
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558a, T558b, T559a

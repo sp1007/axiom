@@ -22,6 +22,7 @@ A moved value cannot be read or moved again.
 ### AXS-OWN-003: Copy Semantics
 Types implementing the `Copy` trait do not transfer ownership upon assignment or argument passing. The original place remains `OWNED`.
 Composite types: a fixed array `[N]T` is `Copy` if and only if `T` is `Copy` (an array of a non-Copy type moves); tuples and closures likewise follow their components. A by-value use of a Copy array emits `MIR_OP_COPY` (the backend may elide the physical copy). `str` is never `Copy`. Consequence: moving a Copy array does not invalidate a view into it (the owner stays `OWNED`), so AXS-CAP-004 `AX_CAP_OUTLIVES_OWNER` tests must move a non-Copy owner. (ADR-0044 §3; implemented by T498; tests `tests/run/numeric/mixed_int_matrix/array_copy.ax`, `tests/run/slice/copy_array_owner_view.ax` (T498d).)
+Generic types: an instance of a generic `@derive(Copy)` type is `Copy` if and only if every member it stores by value is `Copy` after substitution, so `W<NonCopy>` moves. `Str` counts as `Copy` when it is a member of a `@derive(Copy)` type. Inside a generic body `W<T>` is `Copy` only when `T: Copy` is in scope or `T` is not stored by value. (ADR-0066 D2; implemented by T558a, `tests/ui/derive/qa_copy_generic_instance_move_err.ax`.)
 
 ### AXS-OWN-004: Partial Move
 A struct value can be partially moved if specific fields are accessed and moved. The remaining unmoved fields retain their `OWNED` state. The parent struct transitions to `PARTIAL`.
@@ -59,6 +60,7 @@ The MIR (Mid-level IR) must carry enough structural information to enact these r
 | --- | --- | --- | --- |
 | AXS-OWN-002 | `let a = NonCopy(); let b = a; let c = a;` | No (Use of moved value) | T046 |
 | AXS-OWN-003 | `let a = 1; let b = a; let c = a;` | Yes | T046 |
+| AXS-OWN-003 | `@derive(Copy) struct W<T> { v: T }`: `let a = W<NonCopy> { v: r }; eat(a); eat(a);` | No (`AX_MOVE_USE_AFTER_MOVE`) | T558a |
 | AXS-OWN-004 | `let u = User(); let n = u.name; let a = u.age;` | Yes | T046 |
 | AXS-OWN-005 | `let f = CustomDrop(); let h = f.handle;` | No | T046 |
 | AXS-OWN-001 | `let a: i32; print(a);` | No (Uninitialized) | T047 |

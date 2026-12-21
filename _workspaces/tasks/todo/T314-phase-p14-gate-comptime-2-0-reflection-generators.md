@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: opus
 gate_model: opus
-depends: [T214, T058, T550, T551, T552, T553, T554, T555, T556, T557, T558, T559, T560, T561, T562, T563, T564, T565, T566, T567, T568, T569, T570, T571, T572, T573, T574, T578, T579, T580, T581, T582, T583, T778, T780, T781]
+depends: [T214, T058, T550, T551, T552, T553, T554, T555, T556, T557, T558, T559, T560, T561, T562, T563, T564, T565, T566, T567, T568, T569, T570, T571, T572, T573, T574, T578, T579, T580, T581, T582, T583, T778, T780, T781, T558a, T558b, T558c, T559a, T793, T794]
 priority: 314
 status: todo
 attempts: 0
@@ -44,3 +44,4 @@ requirements mapped to the phase are implemented.
 - 2026-12-17 depends += T582 (formatter keeps the `if comptime` marker; T580 QA F1)
 - 2026-12-17 depends += T583 (architect, unblock-T554: view fields in lifted aggregates)
 - 2026-12-17 architect: depends += T778, T780, T781 (ADR-0064, E18.8 compiler memory)
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558a, T558b, T558c, T559a (ADR-0066), T793, T794 (compiler memory)

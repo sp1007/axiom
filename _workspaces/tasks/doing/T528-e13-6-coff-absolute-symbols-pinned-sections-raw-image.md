@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T504, T513, T526]
 priority: 177
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/fixed_addr, tests/run/fixed_addr_oracle]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0071, 0097, tasks/0328]
 covers: [REQ-OWNER-008, REQ-OWNER-003, REQ-OWNER-011]
-started: 2026-12-22 00:32:47
+started: 2026-12-22 04:19:04
 unblocks: 1
+agent: T528-impl2
 ---
 # T528 — E13.6 — COFF/PE absolute symbols, pinned VMA sections & freestanding raw-binary image writer for @at / @addr
 
@@ -52,3 +53,4 @@ Provide the object-model and linker support for `@at`/`@addr` (absolute symbols,
 - 2026-12-22 04:09:49 block: paths: tests/run/fixed_addr_oracle/{dynamic_base_offset,uart_mmio_poll,vector_table_and_rom,volatile_uart_ops}.ax must lose the line '// native-after: T528' (outside T528 paths); implementation and tests reported complete in T528-report.md; impl agent stopped as overdue (217/180 min) while waiting on a build
 - 2026-12-22 architect (unblock-T528): paths += tests/run/fixed_addr_oracle; scope rewritten to the delivered library + hosted layer; end-to-end freestanding emission and `--format bin` moved to T528a (ADR-0065)
 - 2026-12-22 04:17:00 unblocked (cycle 1) 
+- 2026-12-22 04:19:04 started (attempt 1) T528-impl2

@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T562]
+depends: [T562, T558]
 priority: 183
 status: parked
 attempts: 1
@@ -54,3 +54,4 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - 2026-12-20 11:32:54 started (attempt 1) T563-impl
 - 2026-12-20 13:16:53 block: compiler/types/* missing Iterator.next / for-loop resolution on TY_COROUTINE (AX_TYPE_UNKNOWN_FIELD) outside T563 paths; T783 currently locks compiler/types
 - 2026-12-20 13:16:57 parked: unblock cap reached (unblocks=2, failed unblock agents=0); needs the owner
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks

@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T570]
+depends: [T570, T558]
 priority: 192
 status: todo
 attempts: 0
@@ -43,3 +43,4 @@ Implement index auto-deref through `view<[N]T>` and `mut_view<[N]T>` (`SPEC-03 A
 
 ## Log
 - 2026-11-03 02:24:30 created by T214 (P14 phase planning)
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks

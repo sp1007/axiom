@@ -12,7 +12,7 @@ status: done
 attempts: 1
 paths: [compiler/types/check/reflect.ax, compiler/interp/exec/reflect.ax, compiler/interp/interp.ax, compiler/diag/code.ax, compiler/own_mir_verify/session.ax, tests/selfhost/interp/gen_interp_tests.py, tests/run/reflect, tests/ui/reflect]
 spec: [spec/SPEC-61-reflection-derive.md, tasks/0343, tasks/0296, tasks/0433]
-covers: [REQ-CTM-043, REQ-CTM-045, REQ-CORE-622, REQ-CORE-623, REQ-CORE-624, REQ-CORE-625, REQ-CORE-626, REQ-CORE-627, REQ-CORE-628, REQ-CORE-629, REQ-CORE-630, REQ-CORE-631, REQ-CORE-632, REQ-CORE-633, REQ-CORE-634, REQ-CORE-635, REQ-CORE-636, REQ-CORE-637, REQ-CORE-638, REQ-CORE-639]
+covers: [REQ-CTM-043, REQ-CTM-045, REQ-CORE-622, REQ-CORE-623, REQ-CORE-624, REQ-CORE-625, REQ-CORE-626, REQ-CORE-627, REQ-CORE-628, REQ-CORE-629, REQ-CORE-630, REQ-CORE-631, REQ-CORE-632, REQ-CORE-633, REQ-CORE-634, REQ-CORE-635, REQ-CORE-636, REQ-CORE-637, REQ-CORE-638, REQ-CORE-639, REQ-CORE-2147, REQ-CORE-2148, REQ-CORE-2149]
 started: 2026-12-20 14:05:17
 finished: 2026-12-20 15:52:20
 ---
@@ -49,3 +49,4 @@ Implement compile-time type reflection intrinsics (`type_info<T>()`, `type_name<
 Earlier uncommitted WIP of this task exists: interp.ax hunks parked in `_workspaces/parked/T557-wip/` (see README there); `compiler/interp/exec/`, `compiler/types/check/reflect.ax`, `compiler/diag/code.ax`, `compiler/own_mir_verify/session.ax`, `tests/run/reflect/`, `tests/ui/reflect/` are still in the main tree. Restore/reuse them before starting.
 - 2026-12-20 14:05:17 started (attempt 1) T557-impl
 - 2026-12-20 15:52:20 accepted by QA -> done
+- 2026-12-22 04:25:40 covers += REQ-CORE-2147, REQ-CORE-2148, REQ-CORE-2149 (metadata only)

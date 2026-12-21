@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T526, T527, T530]
+depends: [T526, T527, T530, T558]
 priority: 180
 status: todo
 attempts: 0
@@ -41,3 +41,4 @@ Implement `image("name") + offset` and `image_self() + offset` overlay expressio
 
 ## Log
 - 2026-11-03 02:06:00 created by T213 (P13 phase planning)
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks

@@ -11,7 +11,7 @@
 | REQ-OWNER-009 | gpu | v1-full | On machines where RAM and VRAM are one physical pool (Apple Silicon, APU/iGPU, Grace/MI300A, Snapdragon/Mali), Axiom GPU programs use the shared memory without redundant copies, with the same program valid on discrete GPUs | owner 2026-11-10; ADR-0040 | - | T954, T955, T956, T957, T962, T963, T969, T989, T990, T991, T992 |
 | REQ-OWNER-010 | targets | v1-full | Executables and tests for non-host operating systems or CPUs are run under QEMU emulation (qemu-user / qemu-system, e.g. aarch64, riscv64, Android, other OSes), except x86_64-linux, which runs natively in the installed WSL Ubuntu x64; conformance tasks for those targets execute their test programs this way rather than only linking or inspecting them | owner 2026-12-03 | - | T652, T660, T664, T668, T672, T676, T680, T684, T688, T680a, T699b, T699e, T699f, T699i, T699j, T699k |
 | REQ-OWNER-011 | targets | post-v1 | Axiom can be used to write UEFI and legacy BIOS bootloaders and OS kernels, as Rust, C and Zig can: the language and compiler provide the necessary low-level primitives (freestanding and UEFI `.efi` images, raw binaries, 16/32-bit boot-stub encoding in `unsafe asm`, a higher-half kernel code model, a no-SIMD kernel feature set, privileged instructions, interrupt handlers with optional SIMD-state saving, an OS-free `core` layer with `@global_allocator` and `@panic_handler` hooks); OS-specific support (UEFI bindings, kernel helpers, demo kernel) lives in optional libraries/examples outside core/std; the capability is proven by building and booting under QEMU (REQ-OWNER-010). Tier post-v1 = not a P23 prerequisite, scheduled in P16 at normal priority | owner 2026-12-08; ADR-0057 | - | T514, T528, T699a, T699b, T699c, T699d, T699e, T699f, T699g, T699h, T699i, T699j, T699k, T514a, T514b, T514c, T514d, T514e, T514p |
-| REQ-OWNER-012 | compiler | v1-full | The compiler's peak memory is bounded and checked automatically so that it runs on small/weak machines as mainstream compilers do: concrete budgets for a hello-world, a small program, a ~10k-line program, the axiomc self-build (final ≤ 1 GB default, ≤ 512 MB in a documented `--low-memory` mode that trades speed for memory) and linking of large images (streaming); memory is released per phase and code is generated function by function; a deterministic `--mem-report` and a ratcheting regression gate in task gates and full runs; build/test tooling picks its parallelism from available RAM | owner 2026-12-17; ADR-0064 | - | T778, T779, T780, T781, T782, T783, T784, T786, T787, T788, T789, T790 |
+| REQ-OWNER-012 | compiler | v1-full | The compiler's peak memory is bounded and checked automatically so that it runs on small/weak machines as mainstream compilers do: concrete budgets for a hello-world, a small program, a ~10k-line program, the axiomc self-build (final ≤ 1 GB default, ≤ 512 MB in a documented `--low-memory` mode that trades speed for memory) and linking of large images (streaming); memory is released per phase and code is generated function by function; a deterministic `--mem-report` and a ratcheting regression gate in task gates and full runs; build/test tooling picks its parallelism from available RAM | owner 2026-12-17; ADR-0064 | - | T778, T779, T780, T781, T782, T783, T784, T786, T787, T788, T789, T790, T793, T794, T795 |
 | REQ-GRM-001 | grammar | v1-core | Binding and assignment are spelled only `=`. | init §1 | - | T001, T010, T011 |
 | REQ-GRM-002 | grammar | v1-core | `.` is the only namespace/library path separator. | init §1 | - | T001, T010, T011 |
 | REQ-CNF-001 | conformance | v1-full | The specification passes a global contradiction audit before v1.0. | 0149 §Còn lại | - | T091, T1004, T1005, T1006, T323 |
@@ -4029,23 +4029,23 @@
 | REQ-CORE-640 | ctm | v1-full | AMETA-58 â€” Generated declarations retain generation provenance. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
 | REQ-CORE-641 | ctm | v1-full | AMETA-59 â€” Generated declarations participate in source/semantic mapping. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
 | REQ-CORE-642 | ctm | v1-full | AMETA-60 â€” Diagnostics may trace generated entities to their generator and originating source. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-643 | ctm | v1-full | AMETA-61 â€” Generation dependencies participate in incremental compilation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-644 | ctm | v1-full | AMETA-62 â€” Reflection dependencies participate in incremental invalidation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-645 | ctm | v1-full | AMETA-63 â€” Generation cache identity includes semantic inputs. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-646 | ctm | v1-full | AMETA-64 â€” Generation cache identity includes relevant comptime dependencies. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-647 | ctm | v1-full | AMETA-65 â€” External comptime inputs participate in cache identity. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-648 | ctm | v1-full | AMETA-66 â€” Generation must be deterministic under deterministic build profiles. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-649 | ctm | v1-full | AMETA-67 â€” Independent generators may execute in parallel. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-650 | ctm | v1-full | AMETA-68 â€” Parallel generation must be semantically equivalent to deterministic serial generation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
+| REQ-CORE-643 | ctm | v1-full | AMETA-61 â€” Generation dependencies participate in incremental compilation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-644 | ctm | v1-full | AMETA-62 â€” Reflection dependencies participate in incremental invalidation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-645 | ctm | v1-full | AMETA-63 â€” Generation cache identity includes semantic inputs. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-646 | ctm | v1-full | AMETA-64 â€” Generation cache identity includes relevant comptime dependencies. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-647 | ctm | v1-full | AMETA-65 â€” External comptime inputs participate in cache identity. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-648 | ctm | v1-full | AMETA-66 â€” Generation must be deterministic under deterministic build profiles. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-649 | ctm | v1-full | AMETA-67 â€” Independent generators may execute in parallel. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-650 | ctm | v1-full | AMETA-68 â€” Parallel generation must be semantically equivalent to deterministic serial generation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
 | REQ-CORE-651 | ctm | v1-full | AMETA-69 â€” Generation conflicts are diagnosed deterministically. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
 | REQ-CORE-652 | ctm | v1-full | AMETA-70 â€” Generation cycles are rejected deterministically. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-653 | ctm | v1-full | AMETA-71 â€” Comptime execution is subject to resource limits. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-654 | ctm | v1-full | AMETA-72 â€” Comptime execution remains subject to capability restrictions. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-655 | ctm | v1-full | AMETA-73 â€” Unsafe does not bypass comptime sandbox restrictions. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-656 | ctm | v1-full | AMETA-74 â€” Comptime panic produces compiler failure diagnostics, not runtime panic. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-657 | ctm | v1-full | AMETA-75 â€” Comptime resources obey ownership and deterministic cleanup semantics. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-658 | ctm | v1-full | AMETA-76 â€” Comptime execution does not imply runtime allocation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-659 | ctm | v1-full | AMETA-77 â€” Comptime helpers disappear from runtime unless explicitly materialized. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
+| REQ-CORE-653 | ctm | v1-full | AMETA-71 â€” Comptime execution is subject to resource limits. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-654 | ctm | v1-full | AMETA-72 â€” Comptime execution remains subject to capability restrictions. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-655 | ctm | v1-full | AMETA-73 â€” Unsafe does not bypass comptime sandbox restrictions. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-656 | ctm | v1-full | AMETA-74 â€” Comptime panic produces compiler failure diagnostics, not runtime panic. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-657 | ctm | v1-full | AMETA-75 â€” Comptime resources obey ownership and deterministic cleanup semantics. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-658 | ctm | v1-full | AMETA-76 â€” Comptime execution does not imply runtime allocation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-659 | ctm | v1-full | AMETA-77 â€” Comptime helpers disappear from runtime unless explicitly materialized. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
 | REQ-CORE-660 | ctm | v1-full | AMETA-78 â€” Compile-time generated constants may materialize directly as static data. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T559 |
 | REQ-CORE-661 | ctm | v1-full | AMETA-79 â€” Comptime does not imply runtime initialization code. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T559 |
 | REQ-CORE-662 | ctm | v1-full | AMETA-80 â€” Specialization and generation are distinct compiler operations. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T559 |
@@ -7999,11 +7999,11 @@
 | REQ-CORE-2142 | ctm | v1-full | [COMPTIME-30] Comptime cannot bypass safety verification. | 0509 §183 | - | T550 |
 | REQ-CORE-2143 | ctm | v1-full | [COMPTIME-31] Comptime-generated code re-enters normal semantic verification. | 0509 §183 | - | T558 |
 | REQ-CORE-2144 | ctm | v1-full | [COMPTIME-32] Generated code cannot directly mutate MIR or machine code. | 0509 §183 | - | T558 |
-| REQ-CORE-2145 | ctm | v1-full | [COMPTIME-33] Textual macro substitution is not required by Core v1. | 0509 §183 | - | T558 |
-| REQ-CORE-2146 | ctm | v1-full | [COMPTIME-34] Typed generation is the preferred metaprogramming mechanism. | 0509 §183 | - | T558 |
-| REQ-CORE-2147 | ctm | v1-full | [COMPTIME-35] Compile-time reflection respects visibility. | 0509 §183 | - | T558 |
-| REQ-CORE-2148 | ctm | v1-full | [COMPTIME-36] Compile-time reflection does not imply runtime reflection. | 0509 §183 | - | T558 |
-| REQ-CORE-2149 | ctm | v1-full | [COMPTIME-37] Type metadata is compile-time data unless explicitly materialized. | 0509 §183 | - | T558 |
+| REQ-CORE-2145 | ctm | v1-full | [COMPTIME-33] Textual macro substitution is not required by Core v1. | 0509 §183 | - | T558b |
+| REQ-CORE-2146 | ctm | v1-full | [COMPTIME-34] Typed generation is the preferred metaprogramming mechanism. | 0509 §183 | - | T558b |
+| REQ-CORE-2147 | ctm | v1-full | [COMPTIME-35] Compile-time reflection respects visibility. | 0509 §183 | - | T557 |
+| REQ-CORE-2148 | ctm | v1-full | [COMPTIME-36] Compile-time reflection does not imply runtime reflection. | 0509 §183 | - | T557 |
+| REQ-CORE-2149 | ctm | v1-full | [COMPTIME-37] Type metadata is compile-time data unless explicitly materialized. | 0509 §183 | - | T557 |
 | REQ-CORE-2150 | ctm | v1-full | [COMPTIME-38] Comptime external capabilities are explicit. | 0509 §183 | - | T551 |
 | REQ-CORE-2151 | ctm | v1-full | [COMPTIME-39] Comptime has sandboxed authority by default. | 0509 §183 | - | T551 |
 | REQ-CORE-2152 | ctm | v1-full | [COMPTIME-40] Unsafe does not bypass comptime authority restrictions. | 0509 §183 | - | T551 |
@@ -8031,7 +8031,7 @@
 | REQ-CORE-2174 | ctm | v1-full | [COMPTIME-62] Generation cycles are deterministic errors. | 0509 §183 | - | T558 |
 | REQ-CORE-2175 | ctm | v1-full | [COMPTIME-63] Generated declarations participate in normal name resolution. | 0509 §183 | - | T558 |
 | REQ-CORE-2176 | ctm | v1-full | [COMPTIME-64] Generated declarations participate in normal trait resolution. | 0509 §183 | - | T558 |
-| REQ-CORE-2177 | ctm | v1-full | [COMPTIME-65] Generated declarations participate in normal ownership verification. | 0509 §183 | - | T558 |
+| REQ-CORE-2177 | ctm | v1-full | [COMPTIME-65] Generated declarations participate in normal ownership verification. | 0509 §183 | - | T558, T558a |
 | REQ-CORE-2178 | ctm | v1-full | [COMPTIME-66] Generated declarations participate in normal effect verification. | 0509 §183 | - | T558 |
 | REQ-CORE-2179 | ctm | v1-full | [COMPTIME-67] Generated declarations participate in normal ABI verification. | 0509 §183 | - | T558 |
 | REQ-CORE-2180 | ctm | v1-full | [COMPTIME-68] Comptime and runtime effect summaries are distinct. | 0509 §183 | - | T552 |

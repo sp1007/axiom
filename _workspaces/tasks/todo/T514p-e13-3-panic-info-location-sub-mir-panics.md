@@ -6,7 +6,7 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: opus
 gate_model: sonnet
-depends: [T514c]
+depends: [T514c, T558a]
 priority: 175
 status: todo
 attempts: 0
@@ -77,3 +77,4 @@ Today they pass the message only, with an empty file and zero line/col (T514c re
 - 2026-12-14 05:03:06 started (attempt 1) T514p-impl
 - 2026-12-14 05:07:11 block: SourceDatabase is not reachable in compiler/lir or compiler/mir/async_lower.ax; needs compiler/types/types.ax and compiler/driver/pipeline.ax (or session plumbing) in paths/locks
 - 2026-12-14 05:09:35 unblocked (cycle 1) 
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558a (memory-safety fix that owns `compiler/types/types.ax`)

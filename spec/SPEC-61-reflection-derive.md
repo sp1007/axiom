@@ -104,6 +104,7 @@ Tài liệu `SPEC-61` chuẩn hóa mô hình phản chiếu tại thời điểm
 
 1. **`@derive` Is Typed Semantic Generation, Never Textual Macro Expansion (`REQ-CTM-019`, `AMETA-40`, `AMETA-53..54`, `AGEN-25`, `COMPTIME-33..34`, `REQ-CORE-622`, `REQ-CORE-635..636`, `REQ-CORE-2145..2146`)**:
    - `@derive(Trait1, Trait2, ...)` on a `struct` or `enum` is **typed semantic declaration synthesis**, not textual token substitution (`REQ-CTM-019`, `AMETA-40`, `AGEN-25`, `REQ-CORE-622`). Core v1.0 has no C-style preprocessor and does not use textual procedural macros as its foundational metaprogramming mechanism (`AMETA-53..54`, `COMPTIME-33..34`, `REQ-CORE-635..636`, `REQ-CORE-2145..2146`).
+   - **Generation stage (ADR-0066 D3, `T558b`)**: the generated `impl` is built as declaration nodes from the parsed definition, before name resolution; no source text is formatted or re-parsed. Bodies cover named structs, tuple structs, unit and payload enums and generic definitions (`impl<T: Trait> Trait for W<T>`). Enum equality compares the variant first; enum order is declaration order, then payload left to right; `Hash` feeds the variant index before the payload.
 2. **Prohibition of Direct Compiler-State or Arbitrary AST/HIR/MIR Mutation (`AMETA-50..52`, `AMETA-88..89`, `AMETA-93..95`, `COMPTIME-32`, `REQ-CORE-632..634`, `REQ-CORE-670..671`, `REQ-CORE-675..677`, `REQ-CORE-2144`)**:
    - Reflection queries are strictly read-only views over compiler semantic state and can NEVER directly mutate `CompilerDB`, symbol tables, or type tables (`AMETA-88`, `REQ-CORE-670`).
    - Arbitrary in-place AST mutation (`AMETA-50`, `REQ-CORE-632`), arbitrary HIR mutation (`AMETA-51`, `REQ-CORE-633`), and direct MIR or machine-code mutation by user metaprogramming (`AMETA-52`, `COMPTIME-32`, `REQ-CORE-634`, `REQ-CORE-2144`) are forbidden in Core v1.0.
@@ -122,6 +123,24 @@ Tài liệu `SPEC-61` chuẩn hóa mô hình phản chiếu tại thời điểm
      3. **Ownership & `Drop` verification** (`AMETA-45`, `COMPTIME-65`, `REQ-CORE-627`, `REQ-CORE-2177`): enforcing move/`Copy` rules and rejecting illegal combinations such as `@derive(Copy)` on a type implementing `Drop` or containing a `!Copy` field;
      4. **Capability & effect verification** (`AMETA-46`, `COMPTIME-66`, `REQ-CORE-628`, `REQ-CORE-2178`): verifying `view<Self>` / `mut_view<Self>` non-aliasing and effect contracts;
      5. **Concurrency (`Send`/`Share`), GPU legality & FFI/ABI verification** (`AMETA-47..49`, `AMETA-98`, `COMPTIME-67`, `REQ-CORE-629..631`, `REQ-CORE-680`, `REQ-CORE-2179`), followed by **Verified MIR** checking (`INV-PIPE-002`) and dead-abstraction erasure (`AMETA-99`, `REQ-CORE-681`).
+3. **Which member types satisfy a derived trait (ADR-0066 D1, `T558`)**. Every struct field, tuple field and variant payload is decided on its resolved type:
+
+   | Member type | `Copy` | `Clone` | `PartialEq` | `Eq` | `Ord` | `Hash` |
+   |---|---|---|---|---|---|---|
+   | integers (8 to 128 bits, `isize`, `usize`), `bool`, `char`, `()`, `never` | yes | yes | yes | yes | yes | yes |
+   | `f16`, `f32`, `f64` (`SPEC-41 AXS-FLT-005`) | yes | yes | yes | no | no | no |
+   | `Str` | yes, as a member | yes | yes | yes | yes | yes |
+   | raw pointers | yes | yes | yes (address) | yes | no | no |
+   | function pointers | yes | yes | no | no | no | no |
+   | `view<T>`, `view<[T]>` | yes | yes | no | no | no | no |
+   | `mut_view<T>`, closures, coroutines | no | no | no | no | no | no |
+   | `Vector<T, N>`, `Mask<N>` | yes | yes | yes | integer lanes, masks | no | integer lanes, masks |
+   | `[N]T`, tuples | every element | every element | every element | every element | every element | every element |
+
+   - A struct or enum satisfies the trait when it derives it or has a manual impl (bounds included). A generic instance of a deriving type satisfies it when its resolved members do; type arguments are not checked on their own (`Handle<T> { raw: *const T }` is `Copy` for any `T`). Type parameters are accepted at the definition.
+   - Where the table says no for a trait other than `Copy`, an explicit impl found by the trait solver still makes the member valid.
+   - Each distinct type is checked at most once per derive argument (linear cost), without a depth limit that accepts silently.
+4. **`@derive(Copy)` on a generic type is conditional (ADR-0066 D2, `T558a`)**: see `SPEC-10 AXS-OWN-003`.
 
 ### AXS-RFL-022 — Generation Identity, Source Provenance (`GenProvenanceId`), Hygiene & Conflict/Cycle Diagnostics (`AMETA-57..60`, `AMETA-69..70`, `AMETA-90..92`, `AGEN-21`, `COMPTIME-58..62`, `REQ-CORE-639`..`642`, `REQ-CORE-651`..`652`, `REQ-CORE-672`..`674`, `REQ-CORE-2170`..`2174`, `T558`)
 
@@ -145,7 +164,7 @@ Tài liệu `SPEC-61` chuẩn hóa mô hình phản chiếu tại thời điểm
 ### AXS-RFL-024 — Standard Library `std.reflect` & Reflection-Driven `@derive(Debug, Eq, Ord, Hash, Clone, Default, Serialize, Deserialize)` (`T559`, `T560`)
 
 1. **Canonical Derived Trait Set (`compiler/hir/derive.ax`, `std/reflect/`, `std/derive/`, `T558`, `T559`)**:
-   - Axiom provides reflection-driven `@derive` handlers for `Copy`, `Clone`, `Eq` (`PartialEq`), `Ord` (`PartialOrd`), `Hash`, `Debug`, `Default`, `Serialize`, and `Deserialize` across structs, generic structs, fieldless enums, and payload enums.
+   - Axiom provides reflection-driven `@derive` handlers for `Copy`, `Clone`, `Eq` (`PartialEq`), `Ord` (`PartialOrd`), `Hash`, `Debug`, `Default`, `Serialize`, and `Deserialize` across structs, generic structs, fieldless enums, and payload enums. `T558b` generates `Copy`, `Clone`, `PartialEq`, `Eq`, `Ord` and `Hash`; `T559` adds `Debug`, `Default`, `Serialize` and `Deserialize` through `std.reflect`; `T559a` supplies the impls of the primitive types (ADR-0066 D4).
    - Field and variant attributes inspected via `attributes_of<T>()` and `FieldInfo.attributes` / `VariantInfo.attributes` control derived behavior at compile time:
      - `@rename("wire_name")`: overrides the serialized/debug field or variant key name;
      - `@skip`: omits a field from `Serialize` / `Debug` (and uses `Default.default()` on `Deserialize`);

@@ -6,7 +6,7 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: opus
 gate_model: sonnet
-depends: [T528]
+depends: [T528, T558]
 priority: 177
 status: todo
 attempts: 0
@@ -58,3 +58,4 @@ production code calls it yet.
 
 ## Log
 - 2026-12-22 created by architect (unblock-T528, ADR-0065): split from T528
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks

@@ -6,7 +6,7 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T728, T558]
+depends: [T728, T558, T558b]
 priority: 200
 status: todo
 attempts: 0
@@ -48,3 +48,4 @@ Implement the multi-process crash-isolated fuzzing engine, the `@derive(Arbitrar
 
 ## Log
 - 2026-11-09 23:15:00 created by axiom-architect (ADR-0039 P17 coverage fuzzing expansion)
+- 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558b (extensible derive generator; `Arbitrary` is added there)
