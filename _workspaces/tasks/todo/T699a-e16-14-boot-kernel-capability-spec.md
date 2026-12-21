@@ -6,7 +6,7 @@ owner: axiom-architect
 reviewer: axiom-qa
 model: opus
 gate_model: opus
-depends: [T313, T513, T528, T534]
+depends: [T313, T513, T528, T528a, T534]
 priority: 140
 status: todo
 attempts: 0
@@ -64,3 +64,4 @@ Turn ADR-0057 into a canonical, testable spec `spec/SPEC-92-boot-kernel-capabili
 
 ## Log
 - 2026-12-08 created by architect (plan-bootloader, ADR-0057)
+- 2026-12-22 depends += T528a: read its report and code together with T528 for D7 (architect, unblock-T528; ADR-0065)

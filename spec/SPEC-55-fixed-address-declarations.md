@@ -248,12 +248,16 @@ For every accepted `@at(E)` or `@addr(E)` declaration where `E` evaluates to `A:
      - Read-only static placement (`@at(A) static S = init`): section `.at.rdata.<name>` with flags `IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ`.
      - Mutable static placement (`@at(A) static mut S = init`): section `.at.data.<name>` with flags `IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE`.
 
+3. **32-bit container limit (ADR-0065 D3, `T528a`)**: an address that does not fit the 32-bit COFF `Value` / `VirtualAddress` field is never truncated; writing the `.obj` fails with `AX_LINK_AT_UNPLACEABLE`. Links from the in-memory object model keep the 64-bit address.
+
 ### AXS-ADR-023 — Linker Pinned Section Layout, Cross-Object Overlap Detection & Freestanding Raw-Binary Output (`--format bin`) (`ADR-0001 §4`, `SPEC-04 AXS-EXT-070`, `T528`)
 
 1. **Linker Pinned VMA Resolution & Overlap Verification (`compiler/link/`)**:
    - Before assigning automatic RVAs to unpinned sections (`.text`, `.rdata`, `.data`, `.bss`), the linker collects all input sections carrying `pinned_vma = Some(A)` and all `Absolute` symbols with declared sizes.
    - The linker sorts all pinned ranges $[A_i, A_i + S_i)$ by start address $A_i$ and verifies that no two pinned ranges (and no pinned section vs an unpinned section) overlap; any overlap is rejected with `AX_LINK_AT_OVERLAP` (`data.symbol_a`, `data.symbol_b`, `data.address`).
    - Relocations targeting an `Absolute` symbol or a pinned section resolve to its exact virtual address $A$.
+   - Absolute symbols use their declared size from the object model; one read from a COFF object carries no size and counts as one byte (ADR-0065 D4).
+   - **PE images (ADR-0065 D2, `T528a`)**: a section pinned at $A$ is emitted at RVA $A - \text{ImageBase}$ when PE can represent it; otherwise the link fails with `AX_LINK_AT_UNPLACEABLE` (help: `--format bin`). A pinned section is never silently laid out at another address.
 2. **Freestanding Raw-Binary Image Writer (`ImageFormat.RawBinary`, `--format bin`, `T528`)**:
    - In `--profile freestanding` and `--profile kernel`, the driver and linker support `--format bin` (`ImageFormat.RawBinary`, `SPEC-04 AXS-EXT-070`) alongside PE32+ (`--format pe`) and ELF (`--format elf`).
    - Let $A_{\min} = \min_i A_i$ and $A_{\max} = \max_i (A_i + S_i)$ across all emitted loadable sections. `--format bin` writes a flat, headerless binary image of $A_{\max} - A_{\min}$ bytes where every section with VMA $A_i$ is placed at file byte offset $A_i - A_{\min}$ (with gap bytes filled deterministically with `0x00`), suitable for direct flashing to ROM/Flash or loading into a bare-metal emulator.
@@ -281,6 +285,7 @@ To keep low-level `@at` / `@addr` firmware, vector tables, and MMIO drivers 100%
 | `AX_UNSAFE_AT_MISALIGNED` (alias `AX_UNSAFE_MISALIGNED_AT`) | `error` | `sema` / `types` | Constant `@at(A)` / `@addr(A)` address `A` is not a multiple of `align_of<T>()` (or `A == 0` on a non-vector-table overlay); `data.address`, `data.required_align`. |
 | `AX_UNSAFE_AT_OVERLAP` | `error` | `sema` | Two constant `@at` / `@addr` items in the same module have overlapping address ranges $[A_1, A_1 + S_1) \cap [A_2, A_2 + S_2) \ne \emptyset$. |
 | `AX_LINK_AT_OVERLAP` | `error` | `link` | Two pinned `@at` / `@addr` sections or symbols across linked objects overlap in VMA space (`ADR-0001 §3–4`). |
+| `AX_LINK_AT_UNPLACEABLE` | `error` | `link` / `obj` | A pinned address cannot be represented in the requested container: PE RVA out of range or below ImageBase, or a COFF address of 4 GiB or more (ADR-0065 D2–D3); `data.symbol`, `data.address`, `data.image_base`. |
 | `AX_UNSAFE_INVALID_AT_LAYOUT` | `error` | `sema` / `types` | `@at` / `@addr` applied to a type without a defined fixed layout (e.g., default `Repr.Axiom` multi-field struct without `@repr(C)` / `@repr(packed)`, slice `[T]`, `Str`, or `dyn Trait`). |
 | `AX_UNSAFE_AT_HOSTED` | `error` | `sema` / `link` | Arbitrary constant `@at` / `@addr` hardware overlay or pinned VMA placement used in `--profile hosted` outside a mapped/simulated region or `fn_addr`/`static_addr`/`address_of`/`image` expression without `--allow-fixed-addr`. |
 | `AX_UNSAFE_REQUIRED` | `error` | `sema` | Accessing a fixed-address binding that was not declared `unsafe`, or reading/writing raw pointers outside an `unsafe` block. |
