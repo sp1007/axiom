@@ -99,6 +99,8 @@ use compiler.types.types.TY_USIZE
 use compiler.types.types.TY_FN
 use compiler.types.types.TY_STR
 use compiler.types.types.TY_PTR
+use compiler.types.types.TY_VIEW
+use compiler.types.types.TY_SLICE
 use compiler.types.types.TY_CLOSURE
 use compiler.types.types.TY_ARRAY
 use compiler.types.types.TY_STRUCT
@@ -514,6 +516,11 @@ unsafe fn usize_ptr_at(base: *mut usize, idx: usize) -> *mut usize {
 unsafe fn u64_ptr_at(base: *mut u64, idx: usize) -> *mut u64 {
     let off = lir_mul_usize(idx, size_of<u64>());
     ((base as usize) + off) as *mut u64
+}
+
+unsafe fn i64_ptr_at(base: *mut i64, idx: usize) -> *mut i64 {
+    let off = lir_mul_usize(idx, size_of<i64>());
+    ((base as usize) + off) as *mut i64
 }
 
 unsafe fn u8_const_ptr_at(base: *mut *const u8, idx: usize) -> *mut *const u8 {
@@ -1515,6 +1522,41 @@ struct StrRelocAccumulator {
     cap: usize,
 }
 
+struct ViewRelocAccumulator {
+    offsets: *mut usize,
+    tys: *mut u32,
+    count: usize,
+    cap: usize,
+}
+
+fn push_view_reloc_loc(arena: mut_view<Arena>, acc: mut_view<ViewRelocAccumulator>, offset: usize, ty_v: u32) {
+    if acc.count >= acc.cap {
+        let new_cap = if acc.cap == 0 { 16 } else { lir_mul_usize(acc.cap, 2) };
+        let new_offs = arena_alloc_raw(mut_view(*arena), lir_mul_usize(new_cap, size_of<usize>()), align_of<usize>()) as *mut usize;
+        let new_tys = arena_alloc_raw(mut_view(*arena), lir_mul_usize(new_cap, size_of<u32>()), align_of<u32>()) as *mut u32;
+        if acc.count > 0 {
+            if (acc.offsets as usize) != 0 {
+                unsafe {
+                    ptr_copy_nonoverlapping<u8>(acc.offsets as *const u8, new_offs as *mut u8, lir_mul_usize(acc.count, size_of<usize>()));
+                }
+            }
+            if (acc.tys as usize) != 0 {
+                unsafe {
+                    ptr_copy_nonoverlapping<u8>(acc.tys as *const u8, new_tys as *mut u8, lir_mul_usize(acc.count, size_of<u32>()));
+                }
+            }
+        }
+        acc.offsets = new_offs;
+        acc.tys = new_tys;
+        acc.cap = new_cap;
+    }
+    unsafe {
+        *usize_ptr_at(acc.offsets, acc.count) = offset;
+        *u32_ptr_at(acc.tys, acc.count) = ty_v;
+    }
+    acc.count = acc.count + 1;
+}
+
 fn push_str_reloc_loc(arena: mut_view<Arena>, acc: mut_view<StrRelocAccumulator>, offset: usize) {
     if acc.count >= acc.cap {
         let new_cap = if acc.cap == 0 { 16 } else { lir_mul_usize(acc.cap, 2) };
@@ -1598,6 +1640,13 @@ struct ConstTableEntry {
     fn_reloc_count: usize,
     fn_reloc_offsets: *mut usize,
     fn_reloc_sym_ids: *mut u32,
+    view_reloc_count: usize,
+    view_reloc_offsets: *mut usize,
+    view_reloc_ptrs: *mut u64,
+    view_reloc_lens: *mut u64,
+    view_reloc_tys: *mut u32,
+    ty_v: u32,
+    agg_src: *const u8,
     has_placed_fn: bool,
     is_duplicate: bool,
     duplicate_of_idx: usize,
@@ -1684,7 +1733,8 @@ fn raw_bytes_eq(a: *const u8, b: *const u8, n: usize) -> bool {
 
 fn are_const_tables_identical(a: view<ConstTableEntry>, b: view<ConstTableEntry>) -> bool {
     if a.size != b.size || a.align != b.align || a.reloc_count != b.reloc_count ||
-       a.fn_reloc_count != b.fn_reloc_count || a.has_placed_fn != b.has_placed_fn {
+       a.fn_reloc_count != b.fn_reloc_count || a.view_reloc_count != b.view_reloc_count ||
+       a.has_placed_fn != b.has_placed_fn {
         return false;
     }
     let mut r: usize = 0;
@@ -1721,6 +1771,21 @@ fn are_const_tables_identical(a: view<ConstTableEntry>, b: view<ConstTableEntry>
             return false;
         }
         fr = fr + 1;
+    }
+    let mut vr: usize = 0;
+    while vr < a.view_reloc_count {
+        let oa = unsafe { *usize_ptr_at(a.view_reloc_offsets, vr) };
+        let ob = unsafe { *usize_ptr_at(b.view_reloc_offsets, vr) };
+        let pa = unsafe { *u64_ptr_at(a.view_reloc_ptrs, vr) };
+        let pb = unsafe { *u64_ptr_at(b.view_reloc_ptrs, vr) };
+        let la = unsafe { *u64_ptr_at(a.view_reloc_lens, vr) };
+        let lb = unsafe { *u64_ptr_at(b.view_reloc_lens, vr) };
+        let ta = unsafe { *u32_ptr_at(a.view_reloc_tys, vr) };
+        let tb = unsafe { *u32_ptr_at(b.view_reloc_tys, vr) };
+        if oa != ob || pa != pb || la != lb || ta != tb {
+            return false;
+        }
+        vr = vr + 1;
     }
     if a.size > 0 && !raw_bytes_eq(a.data as *const u8, b.data as *const u8, a.size) {
         return false;
@@ -1837,6 +1902,12 @@ pub fn backend_emit_const_tables_ex(
                 count: 0,
                 cap: 0,
             };
+            let mut view_acc = ViewRelocAccumulator {
+                offsets: 0 as *mut usize,
+                tys: 0 as *mut u32,
+                count: 0,
+                cap: 0,
+            };
             let cty_v = unsafe { (*cval).ty.v };
             find_agg_reloc_locations(
                 mut_view(*arena),
@@ -1845,7 +1916,8 @@ pub fn backend_emit_const_tables_ex(
                 agg_src as *const u8,
                 0,
                 mut_view(acc),
-                mut_view(fn_acc)
+                mut_view(fn_acc),
+                mut_view(view_acc)
             );
 
             let mut r_offs: *mut usize = 0 as *mut usize;
@@ -1902,6 +1974,40 @@ pub fn backend_emit_const_tables_ex(
                 }
             }
 
+            let mut v_r_offs: *mut usize = 0 as *mut usize;
+            let mut v_r_ptrs: *mut u64 = 0 as *mut u64;
+            let mut v_r_lens: *mut u64 = 0 as *mut u64;
+            let mut v_r_tys: *mut u32 = 0 as *mut u32;
+            if view_acc.count > 0 {
+                v_r_offs = view_acc.offsets;
+                v_r_tys = view_acc.tys;
+                v_r_ptrs = arena_alloc_raw(mut_view(*arena), lir_mul_usize(view_acc.count, size_of<u64>()), align_of<u64>()) as *mut u64;
+                v_r_lens = arena_alloc_raw(mut_view(*arena), lir_mul_usize(view_acc.count, size_of<u64>()), align_of<u64>()) as *mut u64;
+                let mut vk: usize = 0;
+                while vk < view_acc.count {
+                    let voff = unsafe { *usize_ptr_at(v_r_offs, vk) };
+                    let vty_v = unsafe { *u32_ptr_at(v_r_tys, vk) };
+                    let vp = unsafe { *(((agg_src as usize) + voff) as *const u64) };
+                    let mut vl: u64 = 0u64;
+                    let vty_id = TypeId { v: vty_v };
+                    if backend_view_is_slice(vty_id, view(thir.interner)) {
+                        vl = unsafe { *(((agg_src as usize) + voff + 8) as *const u64) };
+                    }
+                    unsafe {
+                        *u64_ptr_at(v_r_ptrs, vk) = vp;
+                        *u64_ptr_at(v_r_lens, vk) = vl;
+                    }
+                    let mut z: usize = 0;
+                    while z < 8 {
+                        unsafe {
+                            *(data_copy + voff + z) = 0u8;
+                        }
+                        z = z + 1;
+                    }
+                    vk = vk + 1;
+                }
+            }
+
             unsafe {
                 (*entry).sym_v = sv;
                 (*entry).sym_name = name_sv.ptr;
@@ -1916,6 +2022,13 @@ pub fn backend_emit_const_tables_ex(
                 (*entry).fn_reloc_count = fn_acc.count;
                 (*entry).fn_reloc_offsets = fn_r_offs;
                 (*entry).fn_reloc_sym_ids = fn_r_syms;
+                (*entry).view_reloc_count = view_acc.count;
+                (*entry).view_reloc_offsets = v_r_offs;
+                (*entry).view_reloc_ptrs = v_r_ptrs;
+                (*entry).view_reloc_lens = v_r_lens;
+                (*entry).view_reloc_tys = v_r_tys;
+                (*entry).ty_v = cty_v;
+                (*entry).agg_src = agg_src as *const u8;
                 (*entry).has_placed_fn = has_placed_fn;
                 (*entry).is_duplicate = false;
                 (*entry).duplicate_of_idx = 0;
@@ -1957,6 +2070,13 @@ pub fn backend_emit_const_tables_ex(
                 let tmp_frcnt = (*prev).fn_reloc_count;
                 let tmp_froffs = (*prev).fn_reloc_offsets;
                 let tmp_frsyms = (*prev).fn_reloc_sym_ids;
+                let tmp_vrcnt = (*prev).view_reloc_count;
+                let tmp_vroffs = (*prev).view_reloc_offsets;
+                let tmp_vrptrs = (*prev).view_reloc_ptrs;
+                let tmp_vrlens = (*prev).view_reloc_lens;
+                let tmp_vrtys = (*prev).view_reloc_tys;
+                let tmp_ty_v = (*prev).ty_v;
+                let tmp_agg_src = (*prev).agg_src;
                 let tmp_placed = (*prev).has_placed_fn;
 
                 (*prev).sym_v = (*curr).sym_v;
@@ -1972,6 +2092,13 @@ pub fn backend_emit_const_tables_ex(
                 (*prev).fn_reloc_count = (*curr).fn_reloc_count;
                 (*prev).fn_reloc_offsets = (*curr).fn_reloc_offsets;
                 (*prev).fn_reloc_sym_ids = (*curr).fn_reloc_sym_ids;
+                (*prev).view_reloc_count = (*curr).view_reloc_count;
+                (*prev).view_reloc_offsets = (*curr).view_reloc_offsets;
+                (*prev).view_reloc_ptrs = (*curr).view_reloc_ptrs;
+                (*prev).view_reloc_lens = (*curr).view_reloc_lens;
+                (*prev).view_reloc_tys = (*curr).view_reloc_tys;
+                (*prev).ty_v = (*curr).ty_v;
+                (*prev).agg_src = (*curr).agg_src;
                 (*prev).has_placed_fn = (*curr).has_placed_fn;
 
                 (*curr).sym_v = tmp_sym_v;
@@ -1987,6 +2114,13 @@ pub fn backend_emit_const_tables_ex(
                 (*curr).fn_reloc_count = tmp_frcnt;
                 (*curr).fn_reloc_offsets = tmp_froffs;
                 (*curr).fn_reloc_sym_ids = tmp_frsyms;
+                (*curr).view_reloc_count = tmp_vrcnt;
+                (*curr).view_reloc_offsets = tmp_vroffs;
+                (*curr).view_reloc_ptrs = tmp_vrptrs;
+                (*curr).view_reloc_lens = tmp_vrlens;
+                (*curr).view_reloc_tys = tmp_vrtys;
+                (*curr).ty_v = tmp_ty_v;
+                (*curr).agg_src = tmp_agg_src;
                 (*curr).has_placed_fn = tmp_placed;
             }
             j = j - 1;
@@ -2029,7 +2163,22 @@ pub fn backend_emit_const_tables_ex(
             (*lentry).sym_len = (*entry).sym_len;
         }
 
-        if unsafe { (*entry).is_duplicate } {
+        let existing_sym = objmodel_find_symbol_bytes(view(*obj), unsafe { (*entry).sym_name }, unsafe { (*entry).sym_len });
+        let mut already_emitted = false;
+        if existing_sym.v != 0u32 {
+            let esym_mut = objmodel_get_symbol_mut(mut_view(*obj), existing_sym);
+            if (esym_mut as usize) != 0 && (unsafe { (*esym_mut).section_id.v }) != 0u32 {
+                unsafe {
+                    (*entry).emitted_offset = (*esym_mut).value as u32;
+                    (*entry).emitted_sec_id_v = (*esym_mut).section_id.v;
+                }
+                already_emitted = true;
+            }
+        }
+
+        if already_emitted {
+            // Already materialized on demand by an earlier table's view relocation.
+        } else if unsafe { (*entry).is_duplicate } {
             let dup_idx = unsafe { (*entry).duplicate_of_idx };
             let dup_entry = unsafe { const_table_entry_at(tables, dup_idx) };
             let dup_off = unsafe { (*dup_entry).emitted_offset };
@@ -2037,7 +2186,7 @@ pub fn backend_emit_const_tables_ex(
             unsafe {
                 (*entry).emitted_offset = dup_off;
                 (*entry).emitted_sec_id_v = dup_sec_v;
-                let _ = objmodel_add_symbol_bytes(
+                let _ = backend_define_or_update_symbol(
                     mut_view(*obj),
                     (*entry).sym_name,
                     (*entry).sym_len,
@@ -2048,141 +2197,44 @@ pub fn backend_emit_const_tables_ex(
                 );
             }
         } else {
-            let rcnt = unsafe { (*entry).reloc_count };
-            let mut str_syms: *mut SymbolId = 0 as *mut SymbolId;
-            if rcnt > 0 {
-                str_syms = arena_alloc_raw(
-                    mut_view(*arena),
-                    lir_mul_usize(rcnt, size_of<SymbolId>()),
-                    align_of<SymbolId>()
-                ) as *mut SymbolId;
-                let mut k: usize = 0;
-                while k < rcnt {
-                    let s_bytes = unsafe { *u8_const_ptr_at((*entry).reloc_str_ptrs, k) };
-                    let s_len = unsafe { *u64_ptr_at((*entry).reloc_str_lens, k) };
-                    let rdata_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: rdata_id_v });
-                    let s_offset = unsafe { (*rdata_sec).bytes_len as u32 };
-                    if (s_bytes as usize) != 0 && s_len > 0u64 {
-                        unsafe {
-                            section_add_bytes(mut_view(*rdata_sec), s_bytes, s_len as usize);
-                        }
-                    }
-                    unsafe {
-                        section_add_byte(mut_view(*rdata_sec), 0u8);
-                        while ((*rdata_sec).bytes_len % 8) != 0 {
-                            section_add_byte(mut_view(*rdata_sec), 0u8);
-                        }
-                    }
-                    let cid = *cstr_counter;
-                    *cstr_counter = cid + 1u32;
-                    let cstr_sv = alloc_prefixed_u32_sym(mut_view(*arena), 8, 7, cid); // ".Lcstr_"
-                    let sid = objmodel_add_symbol_bytes(
-                        mut_view(*obj),
-                        cstr_sv.ptr,
-                        cstr_sv.len,
-                        SectionId { v: rdata_id_v },
-                        s_offset as u64,
-                        s_len,
-                        SYM_GLOBAL
-                    );
-                    unsafe {
-                        *sym_id_ptr_at(str_syms, k) = sid;
-                    }
-                    k = k + 1;
-                }
-            }
-
-            let fn_rcnt = unsafe { (*entry).fn_reloc_count };
-            let mut fn_syms: *mut SymbolId = 0 as *mut SymbolId;
-            if fn_rcnt > 0 {
-                fn_syms = arena_alloc_raw(
-                    mut_view(*arena),
-                    lir_mul_usize(fn_rcnt, size_of<SymbolId>()),
-                    align_of<SymbolId>()
-                ) as *mut SymbolId;
-                let mut fk: usize = 0;
-                while fk < fn_rcnt {
-                    let fn_sym_id = unsafe { *u32_ptr_at((*entry).fn_reloc_sym_ids, fk) };
-                    let fid_sym = backend_resolve_fn_reloc_symbol(mut_view(*arena), hir, str_in, mut_view(*obj), fn_sym_id);
-                    unsafe { *sym_id_ptr_at(fn_syms, fk) = fid_sym; }
-                    fk = fk + 1;
-                }
-            }
-
             let target_sec_id_v: u32 = if unsafe { (*entry).has_placed_fn } {
                 backend_ensure_data_section(mut_view(*arena), mut_view(*obj), mut_view(*data_sec_id_v))
             } else {
                 rdata_id_v
             };
-            let tsec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: target_sec_id_v });
-            let align_req = unsafe { (*entry).align };
-            unsafe {
-                while ((*tsec).bytes_len % align_req) != 0 {
-                    section_add_byte(mut_view(*tsec), 0u8);
-                }
-                (*entry).emitted_offset = (*tsec).bytes_len as u32;
-                (*entry).emitted_sec_id_v = target_sec_id_v;
-            }
-
-            let emitted_off = unsafe { (*entry).emitted_offset };
-            let mut k: usize = 0;
-            while k < rcnt {
-                let roff = unsafe { *usize_ptr_at((*entry).reloc_offsets, k) as u32 };
-                let s_sym_v = unsafe { (*sym_id_ptr_at(str_syms, k)).v };
-                unsafe {
-                    section_add_reloc(
-                        mut_view(*tsec),
-                        emitted_off + roff,
-                        RELOC_X86_64_64,
-                        SymbolId { v: s_sym_v },
-                        0i64
-                    );
-                }
-                k = k + 1;
-            }
-            let mut fk2: usize = 0;
-            while fk2 < fn_rcnt {
-                let foff = unsafe { *usize_ptr_at((*entry).fn_reloc_offsets, fk2) };
-                let fid_sym = unsafe { *sym_id_ptr_at(fn_syms, fk2) };
-                if fid_sym.v != 0u32 {
-                    unsafe {
-                        section_add_reloc(
-                            mut_view(*tsec),
-                            emitted_off + (foff as u32),
-                            RELOC_X86_64_64,
-                            fid_sym,
-                            0i64
-                        );
-                    }
-                }
-                let fn_sym_id = unsafe { *u32_ptr_at((*entry).fn_reloc_sym_ids, fk2) };
-                if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
-                    lir_placed_slot_list_push(
-                        mut_view(*arena),
-                        mut_view(*placed_slots),
-                        unsafe { (*entry).sym_name },
-                        unsafe { (*entry).sym_len },
-                        foff,
-                        fn_sym_id
-                    );
-                }
-                fk2 = fk2 + 1;
-            }
-
             let esize = unsafe { (*entry).size };
-            if esize > 0 {
-                unsafe {
-                    section_add_bytes(mut_view(*tsec), (*entry).data as *const u8, esize);
-                }
-            }
-
+            let ealign = unsafe { (*entry).align };
+            let mut emitted_off_u64: u64 = 0u64;
+            backend_emit_agg_to_section(
+                mut_view(*arena),
+                hir,
+                thir,
+                str_in,
+                mut_view(*obj),
+                target_sec_id_v,
+                rdata_id_v,
+                mut_view(*data_sec_id_v),
+                mut_view(*cstr_counter),
+                mut_view(*placed_slots),
+                unsafe { (*entry).sym_name },
+                unsafe { (*entry).sym_len },
+                unsafe { (*entry).ty_v },
+                unsafe { (*entry).agg_src },
+                esize,
+                esize,
+                ealign,
+                mut_view(emitted_off_u64),
+                0u32
+            );
             unsafe {
-                let _ = objmodel_add_symbol_bytes(
+                (*entry).emitted_offset = emitted_off_u64 as u32;
+                (*entry).emitted_sec_id_v = target_sec_id_v;
+                let _ = backend_define_or_update_symbol(
                     mut_view(*obj),
                     (*entry).sym_name,
                     (*entry).sym_len,
                     SectionId { v: target_sec_id_v },
-                    emitted_off as u64,
+                    emitted_off_u64,
                     esize as u64,
                     SYM_GLOBAL
                 );
@@ -2232,6 +2284,489 @@ pub fn backend_emit_const_tables(
     )
 }
 
+fn backend_view_pointee_ty(ty: *mut AxType) -> TypeId {
+    if (ty as usize) == 0 {
+        return TypeId { v: 0u32 };
+    }
+    let pv = unsafe { (*ty).pointee.v };
+    if pv != 0u32 {
+        return TypeId { v: pv };
+    }
+    TypeId { v: unsafe { (*ty).elem.v } }
+}
+
+fn backend_view_is_slice(ty_id: TypeId, interner: view<TypeInterner>) -> bool {
+    let ty = type_get(interner, TypeId { v: ty_id.v });
+    if (ty as usize) == 0 || (unsafe { (*ty).kind }) != TY_VIEW {
+        return false;
+    }
+    let pt_v = backend_view_pointee_ty(ty).v;
+    if pt_v == 0u32 {
+        return false;
+    }
+    let pt = type_get(interner, TypeId { v: pt_v });
+    (pt as usize) != 0 && (unsafe { (*pt).kind }) == TY_SLICE
+}
+
+fn backend_alloc_view_blob_sym(arena: mut_view<Arena>, id: u32) -> StrView {
+    let buf = arena_alloc_raw(mut_view(*arena), 24, 1);
+    // ".Lvb_" (5 bytes)
+    unsafe {
+        *(buf + 0) = 46u8;
+        *(buf + 1) = 76u8;
+        *(buf + 2) = 118u8;
+        *(buf + 3) = 98u8;
+        *(buf + 4) = 95u8;
+    }
+    let end_pos = format_u32_into(buf, 5, id);
+    unsafe { *(buf + end_pos) = 0u8; }
+    StrView { ptr: buf as *const u8, len: end_pos }
+}
+
+fn backend_find_const_or_static_target(
+    hir: view<HirFile>,
+    thir: view<Thir>,
+    ptr_val: u64,
+    out_sym_v: mut_view<u32>,
+    out_addend: mut_view<i64>,
+    out_is_static: mut_view<bool>
+) -> bool {
+    *out_sym_v = 0u32;
+    *out_addend = 0i64;
+    *out_is_static = false;
+    if ptr_val == 0u64 {
+        return false;
+    }
+    let cap = thir.symbol_consts.cap;
+    let states = thir.symbol_consts.states;
+    let keys = thir.symbol_consts.keys;
+    let vals = thir.symbol_consts.vals;
+    let mut found_sym: u32 = 0u32;
+    let mut found_off: u64 = 0u64;
+    let mut pass: u32 = 0u32;
+    while pass < 2u32 && found_sym == 0u32 {
+        let mut i: usize = 0;
+        while i < cap {
+            if (unsafe { *(states + i) }) == 1u8 {
+                let cv = ((vals as usize) + lir_mul_usize(i, size_of<ConstValue>())) as *const ConstValue;
+                let base = unsafe { (*cv).agg_data as usize as u64 };
+                let asz = unsafe { (*cv).agg_size as u64 };
+                if base != 0u64 && asz > 0u64 {
+                    let hit = if pass == 0u32 {
+                        ptr_val >= base && ptr_val < base + asz
+                    } else {
+                        ptr_val == base + asz
+                    };
+                    if hit {
+                        let kptr = ((keys as usize) + lir_mul_usize(i, size_of<SymbolId>())) as *const SymbolId;
+                        found_sym = unsafe { (*kptr).v };
+                        found_off = ptr_val - base;
+                        break;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        pass = pass + 1u32;
+    }
+    if found_sym == 0u32 {
+        return false;
+    }
+    let mut is_st = false;
+    let mut it: *mut HirItem = hir.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_STATIC && (unsafe { (*it).symbol.v }) == found_sym {
+            is_st = true;
+            break;
+        }
+        it = unsafe { (*it).next };
+    }
+    *out_sym_v = found_sym;
+    *out_addend = found_off as i64;
+    *out_is_static = is_st;
+    true
+}
+
+fn backend_resolve_view_reloc_symbol(
+    arena: mut_view<Arena>,
+    hir: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    obj: mut_view<ObjModel>,
+    rdata_sec_id_v: u32,
+    data_sec_id_v: mut_view<u32>,
+    cstr_counter: mut_view<u32>,
+    placed_slots: mut_view<LirPlacedSlotList>,
+    ptr_val: u64,
+    vty_v: u32,
+    slice_len: u64,
+    out_addend: mut_view<i64>,
+    depth: u32
+) -> SymbolId {
+    *out_addend = 0i64;
+    if ptr_val == 0u64 || depth > 16u32 {
+        return SymbolId { v: 0u32 };
+    }
+    let hir_ptr = unsafe { address_of(hir.items) as *const HirFile };
+    let str_in_ptr = unsafe { address_of(str_in.bytes.head) as *const StrInterner };
+
+    let mut tsym_v: u32 = 0u32;
+    let mut taddend: i64 = 0i64;
+    let mut is_static = false;
+    if backend_find_const_or_static_target(hir, thir, ptr_val, mut_view(tsym_v), mut_view(taddend), mut_view(is_static)) {
+        *out_addend = taddend;
+        if is_static {
+            let sname = backend_format_static_sym_name(mut_view(*arena), hir_ptr, str_in_ptr, tsym_v);
+            let existing = objmodel_find_symbol_bytes(view(*obj), sname.ptr, sname.len);
+            if existing.v != 0u32 {
+                return existing;
+            }
+            return objmodel_add_symbol_bytes(
+                mut_view(*obj),
+                sname.ptr,
+                sname.len,
+                SectionId { v: 0u32 },
+                0u64,
+                0u64,
+                SYM_GLOBAL
+            );
+        }
+        let cname = backend_format_const_sym_name_cached(mut_view(*arena), hir, thir, str_in, tsym_v);
+        let existing = objmodel_find_symbol_bytes(view(*obj), cname.ptr, cname.len);
+        let existing_v = existing.v;
+        if existing_v != 0u32 {
+            let esym = objmodel_get_symbol_mut(mut_view(*obj), SymbolId { v: existing_v });
+            if (esym as usize) != 0 && (unsafe { (*esym).section_id.v }) != 0u32 {
+                return SymbolId { v: existing_v };
+            }
+        }
+        let tcval = sym_constmap_get(view(thir.symbol_consts), SymbolId { v: tsym_v });
+        if (tcval as usize) != 0 && (unsafe { (*tcval).agg_data as usize }) != 0 {
+            let t_ty_v = unsafe { (*tcval).ty.v };
+            let t_src = unsafe { (*tcval).agg_data as *const u8 };
+            let t_sz = unsafe { (*tcval).agg_size };
+            let t_al_raw = unsafe { (*tcval).agg_align };
+            let t_al = if t_al_raw > 0 { t_al_raw } else { 8 };
+            let mut t_off: u64 = 0u64;
+            backend_emit_agg_to_section(
+                mut_view(*arena),
+                hir,
+                thir,
+                str_in,
+                mut_view(*obj),
+                rdata_sec_id_v,
+                rdata_sec_id_v,
+                mut_view(*data_sec_id_v),
+                mut_view(*cstr_counter),
+                mut_view(*placed_slots),
+                cname.ptr,
+                cname.len,
+                t_ty_v,
+                t_src,
+                t_sz,
+                t_sz,
+                t_al,
+                mut_view(t_off),
+                depth + 1u32
+            );
+            return backend_define_or_update_symbol(
+                mut_view(*obj),
+                cname.ptr,
+                cname.len,
+                SectionId { v: rdata_sec_id_v },
+                t_off,
+                t_sz as u64,
+                SYM_GLOBAL
+            );
+        }
+        return SymbolId { v: 0u32 };
+    }
+
+    // Anonymous frozen `.rdata` blob (e.g. `as_bytes("...")` or promoted comptime buffer).
+    let vty = type_get(view(thir.interner), TypeId { v: vty_v });
+    let pt_v = backend_view_pointee_ty(vty).v;
+    let pt = if pt_v != 0u32 { type_get(view(thir.interner), TypeId { v: pt_v }) } else { 0 as *mut AxType };
+    let is_slice = (pt as usize) != 0 && (unsafe { (*pt).kind }) == TY_SLICE;
+    let elem_v: u32 = if is_slice { unsafe { (*pt).elem.v } } else { pt_v };
+    let es = if elem_v != 0u32 { type_size(TypeId { v: elem_v }, view(thir.interner)) } else { 1u32 };
+    let ea = if elem_v != 0u32 { type_align(TypeId { v: elem_v }, view(thir.interner)) } else { 1u32 };
+    let mask = if ea > 0u32 { ea - 1u32 } else { 0u32 };
+    let stride = ((es + mask) & (0xFFFFFFFFu32 ^ mask)) as usize;
+    let blob_sz: usize = if is_slice {
+        lir_mul_usize(slice_len as usize, stride)
+    } else {
+        es as usize
+    };
+    let blob_al: usize = if ea > 0u32 { ea as usize } else { 1 };
+    let bid = *cstr_counter;
+    *cstr_counter = bid + 1u32;
+    let bname = backend_alloc_view_blob_sym(mut_view(*arena), bid);
+
+    if blob_sz == 0 {
+        let rsec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: rdata_sec_id_v });
+        unsafe {
+            while ((*rsec).bytes_len % blob_al) != 0 {
+                section_add_byte(mut_view(*rsec), 0u8);
+            }
+        }
+        let boff = unsafe { (*rsec).bytes_len as u64 };
+        section_add_byte(unsafe { mut_view(*rsec) }, 0u8);
+        return objmodel_add_symbol_bytes(
+            mut_view(*obj),
+            bname.ptr,
+            bname.len,
+            SectionId { v: rdata_sec_id_v },
+            boff,
+            1u64,
+            SYM_LOCAL
+        );
+    }
+
+    let bsrc = (ptr_val as usize) as *const u8;
+    let mut boff: u64 = 0u64;
+    if !is_slice && elem_v != 0u32 {
+        backend_emit_agg_to_section(
+            mut_view(*arena),
+            hir,
+            thir,
+            str_in,
+            mut_view(*obj),
+            rdata_sec_id_v,
+            rdata_sec_id_v,
+            mut_view(*data_sec_id_v),
+            mut_view(*cstr_counter),
+            mut_view(*placed_slots),
+            bname.ptr,
+            bname.len,
+            elem_v,
+            bsrc,
+            blob_sz,
+            blob_sz,
+            blob_al,
+            mut_view(boff),
+            depth + 1u32
+        );
+    } else {
+        let rsec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: rdata_sec_id_v });
+        unsafe {
+            while ((*rsec).bytes_len % blob_al) != 0 {
+                section_add_byte(mut_view(*rsec), 0u8);
+            }
+        }
+        boff = unsafe { (*rsec).bytes_len as u64 };
+        section_add_bytes(unsafe { mut_view(*rsec) }, bsrc, blob_sz);
+    }
+    objmodel_add_symbol_bytes(
+        mut_view(*obj),
+        bname.ptr,
+        bname.len,
+        SectionId { v: rdata_sec_id_v },
+        boff,
+        blob_sz as u64,
+        SYM_LOCAL
+    )
+}
+
+// T583: shared aggregate materialization helper for const tables, static items, on-demand view targets, and
+// exported consts. Walks `ty_v` for `Str`, `fn`, and `view` slots and emits `RELOC_X86_64_64` relocations.
+pub fn backend_emit_agg_to_section(
+    arena: mut_view<Arena>,
+    hir: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    obj: mut_view<ObjModel>,
+    target_sec_id_v: u32,
+    rdata_sec_id_v: u32,
+    data_sec_id_v: mut_view<u32>,
+    cstr_counter: mut_view<u32>,
+    placed_slots: mut_view<LirPlacedSlotList>,
+    owner_sym_name: *const u8,
+    owner_sym_len: usize,
+    ty_v: u32,
+    agg_src: *const u8,
+    agg_sz: usize,
+    sz_in: usize,
+    al_in: usize,
+    out_sym_off: mut_view<u64>,
+    depth: u32
+) {
+    let sz: usize = if sz_in > 0 { sz_in } else { 1 };
+    let al: usize = if al_in > 0 { al_in } else { 1 };
+    let data_copy = arena_alloc_raw(mut_view(*arena), sz, 8);
+    let mut zi: usize = 0;
+    while zi < sz {
+        unsafe { *(data_copy + zi) = 0u8; }
+        zi = zi + 1;
+    }
+    let copy_n = if agg_sz < sz { agg_sz } else { sz };
+    if copy_n > 0 && (agg_src as usize) != 0 {
+        unsafe {
+            ptr_copy_nonoverlapping<u8>(agg_src, data_copy, copy_n);
+        }
+    }
+
+    let mut str_acc = StrRelocAccumulator { offsets: 0 as *mut usize, count: 0, cap: 0 };
+    let mut fn_acc = StrRelocAccumulator { offsets: 0 as *mut usize, count: 0, cap: 0 };
+    let mut view_acc = ViewRelocAccumulator { offsets: 0 as *mut usize, tys: 0 as *mut u32, count: 0, cap: 0 };
+    if ty_v != 0u32 && (agg_src as usize) != 0 {
+        find_agg_reloc_locations(
+            mut_view(*arena),
+            TypeId { v: ty_v },
+            view(thir.interner),
+            agg_src,
+            0,
+            mut_view(str_acc),
+            mut_view(fn_acc),
+            mut_view(view_acc)
+        );
+    }
+
+    let mut str_syms: *mut SymbolId = 0 as *mut SymbolId;
+    if str_acc.count > 0 {
+        str_syms = arena_alloc_raw(
+            mut_view(*arena),
+            lir_mul_usize(str_acc.count, size_of<SymbolId>()),
+            align_of<SymbolId>()
+        ) as *mut SymbolId;
+        let mut sk: usize = 0;
+        while sk < str_acc.count {
+            let soff = unsafe { *usize_ptr_at(str_acc.offsets, sk) };
+            let s_ptr = unsafe { *(((agg_src as usize) + soff) as *const *const u8) };
+            let s_len = unsafe { *(((agg_src as usize) + soff + 8) as *const u64) as usize };
+            let sid = backend_emit_static_str_rdata(mut_view(*arena), mut_view(*obj), rdata_sec_id_v, s_ptr, s_len, mut_view(*cstr_counter));
+            unsafe { *sym_id_ptr_at(str_syms, sk) = sid; }
+            let mut z: usize = 0;
+            while z < 8 {
+                unsafe { *(data_copy + soff + z) = 0u8; }
+                z = z + 1;
+            }
+            sk = sk + 1;
+        }
+    }
+
+    let mut fn_syms: *mut SymbolId = 0 as *mut SymbolId;
+    if fn_acc.count > 0 {
+        fn_syms = arena_alloc_raw(
+            mut_view(*arena),
+            lir_mul_usize(fn_acc.count, size_of<SymbolId>()),
+            align_of<SymbolId>()
+        ) as *mut SymbolId;
+        let mut fk: usize = 0;
+        while fk < fn_acc.count {
+            let foff = unsafe { *usize_ptr_at(fn_acc.offsets, fk) };
+            let fn_sym_id = (unsafe { *((agg_src + foff) as *const u64) } & 0xFFFFFFFFu64) as u32;
+            let fid_sym = backend_resolve_fn_reloc_symbol(mut_view(*arena), hir, str_in, mut_view(*obj), fn_sym_id);
+            unsafe { *sym_id_ptr_at(fn_syms, fk) = fid_sym; }
+            if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
+                lir_placed_slot_list_push(
+                    mut_view(*arena),
+                    mut_view(*placed_slots),
+                    owner_sym_name,
+                    owner_sym_len,
+                    foff,
+                    fn_sym_id
+                );
+            }
+            let mut z: usize = 0;
+            while z < 8 {
+                unsafe { *(data_copy + foff + z) = 0u8; }
+                z = z + 1;
+            }
+            fk = fk + 1;
+        }
+    }
+
+    let mut view_syms: *mut SymbolId = 0 as *mut SymbolId;
+    let mut view_addends: *mut i64 = 0 as *mut i64;
+    if view_acc.count > 0 {
+        view_syms = arena_alloc_raw(
+            mut_view(*arena),
+            lir_mul_usize(view_acc.count, size_of<SymbolId>()),
+            align_of<SymbolId>()
+        ) as *mut SymbolId;
+        view_addends = arena_alloc_raw(
+            mut_view(*arena),
+            lir_mul_usize(view_acc.count, size_of<i64>()),
+            align_of<i64>()
+        ) as *mut i64;
+        let mut vk: usize = 0;
+        while vk < view_acc.count {
+            let voff = unsafe { *usize_ptr_at(view_acc.offsets, vk) };
+            let vty_v = unsafe { *u32_ptr_at(view_acc.tys, vk) };
+            let ptr_val = unsafe { *((agg_src + voff) as *const u64) };
+            let mut slen: u64 = 0u64;
+            let vty_id = TypeId { v: vty_v };
+            if backend_view_is_slice(vty_id, view(thir.interner)) {
+                slen = unsafe { *(((agg_src as usize) + voff + 8) as *const u64) };
+            }
+            let mut vadd: i64 = 0i64;
+            let vsym = backend_resolve_view_reloc_symbol(
+                mut_view(*arena),
+                hir,
+                thir,
+                str_in,
+                mut_view(*obj),
+                rdata_sec_id_v,
+                mut_view(*data_sec_id_v),
+                mut_view(*cstr_counter),
+                mut_view(*placed_slots),
+                ptr_val,
+                vty_v,
+                slen,
+                mut_view(vadd),
+                depth
+            );
+            unsafe {
+                *sym_id_ptr_at(view_syms, vk) = vsym;
+                *i64_ptr_at(view_addends, vk) = vadd;
+            }
+            let mut z: usize = 0;
+            while z < 8 {
+                unsafe { *(data_copy + voff + z) = 0u8; }
+                z = z + 1;
+            }
+            vk = vk + 1;
+        }
+    }
+
+    let tsec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: target_sec_id_v });
+    unsafe {
+        while ((*tsec).bytes_len % al) != 0 {
+            section_add_byte(mut_view(*tsec), 0u8);
+        }
+    }
+    let sym_off = unsafe { (*tsec).bytes_len as u64 };
+    section_add_bytes(unsafe { mut_view(*tsec) }, data_copy as *const u8, sz);
+
+    let mut sk2: usize = 0;
+    while sk2 < str_acc.count {
+        let soff = unsafe { *usize_ptr_at(str_acc.offsets, sk2) as u32 };
+        let sid = unsafe { *sym_id_ptr_at(str_syms, sk2) };
+        section_add_reloc(unsafe { mut_view(*tsec) }, (sym_off as u32) + soff, RELOC_X86_64_64, sid, 0i64);
+        sk2 = sk2 + 1;
+    }
+    let mut fk2: usize = 0;
+    while fk2 < fn_acc.count {
+        let foff = unsafe { *usize_ptr_at(fn_acc.offsets, fk2) as u32 };
+        let fid_sym = unsafe { *sym_id_ptr_at(fn_syms, fk2) };
+        if fid_sym.v != 0u32 {
+            section_add_reloc(unsafe { mut_view(*tsec) }, (sym_off as u32) + foff, RELOC_X86_64_64, fid_sym, 0i64);
+        }
+        fk2 = fk2 + 1;
+    }
+    let mut vk2: usize = 0;
+    while vk2 < view_acc.count {
+        let voff = unsafe { *usize_ptr_at(view_acc.offsets, vk2) as u32 };
+        let vsym = unsafe { *sym_id_ptr_at(view_syms, vk2) };
+        let vadd = unsafe { *i64_ptr_at(view_addends, vk2) };
+        if vsym.v != 0u32 {
+            section_add_reloc(unsafe { mut_view(*tsec) }, (sym_off as u32) + voff, RELOC_X86_64_64, vsym, vadd);
+        }
+        vk2 = vk2 + 1;
+    }
+    *out_sym_off = sym_off;
+}
+
 fn find_agg_reloc_locations(
     arena: mut_view<Arena>,
     ty_id: TypeId,
@@ -2239,7 +2774,8 @@ fn find_agg_reloc_locations(
     agg_src: *const u8,
     base_offset: usize,
     str_acc: mut_view<StrRelocAccumulator>,
-    fn_acc: mut_view<StrRelocAccumulator>
+    fn_acc: mut_view<StrRelocAccumulator>,
+    view_acc: mut_view<ViewRelocAccumulator>
 ) {
     let ty_v = ty_id.v;
     if ty_v == interner.t_str.v && ty_v != 0u32 {
@@ -2253,6 +2789,10 @@ fn find_agg_reloc_locations(
     let tk = unsafe { (*ty).kind };
     if tk == TY_FN {
         push_str_reloc_loc(mut_view(*arena), mut_view(*fn_acc), base_offset);
+        return;
+    }
+    if tk == TY_VIEW {
+        push_view_reloc_loc(mut_view(*arena), mut_view(*view_acc), base_offset, ty_v);
         return;
     }
     if tk == TY_ARRAY {
@@ -2271,7 +2811,8 @@ fn find_agg_reloc_locations(
                 agg_src,
                 base_offset + lir_mul_usize(i, stride),
                 mut_view(*str_acc),
-                mut_view(*fn_acc)
+                mut_view(*fn_acc),
+                mut_view(*view_acc)
             );
             i = i + 1;
         }
@@ -2289,7 +2830,8 @@ fn find_agg_reloc_locations(
                 agg_src,
                 base_offset + f_off,
                 mut_view(*str_acc),
-                mut_view(*fn_acc)
+                mut_view(*fn_acc),
+                mut_view(*view_acc)
             );
             i = i + 1;
         }
@@ -2313,7 +2855,8 @@ fn find_agg_reloc_locations(
                             agg_src,
                             base_offset + f_off,
                             mut_view(*str_acc),
-                            mut_view(*fn_acc)
+                            mut_view(*fn_acc),
+                            mut_view(*view_acc)
                         );
                         vi = vi + 1;
                     }
@@ -2701,6 +3244,7 @@ pub fn backend_emit_one_static_item_ex(
 
     let mut str_acc = StrRelocAccumulator { offsets: 0 as *mut usize, count: 0, cap: 0 };
     let mut fn_acc = StrRelocAccumulator { offsets: 0 as *mut usize, count: 0, cap: 0 };
+    let mut view_acc = ViewRelocAccumulator { offsets: 0 as *mut usize, tys: 0 as *mut u32, count: 0, cap: 0 };
     let mut has_reloc = false;
     let mut has_placed_fn = false;
     let mut is_all_zero = true;
@@ -2730,11 +3274,23 @@ pub fn backend_emit_one_static_item_ex(
             agg_src,
             0,
             mut_view(str_acc),
-            mut_view(fn_acc)
+            mut_view(fn_acc),
+            mut_view(view_acc)
         );
         if str_acc.count > 0 {
             has_reloc = true;
             is_all_zero = false;
+        }
+        let mut vk: usize = 0;
+        while vk < view_acc.count {
+            let voff = unsafe { *usize_ptr_at(view_acc.offsets, vk) };
+            let ptr_val = unsafe { *((agg_src + voff) as *const u64) };
+            if ptr_val != 0u64 {
+                has_reloc = true;
+                is_all_zero = false;
+                break;
+            }
+            vk = vk + 1;
         }
         let mut fk: usize = 0;
         while fk < fn_acc.count {
@@ -2933,100 +3489,28 @@ pub fn backend_emit_one_static_item_ex(
     if ckind == CONST_AGGREGATE && (cval as usize) != 0 && (unsafe { (*cval).agg_data as usize }) != 0 {
         let agg_src = unsafe { (*cval).agg_data as *const u8 };
         let agg_sz = unsafe { (*cval).agg_size };
-        let data_copy = arena_alloc_raw(mut_view(*arena), sz, 8);
-        let mut zi: usize = 0;
-        while zi < sz {
-            unsafe { *(data_copy + zi) = 0u8; }
-            zi = zi + 1;
-        }
-        let copy_n = if agg_sz < sz { agg_sz } else { sz };
-        if copy_n > 0 {
-            unsafe {
-                ptr_copy_nonoverlapping<u8>(agg_src, data_copy, copy_n);
-            }
-        }
-
-        let mut str_syms: *mut SymbolId = 0 as *mut SymbolId;
-        if str_acc.count > 0 {
-            str_syms = arena_alloc_raw(
-                mut_view(*arena),
-                lir_mul_usize(str_acc.count, size_of<SymbolId>()),
-                align_of<SymbolId>()
-            ) as *mut SymbolId;
-            let mut sk: usize = 0;
-            while sk < str_acc.count {
-                let soff = unsafe { *usize_ptr_at(str_acc.offsets, sk) };
-                let s_ptr = unsafe { *(((agg_src as usize) + soff) as *const *const u8) };
-                let s_len = unsafe { *(((agg_src as usize) + soff + 8) as *const u64) as usize };
-                let sid = backend_emit_static_str_rdata(mut_view(*arena), mut_view(*obj), rdata_sec_id_v, s_ptr, s_len, mut_view(*cstr_counter));
-                unsafe { *sym_id_ptr_at(str_syms, sk) = sid; }
-                let mut z: usize = 0;
-                while z < 8 {
-                    unsafe { *(data_copy + soff + z) = 0u8; }
-                    z = z + 1;
-                }
-                sk = sk + 1;
-            }
-        }
-
-        let mut fn_syms: *mut SymbolId = 0 as *mut SymbolId;
-        if fn_acc.count > 0 {
-            fn_syms = arena_alloc_raw(
-                mut_view(*arena),
-                lir_mul_usize(fn_acc.count, size_of<SymbolId>()),
-                align_of<SymbolId>()
-            ) as *mut SymbolId;
-            let mut fk: usize = 0;
-            while fk < fn_acc.count {
-                let foff = unsafe { *usize_ptr_at(fn_acc.offsets, fk) };
-                let fn_sym_id = (unsafe { *((agg_src + foff) as *const u64) } & 0xFFFFFFFFu64) as u32;
-                let fid_sym = backend_resolve_fn_reloc_symbol(mut_view(*arena), hir, str_in, mut_view(*obj), fn_sym_id);
-                unsafe { *sym_id_ptr_at(fn_syms, fk) = fid_sym; }
-                if backend_is_hosted_placed_fn(hir, thir, fn_sym_id) {
-                    lir_placed_slot_list_push(
-                        mut_view(*arena),
-                        mut_view(*placed_slots),
-                        name_sv.ptr,
-                        name_sv.len,
-                        foff,
-                        fn_sym_id
-                    );
-                }
-                let mut z: usize = 0;
-                while z < 8 {
-                    unsafe { *(data_copy + foff + z) = 0u8; }
-                    z = z + 1;
-                }
-                fk = fk + 1;
-            }
-        }
-
-        let tsec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: target_sec_id_v });
-        unsafe {
-            while ((*tsec).bytes_len % al) != 0 {
-                section_add_byte(mut_view(*tsec), 0u8);
-            }
-        }
-        let sym_off = unsafe { (*tsec).bytes_len as u64 };
-        section_add_bytes(unsafe { mut_view(*tsec) }, data_copy as *const u8, sz);
-
-        let mut sk2: usize = 0;
-        while sk2 < str_acc.count {
-            let soff = unsafe { *usize_ptr_at(str_acc.offsets, sk2) as u32 };
-            let sid = unsafe { *sym_id_ptr_at(str_syms, sk2) };
-            section_add_reloc(unsafe { mut_view(*tsec) }, (sym_off as u32) + soff, RELOC_X86_64_64, sid, 0i64);
-            sk2 = sk2 + 1;
-        }
-        let mut fk2: usize = 0;
-        while fk2 < fn_acc.count {
-            let foff = unsafe { *usize_ptr_at(fn_acc.offsets, fk2) as u32 };
-            let fid_sym = unsafe { *sym_id_ptr_at(fn_syms, fk2) };
-            if fid_sym.v != 0u32 {
-                section_add_reloc(unsafe { mut_view(*tsec) }, (sym_off as u32) + foff, RELOC_X86_64_64, fid_sym, 0i64);
-            }
-            fk2 = fk2 + 1;
-        }
-
+        let mut sym_off: u64 = 0u64;
+        backend_emit_agg_to_section(
+            mut_view(*arena),
+            hir,
+            thir,
+            str_in,
+            mut_view(*obj),
+            target_sec_id_v,
+            rdata_sec_id_v,
+            mut_view(*data_sec_id_v),
+            mut_view(*cstr_counter),
+            mut_view(*placed_slots),
+            name_sv.ptr,
+            name_sv.len,
+            ty_v,
+            agg_src,
+            agg_sz,
+            sz,
+            al,
+            mut_view(sym_off),
+            0u32
+        );
         *out_sec_id_v = target_sec_id_v;
         *out_sym_off = sym_off;
         *out_sym_sz = sz as u64;

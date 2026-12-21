@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T554]
 priority: 175
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/backend/session.ax, compiler/driver/pipeline.ax, compiler/interp_opt/session.ax, tests/run/comptime_native_views, tests/ui/comptime_native_views, tests/run/comptime_native/view_field_in_const_aggregate.ax]
 locks: []
 spec: [spec/SPEC-60-comptime-2-0.md, tasks/0509, tasks/0514]
 covers: [REQ-CORE-2193, REQ-CORE-2305, REQ-CORE-2310, REQ-CORE-2339, REQ-CORE-2340]
+started: 2026-12-21 13:52:02
+finished: 2026-12-21 17:50:29
 ---
 # T583 — E14.1 — Native relocation of `view<[T]>` fields in lifted const/static aggregates and `view(STATIC)` in initializers
 
@@ -71,3 +73,5 @@ while `view(CONST_ITEM)` is accepted. Make native agree with the oracle for ever
 
 ## Log
 - 2026-12-17 created by architect (unblock-T554): view-field relocation split from T554
+- 2026-12-21 13:52:02 started (attempt 1) T583-impl
+- 2026-12-21 17:50:29 accepted by QA -> done
