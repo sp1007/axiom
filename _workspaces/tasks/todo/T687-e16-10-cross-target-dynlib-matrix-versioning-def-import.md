@@ -4,7 +4,7 @@ title: E16.10 — Cross-target dynamic library matrix (.dll / .so / .dylib), sym
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 priority: 130
 status: todo

@@ -4,7 +4,7 @@ title: E18.8 — axiom0 -> axiomc1 memory headroom: shrink what the frozen seed 
 phase: P18-compiler-architecture-2-0
 owner: axiom-qa
 reviewer: axiom-architect
-model: opus
+model: sonnet
 gate_model: opus
 depends: [T558, T793]
 priority: 61

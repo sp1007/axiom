@@ -4,7 +4,7 @@ title: E13.6 — Emit @at / @addr items as absolute symbols and pinned sections 
 phase: P13-low-level-systems-unsafe-frees
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T528, T558]
 priority: 177

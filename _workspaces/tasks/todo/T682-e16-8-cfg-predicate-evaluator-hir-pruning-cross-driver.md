@@ -4,7 +4,7 @@ title: E16.8 — @cfg(...) predicate evaluator, target-matrix conditional HIR pr
 phase: P16-targets-platforms
 owner: axiom-frontend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T654, T681]
 priority: 125

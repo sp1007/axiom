@@ -4,7 +4,7 @@ title: E12.6 — Split compiler/interp/interp.ax (statement/terminator execution
 phase: P12-numeric-floating-point-simd
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T499k]
 priority: 187

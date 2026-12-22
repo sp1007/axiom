@@ -4,7 +4,7 @@ title: E12.6 — Split compiler/driver/pipeline.ax (per-stage steps, emit/inspec
 phase: P12-numeric-floating-point-simd
 owner: axiom-frontend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T499l]
 priority: 188

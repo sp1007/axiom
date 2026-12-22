@@ -4,7 +4,7 @@ title: E13.3 polish — PanicInfo message and file/line/col for panics raised be
 phase: P13-low-level-systems-unsafe-frees
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T514c, T558a]
 priority: 175

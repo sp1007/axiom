@@ -4,7 +4,7 @@ title: E12.6 — Split compiler/mir/builder.ax, part 2 (control flow, match lowe
 phase: P12-numeric-floating-point-simd
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T499j]
 priority: 186

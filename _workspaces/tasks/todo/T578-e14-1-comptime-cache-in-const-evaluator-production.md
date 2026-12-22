@@ -4,7 +4,7 @@ title: E14.1 — Comptime result cache wired into the const evaluator (REQ-CTM-0
 phase: P14-comptime-2-0-reflection-genera
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T552, T553, T558]
 priority: 176

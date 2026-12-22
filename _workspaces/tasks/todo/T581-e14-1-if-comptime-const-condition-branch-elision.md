@@ -4,7 +4,7 @@ title: E14.1 — `if comptime` enforces a compile-time condition and elides the 
 phase: P14-comptime-2-0-reflection-genera
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T551, T553, T580, T558]
 priority: 178

@@ -4,7 +4,7 @@ title: E12.6 — Split compiler/mir/builder.ax, part 1 (places, rvalues/operands
 phase: P12-numeric-floating-point-simd
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T499i]
 priority: 185
