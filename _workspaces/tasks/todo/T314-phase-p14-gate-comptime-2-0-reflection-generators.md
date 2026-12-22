@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: opus
-depends: [T214, T058, T550, T551, T552, T553, T554, T555, T556, T557, T558, T559, T560, T561, T562, T563, T564, T565, T566, T567, T568, T569, T570, T571, T572, T573, T574, T578, T579, T580, T581, T582, T583, T778, T780, T781, T558a, T558b, T558c, T559a, T793, T794, T588, T589, T590, T591, T592, T593, T594, T595, T596, T597, T598, T599]
+depends: [T214, T058, T550, T551, T552, T553, T554, T555, T556, T557, T558, T559, T560, T561, T562, T563, T564, T565, T566, T567, T568, T569, T570, T571, T572, T573, T574, T578, T579, T580, T581, T582, T583, T778, T780, T781, T558a, T558b, T558c, T559a, T793, T794, T588, T589, T590, T591, T592, T593, T594, T595, T596, T597, T598, T599, T558d, T558e, T559b, T599a, T599b]
 priority: 314
 status: todo
 attempts: 0
@@ -46,3 +46,4 @@ requirements mapped to the phase are implemented.
 - 2026-12-17 architect: depends += T778, T780, T781 (ADR-0064, E18.8 compiler memory)
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558a, T558b, T558c, T559a (ADR-0066), T793, T794 (compiler memory)
 - 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T588, T589, T590, T591, T592, T593, T594, T595, T596, T597, T598, T599 (E14.6)
+- 2026-12-23 architect (arch-followups-1223): depends += T558d, T558e, T559b, T599a, T599b

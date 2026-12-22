@@ -50,6 +50,8 @@ The same happens in methods (`self.r` with `self: view<Self>`), with a view stor
 - [ ] A struct that stores a `mut_view<i32>` cannot be duplicated with `*p` (two live `mut_view`s of one `i32` at HEAD).
 - [ ] `tests/run/move_out_view` (interp, native, native-O1; exact stdout): the valid counterparts (`T: Copy`, `clone()`, `match view(p.r)`, `_` patterns, `Copy` fields
   of a droppable struct, a method call on `p.r`) work and drop each `R` once.
+- [ ] The std tuple impls no longer move elements out of views: `(1, d) == (1, e)` with droppable `d`, `e` drops each once (today each twice; reproduced 2026-12-23), also for `cmp`, `hash` and a
+  derived generic `W<T>` with `T = (i32, D)`.
 - [ ] Mutation proof in the QA report: with the check disabled the new ui tests fail.
 - [ ] `FIXED-POINT (O1) OK`; `memgate` PASS.
 - [ ] Full task gate passes, failing ids within `_workspaces/baseline-failures.txt`, `0 WEAK-NATIVE` for the new tests.
@@ -66,3 +68,4 @@ The same happens in methods (`self.r` with `self: view<Self>`), with a view stor
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
+- 2026-12-23 architect (arch-followups-1223): acceptance for the std tuple impls (T558b-qa follow-up)

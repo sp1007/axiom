@@ -10,7 +10,7 @@ depends: [T558, T793]
 priority: 61
 status: doing
 attempts: 1
-paths: [tools/build_axiomc.py, tools/bootstrap.py, tools/memgate.py, tests/perf/memory, tests/build/stage1_bundle]
+paths: [tools/build_axiomc.py, tools/bootstrap.py, tools/memgate.py, tests/perf/memory, tests/build/stage1_bundle, tests/selfhost/stage1/stage1_oracle.py]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]
 timeout_min: 300

@@ -208,7 +208,9 @@ dereferences, AXS-SEM-047), then `i`, then the bounds check (`0 <= i < len`, oth
 is typed `usize`; in `axiomc`, narrower unsigned integers promote via `SPEC-40 AXS-INT-053`). For
 chained or multidimensional indexing `base[i][j]`, each indexing step evaluates its base, evaluates
 its index, and performs its bounds check in left-to-right order before proceeding to the next step.
-Field and tuple-index projections evaluate the base place only. [0010 §13, §18; 0032 §33; T036;
+Field and tuple-index projections evaluate the base place only. `Str` is not indexable: `s[i]` and
+`s[lo..hi]` are `AX_TYPE_CANNOT_INDEX`; bytes are read through `let b: view<[u8]> = s`, because a byte
+index into UTF-8 text must be a visible choice (coercion SPEC-04 AXS-EXT-035; `T599b`). [0010 §13, §18; 0032 §33; T036;
 tasks/0539 §89 AMIR-79]
 
 **AXS-SEM-043 — Assignment.** `place = rhs`: (1) evaluate `rhs` to a value; (2) evaluate the

@@ -65,6 +65,7 @@ Tài liệu `SPEC-55` chuẩn hóa toàn diện cơ chế khai báo biến tĩnh
      unsafe extern "C" fn rom_crc32(data: *const u8, len: usize) -> u32
      ```
    - Calling `rom_crc32(ptr, n)` marshals arguments and return values according to the declared calling convention (`extern "C"`, `"system"`, `"axiom"`, or `"interrupt"`) and transfers control to address `0xFFFF_0400usize`.
+3. **One spelling (`T528c`)**: a function overlay is an item, `@at(E) unsafe extern "<abi>" fn f(...) -> R`. `@at` / `@addr` on a member of an `extern "<abi>" { ... }` block is rejected with `AX_ADDR_BAD_TARGET`, with help that shows the item form.
 
 ### AXS-ADR-003 — Placement Semantics: Pinned VMA Storage & Code for Vector Tables, Reset Handlers & Firmware Headers (`ADR-0001 §1`)
 
@@ -257,10 +258,13 @@ For every accepted `@at(E)` or `@addr(E)` declaration where `E` evaluates to `A:
    - The linker sorts all pinned ranges $[A_i, A_i + S_i)$ by start address $A_i$ and verifies that no two pinned ranges (and no pinned section vs an unpinned section) overlap; any overlap is rejected with `AX_LINK_AT_OVERLAP` (`data.symbol_a`, `data.symbol_b`, `data.address`).
    - Relocations targeting an `Absolute` symbol or a pinned section resolve to its exact virtual address $A$.
    - Absolute symbols use their declared size from the object model; one read from a COFF object carries no size and counts as one byte (ADR-0065 D4).
-   - **PE images (ADR-0065 D2, `T528a`)**: a section pinned at $A$ is emitted at RVA $A - \text{ImageBase}$ when PE can represent it; otherwise the link fails with `AX_LINK_AT_UNPLACEABLE` (help: `--format bin`). A pinned section is never silently laid out at another address.
+   - **PE images (ADR-0065 D2, `T528a`)**: a section pinned at $A$ is emitted at RVA $A - \text{ImageBase}$ when PE can represent it; otherwise the link fails with `AX_LINK_AT_UNPLACEABLE` (help: `--format bin`). A pinned section is never silently laid out at another address. Extra `.obj` and library inputs do not change this rule (ADR-0065 D5).
+   - Pins that share a page share one PE section. If that section would be both writable and executable, the link fails with `AX_LINK_AT_UNPLACEABLE` (ADR-0065 D6, `T528d`).
 2. **Freestanding Raw-Binary Image Writer (`ImageFormat.RawBinary`, `--format bin`, `T528`)**:
    - In `--profile freestanding` and `--profile kernel`, the driver and linker support `--format bin` (`ImageFormat.RawBinary`, `SPEC-04 AXS-EXT-070`) alongside PE32+ (`--format pe`) and ELF (`--format elf`).
    - Let $A_{\min} = \min_i A_i$ and $A_{\max} = \max_i (A_i + S_i)$ across all emitted loadable sections. `--format bin` writes a flat, headerless binary image of $A_{\max} - A_{\min}$ bytes where every section with VMA $A_i$ is placed at file byte offset $A_i - A_{\min}$ (with gap bytes filled deterministically with `0x00`), suitable for direct flashing to ROM/Flash or loading into a bare-metal emulator.
+   - The span $A_{\max} - A_{\min}$ is limited to 256 MiB; a larger span is `AX_LINK_AT_UNPLACEABLE`. Therefore an initialised `static mut` pinned in RAM (`0x2000_0000`) cannot be in one raw image with flash code (`0x0800_0000`): declare the RAM object as an overlay without initialiser and copy its initial value from a `static` in flash in the reset handler.
+   - `--format bin` accepts extra `.obj` inputs, not libraries; an unsupported combination is `AX_DRIVER_FORMAT_UNSUPPORTED`.
 
 ### AXS-ADR-024 — Oracle (`--interp`) Simulated Address Space & Scriptable MMIO/UART/Vector-Table Device Model (`ADR-0001 §4`, `T527`)
 
@@ -285,7 +289,8 @@ To keep low-level `@at` / `@addr` firmware, vector tables, and MMIO drivers 100%
 | `AX_UNSAFE_AT_MISALIGNED` (alias `AX_UNSAFE_MISALIGNED_AT`) | `error` | `sema` / `types` | Constant `@at(A)` / `@addr(A)` address `A` is not a multiple of `align_of<T>()` (or `A == 0` on a non-vector-table overlay); `data.address`, `data.required_align`. |
 | `AX_UNSAFE_AT_OVERLAP` | `error` | `sema` | Two constant `@at` / `@addr` items in the same module have overlapping address ranges $[A_1, A_1 + S_1) \cap [A_2, A_2 + S_2) \ne \emptyset$. |
 | `AX_LINK_AT_OVERLAP` | `error` | `link` | Two pinned `@at` / `@addr` sections or symbols across linked objects overlap in VMA space (`ADR-0001 §3–4`). |
-| `AX_LINK_AT_UNPLACEABLE` | `error` | `link` / `obj` | A pinned address cannot be represented in the requested container: PE RVA out of range or below ImageBase, or a COFF address of 4 GiB or more (ADR-0065 D2–D3); `data.symbol`, `data.address`, `data.image_base`. |
+| `AX_LINK_AT_UNPLACEABLE` | `error` | `link` / `obj` | A pinned address cannot be represented in the requested container: PE RVA out of range or below ImageBase, or a COFF address of 4 GiB or more (ADR-0065 D2–D3), a writable and executable page group (ADR-0065 D6), or a raw image span above 256 MiB; `data.symbol`, `data.address`, `data.image_base`. |
+| `AX_DRIVER_FORMAT_UNSUPPORTED` | `error` | `driver` | `--format bin` outside the freestanding / kernel profiles, for a non-executable, with `--emit`, with library inputs, or on a command other than `build`. |
 | `AX_UNSAFE_INVALID_AT_LAYOUT` | `error` | `sema` / `types` | `@at` / `@addr` applied to a type without a defined fixed layout (e.g., default `Repr.Axiom` multi-field struct without `@repr(C)` / `@repr(packed)`, slice `[T]`, `Str`, or `dyn Trait`). |
 | `AX_UNSAFE_AT_HOSTED` | `error` | `sema` / `link` | Arbitrary constant `@at` / `@addr` hardware overlay or pinned VMA placement used in `--profile hosted` outside a mapped/simulated region or `fn_addr`/`static_addr`/`address_of`/`image` expression without `--allow-fixed-addr`. |
 | `AX_UNSAFE_REQUIRED` | `error` | `sema` | Accessing a fixed-address binding that was not declared `unsafe`, or reading/writing raw pointers outside an `unsafe` block. |

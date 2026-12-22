@@ -4029,14 +4029,14 @@
 | REQ-CORE-640 | ctm | v1-full | AMETA-58 â€” Generated declarations retain generation provenance. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
 | REQ-CORE-641 | ctm | v1-full | AMETA-59 â€” Generated declarations participate in source/semantic mapping. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
 | REQ-CORE-642 | ctm | v1-full | AMETA-60 â€” Diagnostics may trace generated entities to their generator and originating source. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
-| REQ-CORE-643 | ctm | v1-full | AMETA-61 â€” Generation dependencies participate in incremental compilation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
-| REQ-CORE-644 | ctm | v1-full | AMETA-62 â€” Reflection dependencies participate in incremental invalidation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
-| REQ-CORE-645 | ctm | v1-full | AMETA-63 â€” Generation cache identity includes semantic inputs. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
-| REQ-CORE-646 | ctm | v1-full | AMETA-64 â€” Generation cache identity includes relevant comptime dependencies. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
-| REQ-CORE-647 | ctm | v1-full | AMETA-65 â€” External comptime inputs participate in cache identity. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-643 | ctm | v1-full | AMETA-61 â€” Generation dependencies participate in incremental compilation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558d |
+| REQ-CORE-644 | ctm | v1-full | AMETA-62 â€” Reflection dependencies participate in incremental invalidation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558d |
+| REQ-CORE-645 | ctm | v1-full | AMETA-63 â€” Generation cache identity includes semantic inputs. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558d |
+| REQ-CORE-646 | ctm | v1-full | AMETA-64 â€” Generation cache identity includes relevant comptime dependencies. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558d |
+| REQ-CORE-647 | ctm | v1-full | AMETA-65 â€” External comptime inputs participate in cache identity. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558d |
 | REQ-CORE-648 | ctm | v1-full | AMETA-66 â€” Generation must be deterministic under deterministic build profiles. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
-| REQ-CORE-649 | ctm | v1-full | AMETA-67 â€” Independent generators may execute in parallel. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
-| REQ-CORE-650 | ctm | v1-full | AMETA-68 â€” Parallel generation must be semantically equivalent to deterministic serial generation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |
+| REQ-CORE-649 | ctm | v1-full | AMETA-67 â€” Independent generators may execute in parallel. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558d |
+| REQ-CORE-650 | ctm | v1-full | AMETA-68 â€” Parallel generation must be semantically equivalent to deterministic serial generation. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558d |
 | REQ-CORE-651 | ctm | v1-full | AMETA-69 â€” Generation conflicts are diagnosed deterministically. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
 | REQ-CORE-652 | ctm | v1-full | AMETA-70 â€” Generation cycles are rejected deterministically. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558 |
 | REQ-CORE-653 | ctm | v1-full | AMETA-71 â€” Comptime execution is subject to resource limits. | tasks/0343 §100. Frozen Invariants — `AMETA-20..100` | - | T558b |

@@ -14,6 +14,8 @@ Quyết định: (1) phần nối vào driver/backend thành task riêng T528a, 
 REQ-OWNER-003/008 không bị bỏ; (2) ảnh PE không bao giờ được âm thầm đặt section ghim sang địa chỉ khác: đặt đúng địa chỉ
 nếu PE biểu diễn được, nếu không thì báo lỗi `AX_LINK_AT_UNPLACEABLE` và gợi ý `--format bin`; (3) địa chỉ từ 4 GiB trở lên
 không được cắt cụt khi ghi COFF, phải báo lỗi; (4) kiểm tra chồng lấn tính cả symbol tuyệt đối có kích thước.
+Bổ sung 2026-12-23: (5) thêm `.obj` hoặc thư viện vào lệnh link không làm mất khả năng ghim địa chỉ trong PE (sửa ngay trong T528a);
+(6) không bao giờ tạo section PE vừa ghi được vừa thực thi được do nhiều địa chỉ ghim chung một trang (T528d).
 
 ## Context
 - SPEC-55 AXS-ADR-022/023 require constant-address items to reach the object as absolute symbols / pinned sections, and
@@ -45,9 +47,19 @@ strict for kernel images; (c) **chosen:** exact placement when representable, ot
   `AX_LINK_AT_UNPLACEABLE`. Links from the in-memory `ObjModel` keep the 64-bit value.
 - **D4.** Overlap checking uses the declared size of absolute symbols from the `ObjModel`. A COFF input carries no size, so
   an absolute symbol read from COFF counts as one byte.
+- **D5 (2026-12-23, T528a-qa F3).** Extra `.obj` and library inputs do not change the placement rule. The default ImageBase is
+  `0x1_4000_0000`, so every pin that PE can represent is above 4 GiB and a COFF copy of the Axiom module would refuse all of them.
+  A freestanding or kernel PE link with fixed items therefore loads the Axiom module from the `ObjModel` and only the extra inputs
+  from COFF, through the same link function as other multi-input links (`pe_link_multi_objs_and_libs_to_dest_hardened`). Options
+  considered: a documented limitation (rejected: a boot program with one assembled object could not have a pin, and D2 promises exact
+  placement when it is representable) and a separate task (rejected: about one parameter in files T528a already owns).
+  D3 stays as it is for `--emit obj`. `--format bin` accepts extra `.obj` files, not libraries.
+- **D6 (2026-12-23, T528a-qa notes; `T528d`).** Pins on one page share one PE section (D2). If the union of their permissions is writable and
+  executable, the link fails with `AX_LINK_AT_UNPLACEABLE` instead of emitting such a section. Options: allow it (rejected: silently weakens
+  W^X for the whole page) or drop a permission (rejected: faults at run time). `--format bin` has no permissions and is not affected.
 
 ## Consequences
-- SPEC-55 AXS-ADR-022, AXS-ADR-023 and AXS-ADR-050 amended. New task T528a; T529, T313 depend on it; T699a reads it.
+- SPEC-55 AXS-ADR-022, AXS-ADR-023 and AXS-ADR-050 amended. New task T528a; T529, T313 depend on it; T699a reads it. D5 and D6: T528a, T528d; SPEC-55 AXS-ADR-002, 023, 050 and spec/diagnostics.md amended.
 - ELF `SHN_ABS` / pinned sections stay with the ELF writer epics (E16.x).
 
 ## Sources

@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T526, T527, T528, T528a]
+depends: [T526, T527, T528, T528a, T528b, T528c, T528d]
 priority: 178
 status: todo
 attempts: 0
@@ -38,3 +38,4 @@ Certify the E13.6 exit criterion ("a freestanding test image with an `@at` vecto
 ## Log
 - 2026-11-03 02:05:00 created by T213 (P13 phase planning)
 - 2026-12-22 depends += T528a (architect, unblock-T528; ADR-0065)
+- 2026-12-23 architect (arch-followups-1223): depends += T528b, T528c, T528d; the suite covers function overlays, which T528c makes writable
