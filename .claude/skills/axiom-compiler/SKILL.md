@@ -44,6 +44,13 @@ The main session (orchestrator, `/tu-dong`, ticks, `/tham-dinh`) only coordinate
 run — the owner never picks models by hand. Design discussions outside these skills keep the
 session's own model.
 
+**Label every agent with its task (owner decision 2026-12-22).** The owner follows the work through the
+agent list, so `description` always starts with the task id and stage, then a short Vietnamese title:
+`T563 làm: generator state machine`, `T563 QA vòng 0: …`, `T563 sửa vòng 1: …`, `T563 gỡ chặn: …`,
+`Full run 16: …`. Pass `name` as well when the Agent tool accepts it; if it does not, address the agent
+by the id returned at spawn and record it in the autopilot log. Messages to the owner name a task by id
+plus a few words on what it does, never by id alone.
+
 Spawn with `subagent_type: "<agent-name>"`; if the
 runtime rejects that type (agent files added mid-session are not yet registered), use
 `subagent_type: "general-purpose"` and start the prompt with
