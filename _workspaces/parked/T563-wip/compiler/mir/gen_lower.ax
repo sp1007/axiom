@@ -1,0 +1,1511 @@
+// Axiom Compiler — MIR Generator State-Machine Lowering (compiler/mir/gen_lower.ax)
+// Transforms `gen fn` MIR bodies containing `MIR_TERM_YIELD` into zero-heap stack-allocatable
+// state-machine structs (`TY_COROUTINE`) implementing `Iterator<Item = T>` with per-state `Drop` glue.
+// Governed by spec/SPEC-62-generators.md (AXS-GEN-020..022, AGEN-21..49, AMIR-38..48).
+module compiler.mir.gen_lower
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.FileId
+use compiler.kernel.id.SymbolId
+use compiler.kernel.interner.StrId
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.interner_intern_bytes
+use compiler.kernel.interner.interner_get
+use compiler.source.span.Span
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirParam
+use compiler.hir.hir.HirType
+use compiler.hir.hir.HirFile
+use compiler.hir.hir.HIR_ITEM_FN
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_ITEM_ENUM
+use compiler.hir.hir.HIR_ITEM_TRAIT
+use compiler.hir.hir.HIR_TYPE_PATH
+use compiler.hir.hir.HIR_VIS_PUB
+use compiler.hir.hir.hir_alloc_item
+use compiler.hir.hir.hir_alloc_param
+use compiler.hir.hir.hir_alloc_type
+use compiler.types.types.TypeId
+use compiler.types.types.TypeInterner
+use compiler.types.types.AxType
+use compiler.types.types.TY_COROUTINE
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_UNIT
+use compiler.types.types.ClosureCapture
+use compiler.types.types.type_get
+use compiler.types.types.typeid_at
+use compiler.types.types.typeid_ptr_at
+use compiler.types.types.usize_at
+use compiler.types.types.u32_at
+use compiler.types.types.intern_type
+use compiler.types.types.ax_type_reset
+use compiler.types.types.mul_usize
+use compiler.types.types.Thir
+use compiler.types.types.thir_get_item_type
+use compiler.types.types.thir_set_item_type
+use compiler.types.types.thir_set_orig_item_name
+use compiler.mir.mir.MirBody
+use compiler.mir.mir.MirBb
+use compiler.mir.mir.MirBbId
+use compiler.mir.mir.MirLocalDecl
+use compiler.mir.mir.MirLocalId
+use compiler.mir.mir.MirPlace
+use compiler.mir.mir.MirProjection
+use compiler.mir.mir.MirOperand
+use compiler.mir.mir.MirStmt
+use compiler.mir.mir.MirTerminator
+use compiler.mir.mir.MIR_LOCAL_RETURN
+use compiler.mir.mir.MIR_LOCAL_ARG
+use compiler.mir.mir.MIR_LOCAL_TEMP
+use compiler.mir.mir.MIR_LOCAL_STATIC
+use compiler.mir.mir.MIR_LOCAL_TLS
+use compiler.mir.mir.MIR_LOCAL_CONST
+use compiler.mir.mir.MIR_OP_COPY
+use compiler.mir.mir.MIR_OP_MOVE
+use compiler.mir.mir.MIR_OP_CONST
+use compiler.mir.mir.MIR_CONST_INT
+use compiler.mir.mir.MIR_CONST_BOOL
+use compiler.mir.mir.MIR_RVALUE_USE
+use compiler.mir.mir.MIR_RVALUE_REPEAT
+use compiler.mir.mir.MIR_RVALUE_REF
+use compiler.mir.mir.MIR_RVALUE_LEN
+use compiler.mir.mir.MIR_RVALUE_CAST
+use compiler.mir.mir.MIR_RVALUE_BINARY_OP
+use compiler.mir.mir.MIR_RVALUE_OVERFLOWS_BINARY_OP
+use compiler.mir.mir.MIR_RVALUE_UNARY_OP
+use compiler.mir.mir.MIR_RVALUE_DISCRIMINANT
+use compiler.mir.mir.MIR_RVALUE_AGGREGATE
+use compiler.mir.mir.mir_rvalue_is_simd
+use compiler.mir.mir.MIR_STMT_ASSIGN
+use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
+use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
+use compiler.mir.mir.MIR_STMT_DROP
+use compiler.mir.mir.MIR_STMT_ATOMIC
+use compiler.mir.mir.MIR_STMT_INLINE_ASM
+use compiler.mir.mir.mir_asm_operand_at
+use compiler.mir.mir.MIR_TERM_GOTO
+use compiler.mir.mir.MIR_TERM_RETURN
+use compiler.mir.mir.MIR_TERM_SWITCH_INT
+use compiler.mir.mir.MIR_TERM_CALL
+use compiler.mir.mir.MIR_TERM_ASSERT
+use compiler.mir.mir.MIR_TERM_DROP
+use compiler.mir.mir.MIR_TERM_UNREACHABLE
+use compiler.mir.mir.MIR_TERM_YIELD
+use compiler.mir.mir.MIR_PROJ_DEREF
+use compiler.mir.mir.MIR_PROJ_FIELD
+use compiler.mir.mir.MIR_PROJ_INDEX
+use compiler.mir.mir.MIR_PROJ_SUB_SLICE
+use compiler.mir.mir.mir_local_at
+use compiler.mir.mir.mir_bb_at
+use compiler.mir.mir.mir_bb_id_at
+use compiler.mir.mir.mir_stmt_at
+use compiler.mir.mir.mir_op_at
+use compiler.mir.mir.mir_proj_at
+use compiler.mir.mir.mir_u64_at
+use compiler.mir.mir.mir_stmt_zero
+use compiler.mir.mir.mir_term_zero
+use compiler.mir.mir.mir_place_reset_u32
+use compiler.mir.mir.mir_operand_zero
+use compiler.mir.mir.mir_copy_place
+use compiler.mir.mir.mir_copy_operand
+use compiler.mir.drop.mir_type_needs_drop
+use compiler.mir.async_lower.intern_mut_view_type
+use compiler.mir.async_lower.mir_prebuilt_set
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+
+pub const GEN_STATE_INITIAL: u32 = 0u32;
+pub const GEN_STATE_COMPLETE: u32 = 0xFFFFFFFFu32;
+
+// Option<T> variant indices in std.core.option: None = 0, Some(T) = 1.
+const OPTION_VARIANT_NONE: u32 = 0u32;
+const OPTION_VARIANT_SOME: u32 = 1u32;
+
+struct YieldPointInfo {
+    pub bb_idx: usize,
+    pub yield_id: u32,
+    pub val_op: MirOperand,
+    pub resume_bb: usize,
+    pub cleanup_bb: usize,
+    pub span: Span,
+    pub live_locals: *mut u32,
+    pub live_count: usize,
+}
+
+fn gl_alloc_z(a: mut_view<Arena>, size: usize, align: usize) -> *mut u8 {
+    let p = arena_alloc_raw(mut_view(*a), size, align);
+    let mut i: usize = 0;
+    while i < size {
+        unsafe { *(p + i) = 0u8; }
+        i = i + 1;
+    }
+    p
+}
+
+unsafe fn gl_u8_at(base: *mut u8, idx: usize) -> *mut u8 {
+    ((base as usize) + idx) as *mut u8
+}
+
+fn gl_init_place(p: mut_view<MirPlace>, local_v: u32, projs: *mut MirProjection, count: usize) {
+    mir_place_reset_u32(mut_view(*p), local_v);
+    p.projs = projs;
+    p.proj_count = count;
+}
+
+fn gl_local_is_global(decl: view<MirLocalDecl>) -> bool {
+    decl.kind == MIR_LOCAL_STATIC || decl.kind == MIR_LOCAL_TLS || decl.kind == MIR_LOCAL_CONST
+}
+
+fn gl_str_eq_ascii(sv: StrView, ptr: *const u8, slen: usize) -> bool {
+    if sv.len != slen || (sv.ptr as usize) == 0 || (ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < slen {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn find_prelude_option_enum(hir: *const HirFile, str_in: *const StrInterner) -> *mut HirItem {
+    if (hir as usize) == 0 || (str_in as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let mut it: *mut HirItem = unsafe { (*hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_ENUM {
+            let sv = unsafe { interner_get(view(*str_in), (*it).name) };
+            // "Option" = [79, 112, 116, 105, 111, 110]
+            if sv.len == 6 && (sv.ptr as usize) != 0 &&
+               (unsafe { *sv.ptr }) == 79u8 && (unsafe { *(sv.ptr + 1) }) == 112u8 &&
+               (unsafe { *(sv.ptr + 2) }) == 116u8 && (unsafe { *(sv.ptr + 3) }) == 105u8 &&
+               (unsafe { *(sv.ptr + 4) }) == 111u8 && (unsafe { *(sv.ptr + 5) }) == 110u8 {
+                return it;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *mut HirItem
+}
+
+fn find_iterator_trait(hir: *const HirFile, str_in: *const StrInterner) -> *mut HirItem {
+    if (hir as usize) == 0 || (str_in as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let mut it: *mut HirItem = unsafe { (*hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_TRAIT {
+            let sv = unsafe { interner_get(view(*str_in), (*it).name) };
+            // "Iterator" = [73, 116, 101, 114, 97, 116, 111, 114]
+            if sv.len == 8 && (sv.ptr as usize) != 0 &&
+               (unsafe { *sv.ptr }) == 73u8 && (unsafe { *(sv.ptr + 1) }) == 116u8 &&
+               (unsafe { *(sv.ptr + 2) }) == 101u8 && (unsafe { *(sv.ptr + 3) }) == 114u8 &&
+               (unsafe { *(sv.ptr + 4) }) == 97u8 && (unsafe { *(sv.ptr + 5) }) == 116u8 &&
+               (unsafe { *(sv.ptr + 6) }) == 111u8 && (unsafe { *(sv.ptr + 7) }) == 114u8 {
+                return it;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *mut HirItem
+}
+
+pub fn intern_option_type(
+    ti: mut_view<TypeInterner>,
+    opt_enum: *const HirItem,
+    elem_ty: TypeId
+) -> TypeId {
+    let sp = ti.scratch;
+    unsafe {
+        ax_type_reset(mut_view(*sp), TY_ENUM);
+        (*sp).def = opt_enum;
+        (*sp).variant_count = 2;
+        let vfc = gl_alloc_z(mut_view(ti.arena), mul_usize(2, size_of<usize>()), align_of<usize>()) as *mut usize;
+        *usize_at(vfc, 0) = 0; // None
+        *usize_at(vfc, 1) = 1; // Some(T)
+        (*sp).variant_field_counts = vfc;
+
+        let vf = gl_alloc_z(mut_view(ti.arena), mul_usize(2, size_of<*mut TypeId>()), align_of<*mut TypeId>()) as *mut *mut TypeId;
+        let f1 = gl_alloc_z(mut_view(ti.arena), mul_usize(1, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId;
+        *typeid_at(f1, 0) = TypeId { v: elem_ty.v };
+        *typeid_ptr_at(vf, 0) = 0 as *mut TypeId;
+        *typeid_ptr_at(vf, 1) = f1;
+        (*sp).variant_fields = vf;
+
+        let args = gl_alloc_z(mut_view(ti.arena), mul_usize(1, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId;
+        *typeid_at(args, 0) = TypeId { v: elem_ty.v };
+        (*sp).args = args;
+        (*sp).arg_count = 1;
+    }
+    intern_type(mut_view(*ti), unsafe { view(*sp) })
+}
+
+fn intern_next_fn_type(
+    ti: mut_view<TypeInterner>,
+    coro_ty: TypeId,
+    ret_opt_ty: TypeId
+) -> TypeId {
+    let mut_self_ty = intern_mut_view_type(mut_view(*ti), coro_ty);
+    let sp = ti.scratch;
+    unsafe {
+        ax_type_reset(mut_view(*sp), TY_FN);
+        (*sp).ret_type = ret_opt_ty;
+        (*sp).param_count = 1;
+        let ptypes = gl_alloc_z(mut_view(ti.arena), mul_usize(1, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId;
+        *typeid_at(ptypes, 0) = mut_self_ty;
+        (*sp).param_types = ptypes;
+    }
+    intern_type(mut_view(*ti), unsafe { view(*sp) })
+}
+
+fn gl_remap_local(v: u32, map: *const u32, orig_lc: usize) -> u32 {
+    if (v as usize) < orig_lc {
+        return unsafe { *u32_at(map as *mut u32, v as usize) };
+    }
+    v
+}
+
+fn gl_remap_place(a: mut_view<Arena>, p: mut_view<MirPlace>, map: *const u32, orig_lc: usize) {
+    p.local.v = gl_remap_local(p.local.v, map, orig_lc);
+    if p.proj_count > 0 && (p.projs as usize) != 0 {
+        let new_projs = gl_alloc_z(mut_view(*a), mul_usize(p.proj_count, size_of<MirProjection>()), align_of<MirProjection>()) as *mut MirProjection;
+        let mut i: usize = 0;
+        while i < p.proj_count {
+            let src = unsafe { mir_proj_at(p.projs, i) };
+            let dst = unsafe { mir_proj_at(new_projs, i) };
+            unsafe {
+                *dst = *src;
+                if (*dst).kind == MIR_PROJ_INDEX {
+                    (*dst).index_local.v = gl_remap_local((*dst).index_local.v, map, orig_lc);
+                } else if (*dst).kind == MIR_PROJ_SUB_SLICE {
+                    (*dst).from_local.v = gl_remap_local((*dst).from_local.v, map, orig_lc);
+                    (*dst).to_local.v = gl_remap_local((*dst).to_local.v, map, orig_lc);
+                }
+            }
+            i = i + 1;
+        }
+        p.projs = new_projs;
+    }
+}
+
+fn gl_remap_operand(a: mut_view<Arena>, op: mut_view<MirOperand>, map: *const u32, orig_lc: usize) {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        gl_remap_place(mut_view(*a), mut_view(op.place), map, orig_lc);
+    }
+}
+
+fn gl_remap_stmt(a: mut_view<Arena>, st: mut_view<MirStmt>, map: *const u32, orig_lc: usize) {
+    let sk = st.kind;
+    if sk == MIR_STMT_ASSIGN {
+        gl_remap_place(mut_view(*a), mut_view(st.place), map, orig_lc);
+        let rk = st.rvalue.kind;
+        if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_REPEAT || rk == MIR_RVALUE_CAST {
+            gl_remap_operand(mut_view(*a), mut_view(st.rvalue.use_op), map, orig_lc);
+        } else if rk == MIR_RVALUE_REF || rk == MIR_RVALUE_LEN || rk == MIR_RVALUE_DISCRIMINANT {
+            gl_remap_place(mut_view(*a), mut_view(st.rvalue.place), map, orig_lc);
+        } else if rk == MIR_RVALUE_BINARY_OP || rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+            gl_remap_operand(mut_view(*a), mut_view(st.rvalue.lhs), map, orig_lc);
+            gl_remap_operand(mut_view(*a), mut_view(st.rvalue.rhs), map, orig_lc);
+        } else if rk == MIR_RVALUE_UNARY_OP {
+            gl_remap_operand(mut_view(*a), mut_view(st.rvalue.use_op), map, orig_lc);
+        } else if rk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rk) {
+            if st.rvalue.operand_count > 0 && (st.rvalue.operands as usize) != 0 {
+                let new_ops = gl_alloc_z(mut_view(*a), mul_usize(st.rvalue.operand_count, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand;
+                let mut i: usize = 0;
+                while i < st.rvalue.operand_count {
+                    let src = unsafe { mir_op_at(st.rvalue.operands, i) };
+                    let dst = unsafe { mir_op_at(new_ops, i) };
+                    unsafe {
+                        *dst = *src;
+                        gl_remap_operand(mut_view(*a), mut_view(*dst), map, orig_lc);
+                    }
+                    i = i + 1;
+                }
+                st.rvalue.operands = new_ops;
+            }
+        }
+    } else if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+        st.storage_local.v = gl_remap_local(st.storage_local.v, map, orig_lc);
+    } else if sk == MIR_STMT_DROP {
+        gl_remap_place(mut_view(*a), mut_view(st.place), map, orig_lc);
+    } else if sk == MIR_STMT_ATOMIC {
+        gl_remap_place(mut_view(*a), mut_view(st.place), map, orig_lc);
+        gl_remap_place(mut_view(*a), mut_view(st.rvalue.place), map, orig_lc);
+        gl_remap_operand(mut_view(*a), mut_view(st.rvalue.lhs), map, orig_lc);
+        gl_remap_operand(mut_view(*a), mut_view(st.rvalue.rhs), map, orig_lc);
+        gl_remap_operand(mut_view(*a), mut_view(st.rvalue.use_op), map, orig_lc);
+    } else if sk == MIR_STMT_INLINE_ASM {
+        let asm = st.inline_asm;
+        if (asm as usize) != 0 {
+            let oc = unsafe { (*asm).operand_count };
+            let mut i: usize = 0;
+            while i < oc {
+                let aop = unsafe { mir_asm_operand_at((*asm).operands, i) };
+                unsafe {
+                    gl_remap_operand(mut_view(*a), mut_view((*aop).in_op), map, orig_lc);
+                    gl_remap_place(mut_view(*a), mut_view((*aop).out_place), map, orig_lc);
+                }
+                i = i + 1;
+            }
+        }
+    }
+}
+
+fn gl_emit_deref_field_assign_from_local(
+    a: mut_view<Arena>,
+    dst: *mut MirStmt,
+    field_idx: u32,
+    src_local: u32
+) {
+    unsafe { mir_stmt_zero(mut_view(*dst), MIR_STMT_ASSIGN); }
+    let pr = gl_alloc_z(mut_view(*a), mul_usize(2, size_of<MirProjection>()), align_of<MirProjection>()) as *mut MirProjection;
+    unsafe {
+        (*pr).kind = MIR_PROJ_DEREF;
+        let pr1 = mir_proj_at(pr, 1);
+        (*pr1).kind = MIR_PROJ_FIELD;
+        (*pr1).field_idx = field_idx;
+        gl_init_place(mut_view((*dst).place), 1u32, pr, 2);
+        (*dst).rvalue.kind = MIR_RVALUE_USE;
+        mir_operand_zero(mut_view((*dst).rvalue.use_op), MIR_OP_MOVE);
+        gl_init_place(mut_view((*dst).rvalue.use_op.place), src_local, 0 as *mut MirProjection, 0);
+    }
+}
+
+fn gl_emit_deref_field_load_to_local(
+    a: mut_view<Arena>,
+    dst: *mut MirStmt,
+    dst_local: u32,
+    field_idx: u32
+) {
+    unsafe { mir_stmt_zero(mut_view(*dst), MIR_STMT_ASSIGN); }
+    let pr = gl_alloc_z(mut_view(*a), mul_usize(2, size_of<MirProjection>()), align_of<MirProjection>()) as *mut MirProjection;
+    unsafe {
+        (*pr).kind = MIR_PROJ_DEREF;
+        let pr1 = mir_proj_at(pr, 1);
+        (*pr1).kind = MIR_PROJ_FIELD;
+        (*pr1).field_idx = field_idx;
+        gl_init_place(mut_view((*dst).place), dst_local, 0 as *mut MirProjection, 0);
+        (*dst).rvalue.kind = MIR_RVALUE_USE;
+        mir_operand_zero(mut_view((*dst).rvalue.use_op), MIR_OP_MOVE);
+        gl_init_place(mut_view((*dst).rvalue.use_op.place), 1u32, pr, 2);
+    }
+}
+
+fn gl_emit_state_tag_store(a: mut_view<Arena>, dst: *mut MirStmt, t_u32_v: u32, tag_val: u32) {
+    unsafe { mir_stmt_zero(mut_view(*dst), MIR_STMT_ASSIGN); }
+    let pr = gl_alloc_z(mut_view(*a), mul_usize(2, size_of<MirProjection>()), align_of<MirProjection>()) as *mut MirProjection;
+    unsafe {
+        (*pr).kind = MIR_PROJ_DEREF;
+        let pr1 = mir_proj_at(pr, 1);
+        (*pr1).kind = MIR_PROJ_FIELD;
+        (*pr1).field_idx = 0u32;
+        gl_init_place(mut_view((*dst).place), 1u32, pr, 2);
+        (*dst).rvalue.kind = MIR_RVALUE_USE;
+        mir_operand_zero(mut_view((*dst).rvalue.use_op), MIR_OP_CONST);
+        (*dst).rvalue.use_op.constant.kind = MIR_CONST_INT;
+        (*dst).rvalue.use_op.constant.ty.v = t_u32_v;
+        (*dst).rvalue.use_op.constant.val = tag_val as u64;
+    }
+}
+
+fn gl_emit_flag_store(a: mut_view<Arena>, dst: *mut MirStmt, t_bool_v: u32, field_idx: u32, val: bool) {
+    unsafe { mir_stmt_zero(mut_view(*dst), MIR_STMT_ASSIGN); }
+    let pr = gl_alloc_z(mut_view(*a), mul_usize(2, size_of<MirProjection>()), align_of<MirProjection>()) as *mut MirProjection;
+    unsafe {
+        (*pr).kind = MIR_PROJ_DEREF;
+        let pr1 = mir_proj_at(pr, 1);
+        (*pr1).kind = MIR_PROJ_FIELD;
+        (*pr1).field_idx = field_idx;
+        gl_init_place(mut_view((*dst).place), 1u32, pr, 2);
+        (*dst).rvalue.kind = MIR_RVALUE_USE;
+        mir_operand_zero(mut_view((*dst).rvalue.use_op), MIR_OP_CONST);
+        (*dst).rvalue.use_op.constant.kind = MIR_CONST_BOOL;
+        (*dst).rvalue.use_op.constant.ty.v = t_bool_v;
+        (*dst).rvalue.use_op.constant.val = if val { 1u64 } else { 0u64 };
+    }
+}
+
+fn gl_emit_option_none(dst: *mut MirStmt) {
+    unsafe {
+        mir_stmt_zero(mut_view(*dst), MIR_STMT_ASSIGN);
+        gl_init_place(mut_view((*dst).place), 0u32, 0 as *mut MirProjection, 0);
+        (*dst).rvalue.kind = MIR_RVALUE_AGGREGATE;
+        (*dst).rvalue.variant_idx = OPTION_VARIANT_NONE;
+        (*dst).rvalue.operand_count = 0;
+        (*dst).rvalue.operands = 0 as *mut MirOperand;
+    }
+}
+
+fn gl_emit_option_some(a: mut_view<Arena>, dst: *mut MirStmt, val_op: view<MirOperand>) {
+    let ops = gl_alloc_z(mut_view(*a), size_of<MirOperand>(), align_of<MirOperand>()) as *mut MirOperand;
+    unsafe {
+        *ops = *val_op;
+        mir_stmt_zero(mut_view(*dst), MIR_STMT_ASSIGN);
+        gl_init_place(mut_view((*dst).place), 0u32, 0 as *mut MirProjection, 0);
+        (*dst).rvalue.kind = MIR_RVALUE_AGGREGATE;
+        (*dst).rvalue.variant_idx = OPTION_VARIANT_SOME;
+        (*dst).rvalue.operand_count = 1;
+        (*dst).rvalue.operands = ops;
+    }
+}
+
+fn gl_clone_body(a: mut_view<Arena>, src: *const MirBody) -> *mut MirBody {
+    let dst = gl_alloc_z(mut_view(*a), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
+    unsafe { *dst = *src; }
+    let lc = unsafe { (*src).local_count };
+    let bc = unsafe { (*src).bb_count };
+    if lc > 0 {
+        let new_locs = gl_alloc_z(mut_view(*a), mul_usize(lc, size_of<MirLocalDecl>()), align_of<MirLocalDecl>()) as *mut MirLocalDecl;
+        let mut i: usize = 0;
+        while i < lc {
+            unsafe { *mir_local_at(new_locs, i) = *mir_local_at((*src).locals, i); }
+            i = i + 1;
+        }
+        unsafe { (*dst).locals = new_locs; (*dst).local_cap = lc; }
+    }
+    if bc > 0 {
+        let new_bbs = gl_alloc_z(mut_view(*a), mul_usize(bc, size_of<MirBb>()), align_of<MirBb>()) as *mut MirBb;
+        let mut b: usize = 0;
+        while b < bc {
+            let sbb = unsafe { mir_bb_at((*src).bbs, b) };
+            let dbb = unsafe { mir_bb_at(new_bbs, b) };
+            unsafe { *dbb = *sbb; }
+            let sc = unsafe { (*sbb).stmt_count };
+            if sc > 0 && (unsafe { (*sbb).stmts as usize }) != 0 {
+                let new_st = gl_alloc_z(mut_view(*a), mul_usize(sc, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+                let mut si: usize = 0;
+                while si < sc {
+                    unsafe { *mir_stmt_at(new_st, si) = *mir_stmt_at((*sbb).stmts, si); }
+                    si = si + 1;
+                }
+                unsafe { (*dbb).stmts = new_st; (*dbb).stmt_cap = sc; }
+            }
+            b = b + 1;
+        }
+        unsafe { (*dst).bbs = new_bbs; (*dst).bb_cap = bc; }
+    }
+    dst
+}
+
+fn gl_place_uses_local(p: view<MirPlace>, l: u32) -> bool {
+    if p.local.v == l {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < p.proj_count && (p.projs as usize) != 0 {
+        let pr = unsafe { mir_proj_at(p.projs, i) };
+        if (unsafe { (*pr).kind }) == MIR_PROJ_INDEX && (unsafe { (*pr).index_local.v }) == l {
+            return true;
+        }
+        if (unsafe { (*pr).kind }) == MIR_PROJ_SUB_SLICE {
+            if (unsafe { (*pr).from_local.v }) == l || (unsafe { (*pr).to_local.v }) == l {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn gl_op_uses_local(op: view<MirOperand>, l: u32) -> bool {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        return gl_place_uses_local(view(op.place), l);
+    }
+    false
+}
+
+fn gl_bb_uses_local(bb: view<MirBb>, l: u32) -> bool {
+    let mut si: usize = 0;
+    while si < bb.stmt_count {
+        let st = unsafe { mir_stmt_at(bb.stmts, si) };
+        let sk = unsafe { (*st).kind };
+        if sk == MIR_STMT_ASSIGN {
+            if (unsafe { (*st).place.proj_count }) > 0 && gl_place_uses_local(unsafe { view((*st).place) }, l) {
+                return true;
+            }
+            let rk = unsafe { (*st).rvalue.kind };
+            if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_REPEAT || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_UNARY_OP {
+                if gl_op_uses_local(unsafe { view((*st).rvalue.use_op) }, l) {
+                    return true;
+                }
+            } else if rk == MIR_RVALUE_REF || rk == MIR_RVALUE_LEN || rk == MIR_RVALUE_DISCRIMINANT {
+                if gl_place_uses_local(unsafe { view((*st).rvalue.place) }, l) {
+                    return true;
+                }
+            } else if rk == MIR_RVALUE_BINARY_OP || rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+                if gl_op_uses_local(unsafe { view((*st).rvalue.lhs) }, l) || gl_op_uses_local(unsafe { view((*st).rvalue.rhs) }, l) {
+                    return true;
+                }
+            } else if rk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rk) {
+                let oc = unsafe { (*st).rvalue.operand_count };
+                let mut oi: usize = 0;
+                while oi < oc && (unsafe { (*st).rvalue.operands as usize }) != 0 {
+                    if gl_op_uses_local(unsafe { view(*mir_op_at((*st).rvalue.operands, oi)) }, l) {
+                        return true;
+                    }
+                    oi = oi + 1;
+                }
+            }
+        } else if sk == MIR_STMT_DROP {
+            if gl_place_uses_local(unsafe { view((*st).place) }, l) {
+                return true;
+            }
+        } else if sk == MIR_STMT_ATOMIC {
+            if gl_place_uses_local(unsafe { view((*st).place) }, l) ||
+               gl_place_uses_local(unsafe { view((*st).rvalue.place) }, l) ||
+               gl_op_uses_local(unsafe { view((*st).rvalue.lhs) }, l) ||
+               gl_op_uses_local(unsafe { view((*st).rvalue.rhs) }, l) ||
+               gl_op_uses_local(unsafe { view((*st).rvalue.use_op) }, l) {
+                return true;
+            }
+        }
+        si = si + 1;
+    }
+    if bb.has_terminator {
+        let tk = bb.terminator.kind;
+        if tk == MIR_TERM_SWITCH_INT {
+            if gl_op_uses_local(view(bb.terminator.discr), l) {
+                return true;
+            }
+        } else if tk == MIR_TERM_DROP {
+            if gl_place_uses_local(view(bb.terminator.drop_place), l) {
+                return true;
+            }
+        } else if tk == MIR_TERM_CALL {
+            if gl_op_uses_local(view(bb.terminator.func), l) {
+                return true;
+            }
+            let mut ai: usize = 0;
+            while ai < bb.terminator.arg_count && (bb.terminator.args as usize) != 0 {
+                if gl_op_uses_local(unsafe { view(*mir_op_at(bb.terminator.args, ai)) }, l) {
+                    return true;
+                }
+                ai = ai + 1;
+            }
+            if bb.terminator.has_destination && bb.terminator.destination.proj_count > 0 &&
+               gl_place_uses_local(view(bb.terminator.destination), l) {
+                return true;
+            }
+        } else if tk == MIR_TERM_ASSERT || tk == MIR_TERM_YIELD {
+            if gl_op_uses_local(view(bb.terminator.cond), l) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn gl_bb_assigns_whole(bb: view<MirBb>, l: u32) -> bool {
+    let mut si: usize = 0;
+    while si < bb.stmt_count {
+        let st = unsafe { mir_stmt_at(bb.stmts, si) };
+        if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+           (unsafe { (*st).place.local.v }) == l &&
+           (unsafe { (*st).place.proj_count }) == 0 {
+            return true;
+        }
+        si = si + 1;
+    }
+    if bb.has_terminator && bb.terminator.kind == MIR_TERM_CALL && bb.terminator.has_destination &&
+       bb.terminator.destination.local.v == l && bb.terminator.destination.proj_count == 0 {
+        return true;
+    }
+    false
+}
+
+fn gl_push_succs(term: view<MirTerminator>, stack: *mut u32, sp: mut_view<usize>, vis: *mut u8, bc: usize) {
+    let tk = term.kind;
+    if tk == MIR_TERM_GOTO {
+        let t = term.goto_target.v as usize;
+        if t < bc && (unsafe { *gl_u8_at(vis, t) }) == 0u8 {
+            unsafe { *gl_u8_at(vis, t) = 1u8; *u32_at(stack, *sp) = t as u32; }
+            *sp = *sp + 1;
+        }
+    } else if tk == MIR_TERM_SWITCH_INT {
+        let mut i: usize = 0;
+        while i < term.switch_count && (term.targets as usize) != 0 {
+            let t = (unsafe { (*mir_bb_id_at(term.targets, i)).v }) as usize;
+            if t < bc && (unsafe { *gl_u8_at(vis, t) }) == 0u8 {
+                unsafe { *gl_u8_at(vis, t) = 1u8; *u32_at(stack, *sp) = t as u32; }
+                *sp = *sp + 1;
+            }
+            i = i + 1;
+        }
+        let ow = term.otherwise.v as usize;
+        if ow < bc && (unsafe { *gl_u8_at(vis, ow) }) == 0u8 {
+            unsafe { *gl_u8_at(vis, ow) = 1u8; *u32_at(stack, *sp) = ow as u32; }
+            *sp = *sp + 1;
+        }
+    } else if tk == MIR_TERM_DROP {
+        let t = term.drop_target.v as usize;
+        if t < bc && (unsafe { *gl_u8_at(vis, t) }) == 0u8 {
+            unsafe { *gl_u8_at(vis, t) = 1u8; *u32_at(stack, *sp) = t as u32; }
+            *sp = *sp + 1;
+        }
+    } else if tk == MIR_TERM_CALL || tk == MIR_TERM_YIELD {
+        let t = term.call_target.v as usize;
+        if t < bc && (unsafe { *gl_u8_at(vis, t) }) == 0u8 {
+            unsafe { *gl_u8_at(vis, t) = 1u8; *u32_at(stack, *sp) = t as u32; }
+            *sp = *sp + 1;
+        }
+    } else if tk == MIR_TERM_ASSERT {
+        let t = term.assert_target.v as usize;
+        if t < bc && (unsafe { *gl_u8_at(vis, t) }) == 0u8 {
+            unsafe { *gl_u8_at(vis, t) = 1u8; *u32_at(stack, *sp) = t as u32; }
+            *sp = *sp + 1;
+        }
+    }
+}
+
+fn gl_local_used_from(arena: mut_view<Arena>, body: view<MirBody>, start_bb: usize, l: u32) -> bool {
+    let bc = body.bb_count;
+    if start_bb >= bc {
+        return false;
+    }
+    let vis = gl_alloc_z(mut_view(*arena), bc, 1);
+    let stack = gl_alloc_z(mut_view(*arena), mul_usize(bc, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let mut sp: usize = 0;
+    unsafe { *gl_u8_at(vis, start_bb) = 1u8; *u32_at(stack, 0) = start_bb as u32; }
+    sp = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let bi = (unsafe { *u32_at(stack, sp) }) as usize;
+        let bb = unsafe { mir_bb_at(body.bbs, bi) };
+        if gl_bb_uses_local(unsafe { view(*bb) }, l) {
+            return true;
+        }
+        if !gl_bb_assigns_whole(unsafe { view(*bb) }, l) && (unsafe { (*bb).has_terminator }) {
+            gl_push_succs(unsafe { view((*bb).terminator) }, stack, mut_view(sp), vis, bc);
+        }
+    }
+    false
+}
+
+fn gl_local_maybe_init_at(arena: mut_view<Arena>, body: view<MirBody>, target_bb: usize, l: u32, is_param: bool) -> bool {
+    if is_param {
+        return true;
+    }
+    let bc = body.bb_count;
+    if target_bb >= bc {
+        return false;
+    }
+    // Any path from bb0 to target_bb (following MIR_TERM_YIELD) that assigns `l` counts as maybe-init.
+    let vis = gl_alloc_z(mut_view(*arena), bc, 1);
+    let stack = gl_alloc_z(mut_view(*arena), mul_usize(bc, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let mut sp: usize = 0;
+    unsafe { *gl_u8_at(vis, 0) = 1u8; *u32_at(stack, 0) = 0u32; }
+    sp = 1;
+    let mut found_assign = false;
+    let mut assign_vis = gl_alloc_z(mut_view(*arena), bc, 1);
+    let assign_stack = gl_alloc_z(mut_view(*arena), mul_usize(bc, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let mut asp: usize = 0;
+    while sp > 0 {
+        sp = sp - 1;
+        let bi = (unsafe { *u32_at(stack, sp) }) as usize;
+        let bb = unsafe { mir_bb_at(body.bbs, bi) };
+        if gl_bb_assigns_whole(unsafe { view(*bb) }, l) {
+            found_assign = true;
+            if (unsafe { *gl_u8_at(assign_vis, bi) }) == 0u8 {
+                unsafe { *gl_u8_at(assign_vis, bi) = 1u8; *u32_at(assign_stack, asp) = bi as u32; }
+                asp = asp + 1;
+            }
+        }
+        if bi != target_bb && (unsafe { (*bb).has_terminator }) {
+            gl_push_succs(unsafe { view((*bb).terminator) }, stack, mut_view(sp), vis, bc);
+        }
+    }
+    if !found_assign {
+        return false;
+    }
+    while asp > 0 {
+        asp = asp - 1;
+        let bi = (unsafe { *u32_at(assign_stack, asp) }) as usize;
+        if bi == target_bb {
+            return true;
+        }
+        let bb = unsafe { mir_bb_at(body.bbs, bi) };
+        if unsafe { (*bb).has_terminator } {
+            gl_push_succs(unsafe { view((*bb).terminator) }, assign_stack, mut_view(asp), assign_vis, bc);
+        }
+    }
+    false
+}
+
+fn gl_local_must_init_at(arena: mut_view<Arena>, body: view<MirBody>, target_bb: usize, l: u32, is_param: bool) -> bool {
+    if is_param {
+        return true;
+    }
+    let bc = body.bb_count;
+    if target_bb >= bc {
+        return false;
+    }
+    let assign_self = gl_bb_assigns_whole(unsafe { view(*mir_bb_at(body.bbs, target_bb)) }, l);
+    if assign_self {
+        return true;
+    }
+    // Conservative check: all normal predecessors reach an assignment without bypassing.
+    let _ = arena;
+    false
+}
+
+// Lowers one `gen fn` MIR body containing `MIR_TERM_YIELD` terminators into:
+//   - a stack-allocatable state-machine layout on `TY_COROUTINE` (state_tag + params + minimal live locals),
+//   - a lazy constructor body (overwriting `body` in place),
+//   - a synthesized `__ax_next_<fn>(self: mut_view<Self>) -> Option<T>` MIR body with `SwitchInt` dispatch,
+//   - per-state `Drop` metadata (`variant_count`, `variant_field_counts`, `variant_fields`) consumed by
+//     `drop_expand_coroutine`, and
+//   - synthesized `HirItem` + `impl Iterator for Self`.
+pub fn mir_lower_gen_body(
+    arena: mut_view<Arena>,
+    func: *mut HirItem,
+    body: *mut MirBody,
+    thir: *mut Thir,
+    hir: *const HirFile,
+    str_in: *mut StrInterner,
+    out_next_item: *mut *mut HirItem,
+    out_next_body: *mut *mut MirBody
+) -> bool {
+    if (func as usize) == 0 || (body as usize) == 0 || (thir as usize) == 0 || !(unsafe { (*func).is_gen }) {
+        return false;
+    }
+
+    let fn_ty_ptr = unsafe { thir_get_item_type(view(*thir), func as *const HirItem) };
+    if (fn_ty_ptr as usize) == 0 {
+        return false;
+    }
+    let fn_ty = unsafe { *fn_ty_ptr };
+    let ft = unsafe { type_get(view((*thir).interner), fn_ty) };
+    if (ft as usize) == 0 || (unsafe { (*ft).kind }) != TY_FN {
+        return false;
+    }
+    let coro_id_v = unsafe { (*ft).ret_type.v };
+    let coro_t = unsafe { type_get(view((*thir).interner), TypeId { v: coro_id_v }) };
+    if (coro_t as usize) == 0 || (unsafe { (*coro_t).kind }) != TY_COROUTINE {
+        return false;
+    }
+    let item_ty_v = unsafe { (*coro_t).ret_type.v };
+    let coro_mut = coro_t as *mut AxType;
+
+    let orig_bc = unsafe { (*body).bb_count };
+    let orig_lc = unsafe { (*body).local_count };
+    let param_m = unsafe { (*body).arg_count };
+
+    // 1. Scan `MIR_TERM_YIELD` suspension points.
+    let mut yp_count: usize = 0;
+    let mut b: usize = 0;
+    while b < orig_bc {
+        let bb = unsafe { mir_bb_at((*body).bbs, b) };
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_YIELD {
+            yp_count = yp_count + 1;
+        }
+        b = b + 1;
+    }
+
+    let yp_bytes = mul_usize(if yp_count == 0 { 1 } else { yp_count }, size_of<YieldPointInfo>());
+    let yp_info = gl_alloc_z(mut_view(*arena), yp_bytes, align_of<YieldPointInfo>()) as *mut YieldPointInfo;
+    let mut cur_yp: usize = 0;
+    b = 0;
+    while b < orig_bc {
+        let bb = unsafe { mir_bb_at((*body).bbs, b) };
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_YIELD {
+            let ypi = unsafe { ((yp_info as usize) + cur_yp * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
+            let mut yid = unsafe { (*bb).terminator.drop_flag };
+            if yid == 0u32 {
+                yid = (cur_yp + 1) as u32;
+            }
+            unsafe {
+                (*ypi).bb_idx = b;
+                (*ypi).yield_id = yid;
+                (*ypi).val_op = (*bb).terminator.cond;
+                (*ypi).resume_bb = (*bb).terminator.call_target.v as usize;
+                (*ypi).cleanup_bb = (*bb).terminator.call_unwind.v as usize;
+                (*ypi).span = (*bb).terminator.span;
+                (*ypi).live_locals = 0 as *mut u32;
+                (*ypi).live_count = 0;
+            }
+            cur_yp = cur_yp + 1;
+        }
+        b = b + 1;
+    }
+
+    // 2. Compute exact minimal `LiveAcrossYield(k)` locals per yield point.
+    let unique_live_buf = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let mut unique_live_count: usize = 0;
+    let maybe_uninit = gl_alloc_z(mut_view(*arena), orig_lc + 1, 1);
+
+    let mut k: usize = 0;
+    while k < yp_count {
+        let ypi = unsafe { ((yp_info as usize) + k * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
+        let yp_bb = unsafe { (*ypi).bb_idx };
+        let resume_bb = unsafe { (*ypi).resume_bb };
+
+        let yp_live = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
+        let mut yp_live_cnt: usize = 0;
+
+        let mut l: u32 = 1u32;
+        while (l as usize) < orig_lc {
+            let l_decl = unsafe { mir_local_at((*body).locals, l as usize) };
+            if !gl_local_is_global(unsafe { view(*l_decl) }) {
+                let l_ty = TypeId { v: unsafe { (*l_decl).ty.v } };
+                let needs_drop = unsafe { mir_type_needs_drop(l_ty, view(*thir), view(*hir), view(*str_in)) };
+                let is_assigned = gl_local_maybe_init_at(mut_view(*arena), unsafe { view(*body) }, yp_bb, l, (l as usize) <= param_m);
+                let is_live = is_assigned && gl_local_used_from(mut_view(*arena), unsafe { view(*body) }, resume_bb, l);
+                if is_live {
+                    unsafe { *u32_at(yp_live, yp_live_cnt) = l; }
+                    yp_live_cnt = yp_live_cnt + 1;
+                    if needs_drop && !gl_local_must_init_at(mut_view(*arena), unsafe { view(*body) }, yp_bb, l, (l as usize) <= param_m) {
+                        unsafe { *gl_u8_at(maybe_uninit, l as usize) = 1u8; }
+                    }
+                    // Parameters always occupy fields 1..param_m.
+                    if (l as usize) > param_m {
+                        let mut found = false;
+                        let mut ui: usize = 0;
+                        while ui < unique_live_count {
+                            if (unsafe { *u32_at(unique_live_buf, ui) }) == l {
+                                found = true;
+                                break;
+                            }
+                            ui = ui + 1;
+                        }
+                        if !found {
+                            unsafe { *u32_at(unique_live_buf, unique_live_count) = l; }
+                            unique_live_count = unique_live_count + 1;
+                        }
+                    }
+                }
+            }
+            l = l + 1u32;
+        }
+        unsafe {
+            (*ypi).live_locals = yp_live;
+            (*ypi).live_count = yp_live_cnt;
+        }
+        k = k + 1;
+    }
+
+    // 3. Build state-machine struct fields on `TY_COROUTINE`:
+    //    field 0: state_tag: u32
+    //    fields 1..param_m: captured parameters
+    //    fields (1 + param_m)..(param_m + unique_live_count): minimal live locals across yield
+    //    optional bool drop-flag fields for conditionally-initialized live locals needing drop.
+    let t_u32_v = unsafe { (*thir).interner.t_u32.v };
+    let t_bool_v = unsafe { (*thir).interner.t_bool.v };
+    let local_to_field = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let flag_field_of = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
+
+    let mut flag_count: usize = 0;
+    let mut fi: u32 = 1u32;
+    while (fi as usize) < orig_lc {
+        if (unsafe { *gl_u8_at(maybe_uninit, fi as usize) }) != 0u8 {
+            flag_count = flag_count + 1;
+        }
+        fi = fi + 1u32;
+    }
+
+    let total_fields = 1 + param_m + unique_live_count + flag_count;
+    let fields = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(total_fields, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId;
+    unsafe { (*typeid_at(fields, 0)).v = t_u32_v; }
+
+    let mut p: usize = 0;
+    while p < param_m {
+        let p_decl = unsafe { mir_local_at((*body).locals, 1 + p) };
+        unsafe {
+            (*typeid_at(fields, 1 + p)).v = (*p_decl).ty.v;
+            *u32_at(local_to_field, 1 + p) = (1 + p) as u32;
+        }
+        p = p + 1;
+    }
+
+    let mut ui: usize = 0;
+    while ui < unique_live_count {
+        let l_orig = unsafe { *u32_at(unique_live_buf, ui) };
+        let l_decl = unsafe { mir_local_at((*body).locals, l_orig as usize) };
+        let f_idx = 1 + param_m + ui;
+        unsafe {
+            (*typeid_at(fields, f_idx)).v = (*l_decl).ty.v;
+            *u32_at(local_to_field, l_orig as usize) = f_idx as u32;
+        }
+        ui = ui + 1;
+    }
+
+    let mut next_flag_field = 1 + param_m + unique_live_count;
+    let mut fl: u32 = 1u32;
+    while (fl as usize) < orig_lc {
+        if (unsafe { *gl_u8_at(maybe_uninit, fl as usize) }) != 0u8 {
+            unsafe {
+                (*typeid_at(fields, next_flag_field)).v = t_bool_v;
+                *u32_at(flag_field_of, fl as usize) = next_flag_field as u32;
+            }
+            next_flag_field = next_flag_field + 1;
+        }
+        fl = fl + 1u32;
+    }
+
+    // 4. Populate per-state `Drop` metadata matching `drop_expand_coroutine` contract:
+    //    state 0 (INITIAL): parameter fields 1..=param_m
+    //    state k (1..=K): [0u32 (no subfuture), live_field_1..live_field_r, (flag_i, 0u32) * r]
+    let state_count = 1 + yp_count;
+    let state_counts = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(state_count, size_of<usize>()), align_of<usize>()) as *mut usize;
+    let state_fields = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(state_count, size_of<*mut u32>()), align_of<*mut u32>()) as *mut *mut u32;
+
+    // State 0: only captured parameters
+    let s0_arr = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(if param_m == 0 { 1 } else { param_m }, size_of<u32>()), align_of<u32>()) as *mut u32;
+    p = 0;
+    while p < param_m {
+        unsafe { *u32_at(s0_arr, p) = (1 + p) as u32; }
+        p = p + 1;
+    }
+    unsafe {
+        *usize_at(state_counts, 0) = param_m;
+        *(state_fields + 0) = s0_arr;
+    }
+
+    k = 0;
+    while k < yp_count {
+        let ypi = unsafe { ((yp_info as usize) + k * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
+        let lcnt = unsafe { (*ypi).live_count };
+        let total_k = 1 + lcnt;
+        let arr_len = total_k + mul_usize(lcnt, 2);
+        let f_arr = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(arr_len, size_of<u32>()), align_of<u32>()) as *mut u32;
+        unsafe { *u32_at(f_arr, 0) = 0u32; } // no subfuture slot; field 0 is state_tag: u32 (non-drop)
+        let mut li: usize = 0;
+        while li < lcnt {
+            let l_orig = unsafe { *u32_at((*ypi).live_locals, li) };
+            let f_idx = unsafe { *u32_at(local_to_field, l_orig as usize) };
+            let fl_idx = unsafe { *u32_at(flag_field_of, l_orig as usize) };
+            unsafe {
+                *u32_at(f_arr, 1 + li) = f_idx;
+                *u32_at(f_arr, total_k + 2 * li) = fl_idx;
+                *u32_at(f_arr, total_k + 2 * li + 1) = 0u32; // whole-local drop flag
+            }
+            li = li + 1;
+        }
+        unsafe {
+            *usize_at(state_counts, 1 + k) = total_k;
+            *(state_fields + 1 + k) = f_arr;
+        }
+        k = k + 1;
+    }
+
+    unsafe {
+        (*coro_mut).fields = fields;
+        (*coro_mut).field_count = total_fields;
+        (*coro_mut).variant_count = state_count;
+        (*coro_mut).variant_field_counts = state_counts;
+        (*coro_mut).variant_fields = state_fields as *mut *mut TypeId;
+    }
+
+    // 5. Clone original body before rewriting `body` into the lazy constructor.
+    let orig_clone = gl_clone_body(mut_view(*arena), body as *const MirBody);
+
+    // 6. Rewrite original `body` into lazy constructor:
+    //    bb0:
+    //      _0.0 = 0u32;
+    //      _0.1 = move _1; ... _0.m = move _m;
+    //      return;
+    unsafe { (*mir_local_at((*body).locals, 0)).ty.v = coro_id_v; }
+    let constr_bb = unsafe { mir_bb_at((*body).bbs, 0) };
+    let constr_stmts = gl_alloc_z(mut_view(*arena), mul_usize(1 + param_m, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+    let s0 = unsafe { mir_stmt_at(constr_stmts, 0) };
+    let pr0 = gl_alloc_z(mut_view(*arena), size_of<MirProjection>(), align_of<MirProjection>()) as *mut MirProjection;
+    unsafe {
+        mir_stmt_zero(mut_view(*s0), MIR_STMT_ASSIGN);
+        (*pr0).kind = MIR_PROJ_FIELD;
+        (*pr0).field_idx = 0u32;
+        gl_init_place(mut_view((*s0).place), 0u32, pr0, 1);
+        (*s0).rvalue.kind = MIR_RVALUE_USE;
+        mir_operand_zero(mut_view((*s0).rvalue.use_op), MIR_OP_CONST);
+        (*s0).rvalue.use_op.constant.kind = MIR_CONST_INT;
+        (*s0).rvalue.use_op.constant.ty.v = t_u32_v;
+        (*s0).rvalue.use_op.constant.val = GEN_STATE_INITIAL as u64;
+    }
+    p = 0;
+    while p < param_m {
+        let sp_st = unsafe { mir_stmt_at(constr_stmts, 1 + p) };
+        let prp = gl_alloc_z(mut_view(*arena), size_of<MirProjection>(), align_of<MirProjection>()) as *mut MirProjection;
+        unsafe {
+            mir_stmt_zero(mut_view(*sp_st), MIR_STMT_ASSIGN);
+            (*prp).kind = MIR_PROJ_FIELD;
+            (*prp).field_idx = (1 + p) as u32;
+            gl_init_place(mut_view((*sp_st).place), 0u32, prp, 1);
+            (*sp_st).rvalue.kind = MIR_RVALUE_USE;
+            mir_operand_zero(mut_view((*sp_st).rvalue.use_op), MIR_OP_MOVE);
+            gl_init_place(mut_view((*sp_st).rvalue.use_op.place), (1 + p) as u32, 0 as *mut MirProjection, 0);
+        }
+        p = p + 1;
+    }
+    unsafe {
+        (*constr_bb).stmts = constr_stmts;
+        (*constr_bb).stmt_count = 1 + param_m;
+        (*constr_bb).stmt_cap = 1 + param_m;
+        mir_term_zero(mut_view((*constr_bb).terminator), MIR_TERM_RETURN);
+        (*constr_bb).has_terminator = true;
+        (*body).bb_count = 1;
+        (*body).async_lowered = true;
+    }
+
+    // 7. Synthesize `__ax_next_<fn>(self: mut_view<GenState>) -> Option<T>`.
+    let opt_enum = find_prelude_option_enum(hir, str_in as *const StrInterner);
+    let opt_ret_ty = intern_option_type(unsafe { mut_view((*thir).interner) }, opt_enum, TypeId { v: item_ty_v });
+    let opt_ret_ty_v = opt_ret_ty.v;
+    let iter_trait = find_iterator_trait(hir, str_in as *const StrInterner);
+
+    let next_body = gl_alloc_z(mut_view(*arena), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
+    let fn_sv = unsafe { interner_get(view(*str_in), (*func).name) };
+    // "__ax_next_" = 10 bytes
+    let n_len = 10 + fn_sv.len;
+    let n_buf = gl_alloc_z(mut_view(*arena), n_len, 1);
+    unsafe {
+        *gl_u8_at(n_buf, 0) = 95u8;  // _
+        *gl_u8_at(n_buf, 1) = 95u8;  // _
+        *gl_u8_at(n_buf, 2) = 97u8;  // a
+        *gl_u8_at(n_buf, 3) = 120u8; // x
+        *gl_u8_at(n_buf, 4) = 95u8;  // _
+        *gl_u8_at(n_buf, 5) = 110u8; // n
+        *gl_u8_at(n_buf, 6) = 101u8; // e
+        *gl_u8_at(n_buf, 7) = 120u8; // x
+        *gl_u8_at(n_buf, 8) = 116u8; // t
+        *gl_u8_at(n_buf, 9) = 95u8;  // _
+    }
+    let mut ni: usize = 0;
+    while ni < fn_sv.len {
+        unsafe { *gl_u8_at(n_buf, 10 + ni) = *(fn_sv.ptr + ni); }
+        ni = ni + 1;
+    }
+    let next_fn_name = interner_intern_bytes(unsafe { mut_view(*str_in) }, n_buf as *const u8, n_len);
+    let next_method_name = interner_intern_bytes(unsafe { mut_view(*str_in) }, unsafe { (n_buf + 5) as *const u8 }, 4);
+    let next_sym_v = 0x70000000u32 + (unsafe { (*func).symbol.v });
+
+    let mut_self_ty = intern_mut_view_type(unsafe { mut_view((*thir).interner) }, TypeId { v: coro_id_v });
+    // Local layout in `next_body`:
+    //   _0: Option<T>
+    //   _1: mut_view<GenState>
+    //   _2: u32 (state_tag scratch)
+    //   _3..: cloned locals 1..(orig_lc - 1)
+    let cloned_non_ret = if orig_lc > 1 { orig_lc - 1 } else { 0 };
+    let next_local_count = 3 + cloned_non_ret;
+    let next_locals = gl_alloc_z(mut_view(*arena), mul_usize(next_local_count, size_of<MirLocalDecl>()), align_of<MirLocalDecl>()) as *mut MirLocalDecl;
+    let local_map = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
+    unsafe {
+        let l0 = mir_local_at(next_locals, 0);
+        (*l0).ty.v = opt_ret_ty_v;
+        (*l0).kind = MIR_LOCAL_RETURN;
+        (*l0).mut_flag = true;
+
+        let l1 = mir_local_at(next_locals, 1);
+        (*l1).ty.v = mut_self_ty.v;
+        (*l1).kind = MIR_LOCAL_ARG;
+        (*l1).mut_flag = false;
+
+        let l2 = mir_local_at(next_locals, 2);
+        (*l2).ty.v = t_u32_v;
+        (*l2).kind = MIR_LOCAL_TEMP;
+        (*l2).mut_flag = true;
+
+        *u32_at(local_map, 0) = 0u32;
+    }
+    let mut li_m: usize = 1;
+    while li_m < orig_lc {
+        let dst_idx = 2 + li_m;
+        let src_l = unsafe { mir_local_at((*orig_clone).locals, li_m) };
+        let dst_l = unsafe { mir_local_at(next_locals, dst_idx) };
+        unsafe {
+            *dst_l = *src_l;
+            if (*dst_l).kind == MIR_LOCAL_ARG {
+                (*dst_l).kind = MIR_LOCAL_TEMP;
+            }
+            *u32_at(local_map, li_m) = dst_idx as u32;
+        }
+        li_m = li_m + 1;
+    }
+
+    unsafe {
+        (*next_body).sym.v = next_sym_v;
+        (*next_body).fn_sym.v = next_sym_v;
+        (*next_body).fn_name.v = next_fn_name.v;
+        (*next_body).span = (*func).span;
+        (*next_body).arg_count = 1;
+        (*next_body).locals = next_locals;
+        (*next_body).local_count = next_local_count;
+        (*next_body).local_cap = next_local_count;
+    }
+
+    // Basic block layout in `next_body`:
+    //   bb0: dispatch (`_2 = (*_1).0; switchInt(_2) -> [0: bb_start, 1..K: bb_resume_k, otherwise: bb_complete]`)
+    //   bb1: bb_start (load params 1..m, goto bb_orig_base)
+    //   bb2: bb_complete (`_0 = Option.None; return;`)
+    //   bb3 .. bb(3+yp_count-1): bb_resume_k (restore live locals for yield k, goto orig resume_bb)
+    //   bb(orig_base) .. bb(orig_base+orig_bc-1): cloned original blocks with remapped IDs
+    let bb_start_v: u32 = 1u32;
+    let bb_complete_v: u32 = 2u32;
+    let bb_resume_base: usize = 3;
+    let bb_orig_base: usize = 3 + yp_count;
+    let total_next_bbs = bb_orig_base + orig_bc;
+    let next_bbs = gl_alloc_z(mut_view(*arena), mul_usize(total_next_bbs, size_of<MirBb>()), align_of<MirBb>()) as *mut MirBb;
+
+    let mut init_bi: usize = 0;
+    while init_bi < total_next_bbs {
+        unsafe { (*mir_bb_at(next_bbs, init_bi)).id.v = init_bi as u32; }
+        init_bi = init_bi + 1;
+    }
+
+    // bb0: SwitchInt dispatch
+    let d_bb0 = unsafe { mir_bb_at(next_bbs, 0) };
+    let d_st0 = gl_alloc_z(mut_view(*arena), size_of<MirStmt>(), align_of<MirStmt>()) as *mut MirStmt;
+    gl_emit_deref_field_load_to_local(mut_view(*arena), d_st0, 2u32, 0u32);
+    let sw_count = 1 + yp_count;
+    let sw_vals = gl_alloc_z(mut_view(*arena), mul_usize(sw_count, size_of<u64>()), align_of<u64>()) as *mut u64;
+    let sw_tgts = gl_alloc_z(mut_view(*arena), mul_usize(sw_count, size_of<MirBbId>()), align_of<MirBbId>()) as *mut MirBbId;
+    unsafe {
+        *mir_u64_at(sw_vals, 0) = GEN_STATE_INITIAL as u64;
+        (*mir_bb_id_at(sw_tgts, 0)).v = bb_start_v;
+    }
+    k = 0;
+    while k < yp_count {
+        unsafe {
+            *mir_u64_at(sw_vals, 1 + k) = (1 + k) as u64;
+            (*mir_bb_id_at(sw_tgts, 1 + k)).v = (bb_resume_base + k) as u32;
+        }
+        k = k + 1;
+    }
+    unsafe {
+        (*d_bb0).stmts = d_st0;
+        (*d_bb0).stmt_count = 1;
+        (*d_bb0).stmt_cap = 1;
+        mir_term_zero(mut_view((*d_bb0).terminator), MIR_TERM_SWITCH_INT);
+        mir_operand_zero(mut_view((*d_bb0).terminator.discr), MIR_OP_MOVE);
+        gl_init_place(mut_view((*d_bb0).terminator.discr.place), 2u32, 0 as *mut MirProjection, 0);
+        (*d_bb0).terminator.switch_ty.v = t_u32_v;
+        (*d_bb0).terminator.values = sw_vals;
+        (*d_bb0).terminator.targets = sw_tgts;
+        (*d_bb0).terminator.switch_count = sw_count;
+        (*d_bb0).terminator.otherwise.v = bb_complete_v;
+        (*d_bb0).has_terminator = true;
+    }
+
+    // bb1: bb_start — load captured parameters from `(*_1).1..m`
+    let b_start = unsafe { mir_bb_at(next_bbs, bb_start_v as usize) };
+    if param_m > 0 {
+        let start_st = gl_alloc_z(mut_view(*arena), mul_usize(param_m, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+        p = 0;
+        while p < param_m {
+            let dst_l = unsafe { *u32_at(local_map, 1 + p) };
+            gl_emit_deref_field_load_to_local(mut_view(*arena), unsafe { mir_stmt_at(start_st, p) }, dst_l, (1 + p) as u32);
+            p = p + 1;
+        }
+        unsafe {
+            (*b_start).stmts = start_st;
+            (*b_start).stmt_count = param_m;
+            (*b_start).stmt_cap = param_m;
+        }
+    }
+    unsafe {
+        mir_term_zero(mut_view((*b_start).terminator), MIR_TERM_GOTO);
+        (*b_start).terminator.goto_target.v = bb_orig_base as u32;
+        (*b_start).has_terminator = true;
+    }
+
+    // bb2: bb_complete — return Option.None
+    let b_comp = unsafe { mir_bb_at(next_bbs, bb_complete_v as usize) };
+    let comp_st = gl_alloc_z(mut_view(*arena), size_of<MirStmt>(), align_of<MirStmt>()) as *mut MirStmt;
+    gl_emit_option_none(comp_st);
+    unsafe {
+        (*b_comp).stmts = comp_st;
+        (*b_comp).stmt_count = 1;
+        (*b_comp).stmt_cap = 1;
+        mir_term_zero(mut_view((*b_comp).terminator), MIR_TERM_RETURN);
+        (*b_comp).has_terminator = true;
+    }
+
+    // bb_resume_k: restore live locals for yield point k
+    k = 0;
+    while k < yp_count {
+        let ypi = unsafe { ((yp_info as usize) + k * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
+        let lcnt = unsafe { (*ypi).live_count };
+        let rbb = unsafe { mir_bb_at(next_bbs, bb_resume_base + k) };
+        if lcnt > 0 {
+            let r_st = gl_alloc_z(mut_view(*arena), mul_usize(lcnt, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+            let mut li: usize = 0;
+            while li < lcnt {
+                let l_orig = unsafe { *u32_at((*ypi).live_locals, li) };
+                let f_idx = unsafe { *u32_at(local_to_field, l_orig as usize) };
+                let dst_l = unsafe { *u32_at(local_map, l_orig as usize) };
+                gl_emit_deref_field_load_to_local(mut_view(*arena), unsafe { mir_stmt_at(r_st, li) }, dst_l, f_idx);
+                li = li + 1;
+            }
+            unsafe {
+                (*rbb).stmts = r_st;
+                (*rbb).stmt_count = lcnt;
+                (*rbb).stmt_cap = lcnt;
+            }
+        }
+        unsafe {
+            mir_term_zero(mut_view((*rbb).terminator), MIR_TERM_GOTO);
+            (*rbb).terminator.goto_target.v = (bb_orig_base + (*ypi).resume_bb) as u32;
+            (*rbb).has_terminator = true;
+        }
+        k = k + 1;
+    }
+
+    // Clone & rewrite original basic blocks into `next_bbs[bb_orig_base..]`
+    b = 0;
+    while b < orig_bc {
+        let sbb = unsafe { mir_bb_at((*orig_clone).bbs, b) };
+        let dbb = unsafe { mir_bb_at(next_bbs, bb_orig_base + b) };
+        let sc = unsafe { (*sbb).stmt_count };
+        let st_arr = if sc > 0 {
+            gl_alloc_z(mut_view(*arena), mul_usize(sc, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt
+        } else {
+            0 as *mut MirStmt
+        };
+        let mut si: usize = 0;
+        while si < sc {
+            let dst_s = unsafe { mir_stmt_at(st_arr, si) };
+            unsafe { *dst_s = *mir_stmt_at((*sbb).stmts, si); }
+            gl_remap_stmt(mut_view(*arena), unsafe { mut_view(*dst_s) }, local_map, orig_lc);
+            si = si + 1;
+        }
+        unsafe {
+            (*dbb).id.v = (bb_orig_base + b) as u32;
+            (*dbb).stmts = st_arr;
+            (*dbb).stmt_count = sc;
+            (*dbb).stmt_cap = sc;
+            (*dbb).is_cleanup = (*sbb).is_cleanup;
+            (*dbb).cleanup_kind = (*sbb).cleanup_kind;
+            (*dbb).has_terminator = (*sbb).has_terminator;
+            (*dbb).terminator = (*sbb).terminator;
+        }
+
+        if unsafe { (*sbb).has_terminator } {
+            let tk = unsafe { (*sbb).terminator.kind };
+            if tk == MIR_TERM_YIELD {
+                let mut yp_idx: usize = 0;
+                let mut found_yp = false;
+                let mut yi: usize = 0;
+                while yi < yp_count {
+                    let ypi = unsafe { ((yp_info as usize) + yi * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
+                    if (unsafe { (*ypi).bb_idx }) == b {
+                        yp_idx = yi;
+                        found_yp = true;
+                        break;
+                    }
+                    yi = yi + 1;
+                }
+                if found_yp {
+                    let ypi = unsafe { ((yp_info as usize) + yp_idx * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
+                    let lcnt = unsafe { (*ypi).live_count };
+                    // Count drop flags that must be set to true on save for this yield point.
+                    let mut fl_saves: usize = 0;
+                    let mut fl_ci: usize = 0;
+                    while fl_ci < lcnt {
+                        let l_orig_c = unsafe { *u32_at((*ypi).live_locals, fl_ci) };
+                        if (unsafe { *u32_at(flag_field_of, l_orig_c as usize) }) != 0u32 {
+                            fl_saves = fl_saves + 1;
+                        }
+                        fl_ci = fl_ci + 1;
+                    }
+                    // Extra statements: live locals save + flag stores + state_tag store + `_0 = Option.Some(val)`
+                    let extra = lcnt + fl_saves + 2;
+                    let total_st = sc + extra;
+                    let new_st = gl_alloc_z(mut_view(*arena), mul_usize(total_st, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+                    let mut csi: usize = 0;
+                    while csi < sc {
+                        unsafe { *mir_stmt_at(new_st, csi) = *mir_stmt_at(st_arr, csi); }
+                        csi = csi + 1;
+                    }
+                    let mut li: usize = 0;
+                    let mut w_off: usize = sc;
+                    while li < lcnt {
+                        let l_orig = unsafe { *u32_at((*ypi).live_locals, li) };
+                        let f_idx = unsafe { *u32_at(local_to_field, l_orig as usize) };
+                        let fl_idx = unsafe { *u32_at(flag_field_of, l_orig as usize) };
+                        let src_l = unsafe { *u32_at(local_map, l_orig as usize) };
+                        gl_emit_deref_field_assign_from_local(mut_view(*arena), unsafe { mir_stmt_at(new_st, w_off) }, f_idx, src_l);
+                        w_off = w_off + 1;
+                        if fl_idx != 0u32 {
+                            gl_emit_flag_store(mut_view(*arena), unsafe { mir_stmt_at(new_st, w_off) }, t_bool_v, fl_idx, true);
+                            w_off = w_off + 1;
+                        }
+                        li = li + 1;
+                    }
+                    gl_emit_state_tag_store(mut_view(*arena), unsafe { mir_stmt_at(new_st, w_off) }, t_u32_v, (1 + yp_idx) as u32);
+                    let mut val_op = unsafe { (*ypi).val_op };
+                    gl_remap_operand(mut_view(*arena), mut_view(val_op), local_map, orig_lc);
+                    gl_emit_option_some(mut_view(*arena), unsafe { mir_stmt_at(new_st, w_off + 1) }, view(val_op));
+                    unsafe {
+                        (*dbb).stmts = new_st;
+                        (*dbb).stmt_count = total_st;
+                        (*dbb).stmt_cap = total_st;
+                        mir_term_zero(mut_view((*dbb).terminator), MIR_TERM_RETURN);
+                        (*dbb).has_terminator = true;
+                    }
+                }
+            } else if tk == MIR_TERM_RETURN {
+                // Terminal completion: set `state_tag = GEN_STATE_COMPLETE` and return `Option.None`.
+                let total_st = sc + 2;
+                let new_st = gl_alloc_z(mut_view(*arena), mul_usize(total_st, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+                let mut csi: usize = 0;
+                while csi < sc {
+                    unsafe { *mir_stmt_at(new_st, csi) = *mir_stmt_at(st_arr, csi); }
+                    csi = csi + 1;
+                }
+                gl_emit_state_tag_store(mut_view(*arena), unsafe { mir_stmt_at(new_st, sc) }, t_u32_v, GEN_STATE_COMPLETE);
+                gl_emit_option_none(unsafe { mir_stmt_at(new_st, sc + 1) });
+                unsafe {
+                    (*dbb).stmts = new_st;
+                    (*dbb).stmt_count = total_st;
+                    (*dbb).stmt_cap = total_st;
+                    mir_term_zero(mut_view((*dbb).terminator), MIR_TERM_RETURN);
+                    (*dbb).has_terminator = true;
+                }
+            } else if tk == MIR_TERM_GOTO {
+                unsafe { (*dbb).terminator.goto_target.v = (bb_orig_base as u32) + (*sbb).terminator.goto_target.v; }
+            } else if tk == MIR_TERM_SWITCH_INT {
+                unsafe { gl_remap_operand(mut_view(*arena), mut_view((*dbb).terminator.discr), local_map, orig_lc); }
+                let swc = unsafe { (*sbb).terminator.switch_count };
+                if swc > 0 && (unsafe { (*sbb).terminator.targets as usize }) != 0 {
+                    let n_tgts = gl_alloc_z(mut_view(*arena), mul_usize(swc, size_of<MirBbId>()), align_of<MirBbId>()) as *mut MirBbId;
+                    let mut ti: usize = 0;
+                    while ti < swc {
+                        unsafe {
+                            (*mir_bb_id_at(n_tgts, ti)).v = (bb_orig_base as u32) + (*mir_bb_id_at((*sbb).terminator.targets, ti)).v;
+                        }
+                        ti = ti + 1;
+                    }
+                    unsafe { (*dbb).terminator.targets = n_tgts; }
+                }
+                unsafe { (*dbb).terminator.otherwise.v = (bb_orig_base as u32) + (*sbb).terminator.otherwise.v; }
+            } else if tk == MIR_TERM_CALL {
+                unsafe {
+                    gl_remap_operand(mut_view(*arena), mut_view((*dbb).terminator.func), local_map, orig_lc);
+                    let ac = (*sbb).terminator.arg_count;
+                    if ac > 0 && ((*sbb).terminator.args as usize) != 0 {
+                        let n_args = gl_alloc_z(mut_view(*arena), mul_usize(ac, size_of<MirOperand>()), align_of<MirOperand>()) as *mut MirOperand;
+                        let mut ai: usize = 0;
+                        while ai < ac {
+                            let s_op = mir_op_at((*sbb).terminator.args, ai);
+                            let d_op = mir_op_at(n_args, ai);
+                            *d_op = *s_op;
+                            gl_remap_operand(mut_view(*arena), mut_view(*d_op), local_map, orig_lc);
+                            ai = ai + 1;
+                        }
+                        (*dbb).terminator.args = n_args;
+                    }
+                    if (*sbb).terminator.has_destination {
+                        gl_remap_place(mut_view(*arena), mut_view((*dbb).terminator.destination), local_map, orig_lc);
+                    }
+                    if (*sbb).terminator.call_target.v != 0xFFFFFFFFu32 {
+                        (*dbb).terminator.call_target.v = (bb_orig_base as u32) + (*sbb).terminator.call_target.v;
+                    }
+                    if (*sbb).terminator.call_unwind.v != 0xFFFFFFFFu32 {
+                        (*dbb).terminator.call_unwind.v = (bb_orig_base as u32) + (*sbb).terminator.call_unwind.v;
+                    }
+                }
+            } else if tk == MIR_TERM_DROP {
+                unsafe {
+                    gl_remap_place(mut_view(*arena), mut_view((*dbb).terminator.drop_place), local_map, orig_lc);
+                    if (*sbb).terminator.drop_target.v != 0xFFFFFFFFu32 {
+                        (*dbb).terminator.drop_target.v = (bb_orig_base as u32) + (*sbb).terminator.drop_target.v;
+                    }
+                    if (*sbb).terminator.drop_unwind.v != 0xFFFFFFFFu32 {
+                        (*dbb).terminator.drop_unwind.v = (bb_orig_base as u32) + (*sbb).terminator.drop_unwind.v;
+                    }
+                }
+            } else if tk == MIR_TERM_ASSERT {
+                unsafe {
+                    gl_remap_operand(mut_view(*arena), mut_view((*dbb).terminator.cond), local_map, orig_lc);
+                    if (*sbb).terminator.assert_target.v != 0xFFFFFFFFu32 {
+                        (*dbb).terminator.assert_target.v = (bb_orig_base as u32) + (*sbb).terminator.assert_target.v;
+                    }
+                    if (*sbb).terminator.assert_unwind.v != 0xFFFFFFFFu32 {
+                        (*dbb).terminator.assert_unwind.v = (bb_orig_base as u32) + (*sbb).terminator.assert_unwind.v;
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+
+    unsafe {
+        (*next_body).bbs = next_bbs;
+        (*next_body).bb_count = total_next_bbs;
+        (*next_body).bb_cap = total_next_bbs;
+        (*next_body).async_lowered = true;
+    }
+
+    // 8. Synthesize `HirItem` for `next` and `impl Iterator for TY_COROUTINE`.
+    let next_it: *mut HirItem = hir_alloc_item(mut_view(*arena), HIR_ITEM_FN, unsafe { (*func).span });
+    unsafe {
+        (*next_it).name.v = next_fn_name.v;
+        (*next_it).symbol.v = next_sym_v;
+        (*next_it).vis.kind = HIR_VIS_PUB;
+        (*next_it).vis.span = (*func).span;
+        (*next_it).is_gen = false;
+        (*next_it).module_path = (*func).module_path;
+        (*next_it).mod_path = (*func).mod_path;
+        (*next_it).body = (*func).body;
+        let p_self: *mut HirParam = hir_alloc_param(mut_view(*arena), (*func).span);
+        (*next_it).params = p_self;
+    }
+    let next_fn_type = intern_next_fn_type(unsafe { mut_view((*thir).interner) }, TypeId { v: coro_id_v }, TypeId { v: opt_ret_ty_v });
+    thir_set_item_type(unsafe { mut_view(*thir) }, next_it as *const HirItem, TypeId { v: next_fn_type.v });
+
+    let impl_it: *mut HirItem = hir_alloc_item(mut_view(*arena), HIR_ITEM_IMPL, unsafe { (*func).span });
+    let trait_path: *mut HirType = hir_alloc_type(mut_view(*arena), HIR_TYPE_PATH, unsafe { (*func).span });
+    let self_type: *mut HirType = hir_alloc_type(mut_view(*arena), HIR_TYPE_PATH, unsafe { (*func).span });
+    let next_member: *mut HirItem = hir_alloc_item(mut_view(*arena), HIR_ITEM_FN, unsafe { (*func).span });
+    unsafe {
+        (*next_member).name.v = next_fn_name.v;
+        (*next_member).symbol.v = next_sym_v;
+        (*next_member).vis.kind = HIR_VIS_PUB;
+        (*next_member).vis.span = (*func).span;
+        (*next_member).is_gen = false;
+        (*next_member).module_path = (*func).module_path;
+        (*next_member).mod_path = (*func).mod_path;
+        (*next_member).body = (*func).body;
+        let pm_self: *mut HirParam = hir_alloc_param(mut_view(*arena), (*func).span);
+        (*next_member).params = pm_self;
+        (*next_member).next = 0 as *mut HirItem;
+
+        if (iter_trait as usize) != 0 {
+            (*trait_path).path.name.v = (*iter_trait).name.v;
+            (*trait_path).path.symbol.v = (*iter_trait).symbol.v;
+        }
+        (*self_type).path.name.v = (*func).name.v;
+        (*self_type).path.symbol.v = (*func).symbol.v;
+
+        (*impl_it).trait_path = trait_path;
+        (*impl_it).self_type = self_type;
+        (*impl_it).members = next_member;
+
+        (*impl_it).next = (*func).next;
+        (*next_it).next = impl_it;
+        (*func).next = next_it;
+    }
+    thir_set_item_type(unsafe { mut_view(*thir) }, next_member as *const HirItem, TypeId { v: next_fn_type.v });
+    thir_set_orig_item_name(unsafe { mut_view(*thir) }, next_member as *const HirItem, next_method_name.v);
+    thir_set_item_type(unsafe { mut_view(*thir) }, impl_it as *const HirItem, TypeId { v: coro_id_v });
+
+    mir_prebuilt_set(func as *const HirItem, body);
+    mir_prebuilt_set(next_it as *const HirItem, next_body);
+    mir_prebuilt_set(next_member as *const HirItem, next_body);
+
+    if (out_next_item as usize) != 0 {
+        unsafe { *out_next_item = next_it; }
+    }
+    if (out_next_body as usize) != 0 {
+        unsafe { *out_next_body = next_body; }
+    }
+
+    true
+}
