@@ -25,6 +25,7 @@ use compiler.hir.hir.HirExpr
 use compiler.hir.hir.HirFile
 use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirType
+use compiler.hir.hir.HIR_EXPR_ARRAY
 use compiler.hir.hir.HIR_EXPR_BINARY
 use compiler.hir.hir.HIR_EXPR_CALL
 use compiler.hir.hir.HIR_EXPR_CAST
@@ -35,6 +36,8 @@ use compiler.hir.hir.HIR_ITEM_STATIC
 use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HIR_ITEM_IMPL
 use compiler.hir.hir.HIR_ITEM_TRAIT
+use compiler.hir.hir.HIR_TYPE_ARRAY
+use compiler.hir.hir.HIR_TYPE_FN
 use compiler.hir.hir.HIR_TYPE_PATH
 use compiler.hir.hir.X64_FEATURE_BASELINE
 use compiler.hir.hir.X64_FEAT_SSE4_1
@@ -582,6 +585,14 @@ struct LirSymCache {
     placed_count: usize,
     placed_cap: usize,
     placed_items: *mut *mut HirItem,
+    // T528 (SPEC-55 AXS-ADR-021): the module's `@at(A)` / `@addr(A)` `static` items that carry an initialiser; the hosted native
+    // init helper stores each initialiser at its placed address before `main` runs.
+    pstat_count: usize,
+    pstat_cap: usize,
+    pstat_items: *mut *mut HirItem,
+    // T528: true when a `static` of the module is placed by a literal constant address below 64 KiB (e.g. an `@at(0x0)` vector
+    // table); every constant integer-to-pointer cast of the module is then a fixed-address place candidate (see `lb_scan_fixed_tmps`).
+    low_placed: bool,
 }
 
 pub struct LirBuilder {
@@ -1218,6 +1229,44 @@ fn lb_cache_note_placed(c: *mut LirSymCache, arena: *mut Arena, it: *mut HirItem
     }
 }
 
+// T528: records a placed `@at(A)` / `@addr(A)` `static` item with an initialiser (the hosted native init helper stores it at `A`).
+fn lb_cache_note_pstatic(c: *mut LirSymCache, arena: *mut Arena, it: *mut HirItem) {
+    let src: *mut HirItem = unsafe { (*it).addr_src };
+    if (src as usize) != 0 && (unsafe { (*src).kind }) != HIR_ITEM_FN {
+        let ae: *mut HirExpr = unsafe { (*src).expr };
+        if (ae as usize) != 0 && (unsafe { (*ae).kind }) == HIR_EXPR_LITERAL && (unsafe { (*ae).literal.kind }) == 1u8 &&
+           (unsafe { (*ae).literal.int_val }) < 0x10000u64 {
+            unsafe { (*c).low_placed = true; }
+        }
+    }
+    if (src as usize) == 0 || (unsafe { (*it).is_tls }) || (unsafe { (*it).expr as usize }) == 0 {
+        return;
+    }
+    let n = unsafe { (*c).pstat_count };
+    if n >= (unsafe { (*c).pstat_cap }) {
+        let new_cap: usize = if (unsafe { (*c).pstat_cap }) == 0 { 8 } else { (unsafe { (*c).pstat_cap }) * 2 };
+        let new_items = unsafe {
+            arena_alloc_raw(mut_view(*arena), lir_mul_usize(new_cap, size_of<*mut HirItem>()), align_of<*mut HirItem>()) as *mut *mut HirItem
+        };
+        let mut i: usize = 0;
+        while i < n {
+            unsafe {
+                *(((new_items as usize) + lir_mul_usize(i, size_of<*mut HirItem>())) as *mut *mut HirItem) =
+                    *((((*c).pstat_items as usize) + lir_mul_usize(i, size_of<*mut HirItem>())) as *const *mut HirItem);
+            }
+            i = i + 1;
+        }
+        unsafe {
+            (*c).pstat_items = new_items;
+            (*c).pstat_cap = new_cap;
+        }
+    }
+    unsafe {
+        *(((((*c).pstat_items) as usize) + lir_mul_usize(n, size_of<*mut HirItem>())) as *mut *mut HirItem) = it;
+        (*c).pstat_count = n + 1;
+    }
+}
+
 fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
     if (b.interner as usize) == 0 ||
        (unsafe { (*b.interner).t_i128.v }) != 0x3FFF0128u32 ||
@@ -1250,6 +1299,10 @@ fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
             (*c).placed_count = 0;
             (*c).placed_cap = 0;
             (*c).placed_items = 0 as *mut *mut HirItem;
+            (*c).pstat_count = 0;
+            (*c).pstat_cap = 0;
+            (*c).pstat_items = 0 as *mut *mut HirItem;
+            (*c).low_placed = false;
             (*slot_ty).def = c as *const HirItem;
         }
     }
@@ -1262,6 +1315,8 @@ fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
                 (*c).fn_len = 0;
                 (*c).const_len = 0;
                 (*c).placed_count = 0;
+                (*c).pstat_count = 0;
+                (*c).low_placed = false;
                 if (*c).fn_cap > 0 {
                     lb_zero_u32_slice((*c).fn_keys, (*c).fn_cap);
                 }
@@ -1283,6 +1338,9 @@ fn lb_get_sym_cache(b: view<LirBuilder>) -> *mut LirSymCache {
                 lb_cache_note_placed(c, arena, cur);
             } else if (ik == HIR_ITEM_CONST || ik == HIR_ITEM_STATIC) && sv != 0u32 {
                 lb_cache_put_const(c, arena, sv, cur);
+                if ik == HIR_ITEM_STATIC {
+                    lb_cache_note_pstatic(c, arena, cur);
+                }
             }
             if ik == HIR_ITEM_IMPL || ik == HIR_ITEM_TRAIT {
                 let mut m: *mut HirItem = unsafe { (*cur).members };
@@ -2207,6 +2265,32 @@ fn lb_fixed_back(b: mut_view<LirBuilder>, addr_v: u32, size: u32, prot: u64) {
     let _r2 = lb_call_kernel32(mut_view(*b), "VirtualAlloc", pg, span, commit, pr, 4);
 }
 
+// T528 (SPEC-55 AXS-ADR-024 device model): the simulated UART0 register block sits at 0x4000_1000 (ctrl +0, status +4, data +8).
+// The oracle reports TX_READY (1) on every `status` read; natively the freshly backed page is zero, so a polling loop on the
+// status register would never end. When the page just backed is the UART0 page, store TX_READY at `status`.
+fn lb_fixed_seed_uart(b: mut_view<LirBuilder>, a: u32) {
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let u32_ty: u32 = unsafe { (*b.interner).t_u32.v };
+    let bool_ty: u32 = unsafe { (*b.interner).t_bool.v };
+    let mpg = emit_const(mut_view(*b), 0xFFFFFFFFFFFFF000u64, usize_ty);
+    let pg = make_vreg(mut_view(*b), usize_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_BIT_AND, pg, a, mpg);
+    let uart_pg = emit_const(mut_view(*b), 0x40001000u64, usize_ty);
+    let is_uart = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_ICMP_EQ, is_uart, pg, uart_pg);
+    let seed_bb = add_lir_bb(mut_view(*b));
+    let cont_bb = add_lir_bb(mut_view(*b));
+    finish_switch1_bb(mut_view(*b), b.cur_bb, is_uart, 1u64, seed_bb as u32, cont_bb as u32);
+    b.cur_bb = seed_bb;
+    b.cur_inst_count = 0;
+    let st_addr = emit_const(mut_view(*b), 0x40001004u64, usize_ty);
+    let ready = emit_const(mut_view(*b), 1u64, u32_ty);
+    emit_store(mut_view(*b), st_addr, ready);
+    finish_jmp_bb(mut_view(*b), b.cur_bb, cont_bb as u32);
+    b.cur_bb = cont_bb;
+    b.cur_inst_count = 0;
+}
+
 // Returns the address to use for a direct access of `size_in` bytes at the fixed place whose nominal address is `a`.
 fn lb_fixed_xlat(b: mut_view<LirBuilder>, a: u32, size_in: u32) -> u32 {
     let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
@@ -2240,12 +2324,24 @@ fn lb_fixed_xlat(b: mut_view<LirBuilder>, a: u32, size_in: u32) -> u32 {
     let free_bb = add_lir_bb(mut_view(*b));
     let live_bb = add_lir_bb(mut_view(*b));
     let join_bb = add_lir_bb(mut_view(*b));
+    let back_bb = add_lir_bb(mut_view(*b));
+    let shadow_bb = add_lir_bb(mut_view(*b));
     finish_switch1_bb(mut_view(*b), b.cur_bb, is_commit, 1u64, live_bb as u32, free_bb as u32);
 
-    // Not committed: back the range for real and use the nominal address.
+    // Not committed. T528 (SPEC-55 AXS-ADR-021): the first 64 KiB of the address space can never be backed on Windows
+    // (`VirtualAlloc` refuses the null page), so a placement there (e.g. an `@at(0x0)` vector table) uses the shadow address.
     b.cur_bb = free_bb;
     b.cur_inst_count = 0;
+    let c_low = emit_const(mut_view(*b), 0x10000u64, usize_ty);
+    let is_low = make_vreg(mut_view(*b), bool_ty);
+    emit_bin_inst(mut_view(*b), LIR_INST_ICMP_ULT, is_low, a, c_low);
+    finish_switch1_bb(mut_view(*b), b.cur_bb, is_low, 1u64, shadow_bb as u32, back_bb as u32);
+
+    // Back the range for real and use the nominal address.
+    b.cur_bb = back_bb;
+    b.cur_inst_count = 0;
     lb_fixed_back(mut_view(*b), a, size, 4u64);
+    lb_fixed_seed_uart(mut_view(*b), a);
     emit_bin_inst(mut_view(*b), LIR_INST_ADD, pv, a, zero);
     finish_jmp_bb(mut_view(*b), b.cur_bb, join_bb as u32);
 
@@ -2259,7 +2355,6 @@ fn lb_fixed_xlat(b: mut_view<LirBuilder>, a: u32, size_in: u32) -> u32 {
     let is_wr = make_vreg(mut_view(*b), bool_ty);
     emit_bin_inst(mut_view(*b), LIR_INST_ICMP_NE, is_wr, wbits, c0);
     let real_bb = add_lir_bb(mut_view(*b));
-    let shadow_bb = add_lir_bb(mut_view(*b));
     finish_switch1_bb(mut_view(*b), b.cur_bb, is_wr, 1u64, real_bb as u32, shadow_bb as u32);
 
     b.cur_bb = real_bb;
@@ -2360,6 +2455,9 @@ fn lb_scan_fixed_tmps(b: mut_view<LirBuilder>) {
     }
     let mir = b.mir;
     let bbn = unsafe { (*mir).bb_count };
+    // T528: a module with a literal-address placement below 64 KiB treats every constant integer-to-pointer cast as a candidate.
+    let sc = lb_get_sym_cache(view(*b));
+    let fixed_min: u64 = if (sc as usize) != 0 && (unsafe { (*sc).low_placed }) { 0u64 } else { 0x10000u64 };
     let mut bi: usize = 0;
     while bi < bbn {
         let mbb = unsafe { mir_bb_at((*mir).bbs, bi) };
@@ -2377,7 +2475,7 @@ fn lb_scan_fixed_tmps(b: mut_view<LirBuilder>) {
                 let mut fixed = false;
                 if opk == MIR_OP_CONST {
                     fixed = (unsafe { (*st).rvalue.use_op.constant.kind }) == MIR_CONST_INT &&
-                            (unsafe { (*st).rvalue.use_op.constant.val }) >= 0x10000u64;
+                            (unsafe { (*st).rvalue.use_op.constant.val }) >= fixed_min;
                 } else if opk == MIR_OP_COPY || opk == MIR_OP_MOVE {
                     fixed = lb_cast_temp_is_addr_slot(view(*b), dst);
                 }
@@ -3295,7 +3393,7 @@ fn lb_call_init_placed_fn_slots(b: mut_view<LirBuilder>) {
         return;
     }
     let c = lb_get_sym_cache(view(*b));
-    if (c as usize) == 0 || (unsafe { (*c).placed_count }) == 0 {
+    if (c as usize) == 0 || ((unsafe { (*c).placed_count }) == 0 && (unsafe { (*c).pstat_count }) == 0) {
         return;
     }
     let unit_ty: u32 = unsafe { (*b.interner).t_unit.v };
@@ -3318,6 +3416,137 @@ fn lb_call_init_placed_fn_slots(b: mut_view<LirBuilder>) {
     finish_jmp_bb(mut_view(*b), b.cur_bb, next_bb as u32);
     b.cur_bb = next_bb;
     b.cur_inst_count = 0;
+}
+
+// T528 (SPEC-55 AXS-ADR-021): the interned primitive integer type named by the syntactic type `t` (`u8`..`u64`, `i8`..`i64`,
+// `usize`, `isize`, `bool`); 0 for every other type.
+fn lb_prim_int_ty_of_hir_type(b: view<LirBuilder>, t: *mut HirType) -> u32 {
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != HIR_TYPE_PATH || (b.str_in as usize) == 0 {
+        return 0u32;
+    }
+    let nm = unsafe { interner_get(view(*b.str_in), (*t).path.name) };
+    let it = b.interner;
+    if lb_sv_is(view(nm), "u8") { return unsafe { (*it).t_u8.v }; }
+    if lb_sv_is(view(nm), "u16") { return unsafe { (*it).t_u16.v }; }
+    if lb_sv_is(view(nm), "u32") { return unsafe { (*it).t_u32.v }; }
+    if lb_sv_is(view(nm), "u64") { return unsafe { (*it).t_u64.v }; }
+    if lb_sv_is(view(nm), "usize") { return unsafe { (*it).t_usize.v }; }
+    if lb_sv_is(view(nm), "i8") { return unsafe { (*it).t_i8.v }; }
+    if lb_sv_is(view(nm), "i16") { return unsafe { (*it).t_i16.v }; }
+    if lb_sv_is(view(nm), "i32") { return unsafe { (*it).t_i32.v }; }
+    if lb_sv_is(view(nm), "i64") { return unsafe { (*it).t_i64.v }; }
+    if lb_sv_is(view(nm), "isize") { return unsafe { (*it).t_isize.v }; }
+    0u32
+}
+
+// T528: the scalar type id the syntactic type `t` stores as (integer primitives, or `usize` for a function-pointer type, which
+// sets `is_fn`); 0 for every other type.
+fn lb_pstatic_scalar_ty(b: view<LirBuilder>, t: *mut HirType, is_fn: mut_view<bool>) -> u32 {
+    *is_fn = false;
+    if (t as usize) == 0 {
+        return 0u32;
+    }
+    if (unsafe { (*t).kind }) == HIR_TYPE_FN {
+        *is_fn = true;
+        return unsafe { (*b.interner).t_usize.v };
+    }
+    lb_prim_int_ty_of_hir_type(b, t)
+}
+
+// T528: the value vreg of the scalar initialiser `e` of type `ty_v` (an integer literal, or a path to a function item when
+// `is_fn`); `LIR_VREG_NONE` for any other form.
+fn lb_pstatic_scalar_value(b: mut_view<LirBuilder>, e: *mut HirExpr, ty_v: u32, is_fn: bool) -> u32 {
+    if (e as usize) == 0 {
+        return LIR_VREG_NONE;
+    }
+    if is_fn {
+        if (unsafe { (*e).kind }) != HIR_EXPR_PATH {
+            return LIR_VREG_NONE;
+        }
+        let fsym = unsafe { (*e).path.symbol.v };
+        if fsym == 0u32 || (lb_fn_item_of(view(*b), fsym) as usize) == 0 {
+            return LIR_VREG_NONE;
+        }
+        return lb_fn_value(mut_view(*b), fsym, ty_v, 0u32);
+    }
+    if (unsafe { (*e).kind }) != HIR_EXPR_LITERAL || (unsafe { (*e).literal.kind }) != 1u8 {
+        return LIR_VREG_NONE;
+    }
+    emit_const(mut_view(*b), unsafe { (*e).literal.int_val }, ty_v)
+}
+
+// T528 (SPEC-55 AXS-ADR-021 rule 1): stores the initialiser of every constant-address `@at(A)` / `@addr(A)` `static` at its placed
+// address (backing the page first, exactly like a direct access), so the placed object reads back as its initialiser on hosted
+// native execution as it does under the oracle. Supported forms: an integer literal of a primitive integer type, and an array
+// literal whose elements are integer literals or function items (a vector table). Other forms keep the zero-filled backing.
+fn lb_emit_pstatic_inits(b: mut_view<LirBuilder>, c: *mut LirSymCache) {
+    if (c as usize) == 0 {
+        return;
+    }
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let n = unsafe { (*c).pstat_count };
+    let mut i: usize = 0;
+    while i < n {
+        let it: *mut HirItem = unsafe {
+            *((((*c).pstat_items as usize) + lir_mul_usize(i, size_of<*mut HirItem>())) as *const *mut HirItem)
+        };
+        i = i + 1;
+        let init: *mut HirExpr = unsafe { (*it).expr };
+        let ity: *mut HirType = unsafe { (*it).ty };
+        if (init as usize) == 0 || (ity as usize) == 0 {
+            continue;
+        }
+        let mut is_fn: bool = false;
+        let mut count: usize = 1;
+        let mut ty_v: u32 = 0u32;
+        let is_arr = (unsafe { (*init).kind }) == HIR_EXPR_ARRAY && (unsafe { (*ity).kind }) == HIR_TYPE_ARRAY;
+        if is_arr {
+            ty_v = lb_pstatic_scalar_ty(view(*b), unsafe { (*ity).elem }, mut_view(is_fn));
+            count = 0;
+            let mut e: *mut HirExpr = unsafe { (*init).elems };
+            while (e as usize) != 0 {
+                count = count + 1;
+                e = unsafe { (*e).next };
+            }
+        } else {
+            ty_v = lb_pstatic_scalar_ty(view(*b), ity, mut_view(is_fn));
+        }
+        if ty_v == 0u32 || count == 0 {
+            continue;
+        }
+        let src: *mut HirItem = unsafe { (*it).addr_src };
+        let mut a: u32 = LIR_VREG_NONE;
+        if (unsafe { (*src).kind }) == HIR_ITEM_FN {
+            a = lb_call_addr_fn(mut_view(*b), src);
+        } else {
+            a = lb_eval_addr_expr(mut_view(*b), unsafe { (*src).expr }, 0u32);
+        }
+        if a == LIR_VREG_NONE {
+            continue;
+        }
+        let esz = unsafe { type_size(TypeId { v: ty_v }, view(*b.interner)) };
+        let total: u32 = esz * (count as u32);
+        let p = lb_fixed_xlat(mut_view(*b), a, total);
+        if !is_arr {
+            let v = lb_pstatic_scalar_value(mut_view(*b), init, ty_v, is_fn);
+            if v != LIR_VREG_NONE {
+                emit_store(mut_view(*b), p, v);
+            }
+            continue;
+        }
+        let mut e: *mut HirExpr = unsafe { (*init).elems };
+        let mut k: usize = 0;
+        while (e as usize) != 0 {
+            let v = lb_pstatic_scalar_value(mut_view(*b), e, ty_v, is_fn);
+            if v != LIR_VREG_NONE {
+                let off = emit_const(mut_view(*b), lir_mul_usize(k, esz as usize) as u64, usize_ty);
+                let dst = emit_offset(mut_view(*b), p, off);
+                emit_store(mut_view(*b), dst, v);
+            }
+            k = k + 1;
+            e = unsafe { (*e).next };
+        }
+    }
 }
 
 // T504g: builds the per-module `__ax_init_placed_fn_slots()` LIR body when the module declares
@@ -3387,7 +3616,8 @@ pub fn lir_build_placed_slots_init_helper(
     };
     let c = lb_get_sym_cache(view(probe));
     let pcnt = if (c as usize) != 0 { unsafe { (*c).placed_count } } else { 0 };
-    if pcnt == 0 && placed_slots.count == 0 {
+    let pscnt = if (c as usize) != 0 { unsafe { (*c).pstat_count } } else { 0 };
+    if pcnt == 0 && pscnt == 0 && placed_slots.count == 0 {
         return 0 as *mut LirBody;
     }
 
@@ -3489,6 +3719,7 @@ pub fn lir_build_placed_slots_init_helper(
         emit_store(mut_view(b), dst_addr, val);
         i = i + 1;
     }
+    lb_emit_pstatic_inits(mut_view(b), c);
 
     let bb_ptr = finish_bb_insts(mut_view(b), b.cur_bb);
     unsafe {

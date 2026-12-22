@@ -47,6 +47,10 @@ use compiler.obj.coff.Section
 use compiler.obj.coff.ObjSymbol
 use compiler.obj.coff.Reloc
 use compiler.obj.coff.AX_SEC_BSS
+use compiler.obj.coff.AX_SEC_ID_ABSOLUTE
+use compiler.obj.coff.coff_section_chars_pinned
+use compiler.obj.coff.coff_section_chars_strip_pin
+use compiler.obj.coff.IMAGE_SYM_ABSOLUTE
 use compiler.obj.coff.AX_RELOC_X86_64_PC32
 use compiler.obj.coff.AX_RELOC_X86_64_32
 use compiler.obj.coff.AX_RELOC_X86_64_64
@@ -143,6 +147,7 @@ use compiler.link.pe.PE_DIR_LOAD_CONFIG
 use compiler.link.pe.AX_LINK_BAD_ARCHIVE
 use compiler.link.pe.AX_LINK_LIBRARY_NOT_FOUND
 use compiler.link.pe.AX_LINK_DUPLICATE_EXPORT
+use compiler.link.pe.AX_LINK_AT_OVERLAP
 use compiler.link.pe.pe_align_up_u32
 use compiler.link.pe.pe_compute_headers_size
 use compiler.link.pe.pe_section_align_from_chars
@@ -177,6 +182,7 @@ use compiler.link.pe.linker_context_free
 use compiler.link.pe.linker_dup_bytes
 use compiler.link.pe.linker_dup_cstr
 use compiler.link.pe.linker_get_or_create_section_full
+use compiler.link.pe.linker_create_pinned_section_full
 use compiler.link.pe.linker_section_at
 use compiler.link.pe.linker_global_at
 use compiler.link.pe.PeReloc
@@ -859,7 +865,7 @@ pub fn linker_load_coff_object_ex(
             continue;
         }
 
-        let msec = linker_get_or_create_section_full(mut_view(*ctx), full_name_ptr, full_name_len, shdr.characteristics);
+        let msec = linker_section_from_coff_header(mut_view(*ctx), full_name_ptr, full_name_len, shdr.characteristics, shdr.virtual_address);
         unsafe {
             *(merged_sec_slot_ptr(obj_merged_secs, s + 1)) = msec;
         }
@@ -937,7 +943,33 @@ pub fn linker_load_coff_object_ex(
             *(cstr_slot_ptr(sym_names, sym_idx)) = name_ptr;
         }
 
-        if sym.section_number > 0i16 {
+        if sym.section_number == IMAGE_SYM_ABSOLUTE {
+            // T528 (SPEC-55 AXS-ADR-022): COFF IMAGE_SYM_ABSOLUTE (SectionNumber = -1) overlay symbol.
+            if sym.storage_class == IMAGE_SYM_CLASS_EXTERNAL {
+                let g = linker_add_global(mut_view(*ctx), name_ptr);
+                if unsafe { (*g).defined } {
+                    let has_dollar = pe_cstr_find_char(name_ptr, 36u8) >= 0isize;
+                    if !has_dollar && !(unsafe { (*g).is_absolute } && (unsafe { (*g).abs_value }) == (sym.value as u64)) {
+                        linker_report_duplicate_symbol(diag, name_ptr);
+                        unsafe {
+                            free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
+                            heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
+                            heap_free(obj_merged_secs as *mut u8, coff_mul_usize(sec_slots_count, size_of<*mut MergedSection>()), align_of<*mut MergedSection>());
+                            heap_free(obj_sec_offsets as *mut u8, coff_mul_usize(sec_slots_count, size_of<u32>()), align_of<u32>());
+                        }
+                        return false;
+                    }
+                } else {
+                    unsafe {
+                        (*g).defined = true;
+                        (*g).sec = 0 as *mut MergedSection;
+                        (*g).offset = sym.value;
+                        (*g).is_absolute = true;
+                        (*g).abs_value = sym.value as u64;
+                    }
+                }
+            }
+        } else if sym.section_number > 0i16 {
             let sec_num: usize = sym.section_number as usize;
             if sec_num <= num_secs {
                 let s_msec = unsafe { *(merged_sec_slot_ptr(obj_merged_secs, sec_num)) };
@@ -1253,7 +1285,11 @@ fn linker_load_objmodel_impl(
             continue;
         }
 
-        let msec = linker_get_or_create_section_full(mut_view(*ctx), sec_name, full_name_len, chars);
+        let msec = if unsafe { (*sec).has_pinned_vma } {
+            linker_create_pinned_section_full(mut_view(*ctx), sec_name, full_name_len, chars, unsafe { (*sec).pinned_vma })
+        } else {
+            linker_get_or_create_section_full(mut_view(*ctx), sec_name, full_name_len, chars)
+        };
         unsafe {
             *(merged_sec_slot_ptr(obj_merged_secs, s + 1)) = msec;
             *(((obj_sec_blens as usize) + coff_mul_usize(s + 1, size_of<usize>())) as *mut usize) = blen;
@@ -1322,8 +1358,36 @@ fn linker_load_objmodel_impl(
             unsafe {
                 *(cstr_slot_ptr(sym_names, sym_idx)) = name_ptr;
             }
-            let sec_num: usize = (unsafe { (*sym).section_id.v }) as usize;
-            if sec_num > 0 && sec_num <= num_secs {
+            let sec_num_raw: u32 = unsafe { (*sym).section_id.v };
+            let sec_num: usize = sec_num_raw as usize;
+            if sec_num_raw == AX_SEC_ID_ABSOLUTE {
+                if coff_storage_class(unsafe { (*sym).linkage }) == IMAGE_SYM_CLASS_EXTERNAL {
+                    let g = linker_add_global(mut_view(*ctx), name_ptr);
+                    let abs_v: u64 = unsafe { (*sym).value };
+                    if unsafe { (*g).defined } {
+                        let has_dollar = pe_cstr_find_char(name_ptr, 36u8) >= 0isize;
+                        if !has_dollar && !(unsafe { (*g).is_absolute } && (unsafe { (*g).abs_value }) == abs_v) {
+                            linker_report_duplicate_symbol(diag, name_ptr);
+                            unsafe {
+                                free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
+                                heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
+                                heap_free(obj_sec_blens as *mut u8, coff_mul_usize(sec_slots_count, size_of<usize>()), align_of<usize>());
+                                heap_free(obj_merged_secs as *mut u8, coff_mul_usize(sec_slots_count, size_of<*mut MergedSection>()), align_of<*mut MergedSection>());
+                                heap_free(obj_sec_offsets as *mut u8, coff_mul_usize(sec_slots_count, size_of<u32>()), align_of<u32>());
+                            }
+                            return false;
+                        }
+                    } else {
+                        unsafe {
+                            (*g).defined = true;
+                            (*g).sec = 0 as *mut MergedSection;
+                            (*g).offset = abs_v as u32;
+                            (*g).is_absolute = true;
+                            (*g).abs_value = abs_v;
+                        }
+                    }
+                }
+            } else if sec_num > 0 && sec_num <= num_secs {
                 let s_msec = unsafe { *(merged_sec_slot_ptr(obj_merged_secs, sec_num)) };
                 if (s_msec as usize) != 0 {
                     let s_base = unsafe { *(u32_slot_ptr(obj_sec_offsets, sec_num)) };
@@ -1856,6 +1920,10 @@ pub fn linker_patch_reloc(
 
 // 8. Resolves and patches all relocations in `ctx`. Reports `AX_LINK_UNDEFINED_SYMBOL` on failure.
 pub fn linker_apply_relocations(ctx: mut_view<LinkerContext>, image_base: u64, diag: *mut DiagSink) -> bool {
+    // T528 (SPEC-55 AXS-ADR-023): reject cross-object pinned VMA overlaps before patching.
+    if !linker_check_pinned_overlaps(view(*ctx), diag) {
+        return false;
+    }
     // T785: an image whose RVAs overflowed 32 bits is rejected before anything is patched.
     if !linker_check_image_size(view(*ctx), diag, true) {
         return false;
@@ -1878,6 +1946,29 @@ pub fn linker_apply_relocations(ctx: mut_view<LinkerContext>, image_base: u64, d
             if !(unsafe { (*sym).defined }) {
                 linker_report_undefined_symbol(diag, sym_name);
                 return false;
+            }
+            if unsafe { (*sym).is_absolute } {
+                let r_sec = unsafe { (*r).sec };
+                let r_off = unsafe { (*r).offset };
+                let r_data = unsafe { (*r_sec).data };
+                let r_type = unsafe { (*r).reloc_type };
+                let r_addend = unsafe { (*r).addend };
+                let abs_va: u64 = (unsafe { (*sym).abs_value }) + (r_addend as u64);
+                if (r_data as usize) == 0 {
+                    linker_report_bad_object(diag);
+                    return false;
+                }
+                if r_type == IMAGE_REL_AMD64_ADDR64 {
+                    coff_write_u64_le(r_data, r_off as usize, abs_va);
+                } else if r_type == IMAGE_REL_AMD64_ADDR32 || r_type == IMAGE_REL_AMD64_ADDR32NB {
+                    coff_write_u32_le(r_data, r_off as usize, abs_va as u32);
+                } else if r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5) {
+                    let p_va: i64 = (image_base as i64) + ((unsafe { (*r_sec).rva }) as i64) + (r_off as i64) + 4i64;
+                    let rel_val: i64 = (abs_va as i64) - p_va;
+                    coff_write_u32_le(r_data, r_off as usize, (rel_val as i32) as u32);
+                }
+                i = i + 1;
+                continue;
             }
             target_sec = unsafe { (*sym).sec };
             target_off = unsafe { (*sym).offset };
@@ -6015,7 +6106,7 @@ pub fn linker_load_coff_object_v2(
             continue;
         }
 
-        let msec = linker_get_or_create_section_full(mut_view(*ctx), full_name_ptr, full_name_len, shdr.characteristics);
+        let msec = linker_section_from_coff_header(mut_view(*ctx), full_name_ptr, full_name_len, shdr.characteristics, shdr.virtual_address);
         unsafe {
             *(merged_sec_slot_ptr(obj_merged_secs, s + 1)) = msec;
         }
@@ -6102,7 +6193,33 @@ pub fn linker_load_coff_object_v2(
             *(cstr_slot_ptr(sym_names, sym_idx)) = name_ptr;
         }
 
-        if sym.section_number > 0i16 {
+        if sym.section_number == IMAGE_SYM_ABSOLUTE {
+            if sym.storage_class == IMAGE_SYM_CLASS_EXTERNAL || sym.storage_class == IMAGE_SYM_CLASS_WEAK_EXTERNAL {
+                let g = linker_add_global(mut_view(*ctx), name_ptr);
+                if unsafe { (*g).defined } {
+                    let has_dollar = pe_cstr_find_char(name_ptr, 36u8) >= 0isize;
+                    if !has_dollar && !(unsafe { (*g).is_absolute } && (unsafe { (*g).abs_value }) == (sym.value as u64)) {
+                        linker_report_duplicate_symbol(diag, name_ptr);
+                        unsafe {
+                            free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
+                            heap_free(sym_is_weak, sym_names_cap, 1);
+                            heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
+                            heap_free(obj_merged_secs as *mut u8, coff_mul_usize(sec_slots_count, size_of<*mut MergedSection>()), align_of<*mut MergedSection>());
+                            heap_free(obj_sec_offsets as *mut u8, coff_mul_usize(sec_slots_count, size_of<u32>()), align_of<u32>());
+                        }
+                        return false;
+                    }
+                } else {
+                    unsafe {
+                        (*g).defined = true;
+                        (*g).sec = 0 as *mut MergedSection;
+                        (*g).offset = sym.value;
+                        (*g).is_absolute = true;
+                        (*g).abs_value = sym.value as u64;
+                    }
+                }
+            }
+        } else if sym.section_number > 0i16 {
             let sec_num: usize = sym.section_number as usize;
             if sec_num <= num_secs {
                 let s_msec = unsafe { *(merged_sec_slot_ptr(obj_merged_secs, sec_num)) };
@@ -6616,6 +6733,10 @@ pub fn linker_apply_relocations_v2(
     image_base: u64,
     diag: *mut DiagSink
 ) -> bool {
+    // T528 (SPEC-55 AXS-ADR-023): reject cross-object pinned VMA overlaps before patching.
+    if !linker_check_pinned_overlaps(view(*ctx), diag) {
+        return false;
+    }
     // T785: an image whose RVAs overflowed 32 bits is rejected before anything is patched.
     if !linker_check_image_size(view(*ctx), diag, true) {
         return false;
@@ -6638,6 +6759,28 @@ pub fn linker_apply_relocations_v2(
             if !(unsafe { (*sym).defined }) {
                 linker_report_undefined_symbol_v2(mut_view(*ctx), v2, diag, sym_name, i, r_sec);
                 return false;
+            }
+            if unsafe { (*sym).is_absolute } {
+                let r_off = unsafe { (*r).offset };
+                let r_data = unsafe { (*r_sec).data };
+                let r_type = unsafe { (*r).reloc_type };
+                let r_addend = unsafe { (*r).addend };
+                let abs_va: u64 = (unsafe { (*sym).abs_value }) + (r_addend as u64);
+                if (r_data as usize) == 0 {
+                    linker_report_bad_object(diag);
+                    return false;
+                }
+                if r_type == IMAGE_REL_AMD64_ADDR64 {
+                    coff_write_u64_le(r_data, r_off as usize, abs_va);
+                } else if r_type == IMAGE_REL_AMD64_ADDR32 || r_type == IMAGE_REL_AMD64_ADDR32NB {
+                    coff_write_u32_le(r_data, r_off as usize, abs_va as u32);
+                } else if r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5) {
+                    let p_va: i64 = (image_base as i64) + ((unsafe { (*r_sec).rva }) as i64) + (r_off as i64) + 4i64;
+                    let rel_val: i64 = (abs_va as i64) - p_va;
+                    coff_write_u32_le(r_data, r_off as usize, (rel_val as i32) as u32);
+                }
+                i = i + 1;
+                continue;
             }
             target_sec = unsafe { (*sym).sec };
             target_off = unsafe { (*sym).offset };
@@ -7439,7 +7582,7 @@ fn linker_try_stream_load_coff_file_v2(
                     *(u32_slot_ptr(obj_sec_offsets, s + 1)) = 0u32;
                 }
             } else {
-                let msec = linker_get_or_create_section_full(mut_view(*ctx), full_name_ptr, full_name_len, sh.characteristics);
+                let msec = linker_section_from_coff_header(mut_view(*ctx), full_name_ptr, full_name_len, sh.characteristics, sh.virtual_address);
                 let align: u32 = pe_section_align_from_chars(sh.characteristics);
                 let is_exec_code: bool = ((unsafe { (*msec).characteristics }) & 0x20000020u32) != 0u32;
                 let pad_byte: u8 = if is_exec_code { 0xCCu8 } else { 0u8 };
@@ -7468,7 +7611,7 @@ fn linker_try_stream_load_coff_file_v2(
                 *(u32_slot_ptr(obj_sec_offsets, s + 1)) = 0u32;
             }
         } else {
-            let msec = linker_get_or_create_section_full(mut_view(*ctx), full_name_ptr, full_name_len, sh.characteristics);
+            let msec = linker_section_from_coff_header(mut_view(*ctx), full_name_ptr, full_name_len, sh.characteristics, sh.virtual_address);
             let align: u32 = pe_section_align_from_chars(sh.characteristics);
             let mut out_off: [1]u32 = [0u32];
             let p_out_off = unsafe { address_of(out_off[0]) as *mut u32 };
@@ -8228,6 +8371,244 @@ pub fn pe_link_dll_multi_objs_and_libs_to_buf_hardened(
     dll_state_free(mut_view(dll_state));
     archive_cand_list_free(mut_view(candidates));
     loaded_file_buf_list_free(mut_view(file_bufs));
+    linker_context_free(mut_view(ctx));
+    ok
+}
+
+// --- T528 (SPEC-55 AXS-ADR-023): Pinned VMA overlap detection & freestanding raw-binary image writer ---
+
+// T528 fix round 1: the one rule for COFF section headers. A section is pinned iff its header carries
+// `AX_COFF_SCN_PINNED_VMA` (never `VirtualAddress != 0`, which would lose a pin at address 0); the marker
+// is stripped from the characteristics that reach the merged section. Used by every COFF loader.
+pub fn linker_section_from_coff_header(
+    ctx: mut_view<LinkerContext>,
+    name: *const u8,
+    len: usize,
+    raw_chars: u32,
+    virtual_address: u32
+) -> *mut MergedSection {
+    if coff_section_chars_pinned(raw_chars) {
+        linker_create_pinned_section_full(mut_view(*ctx), name, len, coff_section_chars_strip_pin(raw_chars), virtual_address as u64)
+    } else {
+        linker_get_or_create_section_full(mut_view(*ctx), name, len, raw_chars)
+    }
+}
+
+// Checks every pair of sections with `has_pinned_vma == true` for half-open VMA interval overlap.
+// Reports `AX_LINK_AT_OVERLAP` and returns `false` if any two pinned sections overlap.
+pub fn linker_check_pinned_overlaps(ctx: view<LinkerContext>, diag: *mut DiagSink) -> bool {
+    let n = ctx.num_sections;
+    let mut i: usize = 0;
+    while i < n {
+        let sa = linker_section_at(ctx, i);
+        if (sa as usize) != 0 && (unsafe { (*sa).has_pinned_vma }) {
+            let a_start: u64 = unsafe { (*sa).pinned_vma };
+            let a_sz: u64 = if (unsafe { (*sa).size }) == 0u32 { 1u64 } else { (unsafe { (*sa).size }) as u64 };
+            let a_end: u64 = if a_start > (0xFFFFFFFFFFFFFFFFu64 - a_sz) { 0xFFFFFFFFFFFFFFFFu64 } else { a_start + a_sz };
+            let mut j: usize = i + 1;
+            while j < n {
+                let sb = linker_section_at(ctx, j);
+                if (sb as usize) != 0 && (unsafe { (*sb).has_pinned_vma }) {
+                    let b_start: u64 = unsafe { (*sb).pinned_vma };
+                    let b_sz: u64 = if (unsafe { (*sb).size }) == 0u32 { 1u64 } else { (unsafe { (*sb).size }) as u64 };
+                    let b_end: u64 = if b_start > (0xFFFFFFFFFFFFFFFFu64 - b_sz) { 0xFFFFFFFFFFFFFFFFu64 } else { b_start + b_sz };
+                    if a_start < b_end && b_start < a_end {
+                        let mut msg = coff_buf_with_capacity(128);
+                        let pfx_sv = "AX_LINK_AT_OVERLAP: pinned section VMA overlap";
+                        let pfx_b: view<[u8]> = unsafe { *(address_of(pfx_sv) as *const view<[u8]>) };
+                        let mut k: usize = 0;
+                        while k < len(pfx_b) {
+                            coff_buf_put_u8(mut_view(msg), pfx_b[k]);
+                            k = k + 1;
+                        }
+                        linker_report_diag(diag, AX_LINK_AT_OVERLAP, msg.ptr as *const u8, msg.len);
+                        coff_buf_free(mut_view(msg));
+                        return false;
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Writes a flat, headerless freestanding raw-binary image (`--format bin` / `ImageFormat.RawBinary`)
+// spanning `[A_min, A_max)` across all loadable sections, placing each section at `A_i - A_min`
+// with deterministic `0x00` gap fill.
+pub fn linker_emit_raw_binary_image(
+    ctx: mut_view<LinkerContext>,
+    out: mut_view<CoffBuf>,
+    diag: *mut DiagSink
+) -> bool {
+    if !linker_check_pinned_overlaps(view(*ctx), diag) {
+        return false;
+    }
+    let n = ctx.num_sections;
+    if n == 0 {
+        return true;
+    }
+    // 1. Determine min/max VMA across pinned sections first, and assign unpinned sections after max_pinned (or 0).
+    let mut has_any: bool = false;
+    let mut a_min: u64 = 0xFFFFFFFFFFFFFFFFu64;
+    let mut a_max: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < n {
+        let sec = linker_section_at(view(*ctx), i);
+        if (sec as usize) != 0 && (unsafe { (*sec).has_pinned_vma }) {
+            let sz: u64 = (unsafe { (*sec).size }) as u64;
+            if sz > 0u64 {
+                let start: u64 = unsafe { (*sec).pinned_vma };
+                let end: u64 = start + sz;
+                if start < a_min { a_min = start; }
+                if end > a_max { a_max = end; }
+                has_any = true;
+            }
+        }
+        i = i + 1;
+    }
+    let mut unpinned_cursor: u64 = if has_any { a_max } else { 0u64 };
+    i = 0;
+    while i < n {
+        let sec = linker_section_at(view(*ctx), i);
+        if (sec as usize) != 0 && !(unsafe { (*sec).has_pinned_vma }) {
+            let sz: u64 = (unsafe { (*sec).size }) as u64;
+            if sz > 0u64 {
+                // Unpinned sections follow the pinned ranges back to back, each at a 16-byte boundary.
+                let start = (unpinned_cursor + 15u64) & 0xFFFFFFFFFFFFFFF0u64;
+                let end = start + sz;
+                unsafe {
+                    (*sec).rva = start as u32;
+                }
+                if start < a_min { a_min = start; }
+                if end > a_max { a_max = end; }
+                unpinned_cursor = end;
+                has_any = true;
+            }
+        } else if (sec as usize) != 0 && (unsafe { (*sec).has_pinned_vma }) {
+            unsafe {
+                (*sec).rva = ((*sec).pinned_vma) as u32;
+            }
+        }
+        i = i + 1;
+    }
+    if !has_any || a_max <= a_min {
+        return true;
+    }
+    let total_span: u64 = a_max - a_min;
+    // Refuse images exceeding 256 MiB to avoid runaway allocations on wildly separated VMAs.
+    if total_span > 0x10000000u64 {
+        linker_report_image_too_large(diag, total_span);
+        return false;
+    }
+    // 2. Patch relocations with image_base = 0 so pinned/absolute VMAs match the flat image.
+    if !linker_apply_relocations(mut_view(*ctx), 0u64, diag) {
+        return false;
+    }
+    // 3. Allocate zero-filled flat buffer and copy each section into offset `A_i - A_min`.
+    let out_start = out.len;
+    let total_sz = total_span as usize;
+    coff_buf_reserve(mut_view(*out), total_sz);
+    pe_buf_put_zeroes(mut_view(*out), total_sz);
+    i = 0;
+    while i < n {
+        let sec = linker_section_at(view(*ctx), i);
+        if (sec as usize) != 0 {
+            let sz: u32 = unsafe { (*sec).size };
+            let chars: u32 = unsafe { (*sec).characteristics };
+            let is_pure_bss = (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0u32 &&
+                              (chars & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0u32;
+            let data_ptr = unsafe { (*sec).data };
+            if sz > 0u32 && !is_pure_bss && (data_ptr as usize) != 0 {
+                let sec_vma: u64 = if unsafe { (*sec).has_pinned_vma } {
+                    unsafe { (*sec).pinned_vma }
+                } else {
+                    (unsafe { (*sec).rva }) as u64
+                };
+                let dst_off: usize = out_start + ((sec_vma - a_min) as usize);
+                unsafe {
+                    ptr_copy_nonoverlapping<u8>(
+                        data_ptr as *const u8,
+                        out.ptr + dst_off,
+                        sz as usize
+                    );
+                }
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Links one or more COFF object buffers into a flat, headerless raw binary image (`ImageFormat.RawBinary`).
+pub fn pe_link_raw_binary_coff_buffers_to_buf(
+    objs: *const *const u8,
+    obj_lens: *const usize,
+    obj_count: usize,
+    out_buf: mut_view<CoffBuf>,
+    diag: *mut DiagSink
+) -> bool {
+    let mut ctx = LinkerContext {
+        sections: 0 as *mut *mut MergedSection,
+        num_sections: 0,
+        cap_sections: 0,
+        globals: 0 as *mut compiler.link.pe.GlobalSymbol,
+        num_globals: 0,
+        cap_globals: 0,
+        relocs: 0 as *mut compiler.link.pe.PeReloc,
+        num_relocs: 0,
+        cap_relocs: 0,
+        str_arena: 0 as *mut compiler.kernel.arena.Arena,
+        tls_dir_rva: 0u32,
+        tls_dir_size: 0u32,
+        gindex: 0 as *mut compiler.link.pe.LinkerGlobalIndex,
+        entry_name: 0 as *const u8,
+    };
+    linker_context_init(mut_view(ctx));
+    let mut i: usize = 0;
+    while i < obj_count {
+        let ptr = unsafe { *(((objs as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        let len = unsafe { *(((obj_lens as usize) + coff_mul_usize(i, size_of<usize>())) as *const usize) };
+        if !linker_load_coff_object(mut_view(ctx), ptr, len, diag) {
+            linker_context_free(mut_view(ctx));
+            return false;
+        }
+        i = i + 1;
+    }
+    let ok = linker_emit_raw_binary_image(mut_view(ctx), mut_view(*out_buf), diag);
+    linker_context_free(mut_view(ctx));
+    ok
+}
+
+// Links a single in-memory `ObjModel` into a flat, headerless raw binary image (`ImageFormat.RawBinary`).
+pub fn pe_link_raw_binary_objmodel_to_buf(
+    model: view<ObjModel>,
+    out_buf: mut_view<CoffBuf>,
+    diag: *mut DiagSink
+) -> bool {
+    let mut ctx = LinkerContext {
+        sections: 0 as *mut *mut MergedSection,
+        num_sections: 0,
+        cap_sections: 0,
+        globals: 0 as *mut compiler.link.pe.GlobalSymbol,
+        num_globals: 0,
+        cap_globals: 0,
+        relocs: 0 as *mut compiler.link.pe.PeReloc,
+        num_relocs: 0,
+        cap_relocs: 0,
+        str_arena: 0 as *mut compiler.kernel.arena.Arena,
+        tls_dir_rva: 0u32,
+        tls_dir_size: 0u32,
+        gindex: 0 as *mut compiler.link.pe.LinkerGlobalIndex,
+        entry_name: 0 as *const u8,
+    };
+    linker_context_init(mut_view(ctx));
+    if !linker_load_objmodel(mut_view(ctx), model, diag) {
+        linker_context_free(mut_view(ctx));
+        return false;
+    }
+    let ok = linker_emit_raw_binary_image(mut_view(ctx), mut_view(*out_buf), diag);
     linker_context_free(mut_view(ctx));
     ok
 }

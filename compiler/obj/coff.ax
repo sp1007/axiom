@@ -191,6 +191,33 @@ pub fn ax_section_id_none() -> SectionId {
     SectionId { v: 0u32 }
 }
 
+// T528 (SPEC-55 AXS-ADR-022): sentinel SectionId for COFF IMAGE_SYM_ABSOLUTE symbols (SectionNumber = -1).
+pub const AX_SEC_ID_ABSOLUTE: u32 = 0xFFFFFFFFu32;
+
+pub fn ax_section_id_absolute() -> SectionId {
+    SectionId { v: AX_SEC_ID_ABSOLUTE }
+}
+
+pub fn ax_section_id_is_absolute(id: SectionId) -> bool {
+    id.v == AX_SEC_ID_ABSOLUTE
+}
+
+// T528 fix round 1 (SPEC-55 AXS-ADR-022): COFF section-header marker for "this section is pinned to
+// the VMA in `VirtualAddress`". `VirtualAddress == 0` cannot be the marker because a section pinned at
+// `@at(0x0)` (interrupt vector table) must stay pinned. The marker is the reserved section flag 0x2000
+// (no meaning in PE/COFF, no other writer sets it, and GNU objdump accepts it; 0x10 STYP_COPY, 0x1 and
+// 0x4 make objdump reject the object). The writer sets it and every loader reads and strips it through
+// the helpers below, so all link paths share one rule.
+pub const AX_COFF_SCN_PINNED_VMA: u32 = 0x00002000u32;
+
+pub fn coff_section_chars_pinned(chars: u32) -> bool {
+    (chars & AX_COFF_SCN_PINNED_VMA) != 0u32
+}
+
+pub fn coff_section_chars_strip_pin(chars: u32) -> u32 {
+    chars & (0xFFFFFFFFu32 ^ AX_COFF_SCN_PINNED_VMA)
+}
+
 pub fn ax_symbol_id_none() -> SymbolId {
     SymbolId { v: 0u32 }
 }
@@ -301,6 +328,7 @@ pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x20000000u32;
 pub const IMAGE_SCN_MEM_READ: u32 = 0x40000000u32;
 pub const IMAGE_SCN_MEM_WRITE: u32 = 0x80000000u32;
 
+pub const IMAGE_SYM_ABSOLUTE: i16 = -1i16;
 pub const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2u8;
 pub const IMAGE_SYM_CLASS_STATIC: u8 = 3u8;
 
@@ -691,6 +719,9 @@ pub struct Section {
     // T523 (SPEC-54 AXS-PAN-013): Windows x64 unwind recorder of a code section (null for every
     // other section and for objects compiled without `--panic unwind`). See `UnwindTable`.
     pub unwind: *mut UnwindTable,
+    // T528 (SPEC-55 AXS-ADR-022): explicit VMA requirement for `@at`/`@addr` placement sections.
+    pub has_pinned_vma: bool,
+    pub pinned_vma: u64,
 }
 
 // --- Windows x64 unwind recorder (T523, SPEC-54 AXS-PAN-013) ---
@@ -1138,9 +1169,41 @@ pub fn objmodel_add_section_bytes(
         (*sec_ptr).relocs_len = 0;
         (*sec_ptr).relocs_cap = 0;
         (*sec_ptr).unwind = 0 as *mut UnwindTable;
+        (*sec_ptr).has_pinned_vma = false;
+        (*sec_ptr).pinned_vma = 0u64;
     }
     model.sections_len = idx0 + 1;
     SectionId { v: raw_id }
+}
+
+// T528 (SPEC-55 AXS-ADR-022): pin an existing section to an explicit virtual memory address (VMA).
+pub fn objmodel_set_section_pinned_vma(
+    model: mut_view<ObjModel>,
+    sec_id: SectionId,
+    vma: u64
+) {
+    let sec_ptr = objmodel_get_section_mut(mut_view(*model), sec_id);
+    if (sec_ptr as usize) != 0 {
+        unsafe {
+            (*sec_ptr).has_pinned_vma = true;
+            (*sec_ptr).pinned_vma = vma;
+        }
+    }
+}
+
+// T528 (SPEC-55 AXS-ADR-022): add a dedicated section pinned to `pinned_vma`.
+pub fn objmodel_add_pinned_section_bytes(
+    model: mut_view<ObjModel>,
+    name: *const u8,
+    name_len: usize,
+    kind: u32,
+    flags: u32,
+    align: u32,
+    pinned_vma: u64
+) -> SectionId {
+    let sid = objmodel_add_section_bytes(mut_view(*model), name, name_len, kind, flags, align);
+    objmodel_set_section_pinned_vma(mut_view(*model), SectionId { v: sid.v }, pinned_vma);
+    sid
 }
 
 pub fn objmodel_add_section(
@@ -1204,6 +1267,8 @@ pub fn objmodel_add_section_str(
         (*sec_ptr).relocs_len = 0;
         (*sec_ptr).relocs_cap = 0;
         (*sec_ptr).unwind = 0 as *mut UnwindTable;
+        (*sec_ptr).has_pinned_vma = false;
+        (*sec_ptr).pinned_vma = 0u64;
     }
     model.sections_len = idx0 + 1;
     SectionId { v: raw_id }
@@ -1342,7 +1407,7 @@ pub fn objmodel_add_symbol_bytes(
     }
     model.symbols_len = idx0 + 1;
     // T523: defining the symbol of the function whose prologue opened the section's unwind record closes it.
-    if hook_sec.v != 0u32 && size > 0u64 {
+    if hook_sec.v != 0u32 && hook_sec.v != AX_SEC_ID_ABSOLUTE && size > 0u64 {
         let usec = objmodel_get_section_mut(mut_view(*model), SectionId { v: hook_sec.v });
         let mut ut_addr: usize = 0;
         if (usec as usize) != 0 {
@@ -1379,6 +1444,38 @@ pub fn ax_objmodel_add_symbol(
     linkage: u32
 ) -> SymbolId {
     objmodel_add_symbol(model, name, section_id, value, size, linkage)
+}
+
+// T528 (SPEC-55 AXS-ADR-022): emit a COFF IMAGE_SYM_ABSOLUTE (SectionNumber = -1) overlay symbol.
+pub fn objmodel_add_absolute_symbol_bytes(
+    model: mut_view<ObjModel>,
+    name: *const u8,
+    name_len: usize,
+    value: u64,
+    size: u64,
+    linkage: u32
+) -> SymbolId {
+    objmodel_add_symbol_bytes(model, name, name_len, SectionId { v: AX_SEC_ID_ABSOLUTE }, value, size, linkage)
+}
+
+pub fn objmodel_add_absolute_symbol(
+    model: mut_view<ObjModel>,
+    name: *const u8,
+    value: u64,
+    size: u64,
+    linkage: u32
+) -> SymbolId {
+    objmodel_add_absolute_symbol_bytes(model, name, cstr_len(name), value, size, linkage)
+}
+
+pub fn objmodel_add_absolute_symbol_str(
+    model: mut_view<ObjModel>,
+    name: Str,
+    value: u64,
+    size: u64,
+    linkage: u32
+) -> SymbolId {
+    objmodel_add_symbol_str(model, name, SectionId { v: AX_SEC_ID_ABSOLUTE }, value, size, linkage)
 }
 
 pub fn objmodel_add_symbol_str(
