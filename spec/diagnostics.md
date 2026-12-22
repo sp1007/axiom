@@ -602,6 +602,7 @@ variants. Each is appended to its area file by the task named (AXD-032).
 | `AX_TYPE_NOT_A_PLACE` | E | T504 | `address_of(e)` / `address_of_mut(e)` / `addr_of(e)` applied to a temporary rvalue rather than a place expression (`SPEC-50` AXS-UNS-021, AXS-UNS-050) |
 | `AX_CAP_CONFLICT_MUT` | E | T125/T501 | `mut_view<T>` overlaps another live `view<T>` or `mut_view<T>`, or a direct write of an owner place while an overlapping `view<T>`/`mut_view<T>` is live (`SPEC-11` AXS-CAP-011, `SPEC-50` AXS-UNS-005..006, AXS-UNS-050) |
 | `AX_CAP_OUTLIVES_OWNER` | E | T125/T501 | `view<T>` or `mut_view<T>` escapes or outlives its backing owner (`SPEC-11`, `SPEC-50` AXS-UNS-005..006, AXS-UNS-050) |
+| `AX_MOVE_OUT_OF_PLACE` | E | T589/T590/T593 | non-`Copy` value moved out of a place reached through a `view`, out of a `mut_view` place that is not assigned again on every path, or out of an array element (`SPEC-11` AXS-CAP-012, `SPEC-10` AXS-OWN-008) |
 | `AX_CAP_CONTAINER_RELOC` | E | T125/T501 | mutating or reallocating a container (`Vec<T>`, `String`, `HashMap<K, V>`) while an element `view` / `mut_view` is live (`SPEC-11`, `SPEC-50` AXS-UNS-006, AXS-UNS-050) |
 | `AX_SIMD_INVALID_ELEMENT` | E | T464 | `Vector<T, N>` instantiated with an element type `T` outside the supported `SimdElement` scalar integer/float set (`SPEC-42` AXS-SIMD-002, AXS-SIMD-060) |
 | `AX_SIMD_INVALID_LANES` | E | T464 | `Vector<T, N>` or `Mask<N>` instantiated with a lane count `N` outside `{2, 4, 8, 16, 32, 64}` (`SPEC-42` AXS-SIMD-002, AXS-SIMD-060) |

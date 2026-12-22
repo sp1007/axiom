@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T793, T794, T322]
+depends: [T793, T794, T322, T796]
 priority: 5
 status: todo
 attempts: 0
@@ -37,3 +37,4 @@ single pairs gave ratios from 1.04 to 2.11. Confirm it with clean numbers on the
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558 cycle 2)
+- 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T796 (measure with the refreshed stub list)

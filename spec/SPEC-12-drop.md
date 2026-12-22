@@ -27,6 +27,8 @@ When generic types or traits are dropped, the compiler synthesizes drop glue (`d
 ### AXS-DROP-006: Panic Interaction
 Drop is not a recoverable-error mechanism. Under `--panic unwind` (`spec/SPEC-54-panic-unwinding.md` `AXS-PAN-010`..`012`), if a panic occurs, the unwinder executes pending drops for all live initialized local places in reverse declaration order across each unwinding stack frame up to the nearest `std.panic.catch_unwind` recovery boundary, thread/task root, or `extern "C"` FFI no-unwind barrier (`AXS-PAN-020`). If a destructor panics while the system is already unwinding (double panic), the process MUST immediately abort with exit code `101` (`AXS-PAN-011`). Under `--panic abort` (`AXS-PAN-003`), panics terminate immediately without running unwind drops.
 
+An open hole in a `mut_view` place turns unwinding into an abort (SPEC-11 AXS-CAP-012 rule 3, ADR-0067).
+
 ### AXS-DROP-007: Drop on Assignment; Raw-Pointer Stores Never Drop
 An assignment `place = rhs` whose place type needs drop runs, in this order (SPEC-03 AXS-SEM-043):
 evaluate `rhs` into a temporary; evaluate the place (base, indices, bounds checks); drop the old

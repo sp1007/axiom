@@ -5,6 +5,7 @@
 Con trỏ thô từ `address_of`/`address_of_mut` không phải capability (AXS-CAP-008); local kiểu view khai báo sau owner chết trước khi owner bị drop ở cuối scope (AXS-CAP-009) — ADR-0036.
 Hàm được trả về `view`/`mut_view` nếu có đúng một tham số gốc (ưu tiên `self`); view trả về giữ khoản mượn của đối số gốc ở chỗ gọi (AXS-CAP-010) — ADR-0058.
 Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059. Với hàm generic, mọi tham số có kiểu khai báo nhắc tới tham số kiểu và kiểu sau thế chứa view cũng là gốc (cả hai phía, bất kể kiểu trả về); phân tích không bao giờ bỏ gốc khi tràn số slot mà mở rộng (ADR-0059 A1, A2); kết quả ghi vào projection (`h.v = f(..)`) do local gốc giữ (cập nhật yếu), aggregate nhiều view giữ capability của mọi thành phần (A3). Truyền `mut_view` tới vùng chứa có view (`vec_push(mut_view(v), view(s.x))`) làm local gốc giữ thêm capability của các đối số chứa view khác, và capability của local đó mang theo chúng (bắc cầu) (A4). Bản tạm `mut_view` truyền trực tiếp làm đối số gọi hàm được đặt chỗ hai pha (two-phase activation): cho phép READ trực tiếp owner ở các đối số sau trước khi lệnh gọi thực thi, trong khi WRITE/MOVE/drop và biến có tên vẫn bị từ chối (AXS-CAP-011, ADR-0061).
+Không được move giá trị ra khỏi `view`; với `mut_view` thì phải gán lại trước khi hàm kết thúc; `match view(x)` gán các phần dưới dạng view (AXS-CAP-012) — ADR-0067.
 
 ## 1. Capability Semantics
 
@@ -126,6 +127,24 @@ WRITEs (`AX_CAP_CONFLICT_MUT`), MOVEs/drops (`AX_CAP_OUTLIVES_OWNER`), and confl
 (AXS-CAP-003) remain rejected. Named `let` bindings (`let m = mut_view(a); let y = a; f(m)`) and returned-view
 temporaries (`g(first(mut_view(a)), a.x)`) are never reserved and remain `AX_CAP_CONFLICT_READ`. [ADR-0061; T514h]
 
+### AXS-CAP-012: No Move Out Through a View
+An *owner-like* type is a non-`Copy` type that, by value and transitively, has a destructor, contains a `mut_view`, a closure, a coroutine or an
+owned `dyn` value, or is a type parameter without a `Copy` bound in scope. Rules 1 and 2 hold for every non-`Copy` type; until T594 the compiler
+enforces them for owner-like types only.
+1. **`view`.** A by-value use (load, argument, return, by-value pattern binding, closure capture) of a place whose path goes through a `Deref` of a
+   `view` is `AX_MOVE_OUT_OF_PLACE`. The help names `view(place)` and `clone()`.
+2. **`mut_view`.** Such a use through `mut_view` dereferences only is a move and leaves a hole. The moved path must be assigned again on every path
+   that reaches a function exit; otherwise `AX_MOVE_OUT_OF_PLACE` at the move, with a note at the exit. While the hole is open, reading,
+   viewing or moving the path, a prefix or a sub-place, passing on or returning a capability that covers it, is `AX_MOVE_USE_AFTER_MOVE`,
+   and an `await` or `yield` is `AX_MOVE_OUT_OF_PLACE` (the coroutine can be dropped there).
+3. **Unwinding.** If a panic unwinds out of the function while a hole is open, the process aborts, because the owner in a caller would drop the
+   moved value again.
+4. **Patterns.** A scrutinee that is a place (`match p.r`) is matched by value, so a non-`Copy` binding is a move (rules 1 and 2); `_`, `..` and
+   patterns without bindings move nothing. A scrutinee whose type is `view<E>` (`match view(p.r)`, `match p`) binds a `Copy` payload by
+   copy and any other payload `F` as `view<F>`; with `mut_view<E>` every payload is bound as `mut_view<F>`. The bindings keep the root of the
+   scrutinee (AXS-CAP-010), and several bindings of one pattern are disjoint. This holds for `match`, `if let`, `while let` and `let ... else`.
+Raw-pointer places are not covered (`unsafe`, SPEC-50). [SPEC-50 AXS-UNS-007; ADR-0067 D2, D3; REQ-CAP-012, REQ-CAP-018, REQ-CAP-024, REQ-EXP-077]
+
 ## 2. Requirements for MIR
 
 The MIR must carry:
@@ -167,6 +186,13 @@ The MIR must carry:
 | AXS-CAP-011 | `bump(mut_view(a), { a = 9u32; 1u32 })` | No (`AX_CAP_CONFLICT_MUT`: write during reservation, ADR-0061) | T514h |
 | AXS-CAP-011 | `take(mut_view(s), consume(s))` | No (`AX_CAP_OUTLIVES_OWNER`: move during reservation, ADR-0061) | T514h |
 | AXS-CAP-011 | `let m = mut_view(a); let y = a; bump(m, y)` | No (`AX_CAP_CONFLICT_READ`: named local not reserved, ADR-0061) | T514h |
+| AXS-CAP-012 | `fn f(p: view<S>) { let a = p.r; }`, `*p`, `eat(p.r)`, `match p.r { Option.Some(q) => eat(q), ... }` (`r` droppable) | No (`AX_MOVE_OUT_OF_PLACE`) | T589 |
+| AXS-CAP-012 | `fn dup<T>(p: view<T>) -> T { *p }`; the same with `T: Copy` | No (`AX_MOVE_OUT_OF_PLACE`); Yes | T589 |
+| AXS-CAP-012 | `fn f(p: mut_view<S>) { let a = p.r; p.r = mk(); }` | Yes (`a` dropped once) | T590 |
+| AXS-CAP-012 | `let a = p.r; if c { p.r = mk(); }` with `p: mut_view<S>` | No (`AX_MOVE_OUT_OF_PLACE`) | T590 |
+| AXS-CAP-012 | `let a = p.r; see(view(*p)); p.r = mk();` | No (`AX_MOVE_USE_AFTER_MOVE`) | T590 |
+| AXS-CAP-012 | `p.r = boom(p.r)`, `boom` panics under `--panic unwind` | aborts, no second drop | T590 |
+| AXS-CAP-012 | `match view(p.r) { Option.Some(q) => q.x, Option.None => 0 }` | Yes (`q: view<R>`, nothing moved) | T588 |
 
 ## References
 - `docs/base/specs/0177`, `docs/base/tasks/0541`, `docs/base/tasks/0270`
@@ -174,3 +200,4 @@ The MIR must carry:
 - [ADR-0058](../decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md) (AXS-CAP-010)
 - [ADR-0059](../decisions/ADR-0059-view-roots-generic-closure-owner-access.md) (AXS-CAP-010 call-site roots, AXS-CAP-011)
 - [ADR-0061](../decisions/ADR-0061-two-phase-call-arg-mut-view.md) (AXS-CAP-011 two-phase call-argument `mut_view` activation)
+- [ADR-0067](../decisions/ADR-0067-move-out-of-views.md) (AXS-CAP-012)

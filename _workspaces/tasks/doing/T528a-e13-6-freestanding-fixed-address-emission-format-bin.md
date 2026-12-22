@@ -8,12 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528, T558]
 priority: 177
-status: todo
-attempts: 0
-paths: [compiler/obj, compiler/link, compiler/lir/builder.ax, tests/link/fixed_addr, tests/link/fixed_addr_image]
-locks: [compiler/backend/session.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/diag/code.ax]
+status: doing
+attempts: 1
+paths: [compiler/obj, compiler/link, compiler/lir/builder.ax, tests/link/fixed_addr, tests/link/fixed_addr_image, compiler/backend/session.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/diag/code.ax]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0065-fixed-address-image-emission.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0057-boot-kernel-capability-primitives.md]
 covers: [REQ-OWNER-003, REQ-OWNER-008, REQ-OWNER-011]
+started: 2026-12-22 21:30:14
+agent: T528a-impl
 ---
 # T528a — E13.6 — freestanding emission of fixed-address items and `--format bin`
 
@@ -59,3 +60,4 @@ production code calls it yet.
 ## Log
 - 2026-12-22 created by architect (unblock-T528, ADR-0065): split from T528
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks
+- 2026-12-22 21:30:14 started (attempt 1) T528a-impl

@@ -6,7 +6,7 @@ owner: axiom-frontend
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T499l]
+depends: [T499l, T558a]
 priority: 188
 status: todo
 attempts: 0
@@ -53,3 +53,4 @@ monolith files (each has its own task).
 - In-flight work on `compiler/driver/pipeline.ax` by another task is excluded by the scheduler's locks; rebase on HEAD before moving.
 
 ## Log
+- 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T558a (T558a's finished edits are uncommitted in files this task also owns or locks)

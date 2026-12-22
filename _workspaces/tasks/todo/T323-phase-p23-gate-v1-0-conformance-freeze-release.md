@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: opus
-depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T091, T1000, T1001, T1002, T1003, T1004, T1005, T1006, T1007, T1008, T1009, T1010, T790, T793, T794, T795]
+depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T091, T1000, T1001, T1002, T1003, T1004, T1005, T1006, T1007, T1008, T1009, T1010, T790, T793, T794, T795, T796]
 priority: 323
 status: todo
 attempts: 0
@@ -40,3 +40,4 @@ Certify that phase P23 meets the exit criteria of every epic in `spec/ROADMAP.md
 - 2026-11-03 11:15:00 updated by T223: depends on T311–T322, T091, T1000–T1010; covers REQ-CNF-001, REQ-CORE-3136
 - 2026-12-17 architect: depends += T790 (ADR-0064, E18.8 compiler memory)
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T793, T794, T795 (B6 gate, axiom0 stage-1 headroom, idle-machine B6 wall time; T790-qa notes)
+- 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T796 (stage-1 stub list)

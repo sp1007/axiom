@@ -316,7 +316,7 @@
 | REQ-OWN-049 | ownership | post-v1 | Arrays shall support element-level ownership tracking allowing individual non-Copy elements to be moved while keeping remaining elements owned. | 0124 §16. Arrays và partial move | REQ-OWN-047 | EPIC(E24.0) |
 | REQ-OWN-050 | ownership | v1-core | Moving an element out of a tuple shall preserve independent ownership of unaffected elements. | 0124 §17. Tuple partial move | REQ-OWN-047 | T113 | 
 | REQ-OWN-051 | ownership | v1-core | Pattern matching by value on an enum variant shall move extracted payload fields and mark the source variant as moved or partially moved. | 0124 §18. Pattern move | - | T113 | 
-| REQ-CAP-012 | capability | v1-full | ACAP-31: Pattern matching through a non-owning capability cannot transfer ownership and shall only produce capabilities. | 0124 §19. Pattern trên view | - | T500 |
+| REQ-CAP-012 | capability | v1-full | ACAP-31: Pattern matching through a non-owning capability cannot transfer ownership and shall only produce capabilities. | 0124 §19. Pattern trên view | - | T500, T588 |
 | REQ-DRP-012 | drop | v1-core | A user-defined Drop implementation shall forbid partial moves of fields from the containing value. | 0124 §20. Custom Drop và partial move | - | T113 | 
 | REQ-DRP-013 | drop | v1-core | ADROP-22: Compiler-derived Drop may support partial move. | 0124 §21. Derived Drop | - | T113 | 
 | REQ-DRP-014 | drop | v1-core | ADROP-23: A user-defined or custom Drop implementation forbids partial move of the containing value in v0.1. | 0124 §22. Custom Drop rule | - | T113 | 
@@ -337,13 +337,13 @@
 | REQ-CAP-015 | capability | v1-full | ACAP-33: A mut_view<T> capability shall be non-owning and exclusive-write over a region, permitting no conflicting capabilities. | 0124 §34. mut_view<T> | - | T501, T514h |
 | REQ-CAP-016 | capability | v1-full | ACAP-30: Capability duplication is not value Copy and shall be an intrinsic property of view<T>. | 0124 §35. view có thể duplicate | - | T500 |
 | REQ-CAP-017 | capability | v1-full | ACAP-34: A view<T> capability may be duplicated to create multiple read capabilities. | 0124 §35. view có thể duplicate | - | T500 |
-| REQ-CAP-018 | capability | v1-full | ACAP-35: A mut_view<T> capability shall be non-duplicable and move-only. | 0124 §36. mut_view không duplicate | - | T501 |
+| REQ-CAP-018 | capability | v1-full | ACAP-35: A mut_view<T> capability shall be non-duplicable and move-only. | 0124 §36. mut_view không duplicate | - | T501, T593 |
 | REQ-CAP-019 | capability | v1-full | ACAP-37: The compiler shall track capability provenance comprising owner, target region, access mode, and validity during verification. | 0124 §37. Capability provenance | - | T502, T514f, T514l |
 | REQ-CAP-020 | capability | v1-full | A capability region shall support addressing a single value, array, subarray, struct field, nested field, external buffer, or device memory. | 0124 §38. Capability region | - | T500 |
 | REQ-CAP-021 | capability | v1-full | The compiler may choose any internal representation for view<T> unless a specific ABI contract requires otherwise. | 0124 §39. View representation | - | T500 |
 | REQ-CAP-022 | capability | v1-full | A view capability may address an entire singular object as its target region rather than being restricted to sequential buffers. | 0124 §40. View của single value | - | T500 |
 | REQ-CAP-023 | capability | v1-full | Projecting a field through a capability shall derive a sub-capability referencing that field region without creating new ownership. | 0124 §41. View field projection | - | T500 |
-| REQ-CAP-024 | capability | v1-full | Implicit conversion from view<T> to owned T shall be forbidden, requiring either T: Copy or an explicit clone invocation. | 0124 §42. View → owned value | - | T500 |
+| REQ-CAP-024 | capability | v1-full | Implicit conversion from view<T> to owned T shall be forbidden, requiring either T: Copy or an explicit clone invocation. | 0124 §42. View → owned value | - | T500, T589, T594 |
 | REQ-CAP-025 | capability | v1-full | ACAP-38: Capability lifetime shall span its semantic last-use interval rather than being bound to lexical scope. | 0124 §43. View lifetime | - | T501, T514o |
 | REQ-CAP-026 | capability | v1-full | ACAP-39: An owner value shall not be destroyed while any dependent capability remains live. | 0124 §44. Owner destruction constraint | - | T501, T514f, T514l, T514h, T514n |
 | REQ-CAP-027 | capability | v1-full | A capability shall not extend the semantic resource lifetime of its underlying owner. | 0124 §45. View không tự kéo dài owner | - | T501 |

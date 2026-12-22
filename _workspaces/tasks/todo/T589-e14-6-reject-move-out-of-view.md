@@ -1,0 +1,68 @@
+---
+id: T589
+title: E14.6 — Reject moves out of a `view` (double drop in safe code)
+phase: P14-comptime-2-0-reflection-genera
+owner: axiom-semantics
+reviewer: axiom-qa
+model: opus
+gate_model: opus
+depends: [T588]
+priority: 11
+status: todo
+attempts: 0
+paths: [compiler/own, compiler/diag, compiler/mir/drop.ax, std, tests/run/move_out_view, tests/ui/move_out_view]
+spec: [spec/SPEC-11-capability.md, spec/SPEC-50-unsafe-ub-ffi.md, spec/diagnostics.md, spec/decisions/ADR-0067-move-out-of-views.md]
+covers: [REQ-CAP-024]
+timeout_min: 300
+---
+# T589 — E14.6 — Reject moves out of a `view` (double drop in safe code)
+
+## Goal
+Close a memory-safety hole present at HEAD: a value that is not `Copy` can be moved out through a `view` in safe code and is then dropped twice.
+Rule: SPEC-11 AXS-CAP-012 rules 1 and 4, new diagnostic `AX_MOVE_OUT_OF_PLACE`.
+
+Reproduced at HEAD `ca4bba63` (check, run and native all accept; `R` drops twice or three times):
+```
+struct R { x: i32 }
+impl Drop for R { fn drop(self: mut_view<Self>) { print("drop\n") } }
+struct S { r: R, n: i32 }
+```
+```
+fn f1(p: view<R>) { let a = *p; }
+fn f2(p: view<S>) { let a = p.r; let b = p.r; }
+fn f3(p: view<S>) { let mut i = 0; while i < 2 { eat(p.r); i = i + 1 } }
+fn f4(p: view<[R]>) { let a = p[0]; }
+fn f5(p: view<Option<R>>) { match *p { Option.Some(a) => eat(a), Option.None => {} } }
+fn dup<T>(p: view<T>) -> T { *p }
+```
+The same happens in methods (`self.r` with `self: view<Self>`), with a view stored in a struct (`h.v.r`) or tuple (`*t.0`) and for a local `view(r)`.
+
+## Scope
+- One predicate "owner-like type" in `compiler/own` (AXS-CAP-012): non-`Copy` and, by value and transitively, with a destructor, a `mut_view`, a closure, a
+  coroutine, an owned `dyn` value, or a type parameter without `Copy` in scope. Linear on nested types (cache it as T558a does for `Copy`). T590 and T593 reuse it.
+- Every by-value use of an owner-like place whose path goes through a `Deref` of a `view` is `AX_MOVE_OUT_OF_PLACE`: load, argument, return, aggregate
+  operand, by-value pattern binding, closure capture by value. The help names `view(place)` and `clone()`. Raw-pointer paths stay as they are.
+- The check runs on generic bodies and, through the per-instance check of T558a, on concrete instances.
+- std: fix every body the check reports. Use a `T: Copy` bound, `clone()`, or a raw read in `unsafe` where ownership really moves; state each case in the report.
+
+## Acceptance
+- [ ] `tests/ui/move_out_view`: every form above and in the Goal is rejected at the right span, one error per move; `dup<T>` is rejected without a bound.
+- [ ] A struct that stores a `mut_view<i32>` cannot be duplicated with `*p` (two live `mut_view`s of one `i32` at HEAD).
+- [ ] `tests/run/move_out_view` (interp, native, native-O1; exact stdout): the valid counterparts (`T: Copy`, `clone()`, `match view(p.r)`, `_` patterns, `Copy` fields
+  of a droppable struct, a method call on `p.r`) work and drop each `R` once.
+- [ ] Mutation proof in the QA report: with the check disabled the new ui tests fail.
+- [ ] `FIXED-POINT (O1) OK`; `memgate` PASS.
+- [ ] Full task gate passes, failing ids within `_workspaces/baseline-failures.txt`, `0 WEAK-NATIVE` for the new tests.
+- [ ] Report `_workspaces/reports/T589-report.md` with exact `## Files changed`.
+
+## Out of scope
+- `mut_view` places (T590), array elements and `[e; N]` (T593), plain non-`Copy` structs without destructor (T594).
+
+## Notes
+- `compiler/` has few droppable types (`Arena`, `CoffBuf`, `ObjModel`, `Vec`, `String`, `Box`). If a compiler file outside `paths:` breaks the rule, ask the
+  orchestrator to extend `paths:` instead of weakening the check.
+- The number of explained codes and the list of codes are pinned by tests; search `tests` for the last added code.
+- axiom0 has no such check; the compiler sources must still compile with it.
+
+## Log
+- 2026-12-22 created by architect (unblock-T558a, ADR-0067)

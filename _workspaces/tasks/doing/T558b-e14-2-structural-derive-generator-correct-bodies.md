@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558]
 priority: 12
-status: todo
-attempts: 0
-paths: [compiler/syntax, compiler/hir/derive.ax, compiler/hir/lower.ax, compiler/hir/mod.ax, compiler/resolve, compiler/resolve_hir, compiler/types/check, compiler/fmt/cst/mod.ax, tests/selfhost/bundle_common.py, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/drop/gen_drop_tests.py, tests/selfhost/hir/gen_hir_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/lir/gen_lir_tests.py, tests/selfhost/mir/gen_mir_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py, tests/selfhost/resolve_hir/gen_resolve_hir_tests.py, tests/selfhost/typeck/gen_typeck_tests.py, tests/selfhost/typeck_traits/gen_typeck_traits_tests.py, tests/selfhost/verify/gen_verify_tests.py, tests/selfhost/parse/gen_parse_tests.py, tests/selfhost/resolve/gen_resolve_tests.py, tests/run/derive_bodies, tests/ui/derive/enum_payload_all_traits_err.ax, tests/mir/derive_bodies, tests/parse]
+status: doing
+attempts: 1
+paths: [compiler/syntax, compiler/hir/derive.ax, compiler/hir/lower.ax, compiler/hir/mod.ax, compiler/resolve, compiler/resolve_hir, compiler/types/check, compiler/mir/builder.ax, compiler/fmt/cst/mod.ax, tests/selfhost/bundle_common.py, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/drop/gen_drop_tests.py, tests/selfhost/hir/gen_hir_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/lir/gen_lir_tests.py, tests/selfhost/mir/gen_mir_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py, tests/selfhost/resolve_hir/gen_resolve_hir_tests.py, tests/selfhost/typeck/gen_typeck_tests.py, tests/selfhost/typeck_traits/gen_typeck_traits_tests.py, tests/selfhost/verify/gen_verify_tests.py, tests/selfhost/parse/gen_parse_tests.py, tests/selfhost/parse/qa_parse_qa_edge.ax.in, tests/selfhost/parse/qa_parse_terminator_heavy.ax.in, tests/selfhost/resolve/gen_resolve_tests.py, tests/run/derive_bodies, tests/ui/derive/enum_payload_all_traits_err.ax, tests/ui/derive/table_yes_ok.ax, tests/ui/derive/table_copy_clone_err.ax, tests/ui/derive/table_partial_eq_err.ax, tests/ui/derive/table_ord_err.ax, tests/ui/derive/generic_instance_members_err.ax, tests/mir/derive_bodies, tests/parse]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/SPEC-04-core-extensibility.md, tasks/0343, tasks/0509]
 covers: [REQ-CORE-643, REQ-CORE-644, REQ-CORE-645, REQ-CORE-646, REQ-CORE-647, REQ-CORE-648, REQ-CORE-649, REQ-CORE-650, REQ-CORE-653, REQ-CORE-654, REQ-CORE-655, REQ-CORE-656, REQ-CORE-657, REQ-CORE-658, REQ-CORE-659, REQ-CORE-2145, REQ-CORE-2146]
 timeout_min: 300
+started: 2026-12-22 19:23:42
+agent: T558b-impl
 ---
 # T558b — E14.2 — Structural `@derive` generator with correct bodies for enums, tuple structs and generics (replaces the text generator)
 
@@ -68,3 +70,10 @@ always compares equal, and derived `Clone` on an enum does not compile. This tas
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558 cycle 2)
+- 2026-12-22 13:35:59 started (attempt 1) T558b-impl
+- 2026-12-22 14:09:21 paths += 3 tests/ui/derive/table_*.ax (stale 'does not compile yet (T558b)' annotations); orchestrator
+- 2026-12-22 14:26:24 paths += compiler/mir/builder.ax: tuple-struct construction A(5, 1) is not supported by axiomc, needed for derived Clone; orchestrator
+- 2026-12-22 14:36:47 requeue: owner stop for account switch; continue from WIP (not charged: attempt refunded)
+- 2026-12-22 14:36:56 started (attempt 1) T558b-impl
+- 2026-12-22 19:23:42 requeue: restart (not charged: attempt refunded)
+- 2026-12-22 19:23:42 started (attempt 1) T558b-impl

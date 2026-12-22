@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T552, T553, T558]
+depends: [T552, T553, T558, T558a]
 priority: 176
 status: todo
 attempts: 0
@@ -75,3 +75,4 @@ fresh evaluation. A cache hit must be byte-identical (value and diagnostics) to 
 ## Log
 - 2026-12-17 created by architect (T553 follow-up, ADR-0062)
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks
+- 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T558a (T558a's finished edits are uncommitted in files this task also owns or locks)

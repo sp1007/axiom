@@ -1,0 +1,111 @@
+# ADR-0067 — Moving values out of views and arrays, ownership checks of generic instances and trait default bodies
+
+Status: accepted (2026-12-22, architect; owner-delegated decision). D1, D5: Type A/B (implementation and clarification of existing
+rules). D2, D3, D4: Type C (programs accepted today are rejected).
+Revisit: yes — D2 rule 2 (a move out of a `mut_view` with re-initialisation could be forbidden outright, as in Rust) and D4 rule 2
+(element-level tracking is post-v1, REQ-OWN-049).
+
+## Tóm tắt
+
+- **Lỗi:** mã an toàn hiện có thể làm một giá trị bị drop hai lần: `let a = *p` hoặc `let a = p.r` với `p: view<...>` được chấp
+  nhận, kể cả trong vòng lặp, `match p.r { Some(q) => ... }` và hàm generic `fn dup<T>(p: view<T>) -> T { *p }`.
+- **D1:** thân hàm generic được kiểm tra một lần với các ràng buộc của nó, và `build` kiểm tra lại move/khởi tạo trên từng bản cụ
+  thể, như `run` đang làm. T558a được thêm `pipeline.ax` để làm việc này.
+- **D2 (AXS-CAP-012):** không được move ra khỏi `view`. Với `mut_view`, chỉ được move ra nếu chỗ đó được gán lại trên mọi đường đi
+  trước khi hàm kết thúc; trong lúc còn trống thì không được đọc hay cho mượn; nếu panic giữa chừng thì dừng tiến trình thay vì
+  drop hai lần.
+- **D3:** `match view(x)` (scrutinee có kiểu view) gán các phần của giá trị dưới dạng view. Đây là cách thay thế cho mã bị D2 cấm;
+  hiện trình biên dịch chưa hỗ trợ, nên làm trước (T588).
+- **D4:** `[e; N]` với `N >= 2` cần kiểu `Copy`; không được move một phần tử ra khỏi mảng bằng chỉ số.
+- **D5:** thân mặc định của phương thức trong trait phải qua đủ các bước kiểm tra ownership và capability. Hiện `build` bỏ qua, kể cả
+  trường hợp trả về view tới biến cục bộ đã chết.
+- **Thứ tự:** áp dụng trước cho các kiểu có thể gây lỗi bộ nhớ (có `Drop`, chứa `mut_view`, closure, tham số kiểu không có `Copy`),
+  sau đó mới tới mọi kiểu không `Copy` (T594), vì mã std và compiler có thể đang sao chép các struct thường.
+
+## Context
+
+T558a QA round 0 and fix round 1 (`_workspaces/reports/T558a-qa.md`, `T558a-report.md`). Every program below was built with the
+compiler of HEAD `ca4bba63` (`axiomc2.exe` sha256 `ca3e0393...`); `run` and native behave the same unless stated. `R` has a `Drop`.
+
+| Program | Result at HEAD |
+|---|---|
+| `fn f(p: view<R>) { let a = *p; }`, `let a = p.r`, `p[0]` on `view<[R]>`, `let a = h.v.r` with a stored view | accepted, `R` dropped twice |
+| `let a = p.r; let b = p.r;` or `eat(p.r)` in a loop, `p: view<S>` | accepted, dropped three times |
+| `match p.r { Option.Some(q) => q.x, ... }`, `if let Option.Some(q) = p.r` | accepted, dropped twice |
+| `fn dup<T>(p: view<T>) -> T { *p }` with `T = R` | accepted, dropped twice |
+| `let a = p.r` with `p: mut_view<S>`, never, or only on one path, assigned again | accepted, dropped twice |
+| `let a = p.r; see(view(*p)); p.r = ...` | accepted, `see` reads the moved value |
+| `p.r = boom(p.r)`, `boom` panics, `--panic unwind`, `catch_unwind` in the caller | dropped twice |
+| `let a = *p; let b = *p;` with a struct that stores a `mut_view<i32>` | accepted, two live `mut_view`s of one `i32` |
+| `[mut_view(x); 2]` | accepted, two live `mut_view`s of one `i32` |
+| `[R { x: 1 }; 2]`, also `; 1` and `; 0` | `AX_VERIFY_MISSING_DROP` (internal check, wrong message) |
+| `let a = s[i]` with `s: [2]R` | accepted, the other element is never dropped |
+| `match view(p.r) { Option.Some(q) => ... }` | `AX_TYPE_MISMATCH`: there is no way to look at a payload without a move |
+| default trait body returning `view(a)` of its local `a`, or holding a `view` and a `mut_view` of one local | `check` and `build` accept it, `run` rejects it |
+| default trait body with `eat(u.v); eat(u.v);`, `u: H<R>` | `check` and `build` accept it, dropped twice; `run` rejects it |
+
+SPEC-50 AXS-UNS-007 already says that a capability never becomes an owned value unless the type is `Copy` (REQ-CAP-024), that a
+`mut_view` cannot be duplicated (REQ-CAP-018) and that patterns on a view scrutinee bind views (REQ-CAP-012, REQ-EXP-077). T445 made moves
+out of `mut_view` places with later re-initialisation work through run-time drop flags, but nothing requires the re-initialisation.
+
+## Options
+
+### D1 — generic instances
+1. Check at the use only (`copy_req_*`). Not sound alone: drop glue is no expression, and some types cannot be derived at a use.
+2. Re-check every concrete instance only. Sound for moves, but `check` says nothing about an unused generic function.
+3. **Both (chosen).** 4. Forbid `Copy` bounds in `Drop` impls: rejects valid programs and leaves the second gap.
+
+### D2 — moves out of `mut_view`
+1. Forbid, as for `view`. Simplest, but breaks std and tests that rely on T445 (`self.guard = Option.Some(g2)` after a `match`), and needs a safe
+   `replace`/`take` first.
+2. **Allow it when the place is certainly re-initialised (chosen).** It is a forward data-flow check on the place states that exist already.
+3. Keep today's behaviour. Rejected: unsound.
+
+### D3 — patterns through a view
+1. Bind views silently for a scrutinee such as `p.r`. Rejected: REQ-EXP-072 forbids turning a move into a read without a visible view.
+2. **Only a scrutinee whose type is a view binds views: `match view(p.r)`, `match p` (chosen).**
+
+### Scope of the first step
+1. All non-`Copy` types at once. Correct end state, but an unknown number of plain structs in std and compiler are copied this way.
+2. **First the types where a duplicate breaks memory safety, then the rest (chosen).**
+
+## Decision
+
+**D1.** A generic body is checked once under its declared bounds and each use must satisfy those bounds (T558a). In addition `build`
+repeats the move/init check on every concrete instance, before drop elaboration, as `run` does. For T558a this is the block of its report
+in `pipe_build_item_body` (`compiler/driver/pipeline.ax`).
+
+**D2.** SPEC-11 AXS-CAP-012 rules 1 to 3. An *owner-like* type is a non-`Copy` type that, by value and transitively, has a destructor,
+contains a `mut_view`, a closure, a coroutine or an owned `dyn` value, or is a type parameter without a `Copy` bound in scope.
+Violations give the new code `AX_MOVE_OUT_OF_PLACE`. Raw-pointer places are not affected (`unsafe`, SPEC-50).
+
+**D3.** SPEC-11 AXS-CAP-012 rule 4.
+
+**D4.** SPEC-10 AXS-OWN-008. (1) `[e; N]` with `N >= 2`, or with `N` a const parameter, requires a `Copy` element; `N == 1` moves `e`; `N == 0`
+evaluates `e` and drops it once. (2) Moving an element out by index is rejected; the array would be moved as a whole and the other elements lost.
+
+**D5.** The default body of a trait method is an ordinary generic body with `Self` as parameter. All passes that check functions
+(unsafe, init/move, capability, MIR verifier) run on it in `check` and `build`, whether or not an impl uses it.
+
+**Order.** D2 and D4 are enforced for owner-like types first (T589, T590, T593). T594 extends them to every non-`Copy` type after
+migrating std and compiler sources. Until then a plain struct without destructor may still be duplicated; that breaks the rule but not memory safety.
+
+| Decision | Task |
+|---|---|
+| D1 | T558a (after T528a, which edits `pipeline.ax`) |
+| D3 | T588 (before T589: it gives the replacement form) |
+| D2 rule 1 | T589 |
+| D2 rules 2, 3 | T590 |
+| D4 | T593 |
+| D5 | T591 |
+| all non-`Copy` types | T594 |
+
+## Consequences
+- User code that reads a droppable payload with `match p.r { Option.Some(q) => ... }` through a view must write `match view(p.r)`.
+- axiom0 is frozen and keeps the old behaviour, and it cannot compile `match view(...)`. `compiler/` and the std modules in its bundle must not
+  use the new form; they use a raw pointer in `unsafe` where a payload must be inspected in place.
+- `mem.replace` in `std/core/mem.ax` stays `unsafe`; code that uses it is not changed.
+
+## Sources
+SPEC-10 AXS-OWN-002/003/006, SPEC-11 AXS-CAP-001/002/010, SPEC-12 AXS-DROP-003/006/007, SPEC-50 AXS-UNS-007, SPEC-54 AXS-PAN-010..012;
+0124 §16, §19, §36, §42; 0130 §46, §50; REQ-CAP-012, REQ-CAP-018, REQ-CAP-024, REQ-EXP-072, REQ-EXP-077, REQ-OWN-049; ADR-0036, ADR-0066.

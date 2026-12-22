@@ -6,14 +6,16 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
 gate_model: opus
-depends: [T558]
+depends: [T558, T528a]
 priority: 11
 status: todo
 attempts: 0
-paths: [compiler/types/types.ax, compiler/own, compiler/mir/drop.ax, compiler/traits/solver.ax, std/core/iter/iter.ax, std/simd/matrix.ax, std/simd/tensor.ax, std/sync/atomic.ax, std/component/hot_reload/mod.ax, tests/ui/derive/qa_copy_generic_instance_move_err.ax, tests/ui/copy_generic, tests/run/copy_generic]
-spec: [spec/SPEC-10-ownership.md, spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/decisions/ADR-0044-t455-integer-model-gaps.md]
+paths: [compiler/types/types.ax, compiler/own, compiler/mir/drop.ax, compiler/traits/solver.ax, compiler/driver/pipeline.ax, std/component/hot_reload/mod.ax, tests/ui/derive/qa_copy_generic_instance_move_err.ax, tests/ui/copy_generic, tests/run/copy_generic]
+spec: [spec/SPEC-10-ownership.md, spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/decisions/ADR-0044-t455-integer-model-gaps.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CORE-2177]
 timeout_min: 300
+started: 2026-12-22 14:36:54
+unblocks: 1
 ---
 # T558a — E14.2 — `@derive(Copy)` on a generic type is Copy only when the stored members are (double drop in safe code)
 
@@ -37,7 +39,12 @@ native). Rule: SPEC-10 AXS-OWN-003, ADR-0066 D2.
   by-value arguments, where a too-wide answer costs a copy but is not unsafe. Confirm that, leave the file unchanged, and
   say so in the report.
 
+- Per-instance check (ADR-0067 D1): in `pipe_build_item_body` (`compiler/driver/pipeline.ax`), directly before the second
+  `backend_promote_const_aggregates`, insert the block given in `T558a-report.md`, Round 1, "The missing change". `build` then repeats the move/init
+  check on every concrete instance, as `run` does. This closes the double drop through `impl<T: Copy> Drop for D<T>`.
+
 ## Acceptance
+- [ ] `tests/ui/copy_generic/drop_glue_need_build_err.test` passes; without the block in `pipe_build_item_body` it fails (mutation, QA report).
 - [ ] The `xfail: T558a` line is removed from `tests/ui/derive/qa_copy_generic_instance_move_err.ax` and the test passes;
   `grep -rn "xfail: T558a" tests` is empty.
 - [ ] `tests/run/copy_generic` (interp, native, native-O1; exact stdout): the QA program, changed to be valid, prints `drop` once
@@ -49,6 +56,8 @@ native). Rule: SPEC-10 AXS-OWN-003, ADR-0066 D2.
 - [ ] Report `_workspaces/reports/T558a-report.md` with exact `## Files changed`.
 
 ## Out of scope
+- Defects of HEAD found here: moves out of views (T588-T590), trait default bodies (T591), operator results (T592), `[e; N]` (T593), time on nested
+  generics (T595), associated types (T599).
 - Manual `impl Copy` semantics; the derive check itself (T558); derived bodies (T558b).
 - Editing `docs/` or `bootstrap/axiom0/` (frozen at `axiom0-frozen`).
 
@@ -58,5 +67,16 @@ native). Rule: SPEC-10 AXS-OWN-003, ADR-0066 D2.
 - Generated bundles under `tests/std`, `tests/conformance` and `tests/perf` contain `CasResult<T>`; the harness regenerates them, never
   edit them. If a further file needs a bound, report it as a path gap instead of editing it.
 
+- State after fix round 1 (2026-12-22): everything except the block above is written, uncommitted, in the main tree, and also in `build-snap-T558a/`. Do not rewrite
+  or revert it. Apply the block to the `pipeline.ax` of HEAD after T528a, refresh the snapshot, build, run the task gate, and extend the report (round 1). The A+B
+  numbers there come from a tree without T528a and T558b, so run the gate again.
+- If T558b is accepted first, check that `Copy` impls built by its generator (`compiler/syntax/derive.ax`) still go through `type_copy_facts` in the solver.
+- `iter.ax`, `matrix.ax`, `tensor.ax` and `atomic.ax` were audited without a change and are no longer in `paths:` (T559a works in `std/core`).
+
 ## Log
 - 2026-12-22 created by architect (unblock-T558 cycle 2)
+- 2026-12-22 13:35:59 started (attempt 1) T558a-impl
+- 2026-12-22 14:36:46 requeue: owner stop for account switch; continue from WIP (not charged: attempt refunded)
+- 2026-12-22 14:36:54 started (attempt 1) T558a-impl
+- 2026-12-22 23:15:43 block: fix round 1: needs compiler/driver/pipeline.ax in paths (per-instance ownership check in pipe_build_item_body); T528a is editing that file
+- 2026-12-22 23:36:55 unblocked (cycle 1) --note pipeline.ax added, waits for T528a (ADR-0067)

@@ -45,6 +45,13 @@ Reinitialization restores ownership only for the assigned path, never for a wide
   `UNINIT` it is `AX_INIT_USE_UNINIT`. Only a whole assignment `a = [...]` reinitializes the array.
   (Clarification from triage-1122; implemented by T498e.)
 
+### AXS-OWN-008: Array Repeat and Element Moves
+- `[e; N]` with `N >= 2`, or with `N` a const parameter, requires a `Copy` element type (`AX_TRAIT_UNSATISFIED_BOUND` at `e`). `N == 1` moves `e`
+  into the array. `N == 0` evaluates `e` and drops it once.
+- A non-`Copy` element cannot be moved out of an array by index, constant or not: `let a = s[i]` is `AX_MOVE_OUT_OF_PLACE`. The array would be
+  moved as a whole and its other elements never dropped (element-level tracking is post-v1, REQ-OWN-049).
+- Enforced first for owner-like types (AXS-CAP-012) by T593, for every non-`Copy` type by T594. [ADR-0067 D4]
+
 ### AXS-OWN-007: Path Sensitivity at Control-Flow Joins
 Ownership analysis must track state across branches. If a place is `OWNED` on one branch and `MOVED` on another, its state at the join point is conditionally moved, and any subsequent unconditional read is invalid without reinitialization.
 
@@ -67,6 +74,9 @@ The MIR (Mid-level IR) must carry enough structural information to enact these r
 | AXS-OWN-006 | `let a = NonCopy(); let b = a; a = NonCopy(); let c = a;` | Yes | T047 |
 | AXS-OWN-006 | `let mut hs: [2]H = [mk(), mk()]; let t = hs; hs[0] = mk(); let u = hs[1].n;` | No (`AX_MOVE_USE_AFTER_MOVE` at `hs[0]`) | T498e |
 | AXS-OWN-006 | `let mut hs: [2]H = [mk(), mk()]; let t = hs; hs = [mk(), mk()]; let u = hs[1].n;` | Yes | T498e |
+| AXS-OWN-008 | `[R { x: 1 }; 2]` with `R: Drop`; `[mut_view(x); 2]` | No (`AX_TRAIT_UNSATISFIED_BOUND`) | T593 |
+| AXS-OWN-008 | `[R { x: 1 }; 1]`, `[R { x: 1 }; 0]` | Yes (each `R` dropped once) | T593 |
+| AXS-OWN-008 | `let s = [R { x: 1 }, R { x: 2 }]; let a = s[0];` | No (`AX_MOVE_OUT_OF_PLACE`) | T593 |
 | AXS-OWN-007 | `let a = NonCopy(); if c { let b = a; } let d = a;` | No (Maybe moved) | T046 |
 
 ## References

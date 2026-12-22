@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T557]
 priority: 177
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/core, tests/std/core_impls]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/SPEC-41-floating-point.md]
 covers: []
+started: 2026-12-22 23:16:15
+agent: T559a-impl
 ---
 # T559a — E14.2 — std.core trait impls for floats, i128/u128, `Str` and `()`; `Clone` for primitives; `PartialOrd` and `Default`
 
@@ -39,3 +41,4 @@ The impls in std agree with the derive field rule (SPEC-61 AXS-RFL-021 §3) and 
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558 cycle 2)
+- 2026-12-22 23:16:15 started (attempt 1) T559a-impl
