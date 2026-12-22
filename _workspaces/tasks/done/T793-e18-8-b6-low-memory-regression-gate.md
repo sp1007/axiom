@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T790]
 priority: 60
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tools/memgate.py, tests/perf/memory, .claude/skills/axiom-tasks/scripts/fullrun.py, .claude/skills/axiom-tasks/scripts/selftest.py]
 spec: [spec/SPEC-76-performance-contract.md, spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-22 09:15:18
+finished: 2026-12-22 10:39:15
 ---
 # T793 — E18.8 — Automatic B6 gate: `--low-memory` self-build peak in full runs and phase gates
 
@@ -42,3 +44,5 @@ only by the manual `certify.py`. Make it part of the regression gate (SPEC-76 AX
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558 cycle 2)
+- 2026-12-22 09:15:18 started (attempt 1) T793-impl
+- 2026-12-22 10:39:15 accepted by QA -> done

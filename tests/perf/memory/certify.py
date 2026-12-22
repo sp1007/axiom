@@ -134,23 +134,10 @@ def cref(c, runs, tmp):
 
 
 def selfbuild(c, compiler, runs, tmp, build_dir):
-    bundle_text = (build_dir / "dir_stage3_O1" / "axiomc_bundle.ax").read_bytes()
-    env = bootstrap.clean_bootstrap_env()
+    bundle = build_dir / "dir_stage3_O1" / "axiomc_bundle.ax"
 
     def one(low):
-        def fn():
-            d = Path(tmp) / ("self_lm" if low else "self")
-            d.mkdir(exist_ok=True)
-            bundle = d / "axiomc_bundle.ax"
-            bundle.write_bytes(bundle_text)
-            r = bootstrap.run_stage_build("certify_selfbuild_O1", str(compiler), str(bundle), str(d / "axiomc3.exe"),
-                                          str(ROOT / "std"), bootstrap.DEFAULT_STACK_RESERVE, "O1", False, str(d), env,
-                                          low_memory=low)
-            if r["rc"] != 0:
-                return {"error": r["stderr"][-600:]}
-            return {"rss_mb": r["peak_mb"], "ws_mb": r["peak_ws_mb"], "commit_mb": r["peak_commit_mb"],
-                    "sha256": r["sha256"][:16]}
-        return fn
+        return lambda: memgate.measure_selfbuild(compiler, bundle, ROOT, tmp, low, "certify_selfbuild_O1")
     for i in range(1, runs + 1):
         c.measure("b5_selfbuild_O1", i, one(False))
         c.measure("b6_selfbuild_low_memory", i, one(True))

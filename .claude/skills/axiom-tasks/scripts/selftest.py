@@ -993,6 +993,59 @@ sys.exit(99)
     sh(["git", "worktree", "prune"], d)
 
 
+# =============================================================== repo E (fullrun.py memgate step, B6 required)
+MEMGATE_STUB = '''import json, sys
+here = __file__.replace("memgate.py", "stub_rows.json")
+rows = json.load(open(here))
+if "--build-log-low-memory" in sys.argv:
+    open(here + ".lm", "w").write(sys.argv[sys.argv.index("--build-log-low-memory") + 1])
+json.dump({"rows": rows, "milestone": "M2"}, open(sys.argv[sys.argv.index("--json-out") + 1], "w"))
+sys.exit(1 if any(r["status"] == "FAIL" for r in rows) else 0)
+'''
+
+
+def test_e():
+    e = new_repo("E")
+    state = "_workspaces/fullrun-state.json"
+    write(e, "tools/memgate.py", MEMGATE_STUB)
+    write(e, state, json.dumps({"last_full_commit": "HEAD", "running": None, "runs_started": 0}))
+    commit_all(e)
+
+    def fr(*args):
+        return sh([sys.executable, os.path.join(e, SCRIPTS, "fullrun.py"), *args], e)
+
+    def rows(*pairs):
+        write(e, "tools/stub_rows.json", json.dumps([{"id": i, "status": s} for i, s in pairs]))
+
+    def running():
+        with open(os.path.join(e, state), encoding="utf-8") as fh:
+            return json.load(fh)["running"]
+
+    b5, b6 = "b5_selfbuild_O1", "b6_selfbuild_low_memory"
+    rc, out = fr("plan", "--full")
+    check("T793 fullrun plan names the B6 low-memory self-build", rc == 0 and "B6 --low-memory self-build" in out, out)
+    fr("start")
+    check("T793 a new sweep carries b6_required", running().get("b6_required") is True)
+    rows((b5, "PASS"))
+    rc, out = fr("memgate", "--build-log", "x.log")
+    check("T793 memgate without a B6 row is recorded as b6_pass false",
+          rc == 0 and running()["memgate"]["b6_pass"] is False, out)
+    rc, out = fr("finish", "--clean")
+    check("T793 finish --clean refused when B6 was not measured", rc == 1 and "B6" in out and running() is not None, out)
+    rows((b5, "PASS"), (b6, "FAIL"))
+    rc, out = fr("memgate", "--build-log", "x.log")
+    rc, out = fr("finish", "--clean")
+    check("T793 finish --clean refused when B6 fails", rc == 1 and b6 in out and running() is not None, out)
+    rows((b5, "PASS"), (b6, "PASS"))
+    rc, out = fr("memgate", "--build-log", "x.log", "--build-log-low-memory", "lm.log")
+    with open(os.path.join(e, "tools", "stub_rows.json.lm"), encoding="utf-8") as fh:
+        passed_log = fh.read()
+    check("T793 memgate passes the --low-memory log through as an absolute path",
+          rc == 0 and os.path.isabs(passed_log) and passed_log.endswith("lm.log"), out + passed_log)
+    rc, out = fr("finish", "--clean")
+    check("T793 finish --clean accepted with a passing B6", rc == 0 and running() is None, out)
+
+
 def main():
     rmtree(TR)
     os.makedirs(TR)
@@ -1001,6 +1054,7 @@ def main():
     test_b()
     test_c()
     test_d()
+    test_e()
     bad = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(bad)}/{len(results)} checks passed")
     for n in bad:
@@ -1008,7 +1062,7 @@ def main():
     if "--keep" in sys.argv:
         print("kept:", TR)
     else:
-        for name in ("A", "B", "C", "D"):  # drop snapshot worktrees cleanly before deleting
+        for name in ("A", "B", "C", "D", "E"):  # drop snapshot worktrees cleanly before deleting
             sh(["git", "worktree", "prune"], os.path.join(TR, name))
         rmtree(TR)
     return 1 if bad else 0

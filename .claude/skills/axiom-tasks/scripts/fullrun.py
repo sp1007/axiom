@@ -12,8 +12,10 @@
   fullrun.py show
   fullrun.py plan [--full]  dry run: print the tier that would run and its steps (incl. memgate); records nothing
   fullrun.py memgate --build-log <log> [--build-log <log2>] [--compiler PATH] [--root DIR]
-                            run `tools/memgate.py --corpus full` (T781: memory baseline + ratchet, B1-B5; B5 comes
-                            from the fixed-point build log of the sweep) and record the result in the running sweep
+                     [--build-log-low-memory <log>] [--bundle FILE]
+                            run `tools/memgate.py --corpus full` (T781/T793: memory baseline + ratchet, B1-B6; B5 comes
+                            from the fixed-point build log of the sweep, B6 is one `--low-memory` self-build of the
+                            bundle that build left next to the compiler) and record the result in the running sweep
 
 Tiers (owner decision 2026-11-14):
   - Tier 1 ('non-selfhost'): triggered every `threshold` (default 25) accepted tasks; runs all
@@ -23,6 +25,8 @@ Tiers (owner decision 2026-11-14):
 Both tiers also run `memgate --corpus full` (T781, ADR-0064 D6): a sweep started by this version carries
 `memgate_required`, and `finish --clean` is refused until `fullrun.py memgate` recorded a PASS for it
 (`--skip-memgate` overrides, logged in the state file; a failing memgate is a regression like a failing test).
+Since T793 a sweep also carries `b6_required`: the recorded memgate must contain a passing B6
+(`b6_selfbuild_low_memory`, 512 MB under M2), so `finish --clean` is refused without that measurement.
 """
 import datetime as dt
 import json
@@ -34,6 +38,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), *[".."] * 4))
 STATE = os.path.join(ROOT, "_workspaces", "fullrun-state.json")
 DEFAULT_THRESHOLD = 25
+B6_ID = "b6_selfbuild_low_memory"
 
 
 def git(*args):
@@ -97,9 +102,10 @@ def plan(st, full):
     else:
         print(f"  2. python {me} non-selfhost-ids <ids-file> --root .  then  python tools/axtest.py --id-file <ids-file> "
               "--gate -j 2 --exclude-requires axiom0-internal --baseline _workspaces/baseline-failures.txt --json ...")
-    print("  3. python tools/build_axiomc.py --out build --stage 3 --opt O1 > <build-log>   (the fixed-point build; B5 source)")
+    print("  3. python tools/build_axiomc.py --out build --stage 3 --opt O1 > <build-log>   (the fixed-point build; B5 source: a stage reused from the cache has no peak)")
     print(f"  4. python {me} memgate --build-log <build-log> --compiler build/axiomc2.exe   "
-          "(= tools/memgate.py --corpus full: B1-B4 compiled + B5 from the log; baseline x1.02 deterministic, x1.15 RSS, milestone caps)")
+          "(= tools/memgate.py --corpus full: B1-B4 compiled + B5 from the log + B6 --low-memory self-build, 13-18 min, alone; "
+          "baseline x1.02 deterministic, x1.15 RSS, milestone caps)")
     print(f"  5. python {me} finish --clean   (refused unless step 4 recorded a PASS)")
     return 0
 
@@ -107,12 +113,14 @@ def plan(st, full):
 def run_memgate(st, args):
     """`fullrun.py memgate`: run memgate --corpus full and record the result in the running sweep."""
     import tempfile
-    root, compiler, logs = ROOT, None, []
+    root, compiler, logs, passthrough = ROOT, None, [], []
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--root", "--compiler", "--build-log") and i + 1 < len(args):
-            if a == "--root":
+        if a in ("--root", "--compiler", "--build-log", "--build-log-low-memory", "--bundle") and i + 1 < len(args):
+            if a in ("--build-log-low-memory", "--bundle"):
+                passthrough += [a, os.path.abspath(args[i + 1])]
+            elif a == "--root":
                 root = os.path.abspath(args[i + 1])
             elif a == "--compiler":
                 compiler = args[i + 1]
@@ -132,13 +140,15 @@ def run_memgate(st, args):
     if compiler:
         cmd += ["--compiler", compiler]
     for lg in logs:
-        cmd += ["--build-log", lg]
+        cmd += ["--build-log", os.path.abspath(lg)]
+    cmd += passthrough
     rc = subprocess.run(cmd, cwd=root).returncode
-    failing, milestone = [], None
+    failing, milestone, passed = [], None, []
     try:
         with open(jpath, encoding="utf-8") as f:
             doc = json.load(f)
         failing = [r["id"] for r in doc.get("rows", []) if r["status"] == "FAIL"]
+        passed = [r["id"] for r in doc.get("rows", []) if r["status"] == "PASS"]
         milestone = doc.get("milestone")
     except (OSError, ValueError):
         pass
@@ -149,7 +159,7 @@ def run_memgate(st, args):
             pass
     run = st.get("running")
     if run:
-        run["memgate"] = {"exit": rc, "failing": failing, "milestone": milestone,
+        run["memgate"] = {"exit": rc, "failing": failing, "milestone": milestone, "b6_pass": B6_ID in passed,
                           "at": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
         save(st)
     else:
@@ -192,6 +202,7 @@ def main():
             "n": n,
             "mode": mode,
             "memgate_required": True,
+            "b6_required": True,
             "commit": git("rev-parse", "HEAD"),
             "since": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
@@ -205,11 +216,17 @@ def main():
             return 1
         if "--clean" in sys.argv:
             mg = run.get("memgate")
-            if run.get("memgate_required") and not (mg and mg.get("exit") == 0):
+            b6_missing = bool(run.get("b6_required") and mg and mg.get("exit") == 0 and not mg.get("b6_pass"))
+            if run.get("memgate_required") and (not (mg and mg.get("exit") == 0) or b6_missing):
                 if "--skip-memgate" in sys.argv:
                     run["memgate_skipped"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
                 else:
-                    why = "memgate FAILED (%s)" % " ".join(mg.get("failing") or ["see its output"]) if mg else "memgate was not run"
+                    if b6_missing:
+                        why = "memgate did not measure B6 (%s)" % B6_ID
+                    elif mg:
+                        why = "memgate FAILED (%s)" % " ".join(mg.get("failing") or ["see its output"])
+                    else:
+                        why = "memgate was not run"
                     print("finish --clean refused: %s for sweep %s. Run `fullrun.py memgate --build-log <fixed-point build log>` "
                           "(fix or baseline-ratchet a regression), or pass --skip-memgate." % (why, run["n"]), file=sys.stderr)
                     return 1

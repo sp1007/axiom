@@ -2,6 +2,7 @@
 """memgate - compiler memory baseline and ratchet (T781; ADR-0064 D6, SPEC-76 AXS-MEM-003, REQ-OWNER-012).
 
     python tools/memgate.py --corpus small|full [--compiler PATH] [--build-log LOG ...] [--root DIR]
+                            [--build-log-low-memory LOG ...] [--bundle FILE]
                             [--baseline FILE] [--caps FILE] [--milestone M0|M1|M2] [--runs N]
                             [--update-baseline [--allow-raise ADR-NNNN]] [--json-out FILE] [--only ID ...]
 
@@ -11,6 +12,16 @@ temporary directory, never committed) are compiled one at a time with `build -O<
 `mem: total` line (`arenas=` deterministic bytes, `heap_peak=` once T779 prints it, `peak_rss=` MB). B5 (corpus
 `full`) is parsed from the `SEED-A/STAGE1/STAGE2/STAGE3 ... peak_ws=..MB, peak_commit=..MB` lines of a
 `tools/build_axiomc.py` / `tools/bootstrap.py` log (`--build-log`, repeatable).
+
+B6 (corpus `full`; T793, ADR-0064 D2/D5) is the peak of the axiomc self-build with `--low-memory` (parent and per-unit
+children together). It is measured by compiling the axiomc bundle once: `--bundle`, else the `axiomc_bundle.ax` that
+the fixed-point build left in `dir_stage3_O1/` (or `dir_stage2_O1/`) next to the compiler. A log of a
+`build_axiomc.py --low-memory` run may replace the compile (`--build-log-low-memory`; the OK lines do not say that the
+flag was on, so such a log is named explicitly and is never read for B5). A B6 that cannot be measured is a FAIL. The
+ratio of its wall time to the default self-build (`wall=` of the `--build-log`) is printed as information only.
+
+`warn` in caps.json names early-warning levels (B5: 970 MB of the 1024 MB cap): a WARN line, never a verdict.
+Stages a log reports with a zero peak (reused from a cache, nothing was compiled) are not measurements.
 
 A workload FAILS when a deterministic number (`arenas_bytes`, `heap_peak_bytes`) exceeds baseline x 1.02, its RSS
 exceeds baseline x 1.15, a number exceeds the cap of the active milestone (`tests/perf/memory/caps.json`), the
@@ -56,6 +67,9 @@ ADR_RE = re.compile(r"^ADR-(\d{4})$")
 TOTAL_RE = re.compile(r"^mem: total (?P<rest>.*)$", re.M)
 LOG_RE = re.compile(r"^(?P<stage>SEED-A|STAGE[123])(?: \((?P<opt>O\d)\))? OK:.*?"
                     r"peak_ws=(?P<ws>[\d.]+)MB, peak_commit=(?P<commit>[\d.]+)MB", re.M)
+WALL_RE = re.compile(r"\bwall=([\d.]+)s")
+LOW_MEM_KIND = "selfbuild_low_memory"
+BUNDLE_DIRS = ("dir_stage3_O1", "dir_stage2_O1")     # where build_axiomc.py leaves the axiomc bundle, newest first
 
 
 class MemgateError(Exception):
@@ -100,20 +114,94 @@ def parse_build_log(text):
     out = []
     for m in LOG_RE.finditer(text):
         ws, cm = float(m.group("ws")), float(m.group("commit"))
-        out.append({"stage": m.group("stage"), "opt": m.group("opt"), "ws_mb": ws, "commit_mb": cm,
-                    "rss_mb": max(ws, cm)})
+        rec = {"stage": m.group("stage"), "opt": m.group("opt"), "ws_mb": ws, "commit_mb": cm, "rss_mb": max(ws, cm)}
+        wall = WALL_RE.search(m.group(0))
+        if wall:
+            rec["wall_s"] = float(wall.group(1))
+        out.append(rec)
     return out
 
 
 def b5_measurement(records, wl):
     """Numbers of the buildlog workload `wl` from parsed log records: the maximum RSS over the stages the workload
     names (and its opt level), or None when the log has none of them."""
-    sel = [r for r in records if r["stage"] in wl["stages"] and (wl.get("log_opt") is None or r["opt"] == wl["log_opt"])]
+    sel = log_stages(records, wl)
     if not sel:
         return None
     best = max(sel, key=lambda r: r["rss_mb"])
-    return {"rss_mb": round(best["rss_mb"], 1), "ws_mb": best["ws_mb"], "commit_mb": best["commit_mb"],
-            "source": "%s%s" % (best["stage"], (" (%s)" % best["opt"]) if best["opt"] else "")}
+    out = {"rss_mb": round(best["rss_mb"], 1), "ws_mb": best["ws_mb"], "commit_mb": best["commit_mb"],
+           "source": "%s%s" % (best["stage"], (" (%s)" % best["opt"]) if best["opt"] else "")}
+    if "wall_s" in best:
+        out["wall_s"] = best["wall_s"]
+    return out
+
+
+def log_stages(records, wl):
+    """The records of the stages (and opt level) `wl` names that really compiled something (peak > 0)."""
+    return [r for r in records if r["stage"] in wl["stages"] and r["rss_mb"] > 0
+            and (wl.get("log_opt") is None or r["opt"] == wl["log_opt"])]
+
+
+def find_bundle(compiler, explicit=None):
+    """The axiomc bundle B6 compiles: `explicit`, else the one of the fixed-point build next to the compiler."""
+    if explicit:
+        p = Path(explicit)
+        return p if p.is_file() else None
+    for d in BUNDLE_DIRS:
+        p = Path(compiler).parent / d / "axiomc_bundle.ax"
+        if p.is_file():
+            return p
+    return None
+
+
+def measure_selfbuild(compiler, bundle, root, tmp, low_memory, label="memgate_selfbuild_O1"):
+    """One -O1 self-build of `bundle` by `compiler` (also used by tests/perf/memory/certify.py). The peak is taken by
+    tools/bootstrap.py (with `low_memory`: the Win32 job object, parent and children together), which also keeps heavy
+    stages from running concurrently (AXS-MEM-009). Returns the numbers, or {"error": text}."""
+    sys.path.insert(0, str(HERE))
+    import bootstrap  # noqa: WPS433
+    d = Path(tmp) / ("self_lm" if low_memory else "self")
+    d.mkdir(parents=True, exist_ok=True)
+    local = d / "axiomc_bundle.ax"
+    local.write_bytes(Path(bundle).read_bytes())
+    try:
+        r = bootstrap.run_stage_build(label, str(Path(compiler).resolve()), str(local), str(d / "axiomc3.exe"),
+                                      str(Path(root) / "std"), bootstrap.DEFAULT_STACK_RESERVE, "O1", False, str(d),
+                                      bootstrap.clean_bootstrap_env(), low_memory=low_memory)
+    except OSError as e:
+        return {"error": "cannot run the self-build: %s" % e}
+    if r["rc"] != 0:
+        return {"error": "self-build exited %d: %s" % (r["rc"], (r["stderr"] or r["stdout"])[-600:].strip())}
+    if r["peak_mb"] <= 0:
+        return {"error": "the host reported no peak memory for the self-build"}
+    return {"rss_mb": round(r["peak_mb"], 1), "ws_mb": round(r["peak_ws_mb"], 1), "commit_mb": round(r["peak_commit_mb"], 1),
+            "wall_s": round(r["wall_s"], 2), "sha256": r["sha256"][:16]}
+
+
+def b6_wall_note(rows_measured, records, workloads):
+    """Information line: B6 wall time / median wall time of the default self-build stages of the build log."""
+    for wl in workloads:
+        m = rows_measured.get(wl["id"], {})
+        if wl["kind"] != LOW_MEM_KIND or "wall_s" not in m:
+            continue
+        walls = sorted(r["wall_s"] for r in log_stages(records, wl) if r.get("wall_s", 0) > 0)
+        if not walls:
+            return ["- info %s: wall %.1f s; no default self-build wall time in the build log to compare with" % (wl["id"], m["wall_s"])]
+        mid = (walls[(len(walls) - 1) // 2] + walls[len(walls) // 2]) / 2.0
+        return ["- info %s: wall %.1f s / default self-build %.1f s = %.2f x (information only, never a verdict)"
+                % (wl["id"], m["wall_s"], mid, m["wall_s"] / mid)]
+    return []
+
+
+def warnings_of(measured, warn_map):
+    """WARN lines for numbers above the early-warning level of caps.json `warn` (no effect on the verdict)."""
+    out = []
+    for wid, lim in sorted(warn_map.items()):
+        m = measured.get(wid, {})
+        for k, level in sorted(lim.items()):
+            if k in m and m[k] > level:
+                out.append("- WARN %s: %s %.1f above the early-warning level %.1f" % (wid, k, m[k], level))
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -376,6 +464,9 @@ def build_parser():
     ap.add_argument("--caps", default=None, help="default <root>/%s/caps.json" % MEM_DIR)
     ap.add_argument("--milestone", default=None, help="override the `active` milestone of caps.json")
     ap.add_argument("--build-log", action="append", default=[], metavar="LOG", help="build_axiomc.py/bootstrap.py output (B5)")
+    ap.add_argument("--build-log-low-memory", action="append", default=[], metavar="LOG",
+                    help="output of a `build_axiomc.py --low-memory` run: B6 is read from it instead of compiled")
+    ap.add_argument("--bundle", default=None, help="axiomc bundle B6 compiles (default: the one next to the compiler)")
     ap.add_argument("--runs", type=int, default=2, help="compiles per workload (default 2: determinism + min RSS)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds per compile")
     ap.add_argument("--only", nargs="*", default=None, metavar="ID", help="restrict to these workload ids")
@@ -404,11 +495,13 @@ def run(opts):
     fake = opts.fake or os.environ.get("MEMGATE_FAKE") == "1"
     compiler = None
     records = []
+    lm_records = []
     if fake:
         det = float(os.environ.get("MEMGATE_FAKE_DET_PCT", "0"))
         rss = float(os.environ.get("MEMGATE_FAKE_RSS_PCT", "0"))
     else:
-        needs_compile = any(w["kind"] == "compile" for w in wls)
+        needs_compile = any(w["kind"] == "compile" or (w["kind"] == LOW_MEM_KIND and not opts.build_log_low_memory)
+                            for w in wls)
         needs_log = any(w["kind"] == "buildlog" for w in wls)
         if needs_compile:
             compiler = Path(opts.compiler) if opts.compiler else root / "build" / "axiomc2.exe"
@@ -419,9 +512,10 @@ def run(opts):
         if needs_log:
             if not opts.build_log:
                 raise MemgateError("corpus %s measures B5: pass the build log(s) with --build-log" % opts.corpus)
-            for lp in opts.build_log:
+        for paths, into in ((opts.build_log, records), (opts.build_log_low_memory, lm_records)):
+            for lp in paths:
                 try:
-                    records += parse_build_log(Path(lp).read_bytes().decode("utf-8", "replace"))
+                    into += parse_build_log(Path(lp).read_bytes().decode("utf-8", "replace"))
                 except OSError as e:
                     raise MemgateError("cannot read build log %s: %s" % (lp, e))
     measured = {}
@@ -432,6 +526,18 @@ def run(opts):
                 m = measure_fake(wl, base.get("workloads", {}), det, rss)
             elif wl["kind"] == "compile":
                 m = measure_compile(compiler, wl, root, tmp, max(1, opts.runs), opts.timeout, opts.launcher)
+            elif wl["kind"] == LOW_MEM_KIND and opts.build_log_low_memory:
+                m = b5_measurement(lm_records, wl)
+                if m is None:
+                    m = {"error": "no %s line for %s with a peak in the --low-memory build log(s)" % (
+                        "/".join(wl["stages"]), wl.get("log_opt"))}
+            elif wl["kind"] == LOW_MEM_KIND:
+                bundle = find_bundle(compiler, opts.bundle)
+                if bundle is None:
+                    m = {"error": "no axiomc bundle: %s (run tools/build_axiomc.py --stage 3, or pass --bundle)"
+                         % (opts.bundle or " or ".join(str(compiler.parent / d / "axiomc_bundle.ax") for d in BUNDLE_DIRS))}
+                else:
+                    m = measure_selfbuild(compiler, bundle, root, tmp, True)
             else:
                 m = b5_measurement(records, wl)
                 if m is None:
@@ -453,12 +559,14 @@ def run(opts):
             base["recorded"] = {"date": datetime.date.today().isoformat(), "machine": machine_info(),
                                 "compiler": compiler.name if compiler else None,
                                 "compiler_sha256": sha256_prefix(compiler) if compiler else None,
-                                "build_logs": [Path(p).name for p in opts.build_log]}
+                                "build_logs": [Path(p).name for p in opts.build_log + opts.build_log_low_memory]}
             bpath.parent.mkdir(parents=True, exist_ok=True)
             bpath.write_text(json.dumps(base, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
         extra.append("baseline %s: %s" % (bpath, ("%d change(s)" % len(changes)) if changes else "unchanged (nothing lowered or recorded)"))
         for wid, k, old, new, what in changes:
             extra.append("- baseline %s %s.%s: %s -> %s" % (what, wid, k, "(none)" if old is None else old, new))
+    extra += warnings_of(measured, caps.get("warn", {}))
+    extra += b6_wall_note(measured, records, wls)
     rows = compare(measured, base.get("workloads", {}), cap_map)
     md = report(rows, ms, opts.corpus, extra)
     result = {"schema": 1, "tool": "memgate", "corpus": opts.corpus, "milestone": ms, "fake": fake,
