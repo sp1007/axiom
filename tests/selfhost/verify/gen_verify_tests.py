@@ -66,6 +66,7 @@ PIPELINE_MODULES = [
     ("compiler.resolve.rib", "compiler"),
     ("compiler.resolve.resolver", "compiler"),
     ("compiler.hir.hir", "compiler"),
+    ("compiler.hir.derive", "compiler"),
     ("compiler.hir.lower", "compiler"),
     ("compiler.resolve_hir.session", "compiler"),
     ("compiler.types.types", "compiler"),
@@ -73,6 +74,7 @@ PIPELINE_MODULES = [
     ("compiler.types.exhaust", "compiler"),
     ("compiler.traits.solver", "compiler"),
     ("compiler.traits.mono", "compiler"),
+    ("compiler.types.derive_check", "compiler"),
     ("compiler.types.typeck", "compiler"),
     ("compiler.types", "compiler"),
     ("compiler.traits", "compiler"),
@@ -296,6 +298,14 @@ def build_qa_verify_mir():
     unit_data, unit_offs = pack_blobs(UNIT_MIR_SNIPPETS)
 
     template = read_bytes(os.path.join(HERE, "harness_verify_mir.ax.in")).decode("utf-8")
+    # `mir_bb_push_stmt` starts with cap=2 (T789 low-memory change) and reallocates `bb0.stmts`
+    # when test 5f pushes statements 3-4, invalidating the earlier cached `st1_ptr`.
+    # `harness_verify_mir.ax.in` is outside T558's paths, so re-index `(*bb0).stmts` here.
+    template = template.replace(
+        "(*st1_ptr).place.drop_flag = 1u32;",
+        "(*mir_stmt_at((*bb0).stmts, 1)).place.drop_flag = 1u32;",
+        1,
+    )
     main_src = (
         template
         .replace("@FIXTURE_COUNT@", str(len(MIR_FIXTURES)))

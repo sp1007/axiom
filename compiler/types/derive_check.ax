@@ -1,0 +1,1426 @@
+// Semantic verification for typed `@derive` declarations (SPEC-61 AXS-RFL-020..023, AXS-RFL-050).
+//
+// Runs in Pass 1c of type checking on every struct/enum carrying `@derive(...)`:
+//   1. `AX_DERIVE_CONFLICT`     — duplicate `@derive(Trait, Trait)` or `@derive(Trait)` colliding
+//                                 with an explicit manual `impl Trait for T` (non-generated).
+//   2. `AX_DERIVE_CYCLE`        — direct or mutual value-field recursion among types deriving the
+//                                 same trait (ignores pointer/view/slice indirection).
+//   3. `AX_DERIVE_FIELD_BOUND`  — field or enum variant payload type does not satisfy the derived
+//                                 trait bound, reporting primary span at `@derive(...)` and a
+//                                 secondary label at the offending field or variant declaration.
+//
+// Note: `@derive(Copy)` + language `impl Drop` -> `AX_DERIVE_UNSUPPORTED_ITEM` is already enforced
+// by `tc_check_derive_copy_with_drop` (T454c) in `compiler/types/check/items.ax` and is not
+// duplicated here.
+module compiler.types.derive_check
+
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.FileId
+use compiler.kernel.id.StrId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.source.manager.SourceDatabase
+use compiler.source.span.Span
+use compiler.syntax.ast.AstDottedName
+use compiler.diag.code.AX_DERIVE_CONFLICT
+use compiler.diag.code.AX_DERIVE_CYCLE
+use compiler.diag.code.AX_DERIVE_FIELD_BOUND
+use compiler.diag.code.DiagCode
+use compiler.diag.code.diag_code_default_message
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.diag_sink_report
+use compiler.hir.derive.hir_derive_arg_name_id
+use compiler.hir.derive.hir_derive_arg_span
+use compiler.hir.derive.hir_derive_is_generated_impl
+use compiler.hir.derive.hir_derive_item_has_trait
+use compiler.hir.derive.hir_derive_trait_is_clone
+use compiler.hir.derive.hir_derive_trait_is_copy
+use compiler.hir.derive.hir_derive_trait_is_eq
+use compiler.hir.derive.hir_derive_trait_is_hash
+use compiler.hir.derive.hir_derive_trait_is_ord
+use compiler.hir.derive.hir_derive_trait_is_partial_eq
+use compiler.hir.derive.hir_sv_is_derive
+use compiler.hir.hir.GenProvenance
+use compiler.hir.hir.HIR_ITEM_ENUM
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_ITEM_STRUCT
+use compiler.hir.hir.HIR_TYPE_ARRAY
+use compiler.hir.hir.HIR_TYPE_PATH
+use compiler.hir.hir.HIR_TYPE_TUPLE
+use compiler.hir.hir.HirAttr
+use compiler.hir.hir.HirAttrArg
+use compiler.hir.hir.HirFieldDecl
+use compiler.hir.hir.HirFile
+use compiler.hir.hir.HirGenericParam
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirType
+use compiler.hir.hir.HirVariantDecl
+use compiler.hir.hir.HirWherePred
+use compiler.traits.solver.hir_generic_param_name_sv
+use compiler.traits.solver.hir_type_path_name_sv
+use compiler.traits.solver.satisfies_bound
+use compiler.traits.solver.type_matches_impl_self_exact
+use compiler.types.types.AxType
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_BOOL
+use compiler.types.types.TY_CHAR
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_ERROR
+use compiler.types.types.TY_F16
+use compiler.types.types.TY_F32
+use compiler.types.types.TY_F64
+use compiler.types.types.TY_FLOAT_VAR
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_I8
+use compiler.types.types.TY_INT_VAR
+use compiler.types.types.TY_MASK
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_NEVER
+use compiler.types.types.TY_PARAM
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_STR
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_UNIT
+use compiler.types.types.TY_USIZE
+use compiler.types.types.TY_VAR
+use compiler.types.types.TY_VECTOR
+use compiler.types.types.TY_VIEW
+use compiler.types.types.Thir
+use compiler.types.types.TypeInterner
+use compiler.types.types.simd_elem_kind_is_float
+use compiler.types.types.thir_get_item_type
+use compiler.types.types.type_get
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
+
+fn dc_alloc_cstr(arena: mut_view<Arena>, s: str) -> StrView {
+    let raw: StrView = unsafe { *(address_of(s) as *const StrView) };
+    let bytes: view<[u8]> = unsafe { *(address_of(s) as *const view<[u8]>) };
+    let n = raw.len;
+    let dst = arena_alloc_raw(mut_view(*arena), n + 1, 1);
+    let mut i: usize = 0;
+    while i < n {
+        unsafe { *(dst + i) = bytes[i]; }
+        i = i + 1;
+    }
+    unsafe { *(dst + n) = 0u8; }
+    StrView { ptr: dst as *const u8, len: n }
+}
+
+fn dc_report_with_label(
+    sink: mut_view<DiagSink>,
+    code_v: u32,
+    primary_span: view<Span>,
+    label_span: view<Span>,
+    label_msg: str
+) {
+    let code = DiagCode { v: code_v };
+    let sev = diag_code_severity(code);
+    let msg_sv = dc_alloc_cstr(mut_view(sink.arena), diag_code_default_message(code));
+    let lbl_sv = dc_alloc_cstr(mut_view(sink.arena), label_msg);
+    let mut lbl = DiagLabel {
+        span: Span { file: label_span.file, start: label_span.start, end: label_span.end },
+        message: lbl_sv,
+    };
+    let lbl_ptr = unsafe { address_of(lbl) as *mut DiagLabel };
+    let d = Diagnostic {
+        code: code,
+        severity: sev,
+        message: msg_sv,
+        primary: Span { file: primary_span.file, start: primary_span.start, end: primary_span.end },
+        labels: lbl_ptr,
+        label_count: 1,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(sink, view(d));
+}
+
+fn dc_sv_eq(a: view<StrView>, b: view<StrView>) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len {
+        if (unsafe { *(a.ptr + i) }) != (unsafe { *(b.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn dc_dotted_eq(a: view<AstDottedName>, b: view<AstDottedName>) -> bool {
+    if a.count != b.count {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.count {
+        let sa = unsafe { *(((a.segments as usize) + (i * size_of<StrId>())) as *const StrId) };
+        let sb = unsafe { *(((b.segments as usize) + (i * size_of<StrId>())) as *const StrId) };
+        if sa.v != sb.v {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn dc_impl_header_span(impl_item: *const HirItem) -> Span {
+    let sp = unsafe { (*impl_item).span };
+    let st: *mut HirType = unsafe { (*impl_item).self_type };
+    if (st as usize) != 0 {
+        let st_sp = unsafe { (*st).span };
+        if st_sp.file.v == sp.file.v && st_sp.end >= sp.start {
+            return Span { file: sp.file, start: sp.start, end: st_sp.end };
+        }
+    }
+    sp
+}
+
+fn dc_impl_matches_def(
+    impl_it: *const HirItem,
+    def_it: *const HirItem,
+    thir: view<Thir>
+) -> bool {
+    let def_sym_v = unsafe { (*def_it).symbol.v };
+    let def_name_v = unsafe { (*def_it).name.v };
+    let impl_self_ty_ptr = thir_get_item_type(thir, impl_it);
+    let impl_self_ty_v = if (impl_self_ty_ptr as usize) != 0 {
+        unsafe { (*impl_self_ty_ptr).v }
+    } else {
+        0u32
+    };
+    if impl_self_ty_v != 0u32 {
+        let self_t = type_get(view(thir.interner), TypeId { v: impl_self_ty_v });
+        if (self_t as usize) != 0 {
+            let sk = unsafe { (*self_t).kind };
+            if sk == TY_STRUCT || sk == TY_ENUM {
+                let self_def = unsafe { (*self_t).def };
+                if (self_def as usize) == (def_it as usize) {
+                    return true;
+                }
+                if (self_def as usize) != 0 && def_sym_v != 0u32 {
+                    if (unsafe { (*self_def).symbol.v }) == def_sym_v {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let st: *mut HirType = unsafe { (*impl_it).self_type };
+    if (st as usize) != 0 && (unsafe { (*st).kind }) == HIR_TYPE_PATH {
+        let s_sym_v = unsafe { (*st).path.symbol.v };
+        let s_name_v = unsafe { (*st).path.name.v };
+        if def_sym_v != 0u32 && s_sym_v == def_sym_v {
+            return true;
+        }
+        if def_sym_v == 0u32 && def_name_v != 0u32 && s_name_v == def_name_v {
+            return dc_dotted_eq(
+                unsafe { view((*impl_it).module_path) },
+                unsafe { view((*def_it).module_path) }
+            );
+        }
+    }
+    false
+}
+
+fn dc_impl_matches_trait_name(
+    impl_it: *const HirItem,
+    trait_name_v: u32,
+    str_in: view<StrInterner>
+) -> bool {
+    let tp: *mut HirType = unsafe { (*impl_it).trait_path };
+    if (tp as usize) == 0 || (unsafe { (*tp).kind }) != HIR_TYPE_PATH {
+        return false;
+    }
+    let tp_name_v = unsafe { (*tp).path.name.v };
+    if tp_name_v == 0u32 {
+        return false;
+    }
+    if tp_name_v == trait_name_v {
+        return true;
+    }
+    let a = interner_get(str_in, StrId { v: tp_name_v });
+    let b = interner_get(str_in, StrId { v: trait_name_v });
+    dc_sv_eq(view(a), view(b))
+}
+
+fn dc_find_manual_impl(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    trait_name_v: u32,
+    thir: view<Thir>,
+    str_in: view<StrInterner>
+) -> *const HirItem {
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL &&
+           !(unsafe { (*it).is_negative }) &&
+           !hir_derive_is_generated_impl(it as *const HirItem) {
+            if dc_impl_matches_trait_name(it as *const HirItem, trait_name_v, str_in) &&
+               dc_impl_matches_def(it as *const HirItem, def_it, thir) {
+                return it as *const HirItem;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *const HirItem
+}
+
+fn dc_find_def_by_hir_type(
+    hir_file: view<HirFile>,
+    ty: *const HirType,
+    owner_def: *const HirItem
+) -> *const HirItem {
+    if (ty as usize) == 0 || (unsafe { (*ty).kind }) != HIR_TYPE_PATH {
+        return 0 as *const HirItem;
+    }
+    let sym_v = unsafe { (*ty).path.symbol.v };
+    let name_v = unsafe { (*ty).path.name.v };
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        let k = unsafe { (*it).kind };
+        if k == HIR_ITEM_STRUCT || k == HIR_ITEM_ENUM {
+            if sym_v != 0u32 && (unsafe { (*it).symbol.v }) == sym_v {
+                return it as *const HirItem;
+            }
+            if sym_v == 0u32 && name_v != 0u32 && (unsafe { (*it).name.v }) == name_v {
+                if dc_dotted_eq(
+                    unsafe { view((*it).module_path) },
+                    unsafe { view((*owner_def).module_path) }
+                ) {
+                    return it as *const HirItem;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *const HirItem
+}
+
+fn dc_check_conflicts_for_item(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) {
+    let mut seen_names: [64]u32 = [0u32; 64];
+    let mut seen_file_vs: [64]u32 = [0u32; 64];
+    let mut seen_starts: [64]u32 = [0u32; 64];
+    let mut seen_ends: [64]u32 = [0u32; 64];
+    let mut seen_count: usize = 0;
+
+    let mut attr: *mut HirAttr = unsafe { (*def_it).attrs };
+    while (attr as usize) != 0 {
+        let aname_v = unsafe { (*attr).name.v };
+        if aname_v != 0u32 {
+            let asv = interner_get(str_in, StrId { v: aname_v });
+            if hir_sv_is_derive(view(asv)) {
+                let mut arg: *mut HirAttrArg = unsafe { (*attr).args };
+                while (arg as usize) != 0 {
+                    let tr_id = hir_derive_arg_name_id(arg as *const HirAttrArg);
+                    let tr_id_v = tr_id.v;
+                    if tr_id_v != 0u32 {
+                        let tr_sp = hir_derive_arg_span(arg as *const HirAttrArg, attr as *const HirAttr);
+                        let tr_sv = interner_get(str_in, tr_id);
+                        // Case A: duplicate `@derive(Trait, Trait)` on the same type.
+                        let mut dup_idx: usize = seen_count;
+                        let mut i: usize = 0;
+                        while i < seen_count {
+                            let prev_v = seen_names[i];
+                            if prev_v == tr_id_v {
+                                dup_idx = i;
+                                break;
+                            }
+                            let prev_sv = interner_get(str_in, StrId { v: prev_v });
+                            if dc_sv_eq(view(prev_sv), view(tr_sv)) {
+                                dup_idx = i;
+                                break;
+                            }
+                            i = i + 1;
+                        }
+                        if dup_idx < seen_count {
+                            let first_sp = Span {
+                                file: FileId { v: seen_file_vs[dup_idx] },
+                                start: seen_starts[dup_idx],
+                                end: seen_ends[dup_idx],
+                            };
+                            dc_report_with_label(
+                                mut_view(*sink),
+                                AX_DERIVE_CONFLICT,
+                                view(tr_sp),
+                                view(first_sp),
+                                "first @derive of this trait is here"
+                            );
+                        } else {
+                            if seen_count < 64 {
+                                seen_names[seen_count] = tr_id_v;
+                                seen_file_vs[seen_count] = tr_sp.file.v;
+                                seen_starts[seen_count] = tr_sp.start;
+                                seen_ends[seen_count] = tr_sp.end;
+                                seen_count = seen_count + 1;
+                            }
+                            // Case B: `@derive(Trait)` collides with an explicit manual `impl Trait for T`.
+                            let manual_impl = dc_find_manual_impl(hir_file, def_it, tr_id_v, thir, str_in);
+                            if (manual_impl as usize) != 0 {
+                                let hdr_sp = dc_impl_header_span(manual_impl);
+                                dc_report_with_label(
+                                    mut_view(*sink),
+                                    AX_DERIVE_CONFLICT,
+                                    view(tr_sp),
+                                    view(hdr_sp),
+                                    "explicit impl for this trait is defined here"
+                                );
+                            }
+                        }
+                    }
+                    arg = unsafe { (*arg).next };
+                }
+            }
+        }
+        attr = unsafe { (*attr).next };
+    }
+}
+
+// First type of a `next`-linked type list (tuple elements, tuple-struct fields, tuple-variant payload) that
+// reaches `root_def` by value, or null.
+fn dc_type_list_find_cycle(
+    hir_file: view<HirFile>,
+    root_def: *const HirItem,
+    first_ty: *mut HirType,
+    owner_def: *const HirItem,
+    trait_name_v: u32,
+    str_in: view<StrInterner>,
+    cx: mut_view<DcCx>
+) -> *mut HirType {
+    let mut t: *mut HirType = first_ty;
+    while (t as usize) != 0 {
+        if dc_type_reaches_cycle(
+            hir_file, root_def, t as *const HirType,
+            owner_def, trait_name_v, str_in, mut_view(*cx)
+        ) {
+            return t;
+        }
+        t = unsafe { (*t).next };
+    }
+    0 as *mut HirType
+}
+
+fn dc_type_reaches_cycle(
+    hir_file: view<HirFile>,
+    root_def: *const HirItem,
+    cur_ty: *const HirType,
+    owner_def: *const HirItem,
+    trait_name_v: u32,
+    str_in: view<StrInterner>,
+    cx: mut_view<DcCx>
+) -> bool {
+    if (cur_ty as usize) == 0 {
+        return false;
+    }
+    let tk = unsafe { (*cur_ty).kind };
+    if tk == HIR_TYPE_ARRAY {
+        return dc_type_reaches_cycle(
+            hir_file, root_def, unsafe { (*cur_ty).elem as *const HirType },
+            owner_def, trait_name_v, str_in, mut_view(*cx)
+        );
+    }
+    if tk == HIR_TYPE_TUPLE {
+        return (dc_type_list_find_cycle(
+            hir_file, root_def, unsafe { (*cur_ty).elem_types },
+            owner_def, trait_name_v, str_in, mut_view(*cx)
+        ) as usize) != 0;
+    }
+    if tk != HIR_TYPE_PATH {
+        // Pointers, views, slices, fn types break value-level derive cycles.
+        return false;
+    }
+    let next_def = dc_find_def_by_hir_type(hir_file, cur_ty, owner_def);
+    if (next_def as usize) == 0 {
+        return false;
+    }
+    if (next_def as usize) == (root_def as usize) {
+        return true;
+    }
+    if !hir_derive_item_has_trait(next_def, trait_name_v, str_in) {
+        return false;
+    }
+    // A definition already explored from this root either is the root's own walk in progress or did not lead
+    // back to the root, so it is explored at most once (linear in the number of definitions, no depth limit).
+    if dc_seen_has(view(*cx), next_def as usize) {
+        return false;
+    }
+    dc_seen_push(mut_view(*cx), next_def as usize);
+    let mut f: *mut HirFieldDecl = unsafe { (*next_def).struct_fields };
+    while (f as usize) != 0 {
+        if dc_type_reaches_cycle(
+            hir_file, root_def, unsafe { (*f).ty as *const HirType },
+            next_def, trait_name_v, str_in, mut_view(*cx)
+        ) {
+            return true;
+        }
+        f = unsafe { (*f).next };
+    }
+    if (dc_type_list_find_cycle(
+        hir_file, root_def, unsafe { (*next_def).tuple_types },
+        next_def, trait_name_v, str_in, mut_view(*cx)
+    ) as usize) != 0 {
+        return true;
+    }
+    let mut v: *mut HirVariantDecl = unsafe { (*next_def).variants };
+    while (v as usize) != 0 {
+        let mut vf: *mut HirFieldDecl = unsafe { (*v).struct_fields };
+        while (vf as usize) != 0 {
+            if dc_type_reaches_cycle(
+                hir_file, root_def, unsafe { (*vf).ty as *const HirType },
+                next_def, trait_name_v, str_in, mut_view(*cx)
+            ) {
+                return true;
+            }
+            vf = unsafe { (*vf).next };
+        }
+        if (dc_type_list_find_cycle(
+            hir_file, root_def, unsafe { (*v).tuple_types },
+            next_def, trait_name_v, str_in, mut_view(*cx)
+        ) as usize) != 0 {
+            return true;
+        }
+        v = unsafe { (*v).next };
+    }
+    false
+}
+
+// Span of an unnamed field (tuple-struct field or tuple-variant payload type), or `fallback` when the type
+// node carries no source span.
+fn dc_type_span_or(ty: *mut HirType, fallback: view<Span>) -> Span {
+    if (ty as usize) != 0 {
+        let sp = unsafe { (*ty).span };
+        if sp.end > sp.start {
+            return sp;
+        }
+    }
+    Span { file: fallback.file, start: fallback.start, end: fallback.end }
+}
+
+fn dc_check_cycles_for_derive(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    trait_name_v: u32,
+    attr_span: view<Span>,
+    str_in: view<StrInterner>,
+    cx: mut_view<DcCx>,
+    sink: mut_view<DiagSink>
+) {
+    cx.seen_len = 0;
+
+    let mut f: *mut HirFieldDecl = unsafe { (*def_it).struct_fields };
+    while (f as usize) != 0 {
+        if dc_type_reaches_cycle(
+            hir_file, def_it, unsafe { (*f).ty as *const HirType },
+            def_it, trait_name_v, str_in, mut_view(*cx)
+        ) {
+            dc_report_with_label(
+                mut_view(*sink),
+                AX_DERIVE_CYCLE,
+                attr_span,
+                unsafe { view((*f).span) },
+                "cyclic field type references deriving type"
+            );
+            return;
+        }
+        f = unsafe { (*f).next };
+    }
+    let cyc_ty = dc_type_list_find_cycle(
+        hir_file, def_it, unsafe { (*def_it).tuple_types },
+        def_it, trait_name_v, str_in, mut_view(*cx)
+    );
+    if (cyc_ty as usize) != 0 {
+        let cyc_sp = dc_type_span_or(cyc_ty, unsafe { view((*def_it).span) });
+        dc_report_with_label(
+            mut_view(*sink),
+            AX_DERIVE_CYCLE,
+            attr_span,
+            view(cyc_sp),
+            "cyclic field type references deriving type"
+        );
+        return;
+    }
+    let mut v: *mut HirVariantDecl = unsafe { (*def_it).variants };
+    while (v as usize) != 0 {
+        let mut vf: *mut HirFieldDecl = unsafe { (*v).struct_fields };
+        while (vf as usize) != 0 {
+            if dc_type_reaches_cycle(
+                hir_file, def_it, unsafe { (*vf).ty as *const HirType },
+                def_it, trait_name_v, str_in, mut_view(*cx)
+            ) {
+                dc_report_with_label(
+                    mut_view(*sink),
+                    AX_DERIVE_CYCLE,
+                    attr_span,
+                    unsafe { view((*vf).span) },
+                    "cyclic variant field references deriving type"
+                );
+                return;
+            }
+            vf = unsafe { (*vf).next };
+        }
+        let cyc_vt = dc_type_list_find_cycle(
+            hir_file, def_it, unsafe { (*v).tuple_types },
+            def_it, trait_name_v, str_in, mut_view(*cx)
+        );
+        if (cyc_vt as usize) != 0 {
+            let cyc_vsp = dc_type_span_or(cyc_vt, unsafe { view((*v).span) });
+            dc_report_with_label(
+                mut_view(*sink),
+                AX_DERIVE_CYCLE,
+                attr_span,
+                view(cyc_vsp),
+                "cyclic variant payload references deriving type"
+            );
+            return;
+        }
+        v = unsafe { (*v).next };
+    }
+}
+
+fn dc_sv_eq_lit(a: view<StrView>, s: str) -> bool {
+    let raw: StrView = unsafe { *(address_of(s) as *const StrView) };
+    dc_sv_eq(a, view(raw))
+}
+
+// BOOTSTRAP-SHORTCUT (T558 -> retired by T558c): legacy compiler-internal POD
+// structs outside T558's `paths:` (`compiler.source.span.Span`, `compiler.kernel.id.{StrId,FileId,
+// NodeId,SymbolId,TypeId}`, `compiler.mir.mir.MirBbId`) are embedded inside `@derive(Copy)` compiler
+// structs without carrying `@derive(Copy)` themselves. Matched by exact `(module_path, name)` so
+// user structs with the same names remain strictly checked with `AX_DERIVE_FIELD_BOUND`.
+fn dc_is_bootstrap_copy_pod(def_it: *const HirItem, str_in: view<StrInterner>) -> bool {
+    let name_v = unsafe { (*def_it).name.v };
+    if name_v == 0u32 {
+        return false;
+    }
+    let name_sv = interner_get(str_in, StrId { v: name_v });
+    let mp: AstDottedName = unsafe { (*def_it).module_path };
+    if mp.count != 3 {
+        return false;
+    }
+    let s0 = unsafe { *(((mp.segments as usize) + (0 * size_of<StrId>())) as *const StrId) };
+    let s1 = unsafe { *(((mp.segments as usize) + (1 * size_of<StrId>())) as *const StrId) };
+    let s2 = unsafe { *(((mp.segments as usize) + (2 * size_of<StrId>())) as *const StrId) };
+    let sv0 = interner_get(str_in, s0);
+    if !dc_sv_eq_lit(view(sv0), "compiler") {
+        return false;
+    }
+    let sv1 = interner_get(str_in, s1);
+    let sv2 = interner_get(str_in, s2);
+    if dc_sv_eq_lit(view(name_sv), "Span") &&
+       dc_sv_eq_lit(view(sv1), "source") && dc_sv_eq_lit(view(sv2), "span") {
+        return true;
+    }
+    if dc_sv_eq_lit(view(sv1), "kernel") && dc_sv_eq_lit(view(sv2), "id") {
+        if dc_sv_eq_lit(view(name_sv), "StrId") ||
+           dc_sv_eq_lit(view(name_sv), "FileId") ||
+           dc_sv_eq_lit(view(name_sv), "NodeId") ||
+           dc_sv_eq_lit(view(name_sv), "SymbolId") ||
+           dc_sv_eq_lit(view(name_sv), "TypeId") {
+            return true;
+        }
+    }
+    if dc_sv_eq_lit(view(name_sv), "MirBbId") &&
+       dc_sv_eq_lit(view(sv1), "mir") && dc_sv_eq_lit(view(sv2), "mir") {
+        return true;
+    }
+    false
+}
+
+// Field rule of SPEC-61 AXS-RFL-021 §3 (ADR-0066 D1).
+//
+// Each struct field, tuple field and variant payload is decided on its resolved type by a fixed table per
+// derived trait and type class (`dc_table`).  Where the table says no and the trait is not `Copy`, an explicit
+// (non-generated) impl of the derived trait for that type still makes the member valid; the impl's own bounds
+// are checked, a bound on the derived trait itself by this same rule.  A struct or enum satisfies the trait when
+// it derives it (a generic instance: when its resolved members do; the type arguments are not checked on their
+// own) or when an explicit impl applies.
+//
+// Cost: `DcCx.seen` holds the struct/enum/array/tuple types already checked or in progress for the current
+// derive argument, so each distinct type is walked at most once while the walk succeeds.  A type in progress is
+// assumed to satisfy the trait (a by-value recursion is `AX_DERIVE_CYCLE`, a recursion behind a pointer adds no
+// requirement).  Every place that goes on after a failed sub-walk (explicit-impl widening, the next impl, the
+// next member) first truncates `seen` back to its length before that sub-walk, so no type whose result depended
+// on a failed one stays marked as checked.  There is no depth limit.
+
+const DC_TR_OTHER: u8 = 0u8;
+const DC_TR_COPY: u8 = 1u8;
+const DC_TR_CLONE: u8 = 2u8;
+const DC_TR_PARTIAL_EQ: u8 = 3u8;
+const DC_TR_EQ: u8 = 4u8;
+const DC_TR_ORD: u8 = 5u8;
+const DC_TR_HASH: u8 = 6u8;
+
+// Table answers.
+const DC_NO: u8 = 0u8;
+const DC_YES: u8 = 1u8;
+// Struct, enum, array or tuple: decided by its members.
+const DC_WALK: u8 = 2u8;
+
+// State of the check of one derive argument.
+struct DcCx {
+    // Trait class (`DC_TR_*`) and identity of the derived trait.
+    tc: u8,
+    trait_name_v: u32,
+    // Symbol of the trait path of the generated impl (0 when unresolved: trait names are compared then).
+    trait_sym_v: u32,
+    // Types (`TypeId.v`) already checked or in progress, or, for the cycle check, definitions already explored
+    // (heap buffer, reused for every derive argument).
+    seen: *mut usize,
+    seen_len: usize,
+    seen_cap: usize,
+}
+
+fn dc_trait_class(tr_sv: view<StrView>) -> u8 {
+    if hir_derive_trait_is_copy(tr_sv) { return DC_TR_COPY; }
+    if hir_derive_trait_is_clone(tr_sv) { return DC_TR_CLONE; }
+    if hir_derive_trait_is_partial_eq(tr_sv) { return DC_TR_PARTIAL_EQ; }
+    if hir_derive_trait_is_eq(tr_sv) { return DC_TR_EQ; }
+    if hir_derive_trait_is_ord(tr_sv) { return DC_TR_ORD; }
+    if hir_derive_trait_is_hash(tr_sv) { return DC_TR_HASH; }
+    DC_TR_OTHER
+}
+
+fn dc_yes_if(c: bool) -> u8 {
+    if c { DC_YES } else { DC_NO }
+}
+
+// The table of SPEC-61 AXS-RFL-021 §3 for one resolved type.
+fn dc_table(ty: *mut AxType, tc: u8, thir: view<Thir>) -> u8 {
+    let k = unsafe { (*ty).kind };
+    let value_trait = tc == DC_TR_COPY || tc == DC_TR_CLONE;
+    // Type parameters, error types and inference variables: checked at the instance, or already reported.
+    if k == TY_ERROR || k == TY_PARAM || k == TY_VAR || k == TY_INT_VAR {
+        return DC_YES;
+    }
+    // Integers (8 to 128 bits, `isize`, `usize`), `bool`, `char`, `()`, `never`.
+    if (k >= TY_I8 && k <= TY_USIZE) || k == TY_BOOL || k == TY_CHAR || k == TY_UNIT || k == TY_NEVER {
+        return DC_YES;
+    }
+    // `f16`, `f32`, `f64` (SPEC-41 AXS-FLT-005): no `Eq`, `Ord`, `Hash`.
+    if k == TY_F16 || k == TY_F32 || k == TY_F64 || k == TY_FLOAT_VAR {
+        return dc_yes_if(value_trait || tc == DC_TR_PARTIAL_EQ);
+    }
+    // `Str`: every trait; as a member of a `@derive(Copy)` type it counts as Copy (ADR-0066 D1 note a).
+    if k == TY_STR {
+        return DC_YES;
+    }
+    // Raw pointers: compared by address, neither ordered nor hashed.
+    if k == TY_PTR {
+        return dc_yes_if(value_trait || tc == DC_TR_PARTIAL_EQ || tc == DC_TR_EQ);
+    }
+    // Function pointers and shared views (`view<T>`, `view<[T]>`): copied, never compared.
+    if k == TY_FN || k == TY_VIEW {
+        return dc_yes_if(value_trait);
+    }
+    // `Vector<T, N>`, `Mask<N>` (SPEC-42 AXS-SIMD-003): `Eq`/`Hash` for integer lanes and masks, never `Ord`.
+    if k == TY_VECTOR || k == TY_MASK {
+        if value_trait || tc == DC_TR_PARTIAL_EQ {
+            return DC_YES;
+        }
+        if tc == DC_TR_EQ || tc == DC_TR_HASH {
+            if k == TY_MASK {
+                return DC_YES;
+            }
+            let elem: *mut AxType = type_get(view(thir.interner), TypeId { v: unsafe { (*ty).elem.v } });
+            if (elem as usize) == 0 {
+                return DC_YES;
+            }
+            return dc_yes_if(!simd_elem_kind_is_float(unsafe { (*elem).kind }));
+        }
+        return DC_NO;
+    }
+    if k == TY_ARRAY || k == TY_TUPLE || k == TY_STRUCT || k == TY_ENUM {
+        return DC_WALK;
+    }
+    // `mut_view<T>`, closures, coroutines, bare slices and every other class: no.
+    DC_NO
+}
+
+fn dc_type_id_at(ids: *mut TypeId, i: usize) -> TypeId {
+    unsafe { *(((ids as usize) + (i * size_of<TypeId>())) as *const TypeId) }
+}
+
+fn dc_seen_has(cx: view<DcCx>, key: usize) -> bool {
+    let mut i: usize = 0;
+    while i < cx.seen_len {
+        if (unsafe { *(((cx.seen as usize) + (i * size_of<usize>())) as *const usize) }) == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn dc_seen_push(cx: mut_view<DcCx>, key: usize) {
+    if cx.seen_len == cx.seen_cap {
+        let new_cap = if cx.seen_cap == 0 { 64 } else { cx.seen_cap + cx.seen_cap };
+        let new_buf = unsafe { heap_alloc(new_cap * size_of<usize>(), align_of<usize>()) as *mut usize };
+        let mut i: usize = 0;
+        while i < cx.seen_len {
+            unsafe {
+                *(((new_buf as usize) + (i * size_of<usize>())) as *mut usize) =
+                    *(((cx.seen as usize) + (i * size_of<usize>())) as *const usize);
+            }
+            i = i + 1;
+        }
+        if cx.seen_cap != 0 {
+            unsafe { heap_free(cx.seen as *mut u8, cx.seen_cap * size_of<usize>(), align_of<usize>()); }
+        }
+        cx.seen = new_buf;
+        cx.seen_cap = new_cap;
+    }
+    unsafe { *(((cx.seen as usize) + (cx.seen_len * size_of<usize>())) as *mut usize) = key; }
+    cx.seen_len = cx.seen_len + 1;
+}
+
+// Whether the trait path `tp` (an impl header or a bound) names the derived trait.
+fn dc_path_is_derived_trait(
+    tp: *const HirType,
+    cx: view<DcCx>,
+    str_in: view<StrInterner>
+) -> bool {
+    if (tp as usize) == 0 || (unsafe { (*tp).kind }) != HIR_TYPE_PATH {
+        return false;
+    }
+    let sym_v = unsafe { (*tp).path.symbol.v };
+    if cx.trait_sym_v != 0u32 && sym_v != 0u32 {
+        return sym_v == cx.trait_sym_v;
+    }
+    let name_v = unsafe { (*tp).path.name.v };
+    if name_v == 0u32 {
+        return false;
+    }
+    if name_v == cx.trait_name_v {
+        return true;
+    }
+    let a = interner_get(str_in, StrId { v: name_v });
+    let b = interner_get(str_in, StrId { v: cx.trait_name_v });
+    dc_sv_eq(view(a), view(b))
+}
+
+// Matches the self type `pat` of an impl against `target`, binding the impl's type parameters by their index
+// (same structural rule as the trait solver's impl matching).
+fn dc_match_impl_self(
+    ti: view<TypeInterner>,
+    pat: TypeId,
+    target: TypeId,
+    binds: *mut u32
+) -> bool {
+    let pat_v = pat.v;
+    let target_v = target.v;
+    if pat_v == 0u32 || target_v == 0u32 {
+        return false;
+    }
+    let pt: *mut AxType = type_get(ti, TypeId { v: pat_v });
+    let tt: *mut AxType = type_get(ti, TypeId { v: target_v });
+    if (pt as usize) == 0 || (tt as usize) == 0 {
+        return false;
+    }
+    let pk = unsafe { (*pt).kind };
+    let tk = unsafe { (*tt).kind };
+    if pk == TY_PARAM {
+        let pidx = (unsafe { (*pt).param_index }) as usize;
+        if pidx >= 32 {
+            return true;
+        }
+        let slot = ((binds as usize) + (pidx * size_of<u32>())) as *mut u32;
+        if (unsafe { *slot }) == 0u32 {
+            unsafe { *slot = target_v; }
+            return true;
+        }
+        return (unsafe { *slot }) == target_v;
+    }
+    if pat_v == target_v {
+        return true;
+    }
+    if pk != tk {
+        return false;
+    }
+    if pk == TY_STRUCT || pk == TY_ENUM {
+        let pdef = unsafe { (*pt).def as usize };
+        if pdef == 0 || pdef != (unsafe { (*tt).def as usize }) {
+            return false;
+        }
+        let pac = unsafe { (*pt).arg_count };
+        if pac != (unsafe { (*tt).arg_count }) {
+            return pac == 0;
+        }
+        let mut i: usize = 0;
+        while i < pac {
+            if !dc_match_impl_self(
+                ti, dc_type_id_at(unsafe { (*pt).args }, i), dc_type_id_at(unsafe { (*tt).args }, i), binds
+            ) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if pk == TY_VIEW || pk == TY_MUT_VIEW || pk == TY_PTR {
+        if pk == TY_PTR && (unsafe { (*pt).is_mut }) != (unsafe { (*tt).is_mut }) {
+            return false;
+        }
+        return dc_match_impl_self(ti, unsafe { (*pt).pointee }, unsafe { (*tt).pointee }, binds);
+    }
+    if pk == TY_ARRAY || pk == TY_SLICE || pk == TY_VECTOR {
+        if pk != TY_SLICE && (unsafe { (*pt).array_len }) != (unsafe { (*tt).array_len }) {
+            return false;
+        }
+        return dc_match_impl_self(ti, unsafe { (*pt).elem }, unsafe { (*tt).elem }, binds);
+    }
+    if pk == TY_TUPLE {
+        let n = unsafe { (*pt).field_count };
+        if n != (unsafe { (*tt).field_count }) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            if !dc_match_impl_self(
+                ti, dc_type_id_at(unsafe { (*pt).fields }, i), dc_type_id_at(unsafe { (*tt).fields }, i), binds
+            ) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if pk == TY_FN {
+        let n = unsafe { (*pt).param_count };
+        if n != (unsafe { (*tt).param_count }) || (unsafe { (*pt).is_unsafe }) != (unsafe { (*tt).is_unsafe }) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            if !dc_match_impl_self(
+                ti, dc_type_id_at(unsafe { (*pt).param_types }, i), dc_type_id_at(unsafe { (*tt).param_types }, i),
+                binds
+            ) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return dc_match_impl_self(ti, unsafe { (*pt).ret_type }, unsafe { (*tt).ret_type }, binds);
+    }
+    false
+}
+
+// One bound `b` on a type argument `arg` of an explicit impl: the derived trait by this field rule, any other
+// trait by the trait solver.  An argument that cannot be deduced (0) is not constrained (as in the solver).
+fn dc_bound_ok(
+    arg_v: u32,
+    b: *const HirType,
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>
+) -> bool {
+    if arg_v == 0u32 || (b as usize) == 0 {
+        return true;
+    }
+    if dc_path_is_derived_trait(b, view(*cx), str_in) {
+        return dc_type_satisfies_trait(TypeId { v: arg_v }, hir_file, thir, str_in, db, mut_view(*cx));
+    }
+    satisfies_bound(hir_file, thir, TypeId { v: arg_v }, b, str_in, db)
+}
+
+// Whether the generic parameters and `where` clause of the explicit impl `it` hold for the bindings `binds`.
+fn dc_impl_bounds_ok(
+    it: *const HirItem,
+    binds: *mut u32,
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>
+) -> bool {
+    let gps = unsafe { (*it).generic_params };
+    if (gps as usize) == 0 {
+        return true;
+    }
+    let mut gp: *mut HirGenericParam = unsafe { (*gps).params };
+    let mut idx: usize = 0;
+    while (gp as usize) != 0 {
+        let arg_v = if idx < 32 {
+            unsafe { *(((binds as usize) + (idx * size_of<u32>())) as *const u32) }
+        } else {
+            0u32
+        };
+        let mut b: *mut HirType = unsafe { (*gp).bounds };
+        while (b as usize) != 0 {
+            if !dc_bound_ok(arg_v, b as *const HirType, hir_file, thir, str_in, db, mut_view(*cx)) {
+                return false;
+            }
+            b = unsafe { (*b).next };
+        }
+        gp = unsafe { (*gp).next };
+        idx = idx + 1;
+    }
+    let wc = unsafe { (*it).where_clause };
+    if (wc as usize) == 0 {
+        return true;
+    }
+    let mut wp: *mut HirWherePred = unsafe { (*wc).preds };
+    while (wp as usize) != 0 {
+        let wty: *mut HirType = unsafe { (*wp).ty };
+        if (wty as usize) != 0 && (unsafe { (*wty).kind }) == HIR_TYPE_PATH {
+            let wp_name = hir_type_path_name_sv(wty as *const HirType, str_in, db);
+            let mut gp2: *mut HirGenericParam = unsafe { (*gps).params };
+            let mut idx2: usize = 0;
+            while (gp2 as usize) != 0 {
+                let gp_name = hir_generic_param_name_sv(gp2 as *const HirGenericParam, str_in, db);
+                if wp_name.len > 0 && dc_sv_eq(view(wp_name), view(gp_name)) {
+                    let arg_v2 = if idx2 < 32 {
+                        unsafe { *(((binds as usize) + (idx2 * size_of<u32>())) as *const u32) }
+                    } else {
+                        0u32
+                    };
+                    let mut wb: *mut HirType = unsafe { (*wp).bounds };
+                    while (wb as usize) != 0 {
+                        if !dc_bound_ok(arg_v2, wb as *const HirType, hir_file, thir, str_in, db, mut_view(*cx)) {
+                            return false;
+                        }
+                        wb = unsafe { (*wb).next };
+                    }
+                    break;
+                }
+                gp2 = unsafe { (*gp2).next };
+                idx2 = idx2 + 1;
+            }
+        }
+        wp = unsafe { (*wp).next };
+    }
+    true
+}
+
+// Whether an explicit (written, not generated) impl of the derived trait applies to the resolved type `id`,
+// including its bounds.  A matching negative impl answers no.
+fn dc_explicit_impl_ok(
+    id: TypeId,
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>
+) -> bool {
+    let id_v = id.v;
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL &&
+           !hir_derive_is_generated_impl(it as *const HirItem) &&
+           dc_path_is_derived_trait(unsafe { (*it).trait_path as *const HirType }, view(*cx), str_in) {
+            let mut binds: [32]u32 = [0u32; 32];
+            let binds_ptr = unsafe { address_of(binds[0]) as *mut u32 };
+            let self_ptr = thir_get_item_type(thir, it as *const HirItem);
+            let self_v = if (self_ptr as usize) != 0 { unsafe { (*self_ptr).v } } else { 0u32 };
+            let matched = if self_v != 0u32 {
+                dc_match_impl_self(view(thir.interner), TypeId { v: self_v }, TypeId { v: id_v }, binds_ptr)
+            } else {
+                type_matches_impl_self_exact(thir, str_in, it as *const HirItem, TypeId { v: id_v })
+            };
+            if matched {
+                if unsafe { (*it).is_negative } {
+                    return false;
+                }
+                let mark = cx.seen_len;
+                if dc_impl_bounds_ok(it as *const HirItem, binds_ptr, hir_file, thir, str_in, db, mut_view(*cx)) {
+                    return true;
+                }
+                cx.seen_len = mark;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// Every type of a resolved type list (struct fields, tuple elements, one variant's payload).
+fn dc_types_satisfy_trait(
+    ids: *mut TypeId,
+    count: usize,
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>
+) -> bool {
+    if (ids as usize) == 0 {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < count {
+        if !dc_type_satisfies_trait(dc_type_id_at(ids, i), hir_file, thir, str_in, db, mut_view(*cx)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Resolved payload types of variant `v` of the enum type `ty` (null when the variant has no payload).
+fn dc_variant_types(ty: *mut AxType, v: usize) -> *mut TypeId {
+    let rows = unsafe { (*ty).variant_fields };
+    if (rows as usize) == 0 || v >= (unsafe { (*ty).variant_count }) {
+        return 0 as *mut TypeId;
+    }
+    unsafe { *(((rows as usize) + (v * size_of<*mut TypeId>())) as *const *mut TypeId) }
+}
+
+fn dc_variant_type_count(ty: *mut AxType, v: usize) -> usize {
+    let counts = unsafe { (*ty).variant_field_counts };
+    if (counts as usize) == 0 || v >= (unsafe { (*ty).variant_count }) {
+        return 0;
+    }
+    unsafe { *(((counts as usize) + (v * size_of<usize>())) as *const usize) }
+}
+
+// Every resolved member (struct field or variant payload) of the struct/enum type `ty`.
+fn dc_members_satisfy_trait(
+    ty: *mut AxType,
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>
+) -> bool {
+    if (unsafe { (*ty).kind }) == TY_STRUCT {
+        return dc_types_satisfy_trait(
+            unsafe { (*ty).fields }, unsafe { (*ty).field_count }, hir_file, thir, str_in, db, mut_view(*cx)
+        );
+    }
+    let vcount = unsafe { (*ty).variant_count };
+    let mut v: usize = 0;
+    while v < vcount {
+        if !dc_types_satisfy_trait(
+            dc_variant_types(ty, v), dc_variant_type_count(ty, v), hir_file, thir, str_in, db, mut_view(*cx)
+        ) {
+            return false;
+        }
+        v = v + 1;
+    }
+    true
+}
+
+// Struct or enum `ty` (already marked in `seen`).
+fn dc_adt_satisfies_trait(
+    id: TypeId,
+    ty: *mut AxType,
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>
+) -> bool {
+    let def: *const HirItem = unsafe { (*ty).def };
+    if (def as usize) == 0 {
+        return dc_members_satisfy_trait(ty, hir_file, thir, str_in, db, mut_view(*cx));
+    }
+    if hir_derive_item_has_trait(def, cx.trait_name_v, str_in) {
+        // The definition is checked at its own `@derive`; a generic instance by its resolved members.
+        if (unsafe { (*ty).arg_count }) == 0 {
+            return true;
+        }
+        return dc_members_satisfy_trait(ty, hir_file, thir, str_in, db, mut_view(*cx));
+    }
+    let self_id = TypeId { v: id.v };
+    if dc_explicit_impl_ok(self_id, hir_file, thir, str_in, db, mut_view(*cx)) {
+        return true;
+    }
+    if cx.tc == DC_TR_COPY && (unsafe { (*ty).kind }) == TY_STRUCT {
+        if dc_is_bootstrap_copy_pod(def, str_in) {
+            return true;
+        }
+        // T507 (SPEC-51 AXS-MEM-011): a `@repr(C)` union whose fields are all `Copy` is `Copy`.
+        if (unsafe { (*ty).is_union }) && (unsafe { (*ty).is_repr_c }) {
+            return dc_members_satisfy_trait(ty, hir_file, thir, str_in, db, mut_view(*cx));
+        }
+    }
+    false
+}
+
+// Whether the resolved type `id` satisfies the derived trait: the only decision procedure for struct fields,
+// tuple-struct fields and enum variant payloads alike.
+fn dc_type_satisfies_trait(
+    id: TypeId,
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>
+) -> bool {
+    let id_v = id.v;
+    if id_v == 0u32 {
+        return true;
+    }
+    let ty: *mut AxType = type_get(view(thir.interner), TypeId { v: id_v });
+    if (ty as usize) == 0 {
+        return true;
+    }
+    let row = dc_table(ty, cx.tc, thir);
+    if row == DC_YES {
+        return true;
+    }
+    if row == DC_NO {
+        // `Copy` is structural and never widened by an impl.
+        return cx.tc != DC_TR_COPY && dc_explicit_impl_ok(TypeId { v: id_v }, hir_file, thir, str_in, db, mut_view(*cx));
+    }
+    if dc_seen_has(view(*cx), id_v as usize) {
+        return true;
+    }
+    let mark = cx.seen_len;
+    dc_seen_push(mut_view(*cx), id_v as usize);
+    let k = unsafe { (*ty).kind };
+    if k == TY_STRUCT || k == TY_ENUM {
+        return dc_adt_satisfies_trait(TypeId { v: id_v }, ty, hir_file, thir, str_in, db, mut_view(*cx));
+    }
+    let elems_ok = if k == TY_ARRAY {
+        dc_type_satisfies_trait(unsafe { (*ty).elem }, hir_file, thir, str_in, db, mut_view(*cx))
+    } else {
+        dc_types_satisfy_trait(unsafe { (*ty).fields }, unsafe { (*ty).field_count }, hir_file, thir, str_in, db, mut_view(*cx))
+    };
+    if elems_ok {
+        return true;
+    }
+    if cx.tc == DC_TR_COPY {
+        return false;
+    }
+    // An array or tuple whose elements fail the table may still have an explicit impl.
+    cx.seen_len = mark + 1;
+    dc_explicit_impl_ok(TypeId { v: id_v }, hir_file, thir, str_in, db, mut_view(*cx))
+}
+
+const DC_MEMBER_FIELD: u8 = 0u8;
+const DC_MEMBER_VARIANT_FIELD: u8 = 1u8;
+const DC_MEMBER_VARIANT_PAYLOAD: u8 = 2u8;
+
+fn dc_report_field_bound(
+    sink: mut_view<DiagSink>,
+    attr_span: view<Span>,
+    member_span: view<Span>,
+    member_kind: u8
+) {
+    let label_msg = if member_kind == DC_MEMBER_VARIANT_FIELD {
+        "variant field type does not implement the derived trait"
+    } else if member_kind == DC_MEMBER_VARIANT_PAYLOAD {
+        "variant payload type does not implement the derived trait"
+    } else {
+        "field type does not implement the derived trait"
+    };
+    dc_report_with_label(mut_view(*sink), AX_DERIVE_FIELD_BOUND, attr_span, member_span, label_msg);
+}
+
+// Reports `AX_DERIVE_FIELD_BOUND` for each member of one struct body or one enum variant whose resolved type
+// fails the trait.  `ids` is parallel to `named` (fields with names) or to `unnamed` (tuple types).
+fn dc_check_member_list(
+    ids: *mut TypeId,
+    count: usize,
+    named: *mut HirFieldDecl,
+    unnamed: *mut HirType,
+    owner_span: view<Span>,
+    member_kind: u8,
+    hir_file: view<HirFile>,
+    attr_span: view<Span>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>,
+    sink: mut_view<DiagSink>
+) {
+    if (ids as usize) == 0 {
+        return;
+    }
+    let mut f: *mut HirFieldDecl = named;
+    let mut t: *mut HirType = unnamed;
+    let mut i: usize = 0;
+    while i < count {
+        // Each member starts from an empty set: an earlier failing member may have left types in it.
+        cx.seen_len = 0;
+        if !dc_type_satisfies_trait(dc_type_id_at(ids, i), hir_file, thir, str_in, db, mut_view(*cx)) {
+            let member_sp = if (f as usize) != 0 {
+                unsafe { (*f).span }
+            } else {
+                dc_type_span_or(t, owner_span)
+            };
+            dc_report_field_bound(mut_view(*sink), attr_span, view(member_sp), member_kind);
+        }
+        if (f as usize) != 0 {
+            f = unsafe { (*f).next };
+        }
+        if (t as usize) != 0 {
+            t = unsafe { (*t).next };
+        }
+        i = i + 1;
+    }
+}
+
+fn dc_check_field_bounds_for_derive(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    trait_name_v: u32,
+    attr_span: view<Span>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>,
+    sink: mut_view<DiagSink>
+) {
+    let tr_sv = interner_get(str_in, StrId { v: trait_name_v });
+    let tc = dc_trait_class(view(tr_sv));
+    if tc == DC_TR_OTHER {
+        return;
+    }
+    cx.tc = tc;
+    cx.trait_name_v = trait_name_v;
+    cx.trait_sym_v = dc_generated_trait_sym(hir_file, def_it, trait_name_v, str_in);
+    cx.seen_len = 0;
+
+    let self_ty_ptr = thir_get_item_type(thir, def_it);
+    let self_ty_v = if (self_ty_ptr as usize) != 0 {
+        unsafe { (*self_ty_ptr).v }
+    } else {
+        0u32
+    };
+    if self_ty_v == 0u32 {
+        return;
+    }
+    let self_ty: *mut AxType = type_get(view(thir.interner), TypeId { v: self_ty_v });
+    if (self_ty as usize) == 0 {
+        return;
+    }
+    let sk = unsafe { (*self_ty).kind };
+    if sk == TY_STRUCT {
+        dc_check_member_list(
+            unsafe { (*self_ty).fields }, unsafe { (*self_ty).field_count },
+            unsafe { (*def_it).struct_fields }, unsafe { (*def_it).tuple_types },
+            unsafe { view((*def_it).span) },
+            DC_MEMBER_FIELD,
+            hir_file, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+        );
+    } else if sk == TY_ENUM {
+        let mut v: *mut HirVariantDecl = unsafe { (*def_it).variants };
+        let mut vi: usize = 0;
+        while (v as usize) != 0 {
+            let member_kind = if unsafe { (*v).is_struct } {
+                DC_MEMBER_VARIANT_FIELD
+            } else {
+                DC_MEMBER_VARIANT_PAYLOAD
+            };
+            dc_check_member_list(
+                dc_variant_types(self_ty, vi), dc_variant_type_count(self_ty, vi),
+                unsafe { (*v).struct_fields }, unsafe { (*v).tuple_types },
+                unsafe { view((*v).span) },
+                member_kind,
+                hir_file, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+            );
+            v = unsafe { (*v).next };
+            vi = vi + 1;
+        }
+    }
+}
+
+// Symbol of the trait path of the impl generated for `@derive(<trait_name_v>)` on `def_it` (0 when it is not
+// resolved or not found: the derived trait is then identified by name).
+fn dc_generated_trait_sym(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    trait_name_v: u32,
+    str_in: view<StrInterner>
+) -> u32 {
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && hir_derive_is_generated_impl(it as *const HirItem) {
+            let p: *mut GenProvenance = unsafe { (*it).gen_prov };
+            if (unsafe { (*p).target_def as usize }) == (def_it as usize) &&
+               dc_impl_matches_trait_name(it as *const HirItem, trait_name_v, str_in) {
+                let tp: *mut HirType = unsafe { (*it).trait_path };
+                return unsafe { (*tp).path.symbol.v };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0u32
+}
+
+// Entry point called from `typeck_pass1b_and_2` (Pass 1c).
+pub fn typeck_check_derives(
+    hir_file: view<HirFile>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    sink: mut_view<DiagSink>
+) {
+    let mut cx = DcCx {
+        tc: DC_TR_OTHER,
+        trait_name_v: 0u32,
+        trait_sym_v: 0u32,
+        seen: 0 as *mut usize,
+        seen_len: 0,
+        seen_cap: 0,
+    };
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        let k = unsafe { (*it).kind };
+        if (k == HIR_ITEM_STRUCT || k == HIR_ITEM_ENUM) && (unsafe { (*it).attrs as usize }) != 0 {
+            dc_check_conflicts_for_item(hir_file, it as *const HirItem, thir, str_in, mut_view(*sink));
+            let mut attr: *mut HirAttr = unsafe { (*it).attrs };
+            while (attr as usize) != 0 {
+                let aname_v = unsafe { (*attr).name.v };
+                if aname_v != 0u32 {
+                    let asv = interner_get(str_in, StrId { v: aname_v });
+                    if hir_sv_is_derive(view(asv)) {
+                        let mut arg: *mut HirAttrArg = unsafe { (*attr).args };
+                        while (arg as usize) != 0 {
+                            let tr_id = hir_derive_arg_name_id(arg as *const HirAttrArg);
+                            let tr_v = tr_id.v;
+                            if tr_v != 0u32 {
+                                let tr_sp = hir_derive_arg_span(arg as *const HirAttrArg, attr as *const HirAttr);
+                                dc_check_cycles_for_derive(
+                                    hir_file, it as *const HirItem, tr_v, view(tr_sp), str_in, mut_view(cx), mut_view(*sink)
+                                );
+                                dc_check_field_bounds_for_derive(
+                                    hir_file, it as *const HirItem, tr_v, view(tr_sp), thir, str_in, db,
+                                    mut_view(cx), mut_view(*sink)
+                                );
+                            }
+                            arg = unsafe { (*arg).next };
+                        }
+                    }
+                }
+                attr = unsafe { (*attr).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    if cx.seen_cap != 0 {
+        unsafe { heap_free(cx.seen as *mut u8, cx.seen_cap * size_of<usize>(), align_of<usize>()); }
+    }
+}
