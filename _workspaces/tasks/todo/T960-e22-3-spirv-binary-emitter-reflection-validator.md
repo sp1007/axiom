@@ -4,7 +4,7 @@ title: E22.3 SPIR-V 1.6 binary emitter, descriptor reflection metadata & interna
 phase: P22-gpu-heterogeneous-computing
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T222, T311, T312, T316, T959]
 priority: 230

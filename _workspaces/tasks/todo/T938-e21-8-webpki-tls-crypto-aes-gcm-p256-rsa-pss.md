@@ -5,7 +5,7 @@ phase: P21-standard-library-completion
 owner: axiom-stdlib
 reviewer: axiom-qa
 model: sonnet
-gate_model: sonnet
+gate_model: opus
 depends: [T221, T930]
 priority: 248
 status: todo

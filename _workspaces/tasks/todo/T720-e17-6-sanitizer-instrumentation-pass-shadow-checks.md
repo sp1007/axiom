@@ -4,8 +4,8 @@ title: E17.6 Compiler sanitizer instrumentation pass (address/bounds/provenance,
 phase: P17-debugging-runtime-introspectio
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
-gate_model: sonnet
+model: sonnet
+gate_model: opus
 depends: [T217, T316, T719]
 priority: 191
 status: todo

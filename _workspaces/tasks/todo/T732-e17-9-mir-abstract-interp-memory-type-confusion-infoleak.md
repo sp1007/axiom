@@ -5,7 +5,7 @@ phase: P17-debugging-runtime-introspectio
 owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
-gate_model: sonnet
+gate_model: opus
 depends: [T731, T720]
 priority: 203
 status: todo

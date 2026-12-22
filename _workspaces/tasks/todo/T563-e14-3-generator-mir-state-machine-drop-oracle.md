@@ -4,7 +4,7 @@ title: E14.3 — Generator MIR state-machine lowering, per-state Drop cleanup & 
 phase: P14-comptime-2-0-reflection-genera
 owner: axiom-semantics
 reviewer: axiom-qa
-model: sonnet
+model: opus
 gate_model: sonnet
 depends: [T562, T558]
 priority: 183

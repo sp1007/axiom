@@ -4,7 +4,7 @@ title: E16.14 (optional example) — axkern mini-kernel end-to-end QEMU proof (U
 phase: P16-targets-platforms
 owner: axiom-stdlib
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: opus
 depends: [T313, T699i, T699j]
 priority: 1092

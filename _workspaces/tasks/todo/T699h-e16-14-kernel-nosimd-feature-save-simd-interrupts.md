@@ -4,7 +4,7 @@ title: E16.14 — Kernel no-SIMD feature set (-sse), AX_TARGET_FLOAT_DISABLED an
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T476, T513, T699b, T699c, T699f]
 priority: 145

@@ -4,7 +4,7 @@ title: E16.7 — RISC-V 64 (RV64GC) TargetDesc, LP64D psABI lowering & flagless 
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T654, T655, T677]
 priority: 121

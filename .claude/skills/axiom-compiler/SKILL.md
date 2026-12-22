@@ -33,9 +33,9 @@ silently (re-planning it needs an ADR that names it and appears in the report to
 
 **Model policy (owner decision 2026-09-30): Opus for design judgement, Sonnet for spec-driven work
 that tests can verify.** Every spawn passes an explicit `model`:
-- implementation agent → the task's `model:` field (defaults per agent: architect/semantics `opus`,
-  frontend/backend/stdlib/qa `sonnet`; requirement extraction `sonnet`; phase gates `opus`);
-- gate agent → the task's `gate_model:` (`sonnet`, `opus` for the critical spec tasks);
+- implementation agent → the task's `model:` field (set per task from the "Model planning" table in
+  axiom-tasks, owner decision 2026-12-22: coding `sonnet`, hard or architectural work `opus`);
+- gate agent → the task's `gate_model:` (`sonnet`; `opus` for phase gates, critical specs and code that can be unsafe while tests pass);
 - architect unblock and phase reviews → `opus`;
 - **escalation:** the second QA fix round always runs on a fresh owner agent with `model: "opus"`
   (and its re-gate on `opus`), because a Sonnet agent that failed twice rarely fixes it a third time.

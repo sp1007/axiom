@@ -4,7 +4,7 @@ title: E23.1 Conformance rule database, semantic trace comparator & multi-stage 
 phase: P23-v1-0-conformance-freeze-releas
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T1000]
 priority: 231

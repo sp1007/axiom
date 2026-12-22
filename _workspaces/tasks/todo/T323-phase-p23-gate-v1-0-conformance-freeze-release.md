@@ -4,7 +4,7 @@ title: Phase P23 gate — v1.0 conformance, freeze & release
 phase: P23-v1-0-conformance-freeze-releas
 owner: axiom-qa
 reviewer: axiom-architect
-model: opus
+model: sonnet
 gate_model: opus
 depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T091, T1000, T1001, T1002, T1003, T1004, T1005, T1006, T1007, T1008, T1009, T1010, T790, T793, T794, T795]
 priority: 323

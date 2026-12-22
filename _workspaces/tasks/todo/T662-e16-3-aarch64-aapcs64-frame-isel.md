@@ -4,7 +4,7 @@ title: E16.3 — AArch64 TargetDesc, AAPCS64 ABI lowering, STP/LDP frame layout 
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T654, T655, T661]
 priority: 105

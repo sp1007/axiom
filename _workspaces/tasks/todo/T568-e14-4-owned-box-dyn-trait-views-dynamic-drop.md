@@ -5,7 +5,7 @@ phase: P14-comptime-2-0-reflection-genera
 owner: axiom-stdlib
 reviewer: axiom-qa
 model: sonnet
-gate_model: sonnet
+gate_model: opus
 depends: [T058, T567]
 priority: 189
 status: todo

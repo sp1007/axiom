@@ -4,7 +4,7 @@ title: Phase P14 gate — Comptime 2.0, reflection, generators
 phase: P14-comptime-2-0-reflection-genera
 owner: axiom-qa
 reviewer: axiom-architect
-model: opus
+model: sonnet
 gate_model: opus
 depends: [T214, T058, T550, T551, T552, T553, T554, T555, T556, T557, T558, T559, T560, T561, T562, T563, T564, T565, T566, T567, T568, T569, T570, T571, T572, T573, T574, T578, T579, T580, T581, T582, T583, T778, T780, T781, T558a, T558b, T558c, T559a, T793, T794]
 priority: 314

@@ -4,7 +4,7 @@ title: Phase P22 gate — GPU & heterogeneous computing
 phase: P22-gpu-heterogeneous-computing
 owner: axiom-qa
 reviewer: axiom-architect
-model: opus
+model: sonnet
 gate_model: opus
 depends: [T222, T311, T312, T316, T950, T951, T952, T953, T954, T955, T956, T957, T958, T959, T960, T961, T962, T963, T964, T965, T966, T967, T968, T969, T970, T971, T972, T973, T974, T975, T976, T977, T978, T979, T980, T981, T982, T983, T984, T985, T986, T987, T988, T989, T990, T991, T992]
 priority: 322

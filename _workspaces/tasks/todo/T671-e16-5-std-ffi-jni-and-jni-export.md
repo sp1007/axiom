@@ -4,7 +4,7 @@ title: E16.5 — Capability-safe JNI binding layer (std.ffi.jni: JniEnv, JLocal,
 phase: P16-targets-platforms
 owner: axiom-stdlib
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T670]
 priority: 114

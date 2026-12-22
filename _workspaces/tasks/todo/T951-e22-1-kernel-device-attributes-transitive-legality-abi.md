@@ -4,7 +4,7 @@ title: E22.1 @kernel/@device attributes, transitive execution-domain legality & 
 phase: P22-gpu-heterogeneous-computing
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T222, T311, T312, T316, T950]
 priority: 221

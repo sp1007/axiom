@@ -128,7 +128,7 @@ Hints, pitfalls, links.
 ```
 
 Fields: `owner` = agent that implements; `reviewer` = gate agent (never the owner); `model` /
-`gate_model` = `opus` or `sonnet`; `priority` = integer, lower runs first, below 10 = architecture-critical
+`gate_model` = `opus` or `sonnet`, chosen by "Model planning" below; `priority` = integer, lower runs first, below 10 = architecture-critical
 (runs alone); `status` = `todo` | `blocked` | `parked` | `deferred` in `todo/`, `doing`, `done`;
 `paths` = directories/files this task may modify; `spec` = docs/base numbers (`0267` = specs,
 `tasks/0281`, `others/0012`); `covers` = requirement ids from `spec/requirements/CATALOG.md`.
@@ -243,3 +243,21 @@ safety hook (enabled in `.claude/settings.json` by the owner): it refuses any to
 edit `docs/`, stage it, or force-push, and nothing else. `.claude/settings.json` itself (permissions,
 hooks) is never changed by an agent: propose the change in a file and let the owner apply it
 (`harness_check.py --settings <file>` verifies a proposal).
+
+## Model planning (owner decision 2026-12-22)
+
+Coding runs on Sonnet; Opus is for hard or architectural work. The test is not the owner agent but
+"would a wrong result be caught by a test or an external tool?"
+
+| Work | `model` | `gate_model` |
+|---|---|---|
+| Specs, ADRs, phase planning, unblocking | opus | sonnet (opus for critical specs) |
+| Code where a mistake is silent and unsound: ownership/move/drop, trait solving, type rules, state-machine lowering, dynamic dispatch, address spaces | opus | sonnet; opus when the task closes a soundness hole |
+| Foundation whose design many later tasks copy (TargetDesc, Machine IR verifier, AGIR) | opus | sonnet |
+| Code from a written spec with an external check (objdump, validators, QEMU, goldens): targets, linkers, emitters, debug info, std, CLI, module splits | sonnet | sonnet |
+| Coding where tests can pass while it is unsafe: crypto, hardened allocators, kernel-owned IO buffers, sanitizers, security analysis | sonnet | opus |
+| Conformance suites, CI, tooling, measurement | sonnet | sonnet |
+| Phase gates (T3NN): running and collecting evidence / judging it | sonnet | opus |
+
+When in doubt choose `sonnet`: the second QA fix round escalates to Opus by itself. A task that was
+parked or failed all rounds on Sonnet is re-run on `opus`. Do not change the model of a running task.

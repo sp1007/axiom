@@ -4,7 +4,7 @@ title: E16.14 (optional example) — examples/os/x86_64 kernel helpers (GDT/TSS/
 phase: P16-targets-platforms
 owner: axiom-stdlib
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T699e, T699h, T699i]
 priority: 1091

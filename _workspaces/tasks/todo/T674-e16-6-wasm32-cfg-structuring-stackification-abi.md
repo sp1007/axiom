@@ -4,7 +4,7 @@ title: E16.6 — WASM32 TargetDesc, CFG structuring (block/loop/if/br_table), SS
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T654, T655, T673]
 priority: 117

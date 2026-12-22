@@ -4,7 +4,7 @@ title: E16.4 — Mach-O 64 executable & .dylib linker, dyld chained fixups, ad-h
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T663, T666]
 priority: 110

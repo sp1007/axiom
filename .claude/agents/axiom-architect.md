@@ -67,9 +67,9 @@ for every requirement of that phase.
   never a retired id.
 - Write the file from the template in axiom-tasks (no comments in the front-matter), run
   `taskctl.py lint <file>`, then `taskctl.py validate` and `harness_check.py`.
-- One sitting per task (≤ ~1–2k changed lines); model `opus` for design judgement (specs, types,
-  ownership, verifier, interpreter, and the ports of those), `sonnet` for test-verifiable work; phase
-  gates use `gate_model: opus`.
+- One sitting per task (≤ ~1–2k changed lines); choose `model`/`gate_model` from the "Model planning"
+  table in axiom-tasks: `sonnet` for coding, `opus` only for specs, silent-unsoundness code and
+  foundations; phase gates `model: sonnet`, `gate_model: opus`.
 - A task replaced by its parts is closed with `taskctl.py supersede <ID> --by <new id>`.
 
 ## Language of documents

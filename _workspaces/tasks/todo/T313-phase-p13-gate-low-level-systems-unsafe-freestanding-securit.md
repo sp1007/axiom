@@ -4,7 +4,7 @@ title: Phase P13 gate — Low-level systems, unsafe, freestanding, security
 phase: P13-low-level-systems-unsafe-frees
 owner: axiom-qa
 reviewer: axiom-architect
-model: opus
+model: sonnet
 gate_model: opus
 depends: [T213, T500, T501, T502, T503, T504, T505, T506, T507, T508, T509, T510, T511, T512, T513, T514, T515, T516, T517, T518, T519, T520, T521, T522, T523, T524, T525, T526, T527, T528, T528a, T529, T530, T531, T532, T533, T534, T535, T536, T537, T538, T548a, T501b, T501c, T504c, T504d, T504g, T541a, T576, T577, T536a, T536b, T778, T780, T781, T584, T585, T586, T587]
 priority: 313

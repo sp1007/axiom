@@ -4,7 +4,7 @@ title: E16.14 (optional example) — examples/os/uefi bindings and UEFI kernel l
 phase: P16-targets-platforms
 owner: axiom-stdlib
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T514, T699b, T699c, T699f, T699g]
 priority: 1090

@@ -4,7 +4,7 @@ title: E23.2 Frozen semantic boundary verifier, @language("1.0") edition guard &
 phase: P23-v1-0-conformance-freeze-releas
 owner: axiom-semantics
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T091]
 priority: 235

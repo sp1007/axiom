@@ -4,7 +4,7 @@ title: E14.3 — Async generators (async gen fn), AsyncIterator trait & unified 
 phase: P14-comptime-2-0-reflection-genera
 owner: axiom-backend
 reviewer: axiom-qa
-model: sonnet
+model: opus
 gate_model: sonnet
 depends: [T562, T563, T417]
 priority: 196

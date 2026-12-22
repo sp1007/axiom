@@ -4,7 +4,7 @@ title: E16.14 — unsafe asm .code16/.code32 modes, internal Abs16/Rel16 relocat
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
-model: opus
+model: sonnet
 gate_model: sonnet
 depends: [T313, T528, T699c]
 priority: 142
