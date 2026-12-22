@@ -260,4 +260,6 @@ Coding runs on Sonnet; Opus is for hard or architectural work. The test is not t
 | Phase gates (T3NN): running and collecting evidence / judging it | sonnet | opus |
 
 When in doubt choose `sonnet`: the second QA fix round escalates to Opus by itself. A task that was
-parked or failed all rounds on Sonnet is re-run on `opus`. Do not change the model of a running task.
+parked or failed all rounds on Sonnet is re-run on `opus`.
+Optional `effort: high` (or `xhigh`) in the front-matter is passed as `effort` when spawning the implementation
+agent; it is for tasks the owner names (first: T563). A QA fix round of an `effort: high` task runs on `xhigh`. Do not change the model of a running task.

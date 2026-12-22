@@ -5,16 +5,19 @@ phase: P14-comptime-2-0-reflection-genera
 owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
-gate_model: sonnet
-depends: [T562, T558]
-priority: 183
-status: parked
-attempts: 1
-paths: [compiler/mir/gen_lower.ax, compiler/mir/mir.ax, compiler/mir/builder.ax, compiler/mir/mod.ax, compiler/mir/drop.ax, compiler/own_mir_verify/session.ax, compiler/own/init.ax, compiler/own/cap.ax, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/drop/gen_drop_tests.py, tests/selfhost/interp/gen_interp_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/lir/gen_lir_tests.py, tests/selfhost/mir/gen_mir_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py, tests/selfhost/verify/gen_verify_tests.py]
+effort: high
+gate_model: opus
+depends: [T562, T558, T558a, T558b]
+priority: 13
+timeout_min: 300
+status: todo
+attempts: 0
+paths: [compiler/mir, compiler/types, compiler/traits, compiler/hir, compiler/driver/pipeline.ax, compiler/own_mir_verify/session.ax, compiler/own, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/drop/gen_drop_tests.py, tests/selfhost/interp/gen_interp_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/lir/gen_lir_tests.py, tests/selfhost/mir/gen_mir_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py, tests/selfhost/verify/gen_verify_tests.py]
 spec: [spec/SPEC-62-generators.md, tasks/0512, tasks/0539]
 covers: [REQ-CORE-3008, REQ-CORE-3009, REQ-CORE-3010, REQ-CORE-3011, REQ-CORE-3012, REQ-CORE-3013, REQ-CORE-3014, REQ-CORE-3015, REQ-CORE-3016, REQ-CORE-3017, REQ-CORE-3018]
 started: 2026-12-20 11:32:54
-unblocks: 2
+unblocks: 0
+unblock_failures: 0
 ---
 # T563 — E14.3 — Generator MIR state-machine lowering, per-state Drop cleanup & oracle (--interp) execution
 
@@ -43,6 +46,15 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - Build and test inside the task snapshot (`python tools/build_axiomc.py --out build-snap-T563/build` and `python tools/axtest.py --compiler build-snap-T563/build/axiomc2.exe --exclude-requires axiom0-internal`).
 - All Axiom source code and examples use canonical syntax (`axiom-syntax`): `=` for binding/assignment (no `:=`, no `var`), `.` for module/type paths (no `::`).
 
+- **Restart (2026-12-22).** Work so far is in `_workspaces/parked/T563-wip/` (`gen_lower.ax`, tests, `t563-tracked.patch`, base
+  `46a15557`). The patch no longer applies cleanly (`compiler/mir/mir.ax`, two generator scripts): merge it by hand; treat it as a
+  draft, redesign what is wrong. Two problems are open:
+  1. `g.next()` and `for x in g` on a `gen fn` result (`TY_COROUTINE`) fail type checking with `AX_TYPE_UNKNOWN_FIELD`. The files are
+     now in `paths:`.
+  2. Generator lowering computes live locals before `mir_drop_elaborate` inserts drops, so a local that is only dropped after a
+     resume is not reloaded from the state struct (`r` in `gen_caller_drop_glue.ax`). Fix the cause (pass order, or liveness that
+     counts scope-end drops), not this one case. Test: two `Drop` locals live across two yields, dropped at every state.
+
 ## Log
 - 2026-11-03 02:22:30 created by T214 (P14 phase planning)
 - 2026-12-20 11:16:53 started (attempt 1) T563-impl
@@ -55,3 +67,4 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - 2026-12-20 13:16:53 block: compiler/types/* missing Iterator.next / for-loop resolution on TY_COROUTINE (AX_TYPE_UNKNOWN_FIELD) outside T563 paths; T783 currently locks compiler/types
 - 2026-12-20 13:16:57 parked: unblock cap reached (unblocks=2, failed unblock agents=0); needs the owner
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks
+- 2026-12-22 14:05:05 unblocked (owner-approved cycle 0) owner 2026-12-22: retry on opus, effort high; paths widened

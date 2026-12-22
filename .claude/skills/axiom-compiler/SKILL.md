@@ -86,7 +86,8 @@ them from any directory.
    it records agent, stage, round, start time and session — the hang check and restart recovery
    depend on it.
 2. Spawn the implementation agent (background):
-   - `name: "<ID>-impl"`, `subagent_type: <owner>`, `model: <task model>`, `run_in_background: true`
+   - `name: "<ID>-impl"`, `subagent_type: <owner>`, `model: <task model>`, `effort: <task effort>` only if the
+     task has an `effort:` field (fix rounds of an `effort: high` task: `xhigh`, fresh agent), `run_in_background: true`
    - prompt (fill in):
      ```
      Task <ID>: <title>. Task file: _workspaces/tasks/doing/<file>.
