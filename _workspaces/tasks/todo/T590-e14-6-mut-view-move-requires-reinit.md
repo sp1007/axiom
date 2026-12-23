@@ -40,6 +40,7 @@ fn g4(p: mut_view<S>) { p.r = boom(p.r); }                                // boo
 - While a hole is open: reading, viewing or moving the path, a prefix or a sub-place, and passing on or returning a capability that covers it, is
   `AX_MOVE_USE_AFTER_MOVE`; `await` or `yield` is `AX_MOVE_OUT_OF_PLACE`. Disjoint fields stay usable. The bodies of closures that capture by `mut_view` follow the same rule.
 - Unwinding: a cleanup path that leaves the function with an open hole aborts the process. Use the drop flags of T445; no cost on the normal path.
+- A pattern binding through a `mut_view` that is only read opens no hole (AXS-CAP-012 rule 4, T588).
 - std: fix every body the check reports.
 
 ## Acceptance

@@ -58,7 +58,7 @@ bindings' left-to-right position in the pattern — and on every edge leaving th
 unwinding). A binding moved out inside the arm is not dropped there (AXS-DROP-003). `if let P = e { A }` drops the bindings of
 `P` at the end of `A`; `while let P = e { A }` at the end of each iteration. Scrutinee parts not moved into bindings stay in the
 scrutinee place (partial-move drop flags) and are dropped with that place; for a temporary scrutinee they are dropped at the end
-of the `match`/`if let` statement. Bindings of `let P = e;` (and `let ... else`) follow the ordinary `let` rule (end of the
+of the `match`/`if let` statement. An in-place binding (AXS-CAP-012 rule 4) owns nothing and is not dropped. Bindings of `let P = e;` (and `let ... else`) follow the ordinary `let` rule (end of the
 enclosing block). [ADR-0047; `0134 §26` APATTERN-28; `0159 §26`; fix task T445a]
 
 ## 2. Requirements for MIR

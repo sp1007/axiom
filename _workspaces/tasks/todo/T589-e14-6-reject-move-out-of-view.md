@@ -19,7 +19,7 @@ timeout_min: 300
 
 ## Goal
 Close a memory-safety hole present at HEAD: a value that is not `Copy` can be moved out through a `view` in safe code and is then dropped twice.
-Rule: SPEC-11 AXS-CAP-012 rules 1 and 4, new diagnostic `AX_MOVE_OUT_OF_PLACE`.
+A `match p.r` that only reads its bindings stays valid without `view(...)` (rule 4, T588, REQ-OWNER-013). Rule: SPEC-11 AXS-CAP-012 rules 1 and 4, new diagnostic `AX_MOVE_OUT_OF_PLACE`.
 
 Reproduced at HEAD `ca4bba63` (check, run and native all accept; `R` drops twice or three times):
 ```
@@ -41,14 +41,15 @@ The same happens in methods (`self.r` with `self: view<Self>`), with a view stor
 - One predicate "owner-like type" in `compiler/own` (AXS-CAP-012): non-`Copy` and, by value and transitively, with a destructor, a `mut_view`, a closure, a
   coroutine, an owned `dyn` value, or a type parameter without `Copy` in scope. Linear on nested types (cache it as T558a does for `Copy`). T590 and T593 reuse it.
 - Every by-value use of an owner-like place whose path goes through a `Deref` of a `view` is `AX_MOVE_OUT_OF_PLACE`: load, argument, return, aggregate
-  operand, by-value pattern binding, closure capture by value. The help names `view(place)` and `clone()`. Raw-pointer paths stay as they are.
+  operand, by-value use of a pattern binding, closure capture by value. The help names `view(place)` and `clone()`. Raw-pointer paths stay as they are.
 - The check runs on generic bodies and, through the per-instance check of T558a, on concrete instances.
 - std: fix every body the check reports. Use a `T: Copy` bound, `clone()`, or a raw read in `unsafe` where ownership really moves; state each case in the report.
 
 ## Acceptance
 - [ ] `tests/ui/move_out_view`: every form above and in the Goal is rejected at the right span, one error per move; `dup<T>` is rejected without a bound.
+- [ ] No program that only reads a pattern binding is rejected; for `eat(q)` the error is at `eat(q)`, not at the `match`.
 - [ ] A struct that stores a `mut_view<i32>` cannot be duplicated with `*p` (two live `mut_view`s of one `i32` at HEAD).
-- [ ] `tests/run/move_out_view` (interp, native, native-O1; exact stdout): the valid counterparts (`T: Copy`, `clone()`, `match view(p.r)`, `_` patterns, `Copy` fields
+- [ ] `tests/run/move_out_view` (interp, native, native-O1; exact stdout): the valid counterparts (`T: Copy`, `clone()`, `match p.r` with bindings that are only read, `match view(p.r)`, `_` patterns, `Copy` fields
   of a droppable struct, a method call on `p.r`) work and drop each `R` once.
 - [ ] The std tuple impls no longer move elements out of views: `(1, d) == (1, e)` with droppable `d`, `e` drops each once (today each twice; reproduced 2026-12-23), also for `cmp`, `hash` and a
   derived generic `W<T>` with `T = (i32, D)`.
@@ -69,3 +70,4 @@ The same happens in methods (`self.r` with `self: view<Self>`), with a view stor
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-23 architect (arch-followups-1223): acceptance for the std tuple impls (T558b-qa follow-up)
+- 2026-12-23 orchestrator: read-only `match p.r` stays valid (ADR-0067 D3 amended, REQ-OWNER-013)

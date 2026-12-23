@@ -2,6 +2,7 @@
 
 Status: accepted (2026-12-22, architect; owner-delegated decision). D1, D5: Type A/B (implementation and clarification of existing
 rules). D2, D3, D4: Type C (programs accepted today are rejected).
+Amended: 2026-12-23 (owner feedback, REQ-OWNER-013): D3 option 3, `match p.r` needs no `view(...)`.
 Revisit: yes — D2 rule 2 (a move out of a `mut_view` with re-initialisation could be forbidden outright, as in Rust) and D4 rule 2
 (element-level tracking is post-v1, REQ-OWN-049).
 
@@ -14,8 +15,9 @@ Revisit: yes — D2 rule 2 (a move out of a `mut_view` with re-initialisation co
 - **D2 (AXS-CAP-012):** không được move ra khỏi `view`. Với `mut_view`, chỉ được move ra nếu chỗ đó được gán lại trên mọi đường đi
   trước khi hàm kết thúc; trong lúc còn trống thì không được đọc hay cho mượn; nếu panic giữa chừng thì dừng tiến trình thay vì
   drop hai lần.
-- **D3:** `match view(x)` (scrutinee có kiểu view) gán các phần của giá trị dưới dạng view. Đây là cách thay thế cho mã bị D2 cấm;
-  hiện trình biên dịch chưa hỗ trợ, nên làm trước (T588).
+- **D3 (sửa 2026-12-23 theo góp ý của chủ dự án):** lập trình viên cứ viết `match p.r { Some(q) => q.x, ... }`, không phải thêm `view(...)`.
+  Nếu `q` chỉ được đọc thì nó chỉ thẳng vào vị trí gốc, không move gì. Chỉ khi dùng `q` theo giá trị (`eat(q)`, `return q`) thì mới là
+  move và chịu D2. Kiểu của `q` không đổi. `match view(x)` vẫn hợp lệ nhưng không bắt buộc. Làm trước D2 (T588).
 - **D4:** `[e; N]` với `N >= 2` cần kiểu `Copy`; không được move một phần tử ra khỏi mảng bằng chỉ số.
 - **D5:** thân mặc định của phương thức trong trait phải qua đủ các bước kiểm tra ownership và capability. Hiện `build` bỏ qua, kể cả
   trường hợp trả về view tới biến cục bộ đã chết.
@@ -63,7 +65,12 @@ out of `mut_view` places with later re-initialisation work through run-time drop
 
 ### D3 — patterns through a view
 1. Bind views silently for a scrutinee such as `p.r`. Rejected: REQ-EXP-072 forbids turning a move into a read without a visible view.
-2. **Only a scrutinee whose type is a view binds views: `match view(p.r)`, `match p` (chosen).**
+2. Only a scrutinee whose type is a view binds views: `match view(p.r)`, `match p`. Chosen on 2026-12-22, replaced on 2026-12-23: the owner
+   rejected that programmers must remember to write `view(...)` to read a payload.
+3. **Bind in place, decided by use (chosen 2026-12-23).** For `match p.r` behind a view, a binding that is only read names the payload where it
+   is; a by-value use of it is a move and falls under D2. The binding keeps its type `F`, so nothing in the arm is written differently and
+   type checking does not depend on the use. Unlike option 1 no move becomes a read: a by-value use stays a move and is still rejected.
+   Option 2 stays valid syntax for a scrutinee that has a view type.
 
 ### Scope of the first step
 1. All non-`Copy` types at once. Correct end state, but an unknown number of plain structs in std and compiler are copied this way.
@@ -79,7 +86,7 @@ in `pipe_build_item_body` (`compiler/driver/pipeline.ax`).
 contains a `mut_view`, a closure, a coroutine or an owned `dyn` value, or is a type parameter without a `Copy` bound in scope.
 Violations give the new code `AX_MOVE_OUT_OF_PLACE`. Raw-pointer places are not affected (`unsafe`, SPEC-50).
 
-**D3.** SPEC-11 AXS-CAP-012 rule 4.
+**D3.** SPEC-11 AXS-CAP-012 rules 4 and 5. Owned scrutinees (no view on the path) are unchanged.
 
 **D4.** SPEC-10 AXS-OWN-008. (1) `[e; N]` with `N >= 2`, or with `N` a const parameter, requires a `Copy` element; `N == 1` moves `e`; `N == 0`
 evaluates `e` and drops it once. (2) Moving an element out by index is rejected; the array would be moved as a whole and the other elements lost.
@@ -93,7 +100,7 @@ migrating std and compiler sources. Until then a plain struct without destructor
 | Decision | Task |
 |---|---|
 | D1 | T558a (after T528a, which edits `pipeline.ax`) |
-| D3 | T588 (before T589: it gives the replacement form) |
+| D3 | T588 (before T589, so that no read-only `match` is ever rejected) |
 | D2 rule 1 | T589 |
 | D2 rules 2, 3 | T590 |
 | D4 | T593 |
@@ -101,11 +108,14 @@ migrating std and compiler sources. Until then a plain struct without destructor
 | all non-`Copy` types | T594 |
 
 ## Consequences
-- User code that reads a droppable payload with `match p.r { Option.Some(q) => ... }` through a view must write `match view(p.r)`.
+- User code that reads a droppable payload with `match p.r { Option.Some(q) => ... }` through a view stays as it is and becomes correct.
+- Through a `mut_view`, a binding that is only read no longer empties the place. Code that overwrites the place and then still reads such a
+  binding gets `AX_CAP_CONFLICT_MUT`; the help says to move the value out first (`let r = q`).
 - axiom0 is frozen and keeps the old behaviour, and it cannot compile `match view(...)`. `compiler/` and the std modules in its bundle must not
-  use the new form; they use a raw pointer in `unsafe` where a payload must be inspected in place.
+  use that form. `match p.r` compiles with both, but axiom0 still moves there: a droppable payload in code that axiom0 compiles is
+  inspected through a raw pointer in `unsafe`, as before.
 - `mem.replace` in `std/core/mem.ax` stays `unsafe`; code that uses it is not changed.
 
 ## Sources
 SPEC-10 AXS-OWN-002/003/006, SPEC-11 AXS-CAP-001/002/010, SPEC-12 AXS-DROP-003/006/007, SPEC-50 AXS-UNS-007, SPEC-54 AXS-PAN-010..012;
-0124 §16, §19, §36, §42; 0130 §46, §50; REQ-CAP-012, REQ-CAP-018, REQ-CAP-024, REQ-EXP-072, REQ-EXP-077, REQ-OWN-049; ADR-0036, ADR-0066.
+0124 §16, §19, §36, §42; 0130 §46, §50; REQ-CAP-012, REQ-CAP-018, REQ-CAP-024, REQ-EXP-072, REQ-EXP-077, REQ-OWN-049, REQ-OWNER-013; ADR-0036, ADR-0066.

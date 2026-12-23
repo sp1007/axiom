@@ -21,6 +21,8 @@ New owner requirements are appended here with the next id.
 
 | REQ-OWNER-012 | compiler | v1-full | The compiler's peak memory is bounded and checked automatically so that it runs on small/weak machines as mainstream compilers do: concrete budgets for a hello-world, a small program, a ~10k-line program, the axiomc self-build (final ≤ 1 GB default, ≤ 512 MB in a documented `--low-memory` mode that trades speed for memory) and linking of large images (streaming); memory is released per phase and code is generated function by function; a deterministic `--mem-report` and a ratcheting regression gate in task gates and full runs; build/test tooling picks its parallelism from available RAM | owner 2026-12-17; ADR-0064 | T778, T779, T780, T781, T782, T783, T784, T786, T787, T788, T789, T790, T793, T794, T795 |
 
+| REQ-OWNER-013 | ownership | v1-full | Reading the payload of a value behind a `view` or `mut_view` needs no extra syntax: `match p.r { Option.Some(q) => q.x, ... }` (also `if let`, `while let`, `let ... else`) works as written and moves nothing when the payload is only read; the programmer never has to remember `match view(p.r)`. Only a by-value use of the binding is a move and is checked as one | owner 2026-12-23; ADR-0067 D3 | T588 |
+
 Note: rows referencing tasks will be completed with `covers:` entries by T111.
 
 Status note 2026-10-01 (audit 2026-09-30, ADR-0002..0006): no owner requirement was dropped,

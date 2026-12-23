@@ -28,7 +28,7 @@ view (`struct P { x: i32 }`, `let a = *p`) or with `[p; 3]`. This task removes t
 - Replace the predicate "owner-like" by "not `Copy`" in the three checks.
 
 ## Acceptance
-- [ ] `tests/ui/strict_non_copy`: `*p`, `p.f`, `s[i]`, a pattern binding and `[e; 2]` with a plain struct are rejected; `tests/run/strict_non_copy`: the migrated forms work in all modes.
+- [ ] `tests/ui/strict_non_copy`: `*p`, `p.f`, `s[i]`, a by-value use of a pattern binding and `[e; 2]` with a plain struct are rejected (a `match p.r` that only reads its bindings stays valid); `tests/run/strict_non_copy`: the migrated forms work in all modes.
 - [ ] No use of the "owner-like" predicate is left in these checks.
 - [ ] `FIXED-POINT (O1) OK`; `memgate` PASS.
 - [ ] Full task gate passes, failing ids within `_workspaces/baseline-failures.txt`, `0 WEAK-NATIVE` for the new tests.

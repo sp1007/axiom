@@ -5,7 +5,7 @@
 Con trỏ thô từ `address_of`/`address_of_mut` không phải capability (AXS-CAP-008); local kiểu view khai báo sau owner chết trước khi owner bị drop ở cuối scope (AXS-CAP-009) — ADR-0036.
 Hàm được trả về `view`/`mut_view` nếu có đúng một tham số gốc (ưu tiên `self`); view trả về giữ khoản mượn của đối số gốc ở chỗ gọi (AXS-CAP-010) — ADR-0058.
 Hàm generic, giá trị hàm và closure: ở chỗ gọi mọi đối số có kiểu chứa view đều là gốc (AXS-CAP-010 call-site root set); đọc/ghi trực tiếp owner trong khi capability chồng vùng còn sống là xung đột (AXS-CAP-011) — ADR-0059. Với hàm generic, mọi tham số có kiểu khai báo nhắc tới tham số kiểu và kiểu sau thế chứa view cũng là gốc (cả hai phía, bất kể kiểu trả về); phân tích không bao giờ bỏ gốc khi tràn số slot mà mở rộng (ADR-0059 A1, A2); kết quả ghi vào projection (`h.v = f(..)`) do local gốc giữ (cập nhật yếu), aggregate nhiều view giữ capability của mọi thành phần (A3). Truyền `mut_view` tới vùng chứa có view (`vec_push(mut_view(v), view(s.x))`) làm local gốc giữ thêm capability của các đối số chứa view khác, và capability của local đó mang theo chúng (bắc cầu) (A4). Bản tạm `mut_view` truyền trực tiếp làm đối số gọi hàm được đặt chỗ hai pha (two-phase activation): cho phép READ trực tiếp owner ở các đối số sau trước khi lệnh gọi thực thi, trong khi WRITE/MOVE/drop và biến có tên vẫn bị từ chối (AXS-CAP-011, ADR-0061).
-Không được move giá trị ra khỏi `view`; với `mut_view` thì phải gán lại trước khi hàm kết thúc; `match view(x)` gán các phần dưới dạng view (AXS-CAP-012) — ADR-0067.
+Không được move giá trị ra khỏi `view`; với `mut_view` thì phải gán lại trước khi hàm kết thúc; `match p.r` qua view chỉ đọc thì không move và không cần viết `view(...)` (AXS-CAP-012) — ADR-0067.
 
 ## 1. Capability Semantics
 
@@ -131,7 +131,7 @@ temporaries (`g(first(mut_view(a)), a.x)`) are never reserved and remain `AX_CAP
 An *owner-like* type is a non-`Copy` type that, by value and transitively, has a destructor, contains a `mut_view`, a closure, a coroutine or an
 owned `dyn` value, or is a type parameter without a `Copy` bound in scope. Rules 1 and 2 hold for every non-`Copy` type; until T594 the compiler
 enforces them for owner-like types only.
-1. **`view`.** A by-value use (load, argument, return, by-value pattern binding, closure capture) of a place whose path goes through a `Deref` of a
+1. **`view`.** A by-value use (load, argument, return, by-value use of a pattern binding, closure capture) of a place whose path goes through a `Deref` of a
    `view` is `AX_MOVE_OUT_OF_PLACE`. The help names `view(place)` and `clone()`.
 2. **`mut_view`.** Such a use through `mut_view` dereferences only is a move and leaves a hole. The moved path must be assigned again on every path
    that reaches a function exit; otherwise `AX_MOVE_OUT_OF_PLACE` at the move, with a note at the exit. While the hole is open, reading,
@@ -139,11 +139,18 @@ enforces them for owner-like types only.
    and an `await` or `yield` is `AX_MOVE_OUT_OF_PLACE` (the coroutine can be dropped there).
 3. **Unwinding.** If a panic unwinds out of the function while a hole is open, the process aborts, because the owner in a caller would drop the
    moved value again.
-4. **Patterns.** A scrutinee that is a place (`match p.r`) is matched by value, so a non-`Copy` binding is a move (rules 1 and 2); `_`, `..` and
-   patterns without bindings move nothing. A scrutinee whose type is `view<E>` (`match view(p.r)`, `match p`) binds a `Copy` payload by
+4. **Patterns on a place behind a view.** When the scrutinee is a place whose path goes through a `Deref` of a `view` or `mut_view` (`match p.r`,
+   `match *p`, `match self.r`), a binding of a non-`Copy` payload `F` has type `F` and is *in place*: it names the payload where it is, moves
+   nothing, is not dropped at the end of the arm, and holds a read capability on the payload while it is live. Reading a field, calling a method that
+   takes `view<Self>`, comparing, `view(q)` and matching on `q` again are uses in place. A by-value use of `q` (argument, `let`, return, aggregate
+   operand, by-value capture, or a by-value use of a binding of a nested match on `q`) is a move of the payload: through a `view` it is
+   `AX_MOVE_OUT_OF_PLACE` at that use (rule 1); through `mut_view`s only, the payload is moved when the pattern matches and rule 2 applies.
+   A `mut` binding counts as a by-value use. `Copy` payloads are copied; `_`, `..` and patterns without bindings move nothing. Owned
+   scrutinees follow AXS-DROP-009.
+5. **Patterns on a view value.** A scrutinee whose type is `view<E>` (`match view(p.r)`, `match p`) binds a `Copy` payload by
    copy and any other payload `F` as `view<F>`; with `mut_view<E>` every payload is bound as `mut_view<F>`. The bindings keep the root of the
-   scrutinee (AXS-CAP-010), and several bindings of one pattern are disjoint. This holds for `match`, `if let`, `while let` and `let ... else`.
-Raw-pointer places are not covered (`unsafe`, SPEC-50). [SPEC-50 AXS-UNS-007; ADR-0067 D2, D3; REQ-CAP-012, REQ-CAP-018, REQ-CAP-024, REQ-EXP-077]
+   scrutinee (AXS-CAP-010), and several bindings of one pattern are disjoint. Rules 4 and 5 hold for `match`, `if let`, `while let` and `let ... else`.
+Raw-pointer places are not covered (`unsafe`, SPEC-50). [SPEC-50 AXS-UNS-007; ADR-0067 D2, D3; REQ-OWNER-013, REQ-CAP-012, REQ-CAP-018, REQ-CAP-024, REQ-EXP-077]
 
 ## 2. Requirements for MIR
 
@@ -192,6 +199,8 @@ The MIR must carry:
 | AXS-CAP-012 | `let a = p.r; if c { p.r = mk(); }` with `p: mut_view<S>` | No (`AX_MOVE_OUT_OF_PLACE`) | T590 |
 | AXS-CAP-012 | `let a = p.r; see(view(*p)); p.r = mk();` | No (`AX_MOVE_USE_AFTER_MOVE`) | T590 |
 | AXS-CAP-012 | `p.r = boom(p.r)`, `boom` panics under `--panic unwind` | aborts, no second drop | T590 |
+| AXS-CAP-012 | `match p.r { Option.Some(q) => q.x, Option.None => 0 }`, `p: view<S>` or `mut_view<S>` | Yes (`q` in place, nothing moved) | T588 |
+| AXS-CAP-012 | `match p.r { Option.Some(q) => { p.r = Option.None; q.x }, ... }`, `p: mut_view<S>` | No (`AX_CAP_CONFLICT_MUT`) | T588 |
 | AXS-CAP-012 | `match view(p.r) { Option.Some(q) => q.x, Option.None => 0 }` | Yes (`q: view<R>`, nothing moved) | T588 |
 
 ## References
