@@ -382,6 +382,7 @@ use compiler.obj.coff.SectionId
 use compiler.obj.coff.SEC_CODE
 use compiler.obj.coff.objmodel_find_section_bytes
 use compiler.obj.coff.objmodel_get_symbol_mut
+use compiler.obj.coff.objmodel_get_symbol
 use compiler.obj.coff.SEC_RODATA
 use compiler.obj.coff.SEC_DIRECTIVE
 use compiler.obj.coff.SEC_TLS
@@ -401,13 +402,14 @@ use compiler.obj.coff.objmodel_free
 use compiler.obj.coff.objmodel_add_section_bytes
 use compiler.obj.coff.objmodel_get_section_mut
 use compiler.obj.coff.objmodel_add_symbol_bytes
+use compiler.obj.coff.objmodel_add_absolute_symbol_bytes
+use compiler.obj.coff.objmodel_set_section_pinned_vma
 use compiler.obj.coff.objmodel_find_symbol_bytes
 use compiler.obj.coff.objmodel_symbol_names_changed
 use compiler.obj.coff.section_add_byte
 use compiler.obj.coff.section_add_bytes
 use compiler.obj.coff.section_add_reloc
 use compiler.obj.writer.coff_write_to_buf
-use compiler.obj.writer.coff_write_path_bytes
 use compiler.obj.writer.coff_write_archive_to_buf
 use compiler.obj.writer.coff_write_archive_path_bytes
 use compiler.obj.writer.coff_write_lib_to_buf
@@ -438,6 +440,7 @@ use compiler.target.x64.frame.X64_FRAME_KIND_NAKED
 use compiler.target.x64.frame.X64_FRAME_KIND_INTERRUPT
 use compiler.target.x64.frame.X64_FRAME_KIND_INTERRUPT_ERR
 use compiler.target.x64.frame.x64_encode_mi_inst_obj
+use compiler.diag.code.AX_LINK_IMAGE_TOO_LARGE
 use compiler.link.pe.AX_LINK_BAD_ARCHIVE
 use compiler.link.pe.AX_LINK_LIBRARY_NOT_FOUND
 use compiler.link.pe.AX_LINK_DUPLICATE_EXPORT
@@ -458,6 +461,8 @@ use compiler.link.pe.axmeta_put_header
 use compiler.link.pe.axmeta_put_entry
 use compiler.link.import.pe_build_runtime_coff_obj
 use compiler.link.linker.pe_link_objmodel_to_buf
+use compiler.link.linker.pe_link_raw_binary_objmodel_and_objs_to_buf
+use compiler.link.linker.linker_check_coff_representable
 use compiler.link.linker.pe_link_objmodel_to_buf_hardened
 use compiler.link.linker.pe_link_objmodel_to_file_hardened
 use compiler.link.linker.pe_link_obj_and_libs_to_buf
@@ -468,6 +473,8 @@ use compiler.link.linker.pe_link_multi_objs_and_libs_to_buf_hardened
 use compiler.link.linker.pe_link_multi_objs_and_libs_to_file_hardened
 use compiler.link.linker.pe_link_dll_multi_objs_and_libs_to_buf
 use compiler.link.linker.pe_link_dll_multi_objs_and_libs_to_buf_hardened
+use compiler.link.linker.linker_check_obj_names_wide_abs
+use compiler.link.linker.linker_report_at_unplaceable
 use compiler.link.linker.pe_link_with_libs_to_buf
 use compiler.link.linker.pe_write_buf_to_path_bytes
 
@@ -488,6 +495,7 @@ use compiler.driver.opts.EMIT_LIR
 use compiler.driver.opts.EMIT_MC
 use compiler.driver.opts.EMIT_MI
 use compiler.driver.opts.EMIT_MIR
+use compiler.driver.opts.EMIT_NONE
 use compiler.driver.opts.EMIT_MIR_OPT
 use compiler.driver.opts.EMIT_OBJ
 use compiler.driver.opts.EMIT_RESOLVED
@@ -507,6 +515,10 @@ use compiler.driver.opts.STAGE_OWN
 use compiler.driver.opts.STAGE_INTERP
 use compiler.driver.opts.STAGE_MONO
 use compiler.driver.opts.ARTIFACT_EXE
+use compiler.driver.opts.driver_format_usage
+use compiler.driver.opts.FORMAT_BIN
+use compiler.driver.opts.FORMAT_DEFAULT
+use compiler.diag.code.AX_DRIVER_FORMAT_UNSUPPORTED
 use compiler.driver.opts.ARTIFACT_OBJ
 use compiler.driver.opts.ARTIFACT_LIB
 use compiler.driver.opts.ARTIFACT_DLL
@@ -2009,6 +2021,9 @@ pub struct PipelineCtx {
     pub pkg_forbid_unsafe: bool,
     pub eff_target_features: u64,
     pub hardening_flags: u32,
+    // T528a (ADR-0065 D8): the object model of this build reaches its image only through COFF (`.obj`, `.lib`, the
+    // copy for a DLL link).
+    pub coff_container: bool,
     // T553: when non-null (`--emit=specialize`), the partial evaluator logs its decisions and the build path dumps the
     // optimized MIR of every function of the main file into this buffer.
     pub pe_log: *mut DiagBuffer,
@@ -2119,6 +2134,7 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.pkg_forbid_unsafe = false;
     ctx.eff_target_features = X64_FEATURE_BASELINE;
     ctx.hardening_flags = 0u32;
+    ctx.coff_container = false;
     ctx.pe_log = 0 as *mut DiagBuffer;
     ctx.mem_on = false;
     ctx.mem_samples = 0 as *mut MemSample;
@@ -5854,7 +5870,7 @@ fn driver_execute_inspect_ctx(
                 rc = AX_EXIT_ICE;
             } else {
                 let mut coff_buf = coff_buf_with_capacity(1024);
-                if coff_write_to_buf(view(obj), mut_view(coff_buf)) {
+                if pipe_model_to_coff(mut_view(*ctx), view(obj), mut_view(coff_buf)) {
                     diag_buf_push_bytes(mut_view(*out_buf), coff_buf.ptr as *const u8, coff_buf.len);
                 } else {
                     rc = AX_EXIT_DIAG;
@@ -7668,6 +7684,244 @@ fn pipe_emit_tls_statics(
     }
 }
 
+// --- T528a (SPEC-55 AXS-ADR-022, ADR-0065 D1): `@at` / `@addr` items of unhosted profiles ---
+
+fn pipe_report_format_unsupported(ctx: mut_view<PipelineCtx>) {
+    let text: str = "--format bin needs `build` of an executable image with --profile freestanding or kernel (no --emit, libraries only as .obj)";
+    let msg: StrView = unsafe { *(address_of(text) as *const StrView) };
+    emit_driver_diag_text(mut_view(ctx.sess.diag_sink), AX_DRIVER_FORMAT_UNSUPPORTED, view(msg));
+}
+
+// The constant address of `it` when the backend must place it itself (freestanding / kernel); false otherwise.
+fn pipe_item_fixed_addr(ctx: view<PipelineCtx>, it: *const HirItem, addr: mut_view<u64>) -> bool {
+    if !ctx.thir.interner.fixed_unhosted {
+        return false;
+    }
+    let src: *mut HirItem = unsafe { (*it).addr_src };
+    if (src as usize) == 0 || (unsafe { (*it).is_tls }) || (unsafe { (*src).kind }) != HIR_ITEM_CONST {
+        return false;
+    }
+    let cv = sym_constmap_get(view(ctx.thir.symbol_consts), SymbolId { v: unsafe { (*src).symbol.v } });
+    if (cv as usize) == 0 || (unsafe { (*cv).kind }) != CONST_INT {
+        return false;
+    }
+    *addr = unsafe { (*cv).int_val } as u64;
+    true
+}
+
+fn pipe_has_fixed_items(ctx: view<PipelineCtx>) -> bool {
+    if !ctx.thir.interner.fixed_unhosted {
+        return false;
+    }
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).addr_src as usize }) != 0 {
+            return true;
+        }
+        let mut m: *mut HirItem = unsafe { (*it).members };
+        while (m as usize) != 0 {
+            if (unsafe { (*m).addr_src as usize }) != 0 {
+                return true;
+            }
+            m = unsafe { (*m).next };
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// `.at.text.<name>` (kind 0), `.at.rdata.<name>` (kind 1) or `.at.data.<name>` (kind 2).
+fn pipe_at_section_name(arena: mut_view<Arena>, kind: u32, name: view<StrView>) -> StrView {
+    let text: str = if kind == 0u32 { ".at.text." } else if kind == 1u32 { ".at.rdata." } else { ".at.data." };
+    let prefix: StrView = unsafe { *(address_of(text) as *const StrView) };
+    let total: usize = prefix.len + name.len;
+    let buf = arena_alloc_raw(mut_view(*arena), total + 1, 1);
+    let mut i: usize = 0;
+    while i < total {
+        unsafe {
+            *(buf + i) = if i < prefix.len { *(prefix.ptr + i) } else { *(name.ptr + (i - prefix.len)) };
+        }
+        i = i + 1;
+    }
+    unsafe { *(buf + total) = 0u8; }
+    StrView { ptr: buf as *const u8, len: total }
+}
+
+// Overlays (a `static` without initialiser, a bodyless `fn`) become absolute symbols with their declared size.
+fn pipe_emit_fixed_overlay(
+    ctx: mut_view<PipelineCtx>,
+    it: *const HirItem,
+    for_lib: bool,
+    filter_fid_v: u32,
+    obj: mut_view<ObjModel>
+) {
+    let ik = unsafe { (*it).kind };
+    let is_static: bool = ik == HIR_ITEM_STATIC && (unsafe { (*it).expr as usize }) == 0;
+    let is_fn: bool = ik == HIR_ITEM_FN && (unsafe { (*it).body as usize }) == 0;
+    if !is_static && !is_fn {
+        return;
+    }
+    let mut addr: u64 = 0u64;
+    if !pipe_item_fixed_addr(view(*ctx), it, mut_view(addr)) {
+        return;
+    }
+    let fid_v = unsafe { (*it).span.file.v };
+    if pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, fid_v) {
+        if for_lib {
+            return;
+        }
+    } else if !pipe_fid_matches_filter(view(*ctx), filter_fid_v, fid_v) {
+        return;
+    }
+    let mut name: StrView = StrView { ptr: 0 as *const u8, len: 0 };
+    let mut size: u64 = 1u64;
+    if is_static {
+        name = backend_format_static_sym_name(
+            mut_view(ctx.backend_arena),
+            unsafe { address_of(ctx.hir.items) as *const HirFile },
+            unsafe { address_of(ctx.sess.interner.bytes.head) as *const StrInterner },
+            unsafe { (*it).symbol.v }
+        );
+        let p_ty = thir_get_item_type(view(ctx.thir), it);
+        if (p_ty as usize) != 0 {
+            let sz = type_size(TypeId { v: unsafe { (*p_ty).v } }, view(ctx.thir.interner));
+            if sz > 0u32 {
+                size = sz as u64;
+            }
+        }
+    } else {
+        let id = unsafe { (*it).name };
+        if id.v == 0u32 {
+            return;
+        }
+        name = interner_get(view(ctx.sess.interner), id);
+    }
+    // ADR-0065 D8: code uses the literal address, so COFF, which holds 32 bits, loses nothing without the symbol. A symbol
+    // that something does name is added, and `pipe_model_to_coff` reports it.
+    if ctx.coff_container && addr > 0xFFFFFFFFu64 && objmodel_find_symbol_bytes(view(*obj), name.ptr, name.len).v == 0u32 {
+        return;
+    }
+    let _ = objmodel_add_absolute_symbol_bytes(mut_view(*obj), name.ptr, name.len, addr, size, SYM_GLOBAL);
+}
+
+fn pipe_emit_fixed_overlays(
+    ctx: mut_view<PipelineCtx>,
+    for_lib: bool,
+    filter_fid_v: u32,
+    obj: mut_view<ObjModel>
+) {
+    if !ctx.thir.interner.fixed_unhosted {
+        return;
+    }
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        pipe_emit_fixed_overlay(mut_view(*ctx), it as *const HirItem, for_lib, filter_fid_v, mut_view(*obj));
+        let mut m: *mut HirItem = unsafe { (*it).members };
+        while (m as usize) != 0 {
+            pipe_emit_fixed_overlay(mut_view(*ctx), m as *const HirItem, for_lib, filter_fid_v, mut_view(*obj));
+            m = unsafe { (*m).next };
+        }
+        it = unsafe { (*it).next };
+    }
+}
+
+// The overlays of every user module, for the link steps that only see the COFF copy, which leaves out the symbols of 4 GiB
+// or more (ADR-0065 D8).
+fn pipe_collect_overlays(ctx: mut_view<PipelineCtx>, for_lib: bool, obj: mut_view<ObjModel>) {
+    let coff_container = ctx.coff_container;
+    ctx.coff_container = false;
+    pipe_emit_fixed_overlays(mut_view(*ctx), for_lib, 0u32, mut_view(*obj));
+    ctx.coff_container = coff_container;
+}
+
+fn pipe_has_wide_symbol(obj: view<ObjModel>) -> bool {
+    let mut i: usize = 0;
+    while i < obj.symbols_len {
+        let sym = objmodel_get_symbol(obj, SymbolId { v: (i + 1) as u32 });
+        if (sym as usize) != 0 && (unsafe { (*sym).value }) > 0xFFFFFFFFu64 {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// ADR-0065 D7 in the hosted profile: placed items are written to their addresses by the program's entry, which a DLL does
+// not have, so the address would hold nothing (and an initialiser would be lost). Unhosted pins are refused by the linker.
+fn pipe_report_hosted_dll_placement(ctx: mut_view<PipelineCtx>, it: *const HirItem) -> bool {
+    let src: *mut HirItem = unsafe { (*it).addr_src };
+    let ik = unsafe { (*it).kind };
+    let placed: bool = (ik == HIR_ITEM_STATIC && (unsafe { (*it).expr as usize }) != 0) ||
+        (ik == HIR_ITEM_FN && (unsafe { (*it).body as usize }) != 0);
+    if !placed || (src as usize) == 0 || (unsafe { (*it).is_tls }) ||
+       pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unsafe { (*it).span.file.v }) {
+        return false;
+    }
+    let mut addr: u64 = 0u64;
+    if (unsafe { (*src).kind }) == HIR_ITEM_CONST {
+        let cv = sym_constmap_get(view(ctx.thir.symbol_consts), SymbolId { v: unsafe { (*src).symbol.v } });
+        if (cv as usize) != 0 && (unsafe { (*cv).kind }) == CONST_INT {
+            addr = unsafe { (*cv).int_val } as u64;
+        }
+    }
+    let id = unsafe { (*it).name };
+    let name: StrView = interner_get(view(ctx.sess.interner), id);
+    let cname = pipe_sv_to_cstr_in_arena(mut_view(ctx.backend_arena), view(name));
+    linker_report_at_unplaceable(unsafe { ptr_from_mut(mut_view(ctx.sess.diag_sink)) }, cname, addr, 0u64);
+    true
+}
+
+fn pipe_reject_hosted_dll_placements(ctx: mut_view<PipelineCtx>) -> bool {
+    if ctx.thir.interner.fixed_unhosted {
+        return false;
+    }
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        if pipe_report_hosted_dll_placement(mut_view(*ctx), it as *const HirItem) {
+            return true;
+        }
+        let mut m: *mut HirItem = unsafe { (*it).members };
+        while (m as usize) != 0 {
+            if pipe_report_hosted_dll_placement(mut_view(*ctx), m as *const HirItem) {
+                return true;
+            }
+            m = unsafe { (*m).next };
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// The only conversion of an object model to COFF in the driver (ADR-0065 D3, D8): false always comes with a diagnostic.
+fn pipe_model_to_coff(ctx: mut_view<PipelineCtx>, obj: view<ObjModel>, out: mut_view<CoffBuf>) -> bool {
+    if !linker_check_coff_representable(obj, unsafe { ptr_from_mut(mut_view(ctx.sess.diag_sink)) }) {
+        return false;
+    }
+    if coff_write_to_buf(obj, mut_view(*out)) {
+        return true;
+    }
+    // "object too large for COFF (at most 65279 sections, 4 GiB, 9999999 bytes of symbol names); split the module"
+    let msg_b: [107]u8 = [
+        111u8, 98u8, 106u8, 101u8, 99u8, 116u8, 32u8, 116u8,
+        111u8, 111u8, 32u8, 108u8, 97u8, 114u8, 103u8, 101u8,
+        32u8, 102u8, 111u8, 114u8, 32u8, 67u8, 79u8, 70u8,
+        70u8, 32u8, 40u8, 97u8, 116u8, 32u8, 109u8, 111u8,
+        115u8, 116u8, 32u8, 54u8, 53u8, 50u8, 55u8, 57u8,
+        32u8, 115u8, 101u8, 99u8, 116u8, 105u8, 111u8, 110u8,
+        115u8, 44u8, 32u8, 52u8, 32u8, 71u8, 105u8, 66u8,
+        44u8, 32u8, 57u8, 57u8, 57u8, 57u8, 57u8, 57u8,
+        57u8, 32u8, 98u8, 121u8, 116u8, 101u8, 115u8, 32u8,
+        111u8, 102u8, 32u8, 115u8, 121u8, 109u8, 98u8, 111u8,
+        108u8, 32u8, 110u8, 97u8, 109u8, 101u8, 115u8, 41u8,
+        59u8, 32u8, 115u8, 112u8, 108u8, 105u8, 116u8, 32u8,
+        116u8, 104u8, 101u8, 32u8, 109u8, 111u8, 100u8, 117u8,
+        108u8, 101u8, 0u8,
+    ];
+    let msg_sv = StrView { ptr: unsafe { address_of(msg_b[0]) }, len: 106 };
+    emit_driver_diag_text(mut_view(ctx.sess.diag_sink), AX_LINK_IMAGE_TOO_LARGE, view(msg_sv));
+    false
+}
+
 fn pipe_emit_statics(
     ctx: mut_view<PipelineCtx>,
     std_stat_cap: usize,
@@ -7698,7 +7952,11 @@ fn pipe_emit_statics(
            (unsafe { (*sit).abi.v }) == 0u32 {
             let sit_fid_v = unsafe { (*sit).span.file.v };
             let is_std_sit = pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, sit_fid_v);
-            let should_emit: bool = if !is_std_sit {
+            let mut fixed_addr: u64 = 0u64;
+            let is_fixed: bool = is_build_mode && pipe_item_fixed_addr(view(*ctx), sit as *const HirItem, mut_view(fixed_addr));
+            let should_emit: bool = if is_fixed && (unsafe { (*sit).expr as usize }) == 0 {
+                false // overlay: an absolute symbol (`pipe_emit_fixed_overlays`), no bytes
+            } else if !is_std_sit {
                 pipe_fid_matches_filter(view(*ctx), filter_fid_v, sit_fid_v)
             } else {
                 !for_lib &&
@@ -7724,7 +7982,17 @@ fn pipe_emit_statics(
                 let mut out_sec_v: u32 = 0u32;
                 let mut out_off: u64 = 0u64;
                 let mut out_sz: u64 = 0u64;
-                let static_sec_name = pipe_item_get_str_attr(sit as *const HirItem, view(ctx.sess.interner), "section");
+                let mut static_sec_name = pipe_item_get_str_attr(sit as *const HirItem, view(ctx.sess.interner), "section");
+                if is_fixed {
+                    let sym_name = backend_format_static_sym_name(
+                        mut_view(ctx.backend_arena),
+                        hir_ptr,
+                        str_in_ptr,
+                        unsafe { (*sit).symbol.v }
+                    );
+                    let at_kind: u32 = if (unsafe { (*sit).is_mut }) { 2u32 } else { 1u32 };
+                    static_sec_name = pipe_at_section_name(mut_view(ctx.backend_arena), at_kind, view(sym_name));
+                }
                 let _ = backend_emit_one_static_item_ex(
                     mut_view(ctx.backend_arena),
                     sit as *const HirItem,
@@ -7745,6 +8013,9 @@ fn pipe_emit_statics(
                     static_sec_name.ptr,
                     static_sec_name.len
                 );
+                if is_fixed && out_sec_v != 0u32 {
+                    objmodel_set_section_pinned_vma(mut_view(*obj), SectionId { v: out_sec_v }, fixed_addr - out_off);
+                }
                 if is_build_mode && has_export {
                     let sname_sv = interner_get(view(ctx.sess.interner), unsafe { (*sit).name });
                     let exp_ptr: *const u8 = if export_sv.len > 0 { export_sv.ptr } else { sname_sv.ptr };
@@ -11060,13 +11331,34 @@ fn driver_emit_objmodel_filtered_ex(
             }
         }
         // T513: `@section("...")` places the function in a custom code section; `@naked` / `extern "interrupt"` select the frame kind.
-        let fn_sec_v: u32 = pipe_fn_section_id_v(
-            mut_view(ctx.backend_fn_arena),
-            mut_view(*obj),
-            fn_item as *const HirItem,
-            view(ctx.sess.interner),
-            text_id_v
-        );
+        let mut fn_addr_at: u64 = 0u64;
+        let fn_is_fixed: bool = is_build_mode && pipe_item_fixed_addr(view(*ctx), fn_item as *const HirItem, mut_view(fn_addr_at));
+        let fn_sec_v: u32 = if fn_is_fixed {
+            // T528a: a placed `fn` gets its own pinned section `.at.text.<name>` and is not emitted into `.text`.
+            let at_id_v = unsafe { (*fn_item).name.v };
+            let at_fname = if at_id_v == 0u32 {
+                backend_alloc_anon_fn_sym(mut_view(ctx.backend_fn_arena), unsafe { (*fn_item).symbol.v })
+            } else {
+                interner_get(view(ctx.sess.interner), StrId { v: at_id_v })
+            };
+            let at_sec = pipe_at_section_name(mut_view(ctx.backend_fn_arena), 0u32, view(at_fname));
+            objmodel_add_section_bytes(
+                mut_view(*obj),
+                at_sec.ptr,
+                at_sec.len,
+                SEC_CODE,
+                SEC_FLAG_EXEC | SEC_FLAG_READ,
+                16u32
+            ).v
+        } else {
+            pipe_fn_section_id_v(
+                mut_view(ctx.backend_fn_arena),
+                mut_view(*obj),
+                fn_item as *const HirItem,
+                view(ctx.sess.interner),
+                text_id_v
+            )
+        };
         pipe_apply_frame_kind(mut_view(ctx.backend_fn_arena), fn_item as *const HirItem, view(ctx.sess.interner), mut_view(layout));
 
         backend_emit_fn_strings_rdata(
@@ -11097,6 +11389,10 @@ fn driver_emit_objmodel_filtered_ex(
             }
         }
         let func_start = unsafe { (*text_sec).bytes_len as u64 };
+        if fn_is_fixed {
+            // Bytes before the entry (the KCFI type hash) sit below the pinned address.
+            objmodel_set_section_pinned_vma(mut_view(*obj), SectionId { v: fn_sec_v }, fn_addr_at - func_start);
+        }
 
         if is_build_mode {
             driver_emit_build_mi_body_obj(
@@ -11414,6 +11710,9 @@ fn driver_emit_objmodel_filtered_ex(
         mut_view(drectve_buf),
         mut_view(placed_slots)
     );
+    if is_build_mode {
+        pipe_emit_fixed_overlays(mut_view(*ctx), for_lib, filter_fid_v, mut_view(*obj));
+    }
 
     let mut pi_layout = X64FrameLayout {
         slot_offsets: 0 as *mut i32,
@@ -13288,6 +13587,7 @@ fn driver_build_low_memory_per_module(
             let guard_cf_exe = (hardening_flags & HARDEN_CET) != 0u32;
             let sink_ptr = unsafe { ptr_from_mut(mut_view(ctx.sess.diag_sink)) };
             if !pe_link_multi_objs_and_libs_to_file_hardened(
+                0 as *const ObjModel,
                 0 as *const *const u8,
                 0 as *const usize,
                 0 as *const *const u8,
@@ -13584,13 +13884,16 @@ fn driver_build_low_memory_per_module(
                 }
                 let obj_path = lm_make_temp_obj_path(mut_view(lm_arena), view(out_path), ui);
                 sv_slot_set(temp_obj_svs, ui, view(obj_path));
-                if !coff_write_path_bytes(view(mod_obj), obj_path.ptr, obj_path.len) {
+                let mut obj_buf = coff_buf_with_capacity(1024);
+                if !pipe_model_to_coff(unsafe { mut_view(*uctx_ptr) }, view(mod_obj), mut_view(obj_buf)) ||
+                   !pe_write_buf_to_path_bytes(view(obj_buf), obj_path.ptr, obj_path.len) {
                     rc = AX_EXIT_DIAG;
                 } else {
                     let obj_cstr = pipe_sv_to_cstr_in_arena(mut_view(lm_arena), view(obj_path));
                     unsafe { *pipe_cstr_ptr_at(in_ptrs, ui) = obj_cstr; }
                     built_objs = ui + 1;
                 }
+                coff_buf_free(mut_view(obj_buf));
             }
             objmodel_free(mut_view(mod_obj));
         }
@@ -13641,6 +13944,13 @@ fn driver_execute_build_into_ctx(
     write_to_disk: bool
 ) -> i32 {
     pipeline_ctx_apply_opts(mut_view(*ctx), dopts);
+    // T528a (ADR-0065 D1): a raw image is an image; it cannot be combined with an `--emit` of anything else.
+    if dopts.format_kind == FORMAT_BIN && (dopts.emit_kind != EMIT_NONE || dopts.emit.len > 0 ||
+       (dopts.has_explicit_kind && dopts.artifact_kind != ARTIFACT_EXE) || dopts.rt_obj.len > 0) {
+        pipe_report_format_unsupported(mut_view(*ctx));
+        driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+        return AX_EXIT_USAGE;
+    }
     if dopts.rt_obj.len > 0 {
         let mut rt_buf = coff_buf_with_capacity(1024);
         let ok_rt = pe_build_runtime_coff_obj(mut_view(rt_buf));
@@ -13685,6 +13995,7 @@ fn driver_execute_build_into_ctx(
        ctx.main_text.len == 0 &&
        !sv_ends_with_mir(view(dopts.input_file)) &&
        dopts.emit_kind != EMIT_OBJ &&
+       dopts.format_kind != FORMAT_BIN &&
        (!dopts.has_explicit_kind || dopts.artifact_kind == ARTIFACT_EXE) {
         let mut lm_rc: i32 = AX_EXIT_OK;
         if driver_build_low_memory_per_module(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf), mut_view(lm_rc)) {
@@ -13747,6 +14058,19 @@ fn driver_execute_build_into_ctx(
         }
     }
 
+    if dopts.format_kind == FORMAT_BIN && (eff_kind != ARTIFACT_EXE || !has_ax_sources ||
+       (ctx.eff_profile != PROFILE_FREESTANDING && ctx.eff_profile != PROFILE_KERNEL)) {
+        pipe_report_format_unsupported(mut_view(*ctx));
+        driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+        return AX_EXIT_USAGE;
+    }
+
+    // Only an executable is linked from the ObjModel when it has fixed items (`pinned_model`, `--format bin`).
+    ctx.coff_container = eff_kind != ARTIFACT_EXE;
+    if eff_kind == ARTIFACT_DLL && has_ax_sources && pipe_reject_hosted_dll_placements(mut_view(*ctx)) {
+        driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+        return AX_EXIT_DIAG;
+    }
     let mut rc: i32 = AX_EXIT_OK;
 
     if eff_kind == ARTIFACT_LIB {
@@ -13803,7 +14127,7 @@ fn driver_execute_build_into_ctx(
                         section_add_byte(unsafe { mut_view(*rdata_sec) }, 0u8);
                     }
                     let mut mbuf = coff_buf_with_capacity(1024);
-                    if !coff_write_to_buf(view(mod_obj), mut_view(mbuf)) {
+                    if !pipe_model_to_coff(mut_view(*ctx), view(mod_obj), mut_view(mbuf)) {
                         rc = AX_EXIT_DIAG;
                     } else {
                         let mbytes = arena_alloc_raw(mut_view(ctx.backend_arena), mbuf.len + 1, 1);
@@ -13852,7 +14176,7 @@ fn driver_execute_build_into_ctx(
                                 section_add_byte(unsafe { mut_view(*rdata_sec) }, 0u8);
                             }
                             let mut mbuf = coff_buf_with_capacity(1024);
-                            if !coff_write_to_buf(view(mod_obj), mut_view(mbuf)) {
+                            if !pipe_model_to_coff(mut_view(*ctx), view(mod_obj), mut_view(mbuf)) {
                                 rc = AX_EXIT_DIAG;
                             } else {
                                 let mbytes = arena_alloc_raw(mut_view(ctx.backend_arena), mbuf.len + 1, 1);
@@ -13880,6 +14204,10 @@ fn driver_execute_build_into_ctx(
             }
         }
 
+        let mut overlays = objmodel_new();
+        if has_ax_sources && extra_obj_count != 0 {
+            pipe_collect_overlays(mut_view(*ctx), true, mut_view(overlays));
+        }
         let mut pi1: usize = 1;
         while pi1 < dopts.pos_argc && rc == AX_EXIT_OK {
             let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, pi1);
@@ -13889,6 +14217,9 @@ fn driver_execute_build_into_ctx(
                 let obj_bytes = host_read_file_in_arena(view(arg_sv), mut_view(ctx.backend_arena), ok_ptr);
                 if !ok_read {
                     emit_driver_diag(mut_view(ctx.sess.diag_sink), AX_IO_FILE_NOT_FOUND, 0, 25);
+                    rc = AX_EXIT_DIAG;
+                } else if pipe_has_wide_symbol(view(overlays)) &&
+                   !linker_check_obj_names_wide_abs(view(overlays), obj_bytes.ptr, obj_bytes.len, unsafe { ptr_from_mut(mut_view(ctx.sess.diag_sink)) }) {
                     rc = AX_EXIT_DIAG;
                 } else {
                     let bname = pipe_basename_in_arena(mut_view(ctx.backend_arena), view(arg_sv));
@@ -13904,6 +14235,7 @@ fn driver_execute_build_into_ctx(
             }
             pi1 = pi1 + 1;
         }
+        objmodel_free(mut_view(overlays));
 
         if rc == AX_EXIT_OK && !pipe_check_mem_limit(mut_view(*ctx), 9u32) {
             rc = AX_EXIT_DIAG;
@@ -13945,7 +14277,9 @@ fn driver_execute_build_into_ctx(
             has_ax_sources &&
             write_to_disk &&
             user_file_count > 1 &&
-            user_file_count <= 16;
+            user_file_count <= 16 &&
+            dopts.format_kind != FORMAT_BIN &&
+            !pipe_has_fixed_items(view(*ctx));
 
         let mut obj = objmodel_new();
         let mut ok_obj: bool = true;
@@ -14021,7 +14355,7 @@ fn driver_execute_build_into_ctx(
                             section_add_byte(unsafe { mut_view(*rdata_sec) }, 0u8);
                         }
                         let mut mbuf = coff_buf_with_capacity(1024);
-                        if !coff_write_to_buf(view(mod_obj), mut_view(mbuf)) {
+                        if !pipe_model_to_coff(mut_view(*ctx), view(mod_obj), mut_view(mbuf)) {
                             ok_obj = false;
                         } else {
                             let mbytes = arena_alloc_raw(mut_view(ctx.backend_arena), mbuf.len + 1, 1);
@@ -14058,16 +14392,18 @@ fn driver_execute_build_into_ctx(
             }
 
             if eff_kind == ARTIFACT_OBJ {
-                if (out_artifact as usize) != 0 {
-                    if !coff_write_to_buf(view(obj), unsafe { mut_view(*out_artifact) }) {
+                let mut obj_file_buf = coff_buf_with_capacity(1024);
+                if !pipe_model_to_coff(mut_view(*ctx), view(obj), mut_view(obj_file_buf)) {
+                    rc = AX_EXIT_DIAG;
+                } else {
+                    if (out_artifact as usize) != 0 {
+                        coff_buf_put_bytes(unsafe { mut_view(*out_artifact) }, obj_file_buf.ptr as *const u8, obj_file_buf.len);
+                    }
+                    if write_to_disk && !pe_write_buf_to_path_bytes(view(obj_file_buf), out_path.ptr, out_path.len) {
                         rc = AX_EXIT_DIAG;
                     }
                 }
-                if rc == AX_EXIT_OK && write_to_disk {
-                    if !coff_write_path_bytes(view(obj), out_path.ptr, out_path.len) {
-                        rc = AX_EXIT_DIAG;
-                    }
-                }
+                coff_buf_free(mut_view(obj_file_buf));
             } else {
                 let stack_res: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 1048576u32);
                 let sink_ptr = unsafe { ptr_from_mut(mut_view(ctx.sess.diag_sink)) };
@@ -14096,7 +14432,44 @@ fn driver_execute_build_into_ctx(
                     (ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL);
                 let entry_cname: *const u8 = if fs_exe { pipe_find_entry_cname(mut_view(*ctx)) } else { 0 as *const u8 };
 
-                if !fs_exe && !use_multi_mod_objs && eff_kind == ARTIFACT_EXE && has_ax_sources && extra_input_count == 0 && dopts.lib_dir_count == 0 && dopts.lib_name_count == 0 && attr_lib_count == 0 {
+                let no_extra_inputs: bool = extra_input_count == 0 && dopts.lib_dir_count == 0 && dopts.lib_name_count == 0 && attr_lib_count == 0;
+                if dopts.format_kind == FORMAT_BIN {
+                    // T528a (ADR-0065 D1): flat raw image linked from the ObjModel (64-bit addresses); extra `.obj` only.
+                    if dopts.lib_dir_count != 0 || dopts.lib_name_count != 0 || attr_lib_count != 0 {
+                        pipe_report_format_unsupported(mut_view(*ctx));
+                        rc = AX_EXIT_DIAG;
+                    } else {
+                        let bin_ptrs = arena_alloc_raw(
+                            mut_view(ctx.backend_arena),
+                            opts_mul_usize(extra_input_count + 1, size_of<*const u8>()),
+                            align_of<*const u8>()
+                        ) as *mut *const u8;
+                        let mut bin_count: usize = 0;
+                        let mut bi2: usize = 1;
+                        while bi2 < dopts.pos_argc {
+                            let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, bi2);
+                            if sv_ends_with_obj(view(arg_sv)) {
+                                let cstr = pipe_sv_to_cstr_in_arena(mut_view(ctx.backend_arena), view(arg_sv));
+                                unsafe { *pipe_cstr_ptr_at(bin_ptrs, bin_count) = cstr; }
+                                bin_count = bin_count + 1;
+                            }
+                            bi2 = bi2 + 1;
+                        }
+                        if bin_count != extra_input_count {
+                            pipe_report_format_unsupported(mut_view(*ctx));
+                            rc = AX_EXIT_DIAG;
+                        } else if !pe_link_raw_binary_objmodel_and_objs_to_buf(view(obj), bin_ptrs as *const *const u8, bin_count, mut_view(pe_buf), sink_ptr) {
+                            rc = AX_EXIT_DIAG;
+                        } else {
+                            if (out_artifact as usize) != 0 {
+                                coff_buf_put_bytes(unsafe { mut_view(*out_artifact) }, pe_buf.ptr as *const u8, pe_buf.len);
+                            }
+                            if write_to_disk && !pe_write_buf_to_path_bytes(view(pe_buf), out_path.ptr, out_path.len) {
+                                rc = AX_EXIT_DIAG;
+                            }
+                        }
+                    }
+                } else if !fs_exe && !use_multi_mod_objs && eff_kind == ARTIFACT_EXE && has_ax_sources && no_extra_inputs {
                     let guard_cf_single = (ctx.hardening_flags & HARDEN_CET) != 0u32;
                     if (out_artifact as usize) == 0 && write_to_disk {
                         // T786 (ADR-0064 D4): direct ObjModel -> streaming PE file (no COFF copy, no PE buffer).
@@ -14118,8 +14491,15 @@ fn driver_execute_build_into_ctx(
                 } else {
                     let mut mem_obj_buf = coff_buf_with_capacity(1024);
                     let mut mem_ok: bool = true;
-                    if has_ax_sources && !use_multi_mod_objs {
-                        mem_ok = coff_write_to_buf(view(obj), mut_view(mem_obj_buf));
+                    // T528a (ADR-0065 D2/D5): a COFF copy would cut pinned addresses to 32 bits, so a pinned freestanding
+                    // image hands its ObjModel to the multi-input link.
+                    let pinned_model: *const ObjModel = if fs_exe && !use_multi_mod_objs && pipe_has_fixed_items(view(*ctx)) {
+                        unsafe { address_of(obj) as *const ObjModel }
+                    } else {
+                        0 as *const ObjModel
+                    };
+                    if has_ax_sources && !use_multi_mod_objs && (pinned_model as usize) == 0 {
+                        mem_ok = pipe_model_to_coff(mut_view(*ctx), view(obj), mut_view(mem_obj_buf));
                         if mem_ok {
                             obj_datas = arena_alloc_raw(
                                 mut_view(ctx.backend_arena),
@@ -14213,6 +14593,10 @@ fn driver_execute_build_into_ctx(
                             };
                             let mut implib_buf = coff_buf_with_capacity(2048);
                             let guard_cf_dll = (ctx.hardening_flags & HARDEN_CET) != 0u32;
+                            let mut overlays = objmodel_new();
+                            if has_ax_sources {
+                                pipe_collect_overlays(mut_view(*ctx), false, mut_view(overlays));
+                            }
                             if !pe_link_dll_multi_objs_and_libs_to_buf_hardened(
                                 obj_datas as *const *const u8,
                                 obj_lens as *const usize,
@@ -14229,6 +14613,7 @@ fn driver_execute_build_into_ctx(
                                 dll_name_cstr,
                                 stack_res,
                                 guard_cf_dll,
+                                unsafe { address_of(overlays) as *const ObjModel },
                                 mut_view(pe_buf),
                                 mut_view(implib_buf),
                                 sink_ptr
@@ -14247,11 +14632,13 @@ fn driver_execute_build_into_ctx(
                                 }
                             }
                             coff_buf_free(mut_view(implib_buf));
+                            objmodel_free(mut_view(overlays));
                         } else {
                             let guard_cf_exe = (ctx.hardening_flags & HARDEN_CET) != 0u32;
                             if (out_artifact as usize) == 0 && write_to_disk {
                                 // T786 (ADR-0064 D4): stream large external `.obj` inputs and stream PE directly to file.
                                 if !pe_link_multi_objs_and_libs_to_file_hardened(
+                                    pinned_model,
                                     obj_datas as *const *const u8,
                                     obj_lens as *const usize,
                                     obj_names as *const *const u8,
@@ -14274,6 +14661,7 @@ fn driver_execute_build_into_ctx(
                                     rc = AX_EXIT_DIAG;
                                 }
                             } else if !pe_link_multi_objs_and_libs_to_buf_hardened(
+                                pinned_model,
                                 obj_datas as *const *const u8,
                                 obj_lens as *const usize,
                                 obj_names as *const *const u8,
@@ -14403,7 +14791,9 @@ pub fn driver_run_args(
     }
 
     let mut rc: i32 = AX_EXIT_USAGE;
-    if cmd == CMD_INSPECT {
+    if cmd != CMD_BUILD && (unsafe { (*dopts_ptr).format_kind }) != FORMAT_DEFAULT {
+        driver_format_usage(mut_view(*err_buf));
+    } else if cmd == CMD_INSPECT {
         rc = driver_execute_inspect(unsafe { view(*dopts_ptr) }, mut_view(*out_buf), mut_view(*err_buf));
     } else if cmd == CMD_CHECK {
         rc = driver_execute_check(unsafe { view(*dopts_ptr) }, mut_view(*out_buf), mut_view(*err_buf));

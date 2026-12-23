@@ -87,6 +87,8 @@ pub fn main() -> i32 {
         if !write_file("big.obj", b.ptr as *const u8, b.len) { return 11; }
         return 0;   // writer accepted: caller inspects the bytes
     }
+    // The path writer must report the same refusal and leave no file.
+    if coff_write_path_bytes(view(m), lit_ptr("big_path.obj"), 12) { return 12; }
     5               // writer refused (what ADR-0065 D3 requires)
 }
 '''
@@ -102,7 +104,7 @@ def main(argv):
     try:
         src = HEAD
         src = src.replace("use compiler.link.pe_link_raw_binary_coff_buffers_to_buf",
-                          "use compiler.link.pe_link_raw_binary_coff_buffers_to_buf\nuse compiler.link.pe_link_raw_binary_objmodel_to_buf\nuse compiler.obj.ObjModel")
+                          "use compiler.link.pe_link_raw_binary_coff_buffers_to_buf\nuse compiler.link.pe_link_raw_binary_objmodel_to_buf\nuse compiler.obj.ObjModel\nuse compiler.obj.writer.coff_write_path_bytes")
         full = base.build_driver_source(root).split("module t528_fixed_addr_coff_link")[0]
         full += src + (ZERO_MAIN if mode == "zero" else G4_MAIN)
         (tmp / "driver.ax").write_text(full, encoding="utf-8", newline="\n")
@@ -119,7 +121,10 @@ def main(argv):
             assert got == exp, f"COFF path lost the pin at VMA 0: got {got.hex()} expected {exp.hex()}"
             print("QA-PINNED-VMA-ZERO ok")
             return 0
+        if r.returncode == 12:
+            raise AssertionError("coff_write_path_bytes reported success for a refused model")
         if r.returncode == 5:
+            assert not (tmp / "big_path.obj").exists(), "coff_write_path_bytes left a file behind"
             print("QA-PINNED-4GIB ok")
             return 0
         data = (tmp / "big.obj").read_bytes()

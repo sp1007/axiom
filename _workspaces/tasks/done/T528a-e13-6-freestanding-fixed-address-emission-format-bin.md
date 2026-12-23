@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T528, T558]
 priority: 177
-status: doing
+status: done
 attempts: 1
 paths: [compiler/obj, compiler/link, compiler/lir/builder.ax, tests/link/fixed_addr, tests/link/fixed_addr_image, compiler/backend/session.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/diag/code.ax]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0065-fixed-address-image-emission.md, spec/decisions/ADR-0001-fixed-address-declarations.md, spec/decisions/ADR-0057-boot-kernel-capability-primitives.md]
 covers: [REQ-OWNER-003, REQ-OWNER-008, REQ-OWNER-011]
 started: 2026-12-23 10:31:18
 unblocks: 1
-agent: T528a-impl
+finished: 2026-12-23 19:05:28
 ---
 # T528a — E13.6 — freestanding emission of fixed-address items and `--format bin`
 
@@ -112,3 +112,4 @@ bytes, and `linker_load_objmodel*` reads the model without a COFF copy.
 - 2026-12-23 10:28:42 unblocked (cycle 1): one short round: ADR-0065 D7, D8; section 'Remaining work'
 - 2026-12-23 10:31:18 started (attempt 1) T528a-impl
 - 2026-12-23 orchestrator: gate after unblock FAIL round 0 (F6 base relocation for ADDR64 to an absolute symbol in a DLL; F7 undefined-symbol text for an overlay >= 4 GiB named by an extra input). Decision: fix both here (compiler/link is open for F6); D8 stays as written. Follow-ups for the architect: @export on an overlay static, --kind obj with several modules, unwritable output path without message.
+- 2026-12-23 19:05:28 accepted by QA -> done

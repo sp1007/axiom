@@ -148,6 +148,7 @@ use compiler.link.pe.AX_LINK_BAD_ARCHIVE
 use compiler.link.pe.AX_LINK_LIBRARY_NOT_FOUND
 use compiler.link.pe.AX_LINK_DUPLICATE_EXPORT
 use compiler.link.pe.AX_LINK_AT_OVERLAP
+use compiler.link.pe.AX_LINK_AT_UNPLACEABLE
 use compiler.link.pe.pe_align_up_u32
 use compiler.link.pe.pe_compute_headers_size
 use compiler.link.pe.pe_section_align_from_chars
@@ -1384,6 +1385,7 @@ fn linker_load_objmodel_impl(
                             (*g).offset = abs_v as u32;
                             (*g).is_absolute = true;
                             (*g).abs_value = abs_v;
+                            (*g).abs_size = unsafe { (*sym).size };
                         }
                     }
                 }
@@ -1566,6 +1568,11 @@ pub fn linker_assign_rvas(ctx: mut_view<LinkerContext>, file_align: u32, sec_ali
     let mut current_rva: u64 = sa;
     let mut current_raw: u64 = pe_compute_headers_size(ctx.num_sections, file_align) as u64;
 
+    // T528a (ADR-0065 D2): `linker_layout_pinned_for_pe` already gave every section its RVA.
+    if linker_has_pinned_sections(view(*ctx)) {
+        return linker_assign_rvas_pinned(mut_view(*ctx), fa, sa);
+    }
+
     let mut i: usize = 0;
     while i < ctx.num_sections {
         let sec = linker_section_at(view(*ctx), i);
@@ -1590,6 +1597,509 @@ pub fn linker_assign_rvas(ctx: mut_view<LinkerContext>, file_align: u32, sec_ali
         i = i + 1;
     }
     if current_rva > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { current_rva as u32 }
+}
+
+// --- T528a (SPEC-55 AXS-ADR-023, ADR-0065 D2): PE placement of pinned `@at` / `@addr` sections ---
+
+pub fn linker_has_pinned_sections(ctx: view<LinkerContext>) -> bool {
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(ctx, i);
+        if (sec as usize) != 0 && (unsafe { (*sec).has_pinned_vma }) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn lnk_align_up_u64(v: u64, a: u64) -> u64 {
+    ((v + a - 1u64) / a) * a
+}
+
+fn lnk_assign_pinned_raw(sec: *mut MergedSection, fa: u64, current_raw: mut_view<u64>) {
+    let chars = unsafe { (*sec).characteristics };
+    let is_pure_bss = (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0u32 && (chars & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0u32;
+    let raw: u64 = *current_raw;
+    unsafe {
+        (*sec).raw_ptr = if is_pure_bss { 0u32 } else if raw > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { raw as u32 };
+    }
+    if !is_pure_bss {
+        *current_raw = lnk_align_up_u64(raw + ((unsafe { (*sec).size }) as u64), fa);
+    }
+}
+
+// Orders the table of an image `linker_layout_pinned_for_pe` has laid out (every section has its RVA) and assigns raw offsets.
+fn linker_assign_rvas_pinned(ctx: mut_view<LinkerContext>, fa: u64, sa: u64) -> u32 {
+    let n = ctx.num_sections;
+    // Stable insertion sort of the section table by RVA.
+    let mut i: usize = 1;
+    while i < n {
+        let cur = unsafe { *(merged_sec_slot_ptr(ctx.sections, i)) };
+        let cur_rva = unsafe { (*cur).rva };
+        let mut j: usize = i;
+        while j > 0 {
+            let prev = unsafe { *(merged_sec_slot_ptr(ctx.sections, j - 1)) };
+            if (unsafe { (*prev).rva }) <= cur_rva {
+                break;
+            }
+            unsafe { *(merged_sec_slot_ptr(ctx.sections, j)) = prev; }
+            j = j - 1;
+        }
+        unsafe { *(merged_sec_slot_ptr(ctx.sections, j)) = cur; }
+        i = i + 1;
+    }
+    let mut current_raw: u64 = lnk_pinned_headers_size(view(*ctx)) as u64;
+    let mut end: u64 = 0u64;
+    i = 0;
+    while i < n {
+        let sec = linker_section_at(view(*ctx), i);
+        lnk_assign_pinned_raw(sec, fa, mut_view(current_raw));
+        let e: u64 = ((unsafe { (*sec).rva }) as u64) + lnk_page_span(sec);
+        if e > end {
+            end = e;
+        }
+        i = i + 1;
+    }
+    if end > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { end as u32 }
+}
+
+// `AX_LINK_AT_UNPLACEABLE`: data = symbol (section name), address, image_base (0 when the container has none).
+pub fn linker_report_at_unplaceable(diag: *mut DiagSink, name: *const u8, address: u64, image_base: u64) {
+    if (diag as usize) == 0 {
+        return;
+    }
+    let msg: str = "pinned @at/@addr address cannot be represented in this container (PE: below the first page after the headers, past the image size limit, or in a DLL; COFF: 4 GiB or more); use --format bin with --profile freestanding";
+    let k_sym: str = "symbol";
+    let k_addr: str = "address";
+    let k_base: str = "image_base";
+    let msg_sv: StrView = unsafe { *(address_of(msg) as *const StrView) };
+    let sym_key: StrView = unsafe { *(address_of(k_sym) as *const StrView) };
+    let addr_key: StrView = unsafe { *(address_of(k_addr) as *const StrView) };
+    let base_key: StrView = unsafe { *(address_of(k_base) as *const StrView) };
+    let name_len: usize = if (name as usize) == 0 { 0 } else { cstr_len(name) };
+    let mut entries: [3]DiagDataEntry = [
+        lnk_make_int_data_entry(sym_key.ptr, sym_key.len, 0i64),
+        lnk_make_int_data_entry(addr_key.ptr, addr_key.len, address as i64),
+        lnk_make_int_data_entry(base_key.ptr, base_key.len, image_base as i64),
+    ];
+    entries[0].value.kind = DiagDataKind.String;
+    entries[0].value.str_val = StrView { ptr: name, len: name_len };
+    let d = Diagnostic {
+        code: diag_code(AX_LINK_AT_UNPLACEABLE),
+        severity: DiagSeverity.Error,
+        message: msg_sv,
+        primary: span_none(),
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: unsafe { address_of(entries[0]) as *mut DiagDataEntry },
+        data_count: 3,
+    };
+    diag_sink_report(unsafe { mut_view(*diag) }, view(d));
+}
+
+// ADR-0065 D3: COFF `Value` / `VirtualAddress` are 32-bit. False (with `AX_LINK_AT_UNPLACEABLE`) when `model` holds a
+// pinned section or an absolute symbol at 4 GiB or more.
+pub fn linker_check_coff_representable(model: view<ObjModel>, diag: *mut DiagSink) -> bool {
+    let mut i: usize = 0;
+    while i < model.sections_len {
+        let sec = objmodel_get_section(model, SectionId { v: (i + 1) as u32 });
+        if (sec as usize) != 0 && (unsafe { (*sec).has_pinned_vma }) && (unsafe { (*sec).pinned_vma }) > 0xFFFFFFFFu64 {
+            linker_report_at_unplaceable(diag, unsafe { (*sec).name as *const u8 }, unsafe { (*sec).pinned_vma }, 0u64);
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut k: usize = 0;
+    while k < model.symbols_len {
+        let sym = objmodel_get_symbol(model, SymbolId { v: (k + 1) as u32 });
+        if (sym as usize) != 0 && (unsafe { (*sym).section_id.v }) == AX_SEC_ID_ABSOLUTE && (unsafe { (*sym).value }) > 0xFFFFFFFFu64 {
+            linker_report_at_unplaceable(diag, unsafe { (*sym).name as *const u8 }, unsafe { (*sym).value }, 0u64);
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+unsafe fn lnk_pin_slot(base: *mut *mut MergedSection, idx: usize) -> *mut *mut MergedSection {
+    ((base as usize) + coff_mul_usize(idx, size_of<*mut MergedSection>())) as *mut *mut MergedSection
+}
+
+// Moves every reference held by the context to `from` (+`delta` bytes) over to `to`.
+fn lnk_retarget_section(ctx: mut_view<LinkerContext>, from: *mut MergedSection, to: *mut MergedSection, delta: u32) {
+    let mut i: usize = 0;
+    while i < ctx.num_relocs {
+        let r = linker_reloc_at(view(*ctx), i);
+        if (unsafe { (*r).sec }) == from {
+            unsafe {
+                (*r).sec = to;
+                (*r).offset = (*r).offset + delta;
+            }
+        }
+        if (unsafe { (*r).dsec }) == from {
+            unsafe {
+                (*r).dsec = to;
+                (*r).doffset = (*r).doffset + delta;
+            }
+        }
+        i = i + 1;
+    }
+    let mut g: usize = 0;
+    while g < ctx.num_globals {
+        let gs = linker_global_at(view(*ctx), g);
+        if (gs as usize) != 0 && (unsafe { (*gs).sec }) == from {
+            unsafe {
+                (*gs).sec = to;
+                (*gs).offset = (*gs).offset + delta;
+            }
+        }
+        g = g + 1;
+    }
+}
+
+fn lnk_remove_section(ctx: mut_view<LinkerContext>, sec: *mut MergedSection) {
+    let mut i: usize = 0;
+    let mut w: usize = 0;
+    while i < ctx.num_sections {
+        let s = unsafe { *(merged_sec_slot_ptr(ctx.sections, i)) };
+        if s != sec {
+            unsafe { *(merged_sec_slot_ptr(ctx.sections, w)) = s; }
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    ctx.num_sections = w;
+}
+
+// Layout of a PE image with pins (T528a, ADR-0065 D2). The Windows loader maps an image only when, for the FINAL table:
+//   (1) 1 <= NumberOfSections <= 65535, and SizeOfHeaders is file aligned and covers the whole section table;
+//   (2) the first section starts exactly at SizeOfHeaders rounded up to a page;
+//   (3) every section has a non-zero VirtualSize and starts exactly where the previous one ends (page aligned);
+//   (4) SizeOfImage is the end of the last section and is at most `LNK_PE_LOADER_IMAGE_LIMIT`.
+// `linker_layout_pinned_for_pe` decides the section set, every RVA and SizeOfHeaders (`lnk_pinned_headers_size`) together;
+// the writer covers the hole after a section with its VirtualSize; `lnk_loader_accepts` checks (1)-(4) on the finished
+// header bytes before anything is written.
+//
+// Pins whose page ranges touch the same page share one PE section starting at that page, with `0x00` gap fill. A pin that
+// cannot be at `A - image_base` under (1)-(4) is `AX_LINK_AT_UNPLACEABLE`; it is never laid out elsewhere.
+pub fn linker_layout_pinned_for_pe(ctx: mut_view<LinkerContext>, image_base: u64, diag: *mut DiagSink) -> bool {
+    if !linker_has_pinned_sections(view(*ctx)) {
+        return true;
+    }
+    if !linker_check_pinned_overlaps(view(*ctx), diag) {
+        return false;
+    }
+    let nsec = ctx.num_sections;
+    let order = unsafe {
+        heap_alloc(coff_mul_usize(nsec, size_of<*mut MergedSection>()), align_of<*mut MergedSection>()) as *mut *mut MergedSection
+    };
+    let mut n: usize = 0;
+    let mut ok: bool = true;
+    let mut i: usize = 0;
+    while i < nsec {
+        let sec = linker_section_at(view(*ctx), i);
+        if unsafe { (*sec).has_pinned_vma } {
+            let a: u64 = unsafe { (*sec).pinned_vma };
+            let sz: u64 = (unsafe { (*sec).size }) as u64;
+            if a < image_base || a - image_base < 0x1000u64 || a - image_base > LNK_PE_LOADER_IMAGE_LIMIT ||
+               a - image_base + (if sz == 0u64 { 1u64 } else { sz }) > LNK_PE_LOADER_IMAGE_LIMIT {
+                lnk_report_pin(diag, sec, image_base);
+                ok = false;
+                break;
+            }
+            let mut j: usize = n;
+            while j > 0 {
+                let prev = unsafe { *(lnk_pin_slot(order, j - 1)) };
+                if (unsafe { (*prev).pinned_vma }) <= a {
+                    break;
+                }
+                unsafe { *(lnk_pin_slot(order, j)) = prev; }
+                j = j - 1;
+            }
+            unsafe { *(lnk_pin_slot(order, j)) = sec; }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    let mut g: usize = 0;
+    while ok && g < n {
+        let first = unsafe { *(lnk_pin_slot(order, g)) };
+        let first_rva: u64 = (unsafe { (*first).pinned_vma }) - image_base;
+        let page: u64 = first_rva & 0xFFFFFFFFFFFFF000u64;
+        let mut end: u64 = first_rva + ((unsafe { (*first).size }) as u64);
+        let mut chars: u32 = unsafe { (*first).characteristics };
+        let mut last: usize = g + 1;
+        while last < n {
+            let next = unsafe { *(lnk_pin_slot(order, last)) };
+            let next_rva: u64 = (unsafe { (*next).pinned_vma }) - image_base;
+            if (next_rva & 0xFFFFFFFFFFFFF000u64) >= lnk_align_up_u64(if end > page { end } else { page + 1u64 }, 0x1000u64) {
+                break;
+            }
+            if next_rva + ((unsafe { (*next).size }) as u64) > end {
+                end = next_rva + ((unsafe { (*next).size }) as u64);
+            }
+            chars = chars | (unsafe { (*next).characteristics });
+            last = last + 1;
+        }
+        if last == g + 1 && first_rva == page {
+            unsafe { (*first).rva = first_rva as u32; }
+        } else {
+            let nm: *const u8 = if (unsafe { (*first).long_name as usize }) != 0 {
+                unsafe { (*first).long_name }
+            } else {
+                unsafe { address_of((*first).name[0]) as *const u8 }
+            };
+            let group = linker_create_pinned_section_full(mut_view(*ctx), nm, cstr_len(nm), chars, image_base + page);
+            unsafe { (*group).rva = page as u32; }
+            let mut m: usize = g;
+            while m < last {
+                let mem = unsafe { *(lnk_pin_slot(order, m)) };
+                let at: u32 = (((unsafe { (*mem).pinned_vma }) - image_base) - page) as u32;
+                let mut off: [1]u32 = [0u32];
+                let poff = unsafe { address_of(off[0]) as *mut u32 };
+                let have: u32 = unsafe { (*group).size };
+                if at > have {
+                    linker_append_section_data(group, 0 as *const u8, at - have, 1u32, poff);
+                }
+                linker_append_section_data(group, unsafe { (*mem).data as *const u8 }, unsafe { (*mem).size }, 1u32, poff);
+                lnk_retarget_section(mut_view(*ctx), mem, group, at);
+                lnk_remove_section(mut_view(*ctx), mem);
+                m = m + 1;
+            }
+        }
+        g = last;
+    }
+    unsafe { heap_free(order as *mut u8, coff_mul_usize(nsec, size_of<*mut MergedSection>()), align_of<*mut MergedSection>()); }
+    ok && lnk_place_unpinned(mut_view(*ctx), image_base, diag)
+}
+
+// `NumberOfSections` is a 16-bit field. (The documented loader limit of 96 is that of Windows XP; the images written here
+// require subsystem version 6.0, whose loader takes the full range.)
+const LNK_PE_MAX_SECTIONS: usize = 65535;
+
+// Largest `SizeOfImage` the Windows loader maps (0x77000000 loads, one page more is STATUS_INVALID_IMAGE_FORMAT).
+const LNK_PE_LOADER_IMAGE_LIMIT: u64 = 0x77000000u64;
+
+fn lnk_report_pin(diag: *mut DiagSink, sec: *mut MergedSection, image_base: u64) {
+    let nm: *const u8 = if (unsafe { (*sec).long_name as usize }) != 0 {
+        unsafe { (*sec).long_name }
+    } else {
+        unsafe { address_of((*sec).name[0]) as *const u8 }
+    };
+    linker_report_at_unplaceable(diag, nm, unsafe { (*sec).pinned_vma }, image_base);
+}
+
+// Bytes of address space a section needs; an empty one still takes a page (rule 3).
+fn lnk_page_span(sec: *mut MergedSection) -> u64 {
+    let sz: u64 = (unsafe { (*sec).size }) as u64;
+    lnk_align_up_u64(if sz == 0u64 { 1u64 } else { sz }, PE_DEFAULT_SECTION_ALIGN as u64)
+}
+
+// Rule 2 for a table of `num_sections` entries and no header padding.
+fn lnk_first_section_rva(num_sections: usize) -> u64 {
+    lnk_align_up_u64(pe_compute_headers_size(num_sections, PE_DEFAULT_FILE_ALIGN) as u64, PE_DEFAULT_SECTION_ALIGN as u64)
+}
+
+fn lnk_lowest_section(ctx: view<LinkerContext>) -> *mut MergedSection {
+    let mut low = linker_section_at(ctx, 0);
+    let mut i: usize = 1;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(ctx, i);
+        if (unsafe { (*sec).rva }) < (unsafe { (*low).rva }) {
+            low = sec;
+        }
+        i = i + 1;
+    }
+    low
+}
+
+// `SizeOfHeaders` of a laid-out image with pins: the table size, padded when the first section starts on a later page so
+// that rule 2 holds.
+fn lnk_pinned_headers_size(ctx: view<LinkerContext>) -> u32 {
+    let table: u32 = pe_compute_headers_size(ctx.num_sections, PE_DEFAULT_FILE_ALIGN);
+    let low: u32 = unsafe { (*lnk_lowest_section(ctx)).rva };
+    if (low as u64) > lnk_first_section_rva(ctx.num_sections) {
+        low - PE_DEFAULT_SECTION_ALIGN + PE_DEFAULT_FILE_ALIGN
+    } else {
+        table
+    }
+}
+
+// The pins have their RVAs. Puts every other section at the lowest free pages behind the headers, then closes a hole right
+// after the headers: with a one-byte `.axpad` section, or, when the longer table or the pin leaves no room for one, by
+// padding SizeOfHeaders. So the pins are placeable exactly when the lowest one is not covered by the section table.
+fn lnk_place_unpinned(ctx: mut_view<LinkerContext>, image_base: u64, diag: *mut DiagSink) -> bool {
+    let n = ctx.num_sections;
+    let first: u64 = lnk_first_section_rva(n);
+    let mut low_pin: *mut MergedSection = 0 as *mut MergedSection;
+    let mut high_pin: *mut MergedSection = 0 as *mut MergedSection;
+    let mut i: usize = 0;
+    while i < n {
+        let sec = linker_section_at(view(*ctx), i);
+        if unsafe { (*sec).has_pinned_vma } {
+            if (low_pin as usize) == 0 || (unsafe { (*sec).rva }) < (unsafe { (*low_pin).rva }) {
+                low_pin = sec;
+            }
+            if (high_pin as usize) == 0 || (unsafe { (*sec).rva }) > (unsafe { (*high_pin).rva }) {
+                high_pin = sec;
+            }
+        } else {
+            unsafe { (*sec).rva = 0u32; } // not placed yet
+        }
+        i = i + 1;
+    }
+    if n > LNK_PE_MAX_SECTIONS || ((unsafe { (*low_pin).rva }) as u64) < first {
+        lnk_report_pin(diag, low_pin, image_base);
+        return false;
+    }
+    i = 0;
+    while i < n {
+        let sec = linker_section_at(view(*ctx), i);
+        if !(unsafe { (*sec).has_pinned_vma }) {
+            let span: u64 = lnk_page_span(sec);
+            let mut at: u64 = first;
+            let mut moved: bool = true;
+            while moved {
+                moved = false;
+                let mut j: usize = 0;
+                while j < n {
+                    let p = linker_section_at(view(*ctx), j);
+                    let start: u64 = (unsafe { (*p).rva }) as u64;
+                    if start != 0u64 {
+                        let end: u64 = start + lnk_page_span(p);
+                        if at < end && at + span > start {
+                            at = end;
+                            moved = true;
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+            if at + span > LNK_PE_LOADER_IMAGE_LIMIT {
+                lnk_report_pin(diag, high_pin, image_base);
+                return false;
+            }
+            unsafe { (*sec).rva = at as u32; }
+        }
+        i = i + 1;
+    }
+    let low: u64 = (unsafe { (*lnk_lowest_section(view(*ctx))).rva }) as u64;
+    let pad_at: u64 = lnk_first_section_rva(n + 1);
+    if low > first && pad_at < low && n < LNK_PE_MAX_SECTIONS {
+        let pad_name: [7]u8 = [46u8, 97u8, 120u8, 112u8, 97u8, 100u8, 0u8]; // ".axpad"
+        let chars: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        let pad = linker_create_pinned_section_full(mut_view(*ctx), unsafe { address_of(pad_name[0]) }, 6, chars, image_base + pad_at);
+        let mut off: [1]u32 = [0u32];
+        linker_append_section_data(pad, 0 as *const u8, 1u32, 1u32, unsafe { address_of(off[0]) as *mut u32 });
+        unsafe { (*pad).rva = pad_at as u32; }
+    }
+    true
+}
+
+// Rules (1)-(4) of `linker_layout_pinned_for_pe` on the finished header bytes (PE32+, `e_lfanew` = 64, 16 directories).
+fn lnk_loader_accepts(hdr: *const u8, hdr_len: usize) -> bool {
+    let page: u64 = PE_DEFAULT_SECTION_ALIGN as u64;
+    let n: usize = coff_read_u16_le(hdr, 70) as usize;
+    let image: u64 = coff_read_u32_le(hdr, 144) as u64;
+    let headers: u64 = coff_read_u32_le(hdr, 148) as u64;
+    let table_end: usize = 328 + coff_mul_usize(n, 40);
+    if n == 0 || hdr_len != table_end || headers < (table_end as u64) || headers % (PE_DEFAULT_FILE_ALIGN as u64) != 0u64 {
+        return false;
+    }
+    let mut next: u64 = lnk_align_up_u64(headers, page);
+    let mut i: usize = 0;
+    while i < n {
+        let at: usize = 328 + coff_mul_usize(i, 40);
+        let vsize: u64 = coff_read_u32_le(hdr, at + 8) as u64;
+        let rva: u64 = coff_read_u32_le(hdr, at + 12) as u64;
+        let raw_size: u32 = coff_read_u32_le(hdr, at + 16);
+        let raw_ptr: u64 = coff_read_u32_le(hdr, at + 20) as u64;
+        if vsize == 0u64 || rva != next || (raw_size != 0u32 && raw_ptr < headers) {
+            return false;
+        }
+        next = rva + lnk_align_up_u64(vsize, page);
+        i = i + 1;
+    }
+    image == next && image <= LNK_PE_LOADER_IMAGE_LIMIT
+}
+
+// The first pin that is not at its address, or any pin when the loader would refuse the headers; null when all is well.
+fn lnk_misplaced_pin(ctx: view<LinkerContext>, image_base: u64, hdr: *const u8, hdr_len: usize) -> *mut MergedSection {
+    let loads: bool = lnk_loader_accepts(hdr, hdr_len);
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(ctx, i);
+        if (unsafe { (*sec).has_pinned_vma }) && (!loads || image_base + ((unsafe { (*sec).rva }) as u64) != (unsafe { (*sec).pinned_vma })) {
+            return sec;
+        }
+        i = i + 1;
+    }
+    0 as *mut MergedSection
+}
+
+// A DLL is relocatable (`DYNAMIC_BASE`), so no address in it is fixed: a pin is always `AX_LINK_AT_UNPLACEABLE`.
+fn lnk_reject_pins_in_dll(ctx: view<LinkerContext>, diag: *mut DiagSink) -> bool {
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(ctx, i);
+        if unsafe { (*sec).has_pinned_vma } {
+            lnk_report_pin(diag, sec, pe_default_dll_image_base());
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// ADR-0065 D8 with D3: an input names an absolute symbol of 4 GiB or more. COFF cannot hold such a value, so it can only
+// come from the object model that declares the overlays left out of the COFF copy.
+fn lnk_reject_wide_abs(ctx: mut_view<LinkerContext>, diag: *mut DiagSink) -> bool {
+    let mut i: usize = 0;
+    while i < ctx.num_relocs {
+        let r = linker_reloc_at(view(*ctx), i);
+        if (unsafe { (*r).dsec as usize }) == 0 {
+            let sym = linker_add_global(mut_view(*ctx), unsafe { (*r).sym_name });
+            if (unsafe { (*sym).defined }) && (unsafe { (*sym).is_absolute }) && (unsafe { (*sym).abs_value }) > 0xFFFFFFFFu64 {
+                linker_report_at_unplaceable(diag, unsafe { (*r).sym_name }, unsafe { (*sym).abs_value }, 0u64);
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The same check for an object file that goes into a static library unlinked. `overlays` holds the absolute symbols.
+pub fn linker_check_obj_names_wide_abs(overlays: view<ObjModel>, obj_ptr: *const u8, obj_len: usize, diag: *mut DiagSink) -> bool {
+    let mut ctx = LinkerContext {
+        sections: 0 as *mut *mut MergedSection,
+        num_sections: 0,
+        cap_sections: 0,
+        globals: 0 as *mut compiler.link.pe.GlobalSymbol,
+        num_globals: 0,
+        cap_globals: 0,
+        relocs: 0 as *mut compiler.link.pe.PeReloc,
+        num_relocs: 0,
+        cap_relocs: 0,
+        str_arena: 0 as *mut compiler.kernel.arena.Arena,
+        tls_dir_rva: 0u32,
+        tls_dir_size: 0u32,
+        gindex: 0 as *mut compiler.link.pe.LinkerGlobalIndex,
+        entry_name: 0 as *const u8,
+    };
+    linker_context_init(mut_view(ctx));
+    let ok = linker_load_objmodel(mut_view(ctx), overlays, diag) &&
+        linker_load_coff_object(mut_view(ctx), obj_ptr, obj_len, diag) &&
+        lnk_reject_wide_abs(mut_view(ctx), diag);
+    linker_context_free(mut_view(ctx));
+    ok
 }
 
 // --- T785 (ADR-0064 D7, SPEC-27 section 5 item 2): range-checked relocation patching ---
@@ -1965,6 +2475,10 @@ pub fn linker_apply_relocations(ctx: mut_view<LinkerContext>, image_base: u64, d
                 } else if r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5) {
                     let p_va: i64 = (image_base as i64) + ((unsafe { (*r_sec).rva }) as i64) + (r_off as i64) + 4i64;
                     let rel_val: i64 = (abs_va as i64) - p_va;
+                    if rel_val < (0i64 - 2147483648i64) || rel_val > 2147483647i64 {
+                        linker_report_reloc_out_of_range(view(*ctx), diag, r, true, rel_val);
+                        return false;
+                    }
                     coff_write_u32_le(r_data, r_off as usize, (rel_val as i32) as u32);
                 }
                 i = i + 1;
@@ -2297,6 +2811,48 @@ fn linker_resolve_all_patches(
                 }
                 return false;
             }
+            if unsafe { (*sym).is_absolute } {
+                // T528a: an overlay symbol has no section; patch its exact address.
+                let abs_va: u64 = (unsafe { (*sym).abs_value }) + ((unsafe { (*r).addend }) as u64);
+                let r_type = unsafe { (*r).reloc_type };
+                let mut a_width: u32 = 4u32;
+                let mut a_val: u64 = abs_va & 0xFFFFFFFFu64;
+                if r_type == IMAGE_REL_AMD64_ADDR64 {
+                    a_width = 8u32;
+                    a_val = abs_va;
+                } else if r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5) {
+                    let p_va: i64 = (image_base as i64) + ((unsafe { (*r_sec).rva }) as i64) + ((unsafe { (*r).offset }) as i64) + 4i64;
+                    let rel_val: i64 = (abs_va as i64) - p_va;
+                    if rel_val < (0i64 - 2147483648i64) || rel_val > 2147483647i64 {
+                        linker_report_reloc_out_of_range(view(*ctx), diag, r, true, rel_val);
+                        if (patches as usize) != 0 {
+                            unsafe { heap_free(patches as *mut u8, coff_mul_usize(nrel, size_of<PeResolvedPatch>()), align_of<PeResolvedPatch>()); }
+                        }
+                        return false;
+                    }
+                    a_val = ((rel_val as i32) as u32) as u64;
+                }
+                let mut a_idx: u32 = 0u32;
+                let mut ak: usize = 0;
+                while ak < ctx.num_sections {
+                    if linker_section_at(view(*ctx), ak) == r_sec {
+                        a_idx = ak as u32;
+                        break;
+                    }
+                    ak = ak + 1;
+                }
+                unsafe {
+                    *patch_slot_ptr(patches, p_len) = PeResolvedPatch {
+                        sec_idx: a_idx,
+                        offset: (*r).offset,
+                        width: a_width,
+                        val: a_val,
+                    };
+                }
+                p_len = p_len + 1;
+                i = i + 1;
+                continue;
+            }
             target_sec = unsafe { (*sym).sec };
             target_off = unsafe { (*sym).offset };
             sym_rva = (unsafe { (*target_sec).rva }) + target_off;
@@ -2352,7 +2908,8 @@ fn linker_emit_pe_image_stream(
     patches: *mut PeResolvedPatch,
     num_patches: usize,
     free_sections: bool,
-    sink: mut_view<PeSink>
+    sink: mut_view<PeSink>,
+    diag: *mut DiagSink
 ) -> bool {
     let file_align: u32 = PE_DEFAULT_FILE_ALIGN;
     let sec_align: u32 = PE_DEFAULT_SECTION_ALIGN;
@@ -2360,7 +2917,9 @@ fn linker_emit_pe_image_stream(
 
     let text_sec = linker_find_section_str(ctx, { ".text" });
     let idata_sec = linker_find_section_str(ctx, { ".idata" });
-    if (text_sec as usize) == 0 {
+    // T528a: when every function of a freestanding image is pinned there is no `.text` section.
+    let has_pins: bool = linker_has_pinned_sections(ctx);
+    if (text_sec as usize) == 0 && !has_pins {
         return false;
     }
     let has_idata: bool = (idata_sec as usize) != 0 && imports.num_dlls > 0;
@@ -2457,8 +3016,9 @@ fn linker_emit_pe_image_stream(
         pdata_size = ((unsafe { (*pdata_sec).size }) / 12u32) * 12u32;
     }
 
-    let size_of_headers: u32 = pe_compute_headers_size(ctx.num_sections, file_align);
-    let mut hdr_buf = coff_buf_with_capacity(size_of_headers as usize);
+    let table_size: u32 = pe_compute_headers_size(ctx.num_sections, file_align);
+    let size_of_headers: u32 = if has_pins { lnk_pinned_headers_size(ctx) } else { table_size };
+    let mut hdr_buf = coff_buf_with_capacity(table_size as usize);
 
     // 1. DOS Header (64 bytes)
     pe_emit_dos_header(mut_view(hdr_buf));
@@ -2494,8 +3054,23 @@ fn linker_emit_pe_image_stream(
         i = i + 1;
     }
 
-    let text_rva = unsafe { (*text_sec).rva };
-    let text_size = unsafe { (*text_sec).size };
+    let mut text_rva: u32 = 0u32;
+    let mut text_size: u32 = 0u32;
+    if (text_sec as usize) != 0 {
+        text_rva = unsafe { (*text_sec).rva };
+        text_size = unsafe { (*text_sec).size };
+    } else {
+        let mut ci: usize = 0;
+        while ci < ctx.num_sections {
+            let cs = linker_section_at(ctx, ci);
+            if ((unsafe { (*cs).characteristics }) & IMAGE_SCN_CNT_CODE) != 0u32 {
+                text_rva = unsafe { (*cs).rva };
+                text_size = unsafe { (*cs).size };
+                break;
+            }
+            ci = ci + 1;
+        }
+    }
     let mut ohdr = PeOptionalHeader64 {
         magic: 0u16,
         major_linker_version: 0u8,
@@ -2595,10 +3170,19 @@ fn linker_emit_pe_image_stream(
                           (sec_chars & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0u32;
         let raw_data_sz = if is_pure_bss { 0u32 } else { pe_align_up_u32(sec_size, file_align) };
         let ptr_to_raw = if raw_data_sz > 0u32 { sec_raw_ptr } else { 0u32 };
+        // T528a: pins leave holes in the RVA space; the Windows loader requires contiguous sections, so the header of the
+        // section before a hole covers it (zero filled).
+        let mut vsize: u32 = if has_pins && sec_size == 0u32 { 1u32 } else { sec_size };
+        if has_pins && i + 1 < ctx.num_sections {
+            let next_rva = unsafe { (*linker_section_at(ctx, i + 1)).rva };
+            if next_rva > sec_rva && next_rva - sec_rva > pe_align_up_u32(vsize, sec_align) {
+                vsize = next_rva - sec_rva;
+            }
+        }
 
         let shdr = CoffSectionHeader {
             name: sname,
-            virtual_size: sec_size,
+            virtual_size: vsize,
             virtual_address: sec_rva,
             size_of_raw_data: raw_data_sz,
             pointer_to_raw_data: ptr_to_raw,
@@ -2612,7 +3196,18 @@ fn linker_emit_pe_image_stream(
         i = i + 1;
     }
 
-    let mut ok = pe_sink_write_bytes(mut_view(*sink), hdr_buf.ptr as *const u8, hdr_buf.len);
+    // T528a: an image with pins that the loader would refuse, or whose pin is elsewhere, is never written.
+    let mut ok = true;
+    if has_pins {
+        let bad = lnk_misplaced_pin(ctx, ohdr.image_base, hdr_buf.ptr as *const u8, hdr_buf.len);
+        if (bad as usize) != 0 {
+            lnk_report_pin(diag, bad, ohdr.image_base);
+            ok = false;
+        }
+    }
+    if ok {
+        ok = pe_sink_write_bytes(mut_view(*sink), hdr_buf.ptr as *const u8, hdr_buf.len);
+    }
     coff_buf_free(mut_view(hdr_buf));
 
     // 7. Section Raw Data: patch into a bounded chunk buffer (<= 1 MiB, sized to the largest section for small images),
@@ -2762,7 +3357,8 @@ fn linker_emit_pe_image_hardened(
         0 as *mut PeResolvedPatch,
         0,
         false,
-        mut_view(sink)
+        mut_view(sink),
+        0 as *mut DiagSink
     )
 }
 
@@ -3773,6 +4369,10 @@ fn linker_finalize_with_archives_to_dest(
     linker_build_tls_directory_pre_rva(mut_view(*ctx), mut_view(tls_info));
     let mut lc_info = LinkerLoadConfigInfo { has_load_config: false, rdata_sec: 0 as *mut MergedSection, load_config_off: 0u32, dir_rva: 0u32, dir_size: 0u32 };
     linker_build_load_config_pre_rva(mut_view(*ctx), guard_cf, mut_view(lc_info));
+    if !linker_layout_pinned_for_pe(mut_view(*ctx), pe_default_image_base(), diag) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
     let size_of_image = linker_assign_rvas(mut_view(*ctx), PE_DEFAULT_FILE_ALIGN, PE_DEFAULT_SECTION_ALIGN);
     linker_patch_tls_directory_post_rva(mut_view(*ctx), view(tls_info), pe_default_image_base());
     linker_patch_load_config_post_rva(mut_view(lc_info));
@@ -3811,7 +4411,8 @@ fn linker_finalize_with_archives_to_dest(
             patches,
             num_patches,
             true,
-            mut_view(sink)
+            mut_view(sink),
+            diag
         );
     }
     if !pe_sink_close(mut_view(sink)) {
@@ -4700,6 +5301,19 @@ fn sort_u32_slice_asc(arr: *mut u32, count: usize) {
     }
 }
 
+// True when the loader has to rebase the slot of `r`: an `ADDR64` whose target is inside the image. An absolute symbol
+// (`IMAGE_SYM_ABSOLUTE`) is a fixed address, so it keeps its value wherever the image loads (SPEC-55 AXS-ADR-023).
+fn lnk_needs_base_reloc(ctx: mut_view<LinkerContext>, r: *const compiler.link.pe.PeReloc) -> bool {
+    if (unsafe { (*r).reloc_type }) != IMAGE_REL_AMD64_ADDR64 {
+        return false;
+    }
+    if (unsafe { (*r).dsec as usize }) != 0 {
+        return true;
+    }
+    let sym = linker_add_global(mut_view(*ctx), unsafe { (*r).sym_name });
+    !(unsafe { (*sym).defined }) || !(unsafe { (*sym).is_absolute })
+}
+
 // Populates `.reloc` (`IMAGE_BASE_RELOCATION` 4 KiB page blocks of `IMAGE_REL_BASED_DIR64` entries)
 // after section RVAs have been assigned to all preceding sections (`AXS-WLIB-023`).
 // Returns updated `SizeOfImage`.
@@ -4708,7 +5322,7 @@ pub fn pe_populate_reloc_section(ctx: mut_view<LinkerContext>, reloc_sec: *mut M
     let mut i: usize = 0;
     while i < ctx.num_relocs {
         let r = linker_reloc_at(view(*ctx), i);
-        if (unsafe { (*r).reloc_type }) == IMAGE_REL_AMD64_ADDR64 {
+        if lnk_needs_base_reloc(mut_view(*ctx), r) {
             addr64_count = addr64_count + 1;
         }
         i = i + 1;
@@ -4730,7 +5344,7 @@ pub fn pe_populate_reloc_section(ctx: mut_view<LinkerContext>, reloc_sec: *mut M
         i = 0;
         while i < ctx.num_relocs {
             let r = linker_reloc_at(view(*ctx), i);
-            if (unsafe { (*r).reloc_type }) == IMAGE_REL_AMD64_ADDR64 {
+            if lnk_needs_base_reloc(mut_view(*ctx), r) {
                 let r_sec = unsafe { (*r).sec };
                 let fixup_rva = (unsafe { (*r_sec).rva }) + (unsafe { (*r).offset });
                 unsafe {
@@ -5157,6 +5771,10 @@ fn linker_finalize_dll_with_archives_to_buf(
     let reloc_chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE;
     let reloc_sec = linker_get_or_create_section_str(mut_view(*ctx), { ".reloc" }, reloc_chars);
 
+    if !lnk_reject_pins_in_dll(view(*ctx), diag) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
     let _ = linker_assign_rvas(mut_view(*ctx), PE_DEFAULT_FILE_ALIGN, PE_DEFAULT_SECTION_ALIGN);
     linker_patch_tls_directory_post_rva(mut_view(*ctx), view(tls_info), pe_default_dll_image_base());
     linker_patch_load_config_post_rva(mut_view(lc_info));
@@ -6777,6 +7395,10 @@ pub fn linker_apply_relocations_v2(
                 } else if r_type == IMAGE_REL_AMD64_REL32 || (r_type >= IMAGE_REL_AMD64_REL32_1 && r_type <= IMAGE_REL_AMD64_REL32_5) {
                     let p_va: i64 = (image_base as i64) + ((unsafe { (*r_sec).rva }) as i64) + (r_off as i64) + 4i64;
                     let rel_val: i64 = (abs_va as i64) - p_va;
+                    if rel_val < (0i64 - 2147483648i64) || rel_val > 2147483647i64 {
+                        linker_report_reloc_out_of_range(view(*ctx), diag, r, true, rel_val);
+                        return false;
+                    }
                     coff_write_u32_le(r_data, r_off as usize, (rel_val as i32) as u32);
                 }
                 i = i + 1;
@@ -6854,6 +7476,10 @@ fn linker_finalize_v2_with_archives_to_dest(
     let mut lc_info = LinkerLoadConfigInfo { has_load_config: false, rdata_sec: 0 as *mut MergedSection, load_config_off: 0u32, dir_rva: 0u32, dir_size: 0u32 };
     linker_build_load_config_pre_rva(mut_view(*ctx), guard_cf, mut_view(lc_info));
     linker_sort_sections_canonical(mut_view(*ctx));
+    if !linker_layout_pinned_for_pe(mut_view(*ctx), pe_default_image_base(), diag) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
     let size_of_image = linker_assign_rvas(mut_view(*ctx), PE_DEFAULT_FILE_ALIGN, PE_DEFAULT_SECTION_ALIGN);
     linker_patch_tls_directory_post_rva(mut_view(*ctx), view(tls_info), pe_default_image_base());
     linker_patch_load_config_post_rva(mut_view(lc_info));
@@ -6893,7 +7519,8 @@ fn linker_finalize_v2_with_archives_to_dest(
             patches,
             num_patches,
             true,
-            mut_view(sink)
+            mut_view(sink),
+            diag
         );
     }
     if !pe_sink_close(mut_view(sink)) {
@@ -7092,6 +7719,10 @@ fn linker_finalize_freestanding_v2_to_dest(
     linker_build_load_config_pre_rva(mut_view(*ctx), guard_cf, mut_view(lc_info));
     linker_sort_sections_canonical(mut_view(*ctx));
     linker_sort_custom_sections_by_name(mut_view(*ctx));
+    if !linker_layout_pinned_for_pe(mut_view(*ctx), pe_default_image_base(), diag) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
     let size_of_image = linker_assign_rvas(mut_view(*ctx), PE_DEFAULT_FILE_ALIGN, PE_DEFAULT_SECTION_ALIGN);
     linker_patch_tls_directory_post_rva(mut_view(*ctx), view(tls_info), pe_default_image_base());
     linker_patch_load_config_post_rva(mut_view(lc_info));
@@ -7144,7 +7775,8 @@ fn linker_finalize_freestanding_v2_to_dest(
             patches,
             num_patches,
             true,
-            mut_view(sink)
+            mut_view(sink),
+            diag
         );
     }
     if !pe_sink_close(mut_view(sink)) {
@@ -7244,6 +7876,14 @@ fn linker_finalize_dll_v2_with_archives_to_buf(
     let reloc_sec = linker_get_or_create_section_str(mut_view(*ctx), { ".reloc" }, reloc_chars);
 
     linker_sort_sections_canonical(mut_view(*ctx));
+    if !lnk_reject_wide_abs(mut_view(*ctx), diag) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
+    if !lnk_reject_pins_in_dll(view(*ctx), diag) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
     let _ = linker_assign_rvas(mut_view(*ctx), PE_DEFAULT_FILE_ALIGN, PE_DEFAULT_SECTION_ALIGN);
     linker_patch_tls_directory_post_rva(mut_view(*ctx), view(tls_info), pe_default_dll_image_base());
     linker_patch_load_config_post_rva(mut_view(lc_info));
@@ -7347,6 +7987,7 @@ pub fn pe_link_multi_objs_and_libs_to_buf_ex(
     diag: *mut DiagSink
 ) -> bool {
     pe_link_multi_objs_and_libs_to_buf_hardened(
+        0 as *const ObjModel,
         mem_obj_ptrs,
         mem_obj_lens,
         mem_obj_names,
@@ -7823,6 +8464,7 @@ fn linker_try_stream_load_coff_file_v2(
 }
 
 fn pe_link_multi_objs_and_libs_to_dest_hardened(
+    model: *const ObjModel,
     mem_obj_ptrs: *const *const u8,
     mem_obj_lens: *const usize,
     mem_obj_names: *const *const u8,
@@ -7865,6 +8507,19 @@ fn pe_link_multi_objs_and_libs_to_dest_hardened(
     let mut file_bufs = loaded_file_buf_list_new();
     let mut candidates = archive_cand_list_new();
     let mut searched_libs_buf = coff_buf_with_capacity(64);
+
+    // T528a (ADR-0065 D5): the Axiom module of a pinned freestanding image comes from its ObjModel (64-bit addresses);
+    // only the extra inputs below are COFF.
+    if (model as usize) != 0 {
+        if !linker_load_objmodel(mut_view(ctx), unsafe { view(*model) }, diag) {
+            coff_buf_free(mut_view(searched_libs_buf));
+            link_v2_context_free(mut_view(v2));
+            archive_cand_list_free(mut_view(candidates));
+            loaded_file_buf_list_free(mut_view(file_bufs));
+            linker_context_free(mut_view(ctx));
+            return false;
+        }
+    }
 
     let mut m: usize = 0;
     while m < mem_obj_count {
@@ -8050,6 +8705,7 @@ fn pe_link_multi_objs_and_libs_to_dest_hardened(
 }
 
 pub fn pe_link_multi_objs_and_libs_to_buf_hardened(
+    model: *const ObjModel,
     mem_obj_ptrs: *const *const u8,
     mem_obj_lens: *const usize,
     mem_obj_names: *const *const u8,
@@ -8070,7 +8726,7 @@ pub fn pe_link_multi_objs_and_libs_to_buf_hardened(
 ) -> bool {
     let p_out: *mut CoffBuf = unsafe { lnk_ptr_from_mut(mut_view(*out)) };
     pe_link_multi_objs_and_libs_to_dest_hardened(
-        mem_obj_ptrs, mem_obj_lens, mem_obj_names, mem_obj_count,
+        model, mem_obj_ptrs, mem_obj_lens, mem_obj_names, mem_obj_count,
         input_paths, input_count, lib_dirs, num_lib_dirs,
         lib_names, num_lib_names, attr_libs, num_attr_libs,
         entry_name, stack_reserve, guard_cf,
@@ -8079,6 +8735,7 @@ pub fn pe_link_multi_objs_and_libs_to_buf_hardened(
 }
 
 pub fn pe_link_multi_objs_and_libs_to_file_hardened(
+    model: *const ObjModel,
     mem_obj_ptrs: *const *const u8,
     mem_obj_lens: *const usize,
     mem_obj_names: *const *const u8,
@@ -8099,7 +8756,7 @@ pub fn pe_link_multi_objs_and_libs_to_file_hardened(
     diag: *mut DiagSink
 ) -> bool {
     pe_link_multi_objs_and_libs_to_dest_hardened(
-        mem_obj_ptrs, mem_obj_lens, mem_obj_names, mem_obj_count,
+        model, mem_obj_ptrs, mem_obj_lens, mem_obj_names, mem_obj_count,
         input_paths, input_count, lib_dirs, num_lib_dirs,
         lib_names, num_lib_names, attr_libs, num_attr_libs,
         entry_name, stack_reserve, guard_cf,
@@ -8142,12 +8799,14 @@ pub fn pe_link_dll_multi_objs_and_libs_to_buf(
         dll_basename,
         stack_reserve,
         false,
+        0 as *const ObjModel,
         out_dll,
         out_implib,
         diag
     )
 }
 
+// `overlays` (may be null) declares the absolute symbols of the module; those of 4 GiB or more are not in its COFF copy.
 pub fn pe_link_dll_multi_objs_and_libs_to_buf_hardened(
     mem_obj_ptrs: *const *const u8,
     mem_obj_lens: *const usize,
@@ -8164,6 +8823,7 @@ pub fn pe_link_dll_multi_objs_and_libs_to_buf_hardened(
     dll_basename: *const u8,
     stack_reserve: u32,
     guard_cf: bool,
+    overlays: *const ObjModel,
     out_dll: mut_view<CoffBuf>,
     out_implib: mut_view<CoffBuf>,
     diag: *mut DiagSink
@@ -8352,6 +9012,17 @@ pub fn pe_link_dll_multi_objs_and_libs_to_buf_hardened(
     }
     coff_buf_free(mut_view(resolved_path));
 
+    // Before archive members are chosen: a declared overlay is not an undefined symbol.
+    if (overlays as usize) != 0 && !linker_load_objmodel(mut_view(ctx), unsafe { view(*overlays) }, diag) {
+        coff_buf_free(mut_view(searched_libs_buf));
+        link_v2_context_free(mut_view(v2));
+        dll_state_free(mut_view(dll_state));
+        archive_cand_list_free(mut_view(candidates));
+        loaded_file_buf_list_free(mut_view(file_bufs));
+        linker_context_free(mut_view(ctx));
+        return false;
+    }
+
     v2.searched_libs = linker_dup_bytes(mut_view(ctx), searched_libs_buf.ptr as *const u8, searched_libs_buf.len);
     coff_buf_free(mut_view(searched_libs_buf));
 
@@ -8431,6 +9102,33 @@ pub fn linker_check_pinned_overlaps(ctx: view<LinkerContext>, diag: *mut DiagSin
         }
         i = i + 1;
     }
+    // T528a (ADR-0065 D4): an overlay (absolute symbol, declared size) must not fall inside a pinned section.
+    let mut g: usize = 0;
+    while g < ctx.num_globals {
+        let gs = linker_global_at(ctx, g);
+        if (gs as usize) != 0 && (unsafe { (*gs).defined }) && (unsafe { (*gs).is_absolute }) &&
+           (unsafe { (*gs).name as usize }) != 0 && (unsafe { *((*gs).name) }) != 64u8 {
+            let o_start: u64 = unsafe { (*gs).abs_value };
+            let o_sz: u64 = if (unsafe { (*gs).abs_size }) == 0u64 { 1u64 } else { unsafe { (*gs).abs_size } };
+            let mut j: usize = 0;
+            while j < n {
+                let sb = linker_section_at(ctx, j);
+                if (sb as usize) != 0 && (unsafe { (*sb).has_pinned_vma }) && (unsafe { (*sb).size }) != 0u32 {
+                    let b_start: u64 = unsafe { (*sb).pinned_vma };
+                    let b_sz: u64 = (unsafe { (*sb).size }) as u64;
+                    let hit: bool = if o_start <= b_start { b_start - o_start < o_sz } else { o_start - b_start < b_sz };
+                    if hit {
+                        let text: str = "AX_LINK_AT_OVERLAP: absolute symbol overlaps a pinned section";
+                        let sv: StrView = unsafe { *(address_of(text) as *const StrView) };
+                        linker_report_diag(diag, AX_LINK_AT_OVERLAP, sv.ptr, sv.len);
+                        return false;
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        g = g + 1;
+    }
     true
 }
 
@@ -8442,6 +9140,7 @@ pub fn linker_emit_raw_binary_image(
     out: mut_view<CoffBuf>,
     diag: *mut DiagSink
 ) -> bool {
+    linker_freestanding_define_trap_panic(mut_view(*ctx));
     if !linker_check_pinned_overlaps(view(*ctx), diag) {
         return false;
     }
@@ -8460,6 +9159,10 @@ pub fn linker_emit_raw_binary_image(
             let sz: u64 = (unsafe { (*sec).size }) as u64;
             if sz > 0u64 {
                 let start: u64 = unsafe { (*sec).pinned_vma };
+                if start > 0xFFFFFFFFFFFFFFFFu64 - sz - 0x10000000u64 {
+                    linker_report_at_unplaceable(diag, unsafe { address_of((*sec).name[0]) as *const u8 }, start, 0u64);
+                    return false;
+                }
                 let end: u64 = start + sz;
                 if start < a_min { a_min = start; }
                 if end > a_max { a_max = end; }
@@ -8469,6 +9172,8 @@ pub fn linker_emit_raw_binary_image(
         i = i + 1;
     }
     let mut unpinned_cursor: u64 = if has_any { a_max } else { 0u64 };
+    // Section RVAs are relative to the image start `A_min` (0 without pins), so 64-bit pins keep exact addresses.
+    let base: u64 = if has_any { a_min } else { 0u64 };
     i = 0;
     while i < n {
         let sec = linker_section_at(view(*ctx), i);
@@ -8479,7 +9184,7 @@ pub fn linker_emit_raw_binary_image(
                 let start = (unpinned_cursor + 15u64) & 0xFFFFFFFFFFFFFFF0u64;
                 let end = start + sz;
                 unsafe {
-                    (*sec).rva = start as u32;
+                    (*sec).rva = (start - base) as u32;
                 }
                 if start < a_min { a_min = start; }
                 if end > a_max { a_max = end; }
@@ -8488,7 +9193,9 @@ pub fn linker_emit_raw_binary_image(
             }
         } else if (sec as usize) != 0 && (unsafe { (*sec).has_pinned_vma }) {
             unsafe {
-                (*sec).rva = ((*sec).pinned_vma) as u32;
+                if (*sec).size > 0u32 {
+                    (*sec).rva = ((*sec).pinned_vma - base) as u32;
+                }
             }
         }
         i = i + 1;
@@ -8502,8 +9209,8 @@ pub fn linker_emit_raw_binary_image(
         linker_report_image_too_large(diag, total_span);
         return false;
     }
-    // 2. Patch relocations with image_base = 0 so pinned/absolute VMAs match the flat image.
-    if !linker_apply_relocations(mut_view(*ctx), 0u64, diag) {
+    // 2. Patch relocations with the image start as image base, so pinned/absolute VMAs match the flat image.
+    if !linker_apply_relocations(mut_view(*ctx), base, diag) {
         return false;
     }
     // 3. Allocate zero-filled flat buffer and copy each section into offset `A_i - A_min`.
@@ -8524,7 +9231,7 @@ pub fn linker_emit_raw_binary_image(
                 let sec_vma: u64 = if unsafe { (*sec).has_pinned_vma } {
                     unsafe { (*sec).pinned_vma }
                 } else {
-                    (unsafe { (*sec).rva }) as u64
+                    base + ((unsafe { (*sec).rva }) as u64)
                 };
                 let dst_off: usize = out_start + ((sec_vma - a_min) as usize);
                 unsafe {
@@ -8609,6 +9316,46 @@ pub fn pe_link_raw_binary_objmodel_to_buf(
         return false;
     }
     let ok = linker_emit_raw_binary_image(mut_view(ctx), mut_view(*out_buf), diag);
+    linker_context_free(mut_view(ctx));
+    ok
+}
+
+// T528a: links `model` (plus extra COFF object files) into a flat raw image (`--format bin`); absolute-symbol sizes and
+// 64-bit pinned addresses come from the ObjModel.
+pub fn pe_link_raw_binary_objmodel_and_objs_to_buf(
+    model: view<ObjModel>,
+    obj_paths: *const *const u8,
+    obj_count: usize,
+    out_buf: mut_view<CoffBuf>,
+    diag: *mut DiagSink
+) -> bool {
+    let mut ctx = LinkerContext {
+        sections: 0 as *mut *mut MergedSection,
+        num_sections: 0,
+        cap_sections: 0,
+        globals: 0 as *mut compiler.link.pe.GlobalSymbol,
+        num_globals: 0,
+        cap_globals: 0,
+        relocs: 0 as *mut compiler.link.pe.PeReloc,
+        num_relocs: 0,
+        cap_relocs: 0,
+        str_arena: 0 as *mut compiler.kernel.arena.Arena,
+        tls_dir_rva: 0u32,
+        tls_dir_size: 0u32,
+        gindex: 0 as *mut compiler.link.pe.LinkerGlobalIndex,
+        entry_name: 0 as *const u8,
+    };
+    linker_context_init(mut_view(ctx));
+    let mut ok = linker_load_objmodel(mut_view(ctx), model, diag);
+    let mut i: usize = 0;
+    while ok && i < obj_count {
+        let p = unsafe { const_ptr_slot(obj_paths, i) };
+        ok = linker_load_coff_file(mut_view(ctx), p, cstr_len(p), diag);
+        i = i + 1;
+    }
+    if ok {
+        ok = linker_emit_raw_binary_image(mut_view(ctx), mut_view(*out_buf), diag);
+    }
     linker_context_free(mut_view(ctx));
     ok
 }
