@@ -1,0 +1,319 @@
+module std.sys.linux.fs
+
+// Filesystem and directory listing (SPEC-80 AXS-ELFS-045; T651).
+
+use std.sys.linux.syscall.syscall1
+use std.sys.linux.syscall.syscall3
+use std.sys.linux.syscall.syscall4
+use std.sys.linux.syscall.sys_is_error
+use std.sys.linux.syscall.sys_host_error
+use std.sys.linux.syscall.sys_interrupted
+use std.sys.linux.syscall.sys_map_memory
+use std.sys.linux.syscall.sys_unmap_memory
+use std.sys.linux.syscall.sys_remap_memory
+use std.sys.linux.path.sys_c_path
+
+@intrinsic pub unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+// Open directory listings, handles 1001..1064 as on Windows. dir_open reads and sorts the whole directory, so a slot
+// holds no descriptor: DATA is the linux_dirent64 records, INDEX one record address per entry in listing order.
+// T651j: concurrent dir_open / dir_close need a lock around these arrays.
+static mut DIR_USED: [64]bool = [false; 64];
+static mut DIR_DATA: [64]usize = [0usize; 64];
+static mut DIR_DATA_LENGTH: [64]usize = [0usize; 64];
+static mut DIR_INDEX: [64]usize = [0usize; 64];
+static mut DIR_INDEX_LENGTH: [64]usize = [0usize; 64];
+static mut DIR_COUNT: [64]usize = [0usize; 64];
+static mut DIR_POSITION: [64]usize = [0usize; 64];
+
+unsafe fn load_word(address: usize) -> usize {
+    *(address as *const usize)
+}
+
+unsafe fn store_word(address: usize, value: usize) {
+    *(address as *mut usize) = value;
+}
+
+pub unsafe fn __ax_host_remove(path: *const u8, path_len: usize) -> i64 {
+    let mut name: [4096]u8 = [0u8; 4096];
+    let cname = address_of_mut(name[0]);
+    if !sys_c_path(path, path_len, cname, 4096) {
+        return -4i64;
+    }
+    // unlinkat(AT_FDCWD, name, 0)
+    let mut result = syscall3(263i64, -100i64, cname as usize as i64, 0i64);
+    // EISDIR: the Windows provider also removes an empty directory (AT_REMOVEDIR = 512).
+    if result == -21i64 {
+        result = syscall3(263i64, -100i64, cname as usize as i64, 512i64);
+    }
+    if sys_is_error(result) {
+        return sys_host_error(result);
+    }
+    0i64
+}
+
+pub unsafe fn __ax_host_mkdir(path: *const u8, path_len: usize) -> i64 {
+    let mut name: [4096]u8 = [0u8; 4096];
+    let cname = address_of_mut(name[0]);
+    if !sys_c_path(path, path_len, cname, 4096) {
+        return -4i64;
+    }
+    // mkdirat(AT_FDCWD, name, 0777)
+    let result = syscall3(258i64, -100i64, cname as usize as i64, 511i64);
+    if sys_is_error(result) {
+        return sys_host_error(result);
+    }
+    0i64
+}
+
+pub unsafe fn __ax_host_metadata(path: *const u8, path_len: usize, out: *mut u64) -> i64 {
+    let mut name: [4096]u8 = [0u8; 4096];
+    let cname = address_of_mut(name[0]);
+    if !sys_c_path(path, path_len, cname, 4096) {
+        return -4i64;
+    }
+    // newfstatat(AT_FDCWD, name, status, 0); struct stat is 144 bytes, st_mode at 24, st_size at 48.
+    let mut status: [18]u64 = [0u64; 18];
+    let buffer = address_of_mut(status[0]);
+    let result = syscall4(262i64, -100i64, cname as usize as i64, buffer as usize as i64, 0i64);
+    if sys_is_error(result) {
+        return sys_host_error(result);
+    }
+    let format = *((buffer as usize + 24) as *const u32) & 61440u32;
+    let mut kind: u64 = 3u64;
+    if format == 32768u32 {
+        kind = 1u64;
+    } else if format == 16384u32 {
+        kind = 2u64;
+    }
+    *out = kind;
+    *(out + 1) = status[6];
+    0i64
+}
+
+fn upper_ascii(byte: u8) -> u8 {
+    if byte >= 97u8 && byte <= 122u8 { byte - 32u8 } else { byte }
+}
+
+// The listing order: by name ignoring ASCII case, which is the order NTFS gives the Windows provider for ASCII names,
+// then by the bytes. The kernel's own order differs between file systems; a compiler output must not (AXS-ELFS-061).
+unsafe fn name_before(left: usize, right: usize) -> bool {
+    let a = (left + 19) as *const u8;
+    let b = (right + 19) as *const u8;
+    let mut at: usize = 0;
+    while *(a + at) != 0u8 && upper_ascii(*(a + at)) == upper_ascii(*(b + at)) {
+        at = at + 1;
+    }
+    if upper_ascii(*(a + at)) != upper_ascii(*(b + at)) {
+        return upper_ascii(*(a + at)) < upper_ascii(*(b + at));
+    }
+    at = 0;
+    while *(a + at) != 0u8 && *(a + at) == *(b + at) {
+        at = at + 1;
+    }
+    *(a + at) < *(b + at)
+}
+
+// Heapsort of the `count` record addresses at `index`.
+unsafe fn sift_down(index: usize, start: usize, count: usize) {
+    let mut root = start;
+    loop {
+        let mut child = root * 2 + 1;
+        if child >= count {
+            break;
+        }
+        if child + 1 < count && name_before(load_word(index + child * 8), load_word(index + (child + 1) * 8)) {
+            child = child + 1;
+        }
+        let above = load_word(index + root * 8);
+        let below = load_word(index + child * 8);
+        if !name_before(above, below) {
+            break;
+        }
+        store_word(index + root * 8, below);
+        store_word(index + child * 8, above);
+        root = child;
+    }
+}
+
+unsafe fn sort_index(index: usize, count: usize) {
+    let mut start = count / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down(index, start, count);
+    }
+    let mut end = count;
+    while end > 1 {
+        end = end - 1;
+        let largest = load_word(index);
+        store_word(index, load_word(index + end * 8));
+        store_word(index + end * 8, largest);
+        sift_down(index, 0, end);
+    }
+}
+
+// True for the records "." and "..".
+unsafe fn is_dot_record(record: usize) -> bool {
+    let name = (record + 19) as *const u8;
+    if *name != 46u8 {
+        return false;
+    }
+    *(name + 1) == 0u8 || (*(name + 1) == 46u8 && *(name + 2) == 0u8)
+}
+
+// Count the entries in the records [data, data + used); store their addresses at `index` unless it is 0.
+unsafe fn collect_entries(data: usize, used: usize, index: usize) -> usize {
+    let mut at: usize = 0;
+    let mut count: usize = 0;
+    while at < used {
+        let record = data + at;
+        if !is_dot_record(record) {
+            if index != 0 {
+                store_word(index + count * 8, record);
+            }
+            count = count + 1;
+        }
+        // d_reclen is the u16 at offset 16.
+        at = at + (*((record + 16) as *const u16) as usize);
+    }
+    count
+}
+
+// Read every record of the open directory `fd` into the mapping of `slot`. Returns 0 or a host error.
+unsafe fn read_listing(fd: i64, slot: usize) -> i64 {
+    let mut length: usize = 65536;
+    let mut data = sys_map_memory(length);
+    if data == 0 {
+        return -9i64;
+    }
+    let mut used: usize = 0;
+    loop {
+        // A record is at most 280 bytes; keep room for many.
+        if length - used < 4096 {
+            let grown = sys_remap_memory(data, length, length * 2, 1i64, 0);
+            if grown == 0 {
+                sys_unmap_memory(data, length);
+                return -9i64;
+            }
+            data = grown;
+            length = length * 2;
+        }
+        // getdents64(fd, buffer, size)
+        let result = syscall3(217i64, fd, (data + used) as i64, (length - used) as i64);
+        if sys_interrupted(result) {
+            continue;
+        }
+        if sys_is_error(result) {
+            sys_unmap_memory(data, length);
+            return sys_host_error(result);
+        }
+        if result == 0i64 {
+            break;
+        }
+        used = used + (result as usize);
+    }
+
+    let count = collect_entries(data, used, 0);
+    let mut index: usize = 0;
+    let index_length = (count * 8 + 4095) / 4096 * 4096;
+    if count != 0 {
+        index = sys_map_memory(index_length);
+        if index == 0 {
+            sys_unmap_memory(data, length);
+            return -9i64;
+        }
+        collect_entries(data, used, index);
+        sort_index(index, count);
+    }
+    DIR_DATA[slot] = data;
+    DIR_DATA_LENGTH[slot] = length;
+    DIR_INDEX[slot] = index;
+    DIR_INDEX_LENGTH[slot] = index_length;
+    DIR_COUNT[slot] = count;
+    DIR_POSITION[slot] = 0;
+    DIR_USED[slot] = true;
+    0i64
+}
+
+pub unsafe fn __ax_host_dir_open(path: *const u8, path_len: usize) -> i64 {
+    let mut name: [4096]u8 = [0u8; 4096];
+    let cname = address_of_mut(name[0]);
+    if path_len == 0 || !sys_c_path(path, path_len, cname, 4096) {
+        return -4i64;
+    }
+    let mut slot: usize = 0;
+    while slot < 64 && DIR_USED[slot] {
+        slot = slot + 1;
+    }
+    if slot == 64 {
+        return -9i64;
+    }
+    let mut fd: i64 = 0i64;
+    loop {
+        // openat(AT_FDCWD, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        fd = syscall4(257i64, -100i64, cname as usize as i64, 0x90000i64, 0i64);
+        if !sys_interrupted(fd) {
+            break;
+        }
+    }
+    if sys_is_error(fd) {
+        return sys_host_error(fd);
+    }
+    let status = read_listing(fd, slot);
+    syscall1(3i64, fd);
+    if status != 0i64 {
+        return status;
+    }
+    (1001 + slot) as i64
+}
+
+// The slot of handle `h`, or 64 if `h` is not an open listing.
+unsafe fn dir_slot(h: i64) -> usize {
+    if h < 1001i64 || h > 1064i64 {
+        return 64;
+    }
+    let slot = (h - 1001i64) as usize;
+    if DIR_USED[slot] { slot } else { 64 }
+}
+
+pub unsafe fn __ax_host_dir_next(h: i64, buf: *mut u8, cap: usize) -> i64 {
+    let slot = dir_slot(h);
+    if slot == 64 {
+        return -4i64;
+    }
+    let position = DIR_POSITION[slot];
+    if position >= DIR_COUNT[slot] {
+        return 0i64;
+    }
+    let name = (load_word(DIR_INDEX[slot] + position * 8) + 19) as *const u8;
+    let mut length: usize = 0;
+    while *(name + length) != 0u8 {
+        length = length + 1;
+    }
+    if length > cap {
+        // The entry is not consumed.
+        return length as i64;
+    }
+    let mut at: usize = 0;
+    while at < length {
+        *(buf + at) = *(name + at);
+        at = at + 1;
+    }
+    DIR_POSITION[slot] = position + 1;
+    length as i64
+}
+
+pub fn __ax_host_dir_close(h: i64) -> i64 {
+    unsafe {
+        let slot = dir_slot(h);
+        if slot == 64 {
+            return -4i64;
+        }
+        sys_unmap_memory(DIR_DATA[slot], DIR_DATA_LENGTH[slot]);
+        if DIR_INDEX[slot] != 0 {
+            sys_unmap_memory(DIR_INDEX[slot], DIR_INDEX_LENGTH[slot]);
+        }
+        DIR_USED[slot] = false;
+        0i64
+    }
+}

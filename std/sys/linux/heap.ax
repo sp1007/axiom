@@ -1,0 +1,364 @@
+module std.sys.linux.heap
+
+// The Linux heap provider (SPEC-80 AXS-ELFS-042 with the ADR-0068 D4 amendment; T651).
+//
+// Contract, the same as std.sys.windows.heap:
+//   - memory from heap_alloc, and the part heap_realloc adds, is zero-filled;
+//   - size 0 gives null; heap_realloc(null, ..) allocates; heap_realloc to size 0 gives null and keeps the block;
+//   - `align` is a power of two up to 4096;
+//   - heap_stats counts the requested sizes.
+//
+// Layout. Every mapping that holds blocks starts on a 64 KiB boundary with a 64-byte header, and every block starts
+// less than 64 KiB after it, so the header of block `p` is at `p` rounded down to 64 KiB. The provider never needs the
+// caller's size to find out what a block is.
+//   - Small blocks (up to 16384 bytes) come from 64 KiB spans of one size class. There are 36 classes: 16 to 128 in
+//     steps of 16, then four per doubling. A freed block goes on the free list of its class and stays mapped.
+//   - A larger block has its own mapping. Freeing it returns the memory to the kernel (REQ-OWNER-012), and
+//     heap_realloc moves its pages with mremap instead of copying them.
+//
+// Threads. Not safe for concurrent use yet. T651j must hold one lock around
+//   FREE_HEAD, BUMP_NEXT, BUMP_END, CHUNK_NEXT, CHUNK_END   (the small-block paths of alloc, free and realloc), and
+//   HEAP_LIVE, HEAP_PEAK, HEAP_COUNT, HEAP_TOTAL            (the accounting of all four entry points).
+// A large block's mapping and header belong to the thread that owns the block and need no lock.
+
+use std.sys.linux.syscall.sys_map_memory
+use std.sys.linux.syscall.sys_unmap_memory
+use std.sys.linux.syscall.sys_remap_memory
+
+// Span header: [0] tag, [8] class index (small) or mapping length (large), [16] offset of the block (large).
+const TAG_SMALL: usize = 0x41584C534D414C4C;
+const TAG_LARGE: usize = 0x41584C4C41524745;
+
+static mut FREE_HEAD: [36]usize = [0usize; 36];
+static mut BUMP_NEXT: [36]usize = [0usize; 36];
+static mut BUMP_END: [36]usize = [0usize; 36];
+static mut CHUNK_NEXT: usize = 0;
+static mut CHUNK_END: usize = 0;
+
+static mut HEAP_LIVE: u64 = 0u64;
+static mut HEAP_PEAK: u64 = 0u64;
+static mut HEAP_COUNT: u64 = 0u64;
+static mut HEAP_TOTAL: u64 = 0u64;
+
+unsafe fn heap_note_grow(n: u64) {
+    let live = HEAP_LIVE + n;
+    HEAP_LIVE = live;
+    if live > HEAP_PEAK {
+        HEAP_PEAK = live;
+    }
+}
+
+unsafe fn heap_note_shrink(n: u64) {
+    let live = HEAP_LIVE;
+    HEAP_LIVE = if n > live { 0u64 } else { live - n };
+}
+
+unsafe fn load_word(address: usize) -> usize {
+    *(address as *const usize)
+}
+
+unsafe fn store_word(address: usize, value: usize) {
+    *(address as *mut usize) = value;
+}
+
+fn round_up(value: usize, unit: usize) -> usize {
+    (value + unit - 1) / unit * unit
+}
+
+// The class of a request of `size` bytes, 1 <= size <= 16384.
+fn class_of(size: usize) -> usize {
+    if size <= 128 {
+        return (size + 15) / 16 - 1;
+    }
+    let mut base: usize = 128;
+    let mut first: usize = 8;
+    while size > base * 2 {
+        base = base * 2;
+        first = first + 4;
+    }
+    let step = base / 4;
+    first + (size - base + step - 1) / step - 1
+}
+
+fn class_size(class: usize) -> usize {
+    if class < 8 {
+        return (class + 1) * 16;
+    }
+    let mut base: usize = 128;
+    let mut remaining = class - 8;
+    while remaining >= 4 {
+        base = base * 2;
+        remaining = remaining - 4;
+    }
+    base + (remaining + 1) * (base / 4)
+}
+
+// Zero the bytes [from, to) of the block at `block` (which is 16-byte aligned).
+unsafe fn zero_range(block: usize, from: usize, to: usize) {
+    let mut at = block + from;
+    let end = block + to;
+    while at < end && at % 8 != 0 {
+        *(at as *mut u8) = 0u8;
+        at = at + 1;
+    }
+    while at + 8 <= end {
+        store_word(at, 0);
+        at = at + 8;
+    }
+    while at < end {
+        *(at as *mut u8) = 0u8;
+        at = at + 1;
+    }
+}
+
+unsafe fn copy_block(target: usize, source: usize, count: usize) {
+    let mut done: usize = 0;
+    while done + 8 <= count {
+        store_word(target + done, load_word(source + done));
+        done = done + 8;
+    }
+    while done < count {
+        *((target + done) as *mut u8) = *((source + done) as *const u8);
+        done = done + 1;
+    }
+}
+
+// A zero-filled mapping of `length` bytes (a multiple of 4096) that starts on a 64 KiB boundary; 0 on failure.
+unsafe fn map_aligned(length: usize) -> usize {
+    let raw = sys_map_memory(length + 65536);
+    if raw == 0 {
+        return 0;
+    }
+    let start = round_up(raw, 65536);
+    let head = start - raw;
+    if head != 0 {
+        sys_unmap_memory(raw, head);
+    }
+    sys_unmap_memory(start + length, 65536 - head);
+    start
+}
+
+// A new 64 KiB span, taken from a chunk of 16 spans; 0 on failure.
+unsafe fn take_span() -> usize {
+    if CHUNK_NEXT == CHUNK_END {
+        let chunk = map_aligned(1048576);
+        if chunk != 0 {
+            CHUNK_NEXT = chunk;
+            CHUNK_END = chunk + 1048576;
+        } else {
+            // Near the memory limit: one span may still fit.
+            return map_aligned(65536);
+        }
+    }
+    let span = CHUNK_NEXT;
+    CHUNK_NEXT = span + 65536;
+    span
+}
+
+unsafe fn alloc_small(size: usize, rounded: usize, align: usize) -> usize {
+    let mut class = class_of(rounded);
+    while class_size(class) % align != 0 {
+        class = class + 1;
+    }
+    let free = FREE_HEAD[class];
+    if free != 0 {
+        FREE_HEAD[class] = load_word(free);
+        zero_range(free, 0, size);
+        return free;
+    }
+    let block_size = class_size(class);
+    if BUMP_NEXT[class] + block_size > BUMP_END[class] {
+        let span = take_span();
+        if span == 0 {
+            return 0;
+        }
+        store_word(span, TAG_SMALL);
+        store_word(span + 8, class);
+        // The first block is aligned to the largest power of two (at most 4096) that divides the class size, so
+        // every block of the class is.
+        let mut unit: usize = 64;
+        while unit < 4096 && block_size % (unit * 2) == 0 {
+            unit = unit * 2;
+        }
+        BUMP_NEXT[class] = span + unit;
+        BUMP_END[class] = span + 65536;
+    }
+    let block = BUMP_NEXT[class];
+    BUMP_NEXT[class] = block + block_size;
+    block
+}
+
+unsafe fn alloc_large(size: usize, align: usize) -> usize {
+    let offset: usize = if align > 64 { align } else { 64 };
+    let length = round_up(offset + size, 4096);
+    let span = map_aligned(length);
+    if span == 0 {
+        return 0;
+    }
+    store_word(span, TAG_LARGE);
+    store_word(span + 8, length);
+    store_word(span + 16, offset);
+    span + offset
+}
+
+fn heap_request_ok(size: usize, align: usize) -> bool {
+    // The size limit keeps the rounding arithmetic below from overflowing; no such mapping can succeed anyway.
+    align >= 1 && align <= 4096 && (align & (align - 1)) == 0 && size <= 0x4000_0000_0000
+}
+
+// A zero-filled block, without accounting; 0 on failure. size > 0 and the request is valid.
+unsafe fn alloc_block(size: usize, align: usize) -> usize {
+    let unit: usize = if align > 16 { align } else { 16 };
+    let rounded = round_up(size, unit);
+    if rounded <= 16384 {
+        alloc_small(size, rounded, align)
+    } else {
+        alloc_large(size, align)
+    }
+}
+
+// Give a block back, without accounting. False if `block` is not a block of this heap.
+unsafe fn release_block(block: usize) -> bool {
+    let span = block / 65536 * 65536;
+    let tag = load_word(span);
+    if tag == TAG_SMALL {
+        let class = load_word(span + 8);
+        store_word(block, FREE_HEAD[class]);
+        FREE_HEAD[class] = block;
+        return true;
+    }
+    if tag == TAG_LARGE {
+        sys_unmap_memory(span, load_word(span + 8));
+        return true;
+    }
+    false
+}
+
+// Resize the mapping of the large block `block` without copying: in place, or by moving its pages to a new
+// 64 KiB-aligned address. 0 if the kernel refuses; the block is then unchanged.
+unsafe fn remap_large(block: usize, new_size: usize) -> usize {
+    let span = block / 65536 * 65536;
+    let length = load_word(span + 8);
+    let offset = load_word(span + 16);
+    let new_length = round_up(offset + new_size, 4096);
+    if new_length == length {
+        return block;
+    }
+    if sys_remap_memory(span, length, new_length, 0i64, 0) != 0 {
+        store_word(span + 8, new_length);
+        return block;
+    }
+    let target = map_aligned(new_length);
+    if target == 0 {
+        return 0;
+    }
+    // MREMAP_MAYMOVE | MREMAP_FIXED replaces the reservation at `target` with the block's pages.
+    if sys_remap_memory(span, length, new_length, 3i64, target) == 0 {
+        sys_unmap_memory(target, new_length);
+        return 0;
+    }
+    store_word(target + 8, new_length);
+    target + offset
+}
+
+pub unsafe fn __ax_host_heap_alloc(size: usize, align: usize) -> *mut u8 {
+    if size == 0 || !heap_request_ok(size, align) {
+        return 0 as *mut u8;
+    }
+    let block = alloc_block(size, align);
+    if block != 0 {
+        heap_note_grow(size as u64);
+        HEAP_COUNT = HEAP_COUNT + 1u64;
+        HEAP_TOTAL = HEAP_TOTAL + (size as u64);
+    }
+    block as *mut u8
+}
+
+unsafe fn note_resize(old_size: usize, new_size: usize) {
+    if new_size > old_size {
+        let grow = (new_size - old_size) as u64;
+        heap_note_grow(grow);
+        HEAP_TOTAL = HEAP_TOTAL + grow;
+    } else {
+        heap_note_shrink((old_size - new_size) as u64);
+    }
+}
+
+pub unsafe fn __ax_host_heap_realloc(p: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
+    if p as usize == 0 {
+        return __ax_host_heap_alloc(new_size, align);
+    }
+    if new_size == 0 || !heap_request_ok(new_size, align) {
+        return 0 as *mut u8;
+    }
+    let block = p as usize;
+    let span = block / 65536 * 65536;
+    let tag = load_word(span);
+    let aligned = block % align == 0;
+    let mut capacity: usize = 0;
+    if tag == TAG_SMALL {
+        capacity = class_size(load_word(span + 8));
+    } else if tag == TAG_LARGE {
+        capacity = load_word(span + 8) - load_word(span + 16);
+    } else {
+        return 0 as *mut u8;
+    }
+    // The bytes of the old block that survive.
+    let mut kept = if old_size < new_size { old_size } else { new_size };
+    if kept > capacity {
+        kept = capacity;
+    }
+
+    let mut result: usize = 0;
+    if tag == TAG_SMALL {
+        // Stay while the block fits and is not mostly unused.
+        if aligned && new_size <= capacity && (capacity <= 64 || new_size > capacity / 2) {
+            result = block;
+        }
+    } else if aligned && new_size > 16384 {
+        result = remap_large(block, new_size);
+    }
+
+    if result != 0 {
+        // Bytes past the old size may hold old data (from before a shrink); newly mapped pages are zero already.
+        if new_size > old_size {
+            let stale = if new_size < capacity { new_size } else { capacity };
+            if old_size < stale {
+                zero_range(result, old_size, stale);
+            }
+        }
+    } else {
+        result = alloc_block(new_size, align);
+        if result != 0 {
+            copy_block(result, block, kept);
+            release_block(block);
+        } else if aligned && new_size <= capacity && new_size <= old_size {
+            // A shrink never fails.
+            result = block;
+        } else {
+            return 0 as *mut u8;
+        }
+    }
+    note_resize(old_size, new_size);
+    result as *mut u8
+}
+
+pub unsafe fn __ax_host_heap_free(p: *mut u8, size: usize, align: usize) {
+    if p as usize != 0 {
+        if release_block(p as usize) {
+            heap_note_shrink(size as u64);
+        }
+    }
+}
+
+// `heap_stats(out)`: out[0] = live, out[1] = peak, out[2] = count, out[3] = total. Returns 0.
+pub unsafe fn __ax_host_heap_stats(out: *mut u64) -> i64 {
+    if out as usize == 0 {
+        return -4i64;
+    }
+    *out = HEAP_LIVE;
+    *((out as usize + 8) as *mut u64) = HEAP_PEAK;
+    *((out as usize + 16) as *mut u64) = HEAP_COUNT;
+    *((out as usize + 24) as *mut u64) = HEAP_TOTAL;
+    0i64
+}

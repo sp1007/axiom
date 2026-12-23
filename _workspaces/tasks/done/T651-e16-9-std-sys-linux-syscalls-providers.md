@@ -8,14 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T650]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [std/sys/linux, compiler/target/x64/encode.ax, tests/run/linux_sys, tests/encode/syscall_asm, tests/encode/axiom/gnu_as_vectors.ax]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/SPEC-04-core-extensibility.md]
 covers: [REQ-TGT-096, REQ-TGT-097, REQ-TGT-098, REQ-TGT-099, REQ-TGT-100, REQ-OWNER-015]
 timeout_min: 300
 started: 2026-12-23 12:09:06
-agent: T651-impl
+finished: 2026-12-23 20:24:37
 ---
 # T651 — E16.9 — `std.sys.linux`: heap, io, fs, process and time providers over raw syscalls
 
@@ -50,3 +50,4 @@ The host functions that std, the tools and the compiler use exist for Linux x86-
 - 2026-12-23 rescoped (providers only; T313 and T066 removed; driver part moved to T651b, runner to T651c, threads to T651j) by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-23 12:09:06 started (attempt 1) T651-impl
 - 2026-12-23 orchestrator: paths += tests/encode/axiom/gnu_as_vectors.ax (verbatim copy of encode.ax, made by tools/gen_encode_tests.py)
+- 2026-12-23 20:24:37 accepted by QA -> done
