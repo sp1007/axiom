@@ -7,7 +7,7 @@ reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
 depends: [T794, T528a, T558a, T558b]
-priority: 62
+priority: 11
 status: todo
 attempts: 0
 paths: [tests/perf/memory, tools/build_axiomc.py, tools/bootstrap.py]
@@ -41,3 +41,4 @@ ones, so the list must be recorded again. `stage1_bootstrap` itself (no complete
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-23 architect (arch-followups-1223): narrowed; `stage1_bootstrap` moved to T794 round 1 (`tests/selfhost/stage1/stage1_oracle.py` is in its paths); depends += T528a
+- 2026-12-23 orchestrator: priority 11. The list is stale on HEAD: `reduced_compiler.test` stops at `mb_emit_storage_dead` (rc 97), and a full chain falls back to the complete bundle (about 4.3 GB). Remove the baseline line of that test.
