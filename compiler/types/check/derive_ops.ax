@@ -1,0 +1,1106 @@
+// T558b (SPEC-61 AXS-RFL-021 section 3, ADR-0066 D1 / D3): member operations of generated `@derive` bodies.
+//
+// `compiler/syntax/derive.ax` emits every operation on a member as a call of a reserved callee:
+//     derive.eq(a, b)                           whether the members are equal
+//     derive.cmp(a, b, Less, Equal, Greater);   returns the first ordering that is not `Equal`
+//     derive.hash(a, state);                    feeds the member to the hasher
+//     derive.clone(a)                           an independent copy of the member
+// The member's type is known here, so the call is replaced in place by ordinary HIR that is then type checked like
+// source code: built-in operators for scalars, element-wise code for tuples and arrays (std has no array impls and
+// its tuple impls move the elements), bytes for `Str`, lanes for SIMD vectors, and the trait method for the rest.
+// `a` and `b` are places. They are only read through a view or copied when Copy, never moved: a payload binding of
+// a match guard is a view of the matched enum (ADR-0047 section 2).
+module compiler.types.check.derive_ops
+
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.StrId
+use compiler.kernel.id.SymbolId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.kernel.interner.interner_intern_bytes
+use compiler.diag.code.AX_DERIVE_FIELD_BOUND
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.diag_sink_count
+use compiler.diag.emitter.diag_sink_get
+use compiler.lex.token.SUFFIX_U32
+use compiler.lex.token.SUFFIX_USIZE
+use compiler.syntax.ast.BINOP_ADD
+use compiler.syntax.ast.BINOP_EQ
+use compiler.syntax.ast.BINOP_GT
+use compiler.syntax.ast.BINOP_LOGAND
+use compiler.syntax.ast.BINOP_LT
+use compiler.syntax.ast.BINOP_NE
+use compiler.syntax.ast.BINOP_SHR
+use compiler.syntax.ast.JUMP_RETURN
+use compiler.syntax.ast.UNOP_DEREF
+use compiler.syntax.ast.UNOP_NOT
+use compiler.hir.hir.HIR_EXPR_ARRAY
+use compiler.hir.hir.HIR_EXPR_BINARY
+use compiler.hir.hir.HIR_EXPR_BLOCK
+use compiler.hir.hir.HIR_EXPR_CALL
+use compiler.hir.hir.HIR_EXPR_CAST
+use compiler.hir.hir.HIR_EXPR_FIELD
+use compiler.hir.hir.HIR_EXPR_IF
+use compiler.hir.hir.HIR_EXPR_JUMP
+use compiler.hir.hir.HIR_EXPR_MATCH
+use compiler.hir.hir.HIR_EXPR_METHOD_CALL
+use compiler.hir.hir.HIR_EXPR_INDEX
+use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_EXPR_TUPLE
+use compiler.hir.hir.HIR_EXPR_TUPLE_INDEX
+use compiler.hir.hir.HIR_EXPR_UNSAFE
+use compiler.hir.hir.HIR_EXPR_VIEW
+use compiler.hir.hir.HIR_EXPR_WHILE
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_PAT_PATH
+use compiler.hir.hir.HIR_PAT_WILDCARD
+use compiler.hir.hir.HIR_STMT_EXPR
+use compiler.hir.hir.HIR_TYPE_PATH
+use compiler.hir.hir.HIR_TYPE_PTR
+use compiler.hir.hir.HIR_TYPE_SLICE
+use compiler.hir.hir.HIR_TYPE_VIEW
+use compiler.hir.hir.HirBlock
+use compiler.hir.hir.HirExpr
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirPath
+use compiler.hir.hir.HirStmt
+use compiler.hir.hir.HirType
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_BOOL
+use compiler.types.types.TY_CHAR
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_F16
+use compiler.types.types.TY_F32
+use compiler.types.types.TY_F64
+use compiler.types.types.TY_I128
+use compiler.types.types.TY_I16
+use compiler.types.types.TY_I32
+use compiler.types.types.TY_I64
+use compiler.types.types.TY_I8
+use compiler.types.types.TY_ISIZE
+use compiler.types.types.TY_MASK
+use compiler.types.types.TY_NEVER
+use compiler.types.types.TY_PARAM
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_STR
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_U128
+use compiler.types.types.TY_U16
+use compiler.types.types.TY_U32
+use compiler.types.types.TY_U64
+use compiler.types.types.TY_U8
+use compiler.types.types.TY_UNIT
+use compiler.types.types.TY_USIZE
+use compiler.types.types.TY_VECTOR
+use compiler.types.types.type_get
+use compiler.types.types.type_is_copy
+use compiler.traits.solver.TRAIT_DISPROVEN
+use compiler.traits.solver.find_method_in_scope
+use compiler.traits.solver.find_trait_by_type_path
+use compiler.types.typeck.TypeckCtx
+use compiler.types.typeck.check_expr
+use compiler.types.typeck.tc_zero_bytes
+use compiler.types.check.coercion.is_error
+use compiler.types.check.coercion.kind_of
+use compiler.types.check.coercion.resolve_ty
+use compiler.types.check.items.tc_expr_is_unaligned_packed_field
+use compiler.types.check.patterns.make_assign_stmt
+use compiler.types.check.patterns.make_binop_expr
+use compiler.types.check.patterns.make_bool_literal
+use compiler.types.check.patterns.make_call_expr
+use compiler.types.check.patterns.make_index_expr
+use compiler.types.check.patterns.make_int_literal
+use compiler.types.check.patterns.make_let_stmt
+use compiler.types.check.patterns.make_unary_expr
+use compiler.types.check.patterns.make_var_expr
+use compiler.types.check.patterns.pre_find_method_types
+use compiler.types.check.patterns.tc_alloc_block
+use compiler.types.check.patterns.tc_alloc_expr
+use compiler.types.check.patterns.tc_alloc_match_arm
+use compiler.types.check.patterns.tc_alloc_pat
+use compiler.types.check.patterns.tc_alloc_stmt
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+const DX_NONE: u8 = 0u8;
+const DX_EQ: u8 = 1u8;
+const DX_CMP: u8 = 2u8;
+const DX_HASH: u8 = 3u8;
+const DX_CLONE: u8 = 4u8;
+
+// Indices of `tc_intern_idx` used for the generated locals and the built-in `len` (as in `patterns.ax`).
+const DX_NAME_LOCAL: usize = 10;
+const DX_NAME_LEN: usize = 11;
+
+// One operation being expanded: its span, and the call's arguments after the first operand (`cmp`: the three
+// orderings; `hash`: the hasher), which nested member operations receive again.
+struct DxOp {
+    kind: u8,
+    fv: u32,
+    st: u32,
+    en: u32,
+    extra: *mut HirExpr,
+}
+
+fn dx_sv_is(sv: StrView, text: Str) -> bool {
+    let raw: StrView = unsafe { *(address_of(text) as *const StrView) };
+    if (sv.ptr as usize) == 0 || sv.len != raw.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < sv.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(raw.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn dx_callee_name(cx: view<TypeckCtx>, callee: *const HirExpr) -> StrView {
+    let none = StrView { ptr: 0 as *const u8, len: 0 };
+    if (callee as usize) == 0 || (cx.str_in as usize) == 0 {
+        return none;
+    }
+    if (unsafe { (*callee).kind }) != HIR_EXPR_PATH || (unsafe { (*callee).path.symbol.v }) != 0u32 {
+        return none;
+    }
+    let name_v = unsafe { (*callee).path.name.v };
+    if name_v == 0u32 {
+        return none;
+    }
+    interner_get(unsafe { view(*cx.str_in) }, StrId { v: name_v })
+}
+
+fn dx_kind_of(cx: view<TypeckCtx>, callee: *const HirExpr) -> u8 {
+    let n = dx_callee_name(cx, callee);
+    if 9 > n.len || (unsafe { *(n.ptr + 6) }) != 46u8 {
+        return DX_NONE;
+    }
+    if dx_sv_is(dx_callee_name(cx, callee), "derive.eq") { return DX_EQ; }
+    if dx_sv_is(dx_callee_name(cx, callee), "derive.cmp") { return DX_CMP; }
+    if dx_sv_is(dx_callee_name(cx, callee), "derive.hash") { return DX_HASH; }
+    if dx_sv_is(dx_callee_name(cx, callee), "derive.clone") { return DX_CLONE; }
+    DX_NONE
+}
+
+// Whether `callee` is the raw `address_of` intrinsic of an expansion below (typed by `check_call`).
+pub fn tc_is_derive_address_of(cx: view<TypeckCtx>, callee: *const HirExpr) -> bool {
+    dx_sv_is(dx_callee_name(cx, callee), "derive.address_of")
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// HIR builders
+// ---------------------------------------------------------------------------------------------------------------
+
+fn dx_name(cx: mut_view<TypeckCtx>, text: Str) -> u32 {
+    let raw: StrView = unsafe { *(address_of(text) as *const StrView) };
+    let id = interner_intern_bytes(unsafe { mut_view(*cx.str_in) }, raw.ptr, raw.len);
+    id.v
+}
+
+fn dx_expr(cx: mut_view<TypeckCtx>, op: view<DxOp>, kind: u8) -> *mut HirExpr {
+    tc_alloc_expr(cx, kind, op.fv, op.st, op.en)
+}
+
+fn dx_fresh(cx: mut_view<TypeckCtx>) -> u32 {
+    let sym_v = 0x60000000u32 + cx.next_closure_id;
+    cx.next_closure_id = cx.next_closure_id + 1u32;
+    sym_v
+}
+
+fn dx_var(cx: mut_view<TypeckCtx>, op: view<DxOp>, sym_v: u32) -> *mut HirExpr {
+    make_var_expr(cx, op.fv, op.st, op.en, (SymbolId { v: sym_v }), DX_NAME_LOCAL)
+}
+
+fn dx_deref(cx: mut_view<TypeckCtx>, op: view<DxOp>, inner: *mut HirExpr) -> *mut HirExpr {
+    make_unary_expr(cx, op.fv, op.st, op.en, UNOP_DEREF, inner)
+}
+
+fn dx_binop(cx: mut_view<TypeckCtx>, op: view<DxOp>, bop: u8, l: *mut HirExpr, r: *mut HirExpr) -> *mut HirExpr {
+    make_binop_expr(cx, op.fv, op.st, op.en, bop, l, r)
+}
+
+fn dx_usize(cx: mut_view<TypeckCtx>, op: view<DxOp>, value: u64) -> *mut HirExpr {
+    make_int_literal(cx, op.fv, op.st, op.en, value, SUFFIX_USIZE)
+}
+
+fn dx_view(cx: mut_view<TypeckCtx>, op: view<DxOp>, is_mut: bool, inner: *mut HirExpr) -> *mut HirExpr {
+    let e = dx_expr(cx, op, HIR_EXPR_VIEW);
+    unsafe {
+        (*e).is_mut = is_mut;
+        (*e).inner = inner;
+    }
+    e
+}
+
+fn dx_tuple_index(cx: mut_view<TypeckCtx>, op: view<DxOp>, base: *mut HirExpr, index: usize) -> *mut HirExpr {
+    let e = dx_expr(cx, op, HIR_EXPR_TUPLE_INDEX);
+    unsafe {
+        (*e).base = base;
+        (*e).tuple_index = index as u32;
+    }
+    e
+}
+
+fn dx_index(cx: mut_view<TypeckCtx>, op: view<DxOp>, base: *mut HirExpr, index: *mut HirExpr) -> *mut HirExpr {
+    make_index_expr(cx, op.fv, op.st, op.en, base, index)
+}
+
+fn dx_method(
+    cx: mut_view<TypeckCtx>,
+    op: view<DxOp>,
+    receiver: *mut HirExpr,
+    name_v: u32,
+    args: *mut HirExpr
+) -> *mut HirExpr {
+    let e = dx_expr(cx, op, HIR_EXPR_METHOD_CALL);
+    unsafe {
+        (*e).receiver = receiver;
+        (*e).method_name.v = name_v;
+        (*e).args = args;
+    }
+    e
+}
+
+// A call of the reserved callee `name_v` (a nested member operation or `derive.address_of`).
+fn dx_reserved_call(cx: mut_view<TypeckCtx>, op: view<DxOp>, name_v: u32, args: *mut HirExpr) -> *mut HirExpr {
+    let callee = dx_expr(mut_view(*cx), op, HIR_EXPR_PATH);
+    let e = dx_expr(cx, op, HIR_EXPR_CALL);
+    unsafe {
+        (*callee).path.name.v = name_v;
+        (*callee).path.span.file.v = op.fv;
+        (*callee).path.span.start = op.st;
+        (*callee).path.span.end = op.en;
+        (*e).callee = callee;
+        (*e).args = args;
+    }
+    e
+}
+
+fn dx_stmt(cx: mut_view<TypeckCtx>, op: view<DxOp>, expr: *mut HirExpr, has_semi: bool) -> *mut HirStmt {
+    let s = tc_alloc_stmt(cx, HIR_STMT_EXPR, op.fv, op.st, op.en);
+    unsafe {
+        (*s).expr = expr;
+        (*s).has_semi = has_semi;
+    }
+    s
+}
+
+fn dx_let(cx: mut_view<TypeckCtx>, op: view<DxOp>, sym_v: u32, is_mut: bool, init: *mut HirExpr) -> *mut HirStmt {
+    make_let_stmt(cx, op.fv, op.st, op.en, (SymbolId { v: sym_v }), is_mut, init)
+}
+
+fn dx_push(head: *mut HirStmt, node: *mut HirStmt) -> *mut HirStmt {
+    if (node as usize) == 0 {
+        return head;
+    }
+    if (head as usize) == 0 {
+        return node;
+    }
+    let mut cur = head;
+    while (unsafe { (*cur).next as usize }) != 0 {
+        cur = unsafe { (*cur).next };
+    }
+    unsafe { (*cur).next = node; }
+    head
+}
+
+fn dx_block(cx: mut_view<TypeckCtx>, op: view<DxOp>, stmts: *mut HirStmt) -> *mut HirBlock {
+    let b = tc_alloc_block(cx, op.fv, op.st, op.en);
+    unsafe { (*b).stmts = stmts; }
+    b
+}
+
+fn dx_block_expr(cx: mut_view<TypeckCtx>, op: view<DxOp>, kind: u8, stmts: *mut HirStmt) -> *mut HirExpr {
+    let b = dx_block(mut_view(*cx), op, stmts);
+    let e = dx_expr(cx, op, kind);
+    unsafe { (*e).block = b; }
+    e
+}
+
+fn dx_return(cx: mut_view<TypeckCtx>, op: view<DxOp>, value: *mut HirExpr) -> *mut HirExpr {
+    let e = dx_expr(cx, op, HIR_EXPR_JUMP);
+    unsafe {
+        (*e).jump_kind = JUMP_RETURN;
+        (*e).inner = value;
+    }
+    e
+}
+
+// `if <cond> { return <value>; }`
+fn dx_return_if(cx: mut_view<TypeckCtx>, op: view<DxOp>, cond: *mut HirExpr, value: *mut HirExpr) -> *mut HirStmt {
+    let ret = dx_return(mut_view(*cx), op, value);
+    let body = dx_stmt(mut_view(*cx), op, ret, true);
+    let blk = dx_block(mut_view(*cx), op, body);
+    let e = dx_expr(mut_view(*cx), op, HIR_EXPR_IF);
+    unsafe {
+        (*e).cond = cond;
+        (*e).block = blk;
+    }
+    dx_stmt(cx, op, e, true)
+}
+
+fn dx_return_false_if(cx: mut_view<TypeckCtx>, op: view<DxOp>, cond: *mut HirExpr) -> *mut HirStmt {
+    let f = make_bool_literal(mut_view(*cx), op.fv, op.st, op.en, false);
+    dx_return_if(cx, op, cond, f)
+}
+
+// The end of an expanded block: `true` for `eq` (a difference has returned), nothing for the others.
+fn dx_end(cx: mut_view<TypeckCtx>, op: view<DxOp>) -> *mut HirStmt {
+    if op.kind != DX_EQ {
+        return 0 as *mut HirStmt;
+    }
+    let yes = make_bool_literal(mut_view(*cx), op.fv, op.st, op.en, true);
+    dx_stmt(cx, op, yes, false)
+}
+
+// `while <index> < <bound> { <body> <index> = <index> + 1usize; }`; `index_v` is a mutable `usize` local.
+fn dx_while(
+    cx: mut_view<TypeckCtx>,
+    op: view<DxOp>,
+    index_v: u32,
+    cond: *mut HirExpr,
+    body: *mut HirStmt
+) -> *mut HirStmt {
+    let old = dx_var(mut_view(*cx), op, index_v);
+    let one = dx_usize(mut_view(*cx), op, 1u64);
+    let next = dx_binop(mut_view(*cx), op, BINOP_ADD, old, one);
+    let dst = dx_var(mut_view(*cx), op, index_v);
+    let step = make_assign_stmt(mut_view(*cx), op.fv, op.st, op.en, dst, next);
+    let blk = dx_block(mut_view(*cx), op, dx_push(body, step));
+    let e = dx_expr(mut_view(*cx), op, HIR_EXPR_WHILE);
+    unsafe {
+        (*e).cond = cond;
+        (*e).block = blk;
+    }
+    dx_stmt(cx, op, e, true)
+}
+
+fn dx_index_below(cx: mut_view<TypeckCtx>, op: view<DxOp>, index_v: u32, bound: *mut HirExpr) -> *mut HirExpr {
+    let i = dx_var(mut_view(*cx), op, index_v);
+    dx_binop(cx, op, BINOP_LT, i, bound)
+}
+
+fn dx_type(cx: mut_view<TypeckCtx>, op: view<DxOp>, kind: u8, elem: *mut HirType) -> *mut HirType {
+    let raw = unsafe {
+        arena_alloc_raw(mut_view((*cx.thir).interner.arena), size_of<HirType>(), align_of<HirType>())
+    };
+    tc_zero_bytes(raw, size_of<HirType>());
+    let t = raw as *mut HirType;
+    unsafe {
+        (*t).kind = kind;
+        (*t).elem = elem;
+        (*t).span.file.v = op.fv;
+        (*t).span.start = op.st;
+        (*t).span.end = op.en;
+    }
+    t
+}
+
+fn dx_prim_type(cx: mut_view<TypeckCtx>, op: view<DxOp>, name: Str) -> *mut HirType {
+    let name_v = dx_name(mut_view(*cx), name);
+    let t = dx_type(cx, op, HIR_TYPE_PATH, 0 as *mut HirType);
+    unsafe { (*t).path.name.v = name_v; }
+    t
+}
+
+fn dx_cast(cx: mut_view<TypeckCtx>, op: view<DxOp>, inner: *mut HirExpr, ty: *mut HirType) -> *mut HirExpr {
+    let e = dx_expr(cx, op, HIR_EXPR_CAST);
+    unsafe {
+        (*e).inner = inner;
+        (*e).cast_ty = ty;
+    }
+    e
+}
+
+// `address_of(<place>) as *const <elem>`
+fn dx_address_as(cx: mut_view<TypeckCtx>, op: view<DxOp>, place: *mut HirExpr, elem: *mut HirType) -> *mut HirExpr {
+    let name_v = dx_name(mut_view(*cx), "derive.address_of");
+    let addr = dx_reserved_call(mut_view(*cx), op, name_v, place);
+    let ptr = dx_type(mut_view(*cx), op, HIR_TYPE_PTR, elem);
+    dx_cast(cx, op, addr, ptr)
+}
+
+// `*(address_of(<place>) as *const view<[u8]>)`: the bytes of a `Str` (a `Str` and a `view<[u8]>` are both
+// `{ ptr, len }`, the reinterpretation std itself uses).
+fn dx_str_bytes(cx: mut_view<TypeckCtx>, op: view<DxOp>, place: *mut HirExpr) -> *mut HirExpr {
+    let byte = dx_prim_type(mut_view(*cx), op, "u8");
+    let slice = dx_type(mut_view(*cx), op, HIR_TYPE_SLICE, byte);
+    let bytes = dx_type(mut_view(*cx), op, HIR_TYPE_VIEW, slice);
+    let ptr = dx_address_as(mut_view(*cx), op, place, bytes);
+    dx_deref(cx, op, ptr)
+}
+
+fn dx_len(cx: mut_view<TypeckCtx>, op: view<DxOp>, sym_v: u32) -> *mut HirExpr {
+    let v = dx_var(mut_view(*cx), op, sym_v);
+    make_call_expr(cx, op.fv, op.st, op.en, DX_NAME_LEN, v)
+}
+
+// Copies the resolved binding and the name of `src`, at the span of the operation.
+fn dx_copy_path(dst: mut_view<HirPath>, src: view<HirPath>, op: view<DxOp>) {
+    dst.symbol.v = src.symbol.v;
+    dst.name.v = src.name.v;
+    dst.def_dom = src.def_dom;
+    dst.def_mod.ptr = src.def_mod.ptr;
+    dst.def_mod.len = src.def_mod.len;
+    dst.def_name.ptr = src.def_name.ptr;
+    dst.def_name.len = src.def_name.len;
+    dst.span.file.v = op.fv;
+    dst.span.start = op.st;
+    dst.span.end = op.en;
+}
+
+// A fresh copy of a generated argument (`Ordering.Less`, `state`), which one expansion may need several times.
+fn dx_copy_arg(cx: mut_view<TypeckCtx>, op: view<DxOp>, e: *const HirExpr) -> *mut HirExpr {
+    let k = unsafe { (*e).kind };
+    let n = dx_expr(mut_view(*cx), op, k);
+    unsafe {
+        dx_copy_path(mut_view((*n).path), view((*e).path), op);
+        (*n).name.v = (*e).name.v;
+        if k == HIR_EXPR_FIELD {
+            let base: *mut HirExpr = (*e).base;
+            (*n).base = dx_copy_arg(cx, op, base as *const HirExpr);
+        }
+    }
+    n
+}
+
+// A fresh copy of a member operand: `self.a`, `self.0`, `__a0`, or a part `<place>.0`, `<place>[0usize]` of one.
+fn dx_copy_place(cx: mut_view<TypeckCtx>, op: view<DxOp>, e: *const HirExpr) -> *mut HirExpr {
+    let k = unsafe { (*e).kind };
+    if k != HIR_EXPR_TUPLE_INDEX && k != HIR_EXPR_INDEX && k != HIR_EXPR_FIELD {
+        return dx_copy_arg(cx, op, e);
+    }
+    let base: *mut HirExpr = unsafe { (*e).base };
+    let b = dx_copy_place(mut_view(*cx), op, base as *const HirExpr);
+    if k == HIR_EXPR_TUPLE_INDEX {
+        return dx_tuple_index(cx, op, b, unsafe { (*e).tuple_index as usize });
+    }
+    if k == HIR_EXPR_INDEX {
+        let at: *mut HirExpr = unsafe { (*e).index_arg };
+        let i = dx_usize(mut_view(*cx), op, unsafe { (*at).literal.int_val });
+        return dx_index(cx, op, b, i);
+    }
+    let n = dx_expr(cx, op, k);
+    unsafe {
+        (*n).base = b;
+        (*n).name.v = (*e).name.v;
+    }
+    n
+}
+
+fn dx_copy_args(cx: mut_view<TypeckCtx>, op: view<DxOp>) -> *mut HirExpr {
+    let mut head = 0 as *mut HirExpr;
+    let mut tail = 0 as *mut HirExpr;
+    let mut e = op.extra;
+    while (e as usize) != 0 {
+        let n = dx_copy_arg(mut_view(*cx), op, e as *const HirExpr);
+        if (tail as usize) == 0 {
+            head = n;
+        } else {
+            unsafe { (*tail).next = n; }
+        }
+        tail = n;
+        e = unsafe { (*e).next };
+    }
+    head
+}
+
+// The `index`-th argument after the operands: Less, Equal, Greater.
+fn dx_ordering(cx: mut_view<TypeckCtx>, op: view<DxOp>, index: usize) -> *mut HirExpr {
+    let mut e = op.extra;
+    let mut i: usize = 0;
+    while i < index {
+        e = unsafe { (*e).next };
+        i = i + 1;
+    }
+    dx_copy_arg(cx, op, e as *const HirExpr)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Operands
+// ---------------------------------------------------------------------------------------------------------------
+
+// A bound operand: local `sym_v` holds the member itself (`by_copy`) or a view of it.
+struct DxPlace {
+    sym_v: u32,
+    by_copy: bool,
+}
+
+fn dx_place(cx: mut_view<TypeckCtx>, op: view<DxOp>, p: view<DxPlace>) -> *mut HirExpr {
+    let v = dx_var(mut_view(*cx), op, p.sym_v);
+    if p.by_copy {
+        return v;
+    }
+    dx_deref(cx, op, v)
+}
+
+// `let <p> = <arg>;` or `let <p> = view(<arg>);`
+fn dx_bind(cx: mut_view<TypeckCtx>, op: view<DxOp>, p: view<DxPlace>, arg: *mut HirExpr) -> *mut HirStmt {
+    let init = if p.by_copy { arg } else { dx_view(mut_view(*cx), op, false, arg) };
+    dx_let(cx, op, p.sym_v, false, init)
+}
+
+fn dx_is_scalar(k: u8) -> bool {
+    k == TY_BOOL || k == TY_CHAR || k == TY_I8 || k == TY_I16 || k == TY_I32 || k == TY_I64 || k == TY_I128 ||
+    k == TY_ISIZE || k == TY_U8 || k == TY_U16 || k == TY_U32 || k == TY_U64 || k == TY_U128 || k == TY_USIZE ||
+    k == TY_PTR || k == TY_F16 || k == TY_F32 || k == TY_F64
+}
+
+// The primitive type name of a SIMD lane.
+fn dx_lane_type(cx: mut_view<TypeckCtx>, op: view<DxOp>, k: u8) -> *mut HirType {
+    if k == TY_I8 { return dx_prim_type(cx, op, "i8"); }
+    if k == TY_I16 { return dx_prim_type(cx, op, "i16"); }
+    if k == TY_I32 { return dx_prim_type(cx, op, "i32"); }
+    if k == TY_I64 { return dx_prim_type(cx, op, "i64"); }
+    if k == TY_ISIZE { return dx_prim_type(cx, op, "isize"); }
+    if k == TY_U8 { return dx_prim_type(cx, op, "u8"); }
+    if k == TY_U16 { return dx_prim_type(cx, op, "u16"); }
+    if k == TY_U32 { return dx_prim_type(cx, op, "u32"); }
+    if k == TY_U64 { return dx_prim_type(cx, op, "u64"); }
+    if k == TY_USIZE { return dx_prim_type(cx, op, "usize"); }
+    dx_prim_type(cx, op, "bool")
+}
+
+fn dx_method_name(cx: mut_view<TypeckCtx>, kind: u8) -> u32 {
+    if kind == DX_EQ { return dx_name(cx, "eq"); }
+    if kind == DX_CMP { return dx_name(cx, "cmp"); }
+    if kind == DX_HASH { return dx_name(cx, "hash"); }
+    dx_name(cx, "clone")
+}
+
+fn dx_find_method(cx: mut_view<TypeckCtx>, ty_v: u32, name_v: u32) -> *mut HirItem {
+    if (cx.hir as usize) == 0 || (cx.str_in as usize) == 0 || (cx.db as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    pre_find_method_types(mut_view(*cx), (TypeId { v: ty_v }));
+    let mut res: u8 = TRAIT_DISPROVEN;
+    unsafe {
+        let name = interner_get(view(*cx.str_in), StrId { v: name_v });
+        find_method_in_scope(view(*cx.hir), view(*cx.thir), (TypeId { v: ty_v }), view(name), cx.current_fn,
+            cx.current_impl, view(*cx.str_in), view(*cx.db), mut_view(res))
+    }
+}
+
+// Whether the derived trait is a program's own trait without the method (`trait Hash {}`). The generated method then
+// implements nothing, and a member that satisfies the trait has no such method to call.
+fn dx_trait_lacks_method(cx: view<TypeckCtx>, name_v: u32) -> bool {
+    if (cx.current_impl as usize) == 0 || (cx.hir as usize) == 0 || (cx.str_in as usize) == 0 || (cx.db as usize) == 0 {
+        return false;
+    }
+    let tr = unsafe {
+        find_trait_by_type_path(view(*cx.hir), (*cx.current_impl).trait_path as *const HirType, view(*cx.str_in),
+            view(*cx.db))
+    };
+    if (tr as usize) == 0 {
+        return false;
+    }
+    let mut member: *mut HirItem = unsafe { (*tr).members };
+    while (member as usize) != 0 {
+        if (unsafe { (*member).name.v }) == name_v {
+            return false;
+        }
+        member = unsafe { (*member).next };
+    }
+    true
+}
+
+// Whether the method `m` belongs to an `impl` of std. Impl members carry no module path of their own.
+fn dx_method_is_std(cx: view<TypeckCtx>, m: *const HirItem) -> bool {
+    let file = unsafe { (*m).span.file.v };
+    let start = unsafe { (*m).span.start };
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (unsafe { (*it).module_path.count }) != 0 {
+            let mut member: *mut HirItem = unsafe { (*it).members };
+            while (member as usize) != 0 {
+                if (unsafe { (*member).span.file.v }) == file && (unsafe { (*member).span.start }) == start {
+                    let segs = unsafe { (*it).module_path.segments };
+                    let first_v = unsafe { (*segs).v };
+                    return dx_sv_is(interner_get(unsafe { view(*cx.str_in) }, StrId { v: first_v }), "std");
+                }
+                member = unsafe { (*member).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Expansion
+// ---------------------------------------------------------------------------------------------------------------
+
+// The operation on two parts as a statement: `eq` returns `false` from the method when they differ.
+fn dx_nested_stmt(cx: mut_view<TypeckCtx>, op: view<DxOp>, name_v: u32, a: *mut HirExpr, b: *mut HirExpr) -> *mut HirStmt {
+    let call = dx_nested(mut_view(*cx), op, name_v, a, b);
+    if op.kind != DX_EQ {
+        return dx_stmt(cx, op, call, true);
+    }
+    let differs = make_unary_expr(mut_view(*cx), op.fv, op.st, op.en, UNOP_NOT, call);
+    dx_return_false_if(cx, op, differs)
+}
+
+// The same operation on the parts `a` and `b` (null for `hash` and `clone`) of the current members.
+fn dx_nested(cx: mut_view<TypeckCtx>, op: view<DxOp>, name_v: u32, a: *mut HirExpr, b: *mut HirExpr) -> *mut HirExpr {
+    let extra = dx_copy_args(mut_view(*cx), op);
+    unsafe {
+        if (b as usize) != 0 {
+            (*b).next = extra;
+            (*a).next = b;
+        } else {
+            (*a).next = extra;
+        }
+    }
+    dx_reserved_call(cx, op, name_v, a)
+}
+
+// `match <value> { Ordering.Equal => {}, _ => return <value> }`
+fn dx_return_unless_equal(cx: mut_view<TypeckCtx>, op: view<DxOp>, value: *mut HirExpr) -> *mut HirStmt {
+    let r_v = dx_fresh(mut_view(*cx));
+    let bind = dx_let(mut_view(*cx), op, r_v, false, value);
+    let equal = dx_ordering(mut_view(*cx), op, 1);
+    let pat = tc_alloc_pat(mut_view(*cx), HIR_PAT_PATH, op.fv, op.st, op.en);
+    let wild = tc_alloc_pat(mut_view(*cx), HIR_PAT_WILDCARD, op.fv, op.st, op.en);
+    let arm_eq = tc_alloc_match_arm(mut_view(*cx), op.fv, op.st, op.en);
+    let arm_other = tc_alloc_match_arm(mut_view(*cx), op.fv, op.st, op.en);
+    let empty = dx_block_expr(mut_view(*cx), op, HIR_EXPR_BLOCK, 0 as *mut HirStmt);
+    let r = dx_var(mut_view(*cx), op, r_v);
+    let ret = dx_return(mut_view(*cx), op, r);
+    let subject = dx_var(mut_view(*cx), op, r_v);
+    let m = dx_expr(mut_view(*cx), op, HIR_EXPR_MATCH);
+    unsafe {
+        // The expression `Ordering.Equal` is a field of the enum's path; the pattern is that path with the variant name.
+        let is_field = (*equal).kind == HIR_EXPR_FIELD;
+        let base: *mut HirExpr = if is_field { (*equal).base } else { equal };
+        dx_copy_path(mut_view((*pat).path), view((*base).path), op);
+        if is_field {
+            (*pat).path.name.v = (*equal).name.v;
+        }
+        (*arm_eq).pat = pat;
+        (*arm_eq).body = empty;
+        (*arm_eq).next = arm_other;
+        (*arm_other).pat = wild;
+        (*arm_other).body = ret;
+        (*m).cond = subject;
+        (*m).arms = arm_eq;
+    }
+    dx_push(bind, dx_stmt(cx, op, m, true))
+}
+
+// The scalar `cmp`.
+fn dx_scalar_cmp(cx: mut_view<TypeckCtx>, op: view<DxOp>, a: view<DxPlace>, b: view<DxPlace>) -> *mut HirStmt {
+    let l = dx_place(mut_view(*cx), op, a);
+    let r = dx_place(mut_view(*cx), op, b);
+    let lt = dx_binop(mut_view(*cx), op, BINOP_LT, l, r);
+    let less = dx_ordering(mut_view(*cx), op, 0);
+    let first = dx_return_if(mut_view(*cx), op, lt, less);
+    let l2 = dx_place(mut_view(*cx), op, a);
+    let r2 = dx_place(mut_view(*cx), op, b);
+    let gt = dx_binop(mut_view(*cx), op, BINOP_GT, l2, r2);
+    let greater = dx_ordering(mut_view(*cx), op, 2);
+    dx_push(first, dx_return_if(cx, op, gt, greater))
+}
+
+// Byte-wise `eq` / `cmp` of two `Str` (a proper prefix is less).
+fn dx_str_compare(
+    cx: mut_view<TypeckCtx>,
+    op: view<DxOp>,
+    name_v: u32,
+    a: view<DxPlace>,
+    b: view<DxPlace>
+) -> *mut HirStmt {
+    let p_v = dx_fresh(mut_view(*cx));
+    let q_v = dx_fresh(mut_view(*cx));
+    let k_v = dx_fresh(mut_view(*cx));
+    let ap = dx_place(mut_view(*cx), op, a);
+    let bp = dx_place(mut_view(*cx), op, b);
+    let pb = dx_str_bytes(mut_view(*cx), op, ap);
+    let qb = dx_str_bytes(mut_view(*cx), op, bp);
+    let mut stmts = dx_let(mut_view(*cx), op, p_v, false, pb);
+    stmts = dx_push(stmts, dx_let(mut_view(*cx), op, q_v, false, qb));
+    let pl = dx_len(mut_view(*cx), op, p_v);
+    let ql = dx_len(mut_view(*cx), op, q_v);
+    let zero = dx_usize(mut_view(*cx), op, 0u64);
+    let let_k = dx_let(mut_view(*cx), op, k_v, true, zero);
+    let pl2 = dx_len(mut_view(*cx), op, p_v);
+    let mut cond = dx_index_below(mut_view(*cx), op, k_v, pl2);
+    if op.kind == DX_EQ {
+        let ne = dx_binop(mut_view(*cx), op, BINOP_NE, pl, ql);
+        stmts = dx_push(stmts, dx_return_false_if(mut_view(*cx), op, ne));
+    } else {
+        let ql2 = dx_len(mut_view(*cx), op, q_v);
+        let below = dx_index_below(mut_view(*cx), op, k_v, ql2);
+        cond = dx_binop(mut_view(*cx), op, BINOP_LOGAND, cond, below);
+    }
+    let pv = dx_var(mut_view(*cx), op, p_v);
+    let qv = dx_var(mut_view(*cx), op, q_v);
+    let k1 = dx_var(mut_view(*cx), op, k_v);
+    let k2 = dx_var(mut_view(*cx), op, k_v);
+    let pk = dx_index(mut_view(*cx), op, pv, k1);
+    let qk = dx_index(mut_view(*cx), op, qv, k2);
+    let body = dx_nested_stmt(mut_view(*cx), op, name_v, pk, qk);
+    stmts = dx_push(stmts, let_k);
+    stmts = dx_push(stmts, dx_while(mut_view(*cx), op, k_v, cond, body));
+    if op.kind == DX_CMP {
+        stmts = dx_push(stmts, dx_nested_stmt(mut_view(*cx), op, name_v, pl, ql));
+    }
+    let e = dx_block_expr(mut_view(*cx), op, HIR_EXPR_UNSAFE, stmts);
+    dx_stmt(cx, op, e, true)
+}
+
+// `(*state).<name>(<arg>);`
+fn dx_state_write(cx: mut_view<TypeckCtx>, op: view<DxOp>, name: Str, arg: *mut HirExpr) -> *mut HirStmt {
+    let name_v = dx_name(mut_view(*cx), name);
+    let state = dx_copy_arg(mut_view(*cx), op, op.extra as *const HirExpr);
+    let call = dx_method(mut_view(*cx), op, state, name_v, arg);
+    dx_stmt(cx, op, call, true)
+}
+
+// Hash input of the built-in types that have no std impl: the length and bytes of a `Str`, the two halves of a
+// 128-bit integer (low first), the lanes of a SIMD vector or mask.
+fn dx_builtin_hash(
+    cx: mut_view<TypeckCtx>,
+    op: view<DxOp>,
+    name_v: u32,
+    a: view<DxPlace>,
+    k: u8,
+    lane_k: u8,
+    lanes: u64
+) -> *mut HirStmt {
+    let place = dx_place(mut_view(*cx), op, a);
+    if k == TY_I128 || k == TY_U128 {
+        let u64_a = dx_prim_type(mut_view(*cx), op, "u64");
+        let u64_b = dx_prim_type(mut_view(*cx), op, "u64");
+        let low = dx_cast(mut_view(*cx), op, place, u64_a);
+        let again = dx_place(mut_view(*cx), op, a);
+        let bits = make_int_literal(mut_view(*cx), op.fv, op.st, op.en, 64u64, SUFFIX_U32);
+        let shifted = dx_binop(mut_view(*cx), op, BINOP_SHR, again, bits);
+        let high = dx_cast(mut_view(*cx), op, shifted, u64_b);
+        let first = dx_state_write(mut_view(*cx), op, "write_u64", low);
+        return dx_push(first, dx_state_write(cx, op, "write_u64", high));
+    }
+    let p_v = dx_fresh(mut_view(*cx));
+    if k == TY_STR {
+        let bytes = dx_str_bytes(mut_view(*cx), op, place);
+        let mut stmts = dx_let(mut_view(*cx), op, p_v, false, bytes);
+        let n = dx_len(mut_view(*cx), op, p_v);
+        stmts = dx_push(stmts, dx_state_write(mut_view(*cx), op, "write_usize", n));
+        let p = dx_var(mut_view(*cx), op, p_v);
+        stmts = dx_push(stmts, dx_state_write(mut_view(*cx), op, "write", p));
+        let e = dx_block_expr(mut_view(*cx), op, HIR_EXPR_UNSAFE, stmts);
+        return dx_stmt(cx, op, e, true);
+    }
+    // Lane i of a vector in memory is element i of `[N]T` (SPEC-42 AXS-SIMD-004).
+    let i_v = dx_fresh(mut_view(*cx));
+    let lane = dx_lane_type(mut_view(*cx), op, lane_k);
+    let base = dx_address_as(mut_view(*cx), op, place, lane);
+    let mut stmts = dx_let(mut_view(*cx), op, p_v, false, base);
+    let zero = dx_usize(mut_view(*cx), op, 0u64);
+    stmts = dx_push(stmts, dx_let(mut_view(*cx), op, i_v, true, zero));
+    let p = dx_var(mut_view(*cx), op, p_v);
+    let i = dx_var(mut_view(*cx), op, i_v);
+    let at = dx_binop(mut_view(*cx), op, BINOP_ADD, p, i);
+    let value = dx_deref(mut_view(*cx), op, at);
+    let body = dx_nested_stmt(mut_view(*cx), op, name_v, value, 0 as *mut HirExpr);
+    let bound = dx_usize(mut_view(*cx), op, lanes);
+    let cond = dx_index_below(mut_view(*cx), op, i_v, bound);
+    stmts = dx_push(stmts, dx_while(mut_view(*cx), op, i_v, cond, body));
+    let e = dx_block_expr(mut_view(*cx), op, HIR_EXPR_UNSAFE, stmts);
+    dx_stmt(cx, op, e, true)
+}
+
+// The trait method on the member: `if !a.eq(view(b)) { return false; }`, `a.cmp(view(b))`, `a.hash(state)`.
+fn dx_method_op(cx: mut_view<TypeckCtx>, op: view<DxOp>, a: view<DxPlace>, b: view<DxPlace>) -> *mut HirStmt {
+    let name_v = dx_method_name(mut_view(*cx), op.kind);
+    let recv = dx_place(mut_view(*cx), op, a);
+    if op.kind == DX_HASH {
+        let state = dx_copy_arg(mut_view(*cx), op, op.extra as *const HirExpr);
+        let target = dx_deref(mut_view(*cx), op, state);
+        let arg = dx_view(mut_view(*cx), op, true, target);
+        let call = dx_method(mut_view(*cx), op, recv, name_v, arg);
+        return dx_stmt(cx, op, call, true);
+    }
+    let other = dx_place(mut_view(*cx), op, b);
+    let arg = dx_view(mut_view(*cx), op, false, other);
+    let call = dx_method(mut_view(*cx), op, recv, name_v, arg);
+    if op.kind == DX_CMP {
+        return dx_return_unless_equal(cx, op, call);
+    }
+    let differs = make_unary_expr(mut_view(*cx), op.fv, op.st, op.en, UNOP_NOT, call);
+    dx_return_false_if(cx, op, differs)
+}
+
+// The nested operation on element `i` of a tuple, or on element `[index_v]` of an array.
+fn dx_part_op(
+    cx: mut_view<TypeckCtx>,
+    op: view<DxOp>,
+    name_v: u32,
+    a: view<DxPlace>,
+    b: view<DxPlace>,
+    is_tuple: bool,
+    i: usize,
+    index_v: u32
+) -> *mut HirStmt {
+    let ap = dx_place(mut_view(*cx), op, a);
+    let mut part_b = 0 as *mut HirExpr;
+    let part_a = if is_tuple {
+        dx_tuple_index(mut_view(*cx), op, ap, i)
+    } else {
+        let iv = dx_var(mut_view(*cx), op, index_v);
+        dx_index(mut_view(*cx), op, ap, iv)
+    };
+    if op.kind != DX_HASH {
+        let bp = dx_place(mut_view(*cx), op, b);
+        if is_tuple {
+            part_b = dx_tuple_index(mut_view(*cx), op, bp, i);
+        } else {
+            let iv = dx_var(mut_view(*cx), op, index_v);
+            part_b = dx_index(mut_view(*cx), op, bp, iv);
+        }
+    }
+    dx_nested_stmt(cx, op, name_v, part_a, part_b)
+}
+
+// `arg.clone()`, or for a `Str` without an impl a copy of the pointer and the length.
+fn dx_clone_value(
+    cx: mut_view<TypeckCtx>,
+    op: view<DxOp>,
+    arg: *mut HirExpr,
+    ty_v: u32,
+    k: u8,
+    method_v: u32
+) -> *mut HirStmt {
+    let a = DxPlace { sym_v: dx_fresh(mut_view(*cx)), by_copy: false };
+    let stmts = dx_bind(mut_view(*cx), op, view(a), arg);
+    let place = dx_place(mut_view(*cx), op, view(a));
+    if k == TY_STR && (dx_find_method(mut_view(*cx), ty_v, method_v) as usize) == 0 {
+        // A `Str` moves as a value (SPEC-10 AXS-OWN-003), but it is a pointer and a length without `Drop`: read it
+        // through its address, which leaves the original in place.
+        let str_ty = dx_prim_type(mut_view(*cx), op, "Str");
+        let ptr = dx_address_as(mut_view(*cx), op, place, str_ty);
+        let value = dx_deref(mut_view(*cx), op, ptr);
+        let tail = dx_stmt(mut_view(*cx), op, value, false);
+        let e = dx_block_expr(mut_view(*cx), op, HIR_EXPR_UNSAFE, tail);
+        return dx_push(stmts, dx_stmt(cx, op, e, false));
+    }
+    let call = dx_method(mut_view(*cx), op, place, method_v, 0 as *mut HirExpr);
+    dx_push(stmts, dx_stmt(cx, op, call, false))
+}
+
+// Replaces `derive.clone(arg)` for a member type `ty_v` of kind `k`.
+fn dx_expand_clone(
+    cx: mut_view<TypeckCtx>,
+    op: view<DxOp>,
+    name_v: u32,
+    arg: *mut HirExpr,
+    ty_v: u32,
+    k: u8,
+    packed: bool,
+    structural: bool,
+    parts: usize
+) -> *mut HirStmt {
+    let method_v = dx_method_name(mut_view(*cx), DX_CLONE);
+    let copyable = dx_is_copy(view(*cx), ty_v);
+    let is_part_type = k == TY_TUPLE || k == TY_ARRAY;
+    let by_value = if is_part_type {
+        structural && copyable
+    } else {
+        let has_impls = k == TY_STRUCT || k == TY_ENUM || k == TY_PARAM;
+        copyable && (packed || !has_impls || (dx_find_method(mut_view(*cx), ty_v, method_v) as usize) == 0)
+    };
+    if by_value {
+        return dx_stmt(cx, op, arg, false);
+    }
+    if !is_part_type || !structural {
+        return dx_clone_value(cx, op, arg, ty_v, k, method_v);
+    }
+    // The parts are places of the operand itself, not of a view of it: the provenance of a copied `view<T>` part
+    // stays the receiver (SPEC-11 AXS-CAP-010).
+    let mut head = 0 as *mut HirExpr;
+    let mut tail = 0 as *mut HirExpr;
+    let mut i: usize = 0;
+    while i < parts {
+        let base = dx_copy_place(mut_view(*cx), op, arg as *const HirExpr);
+        let part = if k == TY_TUPLE {
+            dx_tuple_index(mut_view(*cx), op, base, i)
+        } else {
+            let at = dx_usize(mut_view(*cx), op, i as u64);
+            dx_index(mut_view(*cx), op, base, at)
+        };
+        let c = dx_reserved_call(mut_view(*cx), op, name_v, part);
+        if (tail as usize) == 0 {
+            head = c;
+        } else {
+            unsafe { (*tail).next = c; }
+        }
+        tail = c;
+        i = i + 1;
+    }
+    let value = dx_expr(mut_view(*cx), op, if k == TY_TUPLE { HIR_EXPR_TUPLE } else { HIR_EXPR_ARRAY });
+    unsafe { (*value).elems = head; }
+    dx_stmt(cx, op, value, false)
+}
+
+fn dx_is_copy(cx: view<TypeckCtx>, ty_v: u32) -> bool {
+    if (cx.str_in as usize) == 0 {
+        return false;
+    }
+    unsafe { type_is_copy((TypeId { v: ty_v }), view(*cx.thir), view(*cx.str_in)) }
+}
+
+// Whether the derive check (AXS-RFL-021, run before the bodies are checked) already reported a member of the
+// definition for this `@derive` argument. Its generated body then has members without the operation: the expansion
+// stays empty, so that the rejected member is reported once, at the derive check, and not again here.
+fn dx_is_rejected(cx: view<TypeckCtx>, op: view<DxOp>) -> bool {
+    if (cx.sink as usize) == 0 {
+        return false;
+    }
+    let sink: *const DiagSink = cx.sink as *const DiagSink;
+    let n = diag_sink_count(unsafe { view(*sink) });
+    let mut i: usize = 0;
+    while i < n {
+        let d = diag_sink_get(unsafe { view(*sink) }, i);
+        if d.code.v == AX_DERIVE_FIELD_BOUND && d.primary.file.v == op.fv && d.primary.start <= op.st &&
+           op.st <= d.primary.end {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Replaces the reserved call `expr` by a block or a comparison; false when `expr` is not a member operation. The
+// caller checks the result afterwards. The operands are checked here first, for their types.
+pub fn tc_expand_derive_op(cx: mut_view<TypeckCtx>, expr: *mut HirExpr) -> bool {
+    let callee: *mut HirExpr = unsafe { (*expr).callee };
+    let kind = dx_kind_of(view(*cx), callee as *const HirExpr);
+    if kind == DX_NONE {
+        return false;
+    }
+    let name_v = unsafe { (*callee).path.name.v };
+    let arg_a: *mut HirExpr = unsafe { (*expr).args };
+    let arg_b: *mut HirExpr = if kind == DX_EQ || kind == DX_CMP { unsafe { (*arg_a).next } } else { 0 as *mut HirExpr };
+    let extra: *mut HirExpr = if (arg_b as usize) != 0 { unsafe { (*arg_b).next } } else { unsafe { (*arg_a).next } };
+    let op_val = DxOp {
+        kind: kind,
+        fv: unsafe { (*expr).span.file.v },
+        st: unsafe { (*expr).span.start },
+        en: unsafe { (*expr).span.end },
+        extra: extra,
+    };
+    let op = view(op_val);
+    unsafe {
+        (*arg_a).next = 0 as *mut HirExpr;
+        if (arg_b as usize) != 0 {
+            (*arg_b).next = 0 as *mut HirExpr;
+        }
+        (*expr).callee = 0 as *mut HirExpr;
+        (*expr).args = 0 as *mut HirExpr;
+        (*expr).kind = HIR_EXPR_BLOCK;
+    }
+
+    let raw = check_expr(mut_view(*cx), arg_a, (TypeId { v: 0u32 }));
+    let ty = resolve_ty(mut_view(*cx), (TypeId { v: raw.v }));
+    let ty_v = ty.v;
+    if is_error(mut_view(*cx), (TypeId { v: ty_v })) || dx_is_rejected(view(*cx), op) {
+        // Already reported; `derive.clone` keeps the operand so that the block has the member's type.
+        let rest = if kind == DX_CLONE { dx_stmt(mut_view(*cx), op, arg_a, false) } else { dx_end(mut_view(*cx), op) };
+        let b = dx_block(mut_view(*cx), op, rest);
+        unsafe { (*expr).block = b; }
+        return true;
+    }
+    let k = kind_of(mut_view(*cx), (TypeId { v: ty_v }));
+    let packed = tc_expr_is_unaligned_packed_field(mut_view(*cx), arg_a as *const HirExpr);
+    let method_v = dx_method_name(mut_view(*cx), kind);
+
+    let mut parts: usize = 0;
+    let mut elem_v: u32 = 0u32;
+    if k == TY_TUPLE || k == TY_ARRAY || k == TY_VECTOR || k == TY_MASK {
+        let t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: ty_v })) };
+        parts = unsafe { if k == TY_TUPLE { (*t).field_count } else { (*t).array_len as usize } };
+        elem_v = unsafe { (*t).elem.v };
+    }
+    // Tuples and arrays are compared element by element, unless the program itself implements the trait for them.
+    let mut structural = k == TY_TUPLE || k == TY_ARRAY;
+    if structural {
+        let m = dx_find_method(mut_view(*cx), ty_v, method_v);
+        if (m as usize) != 0 && !dx_method_is_std(view(*cx), m as *const HirItem) {
+            structural = false;
+        }
+    }
+
+    if kind == DX_CLONE {
+        let body = dx_expand_clone(mut_view(*cx), op, name_v, arg_a, ty_v, k, packed, structural, parts);
+        let b = dx_block(mut_view(*cx), op, body);
+        unsafe { (*expr).block = b; }
+        return true;
+    }
+
+    // `()` has one value and `never` none: nothing to compare or to hash.
+    if k == TY_UNIT || k == TY_NEVER || (structural && parts == 0) {
+        let done = dx_end(mut_view(*cx), op);
+        let b = dx_block(mut_view(*cx), op, done);
+        unsafe { (*expr).block = b; }
+        return true;
+    }
+
+    let scalar = dx_is_scalar(k);
+    let is_simd = k == TY_VECTOR || k == TY_MASK;
+    if kind == DX_EQ && (scalar || is_simd) {
+        unsafe {
+            (*expr).kind = HIR_EXPR_BINARY;
+            (*expr).op = BINOP_EQ;
+            (*expr).left = arg_a;
+            (*expr).right = arg_b;
+        }
+        return true;
+    }
+    let by_copy = scalar || (packed && dx_is_copy(view(*cx), ty_v));
+    let a = DxPlace { sym_v: dx_fresh(mut_view(*cx)), by_copy: by_copy };
+    let b = DxPlace { sym_v: dx_fresh(mut_view(*cx)), by_copy: by_copy };
+    let mut stmts = dx_bind(mut_view(*cx), op, view(a), arg_a);
+    if kind != DX_HASH {
+        stmts = dx_push(stmts, dx_bind(mut_view(*cx), op, view(b), arg_b));
+    }
+
+    let mut rest = 0 as *mut HirStmt;
+    if structural && k == TY_TUPLE {
+        let mut i: usize = 0;
+        while i < parts {
+            rest = dx_push(rest, dx_part_op(mut_view(*cx), op, name_v, view(a), view(b), true, i, 0u32));
+            i = i + 1;
+        }
+    } else if structural {
+        let i_v = dx_fresh(mut_view(*cx));
+        let zero = dx_usize(mut_view(*cx), op, 0u64);
+        rest = dx_let(mut_view(*cx), op, i_v, true, zero);
+        let body = dx_part_op(mut_view(*cx), op, name_v, view(a), view(b), false, 0, i_v);
+        let bound = dx_usize(mut_view(*cx), op, parts as u64);
+        let cond = dx_index_below(mut_view(*cx), op, i_v, bound);
+        rest = dx_push(rest, dx_while(mut_view(*cx), op, i_v, cond, body));
+    } else if scalar && kind == DX_CMP {
+        rest = dx_scalar_cmp(mut_view(*cx), op, view(a), view(b));
+    } else if (k == TY_STR || is_simd || k == TY_I128 || k == TY_U128) &&
+              (dx_find_method(mut_view(*cx), ty_v, method_v) as usize) == 0 {
+        if kind == DX_HASH {
+            let lane_k = if elem_v == 0u32 { TY_BOOL } else { kind_of(mut_view(*cx), (TypeId { v: elem_v })) };
+            rest = dx_builtin_hash(mut_view(*cx), op, name_v, view(a), k, lane_k, parts as u64);
+        } else {
+            rest = dx_str_compare(mut_view(*cx), op, name_v, view(a), view(b));
+        }
+    } else if k == TY_PARAM || (dx_find_method(mut_view(*cx), ty_v, method_v) as usize) != 0 ||
+              !dx_trait_lacks_method(view(*cx), method_v) {
+        rest = dx_method_op(mut_view(*cx), op, view(a), view(b));
+    }
+    stmts = dx_push(stmts, rest);
+    stmts = dx_push(stmts, dx_end(mut_view(*cx), op));
+    let blk = dx_block(mut_view(*cx), op, stmts);
+    unsafe { (*expr).block = blk; }
+    true
+}

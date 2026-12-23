@@ -3239,7 +3239,9 @@ fn mb_collect_noncopy_pat_syms(
     }
 }
 
-fn mb_expr_is_pure_sym_place(e: *const HirExpr) -> bool {
+// Whether `e` is a place rooted in a local whose evaluation moves none of `syms`: a field, tuple field, dereference or
+// element of such a place. An index expression is evaluated for its value, so it must not move a symbol itself.
+fn mb_expr_is_pure_sym_place(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *const u32, sym_cnt: usize) -> bool {
     if (e as usize) == 0 {
         return false;
     }
@@ -3248,12 +3250,28 @@ fn mb_expr_is_pure_sym_place(e: *const HirExpr) -> bool {
         return true;
     }
     if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
-        return mb_expr_is_pure_sym_place(unsafe { (*e).base as *const HirExpr });
+        return mb_expr_is_pure_sym_place(b, unsafe { (*e).base as *const HirExpr }, syms, sym_cnt);
+    }
+    if ek == HIR_EXPR_INDEX {
+        if mb_expr_may_move_syms(mut_view(*b), unsafe { (*e).index_arg as *const HirExpr }, syms, sym_cnt) {
+            return false;
+        }
+        return mb_expr_is_pure_sym_place(b, unsafe { (*e).base as *const HirExpr }, syms, sym_cnt);
     }
     if ek == HIR_EXPR_UNARY && (unsafe { (*e).op }) == UNOP_DEREF {
-        return mb_expr_is_pure_sym_place(unsafe { (*e).inner as *const HirExpr });
+        return mb_expr_is_pure_sym_place(b, unsafe { (*e).inner as *const HirExpr }, syms, sym_cnt);
     }
     false
+}
+
+// Whether `callee` is a built-in that only reads the place it is given (`len(x)`, `address_of(x)`).
+fn mb_callee_reads_place(b: mut_view<MirBuilder>, callee: *mut HirExpr) -> bool {
+    if (callee as usize) == 0 {
+        return false;
+    }
+    let ty = mb_expr_ty(mut_view(*b), callee);
+    let k = mb_type_kind(view(*b), ty);
+    k == TY_BUILTIN_LEN || k == TY_BUILTIN_ADDRESS_OF || k == TY_BUILTIN_ADDRESS_OF_MUT
 }
 
 fn mb_block_may_move_syms(b: mut_view<MirBuilder>, blk: *const HirBlock, syms: *const u32, sym_cnt: usize) -> bool {
@@ -3306,14 +3324,14 @@ fn mb_expr_may_move_syms(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *cons
     }
     if ek == HIR_EXPR_VIEW {
         let inner = unsafe { (*e).inner as *const HirExpr };
-        if !(unsafe { (*e).is_mut }) && mb_expr_is_pure_sym_place(inner) {
+        if mb_expr_is_pure_sym_place(mut_view(*b), inner, syms, sym_cnt) {
             return false;
         }
         return mb_expr_may_move_syms(mut_view(*b), inner, syms, sym_cnt);
     }
     if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
         let ety = mb_expr_ty(mut_view(*b), e as *mut HirExpr);
-        if ety.v != 0u32 && mb_type_is_copy(view(*b), ety) && mb_expr_is_pure_sym_place(e) {
+        if ety.v != 0u32 && mb_type_is_copy(view(*b), ety) && mb_expr_is_pure_sym_place(mut_view(*b), e, syms, sym_cnt) {
             return false;
         }
         return mb_expr_may_move_syms(mut_view(*b), unsafe { (*e).base as *const HirExpr }, syms, sym_cnt);
@@ -3327,7 +3345,7 @@ fn mb_expr_may_move_syms(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *cons
             arg = unsafe { (*arg).next };
         }
         let recv = unsafe { (*e).receiver as *const HirExpr };
-        if mb_expr_is_pure_sym_place(recv) {
+        if mb_expr_is_pure_sym_place(mut_view(*b), recv, syms, sym_cnt) {
             let mpp = unsafe { thir_get_expr_method(view(*b.thir), e) };
             if (mpp as usize) != 0 {
                 let m_it = unsafe { *mpp };
@@ -3344,6 +3362,16 @@ fn mb_expr_may_move_syms(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *cons
         return mb_expr_may_move_syms(mut_view(*b), recv, syms, sym_cnt);
     }
     if ek == HIR_EXPR_BINARY {
+        let bop = unsafe { (*e).op };
+        if bop >= BINOP_EQ && bop <= BINOP_GE {
+            // A comparison takes views of its operands (`PartialEq.eq`, `Ord.cmp`).
+            let l = unsafe { (*e).left as *const HirExpr };
+            let r = unsafe { (*e).right as *const HirExpr };
+            return (!mb_expr_is_pure_sym_place(mut_view(*b), l, syms, sym_cnt) &&
+                    mb_expr_may_move_syms(mut_view(*b), l, syms, sym_cnt)) ||
+                   (!mb_expr_is_pure_sym_place(mut_view(*b), r, syms, sym_cnt) &&
+                    mb_expr_may_move_syms(mut_view(*b), r, syms, sym_cnt));
+        }
         return mb_expr_may_move_syms(mut_view(*b), unsafe { (*e).left as *const HirExpr }, syms, sym_cnt) ||
                mb_expr_may_move_syms(mut_view(*b), unsafe { (*e).right as *const HirExpr }, syms, sym_cnt);
     }
@@ -3354,7 +3382,7 @@ fn mb_expr_may_move_syms(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *cons
     if ek == HIR_EXPR_UNARY || ek == HIR_EXPR_CAST || ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_JUMP {
         if ek == HIR_EXPR_UNARY && (unsafe { (*e).op }) == UNOP_DEREF {
             let ety = mb_expr_ty(mut_view(*b), e as *mut HirExpr);
-            if ety.v != 0u32 && mb_type_is_copy(view(*b), ety) && mb_expr_is_pure_sym_place(e) {
+            if ety.v != 0u32 && mb_type_is_copy(view(*b), ety) && mb_expr_is_pure_sym_place(mut_view(*b), e, syms, sym_cnt) {
                 return false;
             }
         }
@@ -3365,8 +3393,10 @@ fn mb_expr_may_move_syms(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *cons
             return true;
         }
         let mut arg: *mut HirExpr = unsafe { (*e).args };
+        let reads_place = mb_callee_reads_place(mut_view(*b), unsafe { (*e).callee });
         while (arg as usize) != 0 {
-            if mb_expr_may_move_syms(mut_view(*b), arg as *const HirExpr, syms, sym_cnt) {
+            if !(reads_place && mb_expr_is_pure_sym_place(mut_view(*b), arg as *const HirExpr, syms, sym_cnt)) &&
+               mb_expr_may_move_syms(mut_view(*b), arg as *const HirExpr, syms, sym_cnt) {
                 return true;
             }
             arg = unsafe { (*arg).next };
@@ -3398,7 +3428,7 @@ fn mb_expr_may_move_syms(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *cons
             return true;
         }
         let ety = mb_expr_ty(mut_view(*b), e as *mut HirExpr);
-        if ety.v != 0u32 && mb_type_is_copy(view(*b), ety) && mb_expr_is_pure_sym_place(unsafe { (*e).base as *const HirExpr }) {
+        if ety.v != 0u32 && mb_type_is_copy(view(*b), ety) && mb_expr_is_pure_sym_place(mut_view(*b), e, syms, sym_cnt) {
             return false;
         }
         return mb_expr_may_move_syms(mut_view(*b), unsafe { (*e).base as *const HirExpr }, syms, sym_cnt);
@@ -3930,6 +3960,11 @@ fn mb_find_struct_field_index(
 ) -> u32 {
     if (def as usize) == 0 {
         return 0u32;
+    }
+    // T558b: the fields of a tuple struct have no names. The index is out of range, so that the two struct
+    // literal lowerings take the operand's position in `S(a, b)` instead of field 0.
+    if unsafe { (*def).is_tuple } {
+        return 0xFFFFFFFFu32;
     }
     let mut target_sv = StrView {
         ptr: 0 as *const u8, len: 0
@@ -7533,6 +7568,12 @@ fn mb_local_root_may_mutate(b: view<MirBuilder>, local_v: u32) -> bool {
     unsafe { (*decl).mut_flag }
 }
 
+// T558b: `E.A` is a value, not a field of a place: `E.A == E.B` compares views of two temporaries.
+fn mb_is_unit_variant_value(b: view<MirBuilder>, expr: *const HirExpr) -> bool {
+    let vp = unsafe { thir_get_expr_variant(view(*b.thir), expr) };
+    (vp as usize) != 0 && (unsafe { *vp }) < 256u32
+}
+
 fn mb_build_lvalue_inner(
     b: mut_view<MirBuilder>,
     expr: *mut HirExpr,
@@ -7666,7 +7707,7 @@ fn mb_build_lvalue_inner(
             (*expr).inner
         }, mut_view(inner_sl));
         return mb_append_proj_deref(mut_view(*b), view(base_pl));
-    } else if ek == HIR_EXPR_FIELD {
+    } else if ek == HIR_EXPR_FIELD && !mb_is_unit_variant_value(view(*b), expr as *const HirExpr) {
         let mut inner_sl: bool = false;
         let mut base_pl = mir_build_lvalue(mut_view(*b), unsafe {
             (*expr).base

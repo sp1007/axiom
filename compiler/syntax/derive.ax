@@ -1,0 +1,1063 @@
+module compiler.syntax.derive
+
+// T558b (SPEC-61 AXS-RFL-020..024, ADR-0066 D3): structural generator of `@derive(...)` impl items.
+//
+// `derive_build_impl` builds the `impl<T: Trait> Trait for Name<T>` declaration nodes directly from the parsed
+// struct / enum, before name resolution. The control flow (variant first, then the payload left to right) is ordinary
+// AST. The operation on one member depends on the member's resolved type (arrays, tuples, aliases, ...), so it is
+// emitted as a call of a reserved callee (`derive.eq(self.a, other.a)`), which is not a lexable name: the resolver
+// leaves it unbound and `compiler.types.check.derive_ops` replaces the call by ordinary typed HIR.
+//
+// To add a derivable trait: add a DERIVE_* kind, its name in `derive_kind_of` and its builder in `derive_build_impl`.
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.id.FileId
+use compiler.kernel.id.StrId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.kernel.interner.interner_intern_bytes
+use compiler.source.span.Span
+use compiler.lex.token.SUFFIX_U32
+use compiler.lex.token.TOK_INT
+use compiler.lex.token.TOK_KW_FALSE
+use compiler.lex.token.TOK_KW_TRUE
+use compiler.syntax.ast.AstBlock
+use compiler.syntax.ast.AstExpr
+use compiler.syntax.ast.AstFieldDecl
+use compiler.syntax.ast.AstFieldInit
+use compiler.syntax.ast.AstGenericArg
+use compiler.syntax.ast.AstGenericArgs
+use compiler.syntax.ast.AstGenericParam
+use compiler.syntax.ast.AstGenericParams
+use compiler.syntax.ast.AstItem
+use compiler.syntax.ast.AstMatchArm
+use compiler.syntax.ast.AstParam
+use compiler.syntax.ast.AstPat
+use compiler.syntax.ast.AstPostfixSeg
+use compiler.syntax.ast.AstStmt
+use compiler.syntax.ast.AstType
+use compiler.syntax.ast.AstTypePathSegment
+use compiler.syntax.ast.AstVariantDecl
+use compiler.syntax.ast.AstWhereClause
+use compiler.syntax.ast.AstWherePred
+use compiler.syntax.ast.BINOP_GT
+use compiler.syntax.ast.BINOP_LOGAND
+use compiler.syntax.ast.BINOP_LT
+use compiler.syntax.ast.BINOP_NE
+use compiler.syntax.ast.EXPR_BINARY
+use compiler.syntax.ast.EXPR_BLOCK
+use compiler.syntax.ast.EXPR_IF
+use compiler.syntax.ast.EXPR_JUMP
+use compiler.syntax.ast.EXPR_LITERAL
+use compiler.syntax.ast.EXPR_LOOP
+use compiler.syntax.ast.EXPR_MATCH
+use compiler.syntax.ast.EXPR_PATH
+use compiler.syntax.ast.EXPR_POSTFIX
+use compiler.syntax.ast.EXPR_STRUCT
+use compiler.syntax.ast.EXPR_UNARY
+use compiler.syntax.ast.ITEM_ENUM
+use compiler.syntax.ast.ITEM_FN
+use compiler.syntax.ast.ITEM_IMPL
+use compiler.syntax.ast.ITEM_UNION
+use compiler.syntax.ast.JUMP_RETURN
+use compiler.syntax.ast.PAT_BINDING
+use compiler.syntax.ast.PAT_PATH
+use compiler.syntax.ast.PAT_STRUCT
+use compiler.syntax.ast.PAT_TUPLE
+use compiler.syntax.ast.PAT_WILDCARD
+use compiler.syntax.ast.POSTFIX_CALL
+use compiler.syntax.ast.POSTFIX_FIELD
+use compiler.syntax.ast.POSTFIX_TUPLE_INDEX
+use compiler.syntax.ast.STMT_EXPR
+use compiler.syntax.ast.STMT_LET
+use compiler.syntax.ast.TYPE_FN
+use compiler.syntax.ast.TYPE_PATH
+use compiler.syntax.ast.TYPE_PTR
+use compiler.syntax.ast.TYPE_VIEW
+use compiler.syntax.ast.UNOP_DEREF
+use compiler.syntax.ast.UNOP_NOT
+use compiler.syntax.ast.alloc_block
+use compiler.syntax.ast.alloc_expr
+use compiler.syntax.ast.alloc_field_init
+use compiler.syntax.ast.alloc_generic_arg
+use compiler.syntax.ast.alloc_generic_args
+use compiler.syntax.ast.alloc_generic_param
+use compiler.syntax.ast.alloc_generic_params
+use compiler.syntax.ast.alloc_item
+use compiler.syntax.ast.alloc_match_arm
+use compiler.syntax.ast.alloc_param
+use compiler.syntax.ast.alloc_pat
+use compiler.syntax.ast.alloc_pat_field
+use compiler.syntax.ast.alloc_path_seg
+use compiler.syntax.ast.alloc_postfix_seg
+use compiler.syntax.ast.alloc_stmt
+use compiler.syntax.ast.alloc_type
+use compiler.syntax.ast.alloc_where_clause
+use compiler.syntax.ast.alloc_where_pred
+use compiler.syntax.ast.ast_set_span
+use compiler.syntax.ast.link_expr
+use compiler.syntax.ast.link_field_init
+use compiler.syntax.ast.link_generic_arg
+use compiler.syntax.ast.link_generic_param
+use compiler.syntax.ast.link_match_arm
+use compiler.syntax.ast.link_param
+use compiler.syntax.ast.link_pat
+use compiler.syntax.ast.link_pat_field
+use compiler.syntax.ast.link_path_seg
+use compiler.syntax.ast.link_stmt
+use compiler.syntax.ast.link_type
+use compiler.syntax.ast.link_where_pred
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+pub const DERIVE_NONE: u8 = 0u8;
+pub const DERIVE_COPY: u8 = 1u8;
+pub const DERIVE_EQ: u8 = 2u8;
+pub const DERIVE_CLONE: u8 = 3u8;
+pub const DERIVE_PARTIAL_EQ: u8 = 4u8;
+pub const DERIVE_ORD: u8 = 5u8;
+pub const DERIVE_HASH: u8 = 6u8;
+
+// Generation context: the definition, and the zero-length span at the `@derive` argument that every generated node
+// carries (diagnostics point at the derive site; `cst_is_synthetic_item` recognises the item by it).
+struct DeriveGen {
+    arena: *mut Arena,
+    interner: *mut StrInterner,
+    item: *const AstItem,
+    file: u32,
+    pos: u32,
+}
+
+fn dg_text_eq(name: view<StrView>, text: Str) -> bool {
+    let raw: StrView = unsafe { *(address_of(text) as *const StrView) };
+    if name.len != raw.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < name.len {
+        if (unsafe { *(name.ptr + i) }) != (unsafe { *(raw.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The handler table: derivable trait name -> generator kind (DERIVE_NONE: not derivable).
+pub fn derive_kind_of(interner: view<StrInterner>, trait_name_v: u32) -> u8 {
+    if trait_name_v == 0u32 {
+        return DERIVE_NONE;
+    }
+    let name = interner_get(interner, StrId { v: trait_name_v });
+    if dg_text_eq(view(name), "Copy") { return DERIVE_COPY; }
+    if dg_text_eq(view(name), "Eq") { return DERIVE_EQ; }
+    if dg_text_eq(view(name), "Clone") { return DERIVE_CLONE; }
+    if dg_text_eq(view(name), "PartialEq") { return DERIVE_PARTIAL_EQ; }
+    if dg_text_eq(view(name), "Ord") { return DERIVE_ORD; }
+    if dg_text_eq(view(name), "Hash") { return DERIVE_HASH; }
+    DERIVE_NONE
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Node builders
+// ---------------------------------------------------------------------------------------------------------------
+
+fn dg_span(g: view<DeriveGen>) -> Span {
+    Span { file: FileId { v: g.file }, start: g.pos, end: g.pos }
+}
+
+fn dg_name(g: view<DeriveGen>, text: Str) -> u32 {
+    let raw: StrView = unsafe { *(address_of(text) as *const StrView) };
+    let id = interner_intern_bytes(unsafe { mut_view(*g.interner) }, raw.ptr, raw.len);
+    id.v
+}
+
+// The interned binding name `__<letter><index>`, e.g. `__a0`: the generated locals of payload `index`.
+fn dg_indexed_name(g: view<DeriveGen>, letter: u8, index: usize) -> u32 {
+    let mut buf: [32]u8 = [95u8; 32];
+    buf[2] = letter;
+    let mut n: usize = 3;
+    let mut div: usize = 1;
+    while index / div >= 10 {
+        div = div * 10;
+    }
+    while div > 0 {
+        buf[n] = 48u8 + (((index / div) % 10) as u8);
+        n = n + 1;
+        div = div / 10;
+    }
+    let sv = StrView { ptr: unsafe { address_of(buf[0]) }, len: n };
+    let text: Str = unsafe { *(address_of(sv) as *const Str) };
+    dg_name(g, text)
+}
+
+fn dg_seg(g: view<DeriveGen>, name_v: u32) -> *mut AstTypePathSegment {
+    alloc_path_seg(g.arena, dg_span(g), StrId { v: name_v })
+}
+
+fn dg_path_type(g: view<DeriveGen>, name_v: u32) -> *mut AstType {
+    let t = alloc_type(g.arena, TYPE_PATH, dg_span(g));
+    unsafe { (*t).segments = dg_seg(g, name_v); }
+    t
+}
+
+fn dg_view_type(g: view<DeriveGen>, is_mut: bool, elem: *mut AstType) -> *mut AstType {
+    let t = alloc_type(g.arena, TYPE_VIEW, dg_span(g));
+    unsafe {
+        (*t).is_mut = is_mut;
+        (*t).elem = elem;
+    }
+    t
+}
+
+fn dg_path(g: view<DeriveGen>, name_v: u32) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_PATH, dg_span(g));
+    unsafe { (*e).segments = dg_seg(g, name_v); }
+    e
+}
+
+fn dg_postfix(g: view<DeriveGen>, head: *mut AstExpr, seg: *mut AstPostfixSeg) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_POSTFIX, dg_span(g));
+    unsafe {
+        (*e).head = head;
+        (*e).postfix_segs = seg;
+    }
+    e
+}
+
+fn dg_field(g: view<DeriveGen>, base: *mut AstExpr, name_v: u32) -> *mut AstExpr {
+    let s = alloc_postfix_seg(g.arena, POSTFIX_FIELD, dg_span(g));
+    unsafe { (*s).name.v = name_v; }
+    dg_postfix(g, base, s)
+}
+
+fn dg_tuple_field(g: view<DeriveGen>, base: *mut AstExpr, index: usize) -> *mut AstExpr {
+    let s = alloc_postfix_seg(g.arena, POSTFIX_TUPLE_INDEX, dg_span(g));
+    unsafe { (*s).tuple_index = index as u32; }
+    dg_postfix(g, base, s)
+}
+
+fn dg_call(g: view<DeriveGen>, callee: *mut AstExpr, args: *mut AstExpr) -> *mut AstExpr {
+    let s = alloc_postfix_seg(g.arena, POSTFIX_CALL, dg_span(g));
+    unsafe { (*s).args = args; }
+    dg_postfix(g, callee, s)
+}
+
+fn dg_unary(g: view<DeriveGen>, op: u8, inner: *mut AstExpr) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_UNARY, dg_span(g));
+    unsafe {
+        (*e).op = op;
+        (*e).inner = inner;
+    }
+    e
+}
+
+fn dg_deref(g: view<DeriveGen>, name_v: u32) -> *mut AstExpr {
+    dg_unary(g, UNOP_DEREF, dg_path(g, name_v))
+}
+
+fn dg_binary(g: view<DeriveGen>, op: u8, left: *mut AstExpr, right: *mut AstExpr) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_BINARY, dg_span(g));
+    unsafe {
+        (*e).op = op;
+        (*e).left = left;
+        (*e).right = right;
+    }
+    e
+}
+
+fn dg_bool(g: view<DeriveGen>, value: bool) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_LITERAL, dg_span(g));
+    unsafe {
+        (*e).literal.kind = if value { TOK_KW_TRUE } else { TOK_KW_FALSE };
+        ast_set_span(mut_view((*e).literal.span), dg_span(g));
+    }
+    e
+}
+
+fn dg_u32(g: view<DeriveGen>, value: usize) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_LITERAL, dg_span(g));
+    unsafe {
+        (*e).literal.kind = TOK_INT;
+        (*e).literal.suffix = SUFFIX_U32;
+        (*e).literal.int_val = value as u64;
+        ast_set_span(mut_view((*e).literal.span), dg_span(g));
+    }
+    e
+}
+
+fn dg_block(g: view<DeriveGen>, stmts: *mut AstStmt) -> *mut AstBlock {
+    let b = alloc_block(g.arena, dg_span(g));
+    unsafe { (*b).stmts = stmts; }
+    b
+}
+
+fn dg_block_expr(g: view<DeriveGen>, stmts: *mut AstStmt) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_BLOCK, dg_span(g));
+    unsafe { (*e).block = dg_block(g, stmts); }
+    e
+}
+
+fn dg_stmt(g: view<DeriveGen>, expr: *mut AstExpr, has_semi: bool) -> *mut AstStmt {
+    let s = alloc_stmt(g.arena, STMT_EXPR, dg_span(g));
+    unsafe {
+        (*s).expr = expr;
+        (*s).has_semi = has_semi;
+    }
+    s
+}
+
+fn dg_return(g: view<DeriveGen>, value: *mut AstExpr) -> *mut AstStmt {
+    let e = alloc_expr(g.arena, EXPR_JUMP, dg_span(g));
+    unsafe {
+        (*e).jump_kind = JUMP_RETURN;
+        (*e).inner = value;
+    }
+    dg_stmt(g, e, true)
+}
+
+// `if <cond> { return <value>; };`
+fn dg_return_if(g: view<DeriveGen>, cond: *mut AstExpr, value: *mut AstExpr) -> *mut AstStmt {
+    let e = alloc_expr(g.arena, EXPR_IF, dg_span(g));
+    unsafe {
+        (*e).cond = cond;
+        (*e).block = dg_block(g, dg_return(g, value));
+    }
+    dg_stmt(g, e, true)
+}
+
+fn dg_loop(g: view<DeriveGen>) -> *mut AstStmt {
+    let e = alloc_expr(g.arena, EXPR_LOOP, dg_span(g));
+    unsafe { (*e).block = dg_block(g, 0 as *mut AstStmt); }
+    dg_stmt(g, e, false)
+}
+
+fn dg_let(g: view<DeriveGen>, name_v: u32, init: *mut AstExpr) -> *mut AstStmt {
+    let s = alloc_stmt(g.arena, STMT_LET, dg_span(g));
+    unsafe {
+        (*s).pat = dg_binding(g, name_v);
+        (*s).expr = init;
+        (*s).has_semi = true;
+    }
+    s
+}
+
+fn dg_binding(g: view<DeriveGen>, name_v: u32) -> *mut AstPat {
+    let p = alloc_pat(g.arena, PAT_BINDING, dg_span(g));
+    unsafe { (*p).name.v = name_v; }
+    p
+}
+
+fn dg_wildcard(g: view<DeriveGen>) -> *mut AstPat {
+    alloc_pat(g.arena, PAT_WILDCARD, dg_span(g))
+}
+
+fn dg_arm(g: view<DeriveGen>, pat: *mut AstPat, guard: *mut AstExpr, body: *mut AstExpr) -> *mut AstMatchArm {
+    let a = alloc_match_arm(g.arena, dg_span(g));
+    unsafe {
+        (*a).pat = pat;
+        (*a).guard = guard;
+        (*a).body = body;
+    }
+    a
+}
+
+fn dg_match(g: view<DeriveGen>, subject_v: u32, arms: *mut AstMatchArm) -> *mut AstExpr {
+    let e = alloc_expr(g.arena, EXPR_MATCH, dg_span(g));
+    unsafe {
+        (*e).cond = dg_deref(g, subject_v);
+        (*e).arms = arms;
+    }
+    e
+}
+
+fn dg_ordering(g: view<DeriveGen>, variant: Str) -> *mut AstExpr {
+    dg_field(g, dg_path(g, dg_name(g, "Ordering")), dg_name(g, variant))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Copies of the definition's types: resolver bindings are keyed by node, and `T` of the impl is not `T` of the
+// definition, so the header owns its own nodes. Array lengths cannot name a type parameter and are shared.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn dg_clone_segs(g: view<DeriveGen>, first: *const AstTypePathSegment) -> *mut AstTypePathSegment {
+    let mut head = 0 as *mut AstTypePathSegment;
+    let mut cur = first;
+    while cur as usize != 0 {
+        let s = dg_seg(g, unsafe { (*cur).name.v });
+        let ga: *mut AstGenericArgs = unsafe { (*cur).generic_args };
+        if ga as usize != 0 {
+            let args = alloc_generic_args(g.arena, dg_span(g));
+            let mut a: *mut AstGenericArg = unsafe { (*ga).args };
+            while a as usize != 0 {
+                let na = alloc_generic_arg(g.arena, dg_span(g));
+                unsafe {
+                    (*na).name.v = (*a).name.v;
+                    (*na).ty = dg_clone_types(g, (*a).ty as *const AstType);
+                    (*args).args = link_generic_arg((*args).args, na);
+                    a = (*a).next;
+                }
+            }
+            unsafe { (*s).generic_args = args; }
+        }
+        head = link_path_seg(head, s);
+        cur = unsafe { (*cur).next as *const AstTypePathSegment };
+    }
+    head
+}
+
+fn dg_clone_types(g: view<DeriveGen>, first: *const AstType) -> *mut AstType {
+    let mut head = 0 as *mut AstType;
+    let mut cur = first;
+    while cur as usize != 0 {
+        unsafe {
+            let t = alloc_type(g.arena, (*cur).kind, dg_span(g));
+            (*t).segments = dg_clone_segs(g, (*cur).segments as *const AstTypePathSegment);
+            (*t).elem_types = dg_clone_types(g, (*cur).elem_types as *const AstType);
+            (*t).count_expr = (*cur).count_expr;
+            (*t).elem = dg_clone_types(g, (*cur).elem as *const AstType);
+            (*t).is_mut = (*cur).is_mut;
+            (*t).is_unsafe = (*cur).is_unsafe;
+            (*t).addr_space = (*cur).addr_space;
+            (*t).abi.v = (*cur).abi.v;
+            (*t).param_types = dg_clone_types(g, (*cur).param_types as *const AstType);
+            (*t).ret_type = dg_clone_types(g, (*cur).ret_type as *const AstType);
+            (*t).bounds = dg_clone_types(g, (*cur).bounds as *const AstType);
+            head = link_type(head, t);
+            cur = (*cur).next as *const AstType;
+        }
+    }
+    head
+}
+
+// Whether a member of one of the types `first`.. needs the type parameter `name_v` itself to implement the trait.
+// Raw pointers, functions and views only refer to it: their own operations never use the pointee.
+fn dg_types_need_param(first: *const AstType, name_v: u32) -> bool {
+    let mut t = first;
+    while t as usize != 0 {
+        unsafe {
+            let k = (*t).kind;
+            if k != TYPE_PTR && k != TYPE_FN && k != TYPE_VIEW {
+                let mut s: *mut AstTypePathSegment = (*t).segments;
+                while s as usize != 0 {
+                    if (*s).name.v == name_v {
+                        return true;
+                    }
+                    let ga: *mut AstGenericArgs = (*s).generic_args;
+                    if ga as usize != 0 {
+                        let mut a: *mut AstGenericArg = (*ga).args;
+                        while a as usize != 0 {
+                            if dg_types_need_param((*a).ty as *const AstType, name_v) {
+                                return true;
+                            }
+                            a = (*a).next;
+                        }
+                    }
+                    s = (*s).next;
+                }
+                if dg_types_need_param((*t).elem_types as *const AstType, name_v) ||
+                   dg_types_need_param((*t).elem as *const AstType, name_v) {
+                    return true;
+                }
+            }
+            t = (*t).next as *const AstType;
+        }
+    }
+    false
+}
+
+fn dg_fields_need_param(first: *const AstFieldDecl, name_v: u32) -> bool {
+    let mut f = first;
+    while f as usize != 0 {
+        if dg_types_need_param(unsafe { (*f).ty as *const AstType }, name_v) {
+            return true;
+        }
+        f = unsafe { (*f).next as *const AstFieldDecl };
+    }
+    false
+}
+
+fn dg_item_needs_param(item: *const AstItem, name_v: u32) -> bool {
+    unsafe {
+        if dg_fields_need_param((*item).struct_fields as *const AstFieldDecl, name_v) ||
+           dg_types_need_param((*item).tuple_types as *const AstType, name_v) {
+            return true;
+        }
+        let mut v: *mut AstVariantDecl = (*item).variants;
+        while v as usize != 0 {
+            if dg_fields_need_param((*v).struct_fields as *const AstFieldDecl, name_v) ||
+               dg_types_need_param((*v).tuple_types as *const AstType, name_v) {
+                return true;
+            }
+            v = (*v).next;
+        }
+    }
+    false
+}
+
+fn dg_has_bound(first: *const AstType, trait_v: u32) -> bool {
+    let mut b = first;
+    while b as usize != 0 {
+        unsafe {
+            let s: *mut AstTypePathSegment = (*b).segments;
+            if s as usize != 0 && (*s).name.v == trait_v && (*s).next as usize == 0 {
+                return true;
+            }
+            b = (*b).next as *const AstType;
+        }
+    }
+    false
+}
+
+// `<T: Bounds + Trait, const N: usize>` of the generated impl, or null for a non-generic definition.
+fn dg_generic_params(g: view<DeriveGen>, trait_v: u32) -> *mut AstGenericParams {
+    let gps: *mut AstGenericParams = unsafe { (*g.item).generic_params };
+    if gps as usize == 0 {
+        return gps;
+    }
+    let out = alloc_generic_params(g.arena, dg_span(g));
+    let mut p: *mut AstGenericParam = unsafe { (*gps).params };
+    while p as usize != 0 {
+        let np = alloc_generic_param(g.arena, dg_span(g));
+        unsafe {
+            (*np).name.v = (*p).name.v;
+            (*np).is_const = (*p).is_const;
+            (*np).const_ty = dg_clone_types(g, (*p).const_ty as *const AstType);
+            (*np).bounds = dg_clone_types(g, (*p).bounds as *const AstType);
+            if !(*p).is_const && !dg_has_bound((*p).bounds as *const AstType, trait_v) &&
+               dg_item_needs_param(g.item, (*p).name.v) {
+                (*np).bounds = link_type((*np).bounds, dg_path_type(g, trait_v));
+            }
+            (*out).params = link_generic_param((*out).params, np);
+            p = (*p).next;
+        }
+    }
+    out
+}
+
+fn dg_where_clause(g: view<DeriveGen>) -> *mut AstWhereClause {
+    let w: *mut AstWhereClause = unsafe { (*g.item).where_clause };
+    if w as usize == 0 {
+        return w;
+    }
+    let out = alloc_where_clause(g.arena, dg_span(g));
+    let mut p: *mut AstWherePred = unsafe { (*w).preds };
+    while p as usize != 0 {
+        let np = alloc_where_pred(g.arena, dg_span(g));
+        unsafe {
+            (*np).ty = dg_clone_types(g, (*p).ty as *const AstType);
+            (*np).bounds = dg_clone_types(g, (*p).bounds as *const AstType);
+            (*out).preds = link_where_pred((*out).preds, np);
+            p = (*p).next;
+        }
+    }
+    out
+}
+
+// `Name` or `Name<T, N>`.
+fn dg_self_type(g: view<DeriveGen>) -> *mut AstType {
+    let t = dg_path_type(g, unsafe { (*g.item).name.v });
+    let gps: *mut AstGenericParams = unsafe { (*g.item).generic_params };
+    if gps as usize != 0 && unsafe { (*gps).params as usize } != 0 {
+        let args = alloc_generic_args(g.arena, dg_span(g));
+        let mut p: *mut AstGenericParam = unsafe { (*gps).params };
+        while p as usize != 0 {
+            let a = alloc_generic_arg(g.arena, dg_span(g));
+            unsafe {
+                (*a).ty = dg_path_type(g, (*p).name.v);
+                (*args).args = link_generic_arg((*args).args, a);
+                p = (*p).next;
+            }
+        }
+        unsafe {
+            let s: *mut AstTypePathSegment = (*t).segments;
+            (*s).generic_args = args;
+        }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Methods
+// ---------------------------------------------------------------------------------------------------------------
+
+fn dg_param(g: view<DeriveGen>, name_v: u32, ty: *mut AstType) -> *mut AstParam {
+    let p = alloc_param(g.arena, dg_span(g));
+    unsafe {
+        (*p).name.v = name_v;
+        (*p).ty = ty;
+    }
+    p
+}
+
+// `fn <name>(self: view<Self>)`; the caller adds the other parameters, the return type and the body.
+fn dg_method(g: view<DeriveGen>, name: Str) -> *mut AstItem {
+    let f = alloc_item(g.arena, ITEM_FN, dg_span(g));
+    unsafe {
+        ast_set_span(mut_view((*f).vis.span), dg_span(g));
+        (*f).name.v = dg_name(g, name);
+        (*f).params = dg_param(g, dg_name(g, "self"), dg_view_type(g, false, dg_self_type(g)));
+    }
+    f
+}
+
+fn dg_add_other(g: view<DeriveGen>, f: *mut AstItem) {
+    let p = dg_param(g, dg_name(g, "other"), dg_view_type(g, false, dg_self_type(g)));
+    unsafe { (*f).params = link_param((*f).params, p); }
+}
+
+// Number of payload members of a variant.
+fn dg_payload_count(v: *const AstVariantDecl) -> usize {
+    let mut n: usize = 0;
+    unsafe {
+        let mut f: *mut AstFieldDecl = (*v).struct_fields;
+        while f as usize != 0 {
+            n = n + 1;
+            f = (*f).next;
+        }
+        let mut t: *mut AstType = (*v).tuple_types;
+        while t as usize != 0 {
+            n = n + 1;
+            t = (*t).next;
+        }
+    }
+    n
+}
+
+fn dg_any_payload(g: view<DeriveGen>) -> bool {
+    let mut v: *mut AstVariantDecl = unsafe { (*g.item).variants };
+    while v as usize != 0 {
+        if dg_payload_count(v as *const AstVariantDecl) > 0 {
+            return true;
+        }
+        v = unsafe { (*v).next };
+    }
+    false
+}
+
+// The pattern of variant `v`, binding payload `i` to `__<letter><i>`; letter 0 ignores the payload.
+fn dg_variant_pat(g: view<DeriveGen>, v: *const AstVariantDecl, letter: u8) -> *mut AstPat {
+    let bind = letter != 0u8;
+    let is_struct = unsafe { (*v).is_struct };
+    let p = alloc_pat(g.arena, if is_struct { PAT_STRUCT } else { PAT_PATH }, dg_span(g));
+    unsafe {
+        (*p).segments = link_path_seg(dg_seg(g, (*g.item).name.v), dg_seg(g, (*v).name.v));
+        if is_struct {
+            (*p).has_rest = !bind;
+            let mut f: *mut AstFieldDecl = (*v).struct_fields;
+            let mut i: usize = 0;
+            while bind && f as usize != 0 {
+                let pf = alloc_pat_field(g.arena, dg_span(g));
+                (*pf).name.v = (*f).name.v;
+                (*pf).pat = dg_binding(g, dg_indexed_name(g, letter, i));
+                (*p).fields = link_pat_field((*p).fields, pf);
+                i = i + 1;
+                f = (*f).next;
+            }
+        } else if (*v).tuple_types as usize != 0 {
+            let payload = alloc_pat(g.arena, PAT_TUPLE, dg_span(g));
+            let n = dg_payload_count(v);
+            let mut i: usize = 0;
+            while i < n {
+                let e = if bind { dg_binding(g, dg_indexed_name(g, letter, i)) } else { dg_wildcard(g) };
+                (*payload).elems = link_pat((*payload).elems, e);
+                i = i + 1;
+            }
+            (*p).payload = payload;
+        }
+    }
+    p
+}
+
+// `let <local> = match *<subject> { E.A => 0u32, E.B(_) => 1u32, ... };` : the declaration index of the variant.
+fn dg_let_index(g: view<DeriveGen>, local_v: u32, subject_v: u32) -> *mut AstStmt {
+    let mut arms = 0 as *mut AstMatchArm;
+    let mut index: usize = 0;
+    let mut v: *mut AstVariantDecl = unsafe { (*g.item).variants };
+    while v as usize != 0 {
+        let pat = dg_variant_pat(g, v as *const AstVariantDecl, 0u8);
+        arms = link_match_arm(arms, dg_arm(g, pat, 0 as *mut AstExpr, dg_u32(g, index)));
+        index = index + 1;
+        v = unsafe { (*v).next };
+    }
+    dg_let(g, local_v, dg_match(g, subject_v, arms))
+}
+
+// `derive.eq(a, b)`: whether two members are equal.
+fn dg_same(g: view<DeriveGen>, a: *mut AstExpr, b: *mut AstExpr) -> *mut AstExpr {
+    dg_call(g, dg_path(g, dg_name(g, "derive.eq")), link_expr(a, b))
+}
+
+// The operation of trait `kind` on one member: `if !derive.eq(a, b) { return false; };`,
+// `derive.cmp(a, b, Less, Equal, Greater);` (returns the first ordering that is not `Equal`) or
+// `derive.hash(a, state);`.
+fn dg_member_op(g: view<DeriveGen>, kind: u8, a: *mut AstExpr, b: *mut AstExpr) -> *mut AstStmt {
+    if kind == DERIVE_PARTIAL_EQ {
+        return dg_return_if(g, dg_unary(g, UNOP_NOT, dg_same(g, a, b)), dg_bool(g, false));
+    }
+    let mut args = a;
+    let mut op: u32 = 0u32;
+    if kind == DERIVE_HASH {
+        op = dg_name(g, "derive.hash");
+        args = link_expr(args, dg_path(g, dg_name(g, "state")));
+    } else {
+        op = dg_name(g, "derive.cmp");
+        args = link_expr(args, b);
+        args = link_expr(args, dg_ordering(g, "Less"));
+        args = link_expr(args, dg_ordering(g, "Equal"));
+        args = link_expr(args, dg_ordering(g, "Greater"));
+    }
+    dg_stmt(g, dg_call(g, dg_path(g, op), args), true)
+}
+
+// The member operations of a struct, in declaration order: `op(self.a, other.a); op(self.b, other.b); ...`.
+fn dg_struct_ops(g: view<DeriveGen>, kind: u8) -> *mut AstStmt {
+    let self_v = dg_name(g, "self");
+    let other_v = dg_name(g, "other");
+    let mut stmts = 0 as *mut AstStmt;
+    let mut f: *mut AstFieldDecl = unsafe { (*g.item).struct_fields };
+    while f as usize != 0 {
+        let fname = unsafe { (*f).name.v };
+        let a = dg_field(g, dg_path(g, self_v), fname);
+        let b = dg_field(g, dg_path(g, other_v), fname);
+        stmts = link_stmt(stmts, dg_member_op(g, kind, a, b));
+        f = unsafe { (*f).next };
+    }
+    let mut t: *mut AstType = unsafe { (*g.item).tuple_types };
+    let mut index: usize = 0;
+    while t as usize != 0 {
+        let a = dg_tuple_field(g, dg_path(g, self_v), index);
+        let b = dg_tuple_field(g, dg_path(g, other_v), index);
+        stmts = link_stmt(stmts, dg_member_op(g, kind, a, b));
+        index = index + 1;
+        t = unsafe { (*t).next };
+    }
+    stmts
+}
+
+// The payload operations of an enum whose variants are already known to be equal. The bindings of a match guard are
+// views of the matched place (ADR-0047 section 2), so a payload that is not Copy is neither moved nor dropped:
+//     match *self {
+//         E.B(__a0) if { match *other { E.B(__b0) if { <ops> false } => {}, _ => {} }; false } => {},
+//         _ => {},
+//     };
+fn dg_enum_ops(g: view<DeriveGen>, kind: u8) -> *mut AstStmt {
+    let mut arms = 0 as *mut AstMatchArm;
+    let no_expr = 0 as *mut AstExpr;
+    let no_stmt = 0 as *mut AstStmt;
+    let mut v: *mut AstVariantDecl = unsafe { (*g.item).variants };
+    while v as usize != 0 {
+        let n = dg_payload_count(v as *const AstVariantDecl);
+        if n > 0 {
+            let mut ops = no_stmt;
+            let mut i: usize = 0;
+            while i < n {
+                let a = dg_path(g, dg_indexed_name(g, 97u8, i));
+                let b = if kind == DERIVE_HASH { no_expr } else { dg_path(g, dg_indexed_name(g, 98u8, i)) };
+                ops = link_stmt(ops, dg_member_op(g, kind, a, b));
+                i = i + 1;
+            }
+            ops = link_stmt(ops, dg_stmt(g, dg_bool(g, false), false));
+            let mut guard = dg_block_expr(g, ops);
+            if kind != DERIVE_HASH {
+                let inner_pat = dg_variant_pat(g, v as *const AstVariantDecl, 98u8);
+                let mut inner = dg_arm(g, inner_pat, guard, dg_block_expr(g, no_stmt));
+                inner = link_match_arm(inner, dg_arm(g, dg_wildcard(g), no_expr, dg_block_expr(g, no_stmt)));
+                let compare = dg_stmt(g, dg_match(g, dg_name(g, "other"), inner), true);
+                guard = dg_block_expr(g, link_stmt(compare, dg_stmt(g, dg_bool(g, false), false)));
+            }
+            let pat = dg_variant_pat(g, v as *const AstVariantDecl, 97u8);
+            arms = link_match_arm(arms, dg_arm(g, pat, guard, dg_block_expr(g, no_stmt)));
+        }
+        v = unsafe { (*v).next };
+    }
+    if arms as usize == 0 {
+        return no_stmt;
+    }
+    arms = link_match_arm(arms, dg_arm(g, dg_wildcard(g), no_expr, dg_block_expr(g, no_stmt)));
+    dg_stmt(g, dg_match(g, dg_name(g, "self"), arms), true)
+}
+
+// Compares the declaration indices of the two variants (nothing to compare with fewer than two variants).
+fn dg_enum_index_ops(g: view<DeriveGen>, kind: u8) -> *mut AstStmt {
+    let first: *mut AstVariantDecl = unsafe { (*g.item).variants };
+    if first as usize == 0 || (kind != DERIVE_HASH && unsafe { (*first).next as usize } == 0) {
+        return 0 as *mut AstStmt;
+    }
+    let i_v = dg_name(g, "__i");
+    let j_v = dg_name(g, "__j");
+    let mut stmts = dg_let_index(g, i_v, dg_name(g, "self"));
+    if kind == DERIVE_HASH {
+        return link_stmt(stmts, dg_member_op(g, kind, dg_path(g, i_v), 0 as *mut AstExpr));
+    }
+    stmts = link_stmt(stmts, dg_let_index(g, j_v, dg_name(g, "other")));
+    if kind == DERIVE_ORD {
+        let lt = dg_binary(g, BINOP_LT, dg_path(g, i_v), dg_path(g, j_v));
+        stmts = link_stmt(stmts, dg_return_if(g, lt, dg_ordering(g, "Less")));
+        let gt = dg_binary(g, BINOP_GT, dg_path(g, i_v), dg_path(g, j_v));
+        return link_stmt(stmts, dg_return_if(g, gt, dg_ordering(g, "Greater")));
+    }
+    let ne = dg_binary(g, BINOP_NE, dg_path(g, i_v), dg_path(g, j_v));
+    link_stmt(stmts, dg_return_if(g, ne, dg_bool(g, false)))
+}
+
+fn dg_ops(g: view<DeriveGen>, kind: u8) -> *mut AstStmt {
+    if unsafe { (*g.item).kind } != ITEM_ENUM {
+        return dg_struct_ops(g, kind);
+    }
+    let head = dg_enum_index_ops(g, kind);
+    let tail = dg_enum_ops(g, kind);
+    if tail as usize == 0 {
+        return head;
+    }
+    link_stmt(head, tail)
+}
+
+// `derive.eq(self.a, other.a) && derive.eq(self.b, other.b) && ...`, or `true` without members.
+fn dg_struct_eq(g: view<DeriveGen>) -> *mut AstExpr {
+    let self_v = dg_name(g, "self");
+    let other_v = dg_name(g, "other");
+    let mut all = 0 as *mut AstExpr;
+    let mut f: *mut AstFieldDecl = unsafe { (*g.item).struct_fields };
+    while f as usize != 0 {
+        let fname = unsafe { (*f).name.v };
+        let same = dg_same(g, dg_field(g, dg_path(g, self_v), fname), dg_field(g, dg_path(g, other_v), fname));
+        all = if all as usize == 0 { same } else { dg_binary(g, BINOP_LOGAND, all, same) };
+        f = unsafe { (*f).next };
+    }
+    let mut t: *mut AstType = unsafe { (*g.item).tuple_types };
+    let mut index: usize = 0;
+    while t as usize != 0 {
+        let a = dg_tuple_field(g, dg_path(g, self_v), index);
+        let same = dg_same(g, a, dg_tuple_field(g, dg_path(g, other_v), index));
+        all = if all as usize == 0 { same } else { dg_binary(g, BINOP_LOGAND, all, same) };
+        index = index + 1;
+        t = unsafe { (*t).next };
+    }
+    if all as usize == 0 { dg_bool(g, true) } else { all }
+}
+
+fn dg_eq_method(g: view<DeriveGen>) -> *mut AstItem {
+    let f = dg_method(g, "eq");
+    dg_add_other(g, f);
+    let stmts = if unsafe { (*g.item).kind } == ITEM_ENUM {
+        link_stmt(dg_ops(g, DERIVE_PARTIAL_EQ), dg_stmt(g, dg_bool(g, true), false))
+    } else {
+        dg_stmt(g, dg_struct_eq(g), false)
+    };
+    unsafe {
+        (*f).ret_type = dg_path_type(g, dg_name(g, "bool"));
+        (*f).body = dg_block(g, stmts);
+    }
+    f
+}
+
+fn dg_cmp_method(g: view<DeriveGen>) -> *mut AstItem {
+    let f = dg_method(g, "cmp");
+    dg_add_other(g, f);
+    let stmts = link_stmt(dg_ops(g, DERIVE_ORD), dg_stmt(g, dg_ordering(g, "Equal"), false));
+    unsafe {
+        (*f).ret_type = dg_path_type(g, dg_name(g, "Ordering"));
+        (*f).body = dg_block(g, stmts);
+    }
+    f
+}
+
+// Whether the definition declares a generic parameter `name_v`.
+fn dg_declares_param(g: view<DeriveGen>, name_v: u32) -> bool {
+    let gps: *mut AstGenericParams = unsafe { (*g.item).generic_params };
+    let mut p = if gps as usize == 0 { 0 as *mut AstGenericParam } else { unsafe { (*gps).params } };
+    while p as usize != 0 {
+        if unsafe { (*p).name.v } == name_v {
+            return true;
+        }
+        p = unsafe { (*p).next };
+    }
+    false
+}
+
+// `fn hash<H: Hasher>(self: view<Self>, state: mut_view<H>)`: the variant index, then the members.
+fn dg_hash_method(g: view<DeriveGen>) -> *mut AstItem {
+    let mut h_v = dg_name(g, "H");
+    if dg_declares_param(g, h_v) {
+        h_v = dg_name(g, "__H");
+    }
+    let f = dg_method(g, "hash");
+    let gps = alloc_generic_params(g.arena, dg_span(g));
+    let gp = alloc_generic_param(g.arena, dg_span(g));
+    let state = dg_param(g, dg_name(g, "state"), dg_view_type(g, true, dg_path_type(g, h_v)));
+    unsafe {
+        (*gp).name.v = h_v;
+        (*gp).bounds = dg_path_type(g, dg_name(g, "Hasher"));
+        (*gps).params = gp;
+        (*f).generic_params = gps;
+        (*f).params = link_param((*f).params, state);
+        (*f).body = dg_block(g, dg_ops(g, DERIVE_HASH));
+    }
+    f
+}
+
+// `derive.clone(<place>)`
+fn dg_clone_op(g: view<DeriveGen>, place: *mut AstExpr) -> *mut AstExpr {
+    dg_call(g, dg_path(g, dg_name(g, "derive.clone")), place)
+}
+
+fn dg_field_init(g: view<DeriveGen>, name_v: u32, value: *mut AstExpr) -> *mut AstFieldInit {
+    let fi = alloc_field_init(g.arena, dg_span(g));
+    unsafe {
+        (*fi).name.v = name_v;
+        (*fi).expr = value;
+    }
+    fi
+}
+
+// `Name { a: derive.clone(self.a), ... }` or `Name(derive.clone(self.0), ...)`.
+fn dg_struct_clone(g: view<DeriveGen>) -> *mut AstExpr {
+    let self_v = dg_name(g, "self");
+    let name_v = unsafe { (*g.item).name.v };
+    if unsafe { (*g.item).is_tuple } {
+        let mut args = 0 as *mut AstExpr;
+        let mut t: *mut AstType = unsafe { (*g.item).tuple_types };
+        let mut index: usize = 0;
+        while t as usize != 0 {
+            args = link_expr(args, dg_clone_op(g, dg_tuple_field(g, dg_path(g, self_v), index)));
+            index = index + 1;
+            t = unsafe { (*t).next };
+        }
+        return dg_call(g, dg_path(g, name_v), args);
+    }
+    let e = alloc_expr(g.arena, EXPR_STRUCT, dg_span(g));
+    unsafe {
+        (*e).segments = dg_seg(g, name_v);
+        let mut f: *mut AstFieldDecl = (*g.item).struct_fields;
+        while f as usize != 0 {
+            let value = dg_clone_op(g, dg_field(g, dg_path(g, self_v), (*f).name.v));
+            (*e).fields = link_field_init((*e).fields, dg_field_init(g, (*f).name.v, value));
+            f = (*f).next;
+        }
+    }
+    e
+}
+
+// The value of variant `v` rebuilt from clones of its bindings `__a0`, `__a1`, ...
+fn dg_variant_clone(g: view<DeriveGen>, v: *const AstVariantDecl) -> *mut AstExpr {
+    let enum_v = unsafe { (*g.item).name.v };
+    let variant_v = unsafe { (*v).name.v };
+    if unsafe { (*v).is_struct } {
+        let e = alloc_expr(g.arena, EXPR_STRUCT, dg_span(g));
+        unsafe {
+            (*e).segments = link_path_seg(dg_seg(g, enum_v), dg_seg(g, variant_v));
+            let mut f: *mut AstFieldDecl = (*v).struct_fields;
+            let mut i: usize = 0;
+            while f as usize != 0 {
+                let value = dg_clone_op(g, dg_path(g, dg_indexed_name(g, 97u8, i)));
+                (*e).fields = link_field_init((*e).fields, dg_field_init(g, (*f).name.v, value));
+                i = i + 1;
+                f = (*f).next;
+            }
+        }
+        return e;
+    }
+    let ctor = dg_field(g, dg_path(g, enum_v), variant_v);
+    let n = dg_payload_count(v);
+    if n == 0 {
+        return ctor;
+    }
+    let mut args = 0 as *mut AstExpr;
+    let mut i: usize = 0;
+    while i < n {
+        args = link_expr(args, dg_clone_op(g, dg_path(g, dg_indexed_name(g, 97u8, i))));
+        i = i + 1;
+    }
+    dg_call(g, ctor, args)
+}
+
+// Without payloads `match *self { E.A => E.A, ... }`. Otherwise every payload variant is rebuilt in a guard that
+// returns (its bindings are views, see `dg_enum_ops`), and the end of the body is unreachable.
+fn dg_enum_clone(g: view<DeriveGen>) -> *mut AstStmt {
+    let self_v = dg_name(g, "self");
+    let no_expr = 0 as *mut AstExpr;
+    let no_stmt = 0 as *mut AstStmt;
+    let has_payload = dg_any_payload(g);
+    let mut arms = 0 as *mut AstMatchArm;
+    let mut v: *mut AstVariantDecl = unsafe { (*g.item).variants };
+    while v as usize != 0 {
+        let vc = v as *const AstVariantDecl;
+        let value = dg_variant_clone(g, vc);
+        if !has_payload {
+            arms = link_match_arm(arms, dg_arm(g, dg_variant_pat(g, vc, 97u8), no_expr, value));
+        } else if dg_payload_count(vc) == 0 {
+            let body = dg_block_expr(g, dg_return(g, value));
+            arms = link_match_arm(arms, dg_arm(g, dg_variant_pat(g, vc, 97u8), no_expr, body));
+        } else {
+            let guard = dg_block_expr(g, dg_return(g, value));
+            arms = link_match_arm(arms, dg_arm(g, dg_variant_pat(g, vc, 97u8), guard, dg_block_expr(g, no_stmt)));
+        }
+        v = unsafe { (*v).next };
+    }
+    if arms as usize == 0 {
+        return dg_loop(g);
+    }
+    if !has_payload {
+        return dg_stmt(g, dg_match(g, self_v, arms), false);
+    }
+    arms = link_match_arm(arms, dg_arm(g, dg_wildcard(g), no_expr, dg_block_expr(g, no_stmt)));
+    link_stmt(dg_stmt(g, dg_match(g, self_v, arms), true), dg_loop(g))
+}
+
+fn dg_clone_method(g: view<DeriveGen>) -> *mut AstItem {
+    let f = dg_method(g, "clone");
+    let item_kind = unsafe { (*g.item).kind };
+    let stmts = if item_kind == ITEM_ENUM {
+        dg_enum_clone(g)
+    } else if item_kind == ITEM_UNION {
+        // The active field of a union is unknown: only a Copy union can be cloned, as a whole.
+        dg_stmt(g, dg_deref(g, dg_name(g, "self")), false)
+    } else {
+        dg_stmt(g, dg_struct_clone(g), false)
+    };
+    unsafe {
+        (*f).ret_type = dg_self_type(g);
+        (*f).body = dg_block(g, stmts);
+    }
+    f
+}
+
+// Builds the `impl` item of the derivable trait `trait_name_v` for `item`, or returns null when the trait is unknown.
+// Every generated node has the zero-length span `file`:`pos`.
+pub fn derive_build_impl(
+    arena: *mut Arena,
+    interner: *mut StrInterner,
+    item: *const AstItem,
+    trait_name_v: u32,
+    file: u32,
+    pos: u32
+) -> *mut AstItem {
+    let kind = derive_kind_of(unsafe { view(*interner) }, trait_name_v);
+    if kind == DERIVE_NONE {
+        return 0 as *mut AstItem;
+    }
+    let gen = DeriveGen { arena: arena, interner: interner, item: item, file: file, pos: pos };
+    let g = view(gen);
+    let imp = alloc_item(arena, ITEM_IMPL, dg_span(g));
+    let mut members = 0 as *mut AstItem;
+    if kind == DERIVE_CLONE {
+        members = dg_clone_method(g);
+    } else if kind == DERIVE_PARTIAL_EQ {
+        members = dg_eq_method(g);
+    } else if kind == DERIVE_ORD {
+        members = dg_cmp_method(g);
+    } else if kind == DERIVE_HASH {
+        members = dg_hash_method(g);
+    }
+    unsafe {
+        ast_set_span(mut_view((*imp).vis.span), dg_span(g));
+        (*imp).generic_params = dg_generic_params(g, trait_name_v);
+        (*imp).where_clause = dg_where_clause(g);
+        (*imp).trait_path = dg_path_type(g, trait_name_v);
+        (*imp).self_type = dg_self_type(g);
+        (*imp).members = members;
+    }
+    imp
+}

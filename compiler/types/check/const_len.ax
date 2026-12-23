@@ -1,0 +1,425 @@
+// T558b (QA round 1, F3): arrays whose length is a const parameter.
+//
+// `[N]T` has length 0 until T598 substitutes const parameters (`eval_array_len_expr`), so everything that reads the
+// length computes with 0. Two places became reachable with T558b and would give a wrong result without a message; both are
+// rejected here with AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP and a help text:
+//   - `@derive` of a trait with a method on a member that holds such an array (the body would skip the elements);
+//   - in the methods of an `impl` with const parameters: the type `[N]T`, the repeat literal `[x; N]`, the value `N`, and
+//     the use of a field or payload that holds such an array.
+// Generic functions keep their behaviour. T598 removes this module.
+module compiler.types.check.const_len
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.FileId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrView
+use compiler.source.span.Span
+use compiler.diag.code.AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP
+use compiler.diag.code.DiagCode
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.diag_sink_report
+use compiler.hir.derive.hir_derive_is_generated_impl
+use compiler.hir.hir.GenProvenance
+use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_ITEM_ENUM
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_ITEM_STRUCT
+use compiler.hir.hir.HIR_ITEM_TYPE_ALIAS
+use compiler.hir.hir.HIR_TYPE_ARRAY
+use compiler.hir.hir.HIR_TYPE_PATH
+use compiler.hir.hir.HirExpr
+use compiler.hir.hir.HirFieldDecl
+use compiler.hir.hir.HirGenericArg
+use compiler.hir.hir.HirGenericArgs
+use compiler.hir.hir.HirGenericParam
+use compiler.hir.hir.HirGenericParams
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirType
+use compiler.hir.hir.HirVariantDecl
+use compiler.types.types.AxType
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_VIEW
+use compiler.types.types.thir_get_item_type
+use compiler.types.types.type_get
+use compiler.types.types.typeid_at
+use compiler.types.types.typeid_ptr_at
+use compiler.types.types.usize_at
+use compiler.types.typeck.TypeckCtx
+use compiler.types.check.coercion.resolve_ty
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+const CL_MAX_DEPTH: usize = 32;
+
+fn cl_text(arena: mut_view<Arena>, text: Str) -> StrView {
+    let raw: StrView = unsafe { *(address_of(text) as *const StrView) };
+    let dst = arena_alloc_raw(arena, raw.len + 1, 1);
+    let mut i: usize = 0;
+    while i < raw.len {
+        unsafe { *(dst + i) = *(raw.ptr + i); }
+        i = i + 1;
+    }
+    unsafe { *(dst + raw.len) = 0u8; }
+    StrView { ptr: dst as *const u8, len: raw.len }
+}
+
+fn cl_report(cx: mut_view<TypeckCtx>, sp: view<Span>, message: Str, help: Str) {
+    if (cx.sink as usize) == 0 {
+        return;
+    }
+    let sink: *mut DiagSink = cx.sink;
+    let msg_sv = unsafe { cl_text(mut_view((*sink).arena), message) };
+    let help_sv = unsafe { cl_text(mut_view((*sink).arena), help) };
+    let code = DiagCode { v: AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP };
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: msg_sv,
+        primary: Span { file: (FileId { v: sp.file.v }), start: sp.start, end: sp.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: unsafe { address_of(help_sv) as *mut StrView },
+        help_count: 1,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(unsafe { mut_view(*sink) }, view(d));
+}
+
+const CL_AT_DERIVE: u8 = 0u8;
+const CL_AT_TYPE: u8 = 1u8;
+const CL_AT_COUNT: u8 = 2u8;
+const CL_AT_VALUE: u8 = 3u8;
+
+fn cl_reject(cx: mut_view<TypeckCtx>, sp: view<Span>, at: u8) {
+    let length = "write a constant length instead of the const parameter, for example `[4]T`";
+    let in_method = "an array whose length is a const parameter cannot be used in a method yet";
+    if at == CL_AT_DERIVE {
+        cl_report(cx, sp, "`@derive` does not support an array whose length is a const parameter yet", length);
+    } else if at == CL_AT_TYPE {
+        cl_report(cx, sp, in_method, length);
+    } else if at == CL_AT_COUNT {
+        cl_report(cx, sp, in_method, "write a constant count instead of the const parameter, for example `[x; 4]`");
+    } else {
+        cl_report(cx, sp, "the value of a const parameter cannot be read in a method yet",
+            "pass the value to the method as an argument, for example `n: usize`");
+    }
+}
+
+fn cl_item_const_param(it: *const HirItem, sym_v: u32) -> bool {
+    let gps: *mut HirGenericParams = unsafe { (*it).generic_params };
+    let mut p = if (gps as usize) == 0 { 0 as *mut HirGenericParam } else { unsafe { (*gps).params } };
+    while (p as usize) != 0 {
+        if (unsafe { (*p).symbol.v }) == sym_v {
+            return unsafe { (*p).is_const };
+        }
+        p = unsafe { (*p).next };
+    }
+    false
+}
+
+// Whether `sym_v` is a const parameter of the current `impl`.
+fn cl_is_impl_const_param(cx: view<TypeckCtx>, sym_v: u32) -> bool {
+    sym_v != 0u32 && (cx.current_impl as usize) != 0 && cl_item_const_param(cx.current_impl, sym_v)
+}
+
+// Whether the array length `count` is a const parameter of some item: the lengths that `eval_array_len_expr` takes as 0.
+fn cl_is_const_param_len(cx: view<TypeckCtx>, count: *const HirExpr) -> bool {
+    if (count as usize) == 0 || (cx.hir as usize) == 0 || (unsafe { (*count).kind }) != HIR_EXPR_PATH {
+        return false;
+    }
+    let sym_v = unsafe { (*count).path.symbol.v };
+    if sym_v == 0u32 {
+        return false;
+    }
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if cl_item_const_param(it as *const HirItem, sym_v) {
+            return true;
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// Whether a declared type names an array with such a length anywhere, also behind a type alias or in its arguments.
+fn cl_mentions_const_len(cx: view<TypeckCtx>, ht: *const HirType, depth: usize) -> bool {
+    if (ht as usize) == 0 || depth > CL_MAX_DEPTH {
+        return false;
+    }
+    let k = unsafe { (*ht).kind };
+    if k == HIR_TYPE_ARRAY && cl_is_const_param_len(cx, unsafe { (*ht).count_expr as *const HirExpr }) {
+        return true;
+    }
+    if cl_mentions_const_len(cx, unsafe { (*ht).elem as *const HirType }, depth + 1) {
+        return true;
+    }
+    let mut e: *mut HirType = unsafe { (*ht).elem_types };
+    while (e as usize) != 0 {
+        if cl_mentions_const_len(cx, e as *const HirType, depth + 1) {
+            return true;
+        }
+        e = unsafe { (*e).next };
+    }
+    if k != HIR_TYPE_PATH {
+        return false;
+    }
+    let gas: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+    let mut a = if (gas as usize) == 0 { 0 as *mut HirGenericArg } else { unsafe { (*gas).args } };
+    while (a as usize) != 0 {
+        if cl_mentions_const_len(cx, unsafe { (*a).ty as *const HirType }, depth + 1) {
+            return true;
+        }
+        a = unsafe { (*a).next };
+    }
+    let sym_v = unsafe { (*ht).path.symbol.v };
+    let mut it = if sym_v == 0u32 || (cx.hir as usize) == 0 { 0 as *mut HirItem } else { unsafe { (*cx.hir).items } };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_TYPE_ALIAS && (unsafe { (*it).symbol.v }) == sym_v {
+            return cl_mentions_const_len(cx, unsafe { (*it).ty as *const HirType }, depth + 1);
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// Whether a resolved type is, or holds as a tuple or array element, an array of length 0. `deep`: also behind a view or
+// as an argument of a generic type (`Vec<[N]T>`), which is what a method can reach.
+fn cl_holds_empty_array(cx: mut_view<TypeckCtx>, ty_v: u32, deep: bool, depth: usize) -> bool {
+    if ty_v == 0u32 || depth > CL_MAX_DEPTH {
+        return false;
+    }
+    let r = resolve_ty(mut_view(*cx), (TypeId { v: ty_v }));
+    let t: *mut AxType = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: r.v })) };
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_ARRAY {
+        return (unsafe { (*t).array_len }) == 0u64 ||
+               cl_holds_empty_array(cx, unsafe { (*t).elem.v }, deep, depth + 1);
+    }
+    if k == TY_TUPLE {
+        let mut i: usize = 0;
+        while i < (unsafe { (*t).field_count }) {
+            let part_v = unsafe { (*typeid_at((*t).fields, i)).v };
+            if cl_holds_empty_array(mut_view(*cx), part_v, deep, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if deep && (k == TY_VIEW || k == TY_MUT_VIEW) {
+        return cl_holds_empty_array(cx, unsafe { (*t).pointee.v }, deep, depth + 1);
+    }
+    if deep && k == TY_SLICE {
+        return cl_holds_empty_array(cx, unsafe { (*t).elem.v }, deep, depth + 1);
+    }
+    if deep && (k == TY_STRUCT || k == TY_ENUM) {
+        // The encoding of a const argument `3` is the array type `[3]usize` (`instantiate_path`); it is no member.
+        let def: *const HirItem = unsafe { (*t).def };
+        let gps: *mut HirGenericParams = if (def as usize) == 0 { 0 as *mut HirGenericParams } else { unsafe { (*def).generic_params } };
+        let mut p = if (gps as usize) == 0 { 0 as *mut HirGenericParam } else { unsafe { (*gps).params } };
+        let mut i: usize = 0;
+        while (p as usize) != 0 && i < (unsafe { (*t).arg_count }) {
+            let arg_v = unsafe { (*typeid_at((*t).args, i)).v };
+            if !(unsafe { (*p).is_const }) && cl_holds_empty_array(mut_view(*cx), arg_v, deep, depth + 1) {
+                return true;
+            }
+            p = unsafe { (*p).next };
+            i = i + 1;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Methods of an `impl` with const parameters
+// ---------------------------------------------------------------------------------------------------------------
+
+// Whether a hand-written method of an `impl` with a const parameter is being checked. `current_impl` alone is not enough:
+// it is set for a moment while the header of another `impl` is resolved. Generated bodies are covered by the derive check.
+fn cl_in_const_impl_method(cx: view<TypeckCtx>) -> bool {
+    let im = cx.current_impl;
+    if (im as usize) == 0 || (cx.current_fn as usize) == 0 || (unsafe { (*im).kind }) != HIR_ITEM_IMPL {
+        return false;
+    }
+    let gps: *mut HirGenericParams = unsafe { (*im).generic_params };
+    let mut p = if (gps as usize) == 0 { 0 as *mut HirGenericParam } else { unsafe { (*gps).params } };
+    while (p as usize) != 0 && !(unsafe { (*p).is_const }) {
+        p = unsafe { (*p).next };
+    }
+    if (p as usize) == 0 || hir_derive_is_generated_impl(im) {
+        return false;
+    }
+    let mut m: *mut HirItem = unsafe { (*im).members };
+    while (m as usize) != 0 {
+        if (m as usize) == (cx.current_fn as usize) {
+            return true;
+        }
+        m = unsafe { (*m).next };
+    }
+    false
+}
+
+// The path expression `N` read as a value: no pass replaces it by the constant of the instance.
+pub fn tc_reject_const_param_value(cx: mut_view<TypeckCtx>, sym_v: u32, sp: view<Span>) -> bool {
+    if !cl_is_impl_const_param(view(*cx), sym_v) {
+        return false;
+    }
+    cl_reject(cx, sp, CL_AT_VALUE);
+    true
+}
+
+// The repeat count of `[x; N]`.
+pub fn tc_reject_const_param_count(cx: mut_view<TypeckCtx>, count: *const HirExpr) -> bool {
+    if (count as usize) == 0 || (unsafe { (*count).kind }) != HIR_EXPR_PATH ||
+       !cl_is_impl_const_param(view(*cx), unsafe { (*count).path.symbol.v }) {
+        return false;
+    }
+    cl_reject(cx, unsafe { view((*count).span) }, CL_AT_COUNT);
+    true
+}
+
+// The type `[N]T` written in the signature or the body of a method.
+pub fn tc_reject_const_len_type(cx: mut_view<TypeckCtx>, ht: *const HirType) -> bool {
+    let count: *mut HirExpr = unsafe { (*ht).count_expr };
+    if (count as usize) == 0 || (unsafe { (*count).kind }) != HIR_EXPR_PATH ||
+       !cl_is_impl_const_param(view(*cx), unsafe { (*count).path.symbol.v }) || !cl_in_const_impl_method(view(*cx)) {
+        return false;
+    }
+    cl_reject(cx, unsafe { view((*ht).span) }, CL_AT_TYPE);
+    true
+}
+
+// A type alias for such an array (`Row<N>`), or a type that holds one, written in a method; `ty_v` is the resolved type.
+pub fn tc_reject_const_len_alias(cx: mut_view<TypeckCtx>, ht: *const HirType, ty_v: u32) -> bool {
+    tc_reject_const_len_member(cx, ht, ty_v, unsafe { view((*ht).span) })
+}
+
+// A method uses a field, or binds a payload, of declared type `decl` and resolved type `ty_v`.
+pub fn tc_reject_const_len_member(cx: mut_view<TypeckCtx>, decl: *const HirType, ty_v: u32, sp: view<Span>) -> bool {
+    if (cx.current_impl as usize) == 0 || !cl_in_const_impl_method(view(*cx)) ||
+       !cl_holds_empty_array(mut_view(*cx), ty_v, true, 0) || !cl_mentions_const_len(view(*cx), decl, 0) {
+        return false;
+    }
+    cl_reject(cx, sp, CL_AT_TYPE);
+    true
+}
+
+// The `index`-th declared type of a tuple struct or a tuple payload.
+pub fn tc_tuple_decl_type(head: *mut HirType, index: usize) -> *const HirType {
+    let mut t = head;
+    let mut i: usize = 0;
+    while i < index && (t as usize) != 0 {
+        t = unsafe { (*t).next };
+        i = i + 1;
+    }
+    t as *const HirType
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// `@derive`
+// ---------------------------------------------------------------------------------------------------------------
+
+// Whether a generated impl of `def` has a method (`Copy` and `Eq` have none and read no member).
+fn cl_has_derived_method(cx: view<TypeckCtx>, def: *const HirItem) -> bool {
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (unsafe { (*it).members as usize }) != 0 &&
+           hir_derive_is_generated_impl(it as *const HirItem) {
+            let p: *mut GenProvenance = unsafe { (*it).gen_prov };
+            if (unsafe { (*p).target_def as usize }) == (def as usize) {
+                return true;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// The members `named` or `unnamed` with the resolved types `ids`: one error at each member that holds such an array.
+fn cl_check_members(
+    cx: mut_view<TypeckCtx>,
+    def: *const HirItem,
+    ids: *mut TypeId,
+    count: usize,
+    named: *mut HirFieldDecl,
+    unnamed: *mut HirType
+) {
+    if (ids as usize) == 0 {
+        return;
+    }
+    let mut f = named;
+    let mut i: usize = 0;
+    while i < count {
+        let ty_v = unsafe { (*typeid_at(ids, i)).v };
+        let decl: *const HirType = if (f as usize) != 0 {
+            unsafe { (*f).ty as *const HirType }
+        } else {
+            tc_tuple_decl_type(unnamed, i)
+        };
+        if cl_holds_empty_array(mut_view(*cx), ty_v, false, 0) && cl_mentions_const_len(view(*cx), decl, 0) &&
+           cl_has_derived_method(view(*cx), def) {
+            if (f as usize) != 0 {
+                cl_reject(mut_view(*cx), unsafe { view((*f).span) }, CL_AT_DERIVE);
+            } else {
+                cl_reject(mut_view(*cx), unsafe { view((*decl).span) }, CL_AT_DERIVE);
+            }
+        }
+        if (f as usize) != 0 {
+            f = unsafe { (*f).next };
+        }
+        i = i + 1;
+    }
+}
+
+// Reports every member of a definition with a derived method that holds an array whose length is a const parameter. The
+// expansion in `derive_ops` sees length 0 and does nothing for it; a declared length of 0 is accepted.
+pub fn tc_check_derive_const_len(cx: mut_view<TypeckCtx>) {
+    if (cx.hir as usize) == 0 {
+        return;
+    }
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        let k = unsafe { (*it).kind };
+        if (k == HIR_ITEM_STRUCT || k == HIR_ITEM_ENUM) && (unsafe { (*it).attrs as usize }) != 0 {
+            let id: *mut TypeId = unsafe { thir_get_item_type(view(*cx.thir), it as *const HirItem) };
+            let id_v = if (id as usize) == 0 { 0u32 } else { unsafe { (*id).v } };
+            let t: *mut AxType = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: id_v })) };
+            let tk = if (t as usize) == 0 { 0u8 } else { unsafe { (*t).kind } };
+            if tk == TY_STRUCT {
+                cl_check_members(mut_view(*cx), it as *const HirItem, unsafe { (*t).fields }, unsafe { (*t).field_count },
+                    unsafe { (*it).struct_fields }, unsafe { (*it).tuple_types });
+            } else if tk == TY_ENUM && (unsafe { (*t).variant_fields as usize }) != 0 {
+                let mut v: *mut HirVariantDecl = unsafe { (*it).variants };
+                let mut vi: usize = 0;
+                while (v as usize) != 0 && vi < (unsafe { (*t).variant_count }) {
+                    let row = unsafe { *typeid_ptr_at((*t).variant_fields, vi) };
+                    let count = unsafe { *usize_at((*t).variant_field_counts, vi) };
+                    cl_check_members(mut_view(*cx), it as *const HirItem, row, count, unsafe { (*v).struct_fields },
+                        unsafe { (*v).tuple_types });
+                    v = unsafe { (*v).next };
+                    vi = vi + 1;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+}

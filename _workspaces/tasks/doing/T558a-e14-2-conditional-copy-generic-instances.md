@@ -8,14 +8,15 @@ model: opus
 gate_model: opus
 depends: [T558, T528a]
 priority: 11
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/types/types.ax, compiler/own, compiler/mir/drop.ax, compiler/traits/solver.ax, compiler/driver/pipeline.ax, std/component/hot_reload/mod.ax, tests/ui/derive/qa_copy_generic_instance_move_err.ax, tests/ui/copy_generic, tests/run/copy_generic]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/decisions/ADR-0044-t455-integer-model-gaps.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CORE-2177]
 timeout_min: 300
-started: 2026-12-22 14:36:54
+started: 2026-12-23 19:06:43
 unblocks: 1
+agent: T558a-impl
 ---
 # T558a — E14.2 — `@derive(Copy)` on a generic type is Copy only when the stored members are (double drop in safe code)
 
@@ -80,3 +81,4 @@ native). Rule: SPEC-10 AXS-OWN-003, ADR-0066 D2.
 - 2026-12-22 14:36:54 started (attempt 1) T558a-impl
 - 2026-12-22 23:15:43 block: fix round 1: needs compiler/driver/pipeline.ax in paths (per-instance ownership check in pipe_build_item_body); T528a is editing that file
 - 2026-12-22 23:36:55 unblocked (cycle 1) --note pipeline.ax added, waits for T528a (ADR-0067)
+- 2026-12-23 19:06:43 started (attempt 1) T558a-impl

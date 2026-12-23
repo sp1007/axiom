@@ -1400,6 +1400,7 @@ FULL_MODULE_ORDER = [
     "compiler.lexer.session",
     "compiler.lexer",
     "compiler.syntax.ast",
+    "compiler.syntax.derive",
     "compiler.syntax.parse",
     "compiler.parser.session",
     "compiler.parser",

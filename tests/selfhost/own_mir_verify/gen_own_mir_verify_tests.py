@@ -43,6 +43,7 @@ MODULES = [
     ("compiler.lex.scanner", "compiler"),
     ("compiler.lexer.session", "compiler"),
     ("compiler.syntax.ast", "compiler"),
+    ("compiler.syntax.derive", "compiler"),
     ("compiler.syntax.parse", "compiler"),
     ("compiler.parser.session", "compiler"),
     ("compiler.resolve.symtab", "compiler"),

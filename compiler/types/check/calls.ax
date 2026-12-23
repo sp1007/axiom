@@ -73,6 +73,7 @@ use compiler.hir.hir.HIR_ITEM_CONST
 use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HIR_ITEM_IMPL
 use compiler.hir.hir.HIR_ITEM_STATIC
+use compiler.hir.hir.HIR_ITEM_STRUCT
 use compiler.hir.hir.HIR_ITEM_TRAIT
 use compiler.hir.hir.HIR_ITEM_TYPE_ALIAS
 use compiler.hir.hir.HIR_STMT_ASSIGN
@@ -97,6 +98,7 @@ use compiler.hir.hir.HirType
 use compiler.hir.hir.HirVariantDecl
 use compiler.hir.hir.HirWhereClause
 use compiler.hir.hir.HirWherePred
+use compiler.hir.hir.hir_alloc_field_init
 use compiler.types.types.AxType
 use compiler.types.types.CONST_AGGREGATE
 use compiler.types.types.ConstValue
@@ -194,6 +196,7 @@ use compiler.diag.code.AX_SIMD_SHUFFLE_OUT_OF_RANGE
 use compiler.diag.code.AX_SIMD_BITCAST_SIZE_MISMATCH
 use compiler.types.types.intern_fn_ty
 use compiler.types.types.intern_ptr_ty
+use compiler.types.types.intern_singleton
 use compiler.types.types.mul_usize
 use compiler.types.types.ptr_itemmap_insert
 use compiler.types.types.ptr_substmap_get
@@ -231,6 +234,8 @@ use compiler.types.check.items.find_orig_impl_member_with_thir
 use compiler.types.check.coercion.is_error
 use compiler.types.check.coercion.kind_of
 use compiler.types.check.coercion.new_ty_var
+use compiler.types.check.derive_ops.tc_expand_derive_op
+use compiler.types.check.derive_ops.tc_is_derive_address_of
 use compiler.types.check.patterns.pre_find_method_types
 use compiler.types.check.items.register_intrinsic_callee
 use compiler.types.check.coercion.resolve_ty
@@ -853,6 +858,9 @@ fn tc_check_simd_call(
 // Entry for call expressions with an expected type: `simd_*` intrinsic calls are typed by `tc_check_simd_call`
 // (the expected type supplies the result of `simd_splat` / `simd_cast` / `simd_bitcast`), all others by `check_call`.
 pub fn check_call_expected(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expected: TypeId) -> TypeId {
+    if tc_expand_derive_op(mut_view(*cx), expr as *mut HirExpr) {
+        return check_expr(cx, expr, expected);
+    }
     let callee: *mut HirExpr = unsafe { (*expr).callee };
     let si = tc_simd_callee(mut_view(*cx), callee);
     if si.shape != SIMD_SHAPE_NONE {
@@ -897,13 +905,80 @@ pub fn tc_is_simd_ty(cx: mut_view<TypeckCtx>, ty: TypeId) -> bool {
     tc_simd_info(mut_view(*cx), (TypeId { v: ty.v })).kind != 0u8
 }
 
+// Whether `callee` names the tuple struct of type `ct` itself (or an alias of it), not a value of that type.
+fn tc_callee_is_tuple_struct(cx: view<TypeckCtx>, callee: *const HirExpr, ct: *const AxType) -> bool {
+    let sdef: *mut HirItem = unsafe { (*ct).def as *mut HirItem };
+    if (sdef as usize) == 0 || !(unsafe { (*sdef).is_tuple }) || (unsafe { (*callee).kind }) != HIR_EXPR_PATH {
+        return false;
+    }
+    let sym_v = unsafe { (*callee).path.symbol.v };
+    if sym_v == 0u32 {
+        return (unsafe { (*callee).path.def_dom }) != 0u8;
+    }
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if (ik == HIR_ITEM_STRUCT || ik == HIR_ITEM_TYPE_ALIAS) && (unsafe { (*it).symbol.v }) == sym_v {
+            return true;
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// T558b (SPEC-02 AXS-GRM-029): turns the constructor call `S(a, b)` of a tuple struct into a struct literal with
+// positional (unnamed) field inits; `check_expr_struct` checks it and MIR places the operands by position.
+fn tc_tuple_struct_literal(cx: mut_view<TypeckCtx>, expr: *mut HirExpr) {
+    let callee: *mut HirExpr = unsafe { (*expr).callee };
+    let mut arg: *mut HirExpr = unsafe { (*expr).args };
+    let mut head = 0 as *mut HirFieldInit;
+    let mut tail = 0 as *mut HirFieldInit;
+    while (arg as usize) != 0 {
+        let next: *mut HirExpr = unsafe { (*arg).next };
+        let fi = unsafe { hir_alloc_field_init(mut_view((*cx.thir).interner.arena), (*arg).span) };
+        unsafe {
+            (*arg).next = 0 as *mut HirExpr;
+            (*fi).expr = arg;
+        }
+        if (tail as usize) == 0 {
+            head = fi;
+        } else {
+            unsafe { (*tail).next = fi; }
+        }
+        tail = fi;
+        arg = next;
+    }
+    unsafe {
+        (*expr).kind = HIR_EXPR_STRUCT;
+        (*expr).path.symbol.v = (*callee).path.symbol.v;
+        (*expr).path.name.v = (*callee).path.name.v;
+        (*expr).path.generic_args = (*callee).path.generic_args;
+        (*expr).path.def_dom = (*callee).path.def_dom;
+        (*expr).path.def_mod.ptr = (*callee).path.def_mod.ptr;
+        (*expr).path.def_mod.len = (*callee).path.def_mod.len;
+        (*expr).path.def_name.ptr = (*callee).path.def_name.ptr;
+        (*expr).path.def_name.len = (*callee).path.def_name.len;
+        (*expr).path.span.file.v = (*callee).path.span.file.v;
+        (*expr).path.span.start = (*callee).path.span.start;
+        (*expr).path.span.end = (*callee).path.span.end;
+        (*expr).fields = head;
+        (*expr).callee = 0 as *mut HirExpr;
+        (*expr).args = 0 as *mut HirExpr;
+    }
+}
+
 fn check_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
     let callee: *mut HirExpr = unsafe { (*expr).callee };
     let args_head: *mut HirExpr = unsafe { (*expr).args };
     let mut callee_ty = (TypeId { v: 0u32 });
+    let mut callee_var: usize = cx.type_vars.len;
     if (callee as usize) != 0 && unsafe { (*callee).kind } == HIR_EXPR_PATH {
         let mut gargs = (GenericArgsSlice { args: 0 as *mut TypeId, count: 0 });
-        let raw_cty = unsafe { lookup_path_type(mut_view(*cx), view((*callee).path), mut_view(gargs)) };
+        let raw_cty = if tc_is_derive_address_of(view(*cx), callee as *const HirExpr) {
+            unsafe { intern_singleton(mut_view((*cx.thir).interner), TY_BUILTIN_ADDRESS_OF) }
+        } else {
+            unsafe { lookup_path_type(mut_view(*cx), view((*callee).path), mut_view(gargs)) }
+        };
         let r_cty = resolve_ty(mut_view(*cx), (TypeId { v: raw_cty.v }));
         callee_ty.v = r_cty.v;
         unsafe { thir_set_expr_type(mut_view(*cx.thir), callee, (TypeId { v: callee_ty.v })); }
@@ -921,6 +996,7 @@ fn check_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
         callee_ty.v = r_cty.v;
     }
 
+    let callee_var_end: usize = cx.type_vars.len;
     let ct = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: callee_ty.v })) };
     let err_v = unsafe { (*cx.thir).interner.t_error.v };
     let unit_v = unsafe { (*cx.thir).interner.t_unit.v };
@@ -931,6 +1007,25 @@ fn check_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
     if (ct as usize) == 0 { return (TypeId { v: err_v }); }
     let ck = unsafe { (*ct).kind };
     let argc = count_expr_list(args_head);
+
+    if ck == TY_STRUCT && tc_callee_is_tuple_struct(view(*cx), callee as *const HirExpr, ct) {
+        tc_tuple_struct_literal(mut_view(*cx), expr as *mut HirExpr);
+        let made = check_expr(mut_view(*cx), expr, (TypeId { v: 0u32 }));
+        // The literal instantiated the generic arguments again: tie the ones of the callee to it, or drop them when
+        // the literal was rejected, so that they are not reported as uninferred.
+        if made.v != err_v {
+            unify_ty(cx, (TypeId { v: callee_ty.v }), (TypeId { v: made.v }));
+        } else {
+            while callee_var < callee_var_end {
+                let e = unsafe { typevar_at(cx.type_vars.items, callee_var) };
+                unsafe {
+                    if (*e).resolved_to.v == 0u32 { (*e).resolved_to.v = err_v; }
+                }
+                callee_var = callee_var + 1;
+            }
+        }
+        return made;
+    }
 
     if ck == TY_BUILTIN_LEN {
         if argc != 1 {

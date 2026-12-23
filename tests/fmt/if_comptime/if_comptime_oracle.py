@@ -76,6 +76,7 @@ MODULES = [
     ("compiler.lex.token", "compiler"),
     ("compiler.lex.scanner", "compiler"),
     ("compiler.syntax.ast", "compiler"),
+    ("compiler.syntax.derive", "compiler"),
     ("compiler.syntax.parse", "compiler"),
     ("compiler.fmt.cst", "compiler"),
     ("compiler.fmt.printer", "compiler"),
