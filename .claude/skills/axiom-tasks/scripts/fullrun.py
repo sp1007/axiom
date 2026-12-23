@@ -88,6 +88,9 @@ def write_non_selfhost_ids(out_path, repo_root):
     return 0
 
 
+EXE = ".exe" if os.name == "nt" else ""
+
+
 def plan(st, full):
     """Dry run: the tier a `start` would record and the steps of the sweep, memgate included."""
     _ref, n, gates = accepted_since(st)
@@ -103,7 +106,7 @@ def plan(st, full):
         print(f"  2. python {me} non-selfhost-ids <ids-file> --root .  then  python tools/axtest.py --id-file <ids-file> "
               "--gate -j 2 --exclude-requires axiom0-internal --baseline _workspaces/baseline-failures.txt --json ...")
     print("  3. python tools/build_axiomc.py --out build --stage 3 --opt O1 > <build-log>   (the fixed-point build; B5 source: a stage reused from the cache has no peak)")
-    print(f"  4. python {me} memgate --build-log <build-log> --compiler build/axiomc2.exe   "
+    print(f"  4. python {me} memgate --build-log <build-log> --compiler build/axiomc2{EXE}   "
           "(= tools/memgate.py --corpus full: B1-B4 compiled + B5 from the log + B6 --low-memory self-build, 13-18 min, alone; "
           "baseline x1.02 deterministic, x1.15 RSS, milestone caps)")
     print(f"  5. python {me} finish --clean   (refused unless step 4 recorded a PASS)")

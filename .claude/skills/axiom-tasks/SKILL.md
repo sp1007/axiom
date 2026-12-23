@@ -54,6 +54,14 @@ check failed, 2 usage or board error, 3 wait, 4 parked. A board error (duplicate
 front-matter, 0 tasks, wrong root) makes every command exit 2 with the file name — fix the file; an
 empty or missing board is never "finished".
 
+**Windows and Linux.** The same commands run on both: forward slashes, `python` (on Ubuntu install
+`python-is-python3`; without a `python` command the guard hook refuses nothing), and the compiler is
+`build/axiomc2` (`.exe` on Windows). A board that was copied or is shared between the two needs no
+repair by hand: `taskctl snapshot <ID>` recreates a `build-snap-<ID>` made by the other system (its
+build directories go with it) and keeps the other worktree records, `recover` says when a snapshot is
+foreign, and running agents of the other system show as a previous session. Never run
+`git worktree prune` (or `git gc`) by hand on a shared tree: git treats the other system's paths as deleted.
+
 ## What makes parallel work safe
 
 Three mechanisms, all enforced by `taskctl`:

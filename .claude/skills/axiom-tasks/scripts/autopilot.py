@@ -31,6 +31,7 @@ import datetime as dt
 import json
 import os
 import sys
+import time
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -118,7 +119,7 @@ def main(argv):
         if not tid or not stage or not agent:
             print("usage: autopilot.py run ID --stage impl|qa|fix|unblock --agent NAME [--round N]")
             return 2
-        entry = {"agent": agent, "stage": stage, "round": int(opt("--round", 0)), "since": now(),
+        entry = {"agent": agent, "stage": stage, "round": int(opt("--round", 0)), "since": now(), "since_epoch": int(time.time()),
                  "session": current_session() or st.get("session_id")}
         wt = opt("--worktree")
         if wt:
@@ -158,6 +159,8 @@ def main(argv):
         mins = BACKOFF[min(n, len(BACKOFF)) - 1]
         until = dt.datetime.now() + dt.timedelta(minutes=mins)
         st["infra_failures"], st["backoff_until"] = n, until.strftime(FMT)
+        # `backoff_until` is local time; the epoch beside it means the same in every time zone
+        st["backoff_epoch"] = {"until": st["backoff_until"], "epoch": int(time.time()) + mins * 60}
         st["infra_last"] = opt("--reason", "")
         save(st)
         print(f"infra failure {n}: no new agents until {st['backoff_until']} ({mins} min)")
@@ -165,13 +168,18 @@ def main(argv):
     if cmd == "infra-ok":
         if st.get("infra_failures") or st.get("backoff_until"):
             st["infra_failures"], st["backoff_until"] = 0, None
+            st.pop("backoff_epoch", None)
             save(st)
         print("infra ok")
         return 0
     if cmd == "backoff":
         until = st.get("backoff_until")
         if until:
-            left = (dt.datetime.strptime(until, FMT) - dt.datetime.now()).total_seconds() / 60
+            exact = st.get("backoff_epoch")
+            if isinstance(exact, dict) and exact.get("until") == until:
+                left = (exact["epoch"] - time.time()) / 60
+            else:  # written by an older autopilot.py, or set by hand
+                left = (dt.datetime.strptime(until, FMT) - dt.datetime.now()).total_seconds() / 60
             if left > 0:
                 print(f"backoff until {until} ({int(left) + 1} min left): start no agents")
                 return 3

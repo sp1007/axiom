@@ -119,8 +119,8 @@ for s in sorted(skills):
         p(f".claude/skills/{s}: no SKILL.md")
 skills = {s for s in skills if os.path.exists(os.path.join(skills_dir, s, "SKILL.md"))}
 agents = {f[:-3] for f in os.listdir(os.path.join(ROOT, ".claude", "agents")) if f.endswith(".md")}
-docs = [os.path.join(ROOT, ".claude", "skills", s, "SKILL.md") for s in skills] + \
-       [os.path.join(ROOT, ".claude", "agents", a + ".md") for a in agents]
+docs = [os.path.join(ROOT, ".claude", "skills", s, "SKILL.md") for s in sorted(skills)] + \
+       [os.path.join(ROOT, ".claude", "agents", a + ".md") for a in sorted(agents)]
 TASKCTL_CMDS = set(re.findall(r"^    ([a-z][a-z-]+)(?= )", taskctl.__doc__, re.M))
 autopilot_doc = open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "autopilot.py"),
                      encoding="utf-8").read()
@@ -259,6 +259,11 @@ def check_guard(commands):
         p("guard.py --selftest failed: " + " | ".join((r.stdout + r.stderr).strip().splitlines()[-4:]))
     if not commands:
         return  # "not configured" is already reported
+    if os.name != "nt" and any(c.startswith("python ") for c in commands):
+        import shutil
+        if not shutil.which("python"):
+            p("guard hook runs `python`, which is not on PATH (Ubuntu: package python-is-python3): "
+              "the hook fails open and refuses nothing")
     bash = git_bash()
     if not bash:
         warns.append("guard hook command not exercised end-to-end (no Git Bash found)")
@@ -328,7 +333,7 @@ for pat in ("_workspaces/locks/", "_workspaces/autopilot.json", "build-*/"):
 
 # --- stray _workspaces trees (a script run from the wrong cwd) --------------------
 for d, dirs, _ in os.walk(ROOT):
-    dirs[:] = [x for x in dirs if x not in (".git", "docs", "node_modules") and not x.startswith("build")]
+    dirs[:] = sorted(x for x in dirs if x not in (".git", "docs", "node_modules") and not x.startswith("build"))
     if d.count(os.sep) - ROOT.count(os.sep) > 5:
         dirs[:] = []
         continue
@@ -340,7 +345,7 @@ for d, dirs, _ in os.walk(ROOT):
 # --- line endings --------------------------------------------------------------
 for base in (".claude", "spec", "_workspaces/tasks", "CLAUDE.md", ".gitattributes", ".gitignore"):
     path = os.path.join(ROOT, base)
-    files = [path] if os.path.isfile(path) else [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs]
+    files = [path] if os.path.isfile(path) else sorted(os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs)
     for f in files:
         if f.endswith((".md", ".py", ".txt", ".json")) or os.path.basename(f).startswith("."):
             data = open(f, "rb").read()
@@ -367,7 +372,7 @@ STALE = [r"doing/ is (now )?empty", r"only when doing", r"T092-T108", r"\bP11a\b
          r"next free number — list the directory"]
 for base in (".claude", "spec", "_workspaces/tasks", "CLAUDE.md"):
     path = os.path.join(ROOT, base)
-    files = [path] if os.path.isfile(path) else [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs]
+    files = [path] if os.path.isfile(path) else sorted(os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs)
     for f in files:
         # a real line break right after newline=" (shell-escaping accident) breaks the LF advice
         if f.endswith((".md", ".py")) and "harness_check" not in f and \
@@ -380,8 +385,8 @@ for base in (".claude", "spec", "_workspaces/tasks", "CLAUDE.md"):
                 if re.search(rx, line) and "replaced" not in line:
                     p(f"stale phrase /{rx}/ in {rel(f)}:{n}")
 # "hello world" allowed only when stating it is not used
-for d, _, fs in os.walk(os.path.join(ROOT, "_workspaces", "tasks")):
-    for f in fs:
+for d, _, fs in sorted(os.walk(os.path.join(ROOT, "_workspaces", "tasks"))):
+    for f in sorted(fs):
         if re.search(r"hello world", open(os.path.join(d, f), encoding="utf-8").read(), re.I):
             p(f"'hello world' in task {f} — use 'Xin chào thế giới'")
 

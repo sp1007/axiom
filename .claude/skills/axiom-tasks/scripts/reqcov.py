@@ -88,7 +88,7 @@ def main(argv):
     problems, reviews = [], []
     if not reqs:
         what = "no catalog" if reqs is None else "empty catalog (no REQ rows)"
-        print(f"{what} at {os.path.relpath(CATALOG, ROOT)} (created by tasks T092-T111)")
+        print(f"{what} at {taskctl.relp(CATALOG)} (created by tasks T092-T111)")
         if "--strict" in argv and "--allow-missing" not in argv:
             print("COVERAGE INCOMPLETE (catalogue missing; pass --allow-missing only before T110)")
             return 1

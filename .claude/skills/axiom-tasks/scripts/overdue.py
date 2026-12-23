@@ -35,6 +35,7 @@ import json
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import taskctl  # noqa: E402
@@ -107,7 +108,7 @@ def main():
     probe_early_min = int(state.get("probe_early_min", 20))
     session = taskctl.session_token() or state.get("session_id")
     tasks = taskctl.load_all([], allow_empty=True)
-    now = dt.datetime.now()
+    now = time.time()
     out = []
     for tid, r in sorted(state.get("running", {}).items()):
         base = {"id": tid, "agent": r.get("agent"), "stage": r.get("stage")}
@@ -128,14 +129,17 @@ def main():
                 limit = long_limits.get(stage, limit)
             if taskctl.ival(task["meta"], "timeout_min", 0) > 0:
                 limit = taskctl.ival(task["meta"], "timeout_min")
-        minutes = int((now - since).total_seconds() // 60)
+        # `since` is the writer's local time; `since_epoch` (absent in older entries) has no zone
+        epoch = r.get("since_epoch")
+        began = epoch if isinstance(epoch, (int, float)) else since.timestamp()
+        minutes = int((now - began) // 60)
         if minutes < min(limit + 1, probe_early_min, probe_min):
             continue
         last = newest_mtime(activity_paths(tid, task, r))
-        idle = None if last is None else min(minutes, int((now.timestamp() - last) // 60))
+        idle = None if last is None else min(minutes, int((now - last) // 60))
         # no file touched since the agent started: it may have died before doing anything
         # (2026-11-18: T164's first agent was silent for 80 min before the 45-min probe caught it)
-        untouched = last is None or last < since.timestamp()
+        untouched = last is None or last < began
         if minutes <= limit:
             # not overdue yet, but silent: after a rate limit or API error the agent may be dead in
             # this same session. A message is harmless to a live agent and resumes a dead one.

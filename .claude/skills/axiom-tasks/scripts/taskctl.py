@@ -122,6 +122,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -210,9 +211,10 @@ def is_linked_worktree():
 # ---------------------------------------------------------------- parsing
 
 def relp(path):
-    """Path relative to the repo root for messages; a path on another drive stays absolute."""
+    """Path relative to the repo root for messages, with forward slashes (the same text on Windows and
+    Linux); a path on another drive stays absolute."""
     try:
-        return os.path.relpath(path, ROOT)
+        return os.path.relpath(path, ROOT).replace(os.sep, "/")
     except ValueError:
         return path
 
@@ -297,12 +299,12 @@ def load_all(errors=None, allow_empty=False):
     for st in STATES:
         d = os.path.join(BOARD, st)
         if not os.path.isdir(d):
-            errs.append(f"missing board directory {os.path.relpath(d, ROOT)}")
+            errs.append(f"missing board directory {relp(d)}")
             continue
         for f in sorted(os.listdir(d)):
             p = os.path.join(d, f)
             if os.path.isdir(p):
-                errs.append(f"unexpected directory {os.path.relpath(p, ROOT)} in the board")
+                errs.append(f"unexpected directory {relp(p)} in the board")
                 continue
             if not f.endswith(".md"):
                 continue
@@ -322,12 +324,11 @@ def load_all(errors=None, allow_empty=False):
             meta.setdefault("status", st)
             tid = meta["id"]
             if tid in tasks:
-                errs.append(f"duplicate id {tid}: {os.path.relpath(tasks[tid]['path'], ROOT)} and "
-                            f"{os.path.relpath(p, ROOT)}")
+                errs.append(f"duplicate id {tid}: {relp(tasks[tid]['path'])} and {relp(p)}")
                 continue
             tasks[tid] = {"meta": meta, "body": body, "path": p, "dir": st}
     if not tasks and not allow_empty:
-        errs.append(f"board at {os.path.relpath(BOARD, ROOT)} has 0 tasks — wrong root or damaged board; "
+        errs.append(f"board at {relp(BOARD)} has 0 tasks — wrong root or damaged board; "
                     "never treat this as 'board finished'")
     if strict and errs:
         for e in errs:
@@ -339,6 +340,36 @@ def load_all(errors=None, allow_empty=False):
 def save(t):
     with open(t["path"], "w", encoding="utf-8", newline="\n") as fh:
         fh.write(dump(t["meta"], t["body"]))
+
+
+def start_record(i):
+    return os.path.join(LOCKS, f"start-{i}.json")
+
+
+def record_start(i, stamp):
+    """`started` of a task file is local time without a zone; the same instant in epoch seconds is
+    kept beside the locks (git-ignored, travels with the tree like the reports it is compared with)."""
+    os.makedirs(LOCKS, exist_ok=True)
+    with open(start_record(i), "w", encoding="utf-8", newline="\n") as fh:
+        json.dump({"started": stamp, "epoch": int(time.time())}, fh)
+
+
+def started_epoch(t):
+    """Start of the running attempt in epoch seconds, or 0 when unknown. A record that does not belong
+    to this `started` stamp (or none: a task started by an older taskctl) falls back to the stamp read
+    as local time."""
+    stamp = t["meta"].get("started", "")
+    try:
+        with open(start_record(t["meta"]["id"]), encoding="utf-8") as fh:
+            rec = json.load(fh)
+        if rec["started"] == stamp:
+            return float(rec["epoch"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        return _dt.datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        return 0
 
 
 def move(t, dest):
@@ -392,15 +423,20 @@ def own_paths(t):
 
 
 def unblock_lock():
-    """The active unblock lock (dict) or None; a lock older than the stale limit is ignored."""
+    """The active unblock lock (dict) or None; a lock older than the stale limit is ignored.
+    The age comes from `epoch` (seconds, the same in every time zone); `since` is the writer's local
+    time, for reading only. A lock without `epoch` (older taskctl) is aged by its file time."""
     if not os.path.exists(UNBLOCK_LOCK):
         return None
     try:
         lock = json.load(open(UNBLOCK_LOCK, encoding="utf-8"))
-        since = _dt.datetime.strptime(lock["since"], "%Y-%m-%d %H:%M:%S")
-    except (ValueError, KeyError, OSError):
+        lock["since"], lock.get("epoch")
+        epoch = lock.get("epoch")
+        if not isinstance(epoch, (int, float)):
+            epoch = os.path.getmtime(UNBLOCK_LOCK)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
         return {"id": "?", "since": "?", "paths": UNBLOCK_LOCK_PATHS}
-    if (_dt.datetime.now() - since).total_seconds() > UNBLOCK_LOCK_STALE_MIN * 60:
+    if time.time() - epoch > UNBLOCK_LOCK_STALE_MIN * 60:
         print(f"WARN stale unblock lock for {lock.get('id')} since {lock['since']} ignored "
               f"(run unblock-end {lock.get('id')})", file=sys.stderr)
         return None
@@ -549,7 +585,7 @@ def cmd_lint(files, tasks):
                 errs.append(f"{f}: missing '{k}'")
         tid = meta.get("id")
         if tid in tasks and os.path.abspath(tasks[tid]["path"]) != os.path.abspath(f):
-            errs.append(f"{f}: id {tid} already used by {os.path.relpath(tasks[tid]['path'], ROOT)}")
+            errs.append(f"{f}: id {tid} already used by {relp(tasks[tid]['path'])}")
         for d in meta.get("depends", []) if isinstance(meta.get("depends"), list) else []:
             if d not in tasks:
                 errs.append(f"{f}: unknown dependency {d}")
@@ -992,7 +1028,7 @@ def cmd_accept(tasks, tid, flags):
         log(t, "accept rolled back: git commit failed")
         move(t, "doing")
         die(f"{i}: git commit failed; task moved back to doing (fix the cause, rerun accept)", 1)
-    print("done:", os.path.relpath(t["path"], ROOT))
+    print("done:", relp(t["path"]))
     cleanup_task_builds(i)
 
 
@@ -1081,10 +1117,7 @@ def cmd_recover(tasks, tid, stage_arg, round_arg):
     st, rep_round = report_status(i)
     rep_round = rep_round or 0
     qa_newer = bool(verdict) and (rep_m is None or qa_m >= rep_m)
-    try:  # a report older than this attempt's start belongs to an earlier attempt
-        started = _dt.datetime.strptime(t["meta"].get("started", ""), "%Y-%m-%d %H:%M:%S").timestamp()
-    except ValueError:
-        started = 0
+    started = started_epoch(t)  # a report older than this attempt's start belongs to an earlier one
     fresh = rep_m is not None and rep_m >= started - 1
     if stage_arg or run.get("stage"):
         stage = stage_arg or run["stage"]
@@ -1126,6 +1159,9 @@ def cmd_recover(tasks, tid, stage_arg, round_arg):
         else:
             action, why = "requeue", ("no complete report written by this attempt "
                                       "(requeue --no-attempt; the next agent continues from the files)")
+    if foreign_worktree(os.path.join(ROOT, f"build-snap-{i}")):
+        print(f"NOTE build-snap-{i} was made by the other system; `taskctl snapshot {i}` recreates it",
+              file=sys.stderr)
     if action == "qa":  # the gate round is the round the report claims to have completed
         action = f"qa {max(rep_round, rnd if stage in ('fix', 'qa') else 0)}"
     print(f"{action}\t# {i} stage={stage} round={rnd}: {why}")
@@ -1143,11 +1179,94 @@ def snap_record_path(i):
     return os.path.join(LOCKS, f"snap-{i}.json")
 
 
+def foreign_path(p):
+    """True for a path in the other system's form (a drive path on Linux, a /path on Windows): git
+    wrote it on the other system, on a board that was copied or is shared with this one."""
+    return p.startswith("/") and not p.startswith("//") if os.name == "nt" else bool(re.match(r"^[A-Za-z]:", p))
+
+
+def foreign_worktree(d):
+    """The gitdir named by the .git file of worktree d when the other system made d, else None."""
+    try:
+        with open(os.path.join(d, ".git"), encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return None
+    target = text[len("gitdir:"):].strip() if text.startswith("gitdir:") else ""
+    return target if foreign_path(target) else None
+
+
+def worktree_records():
+    """[(admin directory, recorded path of the worktree's .git file)] of this repository."""
+    common = git("rev-parse", "--git-common-dir", check=False).stdout.strip()
+    base = os.path.join(ROOT, common, "worktrees") if common else ""
+    out = []
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        adm = os.path.join(base, name)
+        try:
+            with open(os.path.join(adm, "gitdir"), encoding="utf-8", errors="replace") as fh:
+                out.append((adm, fh.read().strip()))
+        except OSError:
+            continue
+    return out
+
+
+def record_name(d):
+    """Name of the worktree record that directory d itself points at (its .git file), or None."""
+    try:
+        with open(os.path.join(d, ".git"), encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return None
+    return text.replace("\\", "/").rstrip("/").split("/")[-1] if text.startswith("gitdir:") else None
+
+
+def drive_form(path):
+    """`D:/x` for both `D:\\x` and WSL's `/mnt/d/x` (NTFS ignores case), or None for another path."""
+    p = path.replace("\\", "/").rstrip("/")
+    m = re.match(r"^/mnt/([A-Za-z])(/.*)?$", p) or re.match(r"^([A-Za-z]):(/.*)?$", p)
+    return f"{m.group(1)}:{m.group(2) or ''}".casefold() if m else None
+
+
+def same_record(adm, target, d, own):
+    """Is the other system's record `adm` (its worktree's .git file at `target`) the record of the
+    directory d here? The two paths decide when both can be translated; else only d's own .git file
+    can tell. When in doubt: no (the record stays)."""
+    there = target.replace("\\", "/").rsplit("/", 1)[0]
+    if there.split("/")[-1] != os.path.basename(d):
+        return False
+    a, b = drive_form(there), drive_form(os.path.abspath(d))
+    if a and b:
+        return a == b
+    return own == os.path.basename(adm)
+
+
+def prune_worktrees(d, own=None):
+    """`git worktree prune` that keeps the records of the other system: git takes every path it cannot
+    read for a deleted worktree, so a plain prune on Linux would drop all Windows snapshots of a shared
+    tree (and the reverse). The other system's record of d itself is dropped (see same_record; `own`
+    is record_name(d), read before d was removed)."""
+    records = worktree_records()
+    if not any(foreign_path(t) for _a, t in records):
+        git("worktree", "prune", check=False)
+        return
+    for adm, target in records:
+        if os.path.exists(os.path.join(adm, "locked")):
+            continue
+        if foreign_path(target):
+            stale = same_record(adm, target, d, own)
+        else:
+            stale = not os.path.exists(os.path.join(adm, target))
+        if stale:
+            shutil.rmtree(adm, ignore_errors=True)
+
+
 def drop_worktree(d):
+    own = record_name(d)
     git("worktree", "remove", "--force", d, check=False)
     if os.path.exists(d):
         shutil.rmtree(d, ignore_errors=True)
-    git("worktree", "prune", check=False)
+    prune_worktrees(d, own)
 
 
 def prepare_snapshot(tasks, t, d):
@@ -1155,6 +1274,10 @@ def prepare_snapshot(tasks, t, d):
     problems, files) where `files` is the change set (listed generated inputs included)."""
     head = git("rev-parse", "HEAD").stdout.strip()
     refreshed = False
+    other = foreign_worktree(d)
+    if other:
+        print(f"{os.path.basename(d)} was made by the other system (gitdir {other}): recreating it "
+              "(its build directories are removed with it)")
     if os.path.isfile(os.path.join(d, ".git")):
         # refresh in place: tracked files back to HEAD, earlier copies of new files removed; ignored
         # files (the build directory inside the snapshot) are kept, so the rebuild is incremental
@@ -1166,7 +1289,7 @@ def prepare_snapshot(tasks, t, d):
     if not refreshed:
         if os.path.exists(d):
             drop_worktree(d)
-        git("worktree", "prune", check=False)
+        prune_worktrees(d)
         git("worktree", "add", "--detach", "-q", d, head)
     files, problems, notes = changeset(tasks, t, snapshot=True)
     copied = deleted = 0
@@ -1325,7 +1448,7 @@ def cmd_unblock_begin(tasks, tid):
         print("wait: unblock lock taken concurrently")
         raise SystemExit(3)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump({"id": i, "since": now(), "paths": UNBLOCK_LOCK_PATHS}, fh)
+        json.dump({"id": i, "since": now(), "epoch": int(time.time()), "paths": UNBLOCK_LOCK_PATHS}, fh)
     print(f"go: unblock lock taken for {i}")
 
 
@@ -1400,7 +1523,7 @@ def cmd_stuck(tasks, write):
         path = os.path.join(ROOT, "_workspaces", "STUCK.md")
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
-        print("written", os.path.relpath(path, ROOT))
+        print("written", relp(path))
     return True
 
 
@@ -1483,7 +1606,7 @@ def main(argv):
             die("--max needs an integer")
         for t in ready(tasks, n):
             m = t["meta"]
-            print(f"{m['id']}\t{m.get('owner')}\t{m.get('title')}\t{os.path.relpath(t['path'], ROOT)}")
+            print(f"{m['id']}\t{m.get('owner')}\t{m.get('title')}\t{relp(t['path'])}")
     elif cmd == "show":
         print(open(get(tasks, need_id())["path"], encoding="utf-8").read())
     elif cmd == "start":
@@ -1498,11 +1621,12 @@ def main(argv):
         t["meta"]["status"] = "doing"
         t["meta"]["attempts"] = str(ival(t["meta"], "attempts") + 1)
         t["meta"]["started"] = now()
+        record_start(t["meta"]["id"], t["meta"]["started"])
         if agent:
             t["meta"]["agent"] = agent
         log(t, f"started (attempt {t['meta']['attempts']}) {agent}")
         move(t, "doing")
-        print("doing:", os.path.relpath(t["path"], ROOT))
+        print("doing:", relp(t["path"]))
     elif cmd == "accept":
         cmd_accept(tasks, need_id(), rest)
     elif cmd == "finish":
@@ -1514,7 +1638,7 @@ def main(argv):
         t["meta"].pop("agent", None)
         log(t, "finished without commit (manual) -> done; run `taskctl commit` next")
         move(t, "done")
-        print("done:", os.path.relpath(t["path"], ROOT), "(not committed: run commit, or use accept)")
+        print("done:", relp(t["path"]), "(not committed: run commit, or use accept)")
     elif cmd in ("block", "requeue"):
         t = get(tasks, need_id())
         infra, free = "--infra" in rest, "--no-attempt" in rest
@@ -1534,7 +1658,7 @@ def main(argv):
         t["meta"].pop("agent", None)
         log(t, f"{cmd}: {reason}")
         move(t, "todo")
-        print(f"{cmd}ed:", os.path.relpath(t["path"], ROOT))
+        print(f"{cmd}ed:", relp(t["path"]))
     elif cmd == "unblock":
         t = get(tasks, need_id())
         m, k = t["meta"], key_of(t)
@@ -1580,7 +1704,7 @@ def main(argv):
         t["meta"]["finished"] = now()
         log(t, f"superseded by {by} -> done (no code of its own)")
         move(t, "done")
-        print("superseded:", os.path.relpath(t["path"], ROOT))
+        print("superseded:", relp(t["path"]))
     elif cmd == "covers":
         t = get(tasks, need_id())
         reqs = [r for r in rest[1:] if re.fullmatch(r"REQ-[A-Z0-9]+-\d+[a-z]?", r)]

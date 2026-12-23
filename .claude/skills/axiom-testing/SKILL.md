@@ -124,7 +124,8 @@ manifest is cached only when it declares every input with `cache-inputs: <paths 
 
 The runner builds nothing: build first. The build that counts for a task is the one in its snapshot
 (`taskctl.py snapshot <ID>` → `build-snap-<ID>/`, build directory `build-snap-<ID>/build`), so the
-runner takes `--compiler <path>` (default `build/axiom0.exe`, env `AXIOM0`) and is run from inside
+runner takes `--compiler <path>` (env `AXIOM0`; default `build/axiom0.exe` on Windows, `build/axiomc2` on
+Linux, which has no axiom0; `build/axiomc2` is `build/axiomc2.exe` on Windows) and is run from inside
 the snapshot for a verdict. Generated live-source bundles (selfhost `tests/selfhost/**/gen_*.py` and
 allowlisted std/conformance/perf generators in `tools/gen_selfhost_bundles.py`, all recorded in
 `tests/selfhost/generated-files.txt`) are git-ignored build products, regenerated on demand by

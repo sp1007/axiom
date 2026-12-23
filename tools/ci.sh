@@ -19,7 +19,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CMAKE_ROOT="$ROOT"
 if command -v cygpath >/dev/null 2>&1; then
     CMAKE_ROOT="$(cygpath -w "$ROOT")"
-elif command -v wslpath >/dev/null 2>&1; then
+elif command -v wslpath >/dev/null 2>&1 && ! command -v cmake >/dev/null 2>&1; then
+    # only the Windows cmake.exe needs a Windows path; a Linux cmake inside WSL keeps the Linux one
     CMAKE_ROOT="$(wslpath -w "$ROOT")"
 fi
 CMAKE_ROOT="${CMAKE_ROOT//\\//}"

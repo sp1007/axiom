@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T651, T651l]
 priority: 12
-status: todo
-attempts: 0
-paths: [std/core/host.ax, std/sys/windows/process.ax, std/sys/linux/process.ax, std/sys/windows/fs.ax, std/sys/linux/fs.ax, std/path, std/fs/fs.ax, std/process/memory.ax, compiler/interp, tests/std/host_services, tests/std/path]
+status: doing
+attempts: 1
+paths: [std/core/host.ax, std/sys/windows/process.ax, std/sys/linux/process.ax, std/sys/windows/fs.ax, std/sys/linux/fs.ax, std/path, std/fs/fs.ax, std/process/memory.ax, compiler/interp, compiler/lir/builder.ax, compiler/types/check/items.ax, tests/std/host_services, tests/std/path]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/SPEC-04-core-extensibility.md]
 covers: [REQ-OWNER-015]
+started: 2026-12-24 05:25:27
+agent: T651e-impl
 ---
 # T651e — E16.9 — Host services for the compiler and std: system kind, memory peak, self-start; paths per system
 
@@ -49,3 +51,5 @@ covers: [REQ-OWNER-015]
 - 2026-12-23 orchestrator (T651l): two more items in scope. (1) T651l asks `host.metadata` for "the entry itself, not the link target" through marker words in `out`; replace this by a
   real function `host.link_metadata` in `std/core/host.ax`, both providers and the interpreter, and use it in `std.fs.remove_dir_all`; `tests/std/fs_links` must keep passing unchanged.
   (2) `std.fs.read_dir` on Linux builds `DirEntry.path()` with a backslash, which names nothing there; use the separator of the system.
+- 2026-12-24 05:25:27 started (attempt 1) T651e-impl
+- 2026-12-24 orchestrator: paths += compiler/lir/builder.ax, compiler/types/check/items.ax, only for the host function name tables (asked by the implementer)

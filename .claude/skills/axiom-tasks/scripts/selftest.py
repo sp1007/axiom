@@ -9,13 +9,17 @@ throw-away repositories under the system temp directory and drives them there:
     B  copy of the real board   — validate, duplicate ids, task template, harness_check
     C  tiny boards              — wrong root, empty board, stuck, finished, guard hook
     D  generated selfhost bundles — snapshot regeneration, accept staging, REGATE, legacy
+    E  fullrun — memgate bookkeeping
+    F  a board made on the other system (Windows <-> Linux) — foreign worktrees, lock time zones
 Run it after every change to taskctl.py, bundles.py, autopilot.py, overdue.py, reqcov.py, harness_check.py or
 .claude/hooks/guard.py. --keep leaves the temporary repositories for inspection.
 """
 import datetime as dt
 import glob
+import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -295,6 +299,7 @@ def test_a(a):
     write(a, "_workspaces/reports/T003-report.md", "# T003\n## Files changed\n- src/parser/broken.c\n\nSTATUS: COMPLETE round=0\n")
     write(a, "_workspaces/reports/T003-qa.md", "VERDICT: PASS\n")
     hook = write(a, ".git/hooks/pre-commit", "#!/bin/sh\necho hook says no >&2\nexit 1\n")
+    os.chmod(hook, 0o755)   # git on Linux ignores a hook without the execute bit
     rc, out = tc(a, "accept", "T003")
     check("A4-05 failed git commit rolls the task back to doing with a clean index",
           rc == 1 and where(a, "T003")[0] == "doing" and "status: doing" in where(a, "T003")[1]
@@ -452,6 +457,11 @@ def test_a(a):
         "T009": {"agent": "T009-impl", "stage": "impl", "round": 0, "since": since(390), "session": sess}}
     json.dump(stj, open(os.path.join(a, "_workspaces", "autopilot.json"), "w", encoding="utf-8"))
     old = time.time() - 3 * 3600
+    # tools/ holds a copy of gen_selfhost_bundles.py that keeps the mtime of the checkout: T009 must not
+    # look active only because this tree was checked out recently
+    for d, _, fs in os.walk(os.path.join(a, "tools")):
+        for f in fs:
+            os.utime(os.path.join(d, f), (time.time() - 7 * 3600,) * 2)
     write(a, "src/mir/m.c", "x\n", mtime=old)
     os.utime(os.path.join(a, "src", "diag", "codes.def"), (old, old))
     rc, out = od(a, env=env2)
@@ -585,18 +595,25 @@ def test_b():
     rc, out = tc(b, "status")
     check("A4-03 every other command refuses a board with duplicate ids (exit 2)", rc == 2 and "duplicate id" in out, out[-300:])
     hc = [sys.executable, os.path.join(b, SCRIPTS, "harness_check.py")]
+    hc_env = dict(BASE_ENV)
+    if os.name != "nt" and not shutil.which("python"):
+        # the configured hook runs `python` (ADR-0068 D7: python-is-python3); a shim for this run only
+        shim = os.path.join(TR, "shim")
+        os.makedirs(shim, exist_ok=True)
+        os.symlink(sys.executable, os.path.join(shim, "python"))
+        hc_env["PATH"] = shim + os.pathsep + hc_env.get("PATH", "")
     installed = "guard.py" in open(os.path.join(REAL, ".claude", "settings.json"), encoding="utf-8").read()
     proposals = sorted(glob.glob(os.path.join(REAL, "_workspaces", "audit", "*", "proposed-settings.json")))
     if not installed:
         # the hook is opt-in (only the owner installs it): its absence is a visible WARN, not a problem
-        rc, out = sh(hc, b)
+        rc, out = sh(hc, b, hc_env)
         check("harness_check mentions a settings.json without the guard hook (WARN, not silenced)",
               "guard hook (guard.py) not enabled" in out
               and "PROBLEM .claude/settings.json: optional" not in out, out[-400:])
         if proposals:
             shutil.copy2(proposals[-1], os.path.join(b, "proposed-settings.json"))
             hc += ["--settings", os.path.join(b, "proposed-settings.json")]
-    rc, out = sh(hc, b)
+    rc, out = sh(hc, b, hc_env)
     check("harness_check reports the duplicate id", rc == 1 and f"duplicate id {dup_id}" in out, out[-600:])
     os.remove(os.path.join(todo, "T999-dup.md"))
 
@@ -635,22 +652,30 @@ def test_b():
 
     # stray tree detection, T224 rule, docs staged
     os.makedirs(os.path.join(b, "tools", "_workspaces", "tasks", "todo"))
-    rc, out = sh(hc, b)
+    rc, out = sh(hc, b, hc_env)
     check("A4-01 harness_check flags a stray _workspaces tree", "stray directory tools/_workspaces" in out, out[-600:])
     shutil.rmtree(os.path.join(b, "tools"))
     write(b, "docs/base/specs/owner-new.md", "x\n")
     sh(["git", "add", "-f", "docs/base/specs/owner-new.md"], b)
-    rc, out = sh(hc, b)
+    rc, out = sh(hc, b, hc_env)
     check("harness_check flags a staged docs/ file", "owner file staged: docs/base/specs/owner-new.md" in out, out[-600:])
     sh(["git", "restore", "--staged", "docs/base/specs/owner-new.md"], b)
     os.remove(os.path.join(b, "docs/base/specs/owner-new.md"))
-    rc, out = sh(hc, b)
+    rc, out = sh(hc, b, hc_env)
     own = [ln for ln in out.splitlines() if ln.startswith("PROBLEM")
            and (installed or proposals or ".claude/settings.json" not in ln)]
     check("harness_check on the clean copy (installed or proposed settings): no problems, hook run end-to-end",
           not own and "not exercised" not in out, out[-600:])
     print("     harness_check(B copy) last line:", out.splitlines()[-1] if out else "")
-    rc, out = sh(hc, os.path.join(b, "spec"))
+    if os.name != "nt" and (installed or proposals):
+        bare = os.path.join(TR, "bare")      # git and bash, no python
+        os.makedirs(bare)
+        for tool in ("git", "bash", "sh"):
+            os.symlink(shutil.which(tool), os.path.join(bare, tool))
+        rc, out = sh(hc, b, dict(BASE_ENV, PATH=bare))
+        check("harness_check reports a hook that needs `python` when there is none",
+              rc == 1 and "guard hook runs `python`, which is not on PATH" in out, out[-600:])
+    rc, out = sh(hc, os.path.join(b, "spec"), hc_env)
     check("A4-01 harness_check from a subdirectory checks the same repo", "stray" not in out and "0 tasks" not in out, out[-300:])
 
 
@@ -1024,6 +1049,8 @@ def test_e():
     b5, b6 = "b5_selfbuild_O1", "b6_selfbuild_low_memory"
     rc, out = fr("plan", "--full")
     check("T793 fullrun plan names the B6 low-memory self-build", rc == 0 and "B6 --low-memory self-build" in out, out)
+    exe = "build/axiomc2.exe " if os.name == "nt" else "build/axiomc2 "
+    check("fullrun plan names the compiler of this system", "--compiler " + exe in out, out)
     fr("start")
     check("T793 a new sweep carries b6_required", running().get("b6_required") is True)
     rows((b5, "PASS"))
@@ -1046,6 +1073,172 @@ def test_e():
     check("T793 finish --clean accepted with a passing B6", rc == 0 and running() is None, out)
 
 
+# =============================================================== repo F (board of the other system)
+def test_f():
+    f = new_repo("F")
+    for i, pri in (("T001", 20), ("T002", 21), ("T003", 22), ("T004", 23)):
+        write(f, f"_workspaces/tasks/todo/{i}-x.md", task(i, pri, [], [f"p{i}"]))
+    shutil.copy2(os.path.join(REAL, "tools", "ci.sh"), os.path.join(f, "tools", "ci.sh"))
+    commit_all(f)
+    here = f.replace("\\", "/")
+    # the same directory as the other system would name it, when a translation exists
+    m = re.match(r"^([A-Za-z]):(.*)$", here) if os.name == "nt" else re.match(r"^/mnt/([a-z])(/.*)$", here)
+    if os.name == "nt":
+        other, elsewhere = f"/mnt/{m.group(1).lower()}{m.group(2)}", "/mnt/x/else"
+    else:
+        other, elsewhere = (f"{m.group(1).upper()}:{m.group(2)}" if m else "X:/repo"), "X:/else"
+
+    rc, out = tc(f, "next")
+    check("next prints a forward-slash path", out.endswith("\t_workspaces/tasks/todo/T001-x.md"), out)
+    rc, out = sh([sys.executable, os.path.join(f, SCRIPTS, "reqcov.py")], f)
+    check("reqcov prints a forward-slash path", "at spec/requirements/CATALOG.md" in out, out)
+
+    for i in ("T001", "T002"):
+        tc(f, "start", i)
+        tc(f, "snapshot", i)
+
+    def admin(name):
+        return os.path.join(f, ".git", "worktrees", name)
+
+    def record(name, where, lock=False):
+        """A worktree record `name` for the directory `where`, as git writes it."""
+        write(f, f".git/worktrees/{name}/gitdir", f"{where}/.git\n")
+        write(f, f".git/worktrees/{name}/HEAD", sh(["git", "rev-parse", "HEAD"], f)[1] + "\n")
+        write(f, f".git/worktrees/{name}/commondir", "../..\n")
+        if lock:
+            write(f, f".git/worktrees/{name}/locked", "held\n")
+
+    def foreign(tid):
+        """Make build-snap-<tid> and its record look as if the other system had created them."""
+        name = f"build-snap-{tid}"
+        record(name, f"{other}/{name}")
+        os.remove(os.path.join(f, name, ".git"))   # git marks it hidden on Windows: not writable in place
+        write(f, f"{name}/.git", f"gitdir: {other}/.git/worktrees/{name}\n")
+
+    def recorded(tid):
+        p = os.path.join(admin(f"build-snap-{tid}"), "gitdir")
+        return open(p, encoding="utf-8").read().strip() if os.path.exists(p) else ""
+
+    foreign("T001")
+    foreign("T002")
+    record("build-snap-T0011", f"{elsewhere}/build-snap-T001")   # live tree of the other system elsewhere
+    record("gone", f"{here}/gone")
+    record("held", f"{here}/held", lock=True)
+    rc, out = tc(f, "recover", "T001")
+    check("recover names a snapshot made by the other system", "NOTE build-snap-T001" in out, out)
+    rc, out = tc(f, "snapshot", "T001")
+    check("snapshot recreates a snapshot made by the other system and says so",
+          rc == 0 and "made by the other system" in out and recorded("T001").startswith(here[:2])
+          and sh(["git", "rev-parse", "HEAD"], os.path.join(f, "build-snap-T001"))[0] == 0, out + recorded("T001"))
+    check("the other system's record of another snapshot survives", recorded("T002").startswith(other),
+          recorded("T002"))
+    check("a record of the same directory name elsewhere survives", os.path.isdir(admin("build-snap-T0011")))
+    check("a stale record of this system is pruned beside foreign ones", not os.path.exists(admin("gone")))
+    check("a locked record survives", os.path.isdir(admin("held")))
+    rc, out = tc(f, "snapshot", "T002", "--remove")
+    check("snapshot --remove drops a snapshot of the other system and its record",
+          rc == 0 and not os.path.exists(os.path.join(f, "build-snap-T002")) and recorded("T002") == "", out)
+    tc(f, "snapshot", "T001", "--remove")
+    check("removal keeps the same-name record elsewhere", os.path.isdir(admin("build-snap-T0011")))
+
+    sys.path.insert(0, os.path.join(f, SCRIPTS))
+    spec = importlib.util.spec_from_file_location("taskctl_f", os.path.join(f, SCRIPTS, "taskctl.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sys.path.pop(0)
+    check("D:/ and /mnt/d name the same place, others are not translated",
+          mod.drive_form("D:\\A b\\x") == mod.drive_form("/mnt/d/a b/x/") is not None
+          and mod.drive_form("/mnt/d/x") != mod.drive_form("/mnt/c/x") and mod.drive_form("/home/u/x") is None)
+
+    # ---- time zones: POSIX TZ values work for both C runtimes (AHEAD = UTC+7, BEHIND = UTC)
+    ahead, behind = dict(BASE_ENV, TZ="AHD-7"), dict(BASE_ENV, TZ="UTC0")
+    lock = os.path.join(f, "_workspaces", "locks", "unblock.json")
+    tc(f, "block", "T004", "--reason", "x", env=behind)
+    for writer, reader, label in ((behind, ahead, "behind"), (ahead, behind, "ahead")):
+        rc, out = tc(f, "unblock-begin", "T004", env=writer)
+        rc, out = tc(f, "status", env=reader)
+        check(f"a live unblock lock written {label} of the reader holds",
+              "[unblock running] T004" in out and "stale" not in out, out)
+        data = json.load(open(lock, encoding="utf-8"))
+        write(f, "_workspaces/locks/unblock.json", json.dumps(dict(data, epoch=data["epoch"] - 4 * 3600)))
+        rc, out = tc(f, "status", env=reader)
+        check(f"a 4 hour old lock written {label} of the reader is stale", "stale unblock lock" in out, out)
+        os.remove(lock)
+    old = {"id": "T004", "since": "2000-01-01 00:00:00"}       # a lock of the older taskctl: no epoch
+    write(f, "_workspaces/locks/unblock.json", json.dumps(old))
+    rc, out = tc(f, "status")
+    check("a lock without epoch and a fresh file time holds", "[unblock running] T004" in out, out)
+    os.utime(lock, (time.time() - 5 * 3600,) * 2)
+    rc, out = tc(f, "status")
+    check("a lock without epoch and an old file time is stale", "stale unblock lock" in out, out)
+    os.remove(lock)
+
+    for writer, reader, label in ((behind, ahead, "behind"), (ahead, behind, "ahead")):
+        tc(f, "start", "T003", env=writer)
+        write(f, "_workspaces/reports/T003-report.md", "STATUS: COMPLETE round=0\n")
+        rc, out = tc(f, "recover", "T003", env=reader)
+        check(f"recover reads a fresh report the same in a zone {label}", out.startswith("qa 0"), out)
+        os.utime(os.path.join(f, "_workspaces/reports/T003-report.md"), (time.time() - 3600,) * 2)
+        rc, out = tc(f, "recover", "T003", env=reader)
+        check(f"recover ignores an older report in a zone {label}", "requeue" in out, out)
+        tc(f, "requeue", "T003", "--no-attempt", "--reason", "x")
+    tc(f, "start", "T003")
+    os.remove(os.path.join(f, "_workspaces", "locks", "start-T003.json"))   # started by an older taskctl
+    write(f, "_workspaces/reports/T003-report.md", "STATUS: COMPLETE round=0\n")
+    rc, out = tc(f, "recover", "T003")
+    check("recover works for a task without a start record", out.startswith("qa 0"), out)
+
+    ap(f, "init", "--cron", "c", env=behind)
+    ap(f, "run", "T001", "--stage", "impl", "--agent", "a", env=behind)
+    rc, out = od(f, env=ahead)
+    check("overdue: an entry written in another zone has its true age", out == "none overdue", out)
+    state = os.path.join(f, "_workspaces", "autopilot.json")
+    data = json.load(open(state, encoding="utf-8"))
+    data["running"]["T001"]["since_epoch"] -= 1000 * 60
+    write(f, "_workspaces/autopilot.json", json.dumps(data))
+    rc, out = od(f, env=ahead)
+    check("overdue: the epoch of an entry decides", "1000 min" in out and "kill" in out, out)
+    del data["running"]["T001"]["since_epoch"]
+    write(f, "_workspaces/autopilot.json", json.dumps(data))
+    rc, out = od(f, env=behind)
+    check("overdue: an older entry without epoch is read as local time", out == "none overdue", out)
+    ap(f, "infra-fail", env=behind)
+    rc, out = ap(f, "backoff", env=ahead)
+    check("backoff holds for a reader ahead of the writer", rc == 3 and "30 min left" in out + " 31", out)
+    data = json.load(open(state, encoding="utf-8"))
+    data["backoff_epoch"]["epoch"] -= 3600
+    write(f, "_workspaces/autopilot.json", json.dumps(data))
+    rc, out = ap(f, "backoff", env=behind)
+    check("backoff that is over is over", rc == 0, out)
+    del data["backoff_epoch"]
+    data["backoff_until"] = "2999-01-01 00:00"
+    write(f, "_workspaces/autopilot.json", json.dumps(data))
+    rc, out = ap(f, "backoff")
+    check("backoff without epoch (older state) still holds", rc == 3, out)
+
+    # ---- tools/ci.sh in WSL: the root becomes a Windows path only for a Windows cmake
+    if os.name != "nt":
+        def ci(linux_cmake):
+            stubs = os.path.join(TR, "ci-linux" if linux_cmake else "ci-windows")
+            os.makedirs(stubs)
+            for tool in ("bash", "dirname"):
+                os.symlink(shutil.which(tool), os.path.join(stubs, tool))
+            cmake = 'echo "cmake $*"; exit 9'
+            tools = {"wslpath": "echo W:/converted", "ninja": "exit 0", "gcc": "exit 0",
+                     "cmake" if linux_cmake else "cmake.exe": cmake}
+            for name, text in tools.items():
+                os.chmod(write(stubs, name, "#!/usr/bin/env bash\n" + text + "\n"), 0o755)
+            os.symlink(shutil.which("env"), os.path.join(stubs, "env"))
+            return sh([os.path.join(stubs, "bash"), os.path.join(f, "tools", "ci.sh")], f,
+                      dict(BASE_ENV, PATH=stubs))[1]
+
+        out = ci(True)
+        check("ci.sh keeps the Linux root for a Linux cmake", f"-S {f}/bootstrap/axiom0" in out, out)
+        out = ci(False)
+        # ci.sh puts an installed MSYS2 before PATH: its real cmake.exe may answer instead of the stub
+        check("ci.sh converts the root for the Windows cmake", "W:/converted/bootstrap/axiom0" in out, out)
+
+
 def main():
     rmtree(TR)
     os.makedirs(TR)
@@ -1055,6 +1248,7 @@ def main():
     test_c()
     test_d()
     test_e()
+    test_f()
     bad = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(bad)}/{len(results)} checks passed")
     for n in bad:
@@ -1062,7 +1256,7 @@ def main():
     if "--keep" in sys.argv:
         print("kept:", TR)
     else:
-        for name in ("A", "B", "C", "D", "E"):  # drop snapshot worktrees cleanly before deleting
+        for name in ("A", "B", "C", "D", "E", "F"):  # drop snapshot worktrees cleanly before deleting
             sh(["git", "worktree", "prune"], os.path.join(TR, name))
         rmtree(TR)
     return 1 if bad else 0
