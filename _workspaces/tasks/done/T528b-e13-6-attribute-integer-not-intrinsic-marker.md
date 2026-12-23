@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528a, T558b]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/mir/builder.ax, tests/link/fixed_addr_image, tests/run/attr_int_fn]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0065-fixed-address-image-emission.md]
 covers: [REQ-OWNER-003]
 started: 2026-12-23 20:14:37
-agent: T528b-impl
+finished: 2026-12-24 01:34:48
 ---
 # T528b — E13.6 — An integer in @at / @align / @section-like attributes is not an intrinsic code (functions silently not emitted)
 
@@ -56,3 +56,4 @@ The address is also cut to 32 bits before the test (T528a-qa round 2): a placed 
 - 2026-12-23 created by architect (T528a-qa F2)
 - 2026-12-23 architect (unblock-T528a): addresses above 32 bits are cut before the intrinsic test (T528a-qa round 2)
 - 2026-12-23 20:14:37 started (attempt 1) T528b-impl
+- 2026-12-24 01:34:48 accepted by QA -> done

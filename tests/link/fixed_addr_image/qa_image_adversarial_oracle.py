@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """T528a QA adversarial cases for `@at` placement in freestanding images. Python 3 standard library only.
 
-Usage: qa_image_adversarial_oracle.py <compiler> <tmp> <root> order|many|mixed|container|named|archive|lowfn
+Usage: qa_image_adversarial_oracle.py <compiler> <tmp> <root> order|many|mixed|container|named|archive|lowfn|intaddr
 """
 
 import os
@@ -298,12 +298,48 @@ def lowfn(compiler, tmp):
         check(struct.pack("<I", 40) in data[:0x48], "handler body at offset 0 of the image", "len %d" % len(data))
 
 
+def intaddr(compiler, tmp):
+    """T528b: a placed, unreferenced `fn` whose address decodes as an intrinsic code (also after truncation to 32 bits)
+    is in the image. A marker static 0x40 below it fixes the image start, so the body must sit at offset 0x40."""
+    low = (0x100, 0x800, 0x1000, 0x1001, 0x1008, 0x1100, 0x1800, 0x2000, 0x2100, 0x3000, 0x3100)
+    high = (0x100001000, 0x700002000, 0xFFFF800000001000)
+    for addr in low + high:
+        name = "int_addr_%x" % addr
+        src = os.path.join(tmp, name + ".ax")
+        lines = [
+            "module qa_int_addr",
+            "",
+            "@at(0x%x)" % (addr - 0x40),
+            "unsafe static mut MARK: u8 = 0xA5u8;",
+            "",
+            "@at(0x%x)" % addr,
+            "pub unsafe fn reset_handler() -> u32 {",
+            "    0x5A17C0DEu32",
+            "}",
+            "",
+            "@entry",
+            "pub fn _start() -> i32 {",
+            "    3i32",
+            "}",
+        ]
+        with open(src, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        raw = os.path.join(tmp, name + ".bin")
+        rc, out = build(compiler, [src], raw, ["--format", "bin"])
+        check(rc == 0, name + " build", out)
+        if rc == 0:
+            data = open(raw, "rb").read()
+            at = data.find(struct.pack("<I", 0x5A17C0DE))
+            check(data[:1] == b"\xa5", name + " image start", "len %d" % len(data))
+            check(0x40 <= at < 0x88, name + " handler body at its address", "offset %d, len %d" % (at, len(data)))
+
+
 def main():
     compiler = os.path.abspath(sys.argv[1])
     tmp = os.path.abspath(sys.argv[2])
     os.makedirs(tmp, exist_ok=True)
     case = sys.argv[4]
-    {"order": order, "many": many, "mixed": mixed, "container": container, "named": named, "archive": archive, "lowfn": lowfn}[case](compiler, tmp)
+    {"order": order, "many": many, "mixed": mixed, "container": container, "named": named, "archive": archive, "lowfn": lowfn, "intaddr": intaddr}[case](compiler, tmp)
     if FAILS:
         print("QA-FIXED-IMAGE %s failed: %d" % (case, len(FAILS)))
         return 1
