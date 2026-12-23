@@ -23,6 +23,8 @@ New owner requirements are appended here with the next id.
 
 | REQ-OWNER-013 | ownership | v1-full | Reading the payload of a value behind a `view` or `mut_view` needs no extra syntax: `match p.r { Option.Some(q) => q.x, ... }` (also `if let`, `while let`, `let ... else`) works as written and moves nothing when the payload is only read; the programmer never has to remember `match view(p.r)`. Only a by-value use of the binding is a move and is checked as one | owner 2026-12-23; ADR-0067 D3 | T588 |
 
+| REQ-OWNER-014 | ergonomics | v1-full | Writing Axiom stays simple for people and for AI: the language does not gain rules, syntax or annotations that users must remember when the compiler can work the matter out itself. The obvious way to write something is correct; if it cannot be accepted, the diagnostic says exactly what to write instead | owner 2026-12-23 | T589 |
+
 Note: rows referencing tasks will be completed with `covers:` entries by T111.
 
 Status note 2026-10-01 (audit 2026-09-30, ADR-0002..0006): no owner requirement was dropped,

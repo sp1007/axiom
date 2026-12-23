@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [compiler/own, compiler/diag, compiler/mir/drop.ax, std, tests/run/move_out_view, tests/ui/move_out_view]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-50-unsafe-ub-ffi.md, spec/diagnostics.md, spec/decisions/ADR-0067-move-out-of-views.md]
-covers: [REQ-CAP-024]
+covers: [REQ-CAP-024, REQ-OWNER-014]
 timeout_min: 300
 ---
 # T589 — E14.6 — Reject moves out of a `view` (double drop in safe code)
@@ -48,6 +48,7 @@ The same happens in methods (`self.r` with `self: view<Self>`), with a view stor
 ## Acceptance
 - [ ] `tests/ui/move_out_view`: every form above and in the Goal is rejected at the right span, one error per move; `dup<T>` is rejected without a bound.
 - [ ] No program that only reads a pattern binding is rejected; for `eat(q)` the error is at `eat(q)`, not at the `match`.
+- [ ] The help of every new error shows the exact replacement text for that place (REQ-OWNER-014).
 - [ ] A struct that stores a `mut_view<i32>` cannot be duplicated with `*p` (two live `mut_view`s of one `i32` at HEAD).
 - [ ] `tests/run/move_out_view` (interp, native, native-O1; exact stdout): the valid counterparts (`T: Copy`, `clone()`, `match p.r` with bindings that are only read, `match view(p.r)`, `_` patterns, `Copy` fields
   of a droppable struct, a method call on `p.r`) work and drop each `R` once.

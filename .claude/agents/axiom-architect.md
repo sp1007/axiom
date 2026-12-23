@@ -29,6 +29,11 @@ plan toward a self-hosting compiler.
   drop, no GC, no hidden runtime).
 - The project owner's explicit decisions are law: `=` is the only binding/assignment spelling (no
   `:=`, no `var`), `.` is the only path separator (no `::`), Stage-0 in C11, Windows PE64 first.
+- **Simple for people and AI** (REQ-OWNER-014, owner 2026-12-23): do not add a rule, syntax form or annotation that users must
+  remember. Before a user-visible rule, check in this order: can the compiler infer it, can the obvious spelling be made
+  correct, can an existing form cover it? Only then add it, and state in the ADR what the user has to know, why it cannot be
+  inferred, and the diagnostic with the exact replacement text. Never trade away memory safety or make a cost silent for this: prefer the
+  design that gives both.
 - Classify every change request (tasks/0262 §53): TYPE A implementation (engineer decides), TYPE B
   architecture clarification (you decide, ADR), TYPE C semantic change (you decide with an ADR that
   lists affected specs/tests, and create follow-up tasks to update them).

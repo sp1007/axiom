@@ -7,6 +7,9 @@ Tài liệu thiết kế gốc: `docs/base/specs`, `docs/base/tasks` (rất lớ
 **Quy ước cú pháp bắt buộc:** gán/khai báo chỉ dùng `=` (không có `:=`, không có `var`); phân giải
 namespace/thư viện chỉ dùng `.` (không có `::`). Chi tiết: skill `axiom-syntax`.
 
+**Nguyên tắc thiết kế ngôn ngữ (REQ-OWNER-014):** viết code phải đơn giản cho người và AI; không sinh thêm quy tắc, cú pháp hay chú thích
+bắt người dùng phải nhớ khi compiler tự suy ra được. Cách viết hiển nhiên phải đúng; nếu buộc phải báo lỗi thì chỉ rõ cần viết gì thay thế.
+
 ## Harness: Axiom compiler
 
 **Mục tiêu:** Xây compiler Axiom từ spec → Stage-0 `axiom0` (C11, Windows x64 PE trước) → self-hosting
@@ -73,3 +76,4 @@ Câu hỏi đơn giản có thể trả lời trực tiếp.
 | 2026-12-20 | Thay vai trò của model Hydrogen bằng Helium (`Gemini 4 Helium (Medium/High)` / `gemini-4-helium-medium`, `gemini-4-helium-high`) trong quy tắc phân luồng model Antigravity | AGENTS.md, CLAUDE.md | Yêu cầu chủ dự án |
 | 2026-12-22 | Dọn file tạm của agent ở `_workspaces/` (log, json, csv, thư mục `T*_tmp`, danh sách id full run) và đưa vào `.gitignore`; log được spec/baseline trích dẫn thì commit bằng `git add -f` | .gitignore, CLAUDE.md | Chủ dự án: danh sách file thay đổi quá dài |
 | 2026-12-22 | Quy hoạch model theo rủi ro: viết code dùng Sonnet; Opus chỉ cho spec/ADR, phần lỗi âm thầm gây mất an toàn (ownership, drop, trait, state machine) và nền móng nhiều task dựa vào; code bảo mật dùng Sonnet nhưng gate Opus; gate phase chạy Sonnet, duyệt Opus; task bị park khi chạy Sonnet thì chạy lại bằng Opus (T563) | axiom-tasks, axiom-compiler, agents/axiom-architect, board | Chủ dự án: tiết kiệm token |
+| 2026-12-23 | Thêm nguyên tắc REQ-OWNER-014 (đơn giản cho người và AI) và REQ-OWNER-013 (`match p.r` qua view chỉ đọc thì không cần `view(...)`, ADR-0067 D3 sửa) | OWNER.md, CATALOG.md, SPEC-11, axiom-architect, axiom-syntax, CLAUDE.md, T588–T590, T594 | Chủ dự án: cú pháp phải nhớ thêm gây phiền phức khi viết code |

@@ -11,6 +11,9 @@ fixed the ambiguity. These rules override every example in `docs/base/`. Why: on
 write each construct makes code easier for humans and AI to read/generate and removes a whole class
 of "which form is right?" confusion.
 
+Owner principle (REQ-OWNER-014): code must stay simple to write for people and AI. Do not introduce syntax or rules users must
+remember when the compiler can infer them; an error message shows the exact text to write instead.
+
 Semantics are NOT changed by these rules — only spelling. When you port an example from the
 specs, translate it with the table below and keep its meaning.
 
