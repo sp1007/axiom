@@ -52,7 +52,7 @@ Modules under `compiler/` are split into **core** modules and **session layers**
 
 ---
 
-## 3. Module Map (All 44 Directories under `compiler/`)
+## 3. Module Map (All 45 Directories under `compiler/`)
 
 Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archcheck_rules.txt) (`kernel -> source -> diag -> lex -> syntax -> resolve -> hir -> types -> traits -> mir -> own -> verify -> interp|opt -> lir -> abi -> target/x64 -> obj -> link -> driver`, plus `backend` and Architecture 2.0 / tooling subsystems).
 
@@ -67,6 +67,7 @@ Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archchec
 | `compiler/diag/` | Diagnostic codes, `DiagSink`, `DiagBuffer`, human/JSON formatters | `diag_new`, `diag_sink_new`, `diag_buf_new` | `diag` | Core |
 | `compiler/docgen/` | Documentation extraction & contract model | `doc_param_contract_empty` | `driver` (tooling) | Core |
 | `compiler/driver/` | CLI option parsing, stage orchestration, subcommand dispatch | `driver_execute_inspect`, `opts_mul_usize` | `driver` | Core |
+| `compiler/elf/` | Static Linux x86-64 ELF executables: image writer, `_start` and runtime stubs over the `compiler/link` link model (SPEC-80) | `elf_link_to_buf`, `elf_write_image` | `link` | Core |
 | `compiler/fmt/` | CST trivia, Wadler-Lindig printer & formatter verification | `doc_engine_init`, `fmt_verify_stats_empty` | `driver` (tooling) | Core |
 | `compiler/hir/` | High-level IR definitions and AST-to-HIR lowering | `lower_ast`, `hir_postprocess_items` | `hir` | Core |
 | `compiler/incremental/` | Four-tier 128-bit fingerprinting & incremental action cache | `fp_stream_new`, `inc_cache_compute_action_digest` | `driver` (query/cache) | Core |

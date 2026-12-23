@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T650]
 priority: 12
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/elf/mod.ax, compiler/elf/image.ax, compiler/elf/start.ax, compiler/README.md, tests/link/elf_image]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-TGT-059, REQ-TGT-104]
 timeout_min: 300
+started: 2026-12-23 12:09:05
+finished: 2026-12-23 14:37:51
 ---
 # T066b — E16.9 — Static ELF64 image writer, `_start` and runtime stubs in `compiler/elf`
 
@@ -46,3 +48,5 @@ Turn a loaded `LinkerContext` into a static Linux x86-64 executable. This is a n
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-23 12:09:05 started (attempt 1) T066b-impl
+- 2026-12-23 14:37:51 accepted by QA -> done

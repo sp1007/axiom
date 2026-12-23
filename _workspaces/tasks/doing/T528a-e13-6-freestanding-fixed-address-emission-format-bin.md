@@ -111,3 +111,4 @@ bytes, and `linker_load_objmodel*` reads the model without a COFF copy.
 - 2026-12-23 10:21:36 block: QA round 2 FAIL: F4 (--kind lib with an address >= 4 GiB fails without a diagnostic), F5 (--kind dll with an overlay >= 4 GiB refused, HEAD builds it); layout F1/F3 pass, gate 931/0 fail
 - 2026-12-23 10:28:42 unblocked (cycle 1): one short round: ADR-0065 D7, D8; section 'Remaining work'
 - 2026-12-23 10:31:18 started (attempt 1) T528a-impl
+- 2026-12-23 orchestrator: gate after unblock FAIL round 0 (F6 base relocation for ADDR64 to an absolute symbol in a DLL; F7 undefined-symbol text for an overlay >= 4 GiB named by an extra input). Decision: fix both here (compiler/link is open for F6); D8 stays as written. Follow-ups for the architect: @export on an overlay static, --kind obj with several modules, unwritable output path without message.

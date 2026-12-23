@@ -1,0 +1,868 @@
+// Axiom Compiler — static ELF64 executable writer (compiler/elf/image.ax, T066b)
+// SPEC-80 AXS-ELFS-009, -030..032, -034, -036, -037, -039, -056; ADR-0068 D3.
+//
+// The input is a `LinkerContext` filled by the loaders of `compiler.link` (`linker_load_coff_object`,
+// `linker_load_objmodel*`): sections merged by name, global symbols, and COFF relocations. This module only adds the
+// Linux start code, lays the sections out in up to three `PT_LOAD` segments at 0x400000, applies the relocations with
+// the shared range-checked patcher and writes `Ehdr | Phdr[] | .text | .rodata | .data | .symtab | .strtab |
+// .shstrtab | Shdr[]`. The bytes depend on the input and the options only: no time, no path, no host property.
+//
+// A `ctx` is consumed by one call: stubs are appended to it, relocations of dropped sections are removed and the
+// section data is patched in place.
+module compiler.elf.image
+
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+use compiler.obj.coff.CoffBuf
+use compiler.obj.coff.coff_buf_clear
+use compiler.obj.coff.coff_buf_with_capacity
+use compiler.obj.coff.coff_buf_free
+use compiler.obj.coff.coff_buf_reserve
+use compiler.obj.coff.coff_buf_put_u8
+use compiler.obj.coff.coff_buf_put_u16
+use compiler.obj.coff.coff_buf_put_u32
+use compiler.obj.coff.coff_buf_put_u64
+use compiler.obj.coff.coff_buf_put_bytes
+use compiler.obj.coff.coff_mul_usize
+use compiler.obj.coff.cstr_len
+use compiler.obj.coff.IMAGE_SCN_CNT_CODE
+use compiler.obj.coff.IMAGE_SCN_CNT_INITIALIZED_DATA
+use compiler.obj.coff.IMAGE_SCN_CNT_UNINITIALIZED_DATA
+use compiler.obj.coff.IMAGE_SCN_MEM_EXECUTE
+use compiler.obj.coff.IMAGE_SCN_MEM_WRITE
+use compiler.obj.coff.IMAGE_SCN_MEM_DISCARDABLE
+use compiler.obj.coff.IMAGE_SCN_LNK_INFO
+use compiler.obj.coff.IMAGE_SCN_LNK_REMOVE
+use compiler.obj.coff.IMAGE_REL_AMD64_ADDR32
+use compiler.obj.coff.IMAGE_REL_AMD64_ADDR32NB
+use compiler.obj.coff.IMAGE_REL_AMD64_REL32
+use compiler.link.pe.IMAGE_REL_AMD64_REL32_5
+use compiler.link.pe.LinkerContext
+use compiler.link.pe.MergedSection
+use compiler.link.pe.PeReloc
+use compiler.link.pe.pe_section_align_from_chars
+use compiler.link.pe.pe_cstr_cmp
+use compiler.link.pe.merged_section_name_ptr
+use compiler.link.pe.linker_section_at
+use compiler.link.pe.linker_global_at
+use compiler.link.pe.linker_reloc_at
+use compiler.link.pe.linker_find_global
+use compiler.link.linker.linker_apply_relocations
+use compiler.link.linker.linker_report_diag
+use compiler.link.linker.linker_report_undefined_symbol
+use compiler.link.linker.linker_report_reloc_out_of_range
+use compiler.link.linker.pe_write_buf_to_path_bytes
+use compiler.diag.code.AX_LINK_BAD_OBJECT
+use compiler.diag.emitter.DiagSink
+use compiler.elf.start.elf_emit_hosted_runtime
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+pub const ELF_IMAGE_BASE: u64 = 0x400000u64;
+pub const ELF_PAGE_SIZE: u64 = 0x1000u64;
+pub const ELF_EHDR_SIZE: u64 = 64u64;
+pub const ELF_PHDR_SIZE: u64 = 56u64;
+pub const ELF_SHDR_SIZE: u64 = 64u64;
+pub const ELF_SYM_SIZE: u64 = 24u64;
+
+// Output classes, in image order. `ELF_CLASS_DROP` sections have no place in the image.
+const ELF_CLASS_TEXT: u32 = 0u32;
+const ELF_CLASS_RODATA: u32 = 1u32;
+const ELF_CLASS_DATA: u32 = 2u32;
+const ELF_CLASS_BSS: u32 = 3u32;
+const ELF_CLASS_DROP: u32 = 4u32;
+
+pub struct ElfLinkOptions {
+    // Size of the main stack of a hosted image in bytes; 0 means the default of the Windows target (1 MiB).
+    pub stack_reserve: u64,
+    // AXS-ELFS-037: drop unreferenced subdivided sections (`.text.<sym>`, `.rdata.<sym>`, `.data.<sym>`, ...).
+    pub gc_sections: bool,
+    // Extra GC roots (`@export`, `@used`), NUL-terminated symbol names.
+    pub gc_roots: *const *const u8,
+    pub gc_root_count: usize,
+}
+
+pub fn elf_link_options_default() -> ElfLinkOptions {
+    ElfLinkOptions {
+        stack_reserve: 0u64,
+        gc_sections: false,
+        gc_roots: 0 as *const *const u8,
+        gc_root_count: 0,
+    }
+}
+
+// Where each output class lies. `size` of BSS counts memory only.
+struct ElfLayout {
+    pub off: [4]u64,
+    pub addr: [4]u64,
+    pub size: [4]u64,
+    pub align: [4]u64,
+    pub num_phdrs: u64,
+}
+
+fn elf_align_up(v: u64, a: u64) -> u64 {
+    if a <= 1u64 {
+        v
+    } else {
+        ((v + a - 1u64) / a) * a
+    }
+}
+
+unsafe fn elf_u32_at(base: *mut u32, idx: usize) -> *mut u32 {
+    ((base as usize) + coff_mul_usize(idx, 4)) as *mut u32
+}
+
+fn elf_alloc_u32(n: usize) -> *mut u32 {
+    let cnt = if n == 0 { 1 } else { n };
+    let p = unsafe { heap_alloc(coff_mul_usize(cnt, 4), 4) as *mut u32 };
+    let mut i: usize = 0;
+    while i < cnt {
+        unsafe { *elf_u32_at(p, i) = 0u32; }
+        i = i + 1;
+    }
+    p
+}
+
+fn elf_free_u32(p: *mut u32, n: usize) {
+    let cnt = if n == 0 { 1 } else { n };
+    unsafe { heap_free(p as *mut u8, coff_mul_usize(cnt, 4), 4); }
+}
+
+fn elf_full_name(sec: *mut MergedSection) -> *const u8 {
+    let long = unsafe { (*sec).long_name };
+    if (long as usize) != 0 {
+        long
+    } else {
+        merged_section_name_ptr(sec as *const MergedSection)
+    }
+}
+
+fn elf_name_starts(name: *const u8, prefix: Str) -> bool {
+    let p: view<[u8]> = unsafe { *(address_of(prefix) as *const view<[u8]>) };
+    let n = len(p);
+    if cstr_len(name) < n {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *(name + i) }) != p[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn elf_name_is(name: *const u8, want: Str) -> bool {
+    let p: view<[u8]> = unsafe { *(address_of(want) as *const view<[u8]>) };
+    cstr_len(name) == len(p) && elf_name_starts(name, want)
+}
+
+// The section names that the compiler owns and that mean nothing in a Linux image: Windows unwind tables (with the
+// `$<symbol>` forms of `compiler.link.gc`), linker directives and compiler metadata. The comparison is exact: any
+// other name is a user `@section` and is loaded, however it starts.
+fn elf_is_compiler_only_section(name: *const u8) -> bool {
+    elf_name_is(name, { ".pdata" }) || elf_name_starts(name, { ".pdata$" }) ||
+    elf_name_is(name, { ".xdata" }) || elf_name_starts(name, { ".xdata$" }) ||
+    elf_name_is(name, { ".drectve" }) || elf_name_is(name, { ".axmeta" }) ||
+    elf_name_is(name, { ".axmir" }) || elf_name_is(name, { ".axlto" })
+}
+
+fn elf_classify(sec: *mut MergedSection) -> u32 {
+    if elf_is_compiler_only_section(elf_full_name(sec)) {
+        return ELF_CLASS_DROP;
+    }
+    // Sections that their characteristics exclude from the image.
+    let not_loaded = IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_MEM_DISCARDABLE;
+    if ((unsafe { (*sec).characteristics }) & not_loaded) != 0u32 {
+        return ELF_CLASS_DROP;
+    }
+    let chars = unsafe { (*sec).characteristics };
+    if (chars & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0u32 {
+        return ELF_CLASS_TEXT;
+    }
+    if (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0u32 && (chars & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0u32 {
+        return ELF_CLASS_BSS;
+    }
+    if (chars & IMAGE_SCN_MEM_WRITE) != 0u32 {
+        return ELF_CLASS_DATA;
+    }
+    ELF_CLASS_RODATA
+}
+
+fn elf_report_unsupported(diag: *mut DiagSink, what: Str) {
+    let n = len(what);
+    let p = unsafe { *(address_of(what) as *const *const u8) };
+    linker_report_diag(diag, AX_LINK_BAD_OBJECT, p, n);
+}
+
+// Inputs that would be linked wrongly are errors, never silently accepted (AXS-ELFS-058). The driver rejects the
+// source features earlier with a source position; this is the last line of defence.
+fn elf_check_inputs(ctx: view<LinkerContext>, diag: *mut DiagSink) -> bool {
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(ctx, i);
+        if (unsafe { (*sec).size }) != 0u32 {
+            let chars = unsafe { (*sec).characteristics };
+            if elf_name_is(elf_full_name(sec), { ".tls" }) || elf_name_starts(elf_full_name(sec), { ".tls$" }) {
+                elf_report_unsupported(diag, { "x86_64-linux: thread_local data (.tls section) is not supported yet" });
+                return false;
+            }
+            if unsafe { (*sec).has_pinned_vma } {
+                elf_report_unsupported(diag, { "x86_64-linux: a section pinned with @at / @addr is not supported yet" });
+                return false;
+            }
+            if (chars & IMAGE_SCN_MEM_WRITE) != 0u32 && (chars & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0u32 {
+                elf_report_unsupported(diag, { "x86_64-linux: a section cannot be both writable and executable" });
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// --- AXS-ELFS-037: mark-sweep over subdivided sections ---
+
+fn elf_is_subdivided(name: *const u8) -> bool {
+    elf_name_starts(name, { ".text." }) || elf_name_starts(name, { ".rdata." }) || elf_name_starts(name, { ".rodata." }) ||
+    elf_name_starts(name, { ".data." }) || elf_name_starts(name, { ".bss." })
+}
+
+fn elf_target_section(ctx: view<LinkerContext>, r: *mut PeReloc) -> *mut MergedSection {
+    let direct = unsafe { (*r).dsec };
+    if (direct as usize) != 0 {
+        return direct;
+    }
+    let g = linker_find_global(ctx, unsafe { (*r).sym_name });
+    if (g as usize) == 0 || !(unsafe { (*g).defined }) {
+        return 0 as *mut MergedSection;
+    }
+    unsafe { (*g).sec }
+}
+
+fn elf_mark_symbol(ctx: view<LinkerContext>, name: *const u8, live: *mut u32) {
+    let g = linker_find_global(ctx, name);
+    if (g as usize) != 0 && (unsafe { (*g).defined }) {
+        let sec = unsafe { (*g).sec };
+        if (sec as usize) != 0 {
+            unsafe { *elf_u32_at(live, (*sec).rva as usize) = 1u32; }
+        }
+    }
+}
+
+// Sets the class of every subdivided section that no root reaches to `ELF_CLASS_DROP`. Uses `rva` (assigned later
+// by the layout) to hold the section index.
+fn elf_gc(ctx: view<LinkerContext>, opts: view<ElfLinkOptions>, entry: *const u8, classes: *mut u32) {
+    let n = ctx.num_sections;
+    let live = elf_alloc_u32(n);
+    let mut i: usize = 0;
+    while i < n {
+        let sec = linker_section_at(ctx, i);
+        unsafe { (*sec).rva = i as u32; }
+        if !elf_is_subdivided(elf_full_name(sec)) {
+            unsafe { *elf_u32_at(live, i) = 1u32; }
+        }
+        i = i + 1;
+    }
+    elf_mark_symbol(ctx, entry, live);
+    i = 0;
+    while i < opts.gc_root_count {
+        let name = unsafe { *(((opts.gc_roots as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        elf_mark_symbol(ctx, name, live);
+        i = i + 1;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        i = 0;
+        while i < ctx.num_relocs {
+            let r = linker_reloc_at(ctx, i);
+            let src = unsafe { (*r).sec };
+            if (unsafe { *elf_u32_at(live, (*src).rva as usize) }) != 0u32 {
+                let tgt = elf_target_section(ctx, r);
+                if (tgt as usize) != 0 && (unsafe { *elf_u32_at(live, (*tgt).rva as usize) }) == 0u32 {
+                    unsafe { *elf_u32_at(live, (*tgt).rva as usize) = 1u32; }
+                    changed = true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < n {
+        if (unsafe { *elf_u32_at(live, i) }) == 0u32 {
+            unsafe { *elf_u32_at(classes, i) = ELF_CLASS_DROP; }
+        }
+        i = i + 1;
+    }
+    elf_free_u32(live, n);
+}
+
+// A reference from the image to a symbol that lies in a dropped section: names both. `sym` is NUL-terminated or null.
+fn elf_report_dropped_target(diag: *mut DiagSink, sym: *const u8, sec: *const u8) {
+    let mut msg = coff_buf_with_capacity(128);
+    if (sym as usize) != 0 {
+        elf_put_text(mut_view(msg), { "symbol " });
+        coff_buf_put_bytes(mut_view(msg), sym, cstr_len(sym));
+    } else {
+        elf_put_text(mut_view(msg), { "a local symbol" });
+    }
+    elf_put_text(mut_view(msg), { " is in section " });
+    coff_buf_put_bytes(mut_view(msg), sec, cstr_len(sec));
+    elf_put_text(mut_view(msg), { ", which has no place in a x86_64-linux image" });
+    let n = msg.len;
+    coff_buf_put_u8(mut_view(msg), 0u8);
+    linker_report_diag(diag, AX_LINK_BAD_OBJECT, msg.ptr as *const u8, n);
+    coff_buf_free(mut_view(msg));
+}
+
+fn elf_put_text(out: mut_view<CoffBuf>, text: Str) {
+    let n = len(text);
+    let p = unsafe { *(address_of(text) as *const *const u8) };
+    coff_buf_put_bytes(mut_view(*out), p, n);
+}
+
+// The name of the target of `r` in the dropped section `sec`, or null for a local symbol.
+fn elf_target_name(ctx: view<LinkerContext>, r: *mut PeReloc, sec: *mut MergedSection) -> *const u8 {
+    if (unsafe { (*r).dsec as usize }) == 0 {
+        return unsafe { (*r).sym_name };
+    }
+    let mut i: usize = 0;
+    while i < ctx.num_globals {
+        let g = linker_global_at(ctx, i);
+        if (unsafe { (*g).defined }) && !(unsafe { (*g).is_absolute }) && (unsafe { (*g).sec }) == sec &&
+           (unsafe { (*g).offset }) == (unsafe { (*r).doffset }) {
+            return unsafe { (*g).name };
+        }
+        i = i + 1;
+    }
+    0 as *const u8
+}
+
+// Removes the relocations that patch a dropped section. A relocation of a loaded section whose target lies in a
+// dropped one has no address to patch in: that is an error.
+fn elf_filter_relocs(ctx: mut_view<LinkerContext>, classes: *mut u32, diag: *mut DiagSink) -> bool {
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(view(*ctx), i);
+        unsafe { (*sec).rva = i as u32; }
+        i = i + 1;
+    }
+    let mut kept: usize = 0;
+    i = 0;
+    while i < ctx.num_relocs {
+        let r = linker_reloc_at(view(*ctx), i);
+        let src = unsafe { (*r).sec };
+        if (unsafe { *elf_u32_at(classes, (*src).rva as usize) }) != ELF_CLASS_DROP {
+            let tgt = elf_target_section(view(*ctx), r);
+            if (tgt as usize) != 0 && (unsafe { *elf_u32_at(classes, (*tgt).rva as usize) }) == ELF_CLASS_DROP {
+                elf_report_dropped_target(diag, elf_target_name(view(*ctx), r, tgt), elf_full_name(tgt));
+                return false;
+            }
+            if kept != i {
+                let dst = linker_reloc_at(view(*ctx), kept);
+                unsafe { *dst = *r; }
+            }
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    ctx.num_relocs = kept;
+    true
+}
+
+// AXS-ELFS-027 for absolute (`SHN_ABS`) targets, which the shared patcher writes without a range check.
+fn elf_check_absolute_ranges(ctx: view<LinkerContext>, diag: *mut DiagSink) -> bool {
+    let mut i: usize = 0;
+    while i < ctx.num_relocs {
+        let r = linker_reloc_at(ctx, i);
+        i = i + 1;
+        if (unsafe { (*r).dsec as usize }) != 0 {
+            continue;
+        }
+        let g = linker_find_global(ctx, unsafe { (*r).sym_name });
+        if (g as usize) == 0 || !(unsafe { (*g).is_absolute }) {
+            continue;
+        }
+        let kind = unsafe { (*r).reloc_type };
+        let target: i64 = ((unsafe { (*g).abs_value }) as i64) + (unsafe { (*r).addend });
+        if kind >= IMAGE_REL_AMD64_REL32 && kind <= IMAGE_REL_AMD64_REL32_5 {
+            let sec = unsafe { (*r).sec };
+            let p: i64 = (ELF_IMAGE_BASE as i64) + ((unsafe { (*sec).rva }) as i64) + ((unsafe { (*r).offset }) as i64) + 4i64;
+            let val = target - p;
+            if val < (0i64 - 2147483648i64) || val > 2147483647i64 {
+                linker_report_reloc_out_of_range(ctx, diag, r, true, val);
+                return false;
+            }
+        } else if (kind == IMAGE_REL_AMD64_ADDR32 || kind == IMAGE_REL_AMD64_ADDR32NB) && (target < 0i64 || target > 4294967295i64) {
+            linker_report_reloc_out_of_range(ctx, diag, r, false, target);
+            return false;
+        }
+    }
+    true
+}
+
+// --- Layout (AXS-ELFS-031, -032) ---
+
+fn elf_layout(ctx: mut_view<LinkerContext>, classes: *mut u32, lay: mut_view<ElfLayout>) {
+    let mut total: [4]u64 = [0u64; 4];
+    let mut c: usize = 0;
+    while c < 4 {
+        lay.off[c] = 0u64;
+        lay.addr[c] = 0u64;
+        lay.size[c] = 0u64;
+        lay.align[c] = 16u64;
+        c = c + 1;
+    }
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(view(*ctx), i);
+        unsafe { (*sec).rva = 0u32; }
+        let cls = unsafe { *elf_u32_at(classes, i) } as usize;
+        let sz = unsafe { (*sec).size } as u64;
+        if cls < 4 && sz != 0u64 {
+            total[cls] = total[cls] + sz;
+            let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+            if a > lay.align[cls] {
+                lay.align[cls] = a;
+            }
+        }
+        i = i + 1;
+    }
+    let has_ro = total[1] != 0u64;
+    let has_rw = total[2] != 0u64 || total[3] != 0u64;
+    // PT_LOAD RX, [PT_LOAD R], [PT_LOAD RW], PT_GNU_STACK
+    lay.num_phdrs = 2u64 + (if has_ro { 1u64 } else { 0u64 }) + (if has_rw { 1u64 } else { 0u64 });
+
+    // Addresses are `ELF_IMAGE_BASE + file offset` for every byte that is in the file, so
+    // `p_vaddr % page == p_offset % page` holds by construction. `.bss` continues `.data` in memory.
+    let mut cur: u64 = ELF_EHDR_SIZE + ELF_PHDR_SIZE * lay.num_phdrs;
+    c = 0;
+    while c < 3 {
+        let present = c == 0 || (c == 1 && has_ro) || (c == 2 && has_rw);
+        if present {
+            if c != 0 {
+                cur = elf_align_up(cur, ELF_PAGE_SIZE);
+            }
+            cur = elf_align_up(cur, lay.align[c]);
+            lay.off[c] = cur;
+            lay.addr[c] = ELF_IMAGE_BASE + cur;
+            i = 0;
+            while i < ctx.num_sections {
+                let sec = linker_section_at(view(*ctx), i);
+                if (unsafe { *elf_u32_at(classes, i) }) == (c as u32) {
+                    let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+                    cur = elf_align_up(cur, a);
+                    unsafe { (*sec).rva = if cur > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { cur as u32 }; }
+                    cur = cur + (unsafe { (*sec).size } as u64);
+                }
+                i = i + 1;
+            }
+            lay.size[c] = cur - lay.off[c];
+        }
+        c = c + 1;
+    }
+    if total[3] != 0u64 {
+        let start = elf_align_up(ELF_IMAGE_BASE + cur, lay.align[3]);
+        lay.off[3] = cur;
+        lay.addr[3] = start;
+        let mut mem: u64 = start;
+        i = 0;
+        while i < ctx.num_sections {
+            let sec = linker_section_at(view(*ctx), i);
+            if (unsafe { *elf_u32_at(classes, i) }) == ELF_CLASS_BSS {
+                let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+                mem = elf_align_up(mem, a);
+                let rva = mem - ELF_IMAGE_BASE;
+                unsafe { (*sec).rva = if rva > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { rva as u32 }; }
+                mem = mem + (unsafe { (*sec).size } as u64);
+            }
+            i = i + 1;
+        }
+        lay.size[3] = mem - start;
+    }
+    // A dropped section has no address (`rva` stays 0); its relocations were removed.
+    i = 0;
+    while i < ctx.num_sections {
+        if (unsafe { *elf_u32_at(classes, i) }) == ELF_CLASS_DROP {
+            let sec = linker_section_at(view(*ctx), i);
+            unsafe { (*sec).size = 0u32; }
+        }
+        i = i + 1;
+    }
+}
+
+// --- Symbol table ---
+
+fn elf_sym_less(ctx: view<LinkerContext>, a: u32, b: u32) -> bool {
+    let ga = linker_global_at(ctx, a as usize);
+    let gb = linker_global_at(ctx, b as usize);
+    pe_cstr_cmp(unsafe { (*ga).name }, unsafe { (*gb).name }) < 0i32
+}
+
+// Bottom-up merge sort of symbol indices by name (global names are unique).
+fn elf_sort_symbols(ctx: view<LinkerContext>, idx: *mut u32, n: usize) {
+    if n < 2 {
+        return;
+    }
+    let tmp = elf_alloc_u32(n);
+    let mut width: usize = 1;
+    while width < n {
+        let mut lo: usize = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if mid + width < n { mid + width } else { n };
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            while k < hi {
+                let take_b = a >= mid || (b < hi && elf_sym_less(ctx, unsafe { *elf_u32_at(idx, b) }, unsafe { *elf_u32_at(idx, a) }));
+                if take_b {
+                    unsafe { *elf_u32_at(tmp, k) = *elf_u32_at(idx, b); }
+                    b = b + 1;
+                } else {
+                    unsafe { *elf_u32_at(tmp, k) = *elf_u32_at(idx, a); }
+                    a = a + 1;
+                }
+                k = k + 1;
+            }
+            lo = hi;
+        }
+        let mut c: usize = 0;
+        while c < n {
+            unsafe { *elf_u32_at(idx, c) = *elf_u32_at(tmp, c); }
+            c = c + 1;
+        }
+        width = width + width;
+    }
+    elf_free_u32(tmp, n);
+}
+
+// The class of the section `sec`, or `ELF_CLASS_DROP`. After the layout `rva` no longer holds the index, so this is
+// a search; `ctx` has few sections unless an input is subdivided, and then `last` answers most symbols at once.
+fn elf_class_of(ctx: view<LinkerContext>, classes: *mut u32, sec: *mut MergedSection, last: mut_view<usize>) -> u32 {
+    let cached = *last;
+    if linker_section_at(ctx, cached) == sec {
+        return unsafe { *elf_u32_at(classes, cached) };
+    }
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        if linker_section_at(ctx, i) == sec {
+            *last = i;
+            return unsafe { *elf_u32_at(classes, i) };
+        }
+        i = i + 1;
+    }
+    ELF_CLASS_DROP
+}
+
+// --- Writing ---
+
+fn elf_pad_to(out: mut_view<CoffBuf>, off: u64, fill: u8) {
+    while (out.len as u64) < off {
+        coff_buf_put_u8(mut_view(*out), fill);
+    }
+}
+
+fn elf_put_zeroes(out: mut_view<CoffBuf>, n: u64) {
+    let mut i: u64 = 0u64;
+    while i < n {
+        coff_buf_put_u8(mut_view(*out), 0u8);
+        i = i + 1u64;
+    }
+}
+
+fn elf_put_phdr(out: mut_view<CoffBuf>, p_type: u32, flags: u32, off: u64, addr: u64, filesz: u64, memsz: u64, align: u64) {
+    coff_buf_put_u32(mut_view(*out), p_type);
+    coff_buf_put_u32(mut_view(*out), flags);
+    coff_buf_put_u64(mut_view(*out), off);
+    coff_buf_put_u64(mut_view(*out), addr);
+    coff_buf_put_u64(mut_view(*out), addr);
+    coff_buf_put_u64(mut_view(*out), filesz);
+    coff_buf_put_u64(mut_view(*out), memsz);
+    coff_buf_put_u64(mut_view(*out), align);
+}
+
+fn elf_put_shdr(out: mut_view<CoffBuf>, name: u32, sh_type: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64) {
+    coff_buf_put_u32(mut_view(*out), name);
+    coff_buf_put_u32(mut_view(*out), sh_type);
+    coff_buf_put_u64(mut_view(*out), flags);
+    coff_buf_put_u64(mut_view(*out), addr);
+    coff_buf_put_u64(mut_view(*out), off);
+    coff_buf_put_u64(mut_view(*out), size);
+    coff_buf_put_u32(mut_view(*out), link);
+    coff_buf_put_u32(mut_view(*out), info);
+    coff_buf_put_u64(mut_view(*out), align);
+    coff_buf_put_u64(mut_view(*out), entsize);
+}
+
+// `.shstrtab`; the offsets of the names are the constants below.
+const ELF_SHSTRTAB: [52]u8 = [
+    0u8,
+    46u8, 116u8, 101u8, 120u8, 116u8, 0u8,                                     // 1  .text
+    46u8, 114u8, 111u8, 100u8, 97u8, 116u8, 97u8, 0u8,                         // 7  .rodata
+    46u8, 100u8, 97u8, 116u8, 97u8, 0u8,                                       // 15 .data
+    46u8, 98u8, 115u8, 115u8, 0u8,                                             // 21 .bss
+    46u8, 115u8, 121u8, 109u8, 116u8, 97u8, 98u8, 0u8,                         // 26 .symtab
+    46u8, 115u8, 116u8, 114u8, 116u8, 97u8, 98u8, 0u8,                         // 34 .strtab
+    46u8, 115u8, 104u8, 115u8, 116u8, 114u8, 116u8, 97u8, 98u8, 0u8,           // 42 .shstrtab
+];
+
+fn elf_shname(cls: usize) -> u32 {
+    if cls == 0 {
+        1u32
+    } else if cls == 1 {
+        7u32
+    } else if cls == 2 {
+        15u32
+    } else {
+        21u32
+    }
+}
+
+fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, entry: u64, out: mut_view<CoffBuf>) {
+    let has_ro = lay.size[1] != 0u64;
+    let has_rw = lay.size[2] != 0u64 || lay.size[3] != 0u64;
+
+    // Section header indices of the present output sections.
+    let mut shndx: [4]u32 = [0u32; 4];
+    let mut next: u32 = 1u32;
+    let mut c: usize = 0;
+    while c < 4 {
+        if lay.size[c] != 0u64 {
+            shndx[c] = next;
+            next = next + 1u32;
+        }
+        c = c + 1;
+    }
+    let symtab_idx = next;
+    let shnum: u32 = next + 3u32;
+
+    // Symbols: every defined global that is in the image or absolute, sorted by name.
+    let ng = ctx.num_globals;
+    let order = elf_alloc_u32(ng);
+    let sym_cls = elf_alloc_u32(ng);
+    let mut nsym: usize = 0;
+    let mut last: usize = 0;
+    let mut i: usize = 0;
+    while i < ng {
+        let g = linker_global_at(ctx, i);
+        if unsafe { (*g).defined } {
+            let mut cls: u32 = ELF_CLASS_DROP + 1u32; // absolute
+            if !(unsafe { (*g).is_absolute }) {
+                cls = elf_class_of(ctx, classes, unsafe { (*g).sec }, mut_view(last));
+            }
+            let absolute = cls == ELF_CLASS_DROP + 1u32;
+            if absolute || (cls != ELF_CLASS_DROP && lay.size[cls as usize] != 0u64) {
+                unsafe {
+                    *elf_u32_at(order, nsym) = i as u32;
+                    *elf_u32_at(sym_cls, i) = cls;
+                }
+                nsym = nsym + 1;
+            }
+        }
+        i = i + 1;
+    }
+    elf_sort_symbols(ctx, order, nsym);
+
+    // File contents: text (int3 between functions), rodata, data.
+    c = 0;
+    while c < 3 {
+        if c == 0 || (c == 1 && has_ro) || (c == 2 && has_rw) {
+            let fill: u8 = if c == 0 { 0xCCu8 } else { 0u8 };
+            elf_pad_to(mut_view(*out), lay.off[c], 0u8);
+            i = 0;
+            while i < ctx.num_sections {
+                if (unsafe { *elf_u32_at(classes, i) }) == (c as u32) {
+                    let sec = linker_section_at(ctx, i);
+                    let size = unsafe { (*sec).size } as u64;
+                    if size != 0u64 {
+                        elf_pad_to(mut_view(*out), (unsafe { (*sec).rva }) as u64, fill);
+                        let data = unsafe { (*sec).data };
+                        if (data as usize) != 0 {
+                            coff_buf_put_bytes(mut_view(*out), data as *const u8, size as usize);
+                        } else {
+                            elf_put_zeroes(mut_view(*out), size);
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        c = c + 1;
+    }
+
+    // .symtab and .strtab
+    elf_pad_to(mut_view(*out), elf_align_up(out.len as u64, 8u64), 0u8);
+    let symtab_off = out.len as u64;
+    elf_put_zeroes(mut_view(*out), ELF_SYM_SIZE); // STN_UNDEF, the only local symbol
+    let mut name_off: u32 = 1u32;
+    i = 0;
+    while i < nsym {
+        let gi = unsafe { *elf_u32_at(order, i) } as usize;
+        let g = linker_global_at(ctx, gi);
+        let cls = unsafe { *elf_u32_at(sym_cls, gi) };
+        let mut info: u8 = 0x11u8; // STB_GLOBAL, STT_OBJECT
+        let mut ndx: u16 = 0xFFF1u16; // SHN_ABS
+        let mut value: u64 = 0u64;
+        if unsafe { (*g).is_absolute } {
+            info = 0x10u8; // STB_GLOBAL, STT_NOTYPE
+            value = unsafe { (*g).abs_value };
+        } else {
+            let sec = unsafe { (*g).sec };
+            if cls == ELF_CLASS_TEXT {
+                info = 0x12u8; // STB_GLOBAL, STT_FUNC
+            }
+            ndx = shndx[cls as usize] as u16;
+            value = ELF_IMAGE_BASE + ((unsafe { (*sec).rva }) as u64) + ((unsafe { (*g).offset }) as u64);
+        }
+        coff_buf_put_u32(mut_view(*out), name_off);
+        coff_buf_put_u8(mut_view(*out), info);
+        coff_buf_put_u8(mut_view(*out), 0u8);
+        coff_buf_put_u16(mut_view(*out), ndx);
+        coff_buf_put_u64(mut_view(*out), value);
+        coff_buf_put_u64(mut_view(*out), 0u64);
+        name_off = name_off + (cstr_len(unsafe { (*g).name }) as u32) + 1u32;
+        i = i + 1;
+    }
+    let symtab_size = (out.len as u64) - symtab_off;
+    let strtab_off = out.len as u64;
+    coff_buf_put_u8(mut_view(*out), 0u8);
+    i = 0;
+    while i < nsym {
+        let g = linker_global_at(ctx, unsafe { *elf_u32_at(order, i) } as usize);
+        let name = unsafe { (*g).name };
+        coff_buf_put_bytes(mut_view(*out), name, cstr_len(name) + 1);
+        i = i + 1;
+    }
+    let strtab_size = (out.len as u64) - strtab_off;
+    let shstrtab_off = out.len as u64;
+    let names = ELF_SHSTRTAB;
+    coff_buf_put_bytes(mut_view(*out), unsafe { address_of(names[0]) }, 52);
+    elf_free_u32(order, ng);
+    elf_free_u32(sym_cls, ng);
+
+    // Section headers
+    elf_pad_to(mut_view(*out), elf_align_up(out.len as u64, 8u64), 0u8);
+    let shoff = out.len as u64;
+    elf_put_shdr(mut_view(*out), 0u32, 0u32, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64);
+    c = 0;
+    while c < 4 {
+        if lay.size[c] != 0u64 {
+            let sh_type: u32 = if c == 3 { 8u32 } else { 1u32 }; // SHT_NOBITS / SHT_PROGBITS
+            let flags: u64 = if c == 0 { 6u64 } else if c == 1 { 2u64 } else { 3u64 };
+            elf_put_shdr(mut_view(*out), elf_shname(c), sh_type, flags, lay.addr[c], lay.off[c], lay.size[c], 0u32, 0u32, lay.align[c], 0u64);
+        }
+        c = c + 1;
+    }
+    elf_put_shdr(mut_view(*out), 26u32, 2u32, 0u64, 0u64, symtab_off, symtab_size, symtab_idx + 1u32, 1u32, 8u64, ELF_SYM_SIZE);
+    elf_put_shdr(mut_view(*out), 34u32, 3u32, 0u64, 0u64, strtab_off, strtab_size, 0u32, 0u32, 1u64, 0u64);
+    elf_put_shdr(mut_view(*out), 42u32, 3u32, 0u64, 0u64, shstrtab_off, 52u64, 0u32, 0u32, 1u64, 0u64);
+
+    // Headers, written over the zeroes reserved at the start of the file.
+    let end = out.len;
+    out.len = 0;
+    coff_buf_put_u32(mut_view(*out), 0x464C457Fu32); // "\x7FELF"
+    coff_buf_put_u8(mut_view(*out), 2u8); // ELFCLASS64
+    coff_buf_put_u8(mut_view(*out), 1u8); // ELFDATA2LSB
+    coff_buf_put_u8(mut_view(*out), 1u8); // EV_CURRENT
+    elf_put_zeroes(mut_view(*out), 9u64); // ELFOSABI_NONE, padding
+    coff_buf_put_u16(mut_view(*out), 2u16); // ET_EXEC
+    coff_buf_put_u16(mut_view(*out), 62u16); // EM_X86_64
+    coff_buf_put_u32(mut_view(*out), 1u32);
+    coff_buf_put_u64(mut_view(*out), entry);
+    coff_buf_put_u64(mut_view(*out), ELF_EHDR_SIZE);
+    coff_buf_put_u64(mut_view(*out), shoff);
+    coff_buf_put_u32(mut_view(*out), 0u32);
+    coff_buf_put_u16(mut_view(*out), ELF_EHDR_SIZE as u16);
+    coff_buf_put_u16(mut_view(*out), ELF_PHDR_SIZE as u16);
+    coff_buf_put_u16(mut_view(*out), lay.num_phdrs as u16);
+    coff_buf_put_u16(mut_view(*out), ELF_SHDR_SIZE as u16);
+    coff_buf_put_u16(mut_view(*out), shnum as u16);
+    coff_buf_put_u16(mut_view(*out), (shnum - 1u32) as u16);
+
+    let rx_end = lay.off[0] + lay.size[0];
+    elf_put_phdr(mut_view(*out), 1u32, 5u32, 0u64, ELF_IMAGE_BASE, rx_end, rx_end, ELF_PAGE_SIZE);
+    if has_ro {
+        elf_put_phdr(mut_view(*out), 1u32, 4u32, lay.off[1], lay.addr[1], lay.size[1], lay.size[1], ELF_PAGE_SIZE);
+    }
+    if has_rw {
+        let memsz: u64 = if lay.size[3] != 0u64 { lay.addr[3] + lay.size[3] - lay.addr[2] } else { lay.size[2] };
+        elf_put_phdr(mut_view(*out), 1u32, 6u32, lay.off[2], lay.addr[2], lay.size[2], memsz, ELF_PAGE_SIZE);
+    }
+    elf_put_phdr(mut_view(*out), 0x6474E551u32, 6u32, 0u64, 0u64, 0u64, 0u64, 16u64); // PT_GNU_STACK
+    out.len = end;
+}
+
+// Links the loaded `ctx` into a static Linux x86-64 executable in `out`. A null `ctx.entry_name` is the hosted image
+// (`_start` and the runtime stubs are added); otherwise the entry point is that `@entry` symbol and nothing is added.
+// Returns false after reporting; `out` is then empty.
+pub fn elf_link_to_buf(ctx: mut_view<LinkerContext>, opts: view<ElfLinkOptions>, out: mut_view<CoffBuf>, diag: *mut DiagSink) -> bool {
+    coff_buf_clear(mut_view(*out));
+    if !elf_check_inputs(view(*ctx), diag) {
+        return false;
+    }
+    let start_name: [7]u8 = [95u8, 115u8, 116u8, 97u8, 114u8, 116u8, 0u8]; // "_start"
+    let mut entry_name: *const u8 = ctx.entry_name;
+    if (entry_name as usize) == 0 {
+        if !elf_emit_hosted_runtime(mut_view(*ctx), opts.stack_reserve, diag) {
+            return false;
+        }
+        entry_name = unsafe { address_of(start_name[0]) };
+    }
+    let entry_sym = linker_find_global(view(*ctx), entry_name);
+    if (entry_sym as usize) == 0 || !(unsafe { (*entry_sym).defined }) || (unsafe { (*entry_sym).is_absolute }) {
+        linker_report_undefined_symbol(diag, entry_name);
+        return false;
+    }
+    let entry_sec = unsafe { (*entry_sym).sec };
+    let entry_off = unsafe { (*entry_sym).offset } as u64;
+
+    let ns = ctx.num_sections;
+    let classes = elf_alloc_u32(ns);
+    let mut i: usize = 0;
+    while i < ns {
+        unsafe { *elf_u32_at(classes, i) = elf_classify(linker_section_at(view(*ctx), i)); }
+        i = i + 1;
+    }
+    if opts.gc_sections {
+        elf_gc(view(*ctx), opts, entry_name, classes);
+    }
+    // `filter` leaves the section index in `rva`. The entry point must lie in a loaded section too.
+    let mut linked = elf_filter_relocs(mut_view(*ctx), classes, diag);
+    if linked && (unsafe { *elf_u32_at(classes, (*entry_sec).rva as usize) }) == ELF_CLASS_DROP {
+        elf_report_dropped_target(diag, entry_name, elf_full_name(entry_sec));
+        linked = false;
+    }
+    if !linked {
+        elf_free_u32(classes, ns);
+        return false;
+    }
+
+    let mut lay = ElfLayout {
+        off: [0u64; 4],
+        addr: [0u64; 4],
+        size: [0u64; 4],
+        align: [0u64; 4],
+        num_phdrs: 0u64,
+    };
+    elf_layout(mut_view(*ctx), classes, mut_view(lay));
+
+    // Range-checked patching, undefined symbols and the image size limit are those of the PE linker.
+    let ok = elf_check_absolute_ranges(view(*ctx), diag) && linker_apply_relocations(mut_view(*ctx), ELF_IMAGE_BASE, diag);
+    if ok {
+        let entry = ELF_IMAGE_BASE + ((unsafe { (*entry_sec).rva }) as u64) + entry_off;
+        coff_buf_reserve(mut_view(*out), (lay.off[2] + lay.size[2] + 4096u64) as usize);
+        elf_write(view(*ctx), classes, view(lay), entry, mut_view(*out));
+    }
+    elf_free_u32(classes, ns);
+    ok
+}
+
+// Writes the image. The bytes do not depend on the host. The file mode is left to the host's default: no
+// `std.core.host` function can set 0755 yet (see the T066b report).
+pub fn elf_write_image(buf: view<CoffBuf>, path_ptr: *const u8, path_len: usize) -> bool {
+    pe_write_buf_to_path_bytes(buf, path_ptr, path_len)
+}
