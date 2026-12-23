@@ -26,6 +26,21 @@ sys.path.insert(0, str(TOOLS))
 import bootstrap  # noqa: E402
 import build_axiomc  # noqa: E402
 
+
+_WINDOWS_HOST = (mock.patch.object(bootstrap.hostenv, "EXE_SUFFIX", ".exe"),
+                 mock.patch.object(bootstrap, "host_has_stage0", lambda: True))
+
+
+def setUpModule():
+    """These tests describe the Windows-host chain (`.exe` names, Stage 0): pin that host so they run on Linux too."""
+    for p in _WINDOWS_HOST:
+        p.start()
+
+
+def tearDownModule():
+    for p in _WINDOWS_HOST:
+        p.stop()
+
 OLD = 1_000_000_000  # an mtime older than any binary a test produces
 
 

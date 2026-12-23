@@ -20,6 +20,13 @@ a stage first waits while the free RAM is below the last recorded peak of that s
 `_workspaces/artifacts/stage-peaks.json` of the main checkout): it logs `bootstrap: waiting for memory ...`, polls
 every 15 s for at most 10 minutes, then proceeds with a WARNING. A lack of RAM never fails the build.
 `AXIOM_AVAILABLE_RAM_MB` overrides the free-RAM probe (tests, or to cap a run on a shared machine).
+
+Linux host (T651a, ADR-0068 D5/D7): axiom0 emits PE only, so there is no Stage 1. The chain is
+seed -> A -> B -> C with B == C required, binaries have no suffix, and the seed is looked for in this order:
+`--seed <path>`, a cached earlier build, `bootstrap/seed/` (unpacked into the build directory and checked against
+`seed.json` before it is ever run). There are no Win32 job objects: the peak of a stage is its `ru_maxrss` (the
+largest single process of the stage, not the sum of parent and children) and an interrupted stage is stopped by
+killing the process and its descendants.
 """
 
 import argparse
@@ -27,9 +34,12 @@ import ctypes
 from ctypes import wintypes
 import glob
 import hashlib
+import json
+import lzma
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,6 +48,23 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_STACK_RESERVE = 67108864  # 64 MB per ADR-0003
+
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import hostenv  # noqa: E402
+
+exe_name = hostenv.exe_name
+
+
+def host_has_stage0():
+    """axiom0 emits PE only, so only a Windows host has the Stage-0 chain (ADR-0068 D5)."""
+    return hostenv.WINDOWS
+
+
+def stage_argv(cmd):
+    """The command line of a compiler run (the unit tests replace it to run script compilers on Windows)."""
+    return cmd
 
 # Budget limits per SPEC-20 §6.2 / ADR-0005 §7:
 STAGE1_MAX_WALL_S = 120.0       # < 2 minutes
@@ -364,6 +391,58 @@ def load_bundle_text(root):
     return gen.axiomc_bundle_text()
 
 
+def _kill_process_tree(pid):
+    """POSIX: kill `pid` and every process below it (a `--low-memory` compiler starts children). Parents are
+    stopped before their children are listed, so that no new child appears unnoticed."""
+    seen, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        try:
+            os.kill(p, signal.SIGSTOP)
+        except OSError:
+            continue
+        seen.append(p)
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            names = []
+        for name in names:
+            if not name.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % name, "rb") as f:
+                    parent = int(f.read().rsplit(b")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            if parent == p:
+                todo.append(int(name))
+    for p in seen:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _communicate(proc):
+    """`proc.communicate()`; on POSIX an interrupt or SIGTERM kills the whole process tree of the stage first."""
+    if os.name == "nt":
+        return proc.communicate()
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        def on_term(signum, frame):
+            raise SystemExit(128 + signum)
+        previous = signal.signal(signal.SIGTERM, on_term)
+    try:
+        return proc.communicate()
+    except BaseException:
+        _kill_process_tree(proc.pid)
+        proc.wait()
+        raise
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
 def clean_bootstrap_env():
     """Return a clean environment with SOURCE_DATE_EPOCH=0 and no gcc/ld/as/clang/link on PATH."""
     env = dict(os.environ)
@@ -386,6 +465,8 @@ def clean_bootstrap_env():
         "as",
         "clang",
     )
+    if os.name != "nt":
+        forbidden_tools += ("cc", "lld", "ld.lld", "ld.bfd", "ld.gold")
     for entry in raw_path.split(os.pathsep):
         e = entry.strip().strip('"')
         if not e:
@@ -397,7 +478,8 @@ def clean_bootstrap_env():
                 break
         if not has_toolchain:
             kept.append(entry)
-    env["PATH"] = os.pathsep.join(kept)
+    # An empty PATH means "the current directory" to execvp: keep a directory that holds nothing.
+    env["PATH"] = os.pathsep.join(kept) or ("" if os.name == "nt" else os.devnull)
     return env
 
 
@@ -405,6 +487,8 @@ def verify_no_external_tools_on_path(env):
     """Verify that gcc, ld, as, clang, link are absent from env['PATH'] (INV-BOOT-003)."""
     raw_path = env.get("PATH", "")
     forbidden = ("gcc.exe", "ld.exe", "as.exe", "clang.exe", "link.exe")
+    if os.name != "nt":
+        forbidden += ("gcc", "ld", "as", "clang", "cc")
     for entry in raw_path.split(os.pathsep):
         e = entry.strip().strip('"')
         if not e:
@@ -650,6 +734,7 @@ def run_stage_build(
     cwd,
     env,
     low_memory=False,
+    target=None,
 ):
     cmd = [
         compiler_path,
@@ -670,6 +755,8 @@ def run_stage_build(
         cmd.append("--low-memory")
     if time_passes:
         cmd.append("--time-passes")
+    if target:
+        cmd.extend(["--target", target])
 
     if os.path.isfile(output_path):
         try:
@@ -684,27 +771,39 @@ def run_stage_build(
         stage_key = stage_key + "-lowmem"
     with heavy_stage(stage_key):
         job_h = _create_win32_job() if low_memory else None
+        popen = subprocess.Popen if os.name == "nt" else hostenv.Popen
         t0 = time.perf_counter()
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if job_h and hasattr(proc, "_handle"):
-            _assign_win32_job(job_h, int(proc._handle))
-        out_bytes, err_bytes = proc.communicate()
+        try:
+            proc = popen(
+                stage_argv(cmd),
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            if os.name == "nt":
+                raise
+            proc, out_bytes, err_bytes = None, b"", ("cannot execute %s: %s\n" % (compiler_path, exc)).encode("utf-8")
+        if proc is not None:
+            if job_h and hasattr(proc, "_handle"):
+                _assign_win32_job(job_h, int(proc._handle))
+            out_bytes, err_bytes = _communicate(proc)
         wall_s = time.perf_counter() - t0
-        peak_ws, peak_commit = query_peak_memory_bytes(int(proc._handle) if hasattr(proc, "_handle") else 0)
+        if os.name == "nt":
+            peak_ws, peak_commit = query_peak_memory_bytes(int(proc._handle) if hasattr(proc, "_handle") else 0)
+        else:  # ru_maxrss is all Linux gives: the same number stands for both columns
+            peak_ws = peak_commit = 0 if proc is None else hostenv.peak_bytes(proc)
         if job_h:
             job_proc_peak, job_total_peak = _query_and_close_win32_job(job_h)
             peak_ws = max(peak_ws, job_proc_peak)
             peak_commit = max(peak_commit, job_total_peak)
-    if proc.returncode == 0:
+    if proc is not None and proc.returncode == 0:
         record_stage_peak(stage_key, max(peak_ws, peak_commit))
-    rc = proc.returncode
+    rc = 126 if proc is None else proc.returncode
+    if os.name != "nt" and rc == 0 and os.path.isfile(output_path):
+        os.chmod(output_path, 0o755)  # the next stage runs it
 
     out_text = out_bytes.decode("utf-8", "replace").replace("\r\n", "\n")
     err_text = err_bytes.decode("utf-8", "replace").replace("\r\n", "\n")
@@ -854,6 +953,12 @@ def default_compiler_cache_dir(root):
     return os.path.join(main_checkout_root(root), "_workspaces", "artifacts", "compiler-cache")
 
 
+def _is_cached_compiler_name(name):
+    if hostenv.EXE_SUFFIX:
+        return name.endswith(hostenv.EXE_SUFFIX)
+    return name.startswith("axiomc2_") and "." not in name
+
+
 def seed_cache_inputs(source_files, bundle_sha, flags):
     """T444c input manifest for a cached Stage-2 seed compiler (keyed by sources, bundle, and flags)."""
     return make_inputs("stage2", source_files, "", bundle_sha, flags)
@@ -867,7 +972,7 @@ def store_compiler_cache(cache_dir, binary_path, source_files, bundle_sha, flags
     exp = seed_cache_inputs(source_files, bundle_sha, flags)
     opt = (flags or {}).get("opt", "O1")
     lm_tag = "_lowmem" if (flags or {}).get("low_memory") else ""
-    cached_bin = os.path.join(cache_dir, "axiomc2_%s%s_%s.exe" % (opt, lm_tag, exp["inputs_hash"][:16]))
+    cached_bin = os.path.join(cache_dir, exe_name("axiomc2_%s%s_%s" % (opt, lm_tag, exp["inputs_hash"][:16])))
     out_sha = output_sha256 or sha256_file(binary_path)
     if not files_byte_identical(binary_path, cached_bin):
         tmp_bin = cached_bin + ".%d.tmp" % os.getpid()
@@ -1016,7 +1121,7 @@ def resolve_seed_compiler(
             fl["low_memory"] = True
         exp = seed_cache_inputs(source_files, bundle_sha, fl)
         lm_tag = "_lowmem" if low_memory else ""
-        cand = os.path.join(eff_cache, "axiomc2_%s%s_%s.exe" % (opt, lm_tag, exp["inputs_hash"][:16]))
+        cand = os.path.join(eff_cache, exe_name("axiomc2_%s%s_%s" % (opt, lm_tag, exp["inputs_hash"][:16])))
         if reuse_blocker(cand, exp) is None:
             return cand, "cache hit (exact inputs %s)" % exp["inputs_hash"][:16]
 
@@ -1027,7 +1132,8 @@ def resolve_seed_compiler(
     except OSError:
         names = []
     for fn in names:
-        if not fn.endswith(".exe"):
+        # One cache directory can serve a Windows and a Linux host: each sees only its own names.
+        if not _is_cached_compiler_name(fn):
             continue
         cand = os.path.join(eff_cache, fn)
         m = _valid_cached_stage2_manifest(cand, stack_reserve=stack_reserve)
@@ -1065,6 +1171,146 @@ def resolve_seed_compiler(
     return best_cand, "cache hit (cached stage2 inputs %s)" % best_m["inputs_hash"][:16]
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# The seed of a Linux host (T651a, ADR-0068 D5): `bootstrap/seed/<name>.xz` + `seed.json`, whose "sha256" is the
+# hash of the UNPACKED compiler. T651h publishes the files.
+# ---------------------------------------------------------------------------------------------------------------
+
+REPO_SEED_REL = "bootstrap/seed/axiomc-x86_64-linux.xz"
+REPO_SEED_JSON_REL = "bootstrap/seed/seed.json"
+# Where the seed of the last `main` run of a seed-only host came from: "explicit", "cache", "repo", "built" (the
+# Stage-2 already in the build directory) or None. `build_axiomc` retries a failed cached seed with the repository one.
+seed_source = None
+
+
+class SeedError(Exception):
+    pass
+
+
+def repo_seed_present(root):
+    return os.path.isfile(os.path.join(root, *REPO_SEED_REL.split("/")))
+
+
+def unpack_repo_seed(root, build_dir):
+    """Unpack the repository seed into `<build_dir>/seed/` and return its path, mode 0755. The file gets that name
+    and mode only after its hash matched `seed.json`; SeedError otherwise."""
+    packed = os.path.join(root, *REPO_SEED_REL.split("/"))
+    info = os.path.join(root, *REPO_SEED_JSON_REL.split("/"))
+    try:
+        with open(info, "r", encoding="utf-8") as f:
+            want = json.load(f)["sha256"].lower()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise SeedError('cannot read the "sha256" of %s (%s)' % (info, type(exc).__name__))
+    out_dir = os.path.join(build_dir, "seed")
+    out = os.path.join(out_dir, exe_name("axiomc-seed"))
+    tmp = out + ".unverified"
+    os.makedirs(out_dir, exist_ok=True)
+    digest = hashlib.sha256()
+    try:
+        try:
+            with lzma.open(packed, "rb") as src, open(tmp, "wb") as dst:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    dst.write(chunk)
+        except (OSError, EOFError, lzma.LZMAError) as exc:
+            raise SeedError("cannot unpack %s: %s" % (packed, exc))
+        if digest.hexdigest() != want:
+            raise SeedError("wrong hash, refused: %s unpacks to sha256 %s but %s says %s"
+                            % (packed, digest.hexdigest(), info, want))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, out)
+    finally:
+        if os.path.isfile(tmp):
+            os.remove(tmp)
+    return out
+
+
+def _runnable_copy(seed, build_dir):
+    """A seed without the execute bit (copied from a Windows disk) is run from a copy in the build directory."""
+    if os.name == "nt" or os.access(seed, os.X_OK):
+        return seed
+    out = os.path.join(build_dir, "seed", exe_name("axiomc-seed"))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    shutil.copyfile(seed, out)
+    os.chmod(out, 0o755)
+    return out
+
+
+def resolve_host_seed(seed_arg, use_cache, cache_dir, root, build_dir, source_files, bundle_sha, stack_reserve,
+                      preferred_opt="O1", low_memory=False):
+    """Seed of a host without Stage 0: `(path, source, reason)`, in the order `--seed`, cached earlier build,
+    repository seed; `(None, None, reason)` when there is none. SeedError when the repository seed is refused."""
+    why = []
+    if seed_arg and seed_arg not in ("auto", "none"):
+        seed, reason = resolve_seed_compiler(seed_arg, cache_dir, root, source_files, bundle_sha, stack_reserve)
+        if seed is None:
+            return None, None, reason
+        return _runnable_copy(seed, build_dir), "explicit", reason
+    if use_cache:
+        seed, reason = resolve_seed_compiler(
+            "auto", cache_dir, root, source_files, bundle_sha, stack_reserve,
+            preferred_opt=preferred_opt, low_memory=low_memory)
+        if seed is not None:
+            return seed, "cache", reason
+        why.append(reason)
+    if repo_seed_present(root):
+        return unpack_repo_seed(root, build_dir), "repo", "repository seed %s" % REPO_SEED_REL
+    why.append("no %s" % REPO_SEED_REL)
+    return None, None, "; ".join(why)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Cross build (T651a): the compiler for another system, built by the Stage-2 compiler of this host.
+# ---------------------------------------------------------------------------------------------------------------
+
+CROSS_TARGETS = {"x86_64-linux": ("linux", "axiomc", b"\x7fELF")}
+
+
+def cross_build(compiler, target, root, std_root, out_dir, opt_level="O1", stack_reserve=DEFAULT_STACK_RESERVE,
+                time_passes=False, reuse_existing=False, low_memory=False):
+    """Build `<out_dir>/<os>/axiomc` for `target` with `compiler`. True on success."""
+    subdir, name, magic = CROSS_TARGETS[target]
+    work = os.path.abspath(os.path.join(out_dir, subdir))
+    os.makedirs(work, exist_ok=True)
+    out = os.path.join(work, name)
+    bundle_bytes = load_bundle_text(root).encode("utf-8")
+    bundle = os.path.join(work, "axiomc_bundle.ax")
+    with open(bundle, "wb") as f:
+        f.write(bundle_bytes)
+    flags = {"opt": opt_level, "stack_reserve": stack_reserve, "target": target}
+    if low_memory:
+        flags["low_memory"] = True
+    exp = make_inputs("cross", collect_source_hashes(root, std_root), sha256_file(compiler),
+                      sha256_bytes(bundle_bytes), flags)
+    why = "reuse not requested"
+    if reuse_existing:
+        why = reuse_blocker(out, exp)
+        if why is None:
+            print("REUSED %s (inputs %s)" % (out, exp["inputs_hash"][:16]))
+            return True
+    drop_manifest(out)
+    r = run_stage_build("cross_%s" % target, compiler, bundle, out, std_root, stack_reserve, opt_level,
+                        time_passes, work, clean_bootstrap_env(), low_memory=low_memory, target=target)
+    head = b""
+    if r["rc"] == 0 and os.path.isfile(out):
+        with open(out, "rb") as f:
+            head = f.read(len(magic))
+    if head != magic:
+        what = "rc=%d\n%s" % (r["rc"], r["stderr"][:2000]) if r["rc"] != 0 else "it wrote no %s file" % target
+        if os.path.isfile(out):
+            os.remove(out)
+        print("bootstrap: FAIL cross build for %s: %s" % (target, what), file=sys.stderr)
+        return False
+    write_manifest(out, exp, r["sha256"])
+    print("REBUILT %s (%s)" % (out, why))
+    print("CROSS (%s) OK: %s (%d bytes, sha256=%s, wall=%.2fs, peak_ws=%.1fMB, peak_commit=%.1fMB)"
+          % (target, out, r["size_bytes"], r["sha256"][:16], r["wall_s"], r["peak_ws_mb"], r["peak_commit_mb"]))
+    return True
+
+
 def run_smoke_build(compiler_path, src_path, out_exe, std_root, opt_level, cwd, env):
     """Compile one smoke source `src_path` to `out_exe` using `compiler_path`."""
     if os.path.isfile(out_exe):
@@ -1095,7 +1341,7 @@ def run_smoke_build(compiler_path, src_path, out_exe, std_root, opt_level, cwd, 
     elif opt_level == "O0":
         cmd.append("-O0")
     proc = subprocess.Popen(
-        cmd,
+        stage_argv(cmd),
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -1133,8 +1379,8 @@ def run_stage0_smoke_guard(axiomc1, compiler_b, root, std_root, opt_level, env):
         os.makedirs(dir_b, exist_ok=True)
 
         for idx, (label, src_path) in enumerate(smoke_sources):
-            exe_c1 = os.path.join(dir_c1, "smoke_%d.exe" % idx)
-            exe_b = os.path.join(dir_b, "smoke_%d.exe" % idx)
+            exe_c1 = os.path.join(dir_c1, exe_name("smoke_%d" % idx))
+            exe_b = os.path.join(dir_b, exe_name("smoke_%d" % idx))
             rc1, _o1, err1 = run_smoke_build(axiomc1, src_path, exe_c1, std_root, eff_opt, dir_c1, env)
             if rc1 != 0 or not os.path.isfile(exe_c1):
                 print(
@@ -1172,7 +1418,7 @@ def _seeded_stage0_guard_verified(base_dir, opt_level, axiomc1_sha256):
     """Return True iff `dir_seed_A_<opt>/axiomc_A.exe.inputs.json` records a passing stage0-smoke guard
     for `axiomc1_sha256` (T487 F2)."""
     import json
-    a_out = os.path.join(base_dir, "dir_seed_A_%s" % opt_level, "axiomc_A.exe")
+    a_out = os.path.join(base_dir, "dir_seed_A_%s" % opt_level, exe_name("axiomc_A"))
     mp_a = manifest_path(a_out)
     if not os.path.isfile(mp_a):
         return False
@@ -1253,14 +1499,14 @@ def run_seeded_for_opt(
         with open(bp, "wb") as f:
             f.write(bundle_bytes)
 
-    a_out = os.path.join(dir_a, "axiomc_A.exe")
-    sb_out = os.path.join(dir_sb, "axiomc_B.exe")
-    s2_out_in_dir = os.path.join(dir_s2, "axiomc2.exe")
-    s3_out_in_dir = os.path.join(dir_s3, "axiomc3.exe")
-    top_s2_opt = os.path.join(base_dir, "axiomc2_%s.exe" % opt_level)
-    top_s3_opt = os.path.join(base_dir, "axiomc3_%s.exe" % opt_level)
-    top_s2_default = os.path.join(base_dir, "axiomc2.exe")
-    top_s3_default = os.path.join(base_dir, "axiomc3.exe")
+    a_out = os.path.join(dir_a, exe_name("axiomc_A"))
+    sb_out = os.path.join(dir_sb, exe_name("axiomc_B"))
+    s2_out_in_dir = os.path.join(dir_s2, exe_name("axiomc2"))
+    s3_out_in_dir = os.path.join(dir_s3, exe_name("axiomc3"))
+    top_s2_opt = os.path.join(base_dir, exe_name("axiomc2_%s" % opt_level))
+    top_s3_opt = os.path.join(base_dir, exe_name("axiomc3_%s" % opt_level))
+    top_s2_default = os.path.join(base_dir, exe_name("axiomc2"))
+    top_s3_default = os.path.join(base_dir, exe_name("axiomc3"))
 
     source_files = source_files if source_files is not None else {}
     flags = {"opt": opt_level, "stack_reserve": stack_reserve}
@@ -1271,7 +1517,7 @@ def run_seeded_for_opt(
 
     s2_copies = [s2_out_in_dir, sb_out, top_s2_opt]
     if opt_level == "O1":
-        s2_copies += [top_s2_default, os.path.join(base_dir, "axiomc.exe")]
+        s2_copies += [top_s2_default, os.path.join(base_dir, exe_name("axiomc"))]
     s3_copies = [s3_out_in_dir, top_s3_opt] + ([top_s3_default] if opt_level == "O1" else [])
     all_manifests = [a_out] + s2_copies + s3_copies
 
@@ -1485,7 +1731,7 @@ def _find_reusable_seeded_stage2(base_dir, opt_level, candidates, source_files, 
     same `(source_files, bundle_sha, flags)`, accept a Stage-2 binary produced by that `A` only when a matching
     Stage-3 binary (`B == C` fixed point) is also verified on disk (T487 F2)."""
     import json
-    a_out = os.path.join(base_dir, "dir_seed_A_%s" % opt_level, "axiomc_A.exe")
+    a_out = os.path.join(base_dir, "dir_seed_A_%s" % opt_level, exe_name("axiomc_A"))
     mp_a = manifest_path(a_out)
     if not os.path.isfile(a_out) or not os.path.isfile(mp_a):
         return None, None
@@ -1505,9 +1751,9 @@ def _find_reusable_seeded_stage2(base_dir, opt_level, candidates, source_files, 
         return None, None
     s2_sha = sha256_file(reused)
     s3_cands = [
-        os.path.join(base_dir, "dir_stage3_%s" % opt_level, "axiomc3.exe"),
-        os.path.join(base_dir, "axiomc3_%s.exe" % opt_level),
-        os.path.join(base_dir, "axiomc3.exe") if opt_level == "O1" else "",
+        os.path.join(base_dir, "dir_stage3_%s" % opt_level, exe_name("axiomc3")),
+        os.path.join(base_dir, exe_name("axiomc3_%s" % opt_level)),
+        os.path.join(base_dir, exe_name("axiomc3")) if opt_level == "O1" else "",
     ]
     exp_c = make_inputs("stage3", source_files, s2_sha, bundle_sha, flags)
     reused_s3, _why_s3 = find_reusable(s3_cands, exp_c)
@@ -1554,12 +1800,12 @@ def run_stage2_and_stage3_for_opt(
     with open(bundle_s3, "wb") as f:
         f.write(bundle_bytes)
 
-    s2_out_in_dir = os.path.join(dir_s2, "axiomc2.exe")
-    s3_out_in_dir = os.path.join(dir_s3, "axiomc3.exe")
-    top_s2_opt = os.path.join(base_dir, "axiomc2_%s.exe" % opt_level)
-    top_s3_opt = os.path.join(base_dir, "axiomc3_%s.exe" % opt_level)
-    top_s2_default = os.path.join(base_dir, "axiomc2.exe")
-    top_s3_default = os.path.join(base_dir, "axiomc3.exe")
+    s2_out_in_dir = os.path.join(dir_s2, exe_name("axiomc2"))
+    s3_out_in_dir = os.path.join(dir_s3, exe_name("axiomc3"))
+    top_s2_opt = os.path.join(base_dir, exe_name("axiomc2_%s" % opt_level))
+    top_s3_opt = os.path.join(base_dir, exe_name("axiomc3_%s" % opt_level))
+    top_s2_default = os.path.join(base_dir, exe_name("axiomc2"))
+    top_s3_default = os.path.join(base_dir, exe_name("axiomc3"))
 
     results = []
 
@@ -1570,7 +1816,7 @@ def run_stage2_and_stage3_for_opt(
     bundle_sha = sha256_bytes(bundle_bytes)
     s2_copies = [s2_out_in_dir, top_s2_opt]
     if opt_level == "O1":
-        s2_copies += [top_s2_default, os.path.join(base_dir, "axiomc.exe")]
+        s2_copies += [top_s2_default, os.path.join(base_dir, exe_name("axiomc"))]
 
     # Stage 2 reuse: exact input-manifest match (producer axiomc1, or valid seeded A when allow_seeded_reuse=True).
     s2_cands = [s2_out_in_dir, top_s2_opt, top_s2_default if opt_level == "O1" else ""]
@@ -1739,7 +1985,7 @@ def verify_trust_root_c2_equals_seeded_b(
 ):
     """Build or reuse `A = seed(new source)` and `B = A(new source)` in `dir_seed_A_<opt>` / `dir_seed_B_<opt>`
     and verify `c2 == B` byte-identical against `dir_stage2_<opt>/axiomc2.exe` (T487 Scope 4)."""
-    c2_bin = os.path.join(base_dir, "dir_stage2_%s" % opt_level, "axiomc2.exe")
+    c2_bin = os.path.join(base_dir, "dir_stage2_%s" % opt_level, exe_name("axiomc2"))
     if not os.path.isfile(c2_bin):
         print("bootstrap: FAIL trust-root: missing full-chain stage2 binary at %s" % c2_bin, file=sys.stderr)
         return False, []
@@ -1755,8 +2001,8 @@ def verify_trust_root_c2_equals_seeded_b(
     with open(bundle_sb, "wb") as f:
         f.write(bundle_bytes)
 
-    a_out = os.path.join(dir_a, "axiomc_A.exe")
-    sb_out = os.path.join(dir_sb, "axiomc_B.exe")
+    a_out = os.path.join(dir_a, exe_name("axiomc_A"))
+    sb_out = os.path.join(dir_sb, exe_name("axiomc_B"))
     source_files = source_files if source_files is not None else {}
     flags = {"opt": opt_level, "stack_reserve": stack_reserve}
     if low_memory:
@@ -2065,11 +2311,11 @@ def record_stage1_stubs(root, seed, std_root, work_dir, env):
     os.makedirs(work_dir, exist_ok=True)
     full = load_bundle_text(root)
     cov_text, fns = _coverage_bundle(full)
-    paths = {name: os.path.join(work_dir, name) for name in ("cov.ax", "axiomc_bundle.ax", "cov.exe", "out.exe")}
+    paths = {name: os.path.join(work_dir, name) for name in ("cov.ax", "axiomc_bundle.ax", exe_name("cov"), exe_name("out"))}
     for name, body in (("cov.ax", cov_text), ("axiomc_bundle.ax", full)):
         with open(paths[name], "wb") as f:
             f.write(body.encode("utf-8"))
-    r = run_stage_build("record_seed_to_cov", seed, paths["cov.ax"], paths["cov.exe"], std_root,
+    r = run_stage_build("record_seed_to_cov", seed, paths["cov.ax"], paths[exe_name("cov")], std_root,
                         DEFAULT_STACK_RESERVE, "O1", False, work_dir, env)
     if r["rc"] != 0:
         raise RuntimeError("instrumented build failed (rc=%d)\n%s" % (r["rc"], r["stderr"][-4000:]))
@@ -2085,7 +2331,7 @@ def record_stage1_stubs(root, seed, std_root, work_dir, env):
     for src, opt, low_memory in runs:
         for old in glob.glob(os.path.join(work_dir, "cov.*.bin")):
             os.remove(old)
-        r = run_stage_build("record_cov_run", paths["cov.exe"], src, paths["out.exe"], std_root,
+        r = run_stage_build("record_cov_run", paths[exe_name("cov")], src, paths[exe_name("out")], std_root,
                             DEFAULT_STACK_RESERVE, opt, True, work_dir, env, low_memory=low_memory)
         dumps = glob.glob(os.path.join(work_dir, "cov.*.bin"))
         if r["rc"] != 0 or not dumps:
@@ -2117,8 +2363,9 @@ def record_stage1_stubs(root, seed, std_root, work_dir, env):
 
 
 def main(argv=None):
-    global stage1_stubbed_count
+    global stage1_stubbed_count, seed_source
     stage1_stubbed_count = 0
+    seed_source = None
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
@@ -2158,7 +2405,13 @@ def main(argv=None):
         "--seed",
         default=None,
         help="Seed Stage-2 compiler path for seeded fast bootstrap (A=seed(src), B=A(src), C=B(src), B==C), "
-        "or 'auto' to look up in --cache-dir; missing seed falls back to the full chain automatically (T487)",
+        "or 'auto' to look up in --cache-dir; missing seed falls back to the full chain automatically (T487). "
+        "On Linux there is no full chain: see bootstrap/seed",
+    )
+    ap.add_argument(
+        "--no-cached-seed",
+        action="store_true",
+        help="Linux host: do not take a cached earlier build as the seed (go on to bootstrap/seed)",
     )
     ap.add_argument(
         "--cache-dir",
@@ -2228,13 +2481,27 @@ def main(argv=None):
             opt_levels = [args.stage2_opt]
 
     root = os.path.abspath(args.root)
-    stage0 = os.path.abspath(args.stage0) if args.stage0 else find_default_stage0(root)
-    if not os.path.isfile(stage0):
-        print("bootstrap: error: stage0 compiler not found at %s" % stage0, file=sys.stderr)
-        return 2
+    seed_only = not host_has_stage0()
+    if seed_only:
+        for name, given in (("--stage0", args.stage0), ("--full-chain", args.full_chain),
+                            ("--trust-root", args.trust_root), ("--check-both-opt", args.check_both_opt),
+                            ("--record-stage1-stubs", args.record_stage1_stubs), ("--stage 1", args.stage == 1)):
+            if given:
+                print("bootstrap: error: %s needs axiom0, which only a Windows host has; this host builds "
+                      "seed -> A -> B -> C" % name, file=sys.stderr)
+                return 2
+        stage0 = None
+        max_stage = 3
+        args.no_stage0_smoke = True  # there is no axiomc1 to compare with
+    else:
+        stage0 = os.path.abspath(args.stage0) if args.stage0 else find_default_stage0(root)
+        if not os.path.isfile(stage0):
+            print("bootstrap: error: stage0 compiler not found at %s" % stage0, file=sys.stderr)
+            return 2
 
     build_dir = os.path.abspath(args.build_dir) if args.build_dir else (
-        os.path.dirname(os.path.abspath(args.out)) if args.out else os.path.dirname(stage0)
+        os.path.dirname(os.path.abspath(args.out)) if args.out else (
+            os.path.join(root, "build") if seed_only else os.path.dirname(stage0))
     )
     os.makedirs(build_dir, exist_ok=True)
 
@@ -2263,7 +2530,8 @@ def main(argv=None):
         print("STAGE1-STUBS WRITTEN: %s (%d functions)" % (STAGE1_STUBS_REL, count))
         return 0
 
-    axiomc1 = os.path.abspath(args.out) if args.out else os.path.join(build_dir, "axiomc1.exe")
+    axiomc1 = os.path.abspath(args.out) if args.out else os.path.join(build_dir, exe_name("axiomc1"))
+    # On a seed-only host `--out` only names the build directory: nothing writes axiomc1.
     base_dir = os.path.dirname(axiomc1)
 
     bundle_text = load_bundle_text(root)
@@ -2276,7 +2544,7 @@ def main(argv=None):
     eff_cache_dir = None
     if args.cache_dir is not None:
         eff_cache_dir = os.path.abspath(args.cache_dir) if args.cache_dir else None
-    elif args.seed is not None or args.trust_root:
+    elif args.seed is not None or args.trust_root or seed_only:
         eff_cache_dir = default_compiler_cache_dir(root)
 
     tmp_ctx = None
@@ -2293,76 +2561,81 @@ def main(argv=None):
 
         stage_results = []
 
-        # Stage 1: axiom0 -> axiomc1 (kept in both full-chain and seeded modes as the Stage-0 guard, T487 Scope 3)
-        s1_bundle_path, s1_bundle_sha = bundle_path, bundle_sha
-        s1_flags = {"opt": args.opt, "stack_reserve": args.stack_reserve}
-        if args.stage1_bundle == "reduced":
-            s1_text, stubbed = reduce_bundle(bundle_text, load_stage1_stubs(root))
-            stage1_stubbed_count = len(stubbed)
-            s1_bytes = s1_text.encode("utf-8")
-            s1_bundle_sha = sha256_bytes(s1_bytes)
-            s1_bundle_path = os.path.join(os.path.dirname(bundle_path), "axiomc_stage1_bundle.ax")
-            with open(s1_bundle_path, "wb") as f:
-                f.write(s1_bytes)
-            if stubbed:  # a reduced axiomc1 is never reused where the complete one is expected (and vice versa)
-                s1_flags["stage1_bundle"] = "reduced"
-            print("STAGE1-BUNDLE: reduced (%d functions stubbed, %d -> %d bytes)"
-                  % (len(stubbed), len(bundle_bytes), len(s1_bytes)))
-        exp1 = make_inputs("stage1", source_files, sha256_file(stage0), s1_bundle_sha, s1_flags)
-        reused_s1, why1 = (None, "reuse not requested")
-        if args.reuse_existing:
-            reused_s1, why1 = find_reusable([axiomc1], exp1)
-        if reused_s1 is not None:
-            r1 = make_cached_result("stage1_axiom0_to_axiomc1", args.opt, axiomc1, root)
-            print("REUSED %s (inputs %s)" % (axiomc1, exp1["inputs_hash"][:16]))
-        else:
-            drop_manifest(axiomc1)
-            r1 = run_stage_build(
-                "stage1_axiom0_to_axiomc1",
-                stage0,
-                s1_bundle_path,
-                axiomc1,
-                std_root,
-                args.stack_reserve,
-                args.opt,
-                args.time_passes or bool(args.perf_csv),
-                root,
-                env,
-            )
-            if r1["rc"] == 0 and os.path.isfile(axiomc1):
-                write_manifest(axiomc1, exp1, r1["sha256"])
-                print("REBUILT %s (%s)" % (axiomc1, why1))
-        stage_results.append(r1)
-        if r1["rc"] != 0 or not os.path.isfile(axiomc1):
+        r1 = None
+        if not seed_only:
+            # Stage 1: axiom0 -> axiomc1 (kept in both full-chain and seeded modes as the Stage-0 guard, T487 Scope 3)
+            s1_bundle_path, s1_bundle_sha = bundle_path, bundle_sha
+            s1_flags = {"opt": args.opt, "stack_reserve": args.stack_reserve}
+            if args.stage1_bundle == "reduced":
+                s1_text, stubbed = reduce_bundle(bundle_text, load_stage1_stubs(root))
+                stage1_stubbed_count = len(stubbed)
+                s1_bytes = s1_text.encode("utf-8")
+                s1_bundle_sha = sha256_bytes(s1_bytes)
+                s1_bundle_path = os.path.join(os.path.dirname(bundle_path), "axiomc_stage1_bundle.ax")
+                with open(s1_bundle_path, "wb") as f:
+                    f.write(s1_bytes)
+                if stubbed:  # a reduced axiomc1 is never reused where the complete one is expected (and vice versa)
+                    s1_flags["stage1_bundle"] = "reduced"
+                print("STAGE1-BUNDLE: reduced (%d functions stubbed, %d -> %d bytes)"
+                      % (len(stubbed), len(bundle_bytes), len(s1_bytes)))
+            exp1 = make_inputs("stage1", source_files, sha256_file(stage0), s1_bundle_sha, s1_flags)
+            reused_s1, why1 = (None, "reuse not requested")
+            if args.reuse_existing:
+                reused_s1, why1 = find_reusable([axiomc1], exp1)
+            if reused_s1 is not None:
+                r1 = make_cached_result("stage1_axiom0_to_axiomc1", args.opt, axiomc1, root)
+                print("REUSED %s (inputs %s)" % (axiomc1, exp1["inputs_hash"][:16]))
+            else:
+                drop_manifest(axiomc1)
+                r1 = run_stage_build(
+                    "stage1_axiom0_to_axiomc1",
+                    stage0,
+                    s1_bundle_path,
+                    axiomc1,
+                    std_root,
+                    args.stack_reserve,
+                    args.opt,
+                    args.time_passes or bool(args.perf_csv),
+                    root,
+                    env,
+                )
+                if r1["rc"] == 0 and os.path.isfile(axiomc1):
+                    write_manifest(axiomc1, exp1, r1["sha256"])
+                    print("REBUILT %s (%s)" % (axiomc1, why1))
+            stage_results.append(r1)
+            if r1["rc"] != 0 or not os.path.isfile(axiomc1):
+                print(
+                    "bootstrap: FAIL stage1 (axiom0 -> axiomc1) rc=%d\n%s"
+                    % (r1["rc"], r1["stderr"][:2000]),
+                    file=sys.stderr,
+                )
+                return 1
             print(
-                "bootstrap: FAIL stage1 (axiom0 -> axiomc1) rc=%d\n%s"
-                % (r1["rc"], r1["stderr"][:2000]),
-                file=sys.stderr,
+                "STAGE1 OK: %s (%d bytes, sha256=%s, wall=%.2fs, peak_ws=%.1fMB, peak_commit=%.1fMB)"
+                % (axiomc1, r1["size_bytes"], r1["sha256"][:16], r1["wall_s"], r1["peak_ws_mb"], r1["peak_commit_mb"])
             )
-            return 1
-        print(
-            "STAGE1 OK: %s (%d bytes, sha256=%s, wall=%.2fs, peak_ws=%.1fMB, peak_commit=%.1fMB)"
-            % (axiomc1, r1["size_bytes"], r1["sha256"][:16], r1["wall_s"], r1["peak_ws_mb"], r1["peak_commit_mb"])
-        )
 
         # Stage 2 & Stage 3 across requested optimization levels
         if max_stage >= 2:
             # Check which requested opt_levels already have valid full-chain or verified seeded outputs in base_dir
             reusable_opts = set()
+            reusable_b = {}  # opt -> the verified Stage-2 binary that can be reused
             if args.reuse_existing and not args.trust_root and not args.full_chain:
                 for opt_lvl in opt_levels:
                     fl = {"opt": opt_lvl, "stack_reserve": args.stack_reserve}
                     if args.low_memory:
                         fl["low_memory"] = True
-                    s2_p = os.path.join(base_dir, "dir_stage2_%s" % opt_lvl, "axiomc2.exe")
+                    s2_p = os.path.join(base_dir, "dir_stage2_%s" % opt_lvl, exe_name("axiomc2"))
                     s2_cands = [
                         s2_p,
-                        os.path.join(base_dir, "axiomc2_%s.exe" % opt_lvl),
-                        os.path.join(base_dir, "axiomc2.exe") if opt_lvl == "O1" else "",
+                        os.path.join(base_dir, exe_name("axiomc2_%s" % opt_lvl)),
+                        os.path.join(base_dir, exe_name("axiomc2")) if opt_lvl == "O1" else "",
                     ]
-                    e2 = make_inputs("stage2", source_files, r1["sha256"], bundle_sha, fl)
                     is_seeded_s2 = False
-                    reused_s2, _w2 = find_reusable(s2_cands, e2)
+                    reused_s2 = None
+                    if r1 is not None:
+                        e2 = make_inputs("stage2", source_files, r1["sha256"], bundle_sha, fl)
+                        reused_s2, _w2 = find_reusable(s2_cands, e2)
                     if reused_s2 is None:
                         reused_s2, _e2 = _find_reusable_seeded_stage2(
                             base_dir, opt_lvl, s2_cands, source_files, bundle_sha, fl
@@ -2372,11 +2645,11 @@ def main(argv=None):
                     if reused_s2 is None:
                         continue
                     if max_stage >= 3 or is_seeded_s2:
-                        s3_p = os.path.join(base_dir, "dir_stage3_%s" % opt_lvl, "axiomc3.exe")
+                        s3_p = os.path.join(base_dir, "dir_stage3_%s" % opt_lvl, exe_name("axiomc3"))
                         s3_cands = [
                             s3_p,
-                            os.path.join(base_dir, "axiomc3_%s.exe" % opt_lvl),
-                            os.path.join(base_dir, "axiomc3.exe") if opt_lvl == "O1" else "",
+                            os.path.join(base_dir, exe_name("axiomc3_%s" % opt_lvl)),
+                            os.path.join(base_dir, exe_name("axiomc3")) if opt_lvl == "O1" else "",
                         ]
                         s2_sha = sha256_file(reused_s2)
                         e3 = make_inputs("stage3", source_files, s2_sha, bundle_sha, fl)
@@ -2391,10 +2664,28 @@ def main(argv=None):
                         if not _seeded_stage0_guard_verified(base_dir, opt_lvl, r1["sha256"]):
                             continue
                     reusable_opts.add(opt_lvl)
+                    reusable_b[opt_lvl] = reused_s2
             all_existing_reusable = len(reusable_opts) == len(opt_levels)
 
             seed_compiler = None
-            if args.seed and not args.full_chain and not args.trust_root and not all_existing_reusable:
+            if seed_only:
+                if all_existing_reusable:  # nothing to seed: the verified Stage-2 itself stands for the seed
+                    seed_compiler, seed_source = reusable_b[opt_levels[0]], "built"
+                else:
+                    try:
+                        seed_compiler, seed_source, seed_reason = resolve_host_seed(
+                            args.seed, not args.no_cached_seed, eff_cache_dir, root, base_dir, source_files,
+                            bundle_sha, args.stack_reserve, preferred_opt=opt_levels[0], low_memory=args.low_memory)
+                    except SeedError as exc:
+                        print("bootstrap: error: %s" % exc, file=sys.stderr)
+                        return 1
+                    if seed_compiler is None:
+                        print("bootstrap: error: no seed compiler (%s). Build build/linux/axiomc on Windows with "
+                              "`python tools/build_axiomc.py --target x86_64-linux` and pass it as --seed"
+                              % seed_reason, file=sys.stderr)
+                        return 1
+                    print("SEED: hit %s (%s, sha256=%s)" % (seed_compiler, seed_reason, sha256_file(seed_compiler)[:16]))
+            elif args.seed and not args.full_chain and not args.trust_root and not all_existing_reusable:
                 seed_compiler, seed_reason = resolve_seed_compiler(
                     args.seed,
                     eff_cache_dir,
@@ -2413,7 +2704,7 @@ def main(argv=None):
             if seed_compiler is not None:
                 pending_seeded_pubs = []
                 for opt_lvl in opt_levels:
-                    if opt_lvl in reusable_opts:
+                    if opt_lvl in reusable_opts and not seed_only:
                         ok_opt, opt_results = run_stage2_and_stage3_for_opt(
                             opt_lvl,
                             axiomc1,
@@ -2459,7 +2750,7 @@ def main(argv=None):
                         primary_opt = built_opts[0]
                     else:
                         primary_opt = "O1" if "O1" in opt_levels else opt_levels[0]
-                    b_bin = os.path.join(base_dir, "dir_stage2_%s" % primary_opt, "axiomc2.exe")
+                    b_bin = os.path.join(base_dir, "dir_stage2_%s" % primary_opt, exe_name("axiomc2"))
                     if not run_stage0_smoke_guard(axiomc1, b_bin, root, std_root, primary_opt, env):
                         _drop_seeded_pub_manifests(pending_seeded_pubs)
                         return 1
@@ -2527,7 +2818,7 @@ def main(argv=None):
                         print("TRUST-ROOT SEED: none (%s); full chain c2 == c3 verified" % tr_reason)
                     if eff_cache_dir:
                         for opt_lvl in opt_levels:
-                            c2_bin = os.path.join(base_dir, "dir_stage2_%s" % opt_lvl, "axiomc2.exe")
+                            c2_bin = os.path.join(base_dir, "dir_stage2_%s" % opt_lvl, exe_name("axiomc2"))
                             fl = {"opt": opt_lvl, "stack_reserve": args.stack_reserve}
                             if args.low_memory:
                                 fl["low_memory"] = True
@@ -2538,21 +2829,21 @@ def main(argv=None):
             print("PERF-CSV WRITTEN: %s" % args.perf_csv)
 
         if args.check_budget:
-            if r1["wall_s"] >= STAGE1_MAX_WALL_S:
+            if r1 is not None and r1["wall_s"] >= STAGE1_MAX_WALL_S:
                 print(
                     "bootstrap: FAIL stage1 wall time %.2fs exceeds budget %.2fs"
                     % (r1["wall_s"], STAGE1_MAX_WALL_S),
                     file=sys.stderr,
                 )
                 return 1
-            if r1["peak_ws_mb"] >= STAGE1_MAX_PEAK_MB:
+            if r1 is not None and r1["peak_ws_mb"] >= STAGE1_MAX_PEAK_MB:
                 print(
                     "bootstrap: FAIL stage1 peak memory %.1fMB exceeds budget %.1fMB"
                     % (r1["peak_ws_mb"], STAGE1_MAX_PEAK_MB),
                     file=sys.stderr,
                 )
                 return 1
-            for res in stage_results[1:]:
+            for res in stage_results[0 if r1 is None else 1:]:
                 if res["wall_s"] >= STAGE2_MAX_WALL_S:
                     print(
                         "bootstrap: FAIL %s wall time %.2fs exceeds budget %.2fs"

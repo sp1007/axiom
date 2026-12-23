@@ -2,7 +2,12 @@
 """Standard per-task build driver for the self-hosted Axiom compiler `axiomc` (T087; SPEC-20 §7, ADR-0005 §15).
 
 Usage:
-    python tools/build_axiomc.py --out build-snap-<ID>/build
+    python tools/build_axiomc.py [--out <dir>]          (default <dir>: <root>/build)
+    python tools/build_axiomc.py --target x86_64-linux  (Windows: also builds <dir>/linux/axiomc)
+
+The command is the same on Windows and Linux. On Linux the results are `<dir>/axiomc` and `<dir>/axiomc2` (no
+suffix) and there is no Stage 0 and no Stage 1: see "Linux host" in tools/bootstrap.py (T651a). The names with
+`.exe` below are the Windows ones.
 
 Python 3 standard library only.
 1. Ensures `axiom0.exe` exists in `<out>` (building `bootstrap/axiom0` via CMake/Ninja if absent).
@@ -51,6 +56,7 @@ REDUCED_FALLBACK_NOTICE = (
     "WARNING: build_axiomc: the reduced stage-1 bundle failed; rebuilding stage 1 from the complete bundle. "
     "Regenerate the stub list: python tools/bootstrap.py --record-stage1-stubs --seed <axiomc2.exe>"
 )
+REPO_SEED_NOTICE = "bootstrap: seeded A failed with the cached seed, retrying with the repository seed"
 
 
 class _StderrTee(object):
@@ -106,6 +112,13 @@ def run_bootstrap(boot_argv, allow_full_chain_fallback):
         sys.stderr = real_stderr
     if rc == 0 or SEEDED_A_FAIL_MARKER not in tee.text():
         return rc
+    if not bootstrap.host_has_stage0():
+        # no full chain here: the next seed in the order is the repository one
+        root = boot_argv[boot_argv.index("--root") + 1] if "--root" in boot_argv else ROOT
+        if bootstrap.seed_source not in ("cache", "built") or not bootstrap.repo_seed_present(root):
+            return rc
+        print(REPO_SEED_NOTICE, flush=True)
+        return bootstrap.main(boot_argv + ["--no-cached-seed"])
     print(FALLBACK_NOTICE, flush=True)
     chain_argv = []
     skip = False
@@ -183,7 +196,7 @@ def ensure_stage0(out_dir, root, explicit_stage0=None, cc="clang", build_type="R
             raise RuntimeError("explicit --stage0 binary not found: %s" % p)
         return p
 
-    cand = os.path.join(out_dir, "axiom0.exe" if os.name == "nt" else "axiom0")
+    cand = os.path.join(out_dir, bootstrap.exe_name("axiom0"))
 
     # Check if out_dir is inside a snapshot that has its own bootstrap/axiom0
     snap_root = os.path.dirname(out_dir)
@@ -259,7 +272,14 @@ def main(argv=None):
             pass
 
     ap = argparse.ArgumentParser(description="Build the Stage-2 self-hosted Axiom compiler (axiomc) into --out <dir>.")
-    ap.add_argument("--out", required=True, help="Target build directory (e.g. build-snap-<ID>/build)")
+    ap.add_argument("--out", default=None, help="Target build directory (default: <root>/build)")
+    ap.add_argument(
+        "--target",
+        choices=sorted(bootstrap.CROSS_TARGETS),
+        default=None,
+        help="After the normal chain also build the compiler for this system into <out>/linux/axiomc "
+        "(nothing extra when the host already is that system)",
+    )
     ap.add_argument("--root", default=ROOT, help="Repository root directory")
     ap.add_argument("--stage0", default=None, help="Optional explicit path to Stage-0 compiler (axiom0.exe)")
     ap.add_argument("--std-root", default=None, help="Optional explicit path to std/ directory")
@@ -309,7 +329,18 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     root = os.path.abspath(args.root)
-    out_dir = os.path.abspath(args.out)
+    out_dir = os.path.abspath(args.out or os.path.join(root, "build"))
+    has_stage0 = bootstrap.host_has_stage0()
+    if args.target and has_stage0 and args.stage < 2:
+        print("build_axiomc: error: --target needs --stage 2 or 3", file=sys.stderr)
+        return 2
+    if not has_stage0:
+        for name, given in (("--stage0", args.stage0), ("--full-chain", args.full_chain),
+                            ("--trust-root", args.trust_root), ("--stage 1", args.stage == 1)):
+            if given:
+                print("build_axiomc: error: %s needs axiom0, which only a Windows host has; this host builds "
+                      "seed -> A -> B -> C" % name, file=sys.stderr)
+                return 2
     os.makedirs(out_dir, exist_ok=True)
 
     # If out_dir is inside a task snapshot (`build-snap-<ID>/build`) that has its own compiler/ and std/ tree,
@@ -324,27 +355,29 @@ def main(argv=None):
     else:
         effective_root = root
 
-    try:
-        stage0 = ensure_stage0(out_dir, effective_root, explicit_stage0=args.stage0)
-    except RuntimeError as exc:
-        print("build_axiomc: error: %s" % exc, file=sys.stderr)
-        return 1
+    stage0 = None
+    if has_stage0:
+        try:
+            stage0 = ensure_stage0(out_dir, effective_root, explicit_stage0=args.stage0)
+        except RuntimeError as exc:
+            print("build_axiomc: error: %s" % exc, file=sys.stderr)
+            return 1
 
     std_root = os.path.abspath(args.std_root) if args.std_root else os.path.join(effective_root, "std")
-    axiomc1 = os.path.join(out_dir, "axiomc1.exe")
-    axiomc2 = os.path.join(out_dir, "axiomc2.exe")
-    axiomc = os.path.join(out_dir, "axiomc.exe")
+    axiomc1 = os.path.join(out_dir, bootstrap.exe_name("axiomc1"))
+    axiomc2 = os.path.join(out_dir, bootstrap.exe_name("axiomc2"))
+    axiomc = os.path.join(out_dir, bootstrap.exe_name("axiomc"))
     eff_cache_dir = os.path.abspath(args.cache_dir) if args.cache_dir else bootstrap.default_compiler_cache_dir(effective_root)
 
     eff_seed = args.seed
-    if eff_seed is None and args.stage >= 2 and not args.force and not args.full_chain and not args.trust_root:
+    # A host without stage 0 always builds from a seed, so `auto` also covers --force there.
+    if eff_seed is None and args.stage >= 2 and not args.full_chain and not args.trust_root and (
+            not args.force or not has_stage0):
         eff_seed = "auto"
 
     boot_argv = [
         "--root",
         effective_root,
-        "--stage0",
-        stage0,
         "--build-dir",
         out_dir,
         "--out",
@@ -360,6 +393,8 @@ def main(argv=None):
         "--stage1-bundle",
         "full" if args.full_stage1_bundle or args.trust_root else "reduced",
     ]
+    if stage0:
+        boot_argv[2:2] = ["--stage0", stage0]
     if eff_seed:
         boot_argv.extend(["--seed", eff_seed])
     if args.full_chain:
@@ -382,7 +417,7 @@ def main(argv=None):
         return rc
 
     if args.stage >= 2 and not os.path.isfile(axiomc2):
-        axiomc2_o0 = os.path.join(out_dir, "axiomc2_O0.exe")
+        axiomc2_o0 = os.path.join(out_dir, bootstrap.exe_name("axiomc2_O0"))
         if os.path.isfile(axiomc2_o0):
             bootstrap.safe_copy_binary(axiomc2_o0, axiomc2)
             mp_o0 = bootstrap.manifest_path(axiomc2_o0)
@@ -404,7 +439,7 @@ def main(argv=None):
 
     # Smoke-check the built compiler
     smoke = subprocess.run(
-        [target_bin, "version"],
+        bootstrap.stage_argv([target_bin, "version"]),
         cwd=effective_root,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -420,6 +455,12 @@ def main(argv=None):
         "BUILD-AXIOMC OK: %s (also %s) size=%d sha256=%s"
         % (target_bin, axiomc, sz, digest)
     )
+    if args.target and has_stage0:
+        opt = "O0" if args.opt == "O0" else "O1"
+        if not bootstrap.cross_build(target_bin, args.target, effective_root, std_root, out_dir, opt_level=opt,
+                                     time_passes=args.time_passes, reuse_existing=not args.force,
+                                     low_memory=args.low_memory):
+            return 1
     return 0
 
 

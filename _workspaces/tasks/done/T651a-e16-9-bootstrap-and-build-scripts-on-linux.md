@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T651c]
 priority: 13
-status: doing
+status: done
 attempts: 1
+timeout_min: 480
 paths: [tools/bootstrap.py, tools/build_axiomc.py, tools/tests/build_axiomc]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015]
 started: 2026-12-23 17:35:02
-agent: T651a-impl
+finished: 2026-12-24 01:12:03
 ---
 # T651a — E16.9 — `tools/build_axiomc.py` and `tools/bootstrap.py` run on Linux and build for a chosen target
 
@@ -44,3 +45,4 @@ The build command is the same on Windows and Ubuntu: `python tools/build_axiomc.
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-23 17:35:02 started (attempt 1) T651a-impl
+- 2026-12-24 01:12:03 accepted by QA -> done

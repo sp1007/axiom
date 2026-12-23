@@ -26,6 +26,8 @@ sys.path.insert(0, str(HERE))
 import bootstrap  # noqa: E402
 from test_build_axiomc import Fixture, write  # noqa: E402
 
+from test_build_axiomc import setUpModule, tearDownModule  # noqa: E402,F401  (Windows-host pin)
+
 POISON = b"POISON-LINEAGE"
 
 
