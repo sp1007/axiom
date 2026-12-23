@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T794]
 priority: 14
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tools/tests/memsched]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md]
 covers: []
+started: 2026-12-23 07:49:37
+agent: T797-impl
 ---
 # T797 — E18.8 — deterministic memsched self-test for an old runner sharing the cache dir
 
@@ -40,3 +42,4 @@ that differ by 0.1-0.2 MB. It failed 10 of 10 and 6 of 6 times with HEAD's tools
 
 ## Log
 - 2026-12-23 created by the orchestrator from T794-qa.md round 1
+- 2026-12-23 07:49:37 started (attempt 1) T797-impl

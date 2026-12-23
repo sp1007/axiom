@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T583]
 priority: 14
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/ui/static_items, tests/run/static_items, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-60-comptime-2-0.md]
 covers: []
+started: 2026-12-23 07:13:47
+finished: 2026-12-23 08:35:47
 ---
 # T596 — E14.6 — `non_const_init_err.ax` expects an error that SPEC-60 does not require
 
@@ -37,3 +39,5 @@ rule and fails at HEAD `ca4bba63`.
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
+- 2026-12-23 07:13:47 started (attempt 1) T596-impl
+- 2026-12-23 08:35:47 accepted by QA -> done
