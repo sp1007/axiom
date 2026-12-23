@@ -6,7 +6,7 @@ owner: axiom-stdlib
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T651]
+depends: [T651, T651l]
 priority: 12
 status: todo
 attempts: 0
@@ -46,3 +46,6 @@ covers: [REQ-OWNER-015]
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-23 orchestrator: execute permission of written files and SIGPIPE of a child process added (left open by T066b)
+- 2026-12-23 orchestrator (T651l): two more items in scope. (1) T651l asks `host.metadata` for "the entry itself, not the link target" through marker words in `out`; replace this by a
+  real function `host.link_metadata` in `std/core/host.ax`, both providers and the interpreter, and use it in `std.fs.remove_dir_all`; `tests/std/fs_links` must keep passing unchanged.
+  (2) `std.fs.read_dir` on Linux builds `DirEntry.path()` with a backslash, which names nothing there; use the separator of the system.
