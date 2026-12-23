@@ -6,7 +6,7 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T528a]
+depends: [T528a, T528e, T528f]
 priority: 177
 status: todo
 attempts: 0
@@ -42,3 +42,4 @@ Close the notes of `_workspaces/reports/T528a-qa.md` that were not failures of T
 
 ## Log
 - 2026-12-23 created by architect (T528a-qa notes)
+- 2026-12-23 architect (unblock-T528a): runs after T528e and T528f, which edit the same linker file; the text and data of `AX_LINK_AT_UNPLACEABLE` are T528f

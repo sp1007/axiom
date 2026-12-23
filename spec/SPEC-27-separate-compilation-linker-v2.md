@@ -184,7 +184,7 @@ After section GC and before final address assignment (`REQ-LNK-151`, `tasks/0526
    - **Mandatory `W^X` (`REQ-LNK-138`, `REQ-LNK-154`, `tasks/0804 §582.55–56`)**: No output section or segment may carry both `WRITE` and `EXECUTE` permissions.
 2. **Checked relocation patching & no silent truncation (`REQ-LNK-020`, `REQ-LNK-137`, `REQ-LNK-155`, `tasks/0786 §564.65–69`, `tasks/0804 §582.67–74`, `T067`)**:
    - Static calls and data accesses within the image use direct RIP-relative (`IMAGE_REL_AMD64_REL32`, $S + A - P$) or 64-bit virtual address (`IMAGE_REL_AMD64_ADDR64`, $S + A$) relocations without unnecessary GOT/PLT indirection (`REQ-LNK-020`), while `.pdata`/`.xdata` entries use image-base-relative `ADDR32NB` ($S + A - \text{ImageBase}$) and section-relative `SECREL`/`SECTION` fixups.
-   - Every patched displacement is range-checked against its target bit width (signed 32-bit `[-2^31, 2^31 - 1]` for `REL32`; unsigned 32-bit `< 2 GiB` for `ADDR32NB` / PE image size). Any overflow that cannot be relaxed emits `AX_LINK_RELOC_OUT_OF_RANGE` or `AX_LINK_IMAGE_TOO_LARGE` and NEVER truncates silently (`tasks/0804 §582.69–70`).
+   - Every patched displacement is range-checked against its target bit width (signed 32-bit `[-2^31, 2^31 - 1]` for `REL32`; unsigned 32-bit for `ADDR32NB`; PE SizeOfImage at most `0x77000000` and at most 65535 sections, the limits of the Windows loader, ADR-0065 D9, `T528e`). Any overflow that cannot be relaxed emits `AX_LINK_RELOC_OUT_OF_RANGE` or `AX_LINK_IMAGE_TOO_LARGE` and NEVER truncates silently (`tasks/0804 §582.69–70`).
 
 ### `AXS-LNK-025` — Final Image Verifier & Reproducible Link Cache Contract
 

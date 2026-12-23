@@ -15,7 +15,10 @@ REQ-OWNER-003/008 không bị bỏ; (2) ảnh PE không bao giờ được âm t
 nếu PE biểu diễn được, nếu không thì báo lỗi `AX_LINK_AT_UNPLACEABLE` và gợi ý `--format bin`; (3) địa chỉ từ 4 GiB trở lên
 không được cắt cụt khi ghi COFF, phải báo lỗi; (4) kiểm tra chồng lấn tính cả symbol tuyệt đối có kích thước.
 Bổ sung 2026-12-23: (5) thêm `.obj` hoặc thư viện vào lệnh link không làm mất khả năng ghim địa chỉ trong PE (sửa ngay trong T528a);
-(6) không bao giờ tạo section PE vừa ghi được vừa thực thi được do nhiều địa chỉ ghim chung một trang (T528d).
+(6) không bao giờ tạo section PE vừa ghi được vừa thực thi được do nhiều địa chỉ ghim chung một trang (T528d);
+(7) DLL không có địa chỉ cố định nên mục đặt chỗ (placement) trong DLL luôn bị báo lỗi, còn overlay thì dùng được; (8) overlay từ 4 GiB trở lên
+dùng được trong `.obj`, `.lib`, `.dll`: symbol của nó không ai tham chiếu nên được bỏ khỏi file COFF; (9) mọi ảnh PE, kể cả không ghim địa chỉ,
+phải theo giới hạn thật của Windows loader (T528e); (10) địa chỉ trong JSON là chuỗi hex (T528f).
 
 ## Context
 - SPEC-55 AXS-ADR-022/023 require constant-address items to reach the object as absolute symbols / pinned sections, and
@@ -43,6 +46,10 @@ strict for kernel images; (c) **chosen:** exact placement when representable, ot
   32-bit image size, and the ordered section table can hold it (pins inside one page range share one PE section with zero
   gap fill). Otherwise the link fails with `AX_LINK_AT_UNPLACEABLE` (`data.symbol`, `data.address`, `data.image_base`) and
   help text naming `--format bin`. Overlays (absolute symbols) are never affected.
+  *Limits (amended 2026-12-23, measured on Windows 11 with hand-made images, T528a round 2):* the loader takes at most 0x77000000 bytes of SizeOfImage and 65535 sections
+  (96 was the limit of Windows XP; our images require subsystem version 6.0). The first section must start exactly at SizeOfHeaders rounded up to a page, and each later one where
+  the previous one ends. A hole after the headers is closed by a one-byte section `.axpad`, or by a larger SizeOfHeaders when a longer table or the pin leaves no room for it.
+  A pin is rejected when the smallest possible section table covers it or when it ends past the size limit.
 - **D3.** An address that does not fit the COFF container's 32 bits is never truncated: `--emit obj` reports
   `AX_LINK_AT_UNPLACEABLE`. Links from the in-memory `ObjModel` keep the 64-bit value.
 - **D4.** Overlap checking uses the declared size of absolute symbols from the `ObjModel`. A COFF input carries no size, so
@@ -58,8 +65,27 @@ strict for kernel images; (c) **chosen:** exact placement when representable, ot
   executable, the link fails with `AX_LINK_AT_UNPLACEABLE` instead of emitting such a section. Options: allow it (rejected: silently weakens
   W^X for the whole page) or drop a permission (rejected: faults at run time). `--format bin` has no permissions and is not affected.
 
+- **D7 (2026-12-23, T528a-qa round 2).** A placed item in a DLL is always `AX_LINK_AT_UNPLACEABLE`: our DLLs are `DYNAMIC_BASE`, so no address in them is fixed, and D2 forbids a silent move.
+  Rejected option: DLLs without `DYNAMIC_BASE` when they have pins (they fail to load as soon as the address range is taken, and lose ASLR). An overlay in a DLL is allowed at any address.
+- **D8 (2026-12-23, T528a-qa F4, F5).** An overlay of 4 GiB or more is allowed in every artifact kind. Code uses its literal address, so nothing refers to its absolute symbol; when the
+  object model is converted to COFF (`.obj`, `.lib`, the copy for a DLL link) and the address does not fit, the symbol is left out. If a relocation does name it, D3 applies. Placed items stay under D3.
+  | Option | Verdict |
+  |---|---|
+  | Report `AX_LINK_AT_UNPLACEABLE` for such overlays in `.obj` / `.lib` | Rejected: HEAD builds them and they work; a kernel library that reads the local APIC in the higher half would have no way to be written (REQ-OWNER-014) |
+  | Link DLLs from the `ObjModel` | Rejected here: solves F5 only, and changes a second link path |
+  | Write a cut `Value` | Rejected by D3 |
+  | **Leave out the symbol that nobody names** | Chosen: no information is lost that COFF could carry |
+
+  Cost: a later link of that object cannot report an overlap between such an overlay and a pin of another object (D4 already sees COFF symbols as one byte). The driver converts models to
+  COFF in one function, which reports a diagnostic whenever it fails.
+- **D9 (2026-12-23, `T528e`).** The loader limits of D2 hold for every PE image, with or without pins. The first section RVA follows from the final section count, the size limit is 0x77000000
+  (`AX_LINK_IMAGE_TOO_LARGE`), and the finished header is checked before anything is written. Before this, images without pins with 95 or more sections, or above 0x77000000, linked with rc=0 and did not load.
+- **D10 (2026-12-23, `T528f`).** An address in diagnostic `data` (`address`, `image_base`) is a string such as `"0xffff8000fee00000"`. As a JSON number it would be negative (`i64`) or rounded by readers that use
+  64-bit floats. Other integers are full signed 64-bit decimals.
+
 ## Consequences
 - SPEC-55 AXS-ADR-022, AXS-ADR-023 and AXS-ADR-050 amended. New task T528a; T529, T313 depend on it; T699a reads it. D5 and D6: T528a, T528d; SPEC-55 AXS-ADR-002, 023, 050 and spec/diagnostics.md amended.
+- D7 to D10: T528a (D7, D8), T528e (D9), T528f (D10); SPEC-55 AXS-ADR-022, 023, 050, SPEC-27 AXS-LNK-024 and spec/diagnostics.md amended.
 - ELF `SHN_ABS` / pinned sections stay with the ELF writer epics (E16.x).
 
 ## Sources

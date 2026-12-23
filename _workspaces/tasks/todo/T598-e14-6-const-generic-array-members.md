@@ -36,11 +36,18 @@ In the second one a length of the array is not the instantiated `N`. Find out wh
 - `[e; N]` and `len` inside a generic function or a method count `N` as 0 today (`len([0i32; N])` is 0 for `A<3>`); both must use the instantiated value.
 - Derived operations on a member `[N]T` compare, hash and clone every element. T558b rejects such a member because the derived body did nothing; remove that error and
   adapt `tests/run/derive_bodies/qa_const_len_array_err.ax`.
-- `run` must not end without a message; fix the cause of the silent exit.
+- `run` must not end without a message; fix the cause of the silent exit. T558b saw heap corruption of the compiler process (exit 0xC0000374) on `let v = [0i32; N]` in a generic function, at HEAD
+  too and depending on the program size (`free<0>()` plus 33 unrelated structs). Find the write out of bounds first; a run that happens to pass proves nothing.
+- Remove `compiler/types/check/const_len.ax` (T558b's temporary rejection) and its callers, and adapt `const_len_method_err.ax` and `qa_const_len_array_err.ax` in `tests/run/derive_bodies`.
+- `const_len.ax` does not reject these forms, so they are silently wrong until this task: generic free functions, `impl A` without parameters, `size_of<A<3>>()` (0), and `len(a.v)` outside
+  such methods. All of them must give the value of the instance.
 
 ## Acceptance
 - [ ] `tests/run/const_generic_arrays` (interp, native, native-O1; exact stdout): both programs, two values of `N` in one program, neighbouring locals unchanged after writing every element,
-  `size_of` of the instances, `N` read as a value in a free function and in a method, an element with `Drop`.
+  `size_of` of the instances, `N` read as a value in a free function and in a method, an element with `Drop`,
+  `[e; N]` and `len` in a generic free function, `len(a.v)` in `main`.
+- [ ] The program with `free<0>()` and 33 unrelated structs (and with 0, 1, 64 and 200 of them) runs under `run --interp` with the right output and exit code; the report names the faulty write.
+- [ ] No file `const_len.ax` and no reference to it is left.
 - [ ] `tests/ui/const_generic_arrays`: `[1, 2]` for `A<3>`, and an index out of range that is a constant.
 - [ ] Full task gate passes, failing ids within `_workspaces/baseline-failures.txt`, `0 WEAK-NATIVE` for the new tests.
 - [ ] Report `_workspaces/reports/T598-report.md` with exact `## Files changed`.
@@ -52,3 +59,4 @@ In the second one a length of the array is not the instantiated `N`. Find out wh
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-23 orchestrator: value of a const parameter in bodies (T558b-report.md round 1)
 - 2026-12-23 orchestrator: `[e; N]` in methods, derives on `[N]T` members (T558b-qa.md round 1); priority 160 -> 20 because results are silently wrong
+- 2026-12-23 architect (unblock-T528a): notes of T558b-report.md round 2 (const_len.ax, heap corruption, forms that are not rejected)

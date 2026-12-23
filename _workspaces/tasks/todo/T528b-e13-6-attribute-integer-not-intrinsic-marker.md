@@ -30,16 +30,20 @@ fn main() -> i32 { f() }
 With `@at(0x1000) pub unsafe fn reset_handler() -> u32 { 40u32 }` that nobody calls, `build --profile freestanding --format bin` returns 0 and the
 image has no handler. Affected values include 0x100, 0x800, 0x1000, 0x1001, 0x1008, 0x1100, 0x1800, 0x2000, 0x2100, 0x3000, 0x3100.
 
+The address is also cut to 32 bits before the test (T528a-qa round 2): a placed `fn` at `0x1_0000_1000`, `0x7_0000_2000` or `0xFFFF_8000_0000_1000` is dropped silently as well.
+
 ## Scope
 - Read the integer as an intrinsic code only for the attributes that declare one: `@intrinsic(...)` and `@lang(...)` with the host-intrinsic code
   (the rule of `tc_attr_is_intrinsic` / `tc_attr_is_host_lang` in `compiler/types/check/items.ax`). Resolve the name as `mb_has_intrinsic_attr` does.
 - Check every other use of an attribute integer in `compiler/mir/builder.ax` for the same mistake.
+- Compare the integer of `@intrinsic` / `@lang` in full width: a value above 32 bits is not a code, it is never cut.
 
 ## Acceptance
 - [ ] `tests/run/attr_int_fn` (interp, native, native-O1; exact exit code or stdout): functions with `@align(256)`, `@align(2048)` and `@align(4096)`
       are called and return their values; one impl method with `@align(256)` as well.
 - [ ] `tests/link/fixed_addr_image/qa_image_low_addr_fn.test` passes and its `xfail` line (added by T528a) is removed.
-- [ ] The same directory: for each address listed in the Goal, a placed and unreferenced `fn` is present at its address in the `--format bin` image.
+- [ ] The same directory: for each address listed in the Goal, a placed and unreferenced `fn` is present at its address in the `--format bin` image. The same for one raw image each with
+      `0x1_0000_1000`, `0x7_0000_2000` and `0xFFFF_8000_0000_1000`.
 - [ ] std intrinsics keep working: `FIXED-POINT (O1) OK`, task gate passes in `build-snap-T528b`.
 - [ ] Report `_workspaces/reports/T528b-report.md` with exact `## Files changed`.
 
@@ -48,3 +52,4 @@ image has no handler. Affected values include 0x100, 0x800, 0x1000, 0x1001, 0x10
 
 ## Log
 - 2026-12-23 created by architect (T528a-qa F2)
+- 2026-12-23 architect (unblock-T528a): addresses above 32 bits are cut before the intrinsic test (T528a-qa round 2)

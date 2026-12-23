@@ -520,7 +520,7 @@ The MIR text syntax is defined by T018. These examples describe the faulty MIR i
 | `AX_LINK_DUPLICATE_SYMBOL` | E | a global symbol is defined twice | two objects both define `main`; `data.symbol` |
 | `AX_LINK_RELOC_OUT_OF_RANGE` | E | a relocation value does not fit its field | a `REL32` target more than 2 GiB away |
 | `AX_LINK_BAD_OBJECT` | E | input object file is malformed or of an unsupported kind | a truncated `.obj` fixture |
-| `AX_LINK_IMAGE_TOO_LARGE` | E | image exceeds the PE32+ size limit | sections totalling more than 2 GiB |
+| `AX_LINK_IMAGE_TOO_LARGE` | E | image exceeds what the Windows loader takes (SizeOfImage 0x77000000, 65535 sections; ADR-0065 D9, `T528e`), or an object exceeds the COFF limits (65279 sections, 4 GiB, 9999999 bytes of names; `T528a`) | sections totalling more than 0x77000000 bytes |
 
 ### 10.9 ICE (all tasks through `AX_ICE(...)`; exit 3)
 
@@ -591,7 +591,7 @@ variants. Each is appended to its area file by the task named (AXD-032).
 | `AX_UNSAFE_AT_MISALIGNED` | E | T526 | constant `@at(A)` / `@addr(A)` address `A` is not aligned to `align_of<T>()` (`SPEC-55` AXS-ADR-014, AXS-ADR-050; canonical alias of `AX_UNSAFE_MISALIGNED_AT`) |
 | `AX_UNSAFE_AT_OVERLAP` | E | T526 | two constant `@at` / `@addr` items in the same module have overlapping address ranges (`ADR-0001 §3`, `SPEC-55` AXS-ADR-014, AXS-ADR-050) |
 | `AX_LINK_AT_OVERLAP` | E | T528/T528a/T528d | two pinned `@at` / `@addr` sections or symbols across linked objects overlap in VMA space (`data.symbol_a`, `data.symbol_b`, `data.address`; `ADR-0001 §3–4`, `SPEC-55` AXS-ADR-014, AXS-ADR-023, AXS-ADR-050) |
-| `AX_LINK_AT_UNPLACEABLE` | E | T528a | a pinned `@at` / `@addr` address cannot be represented in the requested container: a PE pin below ImageBase or outside the 32-bit image, a section table that does not fit, a page group that would be writable and executable, a COFF address of 4 GiB or more, or a raw image spanning more than 256 MiB (`data.symbol`, `data.address`, `data.image_base`; help: `--format bin`; ADR-0065 D2, D3, D6; `SPEC-55` AXS-ADR-022, AXS-ADR-023, AXS-ADR-050) |
+| `AX_LINK_AT_UNPLACEABLE` | E | T528a | a pinned `@at` / `@addr` address cannot be represented in the requested container: a PE pin below ImageBase or outside the 32-bit image, a section table that does not fit, a page group that would be writable and executable, a placed item in a DLL, a placed item at 4 GiB or more in a COFF `.obj` / `.lib`, or a raw image spanning more than 256 MiB (`data.symbol`, `data.address`, `data.image_base`; addresses as hex strings; help: `--format bin` where it applies; ADR-0065 D2, D3, D6, D7, D8, D10; `SPEC-55` AXS-ADR-022, AXS-ADR-023, AXS-ADR-050) |
 | `AX_DRIVER_FORMAT_UNSUPPORTED` | E | T528a | `--format bin` outside `--profile freestanding` / `kernel`, for an artifact that is not an executable, together with `--emit` or with library inputs, or on a command other than `build` (`SPEC-55` AXS-ADR-023, AXS-ADR-050) |
 | `AX_UNSAFE_INVALID_AT_LAYOUT` | E | T504/T525/T526 | `@addr(A)` / `@at(A)` applied to a type with dynamically sized or non-fixed layout (`SPEC-50` AXS-UNS-023..024, AXS-UNS-050; `SPEC-55` AXS-ADR-014, AXS-ADR-050) |
 | `AX_FFI_UNKNOWN_ABI` | E | T503/T694 | unknown or target-unsupported ABI string in `extern "<abi>"` or `@abi(<mode>)`, including x86-only `"win64"`, `"sysv64"`, `"stdcall"`, `"fastcall"`, or `"vectorcall"` on `aarch64-windows` (`SPEC-50` AXS-UNS-031..032, AXS-UNS-050; `SPEC-91` AXS-WA64-001, AXS-WA64-033) |
