@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T558, T528a]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [compiler/obj/coff.ax, compiler/link/gc_icf, compiler/mir/mir.ax, compiler/verify/pass_contracts, tests/run/opt_pgo_gc, tests/conformance/p15/e15_6_lto_pgo_gc, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md]
 covers: []
 started: 2026-12-24 01:12:42
-agent: T558f-impl
+finished: 2026-12-24 06:36:20
 ---
 # T558f — E14.2 — `compiler.link.gc_icf` compiles again under the derive field rule
 
@@ -43,3 +43,4 @@ with `AX_DERIVE_FIELD_BOUND`: `SectionRelocEdge`, `SectionNode` and `IcfRecord` 
 ## Log
 - 2026-12-23 created by the orchestrator from T559a's report (two gate failures at HEAD, missing from the baseline)
 - 2026-12-24 01:12:42 started (attempt 1) T558f-impl
+- 2026-12-24 06:36:20 accepted by QA -> done

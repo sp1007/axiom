@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: []
 priority: 12
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/driver/dep_file]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-24 05:57:37
+agent: T799a-impl
 ---
 # T799a — E18.8 — `qa_cache_e2e_*` tests fail on a busy machine because of the default 10 s limit
 
@@ -34,3 +36,4 @@ T558a gate, two in earlier gates) and pass alone. Every such gate needs a rerun 
 
 ## Log
 - 2026-12-24 created by orchestrator (gates of T528a and T558a)
+- 2026-12-24 05:57:37 started (attempt 1) T799a-impl
