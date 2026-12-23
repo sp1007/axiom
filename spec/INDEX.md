@@ -83,7 +83,7 @@ ADR when semantics change), **frozen** (v1.0 freeze at E23.2 / T091; nothing is 
 | `spec/SPEC-75-lto-wpo-section-gc-pgo.md` | draft | T620 | tasks/0355, tasks/0366, tasks/0408, tasks/0409, tasks/0410, tasks/0580, tasks/0581, tasks/0594, tasks/0595, tasks/0597, SPEC-03, SPEC-04 §8, SPEC-70..73, SPEC-77 | T621, T622, T623, T624–T626 |
 | `spec/SPEC-76-performance-contract.md` | draft | T624 | 0074, tasks/0355, tasks/0366, tasks/0408, tasks/0595, tasks/0706, SPEC-20, SPEC-70..75, SPEC-77 | T625, T626, T315 |
 | `spec/SPEC-77-regalloc-machine-opt.md` | draft | T627 | 0162 §36-40, 0182, 0235, 0237, 0252, tasks/0406, tasks/0553, tasks/0557, tasks/0559, SPEC-04 §6-7 | T063, T628, T629 |
-| `spec/SPEC-80-linux-x86-64-elf-static.md` | draft | T650 | SPEC-04, SPEC-52, 0053, 0163, 0164, 0192, 0217, 0255, 0256, tasks/0369, tasks/0563 | T066, T651, T652 |
+| `spec/SPEC-80-linux-x86-64-elf-static.md` | draft | T650 | ADR-0068, SPEC-04, SPEC-52, 0053, 0163, 0164, 0192, 0217, 0255, 0256, tasks/0369, tasks/0563 | T066, T066a, T066b, T066c, T651, T651a-T651k, T652 |
 | `spec/SPEC-81-target-desc-isa-conformance.md` | draft | T653 | SPEC-04, SPEC-43, SPEC-44, SPEC-77, SPEC-80, 0162, 0163, tasks/0472, tasks/0518, tasks/0520, tasks/0521, tasks/0524, tasks/0784 | T654, T655, T656 |
 | `spec/SPEC-82-linux-elf-dynamic.md` | draft | T657 | SPEC-04, SPEC-26, SPEC-27, SPEC-50, SPEC-52, SPEC-54, SPEC-56, SPEC-80, SPEC-81, 0164, 0192, 0197, 0217, 0220, tasks/0369, tasks/0518, tasks/0521, tasks/0522, tasks/0524, tasks/0563 | T658, T659 |
 | `spec/SPEC-83-aarch64-linux.md` | draft | T661 | SPEC-04, SPEC-31, SPEC-40, SPEC-41, SPEC-42, SPEC-52, SPEC-77, SPEC-80, SPEC-81, SPEC-82, 0163, 0193, tasks/0518, tasks/0521, tasks/0524, tasks/0784 | T662, T663, T664 |

@@ -1,47 +1,46 @@
 ---
 id: T066
-title: E16.9 Linux x86-64: SysV ABI, ELF64 writer, static ELF linker
+title: E16.9 — SysV AMD64 calls at the `extern "C"` boundary; `.o`/`.a` output and input on Linux
 phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
-gate_model: sonnet
-depends: [T216, T313, T650]
+gate_model: opus
+depends: [T216, T650, T066b, T066c, T651b]
 priority: 93
 status: todo
 attempts: 0
-paths: [compiler/abi/sysv64, compiler/obj/elf, compiler/link/elf, tests/run/linux, tests/selfhost/abi, tests/selfhost/obj, tests/selfhost/link]
-spec: [spec/SPEC-80-linux-x86-64-elf-static.md, 0192, 0053, 0255, 0256]
-covers: [REQ-TGT-041, REQ-TGT-042, REQ-TGT-043, REQ-TGT-059, REQ-TGT-060, REQ-TGT-101, REQ-TGT-103, REQ-TGT-104]
+paths: [compiler/abi/sysv64.ax, compiler/abi/win64.ax, compiler/abi/mod.ax, compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/backend/session.ax, compiler/lir/builder.ax, compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, tests/run/linux_c_abi, tests/ui/linux_c_abi]
+spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, 0192, 0053]
+covers: [REQ-TGT-041, REQ-TGT-042, REQ-TGT-043, REQ-TGT-101]
+timeout_min: 300
 ---
-# T066 — Linux x86-64: SysV ABI, ELF64 writer, static ELF linker
+# T066 — E16.9 — SysV AMD64 calls at the `extern "C"` boundary; `.o`/`.a` output and input on Linux
 
 ## Goal
-Implement the `x86_64-linux` System V AMD64 ABI pass, ELF64 relocatable object writer (`ET_REL`), and static ELF64 executable linker (`ET_EXEC`) so `axiomc` produces static Linux x86-64 binaries directly without external assemblers or linkers.
+Axiom programs for Linux can call C code and be called by it, and can write and link `.o` and `.a` files.
 
 ## Scope
-- Implement `CallConv.SysV64` argument/return classification (`RDI, RSI, RDX, RCX, R8, R9`, `XMM0..XMM7`, eightbyte `INTEGER`/`SSE`/`MEMORY` aggregate classification, `sret` in `RDI`, dual-register 16-byte returns in `RAX:RDX`/`XMM0:XMM1`, callee-saved `RBX, RBP, R12..R15`, 16-byte stack alignment before `call`, and red-zone control) in `compiler/abi/sysv64`.
-- Implement the deterministic ELF64 relocatable object writer (`ET_REL`, `.text`, `.rodata`, `.data`, `.bss`, `.symtab`, `.strtab`, `.shstrtab`, `.rela.text`, `.rela.data`, `R_X86_64_64`, `R_X86_64_PC32`, `R_X86_64_PLT32`, `R_X86_64_32`, `R_X86_64_32S`, and `SHN_ABS` for `@at` symbols) in `compiler/obj/elf`.
-- Implement the static ELF64 executable linker (`ET_EXEC`, 4 KiB page-aligned `PT_LOAD` RX/R/RW segments at `0x400000`, relocation resolution, and `_start` → `main` → `SYS_exit_group` syscall stub) in `compiler/link/elf`.
-- Add unit and selfhost tests in `tests/run/linux`, `tests/selfhost/abi`, `tests/selfhost/obj`, and `tests/selfhost/link`.
+- `CallConv.SysV64` classification and lowering (`AXS-ELFS-010..019`) for `extern "C"` / `extern "system"` definitions, calls and calls through function pointers on `x86_64-linux`. Plain `fn` keeps the Axiom convention (`AXS-ELFS-020`, ADR-0068 D2).
+- A call from Axiom code to a SysV function treats `rdi`, `rsi`, `xmm6..xmm15` as clobbered; a SysV definition preserves at least `rbx`, `rbp`, `r12..r15`.
+- `--emit=obj`, `--kind obj`, `--kind lib` write ELF `.o` / GNU `.a`; `.o`, `.a`, `-L`, `-l` inputs are accepted. Remove these entries from the rejection list of `AXS-ELFS-058`. `@link` of a shared library stays rejected (T659).
 
 ## Acceptance
-- [ ] `axiomc build --target x86_64-linux --emit=obj` and `axiomc build --target x86_64-linux` emit deterministic ELF64 `ET_REL` and `ET_EXEC` binaries validated by `readelf`/`objdump` (and executed under `wsl` when available).
-- [ ] Positive and negative tests in `tests/run/linux`, `tests/selfhost/abi`, `tests/selfhost/obj`, and `tests/selfhost/link` pass.
-- [ ] Full test suite passes in the snapshot (`axiomc2.exe`); build warning-free; archcheck clean.
-- [ ] Report `_workspaces/reports/T066-report.md` with exact `## Files changed`.
+- [ ] Both directions against objects compiled by `clang --target=x86_64-linux-gnu -c` (or checked-in fixtures made by it, with the C source): 1 to 10 integer and float arguments, mixed structs of 1 to 24 bytes, struct returns in each class, hidden return pointer, variadic call with `AL`, callback from C into Axiom that keeps callee-saved registers, a caller whose live values sit in `rdi`/`rsi`/`xmm6+` across the call.
+- [ ] Every case runs at `-O0` and `-O1` in WSL with exact expected values.
+- [ ] Windows output is byte-identical to the output before this task (fixed point and an object comparison).
+- [ ] Task gate passes; build warning-free; archcheck clean; report `_workspaces/reports/T066-report.md` with exact `## Files changed`.
 
 ## Out of scope
-- Full `std.sys.linux` host-interface syscalls and WSL test runner integration (`T651`).
-- Dynamic ELF (`PIE`, `GOT`/`PLT`, `.so`), which is implemented in `E16.2` (`T658`–`T659`).
-- Editing `docs/` or `bootstrap/axiom0/` (frozen at `axiom0-frozen`).
+- Changing the Axiom convention. Shared libraries, PIE, libc (`T658`, `T659`).
+- Editing `docs/` or `bootstrap/axiom0/`.
 
 ## Notes
-- Paths re-pathed to canonical `compiler/<module>` layout by T076 (ADR-0005 §8, SPEC-20 §8).
-- Roadmap epic E16.9 (moved out of the C core by ROADMAP R7: not needed for self-hosting). Implemented in `compiler/` (Axiom) after T087; refined by T216 to depend on `T313` and `T650` (`SPEC-80`).
-- Spec refs are docs/base/specs numbers unless prefixed `tasks/` or `spec/`; read `spec/` canonical docs first (axiom-spec-index).
-- All Axiom code uses canonical syntax (axiom-syntax): `=` only, `.` paths only.
+- Errors here are silent at run time: compare with the C compiler, not with a second Axiom program only.
+- Under `--profile kernel` no code may use memory below `rsp` (SPEC-92, ADR-0057 D8).
+- Run Linux programs from Windows with `wsl.exe -d <distro> --exec <path>`, never `wsl.exe -- bash -c` (it expands `$` twice). Do not install packages in WSL: it has binutils and python3, but no gcc and no `python` command.
 
 ## Log
 - 2026-11-03 08:35:00 refined by T216 (added T313, T650 depends, narrow paths, covers)
 - 2026-12-08 17:02:22 architect (plan-bootloader, ADR-0057 D8): under --profile kernel the SysV lowering must never use memory below rsp (no red zone) - SPEC-92 rule
+- 2026-12-23 rescoped (SysV only at the C boundary; T313 removed; image writer moved to T066b, object files to T066c) by architect (plan-linux-host-1223, ADR-0068)

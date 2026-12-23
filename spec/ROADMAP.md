@@ -40,7 +40,9 @@ reviewed). `docs/base/discussions` is brainstorming only. Numbers below are docs
   or to an epic here (`EPIC(E15.3)`); the phase planning task converts its epics' requirements to task
   ids. `reqcov.py --strict` must pass at every gate.
 - **R6 — Targets:** Windows x64 PE first, Linux x64 ELF second (0181) — Linux arrives after
-  self-hosting (E16.9, by R7); other targets in P16 through the shared target-independent LIR /
+  self-hosting (E16.9, by R7) and is the first work of P16: E16.9 does not wait for the P13 gate and
+  has priority over everything except memory-safety and silent-miscompile fixes (REQ-OWNER-015,
+  ADR-0068); other targets in P16 through the shared target-independent LIR /
   target description (0152 §68, 0163).
 - **R7 — Minimal C, general core.** The C core exists only to reach self-hosting fast; C code that
   will be rewritten anyway is waste. axiom0 implements exactly the self-host subset defined in
@@ -78,6 +80,7 @@ P0 foundation+traceability → P1 kernel → P2 frontend → P3 semantic core (o
         ├─ P15 optimizer 2.0 + regalloc (opens at once; vectorization waits for P12)
         ├─ P12 numeric, float, SIMD
         ├─ P13 low-level, unsafe, freestanding, security ── P16 targets ── P17 debugging
+        ├─ E16.9 Linux programs + Linux-hosted compiler (first; no P13 gate, ADR-0068)
         ├─ P14 comptime 2.0, reflection, generators
         └─ P18 compiler architecture 2.0 ── P19 developer tooling
                                            └─ P20 build & packages (also needs P16)
@@ -104,7 +107,7 @@ P0 foundation+traceability → P1 kernel → P2 frontend → P3 semantic core (o
 | P13 low-level & security | T500–T535 | T213 | T313 | P10 |
 | P14 language completion: comptime 2.0, reflection, generators, dyn | T058, T550–T574 | T214 | T314 | P10 |
 | P15 optimizer 2.0 + regalloc | T063, T064, T600–T629 | T215 | T315 | P10 (E15.5 needs P12) |
-| P16 targets & platforms | T066, T650–T699, T664a, T668a, T675a, T699a–T699k (E16.14, not gated) | T216 | T316 | P13 |
+| P16 targets & platforms | T066, T066a–T066c, T650–T699, T651a–T651k, T664a, T668a, T675a, T699a–T699k (E16.14, not gated) | T216 | T316 | P13 (except E16.9: P10, ADR-0068) |
 | P17 debugging & introspection | T068, T700–T734 | T217 | T317 | P16 |
 | P18 compiler architecture 2.0 + Windows artifact kinds | T067, T750–T776, T778–T790, T793–T795 (E18.8, gated by T313/T314/T316/T323) | T218 | T318 | P10 |
 | P19 developer tooling | T800–T819 | T219 | T319 | P18 |
@@ -221,8 +224,12 @@ Exit: derive(Debug/Eq/Hash/Serialize-style) implemented via reflection in std; g
 Exit: differential green at -O2; benchmark targets met and tracked in CI.
 
 ### P16 — Targets & platforms
-- **E16.9 Linux x86-64 static** — SysV ABI, ELF64 writer, static linker, WSL test runs. Src 0192
-  0053. *(T650, T066, T651, T652; first P16 tasks; CI job T066a, ADR-0054)*
+- **E16.9 Linux x86-64 static programs and Linux-hosted compiler** — owner requirement REQ-OWNER-015, ADR-0068; runs now,
+  before the P13 gate. Src 0192 0053 0181. *(T650, T066, T066a–T066c, T651, T651a–T651k, T652)*
+  **M1** (T651b): `axiomc --target x86_64-linux` on Windows makes static programs with std for Ubuntu. Path: T066b + T651 → T651b.
+  **M2** (T651i): clone, build, test and gate on Ubuntu. Path: T651b + T651e → T651f → T651g → T651h → T651i, with tools
+  T651c → T651a and T651d beside it. After M2: threads T651j, fibers and `@at` T651k, C boundary T066c → T066, CI T066a,
+  conformance T652.
 - **E16.1 Target description as data** — TargetDesc/ISA tables, backend conformance. Src 0163
   tasks/0524 tasks/0784. *(T653–T656)*
 - **E16.2 Linux ELF dynamic** — PIE, GOT/PLT, shared objects, libc interop. Src 0197. *(T657–T660)*
@@ -497,3 +504,4 @@ Exit (phase): defined by T224 per epic when the owner schedules P24.
 | 2026-12-23 | Follow-ups of the T528a, T558b, T559a and T794 gates (architect, arch-followups-1223). P13: T528b (sonnet, 10: an attribute integer such as `@at(0x1000)` or `@align(256)` is read as an intrinsic code and the function is not emitted), T528c (sonnet, 176: bodyless `extern "abi" fn` overlays), T528d (sonnet, 177: no writable+executable pinned section, overlap data, COFF relocation offsets); T528a itself gets ADR-0065 D5 (pins with extra `.obj` / library inputs). P14: T558d (sonnet, 180: generated impls in incremental and parallel compilation; takes REQ-CORE-643..647, 649, 650 from T558b, after T559 and T578), T558e (sonnet, 178: derived operations call the trait method), T559b (sonnet, 180: tuple `Clone`/`PartialOrd`/`Default`), T599a (sonnet, 13: variant index 256 and above overflows the compiler's stack), T599b (sonnet, 19: `Str` not indexable, coercion to `view<[u8]>`). T589 also covers the std tuple impls. T796 narrowed to the stub list, depends += T528a. T313 += T528b–d; T529 += T528b–d; T531 += T528c; T314 += T558d, T558e, T559b, T599a, T599b; T560 += T558d, T558e, T559b. No requirement dropped | ADR-0065 D5, D6 |
 | 2026-12-23 | Owner feedback on ADR-0067: having to write `match view(p.r)` is a burden for programmers. D3 amended and REQ-OWNER-013 added: `match p.r` through a view reads the payload in place; only a by-value use of a binding is a move. T588 implements it before T589 starts rejecting moves; T589, T590, T594 adjusted. No code had been written for the old rule. |
 | 2026-12-23 | Unblock T528a (architect, unblock-T528a; ADR-0065 D2 limits, D7–D10): T528a finishes as it is, with one short round (overlays of 4 GiB or more allowed in `.obj` / `.lib` / `.dll`, one model-to-COFF function that never fails silently). New P13 tasks: T528e (sonnet, 13: PE images without pins with 95 or more sections or above 0x77000000 link but do not load), T528f (sonnet, 170: `AX_LINK_AT_UNPLACEABLE` names item, address and remedy; 64-bit JSON integers; unwritable output is reported). T528d depends += T528e, T528f; T528b and T598 extended; T313 depends += T528e, T528f. New P14 tasks: T558h (opus, 22: bounds of a generic impl are checked where it is used), T559c (sonnet, 181: trait impls for arrays, after T598); T314 depends += both. No requirement dropped | ADR-0065 |
+| 2026-12-23 | Linux first (owner, REQ-OWNER-015; architect, plan-linux-host-1223; ADR-0068). E16.9 no longer waits for the P13 gate T313: no E16.9 task uses an open P13 result. T316 still depends on T313 and now lists all E16.9 tasks; T313 is unchanged. T066, T066a, T651, T652 rescoped, 13 new tasks: T066b (sonnet, 12: static ELF image writer in `compiler/elf`), T066c (94: `.o`/`.a`), T651a (13: build scripts), T651b (12, gate opus: driver, milestone M1), T651c (13: test tools and WSL runner), T651d (14: board scripts), T651e (12: host services), T651f (12: compiler without kernel32, host default target), T651g (12, gate opus: Linux fixed point, cross-host identity), T651h (13, gate opus: seed in the repository, Ubuntu steps), T651i (13, gate opus: suite and gate on Ubuntu, milestone M2), T651j (60, gate opus: threads, TLS), T651k (90, gate opus: fibers, hosted `@at`). The Axiom calling convention is the same on Windows and Linux; SysV only for `extern "C"`. Other P16 epics, libc linking (T658, T659) and AArch64 do not move. T559a `paths` narrowed to its own files. | ADR-0068 |

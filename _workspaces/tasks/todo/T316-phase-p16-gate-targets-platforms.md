@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: opus
-depends: [T216, T313, T066, T650, T651, T652, T653, T654, T655, T656, T657, T658, T659, T660, T661, T662, T663, T664, T664a, T665, T666, T667, T668, T668a, T669, T670, T671, T672, T673, T674, T675, T675a, T676, T677, T678, T679, T680, T681, T682, T683, T684, T685, T686, T687, T688, T689, T690, T691, T692, T693, T694, T695, T696, T697, T698, T699, T782, T783, T784, T785, T786]
+depends: [T216, T313, T066, T066a, T066b, T066c, T650, T651, T651a, T651b, T651c, T651d, T651e, T651f, T651g, T651h, T651i, T651j, T651k, T652, T653, T654, T655, T656, T657, T658, T659, T660, T661, T662, T663, T664, T664a, T665, T666, T667, T668, T668a, T669, T670, T671, T672, T673, T674, T675, T675a, T676, T677, T678, T679, T680, T681, T682, T683, T684, T685, T686, T687, T688, T689, T690, T691, T692, T693, T694, T695, T696, T697, T698, T699, T782, T783, T784, T785, T786]
 priority: 316
 status: todo
 attempts: 0
@@ -38,3 +38,4 @@ requirements mapped to the phase are implemented.
 
 ## Log
 - 2026-12-17 21:32:55 architect 2026-12-17: depends += T782, T783, T784, T785, T786 (ADR-0064, E18.8 compiler memory M1 + linker)
+- 2026-12-23 depends += T066a-T066c, T651a-T651k (architect, plan-linux-host-1223, ADR-0068). E16.9 tasks run before T313; this gate still waits for T313.

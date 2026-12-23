@@ -10,7 +10,7 @@ depends: [T557, T558b]
 priority: 177
 status: todo
 attempts: 0
-paths: [std/core, tests/std/core_impls]
+paths: [std/core/cmp.ax, std/core/hash.ax, std/core/partial_ord.ax, std/core/default.ax, tests/std/core_impls]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/SPEC-41-floating-point.md]
 covers: []
 started: 2026-12-22 23:16:15
@@ -43,3 +43,4 @@ The impls in std agree with the derive field rule (SPEC-61 AXS-RFL-021 §3) and 
 - 2026-12-22 23:16:15 started (attempt 1) T559a-impl
 - 2026-12-23 implementation complete; waits for T558b (primitive `Clone` changes the diagnostic of `ui/derive/table_copy_clone_err` under the old generator). Left to do: refresh the snapshot on a HEAD with T558b, run the full gate, finish the report
 - 2026-12-23 05:07:15 requeue: implementation complete, waits for T558b; full gate still to run (not charged: attempt refunded)
+- 2026-12-23 paths narrowed to the files the task changes, so that std/core/host.ax is free for T651e (architect, plan-linux-host-1223)

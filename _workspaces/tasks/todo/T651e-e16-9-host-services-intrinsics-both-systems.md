@@ -1,0 +1,44 @@
+---
+id: T651e
+title: E16.9 — Host services for the compiler and std: system kind, memory peak, self-start; paths per system
+phase: P16-targets-platforms
+owner: axiom-stdlib
+reviewer: axiom-qa
+model: sonnet
+gate_model: sonnet
+depends: [T651]
+priority: 12
+status: todo
+attempts: 0
+paths: [std/core/host.ax, std/sys/windows/process.ax, std/sys/linux/process.ax, std/path, std/fs/fs.ax, std/process/memory.ax, compiler/interp, tests/std/host_services, tests/std/path]
+spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/SPEC-04-core-extensibility.md]
+covers: [REQ-OWNER-015]
+---
+# T651e — E16.9 — Host services for the compiler and std: system kind, memory peak, self-start; paths per system
+
+## Goal
+`AXS-ELFS-060`: what the compiler gets today by direct kernel32 calls is available as `std.core.host` functions with a provider for each system.
+
+## Scope
+- New `@lang("host_intrinsic")` functions: `os_kind() -> u32` (0 Windows, 1 Linux), `process_memory(out: *mut u64) -> i64` (current and peak resident and committed bytes), `process_run_self(name, value, out)`: start the running executable again with the same arguments and one extra environment variable, wait, return exit code and memory peaks. Final names may follow the conventions of `host.ax`.
+- Windows provider: move the code now in `compiler/driver/pipeline.ax` (`mem_take_os`, `lm_spawn_unit_child`) without changing behaviour; the driver itself switches in T651f. Linux provider: `/proc/self/status`, `getrusage`, `fork`/`execve` (or `vfork`) and `wait4`, `/proc/self/exe`, original `argv`.
+- `std/process/memory.ax` uses the new `process_memory` in place of its own kernel32 block.
+- MIR interpreter: `os_kind` gives the host system; the other two return the "not available" error.
+- `std.path` and `std.fs`: join with the separator of the running system; on Linux `\\` is an ordinary character in a name.
+
+## Acceptance
+- [ ] Tests on Windows (interpreter where possible, native) and in WSL: self-start with an environment value, arguments with spaces and Vietnamese text, child exit codes 0, 3, 101 and a child killed by a signal; memory peak grows after a known allocation.
+- [ ] `std.path` tests with expected values for both systems.
+- [ ] Stage 1 built by axiom0 still works: axiom0 knows only a fixed table of host functions, so there a new function is just its default body; the default must be a clean "not available" result.
+- [ ] Task gate passes; build warning-free; archcheck clean; report `_workspaces/reports/T651e-report.md` with exact `## Files changed`.
+
+## Out of scope
+- Changes in `compiler/driver` (T651f). Threads (T651j).
+- Editing `docs/` or `bootstrap/axiom0/`.
+
+## Notes
+- Run Linux programs from Windows with `wsl.exe -d <distro> --exec <path>`, never `wsl.exe -- bash -c` (it expands `$` twice). Do not install packages in WSL: it has binutils and python3, but no gcc and no `python` command.
+- `std/core/host.ax` is free: T559a now lists only its own files.
+
+## Log
+- 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)

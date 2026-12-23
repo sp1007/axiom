@@ -1,42 +1,45 @@
 ---
 id: T652
-title: E16.9 — Linux x86-64 static ELF64, SysV ABI & WSL execution conformance suite
+title: E16.9 — Linux x86-64 conformance suite (static ELF, C boundary, host independence)
 phase: P16-targets-platforms
 owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T313, T651]
+depends: [T066, T651i, T651k]
 priority: 95
 status: todo
 attempts: 0
 paths: [tests/conformance/p16/e16_9_linux_x64_static]
-spec: [spec/SPEC-80-linux-x86-64-elf-static.md, 0053, 0192, 0255, 0256]
-covers: [REQ-TGT-102, REQ-TGT-105, REQ-TGT-106, REQ-TGT-111, REQ-TGT-112, REQ-OWNER-010]
+spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
+covers: [REQ-TGT-102, REQ-TGT-105, REQ-TGT-106, REQ-TGT-111, REQ-TGT-112, REQ-OWNER-010, REQ-OWNER-015]
 ---
-# T652 — E16.9 — Linux x86-64 static ELF64, SysV ABI & WSL execution conformance suite
+# T652 — E16.9 — Linux x86-64 conformance suite (static ELF, C boundary, host independence)
 
 ## Goal
-Certify the E16.9 exit criterion (`ROADMAP.md` §3): static Linux x86-64 ELF64 object and executable generation, System V AMD64 ABI calling convention compliance, and full run-suite parity under WSL / Linux.
+Certify epic E16.9 against SPEC-80 as amended by ADR-0068.
 
 ## Scope
-- Create `tests/conformance/p16/e16_9_linux_x64_static` covering:
-  - System V AMD64 ABI stress cases: 1..10 integer/pointer arguments across `RDI, RSI, RDX, RCX, R8, R9` + stack spill, 1..10 float/vector arguments across `XMM0..XMM7` + stack spill, 8-byte and 16-byte struct classification (`INTEGER`, `SSE`, mixed `INTEGER+SSE`, `MEMORY` / `sret` in `RDI`), callee-saved register preservation (`RBX, RBP, R12..R15`), 16-byte `RSP` alignment before `call`, and red-zone leaf functions vs non-leaf functions.
-  - ELF64 `ET_REL` and `ET_EXEC` structural verification (`e_machine == EM_X86_64`, `PT_LOAD` RX/R/RW segment permissions and 4 KiB alignment, symbol and `.rela.*` tables, `SHN_ABS` fixed-address symbols, byte-for-byte determinism across repeated builds).
-  - Differential `--interp` vs `--target x86_64-linux` native execution under WSL / Linux (`Xin chào thế giới` UTF-8 stdout, CLI args, environment variables, file I/O, heap allocation, and panic exit code `101`).
+- C boundary: SysV cases of T066 as a systematic matrix (1 to 10 integer and float arguments, struct classes, return classes, callbacks, preserved registers, stack alignment).
+- ELF structure: headers, segments, permissions, symbols, `SHN_ABS`, determinism.
+- `--interp` against native Linux: UTF-8 output, arguments, environment, files, heap, threads, panic code 101.
+- Host independence (`AXS-ELFS-061`): the same program built on both hosts gives the same bytes.
+- Rejections of `AXS-ELFS-058` that remain.
+- Speed of the shared register convention (ADR-0068 "Revisit"): time the P15 benchmarks on Linux and Windows on the same machine and record the numbers; no limit.
 
 ## Acceptance
-- [ ] All conformance tests in `tests/conformance/p16/e16_9_linux_x64_static` pass (`--interp` and `--target x86_64-linux`).
-- [ ] Full test suite passes in the snapshot (`axiomc2.exe`); `reqcov.py --strict` and `harness_check.py` exit 0.
-- [ ] Report `_workspaces/reports/T652-report.md` with exact `## Files changed`.
+- [ ] All tests in `tests/conformance/p16/e16_9_linux_x64_static` pass with `0 WEAK-NATIVE`; `reqcov.py --strict` and `harness_check.py` exit 0.
+- [ ] Each rule `AXS-ELFS-001..062` is listed in the suite README with its test, or with the task that delivers it.
+- [ ] Task gate passes; build warning-free; archcheck clean; report `_workspaces/reports/T652-report.md` with exact `## Files changed`.
 
 ## Out of scope
-- Dynamic ELF (`PIE`, `.so`), tested in `T660`.
-- Editing `docs/` or `bootstrap/axiom0/` (frozen at `axiom0-frozen`).
+- Dynamic ELF (T660).
+- Editing `docs/` or `bootstrap/axiom0/`.
 
 ## Notes
-- Phase P16 (`P16-targets-platforms`). All Axiom test programs use canonical syntax (`axiom-syntax`): `=` only, `.` paths only, and `Xin chào thế giới` for greeting strings.
+- Run Linux programs from Windows with `wsl.exe -d <distro> --exec <path>`, never `wsl.exe -- bash -c` (it expands `$` twice). Do not install packages in WSL: it has binutils and python3, but no gcc and no `python` command.
 
 ## Log
 - 2026-11-03 08:35:00 created by T216 (P16 phase planning)
 - 2026-12-08 17:02:16 covers += REQ-OWNER-010 (metadata only)
+- 2026-12-23 rescoped (T313 removed; depends on the split tasks; host independence added) by architect (plan-linux-host-1223, ADR-0068)
