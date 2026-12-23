@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: opus
 depends: [T558b, T593]
-priority: 160
+priority: 20
 status: todo
 attempts: 0
 paths: [compiler/types, compiler/mir, compiler/interp, compiler/lir, tests/run/const_generic_arrays, tests/run/derive_bodies, tests/ui/const_generic_arrays]
@@ -33,6 +33,9 @@ In the second one a length of the array is not the instantiated `N`. Find out wh
 - Two instances that differ only in `N` have different layout and different symbols.
 - A const parameter used as a value in a body (`N as i32`, `while i < N`) has the value of the instance. T558b made this `AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP` in methods of impls
   because it read an unrelated number; remove that error and `tests/run/derive_bodies/const_param_value_err` with it.
+- `[e; N]` and `len` inside a generic function or a method count `N` as 0 today (`len([0i32; N])` is 0 for `A<3>`); both must use the instantiated value.
+- Derived operations on a member `[N]T` compare, hash and clone every element. T558b rejects such a member because the derived body did nothing; remove that error and
+  adapt `tests/run/derive_bodies/qa_const_len_array_err.ax`.
 - `run` must not end without a message; fix the cause of the silent exit.
 
 ## Acceptance
@@ -48,3 +51,4 @@ In the second one a length of the array is not the instantiated `N`. Find out wh
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-23 orchestrator: value of a const parameter in bodies (T558b-report.md round 1)
+- 2026-12-23 orchestrator: `[e; N]` in methods, derives on `[N]T` members (T558b-qa.md round 1); priority 160 -> 20 because results are silently wrong
