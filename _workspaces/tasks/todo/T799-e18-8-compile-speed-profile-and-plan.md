@@ -28,6 +28,8 @@ The owner wants faster compilation (2026-12-23). This task measures and names th
 - Look for cost that grows faster than the input: compile inputs of 1x, 2x and 4x size per stage.
 - Compare the compiler built at `-O1` with the same compiler built at `-O2` as the build tool: time to compile the bundle, output still byte-identical.
 - For every cause, estimate the gain, the risk and the files. Try the cheap ones in a private copy to confirm the estimate.
+- Owner question: the self-build compiles one whole bundle and reuses nothing. Measure what per-module reuse would save (rebuild after a change in one module; precompiled `std` for
+  ordinary programs), and what keeps the self-build from using it. A fixed-point check must still compile everything.
 - Say which parts of a normal gate repeat a full compile without need, and what a cache or parallel code generation of modules could save on this 16 GB machine.
 
 ## Acceptance
