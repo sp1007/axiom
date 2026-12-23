@@ -1,0 +1,46 @@
+---
+id: T799b
+title: E18.8 — Small programs do not pay memory for std code that they never call (memory ratchet of `b2_json_fmt`)
+phase: P18-compiler-architecture-2-0
+owner: axiom-semantics
+reviewer: axiom-qa
+model: opus
+gate_model: sonnet
+depends: [T558a]
+priority: 11
+status: todo
+attempts: 0
+paths: [compiler/driver/pipeline.ax, compiler/resolve, compiler/types/check, compiler/mir/builder.ax, tests/perf/memory, spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md]
+spec: [spec/SPEC-76-performance-contract.md, spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md]
+covers: [REQ-OWNER-012]
+timeout_min: 300
+---
+# T799b — E18.8 — Small programs do not pay memory for std code that they never call (memory ratchet of `b2_json_fmt`)
+
+## Goal
+Correct additions to std stop failing the memory gate of unrelated tasks, because functions that a program does not reach cost (almost) nothing after parsing.
+
+Facts (T651l-qa round 1, 2026-12-24): `b2_json_fmt_O1` has 13644037 arena bytes in `tests/perf/memory/baseline.json`; the limit is +2 % = 13916917. T651l alone (about 100 lines of `std.fs`) reaches +1.9 %;
+T651l's std with the compiler of T558a takes 13925288 (+2.06 %) and fails. Each was within the limit alone. T651e, T651m and T559a add more std code.
+
+## Scope
+- Measure first: which phase (tokens, AST, resolve, types, THIR, MIR, ownership check) spends the arena bytes of `b2` at HEAD, and which share belongs to functions of std that the program never reaches.
+- Reduce it with the smallest safe change: for example no THIR/MIR/ownership work for unreachable non-generic std functions, or releasing their data early. Errors in the user's own unreachable functions are still
+  reported, and `check` of std itself checks everything.
+- Then lower the baseline with `--update-baseline`. Raising a number is the last resort: only with the measurement, a reasoned amendment of ADR-0064 and `--allow-raise`.
+- Say in the report what compile time does (`wc`, `json_fmt`, self-build CPU seconds); this belongs to the owner's wish for faster compiles (T799).
+
+## Acceptance
+- [ ] memgate passes at HEAD with at least 3 % headroom on `b2_json_fmt_O1` against the present baseline number, or the ADR amendment says why not.
+- [ ] A test shows that the cost of unreachable std functions stays small: the same program with a much larger unused module stays within a fixed bound.
+- [ ] Diagnostics are unchanged (ui tests); output files of unchanged programs are byte-identical.
+- [ ] `FIXED-POINT (O1) OK`; the task gate passes; report `_workspaces/reports/T799b-report.md` with exact `## Files changed`.
+
+## Until this task is done
+- A gate whose only failure is `b2_json_fmt_O1` and whose number equals HEAD's (within 0.1 %) is not a failure of that task. QA measures HEAD to prove it.
+
+## Out of scope
+- Precompiled std modules (T799 plans them), `docs/`, `bootstrap/axiom0/`.
+
+## Log
+- 2026-12-24 created by orchestrator (T651l-qa round 1)
