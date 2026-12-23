@@ -25,8 +25,10 @@ every 15 s for at most 10 minutes, then proceeds with a WARNING. A lack of RAM n
 import argparse
 import ctypes
 from ctypes import wintypes
+import glob
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1839,7 +1841,284 @@ def verify_trust_root_c2_equals_seeded_b(
     return True, results
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Reduced stage-1 bundle (T794, ADR-0064 D6, REQ-OWNER-012).
+#
+# The frozen seed compiler (axiom0) only has to produce an axiomc1 that can compile the COMPLETE bundle, so for
+# stage 1 (only) the bodies of functions that such a compile never executes are replaced by a stub that prints
+# "axiomc1: stage-1 stub reached #<id>" and exits 97. Stage 2 and 3 always compile the complete bundle, so the final
+# compiler is byte-identical. The list of stubbed functions is data (STAGE1_STUBS_REL, one line per module); it is
+# regenerated with `python tools/bootstrap.py --record-stage1-stubs --seed <axiomc2>`. A function that is not listed
+# (new or renamed) is kept, so a stale list costs memory, never correctness; a listed function that the compiler
+# build does reach aborts loudly and `tools/build_axiomc.py` then falls back to the complete bundle.
+# Who regenerates a stale list: an ordinary compiler/std task does not (the list is outside its `paths:`). The
+# periodic sweep that sees the build WARNING or a failing tests/build/stage1_bundle/reduced_compiler.test files a task
+# for it, and that task runs the command above.
+# ---------------------------------------------------------------------------------------------------------------
+
+STAGE1_STUBS_REL = "tests/perf/memory/stage1_stubs.txt"
+STAGE1_STUB_MARKER = "stage-1 stub reached"
+STAGE1_STUB_EXIT = 97
+# Number of functions the last `main` run stubbed in its stage-1 bundle (0: that bundle was the complete one).
+stage1_stubbed_count = 0
+# Where stubbing is allowed: modules in which a compiler build leaves whole features unexecuted (`run`/comptime
+# oracle, async lowering, OptIR, MIR printing/parsing, profile/reflection/unsafe checks, back-end, linker and driver
+# parts that serve `inspect`, other artifact kinds or constructs the compiler source does not use). The source,
+# parsing, resolution, HIR, type and diagnostic modules are never stubbed.
+STAGE1_STUB_ELIGIBLE = (
+    "compiler.interp", "compiler.interp_opt", "compiler.mir", "compiler.opt", "compiler.own", "compiler.verify",
+    "compiler.lir", "compiler.target.x64", "compiler.backend.session", "compiler.link", "compiler.driver.pipeline",
+    "compiler.types.check.profiles", "compiler.types.check.reflect", "compiler.types.check.unsafe_check",
+)
+
+_AX_TOKEN = re.compile(
+    r'//[^\n]*|/\*.*?\*/|b?"(?:[^"\\]|\\.)*"|b?\'(?:[^\'\\\n]|\\[^\n][^\'\n]*)\'|[A-Za-z_][A-Za-z0-9_]*|->|=>|::|\s+|.',
+    re.S,
+)
+
+
+def scan_functions(text):
+    """Every `fn` with a body in a multi-module Axiom bundle: {module, name, open, close, quals, signature}, where
+    `open` is the offset just after the body's `{` and `close` the offset of its `}`."""
+    toks = []
+    for m in _AX_TOKEN.finditer(text):
+        s = m.group()
+        if not (s.startswith("//") or s.startswith("/*") or s.isspace()):
+            toks.append((s, m.start(), m.end()))
+    out, mod, i, n = [], "", 0, len(toks)
+    while i < n:
+        s = toks[i][0]
+        if s == "module" and i + 1 < n:
+            mod = text[toks[i + 1][1]:text.find("\n", toks[i + 1][1])].strip()
+        if s == "fn" and i + 1 < n and re.match(r"[A-Za-z_]", toks[i + 1][0]):
+            j, depth = i + 2, 0
+            while j < n:
+                c = toks[j][0]
+                if c in ("(", "["):
+                    depth += 1
+                elif c in (")", "]"):
+                    depth -= 1
+                elif c == "{" and depth == 0:
+                    break
+                elif c in (";", "}") and depth == 0:
+                    j = n  # declaration without a body
+                    break
+                j += 1
+            if j < n:
+                k, depth = j, 0
+                while k < n:
+                    if toks[k][0] == "{":
+                        depth += 1
+                    elif toks[k][0] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    k += 1
+                b, quals = i - 1, []
+                while b >= 0 and toks[b][0] not in ("}", "{", ";"):
+                    quals.append(toks[b][0])
+                    b -= 1
+                out.append({
+                    "module": mod, "name": toks[i + 1][0], "open": toks[j][2], "close": toks[k][1],
+                    "quals": set(quals), "signature": text[toks[i][1]:toks[j][1]],
+                })
+                i = k + 1
+                continue
+        i += 1
+    return out
+
+
+def _is_eligible(module):
+    return any(module == p or module.startswith(p + ".") for p in STAGE1_STUB_ELIGIBLE)
+
+
+def _is_stubbable(fn):
+    # `const fn` is evaluated at compile time; intrinsic/lang bodies are placeholders; a `view` return ties the
+    # result to a parameter, which `loop {}` cannot express in the axiom0 subset.
+    return (fn["name"] != "main" and not fn["quals"] & {"const", "intrinsic", "lang"}
+            and not re.search(r"->\s*(mut_)?view\b", fn["signature"]))
+
+
+def _apply_edits(text, edits):
+    parts, pos = [], 0
+    for start, end, repl in sorted(edits, key=lambda e: (e[0], e[1])):
+        parts.append(text[pos:start])
+        parts.append(repl)
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _module_body_offsets(text):
+    """{module name: offset just after its `module <name>` line}."""
+    return {m.group(1): m.end() for m in re.finditer(r"(?m)^module[ \t]+(\S+)[ \t]*\n", text)}
+
+
+def _stage1_stub_module():
+    msg = list(b"axiomc1: " + STAGE1_STUB_MARKER.encode("ascii") + b" #00000\n")
+    digits = "".join(
+        "    b[%d] = (48u32 + (id / %du32) %% 10u32) as u8;\n" % (len(msg) - 6 + i, 10 ** (4 - i)) for i in range(5)
+    )
+    return (
+        "\nmodule _ax_stage1\n"
+        "use host_intrinsics.exit\n"
+        "use host_intrinsics.stdio\n"
+        "use host_intrinsics.write\n"
+        "@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }\n"
+        "pub fn __ax_stage1_stub(id: u32) {\n"
+        "    let mut b: [%d]u8 = [%s];\n" % (len(msg), ", ".join("%du8" % c for c in msg))
+        + digits
+        + "    unsafe { let w = write(stdio(2u32), address_of_mut(b[0]) as *const u8, %dusize); }\n" % len(msg)
+        + "    exit(%di32)\n}\n" % STAGE1_STUB_EXIT
+    )
+
+
+def reduce_bundle(text, stubs):
+    """`(reduced_text, stubbed)`: every stubbable function of `text` named in `stubs` ({module: set(names)}) gets the
+    stub body; `stubbed` is the ["module.name", ...] list in stub-id order. No stubs: `text` is returned unchanged."""
+    edits, stubbed, modules = [], [], set()
+    for fn in scan_functions(text):
+        if fn["name"] in stubs.get(fn["module"], ()) and _is_stubbable(fn):
+            edits.append((fn["open"], fn["close"], " __ax_stage1_stub(%du32); loop {} " % len(stubbed)))
+            stubbed.append("%s.%s" % (fn["module"], fn["name"]))
+            modules.add(fn["module"])
+    if not stubbed:
+        return text, []
+    offsets = _module_body_offsets(text)
+    for module in modules:
+        edits.append((offsets[module], offsets[module], "use _ax_stage1.__ax_stage1_stub\n"))
+    return _apply_edits(text, edits) + _stage1_stub_module(), stubbed
+
+
+def load_stage1_stubs(root):
+    """{module: set(function names)} from STAGE1_STUBS_REL (empty when the file is missing)."""
+    path = os.path.join(root, *STAGE1_STUBS_REL.split("/"))
+    out = {}
+    if not os.path.isfile(path):
+        return out
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            words = line.split()
+            if words and not words[0].startswith("#"):
+                out.setdefault(words[0], set()).update(words[1:])
+    return out
+
+
+COVERAGE_NAME = b"cov.0000000000000000.bin\0"
+
+
+def _coverage_bundle(text):
+    """`text` instrumented so that the compiled program writes `cov.<time>.bin` (one byte per function, 1 = executed)
+    into its working directory when `main` returns -- one file per process, because `--low-memory` compiles its units
+    in child processes; also returns the instrumented functions in byte order."""
+    fns = [f for f in scan_functions(text)
+           if not f["quals"] & {"const", "intrinsic", "lang"} and f["module"] != "host_intrinsics"
+           and f["name"] != "main"]  # `main` runs before the coverage page exists
+    offsets = _module_body_offsets(text)
+    edits = [(f["open"], f["open"], "__ax_cov(%du64);" % i) for i, f in enumerate(fns)]
+    edits += [(offsets[m], offsets[m], "use _ax_cov.__ax_cov\n") for m in {f["module"] for f in fns}]
+    main_call = "    axiomc_main()\n"
+    at = text.rindex(main_call)
+    edits.append((at, at + len(main_call),
+                  "    unsafe { __ax_cov_init(); }\n    let rc = axiomc_main();\n"
+                  "    unsafe { __ax_cov_dump(); }\n    rc\n"))
+    root_use = "use compiler.obj_link_driver.axiomc_main\n"
+    at = text.rindex(root_use) + len(root_use)
+    edits.append((at, at, "use _ax_cov.__ax_cov_init\nuse _ax_cov.__ax_cov_dump\n"))
+    module = (
+        "\nmodule _ax_cov\n"
+        "use host_intrinsics.open\n"
+        "use host_intrinsics.write\n"
+        "use host_intrinsics.close\n"
+        "use host_intrinsics.monotonic_ns\n"
+        "@link(\"kernel32\")\n"
+        "extern \"system\" {\n"
+        "    fn VirtualAlloc(lpAddress: *mut u8, dwSize: usize, flAllocationType: u32, flProtect: u32) -> *mut u8;\n"
+        "}\n"
+        "@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }\n"
+        "pub fn __ax_cov(i: u64) {\n"
+        "    unsafe { let p = (0x710000000000u64 + i) as usize as *mut u8; *p = 1u8; }\n"
+        "}\n"
+        "pub unsafe fn __ax_cov_init() {\n"
+        "    let q = VirtualAlloc(0x710000000000u64 as usize as *mut u8, 65536usize, 12288u32, 4u32);\n"
+        "}\n"
+        "pub unsafe fn __ax_cov_dump() {\n"
+        "    let mut name: [%d]u8 = [%s];\n"
+        "    let t = monotonic_ns();\n"
+        "    let mut i: u64 = 0u64;\n"
+        "    while i < 16u64 {\n"
+        "        name[(4u64 + i) as usize] = (97u64 + ((t >> (i * 4u64)) & 15u64)) as u8;\n"
+        "        i = i + 1u64;\n"
+        "    }\n"
+        "    let h = open(address_of_mut(name[0]) as *const u8, %dusize, 1u32);\n"
+        "    let w = write(h, 0x710000000000u64 as usize as *const u8, %dusize);\n"
+        "    let c = close(h);\n"
+        "}\n" % (len(COVERAGE_NAME), ", ".join("%du8" % c for c in COVERAGE_NAME),
+                      len(COVERAGE_NAME) - 1, len(fns))
+    )
+    return _apply_edits(text, edits) + module, fns
+
+
+def record_stage1_stubs(root, seed, std_root, work_dir, env):
+    """Run an instrumented compiler (built by `seed`) on the complete bundle and on the stage-0 smoke set, and write
+    every eligible function none of those compiles executed to STAGE1_STUBS_REL. Returns the number listed."""
+    os.makedirs(work_dir, exist_ok=True)
+    full = load_bundle_text(root)
+    cov_text, fns = _coverage_bundle(full)
+    paths = {name: os.path.join(work_dir, name) for name in ("cov.ax", "axiomc_bundle.ax", "cov.exe", "out.exe")}
+    for name, body in (("cov.ax", cov_text), ("axiomc_bundle.ax", full)):
+        with open(paths[name], "wb") as f:
+            f.write(body.encode("utf-8"))
+    r = run_stage_build("record_seed_to_cov", seed, paths["cov.ax"], paths["cov.exe"], std_root,
+                        DEFAULT_STACK_RESERVE, "O1", False, work_dir, env)
+    if r["rc"] != 0:
+        raise RuntimeError("instrumented build failed (rc=%d)\n%s" % (r["rc"], r["stderr"][-4000:]))
+
+    covered = bytearray(len(fns))
+    # Every way a stage build drives axiomc1: the bundle at -O1, -O0 and -O1 --low-memory, always with --time-passes
+    # (--perf-csv / --time-passes), then the stage-0 smoke set.
+    runs = [(paths["axiomc_bundle.ax"], "O1", False), (paths["axiomc_bundle.ax"], "O0", False),
+            (paths["axiomc_bundle.ax"], "O1", True)]
+    for rel in STAGE0_SMOKE_SET:
+        src = os.path.join(root, *rel.split("/"))
+        runs += [(src, "O1", False), (src, "O0", False)]
+    for src, opt, low_memory in runs:
+        for old in glob.glob(os.path.join(work_dir, "cov.*.bin")):
+            os.remove(old)
+        r = run_stage_build("record_cov_run", paths["cov.exe"], src, paths["out.exe"], std_root,
+                            DEFAULT_STACK_RESERVE, opt, True, work_dir, env, low_memory=low_memory)
+        dumps = glob.glob(os.path.join(work_dir, "cov.*.bin"))
+        if r["rc"] != 0 or not dumps:
+            raise RuntimeError("coverage run on %s failed (rc=%d)\n%s" % (src, r["rc"], r["stderr"][-4000:]))
+        for dump in dumps:
+            with open(dump, "rb") as f:
+                data = f.read()
+            for i in range(len(fns)):
+                covered[i] |= data[i]
+
+    executed = {(f["module"], f["name"]) for f, c in zip(fns, covered) if c}
+    listed = {}
+    for f in fns:
+        if _is_eligible(f["module"]) and _is_stubbable(f) and (f["module"], f["name"]) not in executed:
+            listed.setdefault(f["module"], set()).add(f["name"])
+    lines = [
+        "# Functions replaced by stubs in the stage-1 bundle only (T794; see the section in tools/bootstrap.py).",
+        "# Regenerate: python tools/bootstrap.py --record-stage1-stubs --seed <axiomc2.exe>",
+        "# One line per module: <module> <function> ...",
+    ]
+    for module in sorted(listed):
+        names = sorted(listed[module])
+        for k in range(0, len(names), 8):
+            lines.append("%s %s" % (module, " ".join(names[k:k + 8])))
+    out_path = os.path.join(root, *STAGE1_STUBS_REL.split("/"))
+    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    return sum(len(v) for v in listed.values())
+
+
 def main(argv=None):
+    global stage1_stubbed_count
+    stage1_stubbed_count = 0
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
@@ -1909,6 +2188,19 @@ def main(argv=None):
         action="store_true",
         help="Build stage-2/3 with --low-memory per-module compilation (ADR-0064 D5 / B6)",
     )
+    ap.add_argument(
+        "--stage1-bundle",
+        choices=("full", "reduced"),
+        default="full",
+        help="Bundle axiom0 compiles to axiomc1: the complete one, or with the functions of %s stubbed (T794)"
+        % STAGE1_STUBS_REL,
+    )
+    ap.add_argument(
+        "--record-stage1-stubs",
+        action="store_true",
+        help="Rewrite %s from the coverage of an instrumented compiler built with --seed <axiomc>, then exit"
+        % STAGE1_STUBS_REL,
+    )
     args = ap.parse_args(argv)
 
     if args.check_both_opt or args.trust_root:
@@ -1957,6 +2249,20 @@ def main(argv=None):
         print("bootstrap: error: external tool still on PATH: %s" % bad_tool, file=sys.stderr)
         return 1
 
+    if args.record_stage1_stubs:
+        if not args.seed or args.seed == "auto" or not os.path.isfile(args.seed):
+            print("bootstrap: error: --record-stage1-stubs needs --seed <axiomc2.exe>", file=sys.stderr)
+            return 2
+        try:
+            count = record_stage1_stubs(
+                root, os.path.abspath(args.seed), std_root, os.path.join(build_dir, "stage1_stubs"), env
+            )
+        except RuntimeError as exc:
+            print("bootstrap: error: %s" % exc, file=sys.stderr)
+            return 1
+        print("STAGE1-STUBS WRITTEN: %s (%d functions)" % (STAGE1_STUBS_REL, count))
+        return 0
+
     axiomc1 = os.path.abspath(args.out) if args.out else os.path.join(build_dir, "axiomc1.exe")
     base_dir = os.path.dirname(axiomc1)
 
@@ -1988,10 +2294,21 @@ def main(argv=None):
         stage_results = []
 
         # Stage 1: axiom0 -> axiomc1 (kept in both full-chain and seeded modes as the Stage-0 guard, T487 Scope 3)
-        exp1 = make_inputs(
-            "stage1", source_files, sha256_file(stage0), bundle_sha,
-            {"opt": args.opt, "stack_reserve": args.stack_reserve},
-        )
+        s1_bundle_path, s1_bundle_sha = bundle_path, bundle_sha
+        s1_flags = {"opt": args.opt, "stack_reserve": args.stack_reserve}
+        if args.stage1_bundle == "reduced":
+            s1_text, stubbed = reduce_bundle(bundle_text, load_stage1_stubs(root))
+            stage1_stubbed_count = len(stubbed)
+            s1_bytes = s1_text.encode("utf-8")
+            s1_bundle_sha = sha256_bytes(s1_bytes)
+            s1_bundle_path = os.path.join(os.path.dirname(bundle_path), "axiomc_stage1_bundle.ax")
+            with open(s1_bundle_path, "wb") as f:
+                f.write(s1_bytes)
+            if stubbed:  # a reduced axiomc1 is never reused where the complete one is expected (and vice versa)
+                s1_flags["stage1_bundle"] = "reduced"
+            print("STAGE1-BUNDLE: reduced (%d functions stubbed, %d -> %d bytes)"
+                  % (len(stubbed), len(bundle_bytes), len(s1_bytes)))
+        exp1 = make_inputs("stage1", source_files, sha256_file(stage0), s1_bundle_sha, s1_flags)
         reused_s1, why1 = (None, "reuse not requested")
         if args.reuse_existing:
             reused_s1, why1 = find_reusable([axiomc1], exp1)
@@ -2003,7 +2320,7 @@ def main(argv=None):
             r1 = run_stage_build(
                 "stage1_axiom0_to_axiomc1",
                 stage0,
-                bundle_path,
+                s1_bundle_path,
                 axiomc1,
                 std_root,
                 args.stack_reserve,

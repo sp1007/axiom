@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """Stage-1 equivalence oracle (T086 / T436; INV-BOOT-002, SPEC-00 §6, SPEC-20 §4/§6/§7).
 
+Usage: stage1_oracle.py <compiler> <tmp> <root> [--full]
+
+Since T794 the `axiomc1.exe` of a normal build comes from the REDUCED stage-1 bundle (tools/bootstrap.py): it can
+build the compiler, but functions a compiler build never executes are stubs (exit 97). The default run therefore
+uses that axiomc1 only for `build`, and `{compiler}` (`axiomc2`) for everything else; `--full` (run by
+tests/build/stage1_bundle/full_stage1_parity.test in the periodic sweeps, about 4.3 GB) rebuilds the complete
+axiomc1 and verifies on it what is marked [full] below. `--full` is implied when there is no `axiomc2`.
+
 Verifies:
-1. `tools/bootstrap.py` builds (or validates a current pre-built) `axiomc1.exe` from `axiom0.exe`
-   using the 64 MB stack reserve (ADR-0003), `--std-root <std>`, and host toolchains (`gcc`, `ld`,
-   `as`) stripped from `PATH`.
-2. `axiomc1` (and `{compiler}`) produce canonical-identical `--json` diagnostics (`check --json`)
-   to `axiom0` across clean and error programs spanning lex, parse, resolve, hir, typeck, own,
-   borrow, mono, mir, and driver.
-3. `axiomc1` and `axiom0` both compile representative `tests/run` programs (`-O0` and `-O1`) with
-   identical exit codes and runtime execution outputs, and `axiomc1` produces byte-identical
-   `--emit=obj` (`-O0` and `-O1`) and `.exe` (`-O0` and `-O1`) artifacts to `{compiler}` (`axiomc2`).
-4. `tools/axtest.py` passes with `--exclude-requires axiom0-internal --no-cache -j 2` and
-   `0 WEAK-NATIVE` across `axiomc1` and `{compiler}` (`axiomc2`) multi-kind test slices.
+1. `tools/bootstrap.py` validates the pre-built `axiomc1.exe` of the build against its input manifest (or builds it
+   from `axiom0.exe`) using the 64 MB stack reserve (ADR-0003), `--std-root <std>`, and host toolchains (`gcc`,
+   `ld`, `as`) stripped from `PATH`. [full]: the complete axiomc1.
+2. `{compiler}` [full: `axiomc1`] produces canonical-identical `--json` diagnostics (`check --json`) to `axiom0`
+   across clean and error programs spanning lex, parse, resolve, hir, typeck, own, borrow, mono, mir, and driver.
+3. `{compiler}` and `axiom0` both compile representative `tests/run` programs (`-O0` and `-O1`) with identical
+   exit codes and runtime execution outputs, and `axiomc1` produces byte-identical `--emit=obj` and `.exe`
+   artifacts to `{compiler}`. A build on which the reduced axiomc1 reaches a stub is listed and not compared,
+   except the `.exe` builds (`-O0`, `-O1`) of the stage-0 smoke set (`bootstrap.STAGE0_SMOKE_SET`, added to the
+   sample here): the stub list is recorded over them, so every one must be compared. [full]: every build.
+4. `tools/axtest.py` passes with `--exclude-requires axiom0-internal --no-cache -j 2` and `0 WEAK-NATIVE` on
+   `{compiler}` multi-kind test slices [full: one slice on `axiomc1`, one on `{compiler}`].
 
 Any failure prints the failing step identifier and a detailed diff/diagnostic to both `stderr` and
 `stdout` before exiting non-zero.
@@ -158,6 +167,21 @@ def resolve_prebuilt_stage1(compiler_arg, root):
         if os.path.isfile(cand):
             return cand
     return None
+
+
+def stage1_bundle_of(prebuilt_c1):
+    """"reduced" or "full", as recorded in the input manifest beside a pre-built axiomc1; None without a manifest."""
+    try:
+        with open(prebuilt_c1 + ".inputs.json", "r", encoding="utf-8") as f:
+            flags = json.load(f).get("flags") or {}
+    except (OSError, ValueError):
+        return None
+    return flags.get("stage1_bundle", "full")
+
+
+def reached_stub(result):
+    """True when the reduced axiomc1 stopped in a stubbed function (exit 97 and the marker on stderr)."""
+    return result[0] == 97 and b"stage-1 stub reached" in result[2]
 
 
 def resolve_stage2(compiler_arg, root, stage0, axiomc1):
@@ -365,8 +389,9 @@ def main():
         except Exception:
             pass
 
-    if len(sys.argv) != 4:
-        print("usage: stage1_oracle.py <compiler> <tmp> <root>", file=sys.stderr)
+    full = sys.argv[4:] == ["--full"]
+    if len(sys.argv) != 4 and not full:
+        print("usage: stage1_oracle.py <compiler> <tmp> <root> [--full]", file=sys.stderr)
         return 2
 
     compiler_arg = os.path.abspath(sys.argv[1])
@@ -382,6 +407,11 @@ def main():
     # 1. Build or validate axiomc1 via tools/bootstrap.py
     set_step("step1")
     prebuilt_c1 = resolve_prebuilt_stage1(compiler_arg, root)
+    # Without an axiomc2 the complete axiomc1 has to answer every step.
+    full = full or resolve_stage2(compiler_arg, root, stage0, None) is None
+    bundle = "full"
+    if not full:
+        bundle = (prebuilt_c1 and stage1_bundle_of(prebuilt_c1)) or "reduced"
     bootstrap_cmd = [
         sys.executable,
         bootstrap_py,
@@ -393,14 +423,19 @@ def main():
         axiomc1,
         "--std-root",
         std,
+        "--stage1-bundle",
+        bundle,
     ]
     if prebuilt_c1 is not None and os.path.getmtime(prebuilt_c1) >= os.path.getmtime(stage0):
         shutil.copy2(prebuilt_c1, axiomc1)
+        if os.path.isfile(prebuilt_c1 + ".inputs.json"):
+            shutil.copy2(prebuilt_c1 + ".inputs.json", axiomc1 + ".inputs.json")
         bootstrap_cmd.append("--reuse-existing")
     else:
         bootstrap_cmd.append("--time-passes")
 
-    rc, out, err = run_cmd(bootstrap_cmd, root, timeout=600)
+    # The complete bundle takes axiom0 about 260 s alone and 580 s on a loaded machine (`--full`, sweeps only).
+    rc, out, err = run_cmd(bootstrap_cmd, root, timeout=1800 if full else 600)
     if rc != 0 or not os.path.isfile(axiomc1):
         return fail_step(
             "step1:bootstrap",
@@ -409,7 +444,9 @@ def main():
             % (out.decode("utf-8", "replace"), err.decode("utf-8", "replace")),
         )
 
+    print(out.decode("utf-8", "replace"), end="", flush=True)
     stage2 = resolve_stage2(compiler_arg, root, stage0, axiomc1)
+    checker, checker_label = (axiomc1, "axiomc1") if full else (stage2, "stage2")
 
     # 2. Verify canonical `--json` diagnostics across UI categories + clean programs
     set_step("step2")
@@ -452,7 +489,7 @@ def main():
     for rel in all_json_files:
         args = ["check", "--json", "--std-root", std, rel]
         r0 = run_cmd([stage0] + args, root)
-        r1 = run_cmd([axiomc1] + args, root)
+        r1 = run_cmd([checker] + args, root)
         try:
             c0 = canonical_json_diag(r0)
             c1 = canonical_json_diag(r1)
@@ -460,14 +497,14 @@ def main():
             return fail_step(
                 "step2:check-json",
                 "invalid JSON diagnostic output on %s: %s" % (rel, exc),
-                "stage0 stderr:\n%s\naxiomc1 stderr:\n%s"
-                % (r0[2].decode("utf-8", "replace"), r1[2].decode("utf-8", "replace")),
+                "stage0 stderr:\n%s\n%s stderr:\n%s"
+                % (r0[2].decode("utf-8", "replace"), checker_label, r1[2].decode("utf-8", "replace")),
             )
         if c0 != c1:
             diff_txt = format_text_diff(
                 "stage0:" + rel,
                 format_canonical_diag(c0) + "\n",
-                "axiomc1:" + rel,
+                checker_label + ":" + rel,
                 format_canonical_diag(c1) + "\n",
             )
             return fail_step(
@@ -478,86 +515,84 @@ def main():
 
     # 3. Verify `--emit=obj` and `.exe` build + execution parity on run sample (-O0 and -O1)
     set_step("step3")
-    for idx, rel in enumerate(run_files):
+    builds, compared, beyond = 0, 0, []
+    smoke = []
+    if not full:
+        sys.path.insert(0, os.path.join(root, "tools"))
+        import bootstrap  # noqa: E402
+
+        smoke = list(bootstrap.STAGE0_SMOKE_SET)
+    for idx, rel in enumerate(run_files + [r for r in smoke if r not in run_files]):
         for opt in ("O0", "O1"):
             opt_flags = ["-O1"] if opt == "O1" else []
-            obj0 = os.path.join(tmp, "s0_%d_%s.obj" % (idx, opt))
-            obj1 = os.path.join(tmp, "s1_%d_%s.obj" % (idx, opt))
-            obj2 = os.path.join(tmp, "s2_%d_%s.obj" % (idx, opt))
-            r0 = run_cmd([stage0, "build", "--emit=obj", "--std-root", std] + opt_flags + ["-o", obj0, rel], root)
-            r1 = run_cmd([axiomc1, "build", "--emit=obj", "--std-root", std] + opt_flags + ["-o", obj1, rel], root)
-            r2 = run_cmd([stage2, "build", "--emit=obj", "--std-root", std] + opt_flags + ["-o", obj2, rel], root)
-            if r0 != r1 or r1 != r2:
-                return fail_step(
-                    "step3:build-obj",
-                    "build --emit=obj (%s) status/output mismatch on %s (rc0=%d rc1=%d rc2=%d)"
-                    % (opt, rel, r0[0], r1[0], r2[0]),
-                    "stage0 err: %s\naxiomc1 err: %s\nstage2 err: %s"
-                    % (
-                        r0[2].decode("utf-8", "replace"),
-                        r1[2].decode("utf-8", "replace"),
-                        r2[2].decode("utf-8", "replace"),
-                    ),
-                )
-            if r1[0] == 0:
-                with open(obj1, "rb") as f1, open(obj2, "rb") as f2:
-                    b1, b2 = f1.read(), f2.read()
-                    if b1 != b2:
-                        return fail_step(
-                            "step3:obj-bytes",
-                            ".obj bytes (%s) differ between axiomc1 and stage2 on %s" % (opt, rel),
-                            format_bytes_diff("axiomc1.obj", b1, "stage2.obj", b2),
-                        )
-
-            exe0 = os.path.join(tmp, "s0_%d_%s.exe" % (idx, opt))
-            exe1 = os.path.join(tmp, "s1_%d_%s.exe" % (idx, opt))
-            exe2 = os.path.join(tmp, "s2_%d_%s.exe" % (idx, opt))
-            e0 = run_cmd([stage0, "build", "--std-root", std] + opt_flags + ["-o", exe0, rel], root)
-            e1 = run_cmd([axiomc1, "build", "--std-root", std] + opt_flags + ["-o", exe1, rel], root)
-            e2 = run_cmd([stage2, "build", "--std-root", std] + opt_flags + ["-o", exe2, rel], root)
-            if e0 != e1 or e1 != e2:
-                return fail_step(
-                    "step3:build-exe",
-                    "build exe (%s) status/output mismatch on %s (rc0=%d rc1=%d rc2=%d)"
-                    % (opt, rel, e0[0], e1[0], e2[0]),
-                    "stage0 err: %s\naxiomc1 err: %s\nstage2 err: %s"
-                    % (
-                        e0[2].decode("utf-8", "replace"),
-                        e1[2].decode("utf-8", "replace"),
-                        e2[2].decode("utf-8", "replace"),
-                    ),
-                )
-            if e1[0] == 0:
-                with open(exe1, "rb") as f1, open(exe2, "rb") as f2:
-                    b1, b2 = f1.read(), f2.read()
-                    if b1 != b2:
-                        return fail_step(
-                            "step3:exe-bytes",
-                            ".exe bytes (%s) differ between axiomc1 and stage2 on %s" % (opt, rel),
-                            format_bytes_diff("axiomc1.exe", b1, "stage2.exe", b2),
-                        )
-                run0 = run_cmd([exe0], root)
-                run1 = run_cmd([exe1], root)
-                if run0 != run1:
+            for kind, emit, ext in (("obj", ["--emit=obj"], "obj"), ("exe", [], "exe")):
+                out0, out1, out2 = (os.path.join(tmp, "s%d_%d_%s.%s" % (n, idx, opt, ext)) for n in (0, 1, 2))
+                head = ["build"] + emit + ["--std-root", std] + opt_flags + ["-o"]
+                r0 = run_cmd([stage0] + head + [out0, rel], root)
+                r2 = run_cmd([stage2] + head + [out2, rel], root)
+                r1 = run_cmd([axiomc1] + head + [out1, rel], root)
+                builds += 1
+                stubbed = not full and reached_stub(r1)
+                if stubbed and kind == "exe" and rel in smoke:
                     return fail_step(
-                        "step3:runtime-parity",
-                        "runtime behaviour (%s) differs between stage0 and axiomc1 on %s (rc0=%d rc1=%d)"
-                        % (opt, rel, run0[0], run1[0]),
-                        format_text_diff(
-                            "stage0.stdout",
-                            run0[1].decode("utf-8", "replace"),
-                            "axiomc1.stdout",
-                            run1[1].decode("utf-8", "replace"),
+                        "step3:reduced-coverage",
+                        "the reduced axiomc1 reaches a stub on the stage-0 smoke program %s (-%s): the stub list is "
+                        "stale" % (rel, opt),
+                        r1[2].decode("utf-8", "replace"),
+                    )
+                if stubbed:
+                    beyond.append("%s -%s %s" % (rel, opt, kind))
+                if r0 != r2 or (not stubbed and r1 != r2):
+                    return fail_step(
+                        "step3:build-%s" % kind,
+                        "build %s (%s) status/output mismatch on %s (rc0=%d rc1=%d rc2=%d)"
+                        % (kind, opt, rel, r0[0], r1[0], r2[0]),
+                        "stage0 err: %s\naxiomc1 err: %s\nstage2 err: %s"
+                        % (
+                            r0[2].decode("utf-8", "replace"),
+                            r1[2].decode("utf-8", "replace"),
+                            r2[2].decode("utf-8", "replace"),
                         ),
                     )
+                if not stubbed:
+                    compared += 1
+                if r2[0] != 0:
+                    continue
+                if not stubbed:
+                    with open(out1, "rb") as f1, open(out2, "rb") as f2:
+                        b1, b2 = f1.read(), f2.read()
+                    if b1 != b2:
+                        return fail_step(
+                            "step3:%s-bytes" % kind,
+                            ".%s bytes (%s) differ between axiomc1 and stage2 on %s" % (kind, opt, rel),
+                            format_bytes_diff("axiomc1." + ext, b1, "stage2." + ext, b2),
+                        )
+                if kind == "exe":
+                    run0 = run_cmd([out0], root)
+                    run2 = run_cmd([out2], root)
+                    if run0 != run2:
+                        return fail_step(
+                            "step3:runtime-parity",
+                            "runtime behaviour (%s) differs between stage0 and stage2 on %s (rc0=%d rc2=%d)"
+                            % (opt, rel, run0[0], run2[0]),
+                            format_text_diff(
+                                "stage0.stdout",
+                                run0[1].decode("utf-8", "replace"),
+                                "stage2.stdout",
+                                run2[1].decode("utf-8", "replace"),
+                            ),
+                        )
+    for item in beyond:
+        print("STAGE1-PARITY beyond-reduced-bundle: %s" % item, flush=True)
+    print("STAGE1-PARITY axiomc1 byte comparison: %d of %d builds" % (compared, builds), flush=True)
 
     # 4. Run axtest.py on representative slices with axiomc1 and stage2
     set_step("step4")
     axtest_py = os.path.join(root, "tools", "axtest.py")
     slices = [
         (
-            "axiomc1",
-            axiomc1,
+            checker_label,
+            checker,
             ["run/drop/001.ax", "run/drop/002.ax", "run/drop/003.ax", "ui/parse", "parse/golden"],
         ),
         (
@@ -599,8 +634,8 @@ def main():
             )
 
     print(
-        "STAGE1-PARITY OK json_checked=%d run_checked=%d"
-        % (len(all_json_files), len(run_files))
+        "STAGE1-PARITY OK mode=%s json_checked=%d run_checked=%d axiomc1_builds_compared=%d/%d"
+        % ("full" if full else "reduced", len(all_json_files), len(run_files), compared, builds)
     )
     return 0
 

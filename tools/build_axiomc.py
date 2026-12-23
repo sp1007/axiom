@@ -25,6 +25,9 @@ Python 3 standard library only.
    a stage starts, free RAM must cover that stage's last recorded peak + 10 %; otherwise the build logs
    `bootstrap: waiting for memory ...`, polls up to 10 minutes and then proceeds with a warning (it never fails for
    lack of RAM). The cmake build of axiom0 (`--parallel 2`) is not a heavy stage.
+6. Stage-1 bundle (T794): by default axiom0 compiles the reduced bundle (functions a compiler build never executes
+   are stubs, see tools/bootstrap.py); stage 2/3 compile the complete bundle. `--full-stage1-bundle` restores the old
+   behaviour; a failure the reduction can explain falls back to it with a WARNING.
 """
 
 import argparse
@@ -40,6 +43,14 @@ import bootstrap  # noqa: E402
 
 SEEDED_A_FAIL_MARKER = "bootstrap: FAIL seeded A"
 FALLBACK_NOTICE = "bootstrap: seeded A failed, falling back to full chain"
+# T794: a failure that the reduced stage-1 bundle can cause (axiom0 rejecting it, or the reduced axiomc1 reaching a
+# stubbed function) is retried once with the complete bundle, loudly: the build stays correct, only the memory
+# headroom is lost until the stub list is regenerated.
+REDUCED_FAIL_MARKERS = ("bootstrap: FAIL stage1", bootstrap.STAGE1_STUB_MARKER, "rc=%d" % bootstrap.STAGE1_STUB_EXIT)
+REDUCED_FALLBACK_NOTICE = (
+    "WARNING: build_axiomc: the reduced stage-1 bundle failed; rebuilding stage 1 from the complete bundle. "
+    "Regenerate the stub list: python tools/bootstrap.py --record-stage1-stubs --seed <axiomc2.exe>"
+)
 
 
 class _StderrTee(object):
@@ -61,6 +72,24 @@ class _StderrTee(object):
 
     def text(self):
         return "".join(self.parts)
+
+
+def run_with_stage1_fallback(boot_argv, allow_full_chain_fallback):
+    """`run_bootstrap`; a failure the reduced stage-1 bundle can explain is retried with `--stage1-bundle full`."""
+    if "reduced" not in boot_argv:
+        return run_bootstrap(boot_argv, allow_full_chain_fallback)
+    real_stderr = sys.stderr
+    tee = _StderrTee(real_stderr)
+    sys.stderr = tee
+    try:
+        rc = run_bootstrap(boot_argv, allow_full_chain_fallback)
+    finally:
+        sys.stderr = real_stderr
+    # Nothing stubbed: both bundles are identical, a retry cannot help.
+    if rc == 0 or not bootstrap.stage1_stubbed_count or not any(m in tee.text() for m in REDUCED_FAIL_MARKERS):
+        return rc
+    print(REDUCED_FALLBACK_NOTICE, flush=True)
+    return run_bootstrap(["full" if tok == "reduced" else tok for tok in boot_argv], allow_full_chain_fallback)
 
 
 def run_bootstrap(boot_argv, allow_full_chain_fallback):
@@ -265,6 +294,12 @@ def main(argv=None):
         help="Skip the stage-0 smoke-set .exe byte-parity guard between axiomc1 and seeded B",
     )
     ap.add_argument("--force", action="store_true", help="Rebuild every stage even when the input manifests match")
+    ap.add_argument(
+        "--full-stage1-bundle",
+        action="store_true",
+        help="Let axiom0 compile the complete bundle to axiomc1 (needs about 4.3 GB; default: the reduced bundle "
+        "of T794, same axiomc2). Implied by --trust-root",
+    )
     ap.add_argument("--time-passes", action="store_true", help="Report per-pass timings")
     ap.add_argument(
         "--low-memory",
@@ -322,6 +357,8 @@ def main(argv=None):
         args.opt,
         "--cache-dir",
         eff_cache_dir,
+        "--stage1-bundle",
+        "full" if args.full_stage1_bundle or args.trust_root else "reduced",
     ]
     if eff_seed:
         boot_argv.extend(["--seed", eff_seed])
@@ -340,7 +377,7 @@ def main(argv=None):
 
     # T423f: only an `auto` seed (the cached one, not a path the caller chose) may fall back to the full chain.
     fallback_ok = eff_seed == "auto" and not args.full_chain and not args.trust_root
-    rc = run_bootstrap(boot_argv, fallback_ok)
+    rc = run_with_stage1_fallback(boot_argv, fallback_ok)
     if rc != 0:
         return rc
 

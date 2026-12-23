@@ -8,14 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T558, T793]
 priority: 61
-status: doing
+status: done
 attempts: 1
 paths: [tools/build_axiomc.py, tools/bootstrap.py, tools/memgate.py, tests/perf/memory, tests/build/stage1_bundle, tests/selfhost/stage1/stage1_oracle.py]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-76-performance-contract.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]
 timeout_min: 300
 started: 2026-12-22 19:23:44
-agent: T794-impl
+finished: 2026-12-23 07:11:00
 ---
 # T794 — E18.8 — axiom0 -> axiomc1 memory headroom: shrink what the frozen seed compiler must compile
 
@@ -54,3 +54,4 @@ rate the cap is reached during P14 or P15.
 - 2026-12-22 14:56:25 started (attempt 1) T794-impl
 - 2026-12-22 19:23:43 requeue: restart (not charged: attempt refunded)
 - 2026-12-22 19:23:44 started (attempt 1) T794-impl
+- 2026-12-23 07:11:00 accepted by QA -> done
