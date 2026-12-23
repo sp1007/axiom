@@ -10,7 +10,7 @@ depends: [T558b, T593]
 priority: 160
 status: todo
 attempts: 0
-paths: [compiler/types, compiler/mir, compiler/interp, compiler/lir, tests/run/const_generic_arrays, tests/ui/const_generic_arrays]
+paths: [compiler/types, compiler/mir, compiler/interp, compiler/lir, tests/run/const_generic_arrays, tests/run/derive_bodies, tests/ui/const_generic_arrays]
 spec: [spec/SPEC-60-comptime-2-0.md, spec/SPEC-10-ownership.md]
 covers: []
 ---
@@ -31,11 +31,13 @@ In the second one a length of the array is not the instantiated `N`. Find out wh
 ## Scope
 - Substitute const parameters in array lengths wherever type parameters are substituted: struct members, literals, repeat counts, `len`, bounds checks, layout, mangling.
 - Two instances that differ only in `N` have different layout and different symbols.
+- A const parameter used as a value in a body (`N as i32`, `while i < N`) has the value of the instance. T558b made this `AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP` in methods of impls
+  because it read an unrelated number; remove that error and `tests/run/derive_bodies/const_param_value_err` with it.
 - `run` must not end without a message; fix the cause of the silent exit.
 
 ## Acceptance
 - [ ] `tests/run/const_generic_arrays` (interp, native, native-O1; exact stdout): both programs, two values of `N` in one program, neighbouring locals unchanged after writing every element,
-  `size_of` of the instances, an element with `Drop`.
+  `size_of` of the instances, `N` read as a value in a free function and in a method, an element with `Drop`.
 - [ ] `tests/ui/const_generic_arrays`: `[1, 2]` for `A<3>`, and an index out of range that is a constant.
 - [ ] Full task gate passes, failing ids within `_workspaces/baseline-failures.txt`, `0 WEAK-NATIVE` for the new tests.
 - [ ] Report `_workspaces/reports/T598-report.md` with exact `## Files changed`.
@@ -45,3 +47,4 @@ In the second one a length of the array is not the instantiated `N`. Find out wh
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
+- 2026-12-23 orchestrator: value of a const parameter in bodies (T558b-report.md round 1)
