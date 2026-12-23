@@ -7,10 +7,10 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T558, T528a]
-priority: 14
+priority: 11
 status: todo
 attempts: 0
-paths: [compiler/obj/coff.ax, compiler/link/gc_icf, tests/run/opt_pgo_gc, tests/conformance/p15/e15_6_lto_pgo_gc, _workspaces/baseline-failures.txt]
+paths: [compiler/obj/coff.ax, compiler/link/gc_icf, compiler/mir/mir.ax, compiler/verify/pass_contracts, tests/run/opt_pgo_gc, tests/conformance/p15/e15_6_lto_pgo_gc, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md]
 covers: []
 ---
@@ -31,6 +31,10 @@ with `AX_DERIVE_FIELD_BOUND`: `SectionRelocEdge`, `SectionNode` and `IcfRecord` 
 - [ ] `FIXED-POINT (O1) OK`; the full task gate passes.
 - [ ] The report lists the modules checked. Report `_workspaces/reports/T558f-report.md` with exact `## Files changed`.
 
+
+## Scope addition (2026-12-23, orchestrator, from the T651 gate)
+- Ten tests fail at HEAD for this cause, not two: the ids marked `T558f` in `_workspaces/baseline-failures.txt`. All ten must pass with unchanged expectations, and all ten lines are removed.
+- The types without a `Copy` impl are `SectionId` (`compiler/obj/coff.ax`), `MirLocalId` (`compiler/mir/mir.ax`) and `Fingerprint128` (`compiler/verify/pass_contracts/mod.ax`).
 ## Out of scope
 - Changing the derive field rule (ADR-0066). Editing `docs/` or `bootstrap/axiom0/`.
 
