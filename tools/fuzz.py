@@ -7,6 +7,8 @@ import time
 import sys
 from pathlib import Path
 import re
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hostenv  # noqa: E402
 
 ICE_BANNER_RE = re.compile(rb"^(?:error: )?internal compiler error", re.IGNORECASE | re.MULTILINE)
 
@@ -171,7 +173,7 @@ class Fuzzer:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--compiler", default="build/axiom0.exe")
+    parser.add_argument("--compiler", default=hostenv.default_compiler_arg("axiom0"))
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=1000)
     parser.add_argument("--smoke", action="store_true")

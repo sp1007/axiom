@@ -102,7 +102,7 @@ class Fixture(unittest.TestCase):
         self.root = self.base / self.root_name
         for rel, text in FIXTURE.items():
             self.write(rel, text)
-        for n in ("axtest.py", "axtest_cache.py", "axtest_affected.py", "taskgate.py"):
+        for n in ("axtest.py", "axtest_cache.py", "axtest_affected.py", "taskgate.py", "hostenv.py"):
             shutil.copy2(TOOLS / n, self.root / "tools" / n)
         self.git("init", "-q")
         self.git("add", "-A")

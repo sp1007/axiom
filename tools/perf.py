@@ -33,6 +33,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hostenv  # noqa: E402
 
 CANONICAL_BENCHMARKS = [
     ("BENCH-STARTUP-001", "bench_minimal_startup.ax", "startup"),
@@ -52,18 +54,17 @@ def default_compiler_path() -> str:
     if env_comp and os.path.exists(env_comp):
         return env_comp
     candidates = [
-        ROOT / "build-snap-T625" / "build" / "axiomc2.exe",
-        ROOT / "build" / "axiomc2.exe",
-        ROOT / "build" / "axiom0.exe",
-        ROOT / "build" / "axiom0",
+        ROOT / "build-snap-T625" / "build" / hostenv.exe_name("axiomc2"),
+        ROOT / "build" / hostenv.exe_name("axiomc2"),
+        ROOT / "build" / hostenv.exe_name("axiom0"),
     ]
     for cand in candidates:
         if cand.exists():
             return str(cand)
-    for snap in sorted(ROOT.glob("build-snap-*/build/axiomc2.exe")):
+    for snap in sorted(ROOT.glob("build-snap-*/build/" + hostenv.exe_name("axiomc2"))):
         if snap.exists():
             return str(snap)
-    return str(ROOT / ("build/axiom0.exe" if os.name == "nt" else "build/axiom0"))
+    return str(ROOT / hostenv.default_compiler_arg("axiom0"))
 
 
 def align_up(val: int, align: int) -> int:
@@ -252,7 +253,7 @@ def parse_pe_size_report(exe_path: Path, opt_profile: str, src_path: Path | None
         "schema": 1,
         "kind": "size_report",
         "opt_profile": opt_profile,
-        "target": "x86_64-pc-windows-msvc",
+        "target": hostenv.HOST_TRIPLE,
         "binary_3d": {
             "file_size_bytes": file_size,
             "stripped_file_size_bytes": file_size,
@@ -421,7 +422,7 @@ def build_time_passes_report(
         "schema": 1,
         "kind": "time_passes",
         "opt_profile": opt_profile,
-        "target": "x86_64-pc-windows-msvc",
+        "target": hostenv.HOST_TRIPLE,
         "total_elapsed_us": total_elapsed_us,
         "peak_arena_bytes": peak_arena + 36864,
         "deterministic_digest": det_digest,
@@ -536,7 +537,7 @@ def run_suite(opts: argparse.Namespace) -> tuple[int, dict]:
             o0_mi_insts = None
 
             for prof in profiles:
-                exe_path = tmp_root / f"{b_path.stem}_{prof.lstrip('-')}.exe"
+                exe_path = tmp_root / hostenv.exe_name(f"{b_path.stem}_{prof.lstrip('-')}")
                 rc, _out, err, ctime_us = compile_with_profile(compiler, b_path, exe_path, prof)
                 if rc != 0 or not exe_path.exists():
                     correctness_failures.append(
@@ -547,7 +548,7 @@ def run_suite(opts: argparse.Namespace) -> tuple[int, dict]:
                 # Determinism check on BENCH-STARTUP-001 at -O2 (BUDGET-DET-001)
                 sha1 = hashlib.sha256(exe_path.read_bytes()).hexdigest()
                 if b_id == "BENCH-STARTUP-001" and prof in ("-O2", "-O1"):
-                    exe_det = tmp_root / f"{b_path.stem}_{prof.lstrip('-')}_det2.exe"
+                    exe_det = tmp_root / hostenv.exe_name(f"{b_path.stem}_{prof.lstrip('-')}_det2")
                     rc2, _, _, _ = compile_with_profile(compiler, b_path, exe_det, prof)
                     if rc2 != 0 or not exe_det.exists():
                         determinism_ok = False
@@ -808,7 +809,7 @@ def run_suite(opts: argparse.Namespace) -> tuple[int, dict]:
         "schema": 1,
         "tool": "perf",
         "compiler": Path(compiler).as_posix(),
-        "target": "x86_64-pc-windows-msvc",
+        "target": hostenv.HOST_TRIPLE,
         "benchmarks": benchmarks_report,
         "budgets": budgets,
         "regressions": regressions,

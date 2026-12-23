@@ -21,7 +21,7 @@ The runner builds nothing. A task's verdict is given from inside its snapshot wi
 | Option | Meaning |
 |---|---|
 | `FILTER...`, `--filter TEXT` | run only tests whose id (path under `tests/`, forward slashes) contains the text; repeatable |
-| `--compiler PATH` | compiler under test (default `build/axiom0.exe`, env `AXIOM0`); a `*.py` path is run with python; a relative path is taken from the current directory if it exists there, else from the root |
+| `--compiler PATH` | compiler under test (default `build/axiom0.exe` on Windows, `build/axiomc2` elsewhere; env `AXIOM0`); a `*.py` path is run with python; a relative path is taken from the current directory if it exists there, else from the root |
 | `--std-root DIR` | passed to the compiler as `--std-root DIR`; default: `--std-root std` **if** the directory `std/` exists, otherwise nothing is passed |
 | `--build-dir DIR` | value of the `{build}` placeholder (default: directory of the compiler) |
 | `-j N` | parallel tests (default min(8, cpus)); results are always reported sorted by id |
@@ -76,8 +76,8 @@ requires: axiom0-internal
 Lines are `name: value`; `#` starts a comment line; unknown names are an error. Placeholders in `cmd:`
 (expanded per word after splitting, so paths with spaces are safe): `{compiler}`, `{build}`, `{root}`,
 `{test_dir}`, `{tmp}` (a private scratch directory, removed afterwards), `{std_root}`. A first word of
-`python`/`python3` or ending in `.py` runs the interpreter that runs axtest; a path without extension
-gets `.exe` if needed. Commands run with the repository root as working directory.
+`python`/`python3` or ending in `.py` runs the interpreter that runs axtest, and so does `python` started by
+the command itself (Ubuntu has only `python3`); a path without extension gets `.exe` if needed. Commands run with the repository root as working directory.
 
 ## Directives
 
@@ -93,12 +93,13 @@ gets `.exe` if needed. Commands run with the repository root as working director
 | `args: A B 'C D'` | run, diff, exec | program arguments (shell-like splitting, not Windows backslash rules) |
 | `env: NAME=value` | run, diff, exec | environment of the program (interp: of the compiler process); repeatable |
 | `modes: interp native` | run | restrict the modes; QA fails a restriction without an accepted reason (axiom-testing) |
-| `target: TRIPLE` | all but exec | `--target TRIPLE` |
+| `target: TRIPLE` | all but exec | `--target TRIPLE`; for run/diff it also selects how the program is run (see Linux programs) |
 | `flags: -O1 ...` | all but exec | extra compiler flags (before the input) |
 | `timeout: S` | all | seconds per step (default 10; `--timeout-scale` multiplies) |
 | `xfail: T123 reason` | all | expected failure for a spec gap with an ADR and an open task |
 | `native-after: T033` | run, diff | native mode is SKIP "native after T033" until the named catch-up task removes the directive |
 | `skip-unless: tool NAME`, `skip-unless: feature NAME` | all | SKIP when the tool is not on PATH / the compiler does not advertise the feature |
+| `skip-unless: runner linux` | all | SKIP unless Linux x86-64 programs can run here (a Linux host, or Windows with a usable WSL distribution) |
 | `requires: axiom0-internal` | all | test of the C implementation; SKIP under `--exclude-requires axiom0-internal` |
 | `emit: ext...` | golden | extensions `--bless` may create |
 | `input: path` | project dirs, files | what is passed to the compiler (relative to the test) |
@@ -150,6 +151,24 @@ entry FAIL with `interp/native disagree` and a byte diff.
 in `--json` (and counted in `WEAK-NATIVE n` before `TOTAL`) when a native leg executed, expected `exit: 0`
 (or default 0), has no `stdout`, `stderr`, `stdout-contains`, `stderr-contains`, or `stdout-file` directive,
 and is not `test: diff`. With `--verbose`, each weak entry is listed as `WEAK    <entry>` before `WEAK-NATIVE n`.
+
+## Linux programs
+
+A `run` or `diff` test with `target: x86_64-linux` (any triple with a `linux` part) is built with `--target` and its
+program runs on Linux: directly on a Linux x86-64 host, through `wsl.exe --exec` on Windows. Exit status, stdout and
+stderr are compared as for a native test; a death by signal is a CRASH on both routes; `args:`, `stdin:` and `env:`
+reach the program. Without a runner the native legs are SKIP "no Linux runner (<why>)", never PASS; the `interp` leg
+still runs on the host. Through WSL the run counts only with the runner's own completion marker: if
+`wsl.exe` cannot start the program or ends before the program does, the test FAILs and names the reason, whatever exit
+status `wsl.exe` returned. Such results are not cached. A program for Windows is SKIP "no Windows runner" on Linux.
+
+Settings: `AXIOM_WSL_DISTRO` (distribution; default: the default one, which needs `python3`), `AXIOM_WSL` (the
+`wsl.exe` to use; `none`: behave as if WSL were not installed).
+
+**Oracles** (`cmd:` scripts) use `tools/hostenv.py`: `linux_runner()` says whether Linux programs can run here,
+`run_target_program(target, path, args, env, cwd, stdin, timeout)` runs one. An oracle whose Linux part cannot run
+must not report PASS: check what it can on this host, then call `hostenv.skip(reason)`. That prints `SKIP: <reason>`
+as the last line and exits 77, which the runner reports as SKIP (exit 77 without that line is an ordinary exit code).
 
 ## Byte exactness
 

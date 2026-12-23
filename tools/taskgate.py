@@ -49,6 +49,7 @@ sys.path.insert(0, str(HERE))
 import axtest  # noqa: E402
 import axtest_affected  # noqa: E402
 import axtest_cache  # noqa: E402
+import hostenv  # noqa: E402
 
 FAIL_STATES = ("FAIL", "XPASS", "CRASH", "TIMEOUT")
 DERIVATION_LINES_MAX = 400
@@ -237,7 +238,7 @@ def run_memgate(root, opts, changed):
     if not script.is_file() or not (mem / "corpus.json").is_file() or not (mem / "baseline.json").is_file():
         rec["reason"] = "no tools/memgate.py or tests/perf/memory/{corpus,baseline}.json in this root"
         return rec
-    comp = Path(opts.compiler) if opts.compiler else root / "build" / "axiomc2.exe"
+    comp = Path(opts.compiler) if opts.compiler else root / hostenv.default_compiler_arg()
     if not comp.is_absolute():
         comp = root / comp
     fd, jpath = tempfile.mkstemp(prefix="taskgate-memgate-", suffix=".json")

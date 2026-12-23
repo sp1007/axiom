@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hostenv  # noqa: E402
 
 
 def render(data, limit=200):
@@ -353,7 +355,7 @@ def test_program(compiler_path, src_path, std_root, tmp_dir):
         return f"interp abnormal exit {i_rc}: {render(i_err)}", None
 
     # 2. Native -O0 build and run
-    exe_o0 = os.path.join(tmp_dir, "prog_o0.exe")
+    exe_o0 = os.path.join(tmp_dir, hostenv.exe_name("prog_o0"))
     b0_cmd = [compiler, "build", "-O0", "-o", exe_o0] + std_args + [src_path]
     b0_rc, b0_out, b0_err, b0_desc = run_one_variant(b0_cmd)
     if b0_rc != 0:
@@ -366,7 +368,7 @@ def test_program(compiler_path, src_path, std_root, tmp_dir):
         return f"native -O0 execution error: {r0_desc}", None
 
     # 3. Native -O1 build and run
-    exe_o1 = os.path.join(tmp_dir, "prog_o1.exe")
+    exe_o1 = os.path.join(tmp_dir, hostenv.exe_name("prog_o1"))
     b1_cmd = [compiler, "build", "-O1", "-o", exe_o1] + std_args + [src_path]
     b1_rc, b1_out, b1_err, b1_desc = run_one_variant(b1_cmd)
     if b1_rc != 0:
@@ -418,7 +420,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1, help="PRNG seed")
     parser.add_argument("--iterations", type=int, default=20000, help="Total iterations to test")
     parser.add_argument("--batch-size", type=int, default=25, help="Test cases per generated program")
-    parser.add_argument("--compiler", default="build/axiom0.exe", help="Path to axiom0 compiler")
+    parser.add_argument("--compiler", default=hostenv.default_compiler_arg("axiom0"), help="Path to axiom0 compiler")
     parser.add_argument("--std-root", default="std", help="Path to std library root")
     parser.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel worker threads")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")

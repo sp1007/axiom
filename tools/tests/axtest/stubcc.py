@@ -25,6 +25,9 @@ runner directive, kind and state can be proven without the real compiler:
     //@ compile-exit N    exit code of the compiler step (default 0; with `ice` default 3)
     //@ emit EXT TEXT     stdout of `inspect --emit=EXT`
 
+`build --target x86_64-linux` (T651c) writes a small static x86-64 ELF program that writes the `//@ out` bytes to
+stdout and exits with the `//@ exit` code, or, when the source has `//@ sh LINE` lines, a `/bin/sh` script of them.
+
     //@ append FILE TEXT  (T437a) append the line TEXT to FILE (relative to the current directory)
     //@ cat FILE          (T437b) program: copy FILE (relative to the current directory) to stdout at run time
     //@ dep PATH          (T437a) a file the compiler "loads" (path relative to the current directory);
@@ -40,6 +43,7 @@ and no file is written (a compiler that predates the flag).
 import json
 import os
 import re
+import struct
 import sys
 import time
 
@@ -162,6 +166,38 @@ def run_program(src, flags, mode, args=None, input_path=None):
         elif op == "crash":
             die_crash()
     return code
+
+
+def linux_elf(data, code):
+    """A static x86-64 ELF executable: write(1, data) then exit_group(code). One RX segment holds the whole file."""
+    body = (b"\xb8\x01\x00\x00\x00"                 # mov eax, 1 (write)
+            b"\xbf\x01\x00\x00\x00"                 # mov edi, 1
+            b"\x48\x8d\x35" + struct.pack("<i", 19) +    # lea rsi, [rip + data]
+            b"\xba" + struct.pack("<I", len(data)) +    # mov edx, len
+            b"\x0f\x05"                                # syscall
+            b"\xb8\xe7\x00\x00\x00"                 # mov eax, 231 (exit_group)
+            b"\xbf" + struct.pack("<i", code) +         # mov edi, code
+            b"\x0f\x05" + data)
+    base, headers = 0x400000, 64 + 56
+    size = headers + len(body)
+    ehdr = (b"\x7fELF\x02\x01\x01" + b"\0" * 9 +
+            struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, base + headers, 64, 0, 0, 64, 56, 1, 0, 0, 0))
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, size, size, 0x1000)
+    return ehdr + phdr + body
+
+
+def write_linux_program(src, out):
+    ops = read_lines(src)
+    script = [rest for op, rest in ops if op == "sh"]
+    if script:
+        data = ("#!/bin/sh\n" + "\n".join(script) + "\n").encode("utf-8")
+    else:
+        text = b"".join(decode(rest) for op, rest in ops if op == "out")
+        codes = [int(rest) for op, rest in ops if op == "exit"]
+        data = linux_elf(text, codes[-1] if codes else 0)
+    with open(out, "wb") as f:
+        f.write(data)
+    os.chmod(out, 0o755)
 
 
 def compile_phase(src):
@@ -335,6 +371,9 @@ def main_inner(argv, dep_path=None):
         if out is None:
             sys.stderr.write("stubcc: build needs -o\n")
             return 2
+        if "--target" in flags and "linux" in flags[flags.index("--target") + 1]:
+            write_linux_program(inp, out)
+            return 0
         here = os.path.dirname(os.path.abspath(__file__))
         with open(out, "w", encoding="utf-8", newline="\n") as f:
             f.write("import sys\nsys.path.insert(0, %r)\nimport stubcc\n"

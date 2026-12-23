@@ -224,7 +224,7 @@ class HitMissTests(CacheCase):
     def test_miss_after_runner_change(self):
         tools = self.base / "tools"
         tools.mkdir()
-        for n in ("axtest.py", "axtest_cache.py", "axtest_affected.py"):
+        for n in ("axtest.py", "axtest_cache.py", "axtest_affected.py", "hostenv.py"):
             shutil.copy2(TOOLS / n, tools / n)
         self.axtest = tools / "axtest.py"
         self.put("run/a.ax", PASS_RUN)

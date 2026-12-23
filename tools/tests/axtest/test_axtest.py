@@ -198,8 +198,9 @@ class RunTests(Case):
         self.assertEqual(self.state(res, "run/io.ax [native]"), "PASS", res)
 
     def test_flags_target_std_root_reach_the_compiler(self):
-        self.put("run/fl.ax", hdr("test: run", "flags: -Zx -Zy", "target: x86_64-windows",
-                                  "stdout: flags=--std-root mystd --target x86_64-windows -Zx -Zy\\n") +
+        # a target that is neither Windows nor Linux: its program runs on the host on every system (T651c)
+        self.put("run/fl.ax", hdr("test: run", "flags: -Zx -Zy", "target: stub-none",
+                                  "stdout: flags=--std-root mystd --target stub-none -Zx -Zy\\n") +
                  "//@ echo-flags\n")
         res = self.run_axtest("--std-root", "mystd")
         self.assertEqual(self.state(res, "run/fl.ax [interp]"), "PASS", res)

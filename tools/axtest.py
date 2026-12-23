@@ -35,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axtest_cache  # noqa: E402  (T437a: result cache, ADR-0041 section 4)
+import hostenv  # noqa: E402  (T651c: what differs between Windows and Linux hosts)
 try:   # T780: free-RAM probe and peak-RSS query shared with the self-build driver (tools/bootstrap.py)
     import bootstrap  # noqa: E402
 except ImportError:   # a copy of the runner modules without the rest of tools/: no memory data, no memory limit
@@ -255,11 +256,8 @@ def available_ram_bytes():
 
 def _note_peak(p):
     """T780: fold the peak RSS (max(PeakWorkingSetSize, PeakPagefileUsage), ADR-0064 D1) of a finished child into the
-    entry being executed by this worker thread. Unknown (non-Windows host, handle gone) counts as 0."""
-    try:
-        pk = bootstrap.peak_rss_bytes(int(p._handle)) if (bootstrap is not None and hasattr(p, "_handle")) else 0
-    except Exception:
-        pk = 0
+    entry being executed by this worker thread. Unknown counts as 0 (`hostenv.peak_bytes`)."""
+    pk = hostenv.peak_bytes(p)
     if pk > getattr(_TLS, "peak_bytes", 0):
         _TLS.peak_bytes = pk
 
@@ -272,7 +270,7 @@ def run_proc(cmd, timeout, cwd, stdin=None, env=None):
     if os.name != "nt":
         kwargs["start_new_session"] = True
     try:
-        p = subprocess.Popen(cmd, **kwargs)
+        p = hostenv.Popen(cmd, **kwargs)
     except OSError as e:
         res.spawn_error = str(e)
         return res
@@ -563,11 +561,13 @@ def parse_directives(test, found):
         else:
             err(ln, "`env:` needs NAME=value, got `%s`" % raw.strip())
     for ln, raw in test.dirs.get("skip-unless", []):
-        m = re.match(r"^(tool|feature|pymodule)[ \t]+(\S+)$", raw.strip())
-        if m and (m.group(1) != "pymodule" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", m.group(2))):
+        m = re.match(r"^(tool|feature|pymodule|runner)[ \t]+(\S+)$", raw.strip())
+        if m and (m.group(1) != "pymodule" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", m.group(2))) \
+                and (m.group(1) != "runner" or m.group(2) == "linux"):
             test.skip_unless.append((m.group(1), m.group(2)))
         else:
-            err(ln, "`skip-unless:` needs `tool <name>`, `feature <name>` or `pymodule <dotted.name>`, got `%s`"
+            err(ln, "`skip-unless:` needs `tool <name>`, `feature <name>`, `pymodule <dotted.name>` or `runner linux`, "
+                "got `%s`"
                 % raw.strip())
     for ln, raw in test.dirs.get("requires", []):
         r = raw.strip()
@@ -803,6 +803,18 @@ class Runner:
                 return "compiler lacks feature %s" % name
             if what == "pymodule" and not python_module_available(name):
                 return "python module %s not importable" % name
+            if what == "runner" and not hostenv.linux_runner():
+                return "no Linux runner (%s)" % hostenv.linux_runner().reason
+        return None
+
+    def native_skip(self, test):
+        """Why the built program of `test` cannot run on this host (None: it can)."""
+        if hostenv.is_linux_target(test.target):
+            runner = hostenv.linux_runner()
+            if not runner:
+                return "no Linux runner (%s)" % runner.reason
+        elif hostenv.is_windows_target(test.target) and not hostenv.WINDOWS:
+            return "no Windows runner"
         return None
 
     # -- entries ----------------------------------------------------------------------------
@@ -857,6 +869,8 @@ class Runner:
                 run = static_skip("mode unavailable: " + mode)
             elif label == "native-O1" and "native" not in self.features:
                 run = static_skip("mode unavailable: native")
+            elif mode == "native" and self.native_skip(test):
+                run = static_skip(self.native_skip(test))
             else:
                 run = (lambda m=mode, x=extra, lbl=label: self.run_program(test, m, x, lbl, ctx))
             entries.append(Entry(test, label, run))
@@ -902,7 +916,8 @@ class Runner:
             return None, Observed(r.rc, r.out, r.err, cmd)
         tmp = self.new_tmp()
         try:
-            exe = tmp / ("prog" + self.exe_suffix)
+            linux = hostenv.is_linux_target(test.target)
+            exe = tmp / ("prog" + ("" if linux else self.exe_suffix))
             bcmd = self.compiler_cmd("build", *flags, "-o", str(exe), inp)
             r = run_proc(bcmd, timeout, self.root)
             bad = self.compile_failure(test, r, "`axiom0 build`")
@@ -912,8 +927,18 @@ class Runner:
                 return failed("build failed (exit %d): %s" % (r.rc, render(r.err, 300))), None
             if not exe.exists():
                 return failed("build exited 0 but wrote no executable at the -o path"), None
-            cmd = exe_cmd(exe) + test.args
-            r = run_proc(cmd, timeout, self.root, stdin=test.stdin, env=env)
+            through = hostenv.linux_runner() if linux else None
+            if through is not None and through.kind == "wsl":
+                try:
+                    cmd, _, token = through.command(exe, test.args, test.env, timeout)
+                except (hostenv.NoLinuxRunner, OSError, subprocess.TimeoutExpired) as e:
+                    return failed("cannot execute the built program: the Linux runner failed: %s" % e), None
+                r = run_proc(cmd, timeout, self.root, stdin=test.stdin)
+                if r.spawn_error is None and not r.timed_out:
+                    r.rc, r.err, r.spawn_error = through.decode(token, r.rc, r.err)
+            else:
+                cmd = exe_cmd(exe) + test.args
+                r = run_proc(cmd, timeout, self.root, stdin=test.stdin, env=env)
             if r.spawn_error:
                 return failed("cannot execute the built program: " + r.spawn_error), None
             if r.timed_out:
@@ -976,11 +1001,14 @@ class Runner:
         feats = self.features
         if "interp" in feats:
             variants.append(("interp", "interp", []))
-        if "native" in feats and not test.native_after:
+        no_runner = self.native_skip(test)
+        if "native" in feats and not test.native_after and not no_runner:
             variants.append(("native-O0", "native", ["-O0"]))
             if "opt" in feats:
                 variants.append(("native-O1", "native", ["-O1"]))
         if len(variants) < 2:
+            if no_runner:
+                return skipped(no_runner)
             return skipped("fewer than two executors available (%s)" %
                            (", ".join(v[0] for v in variants) or "none"))
         expected = 0 if test.exit_code is None else test.exit_code
@@ -1102,7 +1130,7 @@ class Runner:
                 tokens.append(tok)
             tokens = resolve_exec_tokens(tokens, self.root) + test.args
             r = run_proc(tokens, self.step_timeout(test), self.root, stdin=test.stdin,
-                         env=self.program_env(test))
+                         env=hostenv.python_path_env(self.program_env(test)))
             if r.spawn_error:
                 return failed("cannot execute `%s`: %s" % (tokens[0] if tokens else "", r.spawn_error))
             if r.timed_out:
@@ -1110,6 +1138,9 @@ class Runner:
             expected = 0 if test.exit_code is None else test.exit_code
             if is_crash_status(r.rc) and r.rc != expected:
                 return Outcome("CRASH", "command died with status %s" % r.rc)
+            reason = hostenv.skip_reason(r.rc, r.out) if r.rc != expected else None
+            if reason is not None:
+                return skipped(reason)
             if bless and test.stdout_file is not None:
                 if r.rc != expected:
                     return failed("exit code %s, expected %s; stderr: %s" % (r.rc, expected, render(r.err, 300)))
@@ -1422,9 +1453,9 @@ def build_parser():
                     help="run only tests whose id contains any FILTER (same as --filter)")
     ap.add_argument("--filter", action="append", default=[], metavar="TEXT",
                     help="run only tests whose id (path under tests/) contains TEXT; repeatable")
-    ap.add_argument("--compiler", default=os.environ.get("AXIOM0") or
-                    ("build/axiom0.exe" if os.name == "nt" else "build/axiom0"),
-                    help="compiler under test (default build/axiom0.exe or $AXIOM0; a .py file is run with python)")
+    ap.add_argument("--compiler", default=os.environ.get("AXIOM0") or hostenv.default_compiler_arg("axiom0"),
+                    help="compiler under test (default $AXIOM0, else build/axiom0.exe on Windows and build/axiomc2 "
+                         "elsewhere; a .py file is run with python)")
     ap.add_argument("--build-dir", default=None, help="the {build} placeholder of exec manifests "
                     "(default: the directory of --compiler)")
     ap.add_argument("--std-root", default=None, help="passed to the compiler as --std-root "
@@ -1450,7 +1481,7 @@ def build_parser():
     ap.add_argument("--list", action="store_true", help="list the selected test ids and exit")
     ap.add_argument("--list-directive", metavar="NAME[:VALUE]",
                     help="list files that carry the directive (e.g. native-after:T033) and exit")
-    ap.add_argument("--exe-suffix", default=".exe" if os.name == "nt" else "",
+    ap.add_argument("--exe-suffix", default=hostenv.EXE_SUFFIX,
                     help=argparse.SUPPRESS)  # self-test hook: stub compilers write .py "executables"
     ap.add_argument("--progress", action="store_true",
                     help="stream one stderr line per completed test id, `[k/N] STATE id (secs)`, and a "
@@ -1566,7 +1597,7 @@ def dkey(label):
 
 def runner_module_files():
     here = Path(__file__).resolve().parent
-    return sorted(str(p) for p in here.glob("axtest*.py"))
+    return sorted(str(p) for p in list(here.glob("axtest*.py")) + list(here.glob("hostenv.py")))
 
 
 class CacheGlue:
@@ -1595,6 +1626,8 @@ class CacheGlue:
             return "requires/skip-unless host feature"
         if test.xfail is not None:
             return "xfail"
+        if hostenv.is_linux_target(test.target) and test.kind in ("run", "diff"):
+            return "Linux target (the runner is outside the cache key)"
         if test.kind == "exec" and not test.cache_inputs:
             return "cmd: test without cache-inputs:"
         # conservative in both dependency modes: the test's own sources and the std modules they reach

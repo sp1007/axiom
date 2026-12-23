@@ -53,6 +53,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import hostenv  # noqa: E402
 ROOT_DEFAULT = HERE.parent
 
 DET_KEYS = ("arenas_bytes", "heap_peak_bytes")      # deterministic: tolerance 2 %
@@ -165,7 +167,7 @@ def measure_selfbuild(compiler, bundle, root, tmp, low_memory, label="memgate_se
     local = d / "axiomc_bundle.ax"
     local.write_bytes(Path(bundle).read_bytes())
     try:
-        r = bootstrap.run_stage_build(label, str(Path(compiler).resolve()), str(local), str(d / "axiomc3.exe"),
+        r = bootstrap.run_stage_build(label, str(Path(compiler).resolve()), str(local), str(d / hostenv.exe_name("axiomc3")),
                                       str(Path(root) / "std"), bootstrap.DEFAULT_STACK_RESERVE, "O1", False, str(d),
                                       bootstrap.clean_bootstrap_env(), low_memory=low_memory)
     except OSError as e:
@@ -353,7 +355,7 @@ def measure_compile(compiler, wl, root, tmp, runs, timeout, launcher=None):
             return {"error": "source %s does not exist" % wl["src"]}
     results = []
     for i in range(runs):
-        exe = Path(tmp) / ("%s.%d.exe" % (wl["id"], i))
+        exe = Path(tmp) / hostenv.exe_name("%s.%d" % (wl["id"], i))
         r = run_compiler(compiler, src, wl["opt"], exe, root, timeout, launcher)
         try:
             exe.unlink()
@@ -458,7 +460,7 @@ def report(rows, milestone, corpus_tier, extra_lines=()):
 def build_parser():
     ap = argparse.ArgumentParser(prog="memgate.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--corpus", choices=("small", "full"), required=True)
-    ap.add_argument("--compiler", default=None, help="compiler under test (default <root>/build/axiomc2.exe)")
+    ap.add_argument("--compiler", default=None, help="compiler under test (default <root>/build/axiomc2[.exe])")
     ap.add_argument("--root", default=str(ROOT_DEFAULT))
     ap.add_argument("--baseline", default=None, help="default <root>/%s/baseline.json" % MEM_DIR)
     ap.add_argument("--caps", default=None, help="default <root>/%s/caps.json" % MEM_DIR)
@@ -504,7 +506,7 @@ def run(opts):
                             for w in wls)
         needs_log = any(w["kind"] == "buildlog" for w in wls)
         if needs_compile:
-            compiler = Path(opts.compiler) if opts.compiler else root / "build" / "axiomc2.exe"
+            compiler = Path(opts.compiler) if opts.compiler else root / hostenv.default_compiler_arg()
             if not compiler.is_absolute():
                 compiler = Path.cwd() / compiler
             if not compiler.is_file():

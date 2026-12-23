@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T650]
 priority: 13
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tools/hostenv.py, tools/axtest.py, tools/axtest_cache.py, tools/memgate.py, tools/taskgate.py, tools/perf.py, tools/fuzz.py, tools/progfuzz.py, tools/gatecheck.py, tools/gen_selfhost_bundles.py, tools/tests/axtest, tools/tests/hostenv, tools/tests/memgate, tools/tests/taskgate, tests/README.md]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-010]
+started: 2026-12-23 14:38:43
+finished: 2026-12-23 17:33:45
 ---
 # T651c — E16.9 — Test tools run on Linux; `axtest` runs Linux programs natively or through WSL
 
@@ -41,3 +43,5 @@ The same test commands work on Windows and Ubuntu, and a test can ask for a Linu
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-23 14:38:43 started (attempt 1) T651c-impl
+- 2026-12-23 17:33:45 accepted by QA -> done
