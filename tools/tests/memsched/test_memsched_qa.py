@@ -8,7 +8,8 @@ Things the engineer's tests do not pin:
   - zero / negative budget (RAM probe says 0) does not deadlock;
   - corrupt `peaks.json`;
   - unknown RAM end-to-end (probe returns None): no memory line budget, runs, `-j` falls back to min(cpus, 8);
-  - an axtest older than T780 (HEAD copy) sharing the cache dir keeps `peaks.json` and `durations.json` valid.
+  - an axtest older than T780 (the copy at a fixed commit) sharing the cache dir keeps `peaks.json` unchanged and
+    leaves a `durations.json` the new runner reads.
 """
 
 import json
@@ -32,6 +33,13 @@ import bootstrap  # noqa: E402
 GB = 1 << 30
 MB = 1 << 20
 STUB = TOOLS / "tests" / "axtest" / "stubcc.py"
+# Parent of the T780 commit: the last runner without peak support. A fixed hash, never `HEAD` (T797): HEAD records
+# peaks too, so comparing against it compared two memory measurements.
+PRE_T780_COMMIT = "c0aec7e2584f72afd323f8a76c5b1ef36c4a321e"
+# Planted values no run of the stub programs produces: a runner that rewrites them is seen on every run.
+FIXED_PEAKS = (b'{"schema": 1, "peak_mb": {"run/a.ax": 111.5, "run/b.ax": 222.5, "run/c.ax": 333.5, '
+               b'"run/d.ax": 444.5, "run/not_in_this_tree.ax": 555.5}}\n')
+FIXED_MS = 987654321
 
 
 class FakeClock:
@@ -239,32 +247,39 @@ class EndToEndSeams(unittest.TestCase):
         repo = TOOLS.parent
         old = self.base / "oldtools"
         old.mkdir()
-        for name in ("axtest.py", "axtest_cache.py"):
-            r = subprocess.run(["git", "show", "HEAD:tools/" + name], cwd=str(repo), stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE)
+        # every module from the same commit: nothing of today's tools is mixed into the old runner
+        for name in ("axtest.py", "axtest_cache.py", "axtest_affected.py"):
+            r = subprocess.run(["git", "show", "%s:tools/%s" % (PRE_T780_COMMIT, name)], cwd=str(repo),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if r.returncode != 0:
-                self.skipTest("git show HEAD:tools/%s failed" % name)
+                self.skipTest("git show %s:tools/%s failed (shallow clone?)" % (PRE_T780_COMMIT[:8], name))
+            self.assertNotIn(b"peaks.json", r.stdout, "%s is not a pre-T780 runner" % name)
             (old / name).write_bytes(r.stdout)
-        for extra in ("axtest_affected.py", "bootstrap.py"):
-            src = TOOLS / extra
-            if src.is_file():
-                shutil.copy(str(src), str(old / extra))
         env = dict(os.environ)
         env[bootstrap.AVAILABLE_RAM_ENV] = "8192"
         p1 = subprocess.run(self.cmd(TOOLS), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         self.assertEqual(p1.returncode, 0, p1.stderr.decode("utf-8", "replace"))
-        peaks1 = axtest_cache.load_peaks(self.cache)
-        dur1 = axtest_cache.load_durations(self.cache)
         if os.name == "nt":
-            self.assertEqual(sorted(peaks1), ["run/a.ax", "run/b.ax", "run/c.ax", "run/d.ax"])
+            self.assertEqual(sorted(axtest_cache.load_peaks(self.cache)),
+                             ["run/a.ax", "run/b.ax", "run/c.ax", "run/d.ax"])
+        # replace the measurements by fixed data, so that nothing below depends on how much memory a run used
+        (self.cache / "peaks.json").write_bytes(FIXED_PEAKS)
+        dur1 = axtest_cache.load_durations(self.cache)
+        self.assertEqual(sorted(dur1), ["run/a.ax", "run/b.ax", "run/c.ax", "run/d.ax"])
+        planted = {tid: {label: FIXED_MS for label in labels} for tid, labels in dur1.items()}
+        (self.cache / "durations.json").write_bytes(json.dumps({"schema": 1, "ids": planted}).encode("utf-8"))
         p2 = subprocess.run(self.cmd(old), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         self.assertEqual(p2.returncode, 0, p2.stderr.decode("utf-8", "replace"))
-        self.assertEqual(axtest_cache.load_peaks(self.cache), peaks1)
+        self.assertTrue((self.cache / "peaks.json").is_file(), "the old runner removed peaks.json")
+        self.assertEqual((self.cache / "peaks.json").read_bytes(), FIXED_PEAKS)
         dur2 = axtest_cache.load_durations(self.cache)
         self.assertEqual(sorted(dur2), sorted(dur1))
+        for tid, labels in dur2.items():                      # the old runner really did rewrite the file
+            self.assertEqual(sorted(labels), sorted(dur1[tid]))
+            self.assertNotIn(FIXED_MS, labels.values(), tid)
         # and the new runner still reads the file the old one rewrote
         p3 = subprocess.run(self.cmd(TOOLS, "--progress"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        self.assertEqual(p3.returncode, 0)
+        self.assertEqual(p3.returncode, 0, p3.stderr.decode("utf-8", "replace"))
         if os.name == "nt":
             prog = [l for l in p3.stderr.decode("utf-8").splitlines() if l.startswith("[")]
             self.assertTrue(prog and all("(recorded)" in l for l in prog), prog)
