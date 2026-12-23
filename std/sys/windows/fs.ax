@@ -22,7 +22,7 @@ extern "system" {
 unsafe fn utf8_to_wpath(path: *const u8, path_len: usize, wpath: *mut u16, cap: usize) -> usize {
     let mut in_pos: usize = 0;
     let mut out_pos: usize = 0;
-    while in_pos < path_len && out_pos + 2 < cap {
+    while in_pos < path_len && out_pos + 2 < cap && *(path + in_pos) != 0u8 {
         let b0 = *(path + in_pos) as u32;
         let mut cp: u32 = 0;
         let mut step: usize = 1;
@@ -59,8 +59,31 @@ unsafe fn utf8_to_wpath(path: *const u8, path_len: usize, wpath: *mut u16, cap: 
             out_pos = out_pos + 2;
         }
     }
+    // A path that does not fit, or holds a NUL, would name something else: it converts to the empty path instead.
+    if in_pos < path_len {
+        out_pos = 0;
+    }
     *(wpath + out_pos) = 0u16;
     out_pos
+}
+
+// True if Win32 would read another name than `path` says: it drops trailing spaces and dots of the last component
+// (not of "." and "..", not after "\\?\"), so the listing `path\*` would open something else than `path`.
+unsafe fn name_is_rewritten(path: *const u8, used: usize) -> bool {
+    if used == 0 || (*(path + used - 1) != 32u8 && *(path + used - 1) != 46u8) {
+        return false;
+    }
+    if used >= 4 && *path == 92u8 && *(path + 1) == 92u8 && *(path + 2) == 63u8 && *(path + 3) == 92u8 {
+        return false;
+    }
+    let mut start = used;
+    while start > 0 && *(path + start - 1) == 46u8 {
+        start = start - 1;
+    }
+    if used - start == 0 || used - start > 2 {
+        return true;
+    }
+    start != 0 && *(path + start - 1) != 47u8 && *(path + start - 1) != 92u8 && *(path + start - 1) != 58u8
 }
 
 unsafe fn utf16_null_len(ptr: *const u16) -> usize {
@@ -168,7 +191,9 @@ unsafe fn get_dir_table() -> *mut u8 {
 pub unsafe fn __ax_host_remove(path: *const u8, path_len: usize) -> i64 {
     let mut wpath_buf: [1024]u16 = [0u16; 1024];
     let pwpath = address_of_mut(wpath_buf[0]);
-    utf8_to_wpath(path, path_len, pwpath, 1024);
+    if utf8_to_wpath(path, path_len, pwpath, 1024) == 0 && path_len != 0 {
+        return -4;
+    }
     if DeleteFileW(pwpath) != 0 {
         return 0;
     }
@@ -187,7 +212,9 @@ pub unsafe fn __ax_host_remove(path: *const u8, path_len: usize) -> i64 {
 pub unsafe fn __ax_host_mkdir(path: *const u8, path_len: usize) -> i64 {
     let mut wpath_buf: [1024]u16 = [0u16; 1024];
     let pwpath = address_of_mut(wpath_buf[0]);
-    utf8_to_wpath(path, path_len, pwpath, 1024);
+    if utf8_to_wpath(path, path_len, pwpath, 1024) == 0 && path_len != 0 {
+        return -4;
+    }
     if CreateDirectoryW(pwpath, 0 as *mut u8) != 0 {
         return 0;
     }
@@ -198,10 +225,39 @@ pub unsafe fn __ax_host_mkdir(path: *const u8, path_len: usize) -> i64 {
     -9
 }
 
+// True if the reparse point at `pwpath` stands for another name (symbolic link, junction). Other reparse points, such
+// as cloud placeholders, are ordinary files and directories. A tag that cannot be read counts as a link.
+unsafe fn is_link_reparse_point(pwpath: *const u16) -> bool {
+    let mut find_data: [76]u64 = [0u64; 76];
+    let pdata = address_of_mut(find_data[0]) as *mut u8;
+    let handle = FindFirstFileW(pwpath, pdata);
+    if handle as usize == 0xFFFFFFFFFFFFFFFF {
+        return true;
+    }
+    FindClose(handle);
+    // dwReserved0 is the reparse tag; bit 29 marks a name surrogate.
+    let tag = *((pdata as usize + 36) as *const u32);
+    (tag & 0x20000000u32) != 0u32
+}
+
 pub unsafe fn __ax_host_metadata(path: *const u8, path_len: usize, out: *mut u64) -> i64 {
+    // The link query of std.fs (T651l): describe `path` itself, without its trailing separators.
+    let query = *out == 0x41584C5354415431u64 && *(out + 1) == 0x41584C5354415432u64;
+    let mut used = path_len;
+    if query {
+        // "C:\" keeps its separator: "C:" names another directory.
+        while used > 1 && (*(path + used - 1) == 47u8 || *(path + used - 1) == 92u8) && *(path + used - 2) != 58u8 {
+            used = used - 1;
+        }
+    }
     let mut wpath_buf: [1024]u16 = [0u16; 1024];
     let pwpath = address_of_mut(wpath_buf[0]);
-    utf8_to_wpath(path, path_len, pwpath, 1024);
+    if utf8_to_wpath(path, used, pwpath, 1024) == 0 && used != 0 {
+        return -4;
+    }
+    if query && name_is_rewritten(path, used) {
+        return -9;
+    }
 
     let mut data: [10]u32 = [0u32; 10];
     let pdata = address_of_mut(data[0]) as *mut u8;
@@ -212,6 +268,20 @@ pub unsafe fn __ax_host_metadata(path: *const u8, path_len: usize, out: *mut u64
         return -9;
     }
     let attrs = data[0];
+    if query {
+        let mut entry: u64 = 1;
+        if (attrs & 0x400u32) != 0u32 && is_link_reparse_point(pwpath) {
+            entry = 4;
+        } else if (attrs & 0x10u32) != 0u32 {
+            entry = 2;
+        } else if (attrs & 0x40u32) != 0u32 {
+            entry = 3;
+        }
+        // FS_LINK_ACK, the separator `\` and the kind.
+        *out = 0x41584C4B00000000u64 | (92u64 << 8u64) | entry;
+        *(out + 1) = used as u64;
+        return 0;
+    }
     let mut kind: u64 = 1;
     if (attrs & 0x10u32) != 0 {
         kind = 2;

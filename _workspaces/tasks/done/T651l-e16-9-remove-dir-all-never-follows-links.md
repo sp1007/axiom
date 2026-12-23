@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T651]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [std/fs/fs.ax, std/sys/windows/fs.ax, std/sys/linux/fs.ax, tests/std/fs_links]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/SPEC-04-core-extensibility.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014]
 started: 2026-12-23 20:26:33
-agent: T651l-impl
+finished: 2026-12-24 05:24:10
 ---
 # T651l — E16.9 — `std.fs.remove_dir_all` never deletes through a link (data outside the tree is lost)
 
@@ -49,3 +49,4 @@ Found by reading (T651-qa finding 2, 2026-12-23), not run yet. `remove_dir_all` 
 ## Log
 - 2026-12-23 created by orchestrator (T651-qa finding 2; the Windows part from reading std/sys/windows/fs.ax)
 - 2026-12-23 20:26:33 started (attempt 1) T651l-impl
+- 2026-12-24 05:24:10 accepted by QA -> done

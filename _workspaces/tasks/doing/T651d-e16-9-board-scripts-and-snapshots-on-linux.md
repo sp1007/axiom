@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T650]
 priority: 14
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [.claude/skills/axiom-tasks/scripts, .claude/hooks/guard.py, .claude/skills/axiom-tasks/SKILL.md, .claude/skills/axiom-testing/SKILL.md, .claude/skills/axiom-compiler/SKILL.md, tools/ci.sh, tools/archcheck.py]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015]
+started: 2026-12-24 01:35:29
+agent: T651d-impl
 ---
 # T651d — E16.9 — Board scripts, snapshots and hooks run on Linux
 
@@ -40,3 +42,4 @@ covers: [REQ-OWNER-015]
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-24 01:35:29 started (attempt 1) T651d-impl
