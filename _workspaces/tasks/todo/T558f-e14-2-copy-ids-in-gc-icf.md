@@ -33,7 +33,7 @@ with `AX_DERIVE_FIELD_BOUND`: `SectionRelocEdge`, `SectionNode` and `IcfRecord` 
 
 
 ## Scope addition (2026-12-23, orchestrator, from the T651 gate)
-- Ten tests fail at HEAD for this cause, not two: the ids marked `T558f` in `_workspaces/baseline-failures.txt`. All ten must pass with unchanged expectations, and all ten lines are removed.
+- Eleven tests fail at HEAD for this cause, not two (the eleventh, `run/opt_alias/qa_t545_strict_interp.test`, in its cases `loop_vec` and `slp_vec`): the ids marked `T558f` in `_workspaces/baseline-failures.txt`. All must pass with unchanged expectations, and all their lines are removed.
 - The types without a `Copy` impl are `SectionId` (`compiler/obj/coff.ax`), `MirLocalId` (`compiler/mir/mir.ax`) and `Fingerprint128` (`compiler/verify/pass_contracts/mod.ax`).
 ## Out of scope
 - Changing the derive field rule (ADR-0066). Editing `docs/` or `bootstrap/axiom0/`.
