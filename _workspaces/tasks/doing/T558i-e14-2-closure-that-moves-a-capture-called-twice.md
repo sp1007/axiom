@@ -10,7 +10,7 @@ depends: [T558a]
 priority: 10
 status: doing
 attempts: 1
-paths: [compiler/types/check/exprs.ax, compiler/types/types.ax, compiler/own, tests/ui/closure_capture, tests/run/closure_capture]
+paths: [compiler/types/check/exprs.ax, compiler/types/types.ax, compiler/own, compiler/mir/async_lower.ax, tests/ui/closure_capture, tests/run/closure_capture]
 spec: [spec/SPEC-10-ownership.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
@@ -53,3 +53,4 @@ Cause named there: `scan_expr_captures` (`compiler/types/check/exprs.ax`) marks 
 
 - 2026-12-24 (T558a check, round 3): more urgent since T558a. `let c = || { x = b; }; c(); eat(x);` with `b` of a type `W<R>` leaked before and now drops `b` twice; plain structs already do so. Add the case `x = b` in a closure body to the tests.
 - 2026-12-24 21:16:17 started (attempt 1) T558i-impl
+- 2026-12-24 orchestrator: compiler/mir/async_lower.ax added to paths (a called closure is dropped again after an await)
