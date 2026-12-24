@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T799e]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/verify/verifier.ax, tests/perf/own_scaling]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-24 19:04:45
+agent: T799h-impl
 ---
 # T799h — E18.8 — The ownership verifier copies and merges its state byte by byte
 
@@ -37,3 +39,4 @@ covers: [REQ-OWNER-014]
 
 ## Log
 - 2026-12-24 created by orchestrator (owner request)
+- 2026-12-24 19:04:45 started (attempt 1) T799h-impl

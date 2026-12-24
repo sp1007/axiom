@@ -31,6 +31,13 @@ escape one vreg. Single runs: the compiler built with it compiles the bundle in 
   shifts, block copies and atomics as statements between uses of variables, so that every instruction with fixed registers occurs.
 - The patch must be rebased on T799k's `frame.ax`; the thread-local part is then already there.
 
+## Requirements found by the check of T799k (2026-12-24)
+- `opcode_table.py` only notices a missing opcode, not a wrong entry. First write a semantic test: encode every opcode and operand form, decode the bytes, require the decoded writes, reads and flags to be covered by the table.
+- 1/2-byte MOV, SETCC and the 1/2-byte ATOMIC_RMW_LOOP write only part of a register: the allocator's liveness (`live_phys_before`) must treat them as reading the old value before narrow variables go into registers.
+- `frame.ax` holds a second, inlined copy of the table in the allocator: remove it or test it too. `x64_mi_flags_effect` is inexact (shift by CL with count 0, vector opcodes): correct or remove it.
+- `_workspaces/parked/T799k/fz.py` finds the thread-local fault at once: use it as a start for `fuzz_native.py`.
+- b2_json_fmt_O1 arenas are close to the memgate limit.
+
 ## Acceptance
 - [ ] The generator finds a planted fault for each kind of fixed-register instruction (one wrong clobber mask at a time, in a private copy).
 - [ ] Interpreter, `-O0` and `-O1` agree on a random program generator (at least 2000 programs, seeds in the report) and on `tests/run/slot_to_register`, which has a test per item above.
