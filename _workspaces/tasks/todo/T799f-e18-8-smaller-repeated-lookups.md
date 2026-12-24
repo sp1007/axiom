@@ -27,6 +27,8 @@ own 43.2 -> 33.3 s, build 81.0 -> 53.3 s, output byte-identical.
 
 ## Acceptance
 - [ ] The compiled bundle is byte-identical with the compilers before and after the change (`-O0` and `-O1`); `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`.
+- [ ] The crash of 2026-12-24 is explained: the compiler with fix2 ended once with 0xC0000005 while the machine was out of commit memory. Shown either as a pure memory failure (same exit code under a low commit limit, ten clean
+      runs with enough memory) or fixed.
 - [ ] CPU time per stage before and after, at least three alternating runs, in the report.
 - [ ] Same diagnostics as before over `tests/ui`; a test per changed lookup in which two candidates exist and the first must win, where that can happen.
 - [ ] memgate PASS; task gate passes; report `_workspaces/reports/T799f-report.md` with exact `## Files changed`.

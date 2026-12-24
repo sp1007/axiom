@@ -8,13 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T558b, T528a]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [tools/bench/compile_speed, _workspaces/reports/T799-profile.md]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-24 11:59:54
-agent: T799-impl
+finished: 2026-12-24 14:01:07
 ---
 # T799 — E18.8 — Where the compiler spends its time: profile of the self-build and a ranked list of speed-ups
 
@@ -51,3 +51,5 @@ First numbers (2026-12-24, `--time-passes`, `-O1`, compiler of HEAD `7791b60e`, 
 - 2026-12-23 created by orchestrator (owner: faster compilation is welcome; Linux and safety fixes come first)
 - 2026-12-24 orchestrator: priority 13 -> 10, no longer waits for T558a (nothing here changes the compiler); first numbers added
 - 2026-12-24 11:59:57 started (attempt 1) T799-impl
+- 2026-12-24 13:40 orchestrator: impl COMPLETE. Runs on the big bundle were stopped by the orchestrator (memory for T799e). Moved: `-O0` byte identity to T799e, the fix2 crash and its timing spread to T799f. The bundle at `-O0` and the compiler built at `-O2` stay unmeasured and must be named as such in the profile
+- 2026-12-24 14:01:07 accepted by QA -> done

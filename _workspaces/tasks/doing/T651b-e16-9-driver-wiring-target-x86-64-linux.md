@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T066b, T651, T528a, T558b, T558k]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/lir/builder.ax, compiler/backend/session.ax, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/run/linux_x64, tests/ui/linux_target, compiler/diag/code.ax]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014, REQ-TGT-105]
 timeout_min: 300
+started: 2026-12-24 12:26:43
+agent: T651b-impl
 ---
 # T651b — E16.9 — `axiomc build --target x86_64-linux` makes static Linux programs with std (milestone M1)
 
@@ -46,3 +48,5 @@ A programmer on Windows builds a Linux program with one option and runs it on Ub
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-24 architect (unblock-T558a cycle 2): depends T558a -> T558k (its only lines in `pipeline.ax`); priority 10, so that this task takes the file before T591, T558j and T799b
+- 2026-12-24 12:26:43 started (attempt 1) T651b-impl
+- 2026-12-24 started --force while T651e holds compiler/lir/builder.ax: that file only after T651e is accepted (orchestrator)

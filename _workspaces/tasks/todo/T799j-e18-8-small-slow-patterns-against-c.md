@@ -38,3 +38,4 @@ loop takes 6.5 to 9 s with axiomc `-O1`, 7 to 8 s with `-O2`, 0.45 s with gcc `-
 
 ## Log
 - 2026-12-24 created by orchestrator (owner request; replaces "performance against C only after the core tasks" for this kind of work)
+- 2026-12-24 orchestrator: a linear-scan register allocator exists (T063, T627-T629), yet the measured loop keeps its variables in stack slots at -O1 and -O2: start there (not used, not on for this path, or are variables not promoted?)
