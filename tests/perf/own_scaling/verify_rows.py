@@ -22,6 +22,7 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 UAM = "AX_VERIFY_USE_AFTER_MOVE"
 MISSING = "AX_VERIFY_MISSING_DROP"
 DOUBLE = "AX_VERIFY_DOUBLE_DROP"
+UNINIT = "AX_VERIFY_UNINIT_USE"
 
 LOCAL_COUNTS = (1, 2, 7, 8, 9, 63, 64, 65)
 
@@ -89,6 +90,13 @@ def local_cases(n, k):
     yield tag + "loop_carried", body(
         n, [init(every) + [jump(1)], [branch(4, 2)], ["_0 = move _%d;" % k, jump(3)], [jump(1)],
             drop(rest) + [ret]]), [UAM, MISSING]
+    # storage ends: only the ownership states see it (the init pass of `verify_mir` never clears a bit)
+    dead = ["StorageDead(_%d);" % k]
+    yield tag + "use_after_dead", body(
+        n, [init(every) + drop(every) + dead + ["_0 = move _%d;" % k, ret]]), [UNINIT]
+    yield tag + "join_dead", body(
+        n, [init(every) + drop(every) + [branch(1, 2)], dead + [jump(3)], [jump(3)],
+            ["_0 = move _%d;" % k, ret]]), [UNINIT, UAM]
     # an unreachable block with a broken local adds nothing to the block it jumps to
     yield tag + "unreachable", body(
         n, [init(every) + [jump(2)], ["_0 = move _%d;" % k, jump(2)], drop(every) + [ret]]), []
@@ -402,7 +410,7 @@ def interp_source(cases):
     sys.path.insert(0, os.path.join(ROOT, "tests", "selfhost", "verify"))
     import gen_verify_tests as gen
 
-    codes = [UAM, MISSING, DOUBLE]
+    codes = [UAM, MISSING, DOUBLE, UNINIT]
     blobs = [c[1].encode("utf-8") for c in cases]
     data, offs = gen.pack_blobs(blobs)
     # per case: the number of diagnostics of each code, packed into one number
@@ -417,6 +425,7 @@ def interp_source(cases):
         "use compiler.diag.code.%s" % UAM,
         "use compiler.diag.code.%s" % MISSING,
         "use compiler.diag.code.%s" % DOUBLE,
+        "use compiler.diag.code.%s" % UNINIT,
         "use compiler.diag.emitter.DiagSink",
         "use compiler.diag.emitter.diag_sink_init",
         "use compiler.diag.emitter.diag_sink_free",
@@ -456,8 +465,10 @@ def interp_source(cases):
         "                got = got + 100u32;",
         "            } else if code == %s {" % DOUBLE,
         "                got = got + 10000u32;",
-        "            } else {",
+        "            } else if code == %s {" % UNINIT,
         "                got = got + 1000000u32;",
+        "            } else {",
+        "                got = got + 100000000u32;",
         "            }",
         "            k = k + 1;",
         "        }",

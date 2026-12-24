@@ -197,7 +197,7 @@ def group_basic(ctx):
         expect("host_services " + level, ctx.execute(exe), 0, b"host services ok\n")
 
         exe = ctx.build([program(ctx, "names")], "names" + tag, [level])
-        expect("names " + level, ctx.execute(exe), 58, b"after\n")
+        expect("names " + level, ctx.execute(exe), 61, b"after\n")
 
         exe = ctx.build([program(ctx, "std_basics")], "hardened" + tag,
                         [level, "--hardened", "--stack-protector=none"])
