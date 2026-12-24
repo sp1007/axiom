@@ -10,7 +10,7 @@ depends: [T651, T651l]
 priority: 12
 status: doing
 attempts: 1
-paths: [std/core/host.ax, std/sys/windows/process.ax, std/sys/linux/process.ax, std/sys/windows/fs.ax, std/sys/linux/fs.ax, std/path, std/fs/fs.ax, std/process/memory.ax, compiler/interp, compiler/lir/builder.ax, compiler/types/check/items.ax, tests/std/host_services, tests/std/path]
+paths: [std/core/host.ax, std/sys/windows/process.ax, std/sys/linux/process.ax, std/sys/windows/fs.ax, std/sys/linux/fs.ax, std/path, std/fs/fs.ax, std/process/memory.ax, compiler/interp, compiler/lir/builder.ax, compiler/types/check/items.ax, tests/std/host_services, tests/std/path, tests/std/fs_links]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/SPEC-04-core-extensibility.md]
 covers: [REQ-OWNER-015]
 started: 2026-12-24 05:25:27
@@ -53,3 +53,4 @@ agent: T651e-impl
   (2) `std.fs.read_dir` on Linux builds `DirEntry.path()` with a backslash, which names nothing there; use the separator of the system.
 - 2026-12-24 05:25:27 started (attempt 1) T651e-impl
 - 2026-12-24 orchestrator: paths += compiler/lir/builder.ax, compiler/types/check/items.ax, only for the host function name tables (asked by the implementer)
+- 2026-12-24 paths += tests/std/fs_links (its fake provider drove the marker that link_metadata replaces; one case more, none removed; orchestrator)

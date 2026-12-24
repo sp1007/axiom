@@ -8,14 +8,15 @@ model: opus
 gate_model: opus
 depends: [T558, T528a, T558k]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/types/types.ax, compiler/own, compiler/mir/drop.ax, compiler/traits/solver.ax, compiler/types/check/exprs.ax, std/component/hot_reload/mod.ax, tests/ui/derive/qa_copy_generic_instance_move_err.ax, tests/ui/copy_generic, tests/run/copy_generic]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/decisions/ADR-0044-t455-integer-model-gaps.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CORE-2177]
 timeout_min: 300
-started: 2026-12-23 19:06:43
+started: 2026-12-24 08:08:25
 unblocks: 2
+agent: T558a-impl
 ---
 # T558a — E14.2 — `@derive(Copy)` on a generic type is Copy only when the stored members are (double drop in safe code)
 
@@ -98,3 +99,4 @@ For (1), check the argument "`type_is_copy` says yes only where HEAD's does" in 
 - 2026-12-24 07:27:32 block: QA round 2 FAIL: F11 (tracking of T.Item loses values: new double drop), F12 (valid fold refused); root cause is T599 (T.Item typed as the first parameter)
 - 2026-12-24 architect (unblock-T558a cycle 2): round 3 is one small replacement: a bare type parameter is copied as at HEAD, the tracking goes; `pipeline.ax` -> T558k; rest of the associated types -> T599
 - 2026-12-24 07:43:10 unblocked (cycle 2) 
+- 2026-12-24 08:08:25 started (attempt 1) T558a-impl

@@ -8,7 +8,10 @@ Verifies:
    and `-O1` (`INV-DET-004`):
    - `axiomc2_O0.exe` and `axiomc3_O0.exe` are 100% byte-identical (`sha256` and raw bytes).
    - `axiomc2_O1.exe` and `axiomc3_O1.exe` are 100% byte-identical (`sha256` and raw bytes).
-3. `tools/build_axiomc.py --out <build_dir>` succeeds and produces `axiomc2.exe` / `axiomc.exe`.
+3. `tools/build_axiomc.py --out <build_dir> --full-stage1-bundle` succeeds and produces `axiomc2.exe` / `axiomc.exe`.
+   The flag is required (T798): item 4 runs `axiomc1` on programs that are not the compiler, and the reduced stage-1
+   bundle of T794 has stubs where a compiler build never goes. It costs no extra build: step 2 already made the
+   complete `axiomc1`, and this step reuses it.
 4. Functional equivalence (`tasks/0262 §42`): `axiomc1` and `axiomc2` (and `axiomc3`) produce
    identical `--json` diagnostics (`check --json`), byte-identical `.obj` and `.exe` binaries
    at `-O0` and `-O1` across distinct working directories, and identical runtime results.
@@ -389,7 +392,7 @@ def main(argv=None):
     axiomc3 = os.path.join(build_dir, "axiomc3.exe")
 
     # 3. Verify `tools/build_axiomc.py --out <build_dir>`
-    ba_args = ["--out", build_dir, "--root", root, "--stage0", stage0]
+    ba_args = ["--out", build_dir, "--root", root, "--stage0", stage0, "--full-stage1-bundle"]
     if in_proc:
         buf_out, buf_err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
