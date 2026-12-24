@@ -110,6 +110,13 @@ and narrow stores are not forwarded.
 - `python .claude/skills/axiom-tasks/scripts/taskctl.py snapshot T799k` -> HEAD ca77c4d + 6 files.
 - `python tools/build_axiomc.py` (in build-snap-T799k) -> FIXED-POINT (O1) OK, sha256(axiomc2)==sha256(axiomc3)
   a1f98089a3350a42, 12954112 bytes; STAGE0-GUARD OK.
+- `python tools/taskgate.py --task T799k --compiler build/axiomc2.exe --build-dir build --exclude-requires axiom0-internal
+  -j 2 --json-out ../_workspaces/artifacts/taskgate-T799k.json` -> exit 0: 182 ids, 220 results, 208 PASS, 0 FAIL,
+  12 SKIP (axiom0-internal C drivers), WEAK-NATIVE 0, BASELINE OK, archcheck clean, memgate (small) PASS
+  (b2_json_fmt_O1 arenas +1.9 %, under the 2 % limit). 6 full-bundle selfhost ids are deferred to the full run.
+- Objects of examples/json_fmt and tests/run/numeric/intrinsic_ops.ax at -O1: byte-identical between HEAD's compiler and
+  the fixed one.
+
 ## Files changed
 
 - compiler/target/x64/frame.ax
