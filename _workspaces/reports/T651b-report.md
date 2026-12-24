@@ -14,25 +14,21 @@
 - Cache keys: the driver has no object cache that could mix targets (only in-memory comptime statistics).
 
 ## Tests
-Compiler: one single-pass build of the snapshot sources (HEAD 41b3620 plus this change set, without T651e), 0 errors,
-no warning from the new module. Hello world was also run by hand in Ubuntu-26.04; the test scripts call `wsl.exe --exec` (the default distribution), as
-`tests/run/linux_sys` does.
+All on a snapshot of HEAD `bfabde0b` plus this change set.
 
 | Command (in `build-snap-T651b`) | Result |
 |---|---|
-| `python tests/run/linux_x64/linux_x64.py <axc> . <tmp> basic` | PASS 10 builds, 10 runs |
-| same, `freestanding` | PASS 2 builds, 2 runs |
-| same, `numeric` (SSE2, SSE4.1, AVX2, float, math, i128) | PASS 28 builds, 28 runs |
-| same, `multi` (multi-module package, file list, `--low-memory`, determinism) | PASS 8 builds, 4 runs |
-| same, `examples` (wc, grep, json_fmt against the Windows build) | PASS 6 builds, 8 runs |
-| `python tests/ui/linux_target/linux_target.py <axc> . <tmp>` | PASS 25 cases |
-| Windows output, T651e compiler vs new one, same std: 8 programs at `-O0`, `-O1`, `-O1 --low-memory` | 22 identical, 2 fail to build with both (first finding below) |
-| `python tools/archcheck.py` | 286 files, 0 violations |
+| `python tools/build_axiomc.py --stage 3` | rc 0; STAGE0-GUARD OK (axiom0-built and self-built compiler agree on 6 programs); FIXED-POINT (O1) `ee6ac9de...`, 13083136 bytes; 56 `AX_NAME_SHADOW_MODULE` warnings, none in `target_linux.ax` |
+| `python tools/memgate.py --corpus full --compiler build/axiomc.exe --build-log <full.log>` | MEMGATE PASS, 8 workloads; b2_json_fmt_O1 heap_peak 24.83 MiB (+1.1 %) |
+| `python tests/run/linux_x64/linux_x64.py build/axiomc.exe . <tmp> basic` | PASS 12 builds, 12 runs (includes std.path, std.fs, std.process, std.process.memory) |
+| same, `freestanding` / `numeric` / `multi` / `examples` | PASS 2 / 28 / 8 builds (multi: multi-module, file list, `--low-memory`, repeat, byte-identical) / 6 builds |
+| `python tests/ui/linux_target/linux_target.py build/axiomc.exe . <tmp>` | PASS 25 cases |
+| Windows output, compiler of HEAD `bfabde0b` vs new one: 11 programs at `-O0`, `-O1`, `-O1 --low-memory` | 31 identical, 0 differ, 2 fail to build with both (first finding below) |
+| `python tools/archcheck.py` | 0 violations |
+| `python tools/taskgate.py --task T651b -j 2 --extra selfhost/driver selfhost/obj_link_driver run/linux_x64 ui/linux_target` | see "Task gate" |
 
-Not run yet, all to be done after T651e is accepted (refresh the snapshot, then one build covers them):
-`tools/build_axiomc.py --stage 3` (frozen axiom0 compiles the sources, fixed point, warning-free), `tools/memgate.py`,
-the selfhost `driver` and `obj_link_driver` groups (module list changed in `gen_driver_tests.py`), and the task gate.
-The new tests were run by calling their scripts directly, not through `tools/axtest.py`.
+The first bootstrap attempt failed in stage 1: axiom0 reads `sv.len < want.len {` as generic arguments. The line now
+compares the other way round (`want.len > sv.len`).
 
 ## Spec deviations
 - AXS-ELFS-059: `run --target x86_64-linux` refuses and says which `build` command to use; it does not build the file
@@ -65,10 +61,11 @@ The new tests were run by calling their scripts directly, not through `tools/axt
 - tests/run/linux_x64/programs/files.ax.in
 - tests/run/linux_x64/programs/freestanding.ax.in
 - tests/run/linux_x64/programs/hello.ax.in
+- tests/run/linux_x64/programs/host_services.ax.in
 - tests/run/linux_x64/programs/panic.ax.in
 - tests/run/linux_x64/programs/process.ax.in
 - tests/run/linux_x64/programs/std_basics.ax.in
 - tests/ui/linux_target/linux_target.py
 - tests/ui/linux_target/linux_target.test
 
-STATUS: BLOCKED waiting for T651e; bootstrap, memgate and task gate not run
+STATUS: BLOCKED task gate running

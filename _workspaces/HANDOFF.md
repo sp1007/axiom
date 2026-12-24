@@ -37,7 +37,6 @@ State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-re
 |---|---|---|---|
 | T651b | `axiomc build --target x86_64-linux` | works for all programs tried in WSL; official build on bfabde0b and final gates running | report COMPLETE -> QA -> accept -> T651f (axiomc without direct kernel32 calls) -> T651g (axiomc builds itself on Ubuntu) |
 | T558a | `@derive(Copy)` on a generic type, double drop in safe code | round 3: gate 1403 PASS, 0 FAIL; mutations running; memgate to be repeated on the new baseline | QA round 3; if it fails again, the architect splits the task |
-| T799k | a `@thread_local` read at -O1 destroys other registers | fix and opcode table being written | build, gates, QA (a strong model), then T799l |
 | T651m | Windows: too long or invalid paths must be refused, not cut | console write fixed; G1 (strict UTF-8 path conversion) and G2 (long names) being applied | gates, QA |
 | T559a | Default/PartialOrd/Hash for std core types | in `todo`; first files exist, waits for T558a | read its report, continue |
 
@@ -119,4 +118,4 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - T799 (2026-12-24): the parser refuses struct fields separated only by line breaks although AXS-GRM-016 allows it. Drafts B to E: `_workspaces/reports/T799-profile.md` section 10.
 - **HIGH (T799k check, 2026-12-24):** unsupported inline-asm mnemonics are dropped without a message: `cli; hlt; ret` assembles to `ret` only, exit code 0; `out 32, al` disappears too (silent wrong code).
 - (T799k check) `@naked` functions with parameters emit `mov rax,rcx; mov [rax],rcx` before the author's asm, which writes through an argument (as before T799k). Every function with asm saves 17 registers, also Linux syscall wrappers; kernel entry code that runs before SSE is enabled would fault on `movaps`: narrow the set by the declared outputs and `clobbers(...)`.
-- T799k: the QA agent's verdict is PASS with no must-fix item, but its report file `T799k-qa.md` could not be written (blocked by the permission check); not accepted yet.
+- (T558a, 2026-12-24) an instrumented compiler built at -O1 crashes inside the run-time heap code (scratchpad T558a/out/prof.ax); cause unknown, perhaps the thread-local fault that T799k fixes: check with a compiler that has T799k.

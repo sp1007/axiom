@@ -200,8 +200,18 @@ with the new std; heap_peak 26031920 -> 25885080. The change costs nothing.
 **Own tests** (`python tools/axtest.py tests/std/long_paths --compiler build/axiomc2.exe -j 2 --no-cache`): 5 of 5 pass,
 so `long_paths` now passes in the interpreter too.
 
-**Task gate:** `python tools/taskgate.py --task T651m --compiler build/axiomc2.exe -j 2`: planned 608 ids (ETA <= 3h12m);
-result below.
+**Task gate:** `python tools/taskgate.py --task T651m --compiler build/axiomc2.exe -j 2`: 608 ids, 5766 s,
+`TOTAL 1362 PASS 1361 FAIL 1 SKIP 0 XFAIL 0` (**exit 1**). WEAK-NATIVE 1 in the run, 0 in the task's tests.
+archcheck clean (290 files, 0 violations), smoke-check OK, memgate PASS (b2_json_fmt_O1: arenas 13.23 MiB -0.7 %,
+heap_peak 24.69 MiB +0.5 %, rss 39.0 MB; nothing raised).
+
+The one failure is `std/fs_links/qa_paths_linux.test` (4.5 s; not mine, links `std/sys/linux` only):
+`FileNotFoundError: ''` in its Linux half, meaning `wsl.exe --exec wslpath -a` returned an empty string with exit code 0
+(`fs_links.py:wsl_path`). Run alone on the same snapshot and compiler it passes
+(`python tools/axtest.py tests/std/fs_links/qa_paths_linux.test --compiler build/axiomc2.exe --no-cache`:
+`TOTAL 1 PASS 1`, 7m47s). I read it as a WSL flake; `wsl_path` could refuse an empty answer and retry.
+
+**Rest of tests/std** (206 ids the gate did not select, `--id-file`): result below.
 
 ## Follow-ups
 
@@ -229,4 +239,4 @@ result below.
 - tests/selfhost/bundle_common.py
 - _workspaces/reports/T651m-report.md
 
-STATUS: BLOCKED task gate running
+STATUS: BLOCKED running the rest of tests/std

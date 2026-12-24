@@ -262,6 +262,10 @@ fn main() -> i32 {
     if changed_rounds == 0 || changed_rounds == round || empty_rounds == 0 {
         return 8;
     }
+    let pushed = push_rounds();
+    if pushed != 0 {
+        return pushed;
+    }
     print("rows ok\\n");
     42
 }
@@ -272,12 +276,97 @@ def row_functions():
     with open(os.path.join(ROOT, "compiler", "verify", "verifier.ax"), encoding="utf-8") as fh:
         src = fh.read()
     found = []
-    for name in ("verify_row_stride", "verify_row_zero", "verify_row_load", "verify_row_or"):
+    for name in ("verify_row_stride", "verify_row_zero", "verify_row_load", "verify_row_or",
+                 "verify_own_push_target", "verify_own_push_target_masked"):
         m = re.search(r"^fn %s\(.*?^\}\n" % name, src, re.M | re.S)
         if m is None:
             raise SystemExit("verify_rows: %s is missing in compiler/verify/verifier.ax" % name)
         found.append(m.group(0))
     return "\n".join(found)
+
+
+PUSH_MAIN = """
+fn mir_mul_usize(a: usize, b: usize) -> usize {
+    a * b
+}
+
+// the edge push as it was: byte by byte, the state of local `v` replaced by `v_masked`
+fn old_push(dst: *mut u8, cur: *const u8, lc: usize, v: usize, v_masked: u8) -> bool {
+    let mut any_changed = false;
+    let mut l: usize = 0;
+    while l < lc {
+        let p_st: u8 = if l == v { v_masked } else { unsafe { *(cur + l) } };
+        let old_v = unsafe { *(dst + l) };
+        let new_v = old_v | p_st;
+        if new_v != old_v {
+            unsafe { *(dst + l) = new_v; }
+            any_changed = true;
+        }
+        l = l + 1;
+    }
+    any_changed
+}
+
+fn push_rounds() -> i32 {
+    let mut heap: [64]u64 = [0u64; 64];
+    let base = unsafe { (address_of(heap) as usize) as *mut u8 };
+    let cur = base;
+    let ref_row = unsafe { base + 80 };
+    let bb_in = unsafe { base + 160 };
+    let mut dirty: [3]u8 = [0u8; 3];
+    let dirty_p = unsafe { (address_of(dirty) as usize) as *mut u8 };
+    let mut seed: u64 = 2463534242u64;
+    let mut round: usize = 0;
+    while round < @ROUNDS@ {
+        let lc: usize = 1 + (round % 80);
+        let stride = verify_row_stride(lc);
+        verify_row_zero(cur, stride);
+        verify_row_zero(ref_row, stride);
+        verify_row_zero(bb_in, stride * 3);
+        let tgt = unsafe { bb_in + stride };
+        let mut i: usize = 0;
+        while i < lc {
+            seed = next(seed);
+            unsafe {
+                *(cur + i) = (seed % 128u64) as u8;
+                *(tgt + i) = ((seed >> 16u64) % 128u64) as u8;
+                *(ref_row + i) = ((seed >> 16u64) % 128u64) as u8;
+            }
+            i = i + 1;
+        }
+        seed = next(seed);
+        let v = (seed % (lc as u64)) as usize;
+        let v_masked = ((seed >> 32u64) % 128u64) as u8;
+        let before = unsafe { *(cur + v) };
+        unsafe { *(dirty_p + 1) = 0u8; }
+        let got = verify_own_push_target_masked(bb_in, dirty_p, cur, 3, stride, 1, v, v_masked);
+        if got != old_push(ref_row, cur as *const u8, lc, v, v_masked) {
+            return 9;
+        }
+        if unsafe { *(cur + v) } != before {
+            return 10;
+        }
+        if (unsafe { *(dirty_p + 1) } != 0u8) != got {
+            return 11;
+        }
+        let mut t: usize = 0;
+        while t < stride * 3 {
+            let want: u8 = if t >= stride && t < stride * 2 { unsafe { *(ref_row + (t - stride)) } } else { 0u8 };
+            if unsafe { *(bb_in + t) } != want {
+                return 12;
+            }
+            t = t + 1;
+        }
+        // block 0 is the entry and block 3 does not exist: nothing is written
+        if verify_own_push_target(bb_in, dirty_p, cur as *const u8, 3, stride, 0) ||
+           verify_own_push_target(bb_in, dirty_p, cur as *const u8, 3, stride, 3) {
+            return 13;
+        }
+        round = round + 1;
+    }
+    0
+}
+"""
 
 
 def check_program(compiler, std_root, tmp, name, source, interp_flags, expected, native):
@@ -400,7 +489,7 @@ def main():
         failures += failed
         done.append("%d mir bodies" % count)
     if args.only in (None, "rows"):
-        source = row_functions() + ROWS_MAIN.replace("@ROUNDS@", "1600")
+        source = row_functions() + (ROWS_MAIN + PUSH_MAIN).replace("@ROUNDS@", "1600")
         failures += check_program(compiler, std_root, tmp, "rows", source, [], "rows ok\n", True)
         done.append("random rows")
     if args.only in (None, "interp"):

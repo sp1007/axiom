@@ -421,5 +421,21 @@ Single-pass `-O0` compilers on base `b95565ff`; `tests/{run,ui}/copy_generic`, `
 | c: no check at the use | 15 | `need_param_err`, `impl_bound_err`, `bounds_routes_err`, `qa_need_trait_args_err` |
 | d: no rule for bare parameters | 17, and 3 XPASS | `item_first_param_double_drop`, `item_second_param_double_drop`, `bare_union_twice_err`, `item_leak_first_param` |
 
-@@CPU@@
+### Speed of the compiler: requirement (at most 5 % worse) not shown
+Self-build at `-O1` with `--time-passes`, wall time in seconds, base `b95565ff` plus T799e. HEAD's compiler ran twice, the new one once. Other agents were using the machine; CPU time was not measured.
+
+| Stage | HEAD, 18:15 | HEAD, 19:09 | New, 19:06 | New against HEAD 19:09 |
+|---|---|---|---|---|
+| source, lex, parse, resolve, hir (not changed by this task) | 12.3 | 14.5 | 18.1 | +25 % |
+| typeck | 24.4 | 28.8 | 32.1 | +12 % |
+| own | 40.3 | 43.2 | 50.5 | +17 % |
+| build | 73.6 | 66.7 | 88.0 | +32 % |
+| Sum | 150.6 | 153.2 | 188.7 | +23 % |
+
+- The run of the new compiler was slower by 23 %. The stages this task does not change were slower by as much, which points to the load of the machine. One run cannot separate the two,
+  so this proves neither that the limit is kept nor that it is broken. The measurement was stopped on the coordinator's instruction. Repeat it on a quiet machine, alternating the two compilers.
+- A compiler with counters around the functions of this task gave no numbers. Built at `-O1` it crashes on every program, inside the run-time heap code. The cause is not known: the added code, or a fault of `-O1`
+  such as T799k. The compilers without counters do not show this. Source: `scratchpad/T558a/out/prof.ax`.
+- That compiler was also to compare every answer of `type_is_copy` with HEAD's version. This was not done, so the argument above rests on reading the code and on the tests.
+
 STATUS: COMPLETE round=3
