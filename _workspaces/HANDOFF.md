@@ -28,7 +28,7 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - bootstrap/axiom0 (C) is frozen; the sources of axiomc must still compile with it. `docs/` belongs to the owner and is never edited. No force-push.
 - Language design: simple for people and AI (REQ-OWNER-013, REQ-OWNER-014). No new rule or annotation where the compiler can find it out itself.
 - LLVM: not wanted now. Speed of the compiler and of the generated code is wanted, behind Linux and safety. Measured drafts: `T799-profile.md` section 10, `T799j-codegen.md` section 8 (in reports).
-- Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l), `_workspaces/parked/T651m/` (T651m).
+- Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
 State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
@@ -36,7 +36,6 @@ State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-re
 | Task | What | State | Next step |
 |---|---|---|---|
 | T651b | `axiomc build --target x86_64-linux` | works for all programs tried in WSL; official build on bfabde0b and final gates running | report COMPLETE -> QA -> accept -> T651f (axiomc without direct kernel32 calls) -> T651g (axiomc builds itself on Ubuntu) |
-| T651m | Windows: too long or invalid paths must be refused, not cut | console write fixed; G1 (strict UTF-8 path conversion) and G2 (long names) being applied | gates, QA |
 | T559a | Default/PartialOrd/Hash for std core types | in `todo`; first files exist, T558a is accepted: ready | read its report, continue |
 
 Then: tier-1 sweep (`fullrun.py due`), T799h, T799f, T799g, T799i (compile speed), T799l (locals in registers).
@@ -120,3 +119,4 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - (T558a, 2026-12-24) an instrumented compiler built at -O1 crashes inside the run-time heap code (scratchpad T558a/out/prof.ax); cause unknown, perhaps the thread-local fault that T799k fixes: check with a compiler that has T799k.
 - (T651m) Windows executables have no .pdata/.xdata, so the exit code of a crash depends on stack residue; async `open_rw`/`open_append` differ between interpreter and native; tests/std/fs_links/fs_links.py `wsl_path` should retry when wslpath answers empty (one flake in a gate).
 - T558a check, round 3: ADR-0067 D6 lacks one refused case (`let k = W { v: || eat(x) }` with a bare `x: T` in a body with `T: Copy` cannot be copied); the messages for refused copies do not say what to write instead (REQ-OWNER-014); two generic types that contain each other with growing arguments make the compiler run without end (as before). T558i is urgent (double drop through a closure).
+- T651m check (all older): Windows `env_get` replaces or cuts at NUL and misses names with 4-byte characters; U+FFFD replaces bad text in process arguments and listings; without `\\?\`, writing or removing `n.` acts on `n`.
