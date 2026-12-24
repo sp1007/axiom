@@ -2219,6 +2219,29 @@ pub struct X64RegAllocResult {
     pub pad: u32,
 }
 
+// --- What every machine-IR opcode does to registers, flags and memory (T799k) -------------------------------------
+// The register allocator and the peephole passes know an instruction only through the functions below, so they must
+// list everything its expansion in the encoder writes. Every opcode is named there: an opcode that they do not know
+// reads and writes every register, reads and writes EFLAGS and ends every scan, so a new one cannot silently keep a
+// value in a register that it destroys. `tests/run/tls_clobber/opcode_table.py` fails when an opcode is missing.
+pub const X64_ALL_REGS_MASK: u32 = 0xFFFFFFFFu32;
+
+// Opcodes that write no allocatable register (RSP of PUSH is not tracked).
+fn mi_opcode_has_no_reg_def(opc: u32) -> bool {
+    opc == X64_MI_CMP || opc == X64_MI_TEST || opc == X64_MI_JMP || opc == X64_MI_JCC || opc == X64_MI_ASSERT ||
+    opc == X64_MI_PUSH || opc == X64_MI_RET || opc == X64_MI_LOCK_ADD || opc == X64_MI_LOCK_SUB ||
+    opc == X64_MI_LOCK_AND || opc == X64_MI_LOCK_OR || opc == X64_MI_LOCK_XOR || opc == X64_MI_MFENCE ||
+    opc == X64_MI_SFENCE || opc == X64_MI_LFENCE || opc == X64_MI_PAUSE || opc == X64_MI_COMPILER_BARRIER ||
+    opc == X64_MI_ENDBR64
+}
+
+// Opcodes that read no register through their operands.
+fn mi_opcode_has_no_reg_use(opc: u32) -> bool {
+    opc == X64_MI_JMP || opc == X64_MI_JCC || opc == X64_MI_SETCC || opc == X64_MI_ASSERT || opc == X64_MI_POP ||
+    opc == X64_MI_MFENCE || opc == X64_MI_SFENCE || opc == X64_MI_LFENCE || opc == X64_MI_PAUSE ||
+    opc == X64_MI_COMPILER_BARRIER || opc == X64_MI_ENDBR64 || opc == X64_MI_TLS_ADDR
+}
+
 // SSE2 scalar float opcodes (`X64_MI_FADD`..`X64_MI_FPREM`, T459): physical def/use masks shared by
 // the register allocator and the peephole optimizer. Operands are always registers (bits 16..31 = XMM).
 fn mi_is_float_opcode(opc: u32) -> bool {
@@ -2323,6 +2346,15 @@ fn mi_vec_use_mask(inst: view<X64MI>) -> u32 {
 
 fn mi_inst_phys_def_mask(inst: view<X64MI>) -> u32 {
     let opc = inst.opcode;
+    if opc == X64_MI_TLS_ADDR {
+        // The expansion computes the address through RAX and RCX (`x64_emit_tls_addr_obj`; same bytes for PE and ELF).
+        let mut tm: u32 = 0x00000003u32; // RAX | RCX
+        if inst.op_count >= 1u8 && inst.ops[0usize].kind == X64_OP_REG {
+            let r = inst.ops[0usize].reg;
+            if r >= 0 && r < 32 { tm = tm | (1u32 << (r as u32)); }
+        }
+        return tm;
+    }
     if opc == X64_MI_MOV || opc == X64_MI_ADD || opc == X64_MI_SUB ||
        opc == X64_MI_IMUL || opc == X64_MI_AND || opc == X64_MI_OR ||
        opc == X64_MI_XOR || opc == X64_MI_SHL || opc == X64_MI_SAR ||
@@ -2382,7 +2414,10 @@ fn mi_inst_phys_def_mask(inst: view<X64MI>) -> u32 {
     if mi_is_vec_opcode(opc) {
         return mi_vec_def_mask(inst);
     }
-    0u32
+    if mi_opcode_has_no_reg_def(opc) {
+        return 0u32;
+    }
+    X64_ALL_REGS_MASK
 }
 
 fn mi_op_phys_read_mask_v(op: view<X64Op>) -> u32 {
@@ -2488,16 +2523,13 @@ fn mi_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
         }
         return mask;
     }
-    if opc == X64_MI_JMP || opc == X64_MI_JCC || opc == X64_MI_SETCC || opc == X64_MI_ASSERT || opc == X64_MI_POP {
+    if mi_opcode_has_no_reg_use(opc) {
         return 0u32;
     }
     if opc == X64_MI_CALL || opc == X64_MI_PUSH || opc == X64_MI_KCFI_CHECK {
         if oc >= 1u8 {
             return mi_op_phys_read_mask_v(view(inst.ops[0usize]));
         }
-        return 0u32;
-    }
-    if opc == X64_MI_ENDBR64 {
         return 0u32;
     }
     if opc == X64_MI_INLINE_ASM {
@@ -2542,11 +2574,19 @@ fn mi_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
     if mi_is_vec_opcode(opc) {
         return mi_vec_use_mask(inst);
     }
-    0u32
+    X64_ALL_REGS_MASK
 }
 
-// Check if `REG_RAX` is dead immediately after `inst` within the same basic block.
-fn mi_rax_dead_after(inst: *mut X64MI) -> bool {
+// A 1- or 2-byte `MOV` into a register leaves the rest of the register unchanged.
+fn mi_is_partial_reg_write(inst: *mut X64MI) -> bool {
+    let sz: u8 = unsafe { (*inst).size };
+    (unsafe { (*inst).opcode }) == X64_MI_MOV && (sz == 1u8 || sz == 2u8) &&
+        (unsafe { (*inst).ops[0usize].kind }) == X64_OP_REG
+}
+
+// Check if `REG_RAX` is dead immediately after `inst`. The instruction selector keeps nothing in RAX from one block to
+// the next, but the allocator may give RAX to a virtual register that is live out of the block (`rax_live_out`).
+fn mi_rax_dead_after(inst: *mut X64MI, rax_live_out: bool) -> bool {
     let mut curr: *mut X64MI = unsafe { (*inst).next };
     while (curr as usize) != 0 {
         let u_mask: u32 = unsafe { mi_inst_phys_use_mask(view(*curr)) };
@@ -2555,15 +2595,18 @@ fn mi_rax_dead_after(inst: *mut X64MI) -> bool {
         }
         let d_mask: u32 = unsafe { mi_inst_phys_def_mask(view(*curr)) };
         let opc: u32 = unsafe { (*curr).opcode };
-        if (d_mask & 1u32) != 0u32 && opc != X64_MI_SETCC {
+        if (d_mask & 1u32) != 0u32 && opc != X64_MI_SETCC && !mi_is_partial_reg_write(curr) {
             return true;
         }
+        if opc == X64_MI_JCC && rax_live_out {
+            return false;
+        }
         if opc == X64_MI_JMP {
-            return true;
+            return !rax_live_out;
         }
         curr = unsafe { (*curr).next };
     }
-    true
+    !rax_live_out
 }
 
 // Preferred allocation order:
@@ -2748,10 +2791,12 @@ fn rewrite_allocated_and_remat_ops(
 }
 
 // Local peephole pass after register allocation to fold redundant scratch `RAX` moves (`SPEC-77 §3.3`).
-fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>) {
+// `rax_live_out` is null when no virtual register that is live out of a block was given RAX.
+fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>, rax_live_out: *mut u8) {
     let mut b: usize = 0;
     while b < body.bb_count {
         let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
+        let rax_out: bool = (rax_live_out as usize) != 0 && (unsafe { *(((rax_live_out as usize) + b) as *mut u8) }) != 0u8;
         let mut m0: *mut X64MI = unsafe { (*mbb).first_inst };
         while (m0 as usize) != 0 {
             let m1: *mut X64MI = unsafe { (*m0).next };
@@ -2773,7 +2818,7 @@ fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>) {
                                x64_reg_is_gpr(unsafe { (*m1).ops[0usize].reg }) &&
                                (unsafe { (*m1).ops[1usize].kind }) == X64_OP_REG &&
                                (unsafe { (*m1).ops[1usize].reg }) == REG_RAX &&
-                               mi_rax_dead_after(m1) {
+                               mi_rax_dead_after(m1, rax_out) {
                                 let dst_r = unsafe { (*m1).ops[0usize].reg };
                                 let next_after_m1 = unsafe { (*m1).next };
                                 unsafe {
@@ -2795,7 +2840,7 @@ fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>) {
                                x64_reg_is_gpr(unsafe { (*m1).ops[0usize].reg }) &&
                                (unsafe { (*m1).ops[1usize].kind }) == X64_OP_REG &&
                                (unsafe { (*m1).ops[1usize].reg }) == REG_RAX &&
-                               mi_rax_dead_after(m1) {
+                               mi_rax_dead_after(m1, rax_out) {
                                 let dst_r = unsafe { (*m1).ops[0usize].reg };
                                 let next_after_m1 = unsafe { (*m1).next };
                                 unsafe {
@@ -2818,7 +2863,7 @@ fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>) {
                                (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
                                (unsafe { (*m1).ops[0usize].reg }) == REG_RAX &&
                                (mi_op_phys_read_mask_v(unsafe { view((*m1).ops[1usize]) }) & 1u32) == 0u32 &&
-                               mi_rax_dead_after(m1) {
+                               mi_rax_dead_after(m1, rax_out) {
                                 let lhs_r = unsafe { (*m0).ops[1usize].reg };
                                 let next_after_m1 = unsafe { (*m1).next };
                                 unsafe {
@@ -2852,7 +2897,7 @@ fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>) {
                                        (unsafe { (*m2).ops[0usize].reg }) == (unsafe { (*m0).ops[1usize].reg }) &&
                                        (unsafe { (*m2).ops[1usize].kind }) == X64_OP_REG &&
                                        (unsafe { (*m2).ops[1usize].reg }) == REG_RAX &&
-                                       mi_rax_dead_after(m2) {
+                                       mi_rax_dead_after(m2, rax_out) {
                                         let r_dst = unsafe { (*m2).ops[0usize].reg };
                                         let next_after_m2 = unsafe { (*m2).next };
                                         unsafe {
@@ -2876,6 +2921,40 @@ fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>) {
         }
         b = b + 1;
     }
+}
+
+// One byte per block, set when a virtual register allocated to RAX is live out of it; null when there is none.
+fn frame_rax_live_out(
+    arena: mut_view<Arena>,
+    liveness: view<X64LivenessInfo>,
+    intervals: *mut X64LiveInterval,
+    vreg_count: usize,
+    bb_count: usize
+) -> *mut u8 {
+    let mut out: *mut u8 = 0 as *mut u8;
+    let mut v: usize = 0;
+    while v < vreg_count {
+        let iv = ((intervals as usize) + (v * size_of<X64LiveInterval>())) as *mut X64LiveInterval;
+        if (unsafe { (*iv).use_count }) > 0u32 && (unsafe { (*iv).assigned_reg }) == REG_RAX {
+            let mut b: usize = 0;
+            while b < bb_count {
+                if x64_liveness_is_live_out(liveness, b, v as u32) {
+                    if (out as usize) == 0 {
+                        out = arena_alloc_raw(mut_view(*arena), bb_count, 1) as *mut u8;
+                        let mut z: usize = 0;
+                        while z < bb_count {
+                            unsafe { *(((out as usize) + z) as *mut u8) = 0u8; }
+                            z = z + 1;
+                        }
+                    }
+                    unsafe { *(((out as usize) + b) as *mut u8) = 1u8; }
+                }
+                b = b + 1;
+            }
+        }
+        v = v + 1;
+    }
+    out
 }
 
 pub fn x64_regalloc_with_pgo_in_arena(
@@ -3270,7 +3349,8 @@ pub fn x64_regalloc_with_pgo_in_arena(
                         pending_call_args = pending_call_args & (0xFFFFFFFFu32 ^ (um & abi_arg_reg_mask));
                     }
                     if (dm & abi_arg_reg_mask) != 0u32 && opc != X64_MI_ATOMIC_RMW_LOOP &&
-                       opc != X64_MI_XCHG && opc != X64_MI_LOCK_XADD && opc != X64_MI_INLINE_ASM {
+                       opc != X64_MI_XCHG && opc != X64_MI_LOCK_XADD && opc != X64_MI_INLINE_ASM &&
+                       opc != X64_MI_TLS_ADDR {
                         pending_call_args = pending_call_args | (dm & abi_arg_reg_mask);
                     }
                 }
@@ -3971,7 +4051,8 @@ pub fn x64_regalloc_with_pgo_in_arena(
     }
 
     rewrite_allocated_and_remat_ops(mut_view(*body), intervals, vreg_count, slot_offset, remat_in_place);
-    peephole_fold_allocated_moves(mut_view(*body));
+    let rax_live_out = frame_rax_live_out(mut_view(*arena), view(liveness_val), intervals, vreg_count, body.bb_count);
+    peephole_fold_allocated_moves(mut_view(*body), rax_live_out);
 
     X64RegAllocResult {
         intervals: intervals,
@@ -4467,10 +4548,13 @@ pub fn x64_mi_flags_effect(inst: view<X64MI>) -> u8 {
     if opc == X64_MI_INLINE_ASM {
         return FLAGS_DEF_USE;
     }
+    if opc == X64_MI_KCFI_CHECK {
+        return FLAGS_KILL; // the expansion compares the hash
+    }
     if opc == X64_MI_MOV || opc == X64_MI_LEA || opc == X64_MI_PUSH ||
        opc == X64_MI_POP || opc == X64_MI_JMP || opc == X64_MI_XCHG ||
        opc == X64_MI_MFENCE || opc == X64_MI_SFENCE || opc == X64_MI_LFENCE || opc == X64_MI_PAUSE ||
-       opc == X64_MI_ENDBR64 || opc == X64_MI_KCFI_CHECK {
+       opc == X64_MI_COMPILER_BARRIER || opc == X64_MI_TLS_ADDR || opc == X64_MI_ENDBR64 {
         FLAGS_PRESERVE
     } else if opc == X64_MI_ADD || opc == X64_MI_SUB || opc == X64_MI_IMUL ||
               opc == X64_MI_MUL || opc == X64_MI_AND || opc == X64_MI_OR ||
@@ -4503,7 +4587,7 @@ pub fn x64_mi_flags_effect(inst: view<X64MI>) -> u8 {
     } else if mi_is_vec_opcode(opc) {
         FLAGS_KILL
     } else {
-        FLAGS_NONE
+        FLAGS_DEF_USE // unknown opcode
     }
 }
 
@@ -4544,8 +4628,7 @@ pub fn x64_flags_are_dead_after(inst: *mut X64MI) -> bool {
             return true;
         }
         if opc == X64_MI_UCOMIS || opc == X64_MI_FPREM || opc == X64_MI_U128TOF || opc == X64_MI_F2I128 ||
-           opc == X64_MI_CVTF16_TO_F32 || opc == X64_MI_CVTF32_TO_F16 || opc == X64_MI_CVTF64_TO_F16 ||
-           mi_is_vec_opcode(opc) {
+           opc == X64_MI_CVTF16_TO_F32 || opc == X64_MI_CVTF32_TO_F16 || opc == X64_MI_CVTF64_TO_F16 {
             return true;
         }
         if opc == X64_MI_SHL || opc == X64_MI_SHR || opc == X64_MI_SAR {
@@ -4566,7 +4649,12 @@ pub fn x64_flags_are_dead_after(inst: *mut X64MI) -> bool {
            opc == X64_MI_LOCK_XOR || opc == X64_MI_ATOMIC_RMW_LOOP {
             return true;
         }
-        curr = unsafe { (*curr).next };
+        // Float arithmetic leaves EFLAGS alone; vector expansions may write them, but not in every form.
+        if mi_is_float_opcode(opc) || mi_is_vec_opcode(opc) {
+            curr = unsafe { (*curr).next };
+            continue;
+        }
+        return false; // unknown opcode
     }
     false
 }
@@ -4591,62 +4679,9 @@ fn peep_op_phys_read_mask_v(op: view<X64Op>) -> u32 {
     }
 }
 
+// The registers written do not depend on the pass; the peephole passes differ only in the registers read.
 fn peep_inst_phys_def_mask(inst: view<X64MI>) -> u32 {
-    let opc = inst.opcode;
-    if opc == X64_MI_MOV || opc == X64_MI_ADD || opc == X64_MI_SUB ||
-       opc == X64_MI_IMUL || opc == X64_MI_AND || opc == X64_MI_OR ||
-       opc == X64_MI_XOR || opc == X64_MI_SHL || opc == X64_MI_SAR ||
-       opc == X64_MI_SHR || opc == X64_MI_LEA || opc == X64_MI_POP {
-        if inst.op_count >= 1u8 && inst.ops[0usize].kind == X64_OP_REG {
-            let r = inst.ops[0usize].reg;
-            if r >= 0 && r < 32 { return 1u32 << (r as u32); }
-        }
-        return 0u32;
-    }
-    if opc == X64_MI_CALL {
-        return 0x003F0F07u32;
-    }
-    if opc == X64_MI_INLINE_ASM {
-        return 0xFFFFFFFFu32;
-    }
-    if opc == X64_MI_SETCC || opc == X64_MI_CMOVCC {
-        if inst.op_count >= 2u8 && inst.ops[1usize].kind == X64_OP_REG {
-            let r = inst.ops[1usize].reg;
-            if r >= 0 && r < 32 { return 1u32 << (r as u32); }
-        }
-        return 0u32;
-    }
-    if opc == X64_MI_IDIV || opc == X64_MI_MUL {
-        return 0x00000005u32; // RAX | RDX
-    }
-    if opc == X64_MI_XCHG || opc == X64_MI_LOCK_XADD {
-        let mut mask: u32 = 0u32;
-        if inst.op_count >= 1u8 && inst.ops[0usize].kind == X64_OP_REG {
-            let r0 = inst.ops[0usize].reg;
-            if r0 >= 0 && r0 < 32 { mask = mask | (1u32 << (r0 as u32)); }
-        }
-        if inst.op_count >= 2u8 && inst.ops[1usize].kind == X64_OP_REG {
-            let r1 = inst.ops[1usize].reg;
-            if r1 >= 0 && r1 < 32 { mask = mask | (1u32 << (r1 as u32)); }
-        }
-        return mask;
-    }
-    if opc == X64_MI_LOCK_CMPXCHG {
-        return 1u32;
-    }
-    if opc == X64_MI_ATOMIC_RMW_LOOP {
-        return 0x00000101u32;
-    }
-    if mi_is_i128_opcode(opc) {
-        return mi_i128_def_mask(inst);
-    }
-    if mi_is_float_opcode(opc) {
-        return mi_float_def_mask(inst);
-    }
-    if mi_is_vec_opcode(opc) {
-        return mi_vec_def_mask(inst);
-    }
-    0u32
+    mi_inst_phys_def_mask(inst)
 }
 
 fn peep_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
@@ -4688,7 +4723,7 @@ fn peep_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
         }
         return mask;
     }
-    if opc == X64_MI_JMP || opc == X64_MI_JCC || opc == X64_MI_SETCC || opc == X64_MI_ASSERT || opc == X64_MI_POP {
+    if mi_opcode_has_no_reg_use(opc) {
         return 0u32;
     }
     if opc == X64_MI_CALL {
@@ -4701,7 +4736,7 @@ fn peep_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
     if opc == X64_MI_INLINE_ASM {
         return 0xFFFFFFFFu32;
     }
-    if opc == X64_MI_PUSH {
+    if opc == X64_MI_PUSH || opc == X64_MI_KCFI_CHECK {
         if oc >= 1u8 {
             return peep_op_phys_read_mask_v(view(inst.ops[0usize]));
         }
@@ -4746,7 +4781,7 @@ fn peep_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
     if mi_is_vec_opcode(opc) {
         return mi_vec_use_mask(inst);
     }
-    0u32
+    X64_ALL_REGS_MASK
 }
 
 fn peep_reg_dead_after(inst: *mut X64MI, reg: i32) -> bool {
@@ -4779,7 +4814,7 @@ fn peep_reg_dead_after(inst: *mut X64MI, reg: i32) -> bool {
             if (u_mask & rbit) != 0u32 {
                 return false;
             }
-            if k0 == X64_OP_REG {
+            if k0 == X64_OP_REG && !mi_is_partial_reg_write(curr) {
                 let r0 = unsafe { (*curr).ops[0usize].reg };
                 if r0 >= 0 && r0 < 32 && ((1u32 << (r0 as u32)) & rbit) != 0u32 {
                     return true;
@@ -4912,8 +4947,7 @@ fn peep_cmp_zero_can_use_test(inst: *mut X64MI) -> bool {
             return true;
         }
         if opc == X64_MI_UCOMIS || opc == X64_MI_FPREM || opc == X64_MI_U128TOF || opc == X64_MI_F2I128 ||
-           opc == X64_MI_CVTF16_TO_F32 || opc == X64_MI_CVTF32_TO_F16 || opc == X64_MI_CVTF64_TO_F16 ||
-           mi_is_vec_opcode(opc) {
+           opc == X64_MI_CVTF16_TO_F32 || opc == X64_MI_CVTF32_TO_F16 || opc == X64_MI_CVTF64_TO_F16 {
             return true;
         }
         if opc == X64_MI_SHL || opc == X64_MI_SHR || opc == X64_MI_SAR {
@@ -4934,7 +4968,36 @@ fn peep_cmp_zero_can_use_test(inst: *mut X64MI) -> bool {
            opc == X64_MI_LOCK_XOR || opc == X64_MI_ATOMIC_RMW_LOOP {
             return true;
         }
-        curr = unsafe { (*curr).next };
+        // Float arithmetic leaves EFLAGS alone; vector expansions may write them, but not in every form.
+        if mi_is_float_opcode(opc) || mi_is_vec_opcode(opc) {
+            curr = unsafe { (*curr).next };
+            continue;
+        }
+        return false; // unknown opcode
+    }
+    false
+}
+
+// May the store-to-load forwarding of `peep_opt_bb_stack` look past this instruction? It must write no memory except
+// through its first operand (which the scan checks) and transfer no control; its registers come from
+// `mi_inst_phys_def_mask`. Everything else ends the scan: CALL, branches, PUSH/POP, MUL/IDIV/DIV/IMUL1/UDIV128, the
+// atomics and fences, ENDBR64, KCFI_CHECK, inline asm, FPREM (scratch at [RSP]), the vector stores (through a
+// pointer operand) and any unknown opcode.
+fn peep_stack_scan_passes(opc: u32) -> bool {
+    if opc == X64_MI_MOV || opc == X64_MI_ADD || opc == X64_MI_SUB || opc == X64_MI_IMUL || opc == X64_MI_AND ||
+       opc == X64_MI_OR || opc == X64_MI_XOR || opc == X64_MI_SHL || opc == X64_MI_SAR || opc == X64_MI_SHR ||
+       opc == X64_MI_LEA || opc == X64_MI_CMP || opc == X64_MI_TEST || opc == X64_MI_SETCC ||
+       opc == X64_MI_CMOVCC || opc == X64_MI_TLS_ADDR {
+        return true;
+    }
+    if mi_is_i128_opcode(opc) {
+        return opc != X64_MI_DIV && opc != X64_MI_IMUL1 && opc != X64_MI_UDIV128;
+    }
+    if mi_is_float_opcode(opc) {
+        return opc != X64_MI_FPREM;
+    }
+    if mi_is_vec_opcode(opc) {
+        return opc != X64_MI_VEC_STORE && opc != X64_MI_VEC_MEM_MASKED;
     }
     false
 }
@@ -5038,40 +5101,13 @@ fn peep_opt_bb_stack(mbb: mut_view<X64MIBb>) -> u32 {
                             }
                         }
 
-                        if sc_opc == X64_MI_CALL || sc_opc == X64_MI_JMP || sc_opc == X64_MI_JCC ||
-                           sc_opc == X64_MI_RET || sc_opc == X64_MI_ASSERT || sc_opc == X64_MI_PUSH ||
-                           sc_opc == X64_MI_POP || sc_opc == X64_MI_IDIV || sc_opc == X64_MI_MUL ||
-                           (sc_opc >= X64_MI_XCHG && sc_opc <= X64_MI_ATOMIC_RMW_LOOP) ||
-                           sc_opc == X64_MI_SFENCE || sc_opc == X64_MI_LFENCE ||
-                           sc_opc == X64_MI_ENDBR64 || sc_opc == X64_MI_KCFI_CHECK ||
-                           sc_opc == X64_MI_DIV || sc_opc == X64_MI_IMUL1 || sc_opc == X64_MI_UDIV128 ||
-                           sc_opc == X64_MI_INLINE_ASM {
+                        if !peep_stack_scan_passes(sc_opc) {
                             break;
                         }
 
                         let sc_oc: u8 = unsafe { (*scan).op_count };
                         let sc_k0: u32 = if sc_oc >= 1u8 { unsafe { (*scan).ops[0usize].kind } } else { X64_OP_NONE };
-                        let mut d_mask: u32 = 0u32;
-                        if sc_opc == X64_MI_MOV || sc_opc == X64_MI_ADD || sc_opc == X64_MI_SUB ||
-                           sc_opc == X64_MI_IMUL || sc_opc == X64_MI_AND || sc_opc == X64_MI_OR ||
-                           sc_opc == X64_MI_XOR || sc_opc == X64_MI_SHL || sc_opc == X64_MI_SAR ||
-                           sc_opc == X64_MI_SHR || sc_opc == X64_MI_LEA {
-                            if sc_k0 == X64_OP_REG {
-                                let dr = unsafe { (*scan).ops[0usize].reg };
-                                if dr >= 0 && dr < 32 { d_mask = 1u32 << (dr as u32); }
-                            }
-                        } else if sc_opc == X64_MI_SETCC || sc_opc == X64_MI_CMOVCC {
-                            if sc_oc >= 2u8 && (unsafe { (*scan).ops[1usize].kind }) == X64_OP_REG {
-                                let dr = unsafe { (*scan).ops[1usize].reg };
-                                if dr >= 0 && dr < 32 { d_mask = 1u32 << (dr as u32); }
-                            }
-                        } else if mi_is_i128_opcode(sc_opc) {
-                            d_mask = unsafe { mi_i128_def_mask(view(*scan)) };
-                        } else if mi_is_float_opcode(sc_opc) {
-                            d_mask = unsafe { mi_float_def_mask(view(*scan)) };
-                        } else if mi_is_vec_opcode(sc_opc) {
-                            d_mask = unsafe { mi_vec_def_mask(view(*scan)) };
-                        }
+                        let d_mask: u32 = unsafe { peep_inst_phys_def_mask(view(*scan)) };
                         if (d_mask & stop_def_mask) != 0u32 {
                             break;
                         }
@@ -5572,24 +5608,8 @@ pub fn x64_frame_lower_opt_in_arena(
         let mut inst = unsafe { (*mbb).first_inst };
         while (inst as usize) != 0 {
             let opc = unsafe { (*inst).opcode };
-            if opc == X64_MI_MOV || opc == X64_MI_ADD || opc == X64_MI_SUB ||
-               opc == X64_MI_IMUL || opc == X64_MI_AND || opc == X64_MI_OR ||
-               opc == X64_MI_XOR || opc == X64_MI_SHL || opc == X64_MI_SAR ||
-               opc == X64_MI_SHR || opc == X64_MI_LEA || opc == X64_MI_POP {
-                if (unsafe { (*inst).op_count }) >= 1u8 && (unsafe { (*inst).ops[0usize].kind }) == X64_OP_REG {
-                    let r = unsafe { (*inst).ops[0usize].reg };
-                    if r >= 0 && r < 32 {
-                        extra_callee_mask = extra_callee_mask | ((1u32 << (r as u32)) & X64_ALL_CALLEE_SAVED_MASK);
-                    }
-                }
-            } else if opc == X64_MI_SETCC || opc == X64_MI_CMOVCC {
-                if (unsafe { (*inst).op_count }) >= 2u8 && (unsafe { (*inst).ops[1usize].kind }) == X64_OP_REG {
-                    let r = unsafe { (*inst).ops[1usize].reg };
-                    if r >= 0 && r < 32 {
-                        extra_callee_mask = extra_callee_mask | ((1u32 << (r as u32)) & X64_ALL_CALLEE_SAVED_MASK);
-                    }
-                }
-            } else if opc == X64_MI_XCHG || opc == X64_MI_LOCK_XADD || mi_is_i128_opcode(opc) {
+            // A CALL preserves them. Inline asm is opaque and an unknown opcode writes everything: both save all.
+            if opc != X64_MI_CALL {
                 let dm = unsafe { mi_inst_phys_def_mask(view(*inst)) };
                 extra_callee_mask = extra_callee_mask | (dm & X64_ALL_CALLEE_SAVED_MASK);
             }
@@ -5778,13 +5798,30 @@ pub fn x64_frame_lower_opt_in_arena(
     layout
 }
 
+fn frame_has_inline_asm(body: view<X64MIBody>) -> bool {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
+        let mut inst = unsafe { (*mbb).first_inst };
+        while (inst as usize) != 0 {
+            if (unsafe { (*inst).opcode }) == X64_MI_INLINE_ASM {
+                return true;
+            }
+            inst = unsafe { (*inst).next };
+        }
+        b = b + 1;
+    }
+    false
+}
+
 pub fn x64_frame_lower_in_arena(
     arena: mut_view<Arena>,
     body: mut_view<X64MIBody>,
     lir: view<LirBody>,
     interner: view<TypeInterner>
 ) -> X64FrameLayout {
-    if lir.bb_count > 0 && (lir.vreg_count > 2 || body.is_opt) {
+    // The baseline frame saves the callee-saved GPRs but not XMM6..XMM15, which inline asm may write.
+    if lir.bb_count > 0 && (lir.vreg_count > 2 || body.is_opt || frame_has_inline_asm(view(*body))) {
         x64_frame_lower_opt_in_arena(mut_view(*arena), mut_view(*body), lir, interner, 1u8)
     } else {
         x64_frame_lower_baseline_in_arena(mut_view(*arena), mut_view(*body), lir, interner)

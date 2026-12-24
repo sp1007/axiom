@@ -1,0 +1,774 @@
+// Axiom Compiler — `--target x86_64-linux` (compiler/driver/target_linux.ax)
+// SPEC-80 AXS-ELFS-056..058, ADR-0068 D2..D4. The pipeline generates one object with every reachable function and asks
+// this module for three things: to reject what Linux does not have yet (`AX_TARGET_UNSUPPORTED_OP`), to replace the
+// few Windows-only symbols the shared back end still writes, and to link a static ELF executable with `compiler.elf`.
+module compiler.driver.target_linux
+
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.FileId
+use compiler.kernel.id.SymbolId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.source.span.Span
+use compiler.diag.code.AX_TARGET_UNSUPPORTED_OP
+use compiler.diag.code.AX_IO_WRITE_FAILED
+use compiler.diag.code.DiagCode
+use compiler.diag.code.DiagSeverity
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.diag_sink_report
+use compiler.diag.format.DiagBuffer
+use compiler.diag.format.diag_buf_new
+use compiler.diag.format.diag_buf_free
+use compiler.diag.format.diag_buf_push_bytes
+use compiler.hir.hir.HirAttr
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HIR_ITEM_FN
+use compiler.hir.hir.HIR_ITEM_STATIC
+use compiler.mir.mir.MirBody
+use compiler.mir.mir.MirOperand
+use compiler.mir.mir.MIR_LOCAL_TLS
+use compiler.mir.mir.MIR_OP_CONST
+use compiler.mir.mir.MIR_CONST_FN
+use compiler.mir.mir.MIR_STMT_ASSIGN
+use compiler.mir.mir.MIR_RVALUE_USE
+use compiler.mir.mir.MIR_RVALUE_CAST
+use compiler.mir.mir.MIR_RVALUE_BINARY_OP
+use compiler.mir.mir.MIR_RVALUE_UNARY_OP
+use compiler.mir.mir.MIR_RVALUE_AGGREGATE
+use compiler.mir.mir.MIR_TERM_CALL
+use compiler.mir.mir.mir_local_at
+use compiler.mir.mir.mir_bb_at
+use compiler.mir.mir.mir_stmt_at
+use compiler.mir.mir.mir_op_at
+use compiler.obj.coff.CoffBuf
+use compiler.obj.coff.ObjModel
+use compiler.obj.coff.ObjSymbol
+use compiler.obj.coff.SectionId
+use compiler.obj.coff.SYM_LOCAL
+use compiler.obj.coff.SYM_EXTERNAL
+use compiler.obj.coff.objmodel_get_section_mut
+use compiler.obj.coff.objmodel_symbol_names_changed
+use compiler.obj.coff.section_add_byte
+use compiler.link.pe.LinkerContext
+use compiler.link.pe.MergedSection
+use compiler.link.pe.GlobalSymbol
+use compiler.link.pe.PeReloc
+use compiler.link.pe.LinkerGlobalIndex
+use compiler.link.pe.linker_context_init
+use compiler.link.pe.linker_context_free
+use compiler.link.linker.linker_load_objmodel_consume
+use compiler.elf.image.elf_link_options_default
+use compiler.elf.image.elf_link_to_buf
+use compiler.elf.image.elf_write_image
+use compiler.driver.opts.ProjectFile
+use compiler.driver.opts.project_file_const_at
+use compiler.driver.opts.pf_get_fid_v
+use compiler.driver.opts.pf_is_std
+use compiler.driver.opts.opts_mul_usize
+use compiler.driver.opts.ARTIFACT_EXE
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// What a program may not use yet; 0 is "allowed".
+const LX_THREAD: u32 = 1u32;
+const LX_FIBER: u32 = 2u32;
+const LX_AIO: u32 = 3u32;
+const LX_FOREIGN: u32 = 4u32;
+const LX_TLS: u32 = 5u32;
+
+fn lx_lit(s: str) -> StrView {
+    unsafe { *(address_of(s) as *const StrView) }
+}
+
+fn lx_sv_is(sv: view<StrView>, lit: str) -> bool {
+    let want = lx_lit(lit);
+    if sv.len != want.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < want.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(want.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn lx_sv_starts(sv: view<StrView>, lit: str) -> bool {
+    let want = lx_lit(lit);
+    if sv.len < want.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < want.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(want.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn lx_sv_eq(a: view<StrView>, b: view<StrView>) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len {
+        if (unsafe { *(a.ptr + i) }) != (unsafe { *(b.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// --- Diagnostics ---
+
+fn lx_report(sink: mut_view<DiagSink>, code_v: u32, sp: Span, msg: view<DiagBuffer>) {
+    let d = Diagnostic {
+        code: DiagCode { v: code_v },
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: msg.ptr as *const u8, len: msg.len },
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(*sink), view(d));
+}
+
+fn lx_push(msg: mut_view<DiagBuffer>, sv: view<StrView>) {
+    diag_buf_push_bytes(mut_view(*msg), sv.ptr, sv.len);
+}
+
+fn lx_push_lit(msg: mut_view<DiagBuffer>, s: str) {
+    let sv = lx_lit(s);
+    lx_push(mut_view(*msg), view(sv));
+}
+
+fn lx_no_span() -> Span {
+    Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }
+}
+
+// "x86_64-linux does not support <what> yet; <advice>"
+fn lx_unsupported(sink: mut_view<DiagSink>, sp: Span, what: str, name: view<StrView>, advice: str) {
+    let mut msg = diag_buf_new();
+    lx_push_lit(mut_view(msg), "x86_64-linux does not support ");
+    lx_push_lit(mut_view(msg), what);
+    lx_push_lit(mut_view(msg), " yet");
+    if name.len > 0 {
+        lx_push_lit(mut_view(msg), ": `");
+        lx_push(mut_view(msg), name);
+        lx_push_lit(mut_view(msg), "`");
+    }
+    lx_push_lit(mut_view(msg), "; ");
+    lx_push_lit(mut_view(msg), advice);
+    lx_report(mut_view(*sink), AX_TARGET_UNSUPPORTED_OP, sp, view(msg));
+    diag_buf_free(mut_view(msg));
+}
+
+// The command line asks for something that only Windows output has: an artifact other than an executable, `--panic
+// unwind`, `--rt-obj`, `-l`/`-L` or an object, archive or library input. False after the diagnostic.
+pub fn linux_check_request(
+    sink: mut_view<DiagSink>,
+    artifact_kind: u32,
+    panic_unwind: bool,
+    foreign_input: view<StrView>,
+    rt_obj: bool,
+    lib_request: bool
+) -> bool {
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    let sp = lx_no_span();
+    if artifact_kind != ARTIFACT_EXE {
+        lx_unsupported(mut_view(*sink), sp, "artifact kinds other than an executable", view(empty), "remove --kind, --emit=obj or the [package] kind, or build with --target x86_64-windows");
+        return false;
+    }
+    if panic_unwind {
+        lx_unsupported(mut_view(*sink), sp, "--panic unwind", view(empty), "use --panic abort (the default)");
+        return false;
+    }
+    if foreign_input.len > 0 {
+        lx_unsupported(mut_view(*sink), sp, "foreign object, archive or shared-library inputs", foreign_input, "remove the input from the command line");
+        return false;
+    }
+    if rt_obj || lib_request {
+        lx_unsupported(mut_view(*sink), sp, "--rt-obj, -l and -L", view(empty), "remove these options");
+        return false;
+    }
+    true
+}
+
+pub fn linux_report_command(sink: mut_view<DiagSink>, what: str, advice: str) {
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    lx_unsupported(mut_view(*sink), lx_no_span(), what, view(empty), advice);
+}
+
+fn lx_fid_is_std(files: *const ProjectFile, file_count: usize, fid_v: u32) -> bool {
+    let mut i: usize = 0;
+    while i < file_count {
+        let pf = unsafe { project_file_const_at(files, i) };
+        if pf_get_fid_v(pf) == fid_v {
+            return pf_is_std(pf);
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn lx_has_link_attr(it: *const HirItem, interner: view<StrInterner>) -> bool {
+    let mut attr: *mut HirAttr = unsafe { (*it).attrs };
+    while (attr as usize) != 0 {
+        let name = interner_get(interner, unsafe { (*attr).name });
+        if lx_sv_is(view(name), "link") {
+            return true;
+        }
+        attr = unsafe { (*attr).next };
+    }
+    false
+}
+
+// Declarations of the program's own files that need something Linux output does not have. A `use` of a std module that
+// only declares such things is not a use of them; `linux_check_reached` judges what the program calls.
+fn lx_check_decls(
+    sink: mut_view<DiagSink>,
+    interner: view<StrInterner>,
+    head: *mut HirItem,
+    files: *const ProjectFile,
+    file_count: usize,
+    unhosted: bool,
+    ok: mut_view<bool>
+) {
+    let mut it = head;
+    while (it as usize) != 0 {
+        let sp = unsafe { (*it).span };
+        if !lx_fid_is_std(files, file_count, sp.file.v) {
+            let name = interner_get(interner, unsafe { (*it).name });
+            if lx_has_link_attr(it as *const HirItem, interner) {
+                lx_unsupported(mut_view(*sink), sp, "`@link` declarations", view(name), "remove the `@link` declaration");
+                *ok = false;
+            } else if (unsafe { (*it).kind }) == HIR_ITEM_STATIC && (unsafe { (*it).is_tls }) {
+                lx_unsupported(mut_view(*sink), sp, "thread_local", view(name), "use an ordinary `static` or pass the value as a parameter");
+                *ok = false;
+            } else if !unhosted && (unsafe { (*it).addr_src as usize }) != 0 {
+                lx_unsupported(mut_view(*sink), sp, "hosted `@at` items", view(name), "remove `@at`, or build with --profile freestanding");
+                *ok = false;
+            }
+        }
+        lx_check_decls(mut_view(*sink), interner, unsafe { (*it).members }, files, file_count, unhosted, mut_view(*ok));
+        it = unsafe { (*it).next };
+    }
+}
+
+pub fn linux_check_declarations(
+    sink: mut_view<DiagSink>,
+    interner: view<StrInterner>,
+    head: *mut HirItem,
+    files: *const ProjectFile,
+    file_count: usize,
+    unhosted: bool
+) -> bool {
+    let mut ok = true;
+    lx_check_decls(mut_view(*sink), interner, head, files, file_count, unhosted, mut_view(ok));
+    ok
+}
+
+// --- Reachability: what the emitted functions use ---
+
+// One use of the symbol `sym` by function number `from`, at `span`.
+struct LxEdge {
+    pub span: Span,
+    pub from: u32,
+    pub sym: u32,
+}
+
+// A symbol that may not be used, and why.
+struct LxBad {
+    pub name: StrView,
+    pub sym: u32,
+    pub what: u32,
+}
+
+pub struct LinuxScan {
+    edges: *mut LxEdge,
+    edge_count: usize,
+    edge_cap: usize,
+    bad: *mut LxBad,
+    bad_count: usize,
+    bad_cap: usize,
+}
+
+pub fn linux_scan_new() -> LinuxScan {
+    LinuxScan { edges: 0 as *mut LxEdge, edge_count: 0, edge_cap: 0, bad: 0 as *mut LxBad, bad_count: 0, bad_cap: 0 }
+}
+
+pub fn linux_scan_free(scan: mut_view<LinuxScan>) {
+    if scan.edge_cap > 0 {
+        unsafe { heap_free(scan.edges as *mut u8, opts_mul_usize(scan.edge_cap, size_of<LxEdge>()), align_of<LxEdge>()); }
+    }
+    if scan.bad_cap > 0 {
+        unsafe { heap_free(scan.bad as *mut u8, opts_mul_usize(scan.bad_cap, size_of<LxBad>()), align_of<LxBad>()); }
+    }
+    scan.edge_cap = 0;
+    scan.edge_count = 0;
+    scan.bad_cap = 0;
+    scan.bad_count = 0;
+}
+
+unsafe fn lx_edge_at(base: *mut LxEdge, i: usize) -> *mut LxEdge {
+    ((base as usize) + opts_mul_usize(i, size_of<LxEdge>())) as *mut LxEdge
+}
+
+unsafe fn lx_bad_at(base: *mut LxBad, i: usize) -> *mut LxBad {
+    ((base as usize) + opts_mul_usize(i, size_of<LxBad>())) as *mut LxBad
+}
+
+fn lx_add_edge(scan: mut_view<LinuxScan>, from: u32, sym: u32, span: view<Span>) {
+    if sym == 0u32 {
+        return;
+    }
+    if scan.edge_count == scan.edge_cap {
+        let cap: usize = if scan.edge_cap == 0 { 256 } else { opts_mul_usize(scan.edge_cap, 2) };
+        let fresh = unsafe { heap_alloc(opts_mul_usize(cap, size_of<LxEdge>()), align_of<LxEdge>()) as *mut LxEdge };
+        let mut i: usize = 0;
+        while i < scan.edge_count {
+            unsafe { *lx_edge_at(fresh, i) = *lx_edge_at(scan.edges, i); }
+            i = i + 1;
+        }
+        if scan.edge_cap > 0 {
+            unsafe { heap_free(scan.edges as *mut u8, opts_mul_usize(scan.edge_cap, size_of<LxEdge>()), align_of<LxEdge>()); }
+        }
+        scan.edges = fresh;
+        scan.edge_cap = cap;
+    }
+    unsafe {
+        let e = lx_edge_at(scan.edges, scan.edge_count);
+        (*e).from = from;
+        (*e).sym = sym;
+        (*e).span = Span { file: FileId { v: span.file.v }, start: span.start, end: span.end };
+    }
+    scan.edge_count = scan.edge_count + 1;
+}
+
+fn lx_find_bad(scan: view<LinuxScan>, sym: u32) -> usize {
+    let mut i: usize = 0;
+    while i < scan.bad_count {
+        if (unsafe { (*lx_bad_at(scan.bad, i)).sym }) == sym {
+            return i;
+        }
+        i = i + 1;
+    }
+    0xFFFFFFFFFFFFFFFFusize
+}
+
+fn lx_add_bad(scan: mut_view<LinuxScan>, sym: u32, what: u32, name: StrView) {
+    if sym == 0u32 || lx_find_bad(view(*scan), sym) < scan.bad_count {
+        return;
+    }
+    if scan.bad_count == scan.bad_cap {
+        let cap: usize = if scan.bad_cap == 0 { 64 } else { opts_mul_usize(scan.bad_cap, 2) };
+        let fresh = unsafe { heap_alloc(opts_mul_usize(cap, size_of<LxBad>()), align_of<LxBad>()) as *mut LxBad };
+        let mut i: usize = 0;
+        while i < scan.bad_count {
+            unsafe { *lx_bad_at(fresh, i) = *lx_bad_at(scan.bad, i); }
+            i = i + 1;
+        }
+        if scan.bad_cap > 0 {
+            unsafe { heap_free(scan.bad as *mut u8, opts_mul_usize(scan.bad_cap, size_of<LxBad>()), align_of<LxBad>()); }
+        }
+        scan.bad = fresh;
+        scan.bad_cap = cap;
+    }
+    unsafe {
+        let b = lx_bad_at(scan.bad, scan.bad_count);
+        (*b).sym = sym;
+        (*b).what = what;
+        (*b).name = name;
+    }
+    scan.bad_count = scan.bad_count + 1;
+}
+
+fn lx_operand(scan: mut_view<LinuxScan>, from: u32, op: view<MirOperand>, span: view<Span>) {
+    if op.kind == MIR_OP_CONST {
+        // A function constant names its symbol in `val` (as `const_sym_v` of the LIR builder reads it).
+        let sym: u32 = if op.constant.kind == MIR_CONST_FN && op.constant.val != 0u64 { op.constant.val as u32 } else { op.constant.sym.v };
+        lx_add_edge(mut_view(*scan), from, sym, span);
+    }
+}
+
+// Records what function number `from` uses. `body` may be freed afterwards.
+pub fn linux_scan_body(scan: mut_view<LinuxScan>, from: u32, body: *const MirBody) {
+    if (body as usize) == 0 {
+        return;
+    }
+    let body_span = unsafe { (*body).span };
+    let lcnt = unsafe { (*body).local_count };
+    let locs = unsafe { (*body).locals };
+    let mut li: usize = 0;
+    while li < lcnt && (locs as usize) != 0 {
+        let ldecl = unsafe { mir_local_at(locs, li) };
+        if (unsafe { (*ldecl).kind }) == MIR_LOCAL_TLS {
+            // Symbol 0xFFFFFFFF stands for "a thread_local is read or written here".
+            lx_add_edge(mut_view(*scan), from, 0xFFFFFFFFu32, view(body_span));
+            break;
+        }
+        li = li + 1;
+    }
+    let bbs = unsafe { (*body).bbs };
+    let bb_cnt = unsafe { (*body).bb_count };
+    let mut b: usize = 0;
+    while b < bb_cnt && (bbs as usize) != 0 {
+        let bb = unsafe { mir_bb_at(bbs, b) };
+        let stmts = unsafe { (*bb).stmts };
+        let stmt_cnt = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < stmt_cnt && (stmts as usize) != 0 {
+            let st = unsafe { mir_stmt_at(stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                let rvk = unsafe { (*st).rvalue.kind };
+                let sp = unsafe { (*st).span };
+                if rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_CAST || rvk == MIR_RVALUE_UNARY_OP {
+                    lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.use_op) }, view(sp));
+                } else if rvk == MIR_RVALUE_BINARY_OP {
+                    lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.lhs) }, view(sp));
+                    lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.rhs) }, view(sp));
+                } else if rvk == MIR_RVALUE_AGGREGATE {
+                    let ops = unsafe { (*st).rvalue.operands };
+                    let oc = unsafe { (*st).rvalue.operand_count };
+                    let mut oi: usize = 0;
+                    while oi < oc && (ops as usize) != 0 {
+                        let op = unsafe { mir_op_at(ops, oi) };
+                        lx_operand(mut_view(*scan), from, unsafe { view(*op) }, view(sp));
+                        oi = oi + 1;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            let sp = unsafe { (*bb).terminator.span };
+            lx_operand(mut_view(*scan), from, unsafe { view((*bb).terminator.func) }, view(sp));
+            let args = unsafe { (*bb).terminator.args };
+            let ac = unsafe { (*bb).terminator.arg_count };
+            let mut ai: usize = 0;
+            while ai < ac && (args as usize) != 0 {
+                let op = unsafe { mir_op_at(args, ai) };
+                lx_operand(mut_view(*scan), from, unsafe { view(*op) }, view(sp));
+                ai = ai + 1;
+            }
+        }
+        b = b + 1;
+    }
+}
+
+fn lx_intrinsic_feature(name: view<StrView>) -> u32 {
+    if lx_sv_starts(name, "thread_") || lx_sv_starts(name, "futex_") {
+        return LX_THREAD;
+    }
+    if lx_sv_starts(name, "fiber_") {
+        return LX_FIBER;
+    }
+    if lx_sv_starts(name, "aio_") {
+        return LX_AIO;
+    }
+    0u32
+}
+
+// True when some `extern` item of this name has a body: a declaration of it elsewhere refers to that definition.
+fn lx_has_extern_definition(interner: view<StrInterner>, head: *mut HirItem, name: view<StrView>) -> bool {
+    let mut it = head;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).abi.v }) != 0u32 && (unsafe { (*it).body as usize }) != 0 {
+            let n = interner_get(interner, unsafe { (*it).name });
+            if lx_sv_eq(view(n), name) {
+                return true;
+            }
+        }
+        if lx_has_extern_definition(interner, unsafe { (*it).members }, name) {
+            return true;
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// The host intrinsics Linux has no provider for and the foreign functions (`extern` declarations without a body).
+fn lx_collect_roots(
+    scan: mut_view<LinuxScan>,
+    interner: view<StrInterner>,
+    top: *mut HirItem,
+    head: *mut HirItem,
+    host_fid_v: u32
+) {
+    let mut it = head;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN {
+            let name = interner_get(interner, unsafe { (*it).name });
+            let sym = unsafe { (*it).symbol.v };
+            if host_fid_v != 0u32 && (unsafe { (*it).span.file.v }) == host_fid_v {
+                let what = lx_intrinsic_feature(view(name));
+                if what != 0u32 {
+                    lx_add_bad(mut_view(*scan), sym, what, name);
+                }
+            } else if (unsafe { (*it).abi.v }) != 0u32 && (unsafe { (*it).body as usize }) == 0 &&
+                      !lx_has_extern_definition(interner, top, view(name)) {
+                lx_add_bad(mut_view(*scan), sym, LX_FOREIGN, name);
+            }
+        }
+        lx_collect_roots(mut_view(*scan), interner, top, unsafe { (*it).members }, host_fid_v);
+        it = unsafe { (*it).next };
+    }
+}
+
+fn lx_report_use(sink: mut_view<DiagSink>, sp: Span, what: u32, name: view<StrView>) {
+    if what == LX_THREAD {
+        lx_unsupported(mut_view(*sink), sp, "std.thread and futex intrinsics", name, "run the work on the main thread, or build with --target x86_64-windows");
+    } else if what == LX_FIBER {
+        lx_unsupported(mut_view(*sink), sp, "fiber intrinsics", name, "do not use std.fiber, or build with --target x86_64-windows");
+    } else if what == LX_AIO {
+        lx_unsupported(mut_view(*sink), sp, "aio_* intrinsics", name, "use the blocking functions of std.fs and std.io, or build with --target x86_64-windows");
+    } else if what == LX_FOREIGN {
+        lx_unsupported(mut_view(*sink), sp, "foreign functions", name, "define the function in Axiom; Linux builds cannot call libraries yet");
+    } else {
+        lx_unsupported(mut_view(*sink), sp, "thread_local", name, "use an ordinary `static` or pass the value as a parameter");
+    }
+}
+
+// Reports every place where the program's own code reaches something `x86_64-linux` does not have, directly or through
+// std functions. `items` are the functions the image will contain, in the numbering of `linux_scan_body`.
+pub fn linux_check_reached(
+    scan: mut_view<LinuxScan>,
+    sink: mut_view<DiagSink>,
+    interner: view<StrInterner>,
+    hir_head: *mut HirItem,
+    host_fid_v: u32,
+    files: *const ProjectFile,
+    file_count: usize,
+    items: *mut *mut HirItem,
+    item_count: usize
+) -> bool {
+    lx_collect_roots(mut_view(*scan), interner, hir_head, hir_head, host_fid_v);
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    lx_add_bad(mut_view(*scan), 0xFFFFFFFFu32, LX_TLS, empty);
+
+    // Mark std functions that lead to a banned symbol, until nothing changes. A user function is not marked: the place
+    // where it leaves its own code is where the diagnostic belongs.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut e: usize = 0;
+        while e < scan.edge_count {
+            let edge = unsafe { *lx_edge_at(scan.edges, e) };
+            let bi = lx_find_bad(view(*scan), edge.sym);
+            if bi < scan.bad_count && (edge.from as usize) < item_count {
+                let it = unsafe { *(((items as usize) + opts_mul_usize(edge.from as usize, size_of<*mut HirItem>())) as *const *mut HirItem) };
+                if lx_fid_is_std(files, file_count, unsafe { (*it).span.file.v }) {
+                    let sym = unsafe { (*it).symbol.v };
+                    if lx_find_bad(view(*scan), sym) >= scan.bad_count {
+                        let b = unsafe { *lx_bad_at(scan.bad, bi) };
+                        lx_add_bad(mut_view(*scan), sym, b.what, b.name);
+                        changed = true;
+                    }
+                }
+            }
+            e = e + 1;
+        }
+    }
+
+    let mut ok = true;
+    let mut last_start: u32 = 0xFFFFFFFFu32;
+    let mut last_file: u32 = 0xFFFFFFFFu32;
+    let mut std_first: usize = 0xFFFFFFFFFFFFFFFFusize;
+    let mut std_what: usize = 0;
+    let mut e2: usize = 0;
+    while e2 < scan.edge_count {
+        let edge = unsafe { *lx_edge_at(scan.edges, e2) };
+        let bi = lx_find_bad(view(*scan), edge.sym);
+        if bi < scan.bad_count && (edge.from as usize) < item_count {
+            let it = unsafe { *(((items as usize) + opts_mul_usize(edge.from as usize, size_of<*mut HirItem>())) as *const *mut HirItem) };
+            if !lx_fid_is_std(files, file_count, unsafe { (*it).span.file.v }) {
+                if edge.span.start != last_start || edge.span.file.v != last_file {
+                    last_start = edge.span.start;
+                    last_file = edge.span.file.v;
+                    let b = unsafe { *lx_bad_at(scan.bad, bi) };
+                    lx_report_use(mut_view(*sink), edge.span, b.what, view(b.name));
+                    ok = false;
+                }
+            } else if std_first == 0xFFFFFFFFFFFFFFFFusize {
+                std_first = e2;
+                std_what = bi;
+            }
+        }
+        e2 = e2 + 1;
+    }
+    // The use is in the image but no call of the program's own code names it (a generic instance or drop glue): report
+    // it where std makes it.
+    if ok && std_first != 0xFFFFFFFFFFFFFFFFusize {
+        let edge = unsafe { *lx_edge_at(scan.edges, std_first) };
+        let b = unsafe { *lx_bad_at(scan.bad, std_what) };
+        lx_report_use(mut_view(*sink), edge.span, b.what, view(b.name));
+        ok = false;
+    }
+    ok
+}
+
+// --- The object ---
+
+unsafe fn lx_sym_at(base: *mut ObjSymbol, i: usize) -> *mut ObjSymbol {
+    ((base as usize) + opts_mul_usize(i, size_of<ObjSymbol>())) as *mut ObjSymbol
+}
+
+// Defines the symbol `sym` as the next `n` bytes of the code section.
+fn lx_define_code(obj: mut_view<ObjModel>, text_id: SectionId, sym: *mut ObjSymbol, code: *const u8, n: usize) {
+    let sec = objmodel_get_section_mut(mut_view(*obj), text_id);
+    let start = (unsafe { (*sec).bytes_len }) as u64;
+    let mut i: usize = 0;
+    while i < n {
+        unsafe { section_add_byte(mut_view(*sec), *(code + i)); }
+        i = i + 1;
+    }
+    unsafe {
+        (*sym).section_id = text_id;
+        (*sym).value = start;
+        (*sym).size = n as u64;
+        (*sym).linkage = SYM_LOCAL;
+    }
+}
+
+fn lx_copy_name(arena: mut_view<Arena>, s: str) -> StrView {
+    let sv = lx_lit(s);
+    let buf = arena_alloc_raw(mut_view(*arena), sv.len + 1, 1);
+    let mut i: usize = 0;
+    while i < sv.len {
+        unsafe { *(buf + i) = *(sv.ptr + i); }
+        i = i + 1;
+    }
+    unsafe { *(buf + sv.len) = 0u8; }
+    StrView { ptr: buf as *const u8, len: sv.len }
+}
+
+// The shared back end writes a few Windows names. No image may contain them (AXS-ELFS-057):
+// - `ExitProcess(101)` of a vector lane out of bounds becomes `exit_group(rcx)`;
+// - `KERNEL32.dll$f`, the name of an `extern` declaration without `@link`, is the definition `f` of this program;
+// - a freestanding image without `@panic_handler` traps in `axiom_panic`, as the PE image does.
+pub fn linux_prepare_object(obj: mut_view<ObjModel>, arena: mut_view<Arena>, text_id: SectionId, unhosted: bool) {
+    let exit_code: [11]u8 = [0x89u8, 0xCFu8, 0xB8u8, 0xE7u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8, 0x0Fu8, 0x0Bu8];
+    let trap_code: [2]u8 = [0x0Fu8, 0x0Bu8];
+    let count = obj.symbols_len;
+    let mut renamed = false;
+    let mut i: usize = 0;
+    while i < count {
+        let sym = unsafe { lx_sym_at(obj.symbols, i) };
+        if (unsafe { (*sym).linkage }) == SYM_EXTERNAL && (unsafe { (*sym).section_id.v }) == 0u32 {
+            let name = StrView { ptr: unsafe { (*sym).name }, len: unsafe { (*sym).name_len } };
+            if lx_sv_is(view(name), "ExitProcess") {
+                let fresh = lx_copy_name(mut_view(*arena), "__ax_linux_exit");
+                unsafe {
+                    (*sym).name = fresh.ptr;
+                    (*sym).name_len = fresh.len;
+                }
+                lx_define_code(mut_view(*obj), text_id, sym, unsafe { address_of(exit_code[0]) }, 11);
+                renamed = true;
+            } else if lx_sv_starts(view(name), "KERNEL32.dll$") {
+                let bare = StrView { ptr: unsafe { name.ptr + 13 }, len: name.len - 13 };
+                unsafe {
+                    (*sym).name = bare.ptr;
+                    (*sym).name_len = bare.len;
+                }
+                let mut j: usize = 0;
+                while j < count {
+                    let def = unsafe { lx_sym_at(obj.symbols, j) };
+                    let dn = StrView { ptr: unsafe { (*def).name }, len: unsafe { (*def).name_len } };
+                    if (unsafe { (*def).section_id.v }) != 0u32 && lx_sv_eq(view(dn), view(bare)) {
+                        unsafe {
+                            (*sym).section_id = (*def).section_id;
+                            (*sym).value = (*def).value;
+                            (*sym).size = (*def).size;
+                            (*sym).linkage = SYM_LOCAL;
+                        }
+                        break;
+                    }
+                    j = j + 1;
+                }
+                renamed = true;
+            } else if unhosted && lx_sv_is(view(name), "axiom_panic") {
+                lx_define_code(mut_view(*obj), text_id, sym, unsafe { address_of(trap_code[0]) }, 2);
+            }
+        }
+        i = i + 1;
+    }
+    if renamed {
+        objmodel_symbol_names_changed(view(*obj));
+    }
+}
+
+// --- Linking ---
+
+// Links `obj` (consumed) into a static executable in `out`. A null `entry_name` is a hosted image with `_start` and the
+// runtime stubs; otherwise the image starts at that symbol (`@entry`).
+pub fn linux_link(
+    obj: mut_view<ObjModel>,
+    entry_name: *const u8,
+    stack_reserve: u64,
+    out: mut_view<CoffBuf>,
+    sink: *mut DiagSink
+) -> bool {
+    let mut ctx = LinkerContext {
+        sections: 0 as *mut *mut MergedSection,
+        num_sections: 0,
+        cap_sections: 0,
+        globals: 0 as *mut GlobalSymbol,
+        num_globals: 0,
+        cap_globals: 0,
+        relocs: 0 as *mut PeReloc,
+        num_relocs: 0,
+        cap_relocs: 0,
+        str_arena: 0 as *mut Arena,
+        tls_dir_rva: 0u32,
+        tls_dir_size: 0u32,
+        gindex: 0 as *mut LinkerGlobalIndex,
+        entry_name: 0 as *const u8,
+    };
+    linker_context_init(mut_view(ctx));
+    let mut ok = linker_load_objmodel_consume(mut_view(ctx), mut_view(*obj), sink);
+    if ok {
+        ctx.entry_name = entry_name;
+        let mut opts = elf_link_options_default();
+        opts.stack_reserve = stack_reserve;
+        ok = elf_link_to_buf(mut_view(ctx), view(opts), mut_view(*out), sink);
+    }
+    linker_context_free(mut_view(ctx));
+    ok
+}
+
+pub fn linux_write_image(image: view<CoffBuf>, path: view<StrView>, sink: mut_view<DiagSink>) -> bool {
+    if elf_write_image(image, path.ptr, path.len) {
+        return true;
+    }
+    let mut msg = diag_buf_new();
+    lx_push_lit(mut_view(msg), "cannot write `");
+    lx_push(mut_view(msg), path);
+    lx_push_lit(mut_view(msg), "` (is it a directory, or in use?); choose another name with -o");
+    lx_report(mut_view(*sink), AX_IO_WRITE_FAILED, lx_no_span(), view(msg));
+    diag_buf_free(mut_view(msg));
+    false
+}

@@ -10,6 +10,7 @@ use compiler.kernel.id.FileId
 use compiler.kernel.id.TypeId
 use compiler.kernel.interner.StrInterner
 use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
 use compiler.source.span.Span
 use compiler.diag.code.AX_INIT_USE_UNINIT
 use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
@@ -25,7 +26,9 @@ use compiler.diag.emitter.diag_sink_report
 use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirParam
+use compiler.hir.hir.HirGenericParams
 use compiler.types.types.CAP_MOVE
+use compiler.types.types.CAP_COPY
 use compiler.types.types.CAP_MUT_VIEW
 use compiler.types.types.CAP_VIEW
 use compiler.types.types.ClosureCapture
@@ -40,10 +43,23 @@ use compiler.types.types.TY_STRUCT
 use compiler.types.types.TY_TUPLE
 use compiler.types.types.TY_COROUTINE
 use compiler.types.types.TY_UNIT
+use compiler.types.types.AxType
 use compiler.types.types.Thir
 use compiler.types.types.mul_usize
 use compiler.types.types.type_get
+use compiler.types.types.type_copy_facts
 use compiler.types.types.type_is_copy
+use compiler.types.types.thir_get_orig_item_name
+use compiler.types.types.type_param_copy_bit
+use compiler.types.types.ptr_itemmap_get
+use compiler.types.types.thir_get_item_type
+use compiler.types.types.simd_sv_is
+use compiler.types.check.reflect.RflBuf
+use compiler.types.check.reflect.rfl_buf_new
+use compiler.types.check.reflect.rfl_buf_push_lit
+use compiler.types.check.reflect.rfl_buf_push_sv
+use compiler.types.check.reflect.rfl_fmt_type
+use compiler.traits.solver.copy_param_count
 use compiler.types.types.typeid_at
 use compiler.types.types.typeid_ptr_at
 use compiler.types.types.usize_at
@@ -127,14 +143,13 @@ use compiler.own.move.path_ctx_init
 use compiler.own.move.path_child
 use compiler.own.move.path_node_at
 use compiler.own.move.ptr_copy_nonoverlapping
+use compiler.own.move.own_copy_scope_of
+use compiler.own.move.own_set_copy_scope
 use compiler.own.move.update_parent
 use compiler.diag.code.AX_CAP_OUTLIVES_OWNER
 use compiler.kernel.id.StrId
-use compiler.kernel.interner.interner_get
 use compiler.mir.mir.MIR_VIEW_UNKNOWN
 use compiler.types.types.TY_FN
-use compiler.types.types.ptr_itemmap_get
-use compiler.types.types.thir_get_item_type
 use compiler.types.types.thir_get_mono_engine
 use compiler.types.types.thir_is_mono_prepared
 use compiler.traits.mono.MonoEngine
@@ -1279,7 +1294,337 @@ fn own_check_exact_fallback(
     }
 }
 
+// T558a: the MIR of a generic body is built without its `T: Copy` bounds, so arrays of `W<T>` are read
+// with MOVE. Rewrites those whose type is `Copy` in this scope to COPY (SPEC-10 AXS-OWN-003), as for a concrete
+// array of `Copy` elements; the untyped move checks of the MIR verifier depend on the operand kind.
+fn own_scope_fix_operand(op: *mut MirOperand, body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>) {
+    if (unsafe { (*op).kind }) != MIR_OP_MOVE {
+        return;
+    }
+    let ty = unsafe { own_place_type(body, thir, view((*op).place)) };
+    if ty.v != 0u32 && type_is_copy((TypeId { v: ty.v }), thir, str_in) {
+        unsafe { (*op).kind = MIR_OP_COPY; }
+    }
+}
+
+fn own_scope_fix_body(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>) {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                let k = unsafe { (*st).rvalue.kind };
+                if k == MIR_RVALUE_USE || k == MIR_RVALUE_REPEAT || k == MIR_RVALUE_CAST {
+                    own_scope_fix_operand(unsafe { address_of_mut((*st).rvalue.use_op) }, body, thir, str_in);
+                } else if k == MIR_RVALUE_AGGREGATE {
+                    let oc = unsafe { (*st).rvalue.operand_count };
+                    let mut i: usize = 0;
+                    while i < oc {
+                        own_scope_fix_operand(unsafe { mir_op_at((*st).rvalue.operands, i) }, body, thir, str_in);
+                        i = i + 1;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            let ac = unsafe { (*bb).terminator.arg_count };
+            let mut a: usize = 0;
+            while a < ac {
+                own_scope_fix_operand(unsafe { mir_op_at((*bb).terminator.args, a) }, body, thir, str_in);
+                a = a + 1;
+            }
+        }
+        b = b + 1;
+    }
+}
+
+// Definite initialization and move check of one body. T558a: a `T: Copy` bound of the function (or of its impl) makes
+// `W<T>` `Copy` during this check only.
 pub fn own_check_init_only(
+    it: *const HirItem,
+    body: mut_view<MirBody>,
+    thir: view<Thir>,
+    sink: mut_view<DiagSink>,
+    str_in: view<StrInterner>
+) {
+    let orig = own_instance_origin(it, thir);
+    if (orig as usize) != 0 {
+        let mut args: [32]u32 = [0u32; 32];
+        let bad_v = own_instance_bad_arg(orig, it, thir, str_in, mut_view(args));
+        if bad_v != 0u32 {
+            own_check_bad_instance(orig, it, mut_view(*body), thir, mut_view(*sink), str_in, bad_v, view(args));
+            return;
+        }
+    }
+    let scope = own_copy_scope_of(it, thir);
+    if scope != 0u32 {
+        own_set_copy_scope(thir, scope);
+        own_scope_fix_body(view(*body), thir, str_in);
+    }
+    own_check_init_in_scope(it, mut_view(*body), thir, mut_view(*sink), str_in);
+    if scope != 0u32 {
+        own_set_copy_scope(thir, 0u32);
+    }
+    own_check_copied_captures(view(*body), thir, mut_view(*sink), str_in);
+}
+
+// T558a (ADR-0067 D1): the generic function with `Copy` parameters that `it` is an instance of, or null.
+fn own_instance_origin(it: *const HirItem, thir: view<Thir>) -> *const HirItem {
+    if (it as usize) == 0 || (unsafe { (*it).body as usize }) == 0 {
+        return 0 as *const HirItem;
+    }
+    let op = ptr_itemmap_get(view(thir.copy_items), unsafe { (*it).body as usize });
+    if (op as usize) == 0 || (unsafe { (**op).symbol.v }) == (unsafe { (*it).symbol.v }) {
+        return 0 as *const HirItem;
+    }
+    unsafe { *op }
+}
+
+// Matches the generic type `pat_v` with its instance `ty_v`: `args[i]` becomes the type that parameter `i` stands for.
+fn own_bind_params(thir: view<Thir>, pat_v: u32, ty_v: u32, args: mut_view<[32]u32>, depth: usize) {
+    if pat_v == 0u32 || ty_v == 0u32 || pat_v == ty_v || depth > 16 {
+        return;
+    }
+    let p = type_get(view(thir.interner), TypeId { v: pat_v });
+    let t = type_get(view(thir.interner), TypeId { v: ty_v });
+    if (p as usize) == 0 || (t as usize) == 0 {
+        return;
+    }
+    let k = unsafe { (*p).kind };
+    if k == TY_PARAM {
+        let idx = (unsafe { (*p).param_index }) as usize;
+        if idx < 32 && (*args)[idx] == 0u32 {
+            (*args)[idx] = ty_v;
+        }
+        return;
+    }
+    if k != (unsafe { (*t).kind }) {
+        return;
+    }
+    unsafe {
+        own_bind_params(thir, (*p).pointee.v, (*t).pointee.v, mut_view(*args), depth + 1);
+        own_bind_params(thir, (*p).elem.v, (*t).elem.v, mut_view(*args), depth + 1);
+        own_bind_params(thir, (*p).ret_type.v, (*t).ret_type.v, mut_view(*args), depth + 1);
+        own_bind_list(thir, (*p).args, (*p).arg_count, (*t).args, (*t).arg_count, mut_view(*args), depth + 1);
+        own_bind_list(thir, (*p).param_types, (*p).param_count, (*t).param_types, (*t).param_count, mut_view(*args), depth + 1);
+        if k == TY_TUPLE {
+            own_bind_list(thir, (*p).fields, (*p).field_count, (*t).fields, (*t).field_count, mut_view(*args), depth + 1);
+        }
+    }
+}
+
+fn own_bind_list(thir: view<Thir>, ps: *mut TypeId, pn: usize, ts: *mut TypeId, tn: usize, args: mut_view<[32]u32>, depth: usize) {
+    if pn != tn || (ps as usize) == 0 || (ts as usize) == 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < pn {
+        own_bind_params(thir, unsafe { (*typeid_at(ps, i)).v }, unsafe { (*typeid_at(ts, i)).v }, mut_view(*args), depth);
+        i = i + 1;
+    }
+}
+
+// The first type argument of the instance `it` of `orig` that is not `Copy` although its parameter has that bound; 0
+// when there is none. `args` receives the type arguments that the signature shows.
+fn own_instance_bad_arg(
+    orig: *const HirItem,
+    it: *const HirItem,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    args: mut_view<[32]u32>
+) -> u32 {
+    let pp = thir_get_item_type(thir, orig);
+    let tp = thir_get_item_type(thir, it);
+    if (pp as usize) == 0 || (tp as usize) == 0 {
+        return 0u32;
+    }
+    own_bind_params(thir, unsafe { (*pp).v }, unsafe { (*tp).v }, mut_view(*args), 0);
+    let scope = own_copy_scope_of(orig, thir);
+    let mut i: usize = 0;
+    while i < 32 {
+        let a_v = (*args)[i];
+        if a_v != 0u32 && (scope & type_param_copy_bit(i as u32)) != 0u32 {
+            let f = type_copy_facts(TypeId { v: a_v }, thir, str_in, false);
+            if !f.ok {
+                return a_v;
+            }
+        }
+        i = i + 1;
+    }
+    0u32
+}
+
+// The check of an instance whose type arguments break a `Copy` bound: a use that slipped past the check of the bounds
+// (drop glue, for example). The body is correct as written, so the one error it gives names the instance. Each such
+// instance is reported, also after an error in another one.
+fn own_check_bad_instance(
+    orig: *const HirItem,
+    it: *const HirItem,
+    body: mut_view<MirBody>,
+    thir: view<Thir>,
+    sink: mut_view<DiagSink>,
+    str_in: view<StrInterner>,
+    bad_v: u32,
+    args: view<[32]u32>
+) {
+    let errors = sink.errors;
+    let n0 = sink.len;
+    sink.errors = 0;
+    own_check_init_in_scope(it, mut_view(*body), thir, mut_view(*sink), str_in);
+    own_check_copied_captures(view(*body), thir, mut_view(*sink), str_in);
+    sink.errors = errors;
+    if sink.len == n0 {
+        return;
+    }
+    sink.len = n0;
+    let mut b = rfl_buf_new();
+    rfl_buf_push_lit(mut_view(b), "`");
+    rfl_fmt_type(mut_view(b), TypeId { v: bad_v }, view(thir.interner), str_in, 0u32);
+    rfl_buf_push_lit(mut_view(b), "` is not `Copy`, but the bounds of `");
+    own_push_instance_name(mut_view(b), orig, thir, str_in, args);
+    rfl_buf_push_lit(mut_view(b), "` require it");
+    let d = unsafe { ((sink.diags as usize) + mul_usize(n0, size_of<Diagnostic>())) as *mut Diagnostic };
+    let mut i: usize = 0;
+    while i < n0 {
+        let q = unsafe { ((sink.diags as usize) + mul_usize(i, size_of<Diagnostic>())) as *const Diagnostic };
+        let same = unsafe {
+            (*q).code.v == (*d).code.v && (*q).primary.file.v == (*d).primary.file.v && (*q).primary.start == (*d).primary.start &&
+            own_msg_is((*q).message.ptr, (*q).message.len, view(b))
+        };
+        if same {
+            return;
+        }
+        i = i + 1;
+    }
+    let buf = arena_alloc_raw(mut_view(sink.arena), b.len + 1, 1);
+    i = 0;
+    while i < b.len {
+        unsafe { *(buf + i) = b.data[i]; }
+        i = i + 1;
+    }
+    unsafe {
+        *(buf + b.len) = 0u8;
+        (*d).message.ptr = buf as *const u8;
+        (*d).message.len = b.len;
+    }
+    sink.len = n0 + 1;
+    sink.errors = errors + 1;
+}
+
+fn own_msg_is(p: *const u8, n: usize, b: view<RflBuf>) -> bool {
+    if n != b.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *(p + i) }) != b.data[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// `twice<R>`, or `W<R>.two` for a method.
+fn own_push_instance_name(b: mut_view<RflBuf>, orig: *const HirItem, thir: view<Thir>, str_in: view<StrInterner>, args: view<[32]u32>) {
+    let own_n = copy_param_count(unsafe { (*orig).generic_params as *const HirGenericParams }) as usize;
+    let mut n: usize = 32;
+    while n > 0 && (*args)[n - 1] == 0u32 {
+        n = n - 1;
+    }
+    let first = unsafe { (*orig).params };
+    if (first as usize) != 0 && n > own_n {
+        // A method: the parameters of its impl come first, and `self` shows the type.
+        let fv = unsafe { (*first).name.v };
+        let nsv = if fv != 0u32 { interner_get(str_in, StrId { v: fv }) } else { StrView { ptr: 0 as *const u8, len: 0 } };
+        let ptp = thir_get_item_type(thir, orig);
+        let ft = if (ptp as usize) != 0 { type_get(view(thir.interner), TypeId { v: unsafe { (*ptp).v } }) } else { 0 as *mut AxType };
+        if simd_sv_is(view(nsv), "self") && (ft as usize) != 0 && (unsafe { (*ft).param_count }) > 0 {
+            let mut st = type_get(view(thir.interner), TypeId { v: unsafe { (*typeid_at((*ft).param_types, 0)).v } });
+            while (st as usize) != 0 && ((unsafe { (*st).kind }) == TY_VIEW || (unsafe { (*st).kind }) == TY_MUT_VIEW) {
+                st = type_get(view(thir.interner), TypeId { v: unsafe { (*st).pointee.v } });
+            }
+            if (st as usize) != 0 && (unsafe { (*st).def as usize }) != 0 {
+                let dsv = interner_get(str_in, StrId { v: unsafe { (*(*st).def).name.v } });
+                rfl_buf_push_sv(mut_view(*b), view(dsv));
+                own_push_args(mut_view(*b), thir, str_in, args, 0, n - own_n);
+                rfl_buf_push_lit(mut_view(*b), ".");
+            }
+        }
+    }
+    // Impl members are renamed to unique names; the written one is kept aside.
+    let wp = thir_get_orig_item_name(thir, orig);
+    let name_v = if (wp as usize) != 0 { unsafe { *wp } } else { unsafe { (*orig).name.v } };
+    let sv = interner_get(str_in, StrId { v: name_v });
+    rfl_buf_push_sv(mut_view(*b), view(sv));
+    if own_n > 0 && n >= own_n {
+        own_push_args(mut_view(*b), thir, str_in, args, n - own_n, n);
+    }
+}
+
+fn own_push_args(b: mut_view<RflBuf>, thir: view<Thir>, str_in: view<StrInterner>, args: view<[32]u32>, from: usize, to: usize) {
+    rfl_buf_push_lit(mut_view(*b), "<");
+    let mut i = from;
+    while i < to {
+        if i > from {
+            rfl_buf_push_lit(mut_view(*b), ", ");
+        }
+        rfl_fmt_type(mut_view(*b), TypeId { v: (*args)[i] }, view(thir.interner), str_in, 0u32);
+        i = i + 1;
+    }
+    rfl_buf_push_lit(mut_view(*b), ">");
+}
+
+// T558a: a closure captures a value of a generic type by copy when a `Copy` bound is in scope (typeck, `tc_is_copy_here`),
+// and can then be called repeatedly. In an instance that breaks the bound the closure would give the value away on each
+// call, so building it is an error there.
+fn own_check_copied_captures(body: view<MirBody>, thir: view<Thir>, sink: mut_view<DiagSink>, str_in: view<StrInterner>) {
+    let mut b: usize = 0;
+    while b < body.bb_count && sink.errors == 0 {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE {
+                let ty = unsafe { own_place_type(body, thir, view((*st).place)) };
+                if own_copies_non_copy_capture(ty.v, thir, str_in) {
+                    let loc = unsafe { own_span_copy(view((*st).location)) };
+                    emit_own_diag(mut_view(*sink), false, loc, false, Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 });
+                    return;
+                }
+            }
+            s = s + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fn own_copies_non_copy_capture(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
+    let t = type_get(view(thir.interner), TypeId { v: ty_v });
+    if ty_v == 0u32 || (t as usize) == 0 || (unsafe { (*t).kind }) != TY_CLOSURE {
+        return false;
+    }
+    let n = unsafe { (*t).capture_count };
+    let mut i: usize = 0;
+    while i < n {
+        let cp = unsafe { closure_cap_at((*t).captures as *const ClosureCapture, i) };
+        if (unsafe { (*cp).mode }) == CAP_COPY {
+            let f = type_copy_facts(TypeId { v: unsafe { (*cp).ty.v } }, thir, str_in, false);
+            if !f.ok && f.stable {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn own_check_init_in_scope(
     it: *const HirItem,
     body: mut_view<MirBody>,
     thir: view<Thir>,

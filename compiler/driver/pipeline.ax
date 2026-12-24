@@ -564,6 +564,22 @@ use compiler.driver.opts.driver_parse_safety_profile
 use compiler.driver.opts.driver_parse_panic_strategy
 use compiler.driver.opts.derive_file_stem_sv
 use compiler.driver.opts.derive_default_output_path
+use compiler.driver.opts.derive_default_output_path_for
+use compiler.driver.opts.DriverTarget
+use compiler.driver.opts.driver_target
+use compiler.driver.opts.TARGET_OS_LINUX
+use compiler.driver.opts.TARGET_OS_WINDOWS
+use compiler.driver.target_linux.LinuxScan
+use compiler.driver.target_linux.linux_scan_new
+use compiler.driver.target_linux.linux_scan_free
+use compiler.driver.target_linux.linux_scan_body
+use compiler.driver.target_linux.linux_check_request
+use compiler.driver.target_linux.linux_check_declarations
+use compiler.driver.target_linux.linux_check_reached
+use compiler.driver.target_linux.linux_report_command
+use compiler.driver.target_linux.linux_prepare_object
+use compiler.driver.target_linux.linux_link
+use compiler.driver.target_linux.linux_write_image
 use compiler.driver.opts.emit_driver_diag
 use compiler.driver.opts.driver_parse_u32_decimal
 use compiler.driver.opts.driver_options_new
@@ -1168,7 +1184,11 @@ fn pipe_mem_json(ctx: view<PipelineCtx>, dopts: view<DriverOptions>, total: view
     } else {
         mem_push_lit(mut_view(*out), "-O0");
     }
-    mem_push_lit(mut_view(*out), "\",\"target\":\"x86_64-windows\"");
+    if ctx.target.os == TARGET_OS_LINUX {
+        mem_push_lit(mut_view(*out), "\",\"target\":\"x86_64-linux\"");
+    } else {
+        mem_push_lit(mut_view(*out), "\",\"target\":\"x86_64-windows\"");
+    }
     mem_json_key(mut_view(*out), "total_elapsed_us", total_ns / 1000u64);
     mem_json_key(mut_view(*out), "peak_arena_bytes", total.peak_arenas);
     // T779: `peak_mem` is the deterministic `heap_peak` (bytes requested through the host heap); only a compiler built without
@@ -1249,6 +1269,7 @@ fn pipe_set_arena_chunk(a: mut_view<Arena>, chunk: usize) {
 
 fn pipeline_ctx_apply_opts(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>) {
     ctx.low_memory = dopts.low_memory;
+    ctx.target = driver_target(view(dopts.target));
     ctx.max_memory_bytes = dopts.max_memory_bytes;
     if dopts.low_memory && !ctx.low_mem_applied {
         ctx.low_mem_applied = true;
@@ -2018,6 +2039,8 @@ pub struct PipelineCtx {
     pub invalid_profile: bool,
     pub eff_safety_profile: u32,
     pub eff_panic_strategy: u32,
+    // T651b (SPEC-80): the system the output is for, from `--target`.
+    pub target: DriverTarget,
     pub pkg_forbid_unsafe: bool,
     pub eff_target_features: u64,
     pub hardening_flags: u32,
@@ -2131,6 +2154,7 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.invalid_profile = false;
     ctx.eff_safety_profile = SAFETY_PROFILE_SYSTEM;
     ctx.eff_panic_strategy = PANIC_STRATEGY_ABORT;
+    ctx.target = DriverTarget { os: TARGET_OS_WINDOWS };
     ctx.pkg_forbid_unsafe = false;
     ctx.eff_target_features = X64_FEATURE_BASELINE;
     ctx.hardening_flags = 0u32;
@@ -2521,13 +2545,14 @@ struct PipeStdLits {
     std_disp: StrView,
     host_mod: StrView,
     sys_prefix: StrView,
-    win_prefix: StrView,
+    // The host providers of the target system (AXS-ELFS-057).
+    provider_prefix: StrView,
     host_fn_prefix: StrView,
     host_word: StrView,
-    windows: StrView,
 }
 
-fn pipe_std_lits(arena: mut_view<Arena>) -> PipeStdLits {
+fn pipe_std_lits(arena: mut_view<Arena>, target: DriverTarget) -> PipeStdLits {
+    let providers: str = if target.os == TARGET_OS_LINUX { "std.sys.linux." } else { "std.sys.windows." };
     PipeStdLits {
         kw_module: pipe_lit(mut_view(*arena), "module"),
         kw_use: pipe_lit(mut_view(*arena), "use"),
@@ -2546,10 +2571,9 @@ fn pipe_std_lits(arena: mut_view<Arena>) -> PipeStdLits {
         std_disp: pipe_lit(mut_view(*arena), "<std>/"),
         host_mod: pipe_lit(mut_view(*arena), "std.core.host"),
         sys_prefix: pipe_lit(mut_view(*arena), "std.sys."),
-        win_prefix: pipe_lit(mut_view(*arena), "std.sys.windows."),
+        provider_prefix: pipe_lit(mut_view(*arena), providers),
         host_fn_prefix: pipe_lit(mut_view(*arena), "__ax_host_"),
         host_word: pipe_lit(mut_view(*arena), "host"),
-        windows: pipe_lit(mut_view(*arena), "windows"),
     }
 }
 
@@ -3537,8 +3561,8 @@ fn pipe_std_resolve_use(
     true
 }
 
-// A linked Windows image is being built (`build` of an exe or dll): host intrinsics need their provider modules.
-fn pipe_wants_host_providers(ctx: view<PipelineCtx>, dopts: view<DriverOptions>, lits: view<PipeStdLits>) -> bool {
+// A linked image is being built (`build` of an exe or dll): host intrinsics need their provider modules.
+fn pipe_wants_host_providers(ctx: view<PipelineCtx>, dopts: view<DriverOptions>) -> bool {
     if ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL {
         return false;
     }
@@ -3554,9 +3578,6 @@ fn pipe_wants_host_providers(ctx: view<PipelineCtx>, dopts: view<DriverOptions>,
     }
     if kind != ARTIFACT_EXE && kind != ARTIFACT_DLL {
         return false;
-    }
-    if dopts.target.len > 0 && (dopts.target.ptr as usize) != 0 {
-        return pipe_sv_contains_bytes(view(dopts.target), lits.windows.ptr, lits.windows.len);
     }
     true
 }
@@ -3602,7 +3623,7 @@ fn pipe_add_host_providers(
         while ei < index.count {
             let e = unsafe { std_index_entry_at(index.entries, ei) };
             let mp = StrView { ptr: unsafe { (*e).module_path.ptr }, len: unsafe { (*e).module_path.len } };
-            if pipe_sv_starts_with(view(mp), view(lits.win_prefix)) {
+            if pipe_sv_starts_with(view(mp), view(lits.provider_prefix)) {
                 let etext = StrView { ptr: unsafe { (*e).text.ptr }, len: unsafe { (*e).text.len } };
                 let mut edefs = pipe_svl_new();
                 let etoks = pipe_tc_get(mut_view(*tc), view(etext));
@@ -3668,7 +3689,7 @@ fn pipe_std_on_demand(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>, tc
     if ctx.proj.std_root.len == 0 {
         return true;
     }
-    let lits = pipe_std_lits(mut_view(ctx.proj.arena));
+    let lits = pipe_std_lits(mut_view(ctx.proj.arena), ctx.target);
     let mut provided = pipe_svl_new();
     let mut index = std_index_new();
     let mut handled = pipe_svl_new();
@@ -3682,7 +3703,7 @@ fn pipe_std_on_demand(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>, tc
         pipe_collect_module_headers(mut_view(ctx.proj.arena), mut_view(provided), ptoks);
         pi = pi + 1;
     }
-    let native = pipe_wants_host_providers(view(*ctx), dopts, view(lits));
+    let native = pipe_wants_host_providers(view(*ctx), dopts);
     let is_free_or_kern = ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL;
     let mut fi: usize = 0;
     loop {
@@ -5861,7 +5882,10 @@ fn driver_execute_inspect_ctx(
 
     if ek == EMIT_OBJ {
         let ok = pipeline_run_stages(mut_view(*ctx), dopts, STAGE_TYPECK, mut_view(*out_buf));
-        if !ok {
+        if ok && ctx.target.os == TARGET_OS_LINUX {
+            linux_report_command(mut_view(ctx.sess.diag_sink), "object files", "build an executable, or remove --target");
+            rc = AX_EXIT_DIAG;
+        } else if !ok {
             rc = AX_EXIT_DIAG;
         } else {
             let mut obj = objmodel_new();
@@ -10439,6 +10463,12 @@ fn driver_emit_objmodel_filtered_ex(
     if session_has_errors(view(ctx.sess)) {
         return false;
     }
+    let for_linux: bool = ctx.target.os == TARGET_OS_LINUX && is_build_mode && !for_lib && !for_obj;
+    let unhosted: bool = ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL;
+    if for_linux && !linux_check_declarations(mut_view(ctx.sess.diag_sink), view(ctx.sess.interner), ctx.hir.items,
+        ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unhosted) {
+        return false;
+    }
     let text_name_sv = pipe_str_in_arena(mut_view(ctx.backend_arena), 132, 5);
     let rdata_name_sv = pipe_str_in_arena(mut_view(ctx.backend_arena), 137, 6);
     let mut text_id_v: u32 = 0u32;
@@ -11061,6 +11091,48 @@ fn driver_emit_objmodel_filtered_ex(
         }
     }
 
+    // T651b (AXS-ELFS-058): what Linux does not have yet is an error at the place the program uses it, before any
+    // code is generated. A body that `--low-memory` has released is built once more for the scan.
+    if for_linux {
+        let mut scan = linux_scan_new();
+        let mut si: usize = 0;
+        while si < fn_count {
+            let mut sbody = unsafe { *pipe_mir_body_ptr_at(bodies_buf, si) };
+            let rebuild: bool = use_low_mem_stream && (sbody as usize) == 0;
+            if rebuild {
+                sbody = pipe_build_item_body(
+                    mut_view(*ctx),
+                    mut_view(low_mem_mir_arena),
+                    mut_view(opt_scratch),
+                    run_drop_elab,
+                    run_opt,
+                    unsafe { *pipe_hir_item_ptr_at(items_buf, si) },
+                    thir_ptr,
+                    hir_ptr,
+                    str_in_ptr,
+                    db_ptr
+                );
+                backend_fn_arena_reset(mut_view(opt_scratch), poison_s);
+            }
+            linux_scan_body(mut_view(scan), si as u32, sbody as *const MirBody);
+            if rebuild {
+                backend_fn_arena_reset(mut_view(low_mem_mir_arena), poison_s);
+            }
+            si = si + 1;
+        }
+        let supported = linux_check_reached(mut_view(scan), mut_view(ctx.sess.diag_sink), view(ctx.sess.interner),
+            ctx.hir.items, ctx.host_fid.v, ctx.proj.files as *const ProjectFile, ctx.proj.file_count, items_buf, fn_count);
+        linux_scan_free(mut_view(scan));
+        if !supported {
+            if !use_low_mem_stream {
+                pipe_release_all_mir_bodies(bodies_buf, body_arenas_buf, body_owned_buf, fn_count, poison_s);
+            }
+            pipe_poison_and_destroy_arena(mut_view(low_mem_mir_arena), poison_s);
+            pipe_poison_and_destroy_arena(mut_view(opt_scratch), poison_s);
+            return false;
+        }
+    }
+
     if !use_low_mem_stream {
         pipe_poison_and_destroy_arena(mut_view(opt_scratch), ctx.debug_poison_arenas);
     }
@@ -11128,7 +11200,10 @@ fn driver_emit_objmodel_filtered_ex(
         mut_view(placed_slots)
     );
 
-    pipe_emit_tls_statics(mut_view(*ctx), filter_fid_v, mut_view(*obj));
+    // A Linux image has no thread_local data: the program declares none (checked above) and uses none of std's.
+    if !for_linux {
+        pipe_emit_tls_statics(mut_view(*ctx), filter_fid_v, mut_view(*obj));
+    }
     bt0 = bt_add(mut_view(*ctx), BT_CONSTS, bt0);
     let mut lower_acc: [5]u64 = [0u64, 0u64, 0u64, 0u64, 0u64];
     let lower_ns = unsafe { address_of_mut(lower_acc[0]) };
@@ -11968,6 +12043,10 @@ fn driver_emit_objmodel_filtered_ex(
         }
     }
 
+    if for_linux {
+        linux_prepare_object(mut_view(*obj), mut_view(ctx.backend_arena), SectionId { v: text_id_v }, unhosted);
+    }
+
     coff_buf_free(mut_view(drectve_buf));
     let _ = bt_add(mut_view(*ctx), BT_OBJFIN, bt0);
     true
@@ -12066,6 +12145,13 @@ fn driver_execute_run_ctx(
     out_buf: mut_view<DiagBuffer>,
     err_buf: mut_view<DiagBuffer>
 ) -> i32 {
+    if driver_target(view(dopts.target)).os == TARGET_OS_LINUX {
+        ctx.target = driver_target(view(dopts.target));
+        linux_report_command(mut_view(ctx.sess.diag_sink), "`run` from this system",
+            "use `build --target x86_64-linux <file> -o <name>` and run <name> on Linux");
+        driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+        return AX_EXIT_USAGE;
+    }
     let ok = pipeline_run_stages(mut_view(*ctx), dopts, STAGE_INTERP, mut_view(*out_buf));
     if ctx.invalid_profile {
         driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
@@ -14008,6 +14094,7 @@ fn driver_execute_build_into_ctx(
        !sv_ends_with_mir(view(dopts.input_file)) &&
        dopts.emit_kind != EMIT_OBJ &&
        dopts.format_kind != FORMAT_BIN &&
+       ctx.target.os != TARGET_OS_LINUX &&
        (!dopts.has_explicit_kind || dopts.artifact_kind == ARTIFACT_EXE) {
         let mut lm_rc: i32 = AX_EXIT_OK;
         if driver_build_low_memory_per_module(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf), mut_view(lm_rc)) {
@@ -14047,13 +14134,31 @@ fn driver_execute_build_into_ctx(
     if (eff_kind != dopts.artifact_kind && !dopts.has_explicit_kind) ||
        (ctx.proj.has_manifest && ctx.proj.manifest.name.len > 0) {
         let stem = derive_file_stem_sv(view(dopts.input_file));
-        let def_from_in = derive_default_output_path(mut_view(ctx.backend_arena), view(stem), dopts.artifact_kind);
+        let def_from_in = derive_default_output_path_for(mut_view(ctx.backend_arena), view(stem), dopts.artifact_kind, ctx.target);
         if sv_eq(view(out_path), view(def_from_in)) {
             let mut eff_stem = stem;
             if ctx.proj.has_manifest && ctx.proj.manifest.name.len > 0 {
                 eff_stem = ctx.proj.manifest.name;
             }
-            out_path = derive_default_output_path(mut_view(ctx.backend_arena), view(eff_stem), eff_kind);
+            out_path = derive_default_output_path_for(mut_view(ctx.backend_arena), view(eff_stem), eff_kind, ctx.target);
+        }
+    }
+
+    if ctx.target.os == TARGET_OS_LINUX {
+        let mut foreign = sv_empty();
+        let mut fpi: usize = 1;
+        while fpi < dopts.pos_argc {
+            let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, fpi);
+            if sv_is_obj_or_archive(view(arg_sv)) {
+                foreign = arg_sv;
+                break;
+            }
+            fpi = fpi + 1;
+        }
+        if !linux_check_request(mut_view(ctx.sess.diag_sink), eff_kind, ctx.eff_panic_strategy != PANIC_STRATEGY_ABORT,
+            view(foreign), dopts.rt_obj.len > 0, dopts.lib_dir_count != 0 || dopts.lib_name_count != 0) {
+            driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+            return AX_EXIT_DIAG;
         }
     }
 
@@ -14291,6 +14396,7 @@ fn driver_execute_build_into_ctx(
             user_file_count > 1 &&
             user_file_count <= 16 &&
             dopts.format_kind != FORMAT_BIN &&
+            ctx.target.os != TARGET_OS_LINUX &&
             !pipe_has_fixed_items(view(*ctx));
 
         let mut obj = objmodel_new();
@@ -14445,7 +14551,21 @@ fn driver_execute_build_into_ctx(
                 let entry_cname: *const u8 = if fs_exe { pipe_find_entry_cname(mut_view(*ctx)) } else { 0 as *const u8 };
 
                 let no_extra_inputs: bool = extra_input_count == 0 && dopts.lib_dir_count == 0 && dopts.lib_name_count == 0 && attr_lib_count == 0;
-                if dopts.format_kind == FORMAT_BIN {
+                if ctx.target.os == TARGET_OS_LINUX {
+                    // T651b: every Linux build links the one object with `compiler.elf` (AXS-ELFS-056); `-l`, `-L`,
+                    // foreign inputs and `@link` were rejected above. 0 is the default stack of `compiler.elf`.
+                    let linux_stack: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 0u32);
+                    if !linux_link(mut_view(obj), entry_cname, linux_stack as u64, mut_view(pe_buf), sink_ptr) {
+                        rc = AX_EXIT_DIAG;
+                    } else {
+                        if (out_artifact as usize) != 0 {
+                            coff_buf_put_bytes(unsafe { mut_view(*out_artifact) }, pe_buf.ptr as *const u8, pe_buf.len);
+                        }
+                        if write_to_disk && !linux_write_image(view(pe_buf), view(out_path), mut_view(ctx.sess.diag_sink)) {
+                            rc = AX_EXIT_DIAG;
+                        }
+                    }
+                } else if dopts.format_kind == FORMAT_BIN {
                     // T528a (ADR-0065 D1): flat raw image linked from the ObjModel (64-bit addresses); extra `.obj` only.
                     if dopts.lib_dir_count != 0 || dopts.lib_name_count != 0 || attr_lib_count != 0 {
                         pipe_report_format_unsupported(mut_view(*ctx));
