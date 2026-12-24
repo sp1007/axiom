@@ -30,6 +30,7 @@ the whole cache byte by byte whenever `expr_methods` has grown.
 ## Acceptance
 - [ ] The compiled bundle is byte-identical with the compilers before and after the change (`-O0` and `-O1`); `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; `check` gives the same output on every file of `tests/ui`.
 - [ ] CPU time of a self-build at least 10 % lower than before the task.
+- [ ] CPU time of `verify_mir_own` on the bundle, clearing included, at least three times lower than at b002fc69 (carried over from T799h, which reached 2.85).
 - [ ] The new profile is in the report: the ten largest functions per program, and for each whether its work is needed.
 - [ ] memgate PASS; task gate passes; report `_workspaces/reports/T799i-report.md` with exact `## Files changed`.
 
