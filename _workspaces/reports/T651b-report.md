@@ -71,7 +71,9 @@ Not fixed, not specific to Linux: a std function that is only named in a `[f; n]
 the Linux diagnostic; any other such std function still gives the link error that Windows gives. Needs a follow-up task.
 
 ### Evidence, round 1
-(results table follows)
+(note of the orchestrator, 2026-12-25: the implementer was stopped here by the quota; the results are those of the check, `T651b-qa.md`, round 1.)
+Correction to F4 from the check: the raw image is byte-identical to the one without `--target` only for some programs; when a program can panic, the panic trap sits at another place.
+`round1-gate.log` is not evidence (it ran the frozen axiom0 and was cut off); the valid gate is `round1-qa-gate.log`.
 
 ## Files changed
 - compiler/diag/code.ax

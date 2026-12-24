@@ -1,10 +1,12 @@
 # T799n report
 
 ## Summary
-(in progress)
+(verification running: real build and taskgate)
 
 ## Files changed
 - tools/bootstrap.py
 - tools/axtest.py
-- tools/tests/build_axiomc/test_seed_select.py
+- tools/taskgate.py
 - tools/tests/axtest/test_cache.py
+- tools/tests/build_axiomc/test_seed_select.py
+- tools/tests/taskgate/test_taskgate.py

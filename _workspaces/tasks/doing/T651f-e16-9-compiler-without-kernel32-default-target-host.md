@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T651b, T651e]
 priority: 12
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/target_linux.ax, tests/selfhost/bundle_common.py, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/driver/default_target, tools/bootstrap.py]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014, REQ-OWNER-012]
 timeout_min: 300
+started: 2026-12-25 05:19:13
+agent: T651f-impl
 ---
 # T651f — E16.9 — The compiler has no direct kernel32 calls; the default target is the host; the compiler bundle has a target
 
@@ -45,3 +47,5 @@ The compiler source can be compiled for Linux, and commands need no `--target` o
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-23 orchestrator: execute permission of output files added (left open by T066b)
+- 2026-12-25 05:19:13 started (attempt 1) T651f-impl
+- 2026-12-25 orchestrator: tools/bootstrap.py is being changed by T799n; touch it only after T799n is accepted (a message will say so)

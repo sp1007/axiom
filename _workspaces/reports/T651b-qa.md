@@ -101,3 +101,55 @@ Must fix: F1 (stack alignment at a freestanding `@entry`; own test fails), F2 (`
 F3 (`ExitProcess` hijacked), F4 (`--format bin`), F5 (`.o`/`.so` ignored), F6 (`@at` let message), F7 (evidence).
 
 VERDICT: FAIL round=0
+
+## Round 1
+
+Compiler: `build-snap-T651b/build/axiomc2.exe`, sha256 `f1f765598199e1de...`, HEAD 975dcb80 plus the change set.
+`pregate-build.log`: FIXED-POINT (O1) OK, STAGE0-GUARD OK (built by the orchestrator, not by me).
+
+### Findings of round 0
+
+| | Result |
+|---|---|
+| F1 | Fixed. `freestanding.test` and the `f32x4` entry pass; `-> i32` and `-> u32` entries end with their value (42, 77); `--profile kernel` works; a `@naked` entry is bound directly (`e_entry` = `go`, exit 9). AXS-ELFS-004 and -038 say so. |
+| F2 | Fixed by refusal. `--hardened --stack-protector none`, the advice of the message, builds and runs; the reverse order is refused with the same advice. |
+| F3 | Fixed. See "names" below. |
+| F4 | Fixed. A raw image is written; hosted `--format bin` is still refused. In my sample the image differs from the one without `--target` only in where the panic trap lies, so the report's "byte-identical" holds only for some programs. |
+| F5 | Fixed. Also refused: `x.O`, `x.So`, `libc.so.6`, `a/b.dll`, `x.LIB`. `lib.so.d/p.ax` and `-o out.so` still build. |
+| F6 | Fixed. Place and advice also for a binding without a value, in a generic function and in a closure; a function held by a struct static, an `extern` table or `[f; 2]`. Ordinary `n as *mut T` casts are not refused, and `@at` in a freestanding image works. |
+| F7 | The implementer's results table is empty and `round1-gate.log` is not valid. Replaced by my gate: `round1-qa-gate.log` and `.json`. |
+
+**Names (F3).** Same result as expected on Linux at -O0 and -O1: function pointer, recursion, generic, closure, `extern "C"`,
+static and static mut, `@no_mangle ExitProcess` and `_start`, two modules that each define `ax_main`, and a program
+function `axiom_panic` next to a real panic (101, message intact). `--low-memory` gives the same bytes.
+`@no_mangle ax_main` is a duplicate-symbol error, as on Windows.
+
+### Task gate
+`python tools/taskgate.py --task T651b --compiler build/axiomc2.exe --build-dir build --exclude-requires axiom0-internal -j 2`
+-> `TASKGATE T651b exit=0`: 227 ids (own 19, affected 187, smoke 37; overlapping), `TOTAL 337 PASS 335 FAIL 0 SKIP 2`,
+0 cached, BASELINE OK, archcheck 0 violations, MEMGATE PASS (5 workloads, heap_peak at most +0.8 %), WEAK-NATIVE 0 in the
+task's tests. SKIP: `selfhost/drop/drop_oracle.test`, `unit/diag/diag_unit.test`. Affected set: the tool's derivation from the
+changed files; 42 heavy selfhost ids are deferred to the periodic full run.
+
+### Other checks
+
+| Check | Result |
+|---|---|
+| Windows bytes against the cached compiler of exactly this HEAD: 73 programs x 4 modes | 280 identical, 0 different, 12 refused identically |
+| Existing run/std tests built for Linux, 300 picked, seed 404 | 245 OK, 52 refused, 2 without `main`, 1 bad (`process_memory`, known, T651e) |
+| The same, seed 23 | 232 OK, 64 refused, 3 without `main`, 1 bad (the same) |
+| `taskctl changes T651b` | no REFUSED |
+
+Test added: case `user_panic_name` in `qa_linux_x64.py`. The gate ran the file without it; run alone with the final compiler: PASS 5 cases.
+
+### Not checked
+A full build of my own, Linux without WSL, the 42 deferred ids, `extern "interrupt"` handlers.
+
+### Follow-ups (older or minor)
+- Windows: a program function named `axiom_panic` makes a later panic crash (0xC0000005), and one named `ax_main` is a
+  duplicate-symbol error. Same class as F3; the renaming could serve Windows too.
+- A project directory whose name ends in `.a` or contains `.so.` (`v.so.1`) is refused as a library; `.a` fails on Windows too.
+- A std function only named in a table or `[f; n]` is not emitted on any target (also in the implementer's report).
+- The follow-ups of round 0 stay open. The logs of T524, T557, T577 and T790 in the artifacts directory do not belong to this task.
+
+VERDICT: PASS round=1

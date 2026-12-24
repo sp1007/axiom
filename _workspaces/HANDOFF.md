@@ -6,7 +6,7 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 ## Tóm tắt
 - `main`: chỉ có việc đã đạt QA. Nhánh `wip/handover`: thêm phần đang làm dở, chưa được duyệt; không merge nguyên nhánh vào `main`.
 - Bắt đầu: đọc file này, `CLAUDE.md`, rồi báo cáo của task trong `_workspaces/reports/`.
-- Ưu tiên: chạy được trên Ubuntu trước (T651b → T651f → T651g), chỉ sau lỗi an toàn bộ nhớ và lỗi cho kết quả sai.
+- Ưu tiên: chạy được trên Ubuntu trước (T651f → T651g → T651h), chỉ sau lỗi an toàn bộ nhớ và lỗi cho kết quả sai.
 
 ## First steps
 1. `git fetch`, then look at the unfinished work: `git diff origin/main...origin/wip/handover --stat`. Take the files of one task at a time
@@ -35,7 +35,7 @@ State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-re
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651b | `axiomc build --target x86_64-linux` | fix round 1 done (F1-F7 of the check), fixed point and memgate pass | check round 1 -> accept -> T651f |
+| T651f | the compiler itself without direct kernel32 calls; default target = host | T651b is accepted (3cb71465); implementation started | finish -> check -> accept -> T651g (fixed point on Ubuntu) |
 | T558i | a closure that moves a capture out is called once only | implementation COMPLETE (111 files, task gate 1419 pass) | check round 0 in a fresh snapshot -> accept |
 | T799m | GNU ld image crashes after unwinding through inline-asm frames; oracle lacks two host providers | root cause being looked for; evidence in the task file | finish -> check -> accept -> tier-1 sweep again |
 | T799n | build hashes the whole compiler cache to pick a seed; `axtest` accepts an empty selection | implementation started | finish -> check -> accept |
@@ -129,3 +129,5 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
   (5) `v.x = ..` on a captured `mut_view` parameter and asm `out(..)` into a captured variable are refused by the verifier; (6) `own_term_successors` keeps only 16 successors of a switch: check long `match` tables (possible silent hole, HIGH).
 - Sweep 16: `_workspaces/reports/fullrun-16.md`; one real regression, T799m.
 - `tools/taskgate.py` without `--compiler` silently tests the frozen `axiom0` (2 GB per process, no Linux target): a gate run is only evidence when its JSON names `axiomc2.exe`. Make the default an error or `axiomc2` (seen 2026-12-25, T651b).
+- T651b check (2026-12-25): (1) Windows: a program function named `axiom_panic` makes a later panic crash, one named `ax_main` fails to link (Linux renames them, Windows does not; HIGH);
+  (2) a project directory whose name ends in `.a` or contains `.so.` is refused as a library for Linux; (3) a std function that is only named in a `[f; n]` array or a static table is not emitted (`AX_LINK_UNDEFINED_SYMBOL`, both systems).

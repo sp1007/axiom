@@ -49,6 +49,24 @@ fn main() -> i32 {
 }
 """
 
+# The same for the runtime's panic function, by a function, a static and a function pointer; a real panic still ends with 101.
+USER_PANIC_NAME = """use std.io.println
+
+fn axiom_panic(x: i32) -> i32 { x + 1 }
+fn twice<T>(x: T) -> T { x }
+fn ax_main(n: i32) -> i32 { if n == 0 { 0 } else { ax_main(n - 1) + 1 } }
+static __ax_linux_stack0: i32 = 5
+
+fn main() -> i32 {
+    let f = axiom_panic
+    let c = |x: i32| -> i32 { ax_main(x) + 1 }
+    let r = f(1) + twice(axiom_panic)(2) + c(3) + __ax_linux_stack0
+    if r == 14 { println("names") }
+    let a = [1, 2, 3]
+    a[r as usize]
+}
+"""
+
 # The kernel enters an ELF image with rsp % 16 == 0; a function called with `call` has rsp % 16 == 8.
 ENTRY_SIMD = """use std.simd.f32x4
 
@@ -81,6 +99,7 @@ CASES = (
     ("stack_protector", BUFFER, ["--stack-protector", "strong"], True, 42, b"start\nend\n"),
     ("hardened", BUFFER, ["--hardened"], True, 42, b"start\nend\n"),
     ("user_exit_process", USER_NAME, [], False, 4, b"after\n"),
+    ("user_panic_name", USER_PANIC_NAME, [], False, 101, b"names\n"),
     ("entry_simd", ENTRY_SIMD, ["--profile", "freestanding"], False, 12, b""),
 )
 
