@@ -128,3 +128,4 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
   (3) the interpreter refuses some calls through an `F: Fn` parameter with `AX_VERIFY_CALL_SIGNATURE`, native code runs them; (4) `let z = *r` in a closure that captures a `view` parameter drops the caller's value again (T588);
   (5) `v.x = ..` on a captured `mut_view` parameter and asm `out(..)` into a captured variable are refused by the verifier; (6) `own_term_successors` keeps only 16 successors of a switch: check long `match` tables (possible silent hole, HIGH).
 - Sweep 16: `_workspaces/reports/fullrun-16.md`; one real regression, T799m.
+- `tools/taskgate.py` without `--compiler` silently tests the frozen `axiom0` (2 GB per process, no Linux target): a gate run is only evidence when its JSON names `axiomc2.exe`. Make the default an error or `axiomc2` (seen 2026-12-25, T651b).

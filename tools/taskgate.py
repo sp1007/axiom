@@ -17,6 +17,9 @@ Runs, deduplicated and in one `axtest.py` invocation with `--gate --baseline <fi
   (6) memgate   `tools/memgate.py --corpus small` (T781; ADR-0064 D6) when the change set touches `compiler/` or
       `std/`: memory baseline and ratchet of the B1-B4 corpus; a memgate failure fails the gate. Skipped (and said so)
       when the change set touches neither or the repository has no `tests/perf/memory/baseline.json`.
+The compiler under test is `--compiler` when given; otherwise `build/axiomc2` of the root (`build/axiomc2.exe` on
+Windows), and the gate stops with exit 2 when that file does not exist (T799n: axtest's own default is the frozen
+axiom0 on Windows, and a gate that tests it proves nothing). The first output line names the compiler.
 The change set defaults to the working-tree changes of the root against its HEAD (inside a QA snapshot
 `build-snap-<ID>` that is exactly the task's change set); `--range` or `--changed` override it.
 
@@ -162,7 +165,7 @@ def main(argv=None):
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--range", metavar="BASE..HEAD", help="change set = git diff BASE HEAD")
     g.add_argument("--changed", metavar="@FILE", help="change set = paths listed in FILE (one per line)")
-    ap.add_argument("--compiler", default=None, help="compiler under test (default: axtest's default)")
+    ap.add_argument("--compiler", default=None, help="compiler under test (default: <root>/build/axiomc2[.exe]; refused when missing)")
     ap.add_argument("-j", "--jobs", type=int, default=None, metavar="N",
                     help="upper bound of tests in flight (default min(cpus, 8, floor(0.7 x available RAM / 1 GB)), "
                          "at least 1, the axtest rule; T780). axtest additionally applies its memory-token scheduler")
@@ -265,12 +268,26 @@ def run_memgate(root, opts, changed):
     return rec
 
 
+def gate_compiler(given, root):
+    """The compiler a gate tests: `given` unchanged, else the self-hosted `build/axiomc2[.exe]` of `root`. Never
+    axtest's default, and never $AXIOM0 (T799n)."""
+    if given:
+        return given
+    built = root / hostenv.default_compiler_arg()
+    if not built.is_file():
+        raise GateError("no compiler under test: %s does not exist. Build it (`python tools/build_axiomc.py --out "
+                        "build`) or name one with --compiler" % built.as_posix())
+    return built.as_posix()
+
+
 def gate(opts, root):
     tests = axtest.discover(root / "tests")
     tf = find_task_file(root, opts.task)
     if tf is None:
         raise GateError("no task file for %s under _workspaces/tasks/" % opts.task)
     paths = task_paths(tf)
+    opts.compiler = gate_compiler(opts.compiler, root)
+    print("taskgate %s: compiler %s" % (opts.task, opts.compiler), file=sys.stderr, flush=True)
     # change set
     if opts.range:
         change_args = [opts.range]
@@ -634,7 +651,7 @@ def markdown_memgate_lines(m):
 
 def markdown(s):
     L = []
-    L.append("### taskgate %s (`tools/taskgate.py`)" % s["task"])
+    L.append("### taskgate %s (`tools/taskgate.py`), compiler `%s`" % (s["task"], s["compiler"]))
     L.append("")
     L.append("- root `%s`, HEAD `%s`, compiler `%s`, `-j %s` (%s)" % (
         s["root"], (s["head"] or "?")[:12], s["compiler"], s["jobs"], s.get("jobs_source") or "explicit"))
