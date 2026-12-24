@@ -218,17 +218,15 @@ def main() -> int:
     win_sys_dir = std_root / "sys" / "windows"
     host_providers_dir = tmp_dir / "host_providers"
     host_providers_dir.mkdir(parents=True, exist_ok=True)
+    # Every source of the directory is a provider, so a new one is linked without a change here. `thread.ax` and
+    # `fiber.ax` call each other's host functions and are compiled together.
+    compiled_with = {"thread.ax": ["fiber.ax"], "fiber.ax": ["thread.ax"]}
     provider_specs: list[tuple[str, list[Path]]] = [
-        ("heap", [win_sys_dir / "heap.ax"]),
-        ("io", [win_sys_dir / "io.ax"]),
-        ("fs", [win_sys_dir / "fs.ax"]),
-        ("process", [win_sys_dir / "process.ax"]),
-        ("time", [win_sys_dir / "time.ax"]),
-        # The async I/O reactor providers (`__ax_host_aio_*`, IOCP + Winsock); the async run tests (T428a) need them.
-        ("iocp", [win_sys_dir / "iocp.ax"]),
-        ("thread", [win_sys_dir / "thread.ax", win_sys_dir / "fiber.ax"]),
-        ("fiber", [win_sys_dir / "fiber.ax", win_sys_dir / "thread.ax"]),
+        (src.stem, [src, *(win_sys_dir / other for other in compiled_with.get(src.name, []))])
+        for src in sorted(win_sys_dir.glob("*.ax"))
     ]
+    if not provider_specs:
+        raise ValidationError(f"no host providers (*.ax) in {win_sys_dir}")
     provider_objs: list[Path] = []
     for mod_name, src_files in provider_specs:
         out_obj = host_providers_dir / f"{mod_name}.obj"
