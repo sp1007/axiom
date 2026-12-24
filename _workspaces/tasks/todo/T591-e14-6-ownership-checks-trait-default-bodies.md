@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
 gate_model: opus
-depends: [T558a]
+depends: [T558a, T558k]
 priority: 11
 status: todo
 attempts: 0
@@ -34,7 +34,7 @@ Reproduced at HEAD `ca4bba63` with `trait Tr { fn n(self: view<Self>) -> i32; fn
 - `check` and `build` build the MIR of every default body once, with `Self` as a type parameter bounded by the trait and its supertraits, and run the same passes
   as for a generic function: MIR verifier, capability, move/init, ownership verifier. This holds for unused traits, generic traits and `async` default methods.
 - Keep the module filter (`own_in_scope`) and the per-function scratch arena of ADR-0064.
-- Read T558a's report first: its per-instance move check in `build` may already catch the third row. The capability rows stay open.
+- T558k already repeats the move check on each instance in `build` (third and fourth row). `check` and the capability rows stay open.
 - Errors of the unsafe pass inside impl members are printed twice (`AX_UNSAFE_REQUIRED`, `AX_TRAIT_UNSATISFIED_BOUND`), because members are visited as items and as
   impl members. Report each once.
 - Check the other bodies that are no item: closures inside default bodies and associated `const` initialisers. Record the result.
@@ -54,3 +54,4 @@ Reproduced at HEAD `ca4bba63` with `trait Tr { fn n(self: view<Self>) -> i32; fn
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
+- 2026-12-24 architect (unblock-T558a cycle 2): third and fourth row: `build` rejects them since T558k (check of the instance); `check` and the capability rows stay open here

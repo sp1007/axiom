@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T794]
 priority: 11
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/selfhost/fixedpoint]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]
 timeout_min: 300
+started: 2026-12-24 06:36:44
+agent: T798-impl
 ---
 # T798 — E18.8 — `fixedpoint.test` runs parity checks on the reduced stage-1 compiler and hits a stub
 
@@ -37,3 +39,4 @@ runs are stubs. The oracle then uses that `axiomc1` for its JSON and run parity 
 
 ## Log
 - 2026-12-23 created by orchestrator (finding of T558b fix round 2)
+- 2026-12-24 06:36:44 started (attempt 1) T798-impl

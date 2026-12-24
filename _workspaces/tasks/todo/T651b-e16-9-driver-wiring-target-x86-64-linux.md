@@ -6,8 +6,8 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
 gate_model: opus
-depends: [T066b, T651, T528a, T558a, T558b]
-priority: 12
+depends: [T066b, T651, T528a, T558b, T558k]
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/lir/builder.ax, compiler/backend/session.ax, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/run/linux_x64, tests/ui/linux_target, compiler/diag/code.ax]
@@ -45,3 +45,4 @@ A programmer on Windows builds a Linux program with one option and runs it on Ub
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-24 architect (unblock-T558a cycle 2): depends T558a -> T558k (its only lines in `pipeline.ax`); priority 10, so that this task takes the file before T591, T558j and T799b

@@ -49,7 +49,8 @@ Found by T558a (report, "Found, not caused by this task", points 1 and 2):
 - [ ] `FIXED-POINT (O1) OK`; the task gate passes; report `_workspaces/reports/T558j-report.md` with exact `## Files changed`.
 
 ## Out of scope
-- Capability checks in default bodies (T591), associated types in free functions (T599), `docs/`, `bootstrap/axiom0/`.
+- Capability checks in default bodies (T591), values of an associated type (T599), `docs/`, `bootstrap/axiom0/`.
 
 ## Log
 - 2026-12-24 created by orchestrator (T558a report round 2; reproduced on HEAD)
+- 2026-12-24 architect (unblock-T558a cycle 2): depends unchanged. `pipeline.ax` is shared with T651b, which goes first. Calls on `self` whose result is `Self.Item` belong to T599

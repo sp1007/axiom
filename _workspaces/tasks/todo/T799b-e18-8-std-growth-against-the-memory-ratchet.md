@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: opus
 gate_model: sonnet
 depends: [T558a]
-priority: 11
+priority: 13
 status: todo
 attempts: 0
 paths: [compiler/driver/pipeline.ax, compiler/resolve, compiler/types/check, compiler/mir/builder.ax, tests/perf/memory, spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md]
@@ -44,3 +44,4 @@ T651l's std with the compiler of T558a takes 13925288 (+2.06 %) and fails. Each 
 
 ## Log
 - 2026-12-24 created by orchestrator (T651l-qa round 1)
+- 2026-12-24 architect (unblock-T558a cycle 2): priority 13: Linux (T651b, T651f) uses `pipeline.ax` first; the exception below keeps other gates free until then

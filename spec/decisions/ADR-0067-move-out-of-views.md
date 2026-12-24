@@ -3,6 +3,7 @@
 Status: accepted (2026-12-22, architect; owner-delegated decision). D1, D5: Type A/B (implementation and clarification of existing
 rules). D2, D3, D4: Type C (programs accepted today are rejected).
 Amended: 2026-12-23 (owner feedback, REQ-OWNER-013): D3 option 3, `match p.r` needs no `view(...)`.
+Amended: 2026-12-24 (unblock-T558a cycle 2): D6, limits of D1 until T599.
 Revisit: yes — D2 rule 2 (a move out of a `mut_view` with re-initialisation could be forbidden outright, as in Rust) and D4 rule 2
 (element-level tracking is post-v1, REQ-OWN-049).
 
@@ -21,6 +22,8 @@ Revisit: yes — D2 rule 2 (a move out of a `mut_view` with re-initialisation co
 - **D4:** `[e; N]` với `N >= 2` cần kiểu `Copy`; không được move một phần tử ra khỏi mảng bằng chỉ số.
 - **D5:** thân mặc định của phương thức trong trait phải qua đủ các bước kiểm tra ownership và capability. Hiện `build` bỏ qua, kể cả
   trường hợp trả về view tới biến cục bộ đã chết.
+- **D6 (2026-12-24):** compiler hiện gán cho giá trị `T.Item` kiểu của một tham số khác, nên có thể hỏng bộ nhớ. Đến khi T599 sửa tận gốc, giá trị
+  kiểu `T` trần không được coi là `Copy` dù có `T: Copy` (như trước nay); `W<T>` thì được.
 - **Thứ tự:** áp dụng trước cho các kiểu có thể gây lỗi bộ nhớ (có `Drop`, chứa `mut_view`, closure, tham số kiểu không có `Copy`),
   sau đó mới tới mọi kiểu không `Copy` (T594), vì mã std và compiler có thể đang sao chép các struct thường.
 
@@ -79,7 +82,7 @@ out of `mut_view` places with later re-initialisation work through run-time drop
 ## Decision
 
 **D1.** A generic body is checked once under its declared bounds and each use must satisfy those bounds (T558a). In addition `build`
-repeats the move/init check on every concrete instance, before drop elaboration, as `run` does. For T558a this is the block of its report
+repeats the move/init check on every concrete instance, before drop elaboration, as `run` does. This is the block of T558k
 in `pipe_build_item_body` (`compiler/driver/pipeline.ax`).
 
 **D2.** SPEC-11 AXS-CAP-012 rules 1 to 3. An *owner-like* type is a non-`Copy` type that, by value and transitively, has a destructor,
@@ -94,12 +97,22 @@ evaluates `e` and drops it once. (2) Moving an element out by index is rejected;
 **D5.** The default body of a trait method is an ordinary generic body with `Self` as parameter. All passes that check functions
 (unsafe, init/move, capability, MIR verifier) run on it in `check` and `build`, whether or not an impl uses it.
 
+**D6 (2026-12-24, limits until T599).** Typeck gives a value of an associated type (`Self.Item`) the type of an unrelated parameter, in any generic body and without a bound that shows it. `T: Copy` then seems to make it `Copy`.
+Following such values through the MIR was tried and lost some (T558a round 2, F11). Limiting the rule to functions with a bound on a trait with an associated type is not enough either (`unblock-T558a.md`, cycle 2). Therefore:
+1. Until T599, a bare parameter, and an array, tuple or `@repr(C)` union of one, is not `Copy` in a generic body, whatever its bounds. This is the behaviour before T558a. `W<T>` follows AXS-OWN-003. The compiler accepts no copy
+   that it rejected before T558a.
+2. Still open until T599, as before T558a: a `W` that holds a value of an associated type counts as `Copy` when the parameter does, and can be dropped twice.
+3. Two valid programs are refused until T599: a `Copy` item obtained through a default method in `f<T>` without `T: Copy`, wrapped in `W` and passed to a function with a `Copy` bound; and a closure in a trait default method that passes a
+   bare `T: Copy` by value and is called twice (`run` refused it before; `build` now agrees).
+4. T599 gives associated types an identity of their own and removes 1 to 3. The user never learns a rule for this: the plain spelling becomes correct.
+
 **Order.** D2 and D4 are enforced for owner-like types first (T589, T590, T593). T594 extends them to every non-`Copy` type after
 migrating std and compiler sources. Until then a plain struct without destructor may still be duplicated; that breaks the rule but not memory safety.
 
 | Decision | Task |
 |---|---|
-| D1 | T558a (after T528a, which edits `pipeline.ax`) |
+| D1 | T558k (instances in `build`), T558a (bounds) |
+| D6 | T558a (1), T599 (end of 1 to 3), T599c (spelling `S.Item` in free functions) |
 | D3 | T588 (before T589, so that no read-only `match` is ever rejected) |
 | D2 rule 1 | T589 |
 | D2 rules 2, 3 | T590 |

@@ -34,7 +34,7 @@ Cause named there: `scan_expr_captures` (`compiler/types/check/exprs.ax`) marks 
   ownership pass over a second list of syntax forms, so that a form added later is covered as well.
 - A closure that moves a capture out can be called once; a second call, a call in a loop, and passing it where it may be called repeatedly are errors. Reads and `Copy` captures stay callable
   as often as wanted. The programmer needs no annotation; the message names the captured value and says what to write instead.
-- Captured generic values follow the rules of T558a (F8 there: a `W<T>` with `T: Copy` in scope stays callable).
+- Captured generic values follow the rules of T558a (F8 there: a `W<T>` with `T: Copy` in scope stays callable; a bare `T: Copy` waits for T599).
 
 ## Acceptance
 - [ ] `tests/ui/closure_capture`: one error test for each form above, with the exact code and place; a valid counterpart for each (`Copy`, read only, called once).
@@ -47,3 +47,4 @@ Cause named there: `scan_expr_captures` (`compiler/types/check/exprs.ax`) marks 
 
 ## Log
 - 2026-12-24 created by orchestrator (T558a-qa round 1; reproduced on HEAD)
+- 2026-12-24 architect (unblock-T558a cycle 2): order: after T558a, before T599 (same files). T558a decides captures with `tc_is_copy_here`; a captured bare `T: Copy` is moved until T599, as at HEAD, so no test here may need it twice
