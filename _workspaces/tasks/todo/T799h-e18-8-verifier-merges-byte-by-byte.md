@@ -1,0 +1,39 @@
+---
+id: T799h
+title: E18.8 — The ownership verifier copies and merges its state byte by byte
+phase: P18-compiler-architecture-2-0
+owner: axiom-semantics
+reviewer: axiom-qa
+model: sonnet
+gate_model: opus
+depends: [T799e]
+priority: 10
+status: todo
+attempts: 0
+paths: [compiler/verify/verifier.ax, tests/perf/own_scaling]
+spec: [spec/SPEC-76-performance-contract.md]
+covers: [REQ-OWNER-014]
+---
+# T799h — E18.8 — The ownership verifier copies and merges its state byte by byte
+
+## Goal
+`verify_mir_own` (`compiler/verify/verifier.ax`) keeps a state per block and local and copies and merges it byte by byte: about 20 s of a self-build of 111 s, about two thirds of it in the byte loops. It is the largest single place left.
+
+## Scope
+- Copy and merge by words, or skip blocks whose input did not change. The verifier checks exactly the same facts and reports the same errors in the same order; nothing is skipped to save time.
+- The interpreter rejects misaligned word access through raw pointers: rows must be aligned to 8 bytes, and a tail shorter than a word is handled.
+
+
+## Acceptance
+- [ ] The compiled bundle is byte-identical with the compilers before and after the change (`-O0` and `-O1`); `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; `check` gives the same output on every file of `tests/ui`.
+- [ ] CPU time in `verify_mir_own` on the bundle at least three times lower; whole self-build before and after in the report.
+- [ ] Broken MIR of every kind that the verifier has a check for is still rejected, also when the bad local is the last one, sits at a word border or in a block with 1, 7, 8, 9, 63, 64 and 65 locals.
+- [ ] The same tests pass in the interpreter.
+- [ ] memgate PASS; task gate passes; report `_workspaces/reports/T799h-report.md` with exact `## Files changed`.
+
+## Notes
+- Evidence: `_workspaces/reports/T799-profile.md`, sections 3 and 10. Measure with `tools/bench/compile_speed` (T799), alternating runs. Owner, 2026-12-24: find the functions that still cost much and fix them.
+- Trap: casts like `address_of(x.first_field) as *Struct` break when a field is added, because the compiler sorts struct fields.
+
+## Log
+- 2026-12-24 created by orchestrator (owner request)
