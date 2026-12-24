@@ -25,10 +25,14 @@ All on a snapshot of HEAD `bfabde0b` plus this change set.
 | `python tests/ui/linux_target/linux_target.py build/axiomc.exe . <tmp>` | PASS 25 cases |
 | Windows output, compiler of HEAD `bfabde0b` vs new one: 11 programs at `-O0`, `-O1`, `-O1 --low-memory` | 31 identical, 0 differ, 2 fail to build with both (first finding below) |
 | `python tools/archcheck.py` | 0 violations |
-| `python tools/taskgate.py --task T651b -j 2 --extra selfhost/driver selfhost/obj_link_driver run/linux_x64 ui/linux_target` | see "Task gate" |
+| `python tools/taskgate.py --task T651b -j 2 --extra selfhost/driver selfhost/obj_link_driver run/linux_x64 ui/linux_target` | PASS: 229 ids, 337 results, 337 PASS, 0 FAIL, 0 SKIP; baseline OK; archcheck clean; memgate small PASS; 2524 s |
+| `python tools/axtest.py --filter selfhost/obj_link_driver -j 1` | 10/10 PASS (the `selfhost/driver` ids ran inside the gate) |
 
 The first bootstrap attempt failed in stage 1: axiom0 reads `sv.len < want.len {` as generic arguments. The line now
 compares the other way round (`want.len > sv.len`).
+
+The gate printed `UNKNOWN-ID` for the four group names given to `--extra` (it takes full ids); the two new groups were
+its "own" tests anyway. 42 heavy selfhost ids are deferred by the gate to the periodic full run.
 
 ## Spec deviations
 - AXS-ELFS-059: `run --target x86_64-linux` refuses and says which `build` command to use; it does not build the file
@@ -68,4 +72,4 @@ compares the other way round (`want.len > sv.len`).
 - tests/ui/linux_target/linux_target.py
 - tests/ui/linux_target/linux_target.test
 
-STATUS: BLOCKED task gate running
+STATUS: COMPLETE round=0

@@ -3,9 +3,11 @@
 ## Summary
 
 `std/sys/windows/io.ax` and `iocp.ax` now use the conversion of `std/sys/windows/fs.ax` instead of their own cutting loops.
-**This does not compile by itself**: `utf8_to_wpath` is private (`AX_NAME_PRIVATE`), and it also accepts byte strings that are
-not UTF-8 and cuts them. Both need the path gap G1 in `fs.ax`, which T651e holds. Until G1 is applied, the main tree fails to
-build any native Windows program that uses `std.io` files or async files.
+The conversion is now `pub` and strict (G1, in `fs.ax`), the variable name and the executable path are no longer cut
+(G2, `process.ax`), console writes above 512 UTF-16 units no longer panic, and `tests/selfhost/bundle_common.py` has the
+one line the self-build needs (G3). Fixed point OK; gate and the rest of `tests/std`: two failures, both passing when run
+alone (see "Round after T651e"). The sections before that round describe the state while `fs.ax` and `process.ax` were
+still held by T651e.
 
 Scratch directory below: `S=C:/Users/sp/AppData/Local/Temp/claude/s/392722426017/scratchpad/T651m`.
 
@@ -211,7 +213,12 @@ The one failure is `std/fs_links/qa_paths_linux.test` (4.5 s; not mine, links `s
 (`python tools/axtest.py tests/std/fs_links/qa_paths_linux.test --compiler build/axiomc2.exe --no-cache`:
 `TOTAL 1 PASS 1`, 7m47s). I read it as a WSL flake; `wsl_path` could refuse an empty answer and retry.
 
-**Rest of tests/std** (206 ids the gate did not select, `--id-file`): result below.
+**Rest of tests/std** (206 ids the gate did not select): `python tools/axtest.py --id-file std_rest.txt --compiler
+build/axiomc2.exe -j 2`: `TOTAL 481 PASS 480 FAIL 1`, WEAK-NATIVE 0. The failure was a time limit:
+`std/float_fmt/qa_adv.ax [interp]` did not finish within its 900 s under load. Run alone
+(`python tools/axtest.py tests/std/float_fmt/qa_adv.ax --compiler build/axiomc2.exe --no-cache`) all three modes pass
+(`TOTAL 3 PASS 3`). It opens no file and was not slowed by this change as far as its imports show (`std.text.fmt.float`,
+no `std.sys.windows`), but I did not time it against HEAD.
 
 ## Follow-ups
 
@@ -239,4 +246,4 @@ The one failure is `std/fs_links/qa_paths_linux.test` (4.5 s; not mine, links `s
 - tests/selfhost/bundle_common.py
 - _workspaces/reports/T651m-report.md
 
-STATUS: BLOCKED running the rest of tests/std
+STATUS: COMPLETE round=0

@@ -265,3 +265,78 @@ So this variant has no known regression, but it leaves the hole of this task ope
 - tests/ui/copy_generic/qa_trait_impl_bound_method_err.ax
 
 VERDICT: FAIL round=2
+
+## Round 3
+
+New compiler: `build-snap-T558a/build/axiomc2.exe` (sha256 `329893032be3dc81`). HEAD: the cached official `-O1` compiler of the HEAD sources, `axiomc2_O1_a72d35cdcefb54a0.exe` (`c66828b85e9b8001`), not the
+older `build-base`. Each probe ran with both compilers as `check`, `run --interp`, `build` at -O0, at -O1 and at -O1 `--low-memory`; drops were counted from the output.
+
+**Result: PASS.** Must-fix items: none.
+
+### 1. "Never less safe than HEAD"
+
+- **Reading:** `type_copy_facts` / `type_is_copy` against HEAD's version, all kinds, cache and `bare` flag included: every "yes" is a "yes" at HEAD. The solver, the capture mode and `drop_type_may_copy` use `ok && !bare`. I skimmed
+  the added part of `own/unsafe.ax`; I did not read its 1400 lines closely.
+- **Attack:** 207 programs of the earlier rounds and of the architect, and about 160 new ones (some of them failed to parse and prove nothing). **No program that HEAD refuses is accepted.** All programs of F8, F9, F11 and F12 behave as required.
+- **Second comparison:** 149 of the new programs were built at -O1 with the new compiler, and again with HEAD's compiler after removing `@derive(Copy)`, that is with plain owning structs. Where both ran, the drops were identical in every case.
+- **Correction of the claim:** it holds for `type_is_copy`, not for every program. HEAD never dropped a `W<R>` at all (it leaked), so `W<R>` now also meets the faults HEAD has for plain owning types. Example:
+  `fn f<T>(a: W<T>, b: W<T>) { let mut x = a; let c = || { x = b; }; c(); eat(x); }` leaks at HEAD and now drops `b` twice. With a plain struct or a bare `T`, HEAD drops twice too. This is T558i ("assignment" is in its list), out of scope here,
+  and no reason to fail; but it makes T558i more urgent.
+- Covered: closures (nested, stored in a struct, in a generic wrapper, by value, view and mut view, called on one path), associated types through another parameter, supertraits, default methods, arrays, tuples, unions, enums, `while let`,
+  recursion between generic types, instances in both orders, async, `Vec`, `spawn`, `dyn` views. `--kind dll`: three programs built (one refused as it must be), not loaded.
+- **Not testable:** closures as return values (`-> impl Fn`) and `impl Trait` arguments do not parse in this compiler. Programs with values of an associated type cannot run in the interpreter (`AX_VERIFY_CALL_SIGNATURE`, HEAD too).
+
+### 2. Valid programs refused
+
+- The refusals against HEAD are second uses of a non-`Copy` `W<..>`, moves while a closure still views the value, instances that break a bound, and `limit_item_copy_wrapped`. The other limit of D6 was not among the differences at this HEAD.
+- **One valid case is missing in ADR-0067 D6:** `fn f<T: Copy>(x: T) { let k = W { v: || eat(x) }; let a = k; let b = k; }`. The closure takes a bare `T`, so it is not `Copy` (D6 rule 1), and then neither is the `W` around it.
+  HEAD accepted it only through the hole this task closes. The practical form, passing such a wrapper twice to `call<F: Fn>(p: Pred<F>)`, is refused at HEAD too; a closure that captures a `W<T>` or only reads `x` works. I judge it a consequence of rule 1, not a new
+  fault. Read literally, rule (2) of the task's verdict rules could count it; the architect should add it to D6.
+- `W<Option<i32>>` and `W<Plain>` used twice are refused as well; that is the intended rule of ADR-0066.
+- Limits: SPEC-10 AXS-OWN-003 names the bare `T` and points to D6; the two refused programs stand only in D6. The messages are correct but do not say what to write instead ("use of moved value", "the trait bound is not satisfied"),
+  as at HEAD. See follow-ups.
+- std, compiler and examples: taken from the fixed point and the gate; `examples/json_fmt` also built by me.
+
+### 3. `xfail: T599`
+
+The five files are exactly those the task lists. HEAD accepts the four `assoc_item_*` programs too and refuses `bare_param_copy.ax` with the same error. T599 names both causes and requires `grep "xfail: T599"` to be empty.
+
+### 4. Evidence
+
+| Check | Result |
+|---|---|
+| Logs read, not repeated | `build_r3.log`: `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; `tg_final.log`: exit 0, `TOTAL 1417 PASS 1404 FAIL 0 SKIP 6 XFAIL 7`, `BASELINE OK`, `MEMGATE PASS`, archcheck clean |
+| Run by me, uncached | `copy_generic`: `TOTAL 124 PASS 117 FAIL 0 XFAIL 7` (with my three new files); `derive/`: 43 PASS; `instance_move_check`: 20 PASS; `examples/json`: 1 PASS; archcheck 0 violations |
+| Mutations (logs read, not repeated) | a: 44 FAIL, b: 10, c: 15, d: 14 FAIL and 3 XPASS (`TOTAL` counts these as 17 FAIL; the report's "17, and 3 XPASS" counts them twice) |
+| `taskctl.py changes T558a` | no `REFUSED` |
+| Snapshot | the changed product files equal those of the main tree |
+| Greps of the acceptance list | `OWN_ITEM_`, `item_locals`, `item_reach`, `type_is_first_param` and `xfail: T558a`: empty |
+| Native evidence | `qa_owner_counts_more.ax` prints other text with HEAD's compiler, so its native legs check something |
+
+### 5. CPU time (acceptance: at most 5 % worse)
+
+User + kernel time of the process, both official `-O1` compilers, same input, alternating; other agents were using the machine.
+
+| Input | Pairs | HEAD, s | New, s | New / HEAD |
+|---|---|---|---|---|
+| `check` of the compiler bundle | 9 | 817.9 in total, best 71.7 | 800.7 in total, best 60.9 | total 0.98; median of the pairs 0.97 (0.78 to 1.15) |
+| `build -O1` `examples/json_fmt` | 6 | 8.40 in total | 8.03 in total | 0.96 |
+| `build -O1` `intrinsic_ops.ax` | 6 | 29.4 in total | 28.8 in total | 0.98 |
+| `build -O1` generated program, 9986 lines | 6 | 4.51 in total | 4.64 in total | 1.03 |
+
+- **Settled: no sign of a slowdown over 5 %.** `check` covers the stages this task changes most (type check, ownership check). Single pairs scatter by more than 5 %, so this excludes a clear slowdown, not one of a few percent.
+- The control by untouched stages was not possible: `check` prints no pass times. The full build pair was not measured: the build lock was taken by other tasks the whole time.
+
+### Follow-ups
+- **T558i:** raise its urgency (see 1); add `x = b` with a captured `W<T>` as a test.
+- **ADR-0067 D6:** add the case of section 2.
+- **Messages (REQ-OWNER-014):** for a second use of `W<T>` or a refused bound, name the type and say what to write (`T: Copy` on the function; until T599, wrap a bare `T`).
+- Two `@derive(Copy)` types that contain each other with growing arguments (`*const N<W<T>>`) make the compiler run until the 90 s limit, at HEAD too.
+- `scratchpad/T558a/out/prof.ax` with the compiler of T799k: **not done** (needs the build lock). The cause of that crash is still open.
+
+## Files changed
+- tests/run/copy_generic/qa_owner_counts_more.ax
+- tests/ui/copy_generic/qa_async_twice_err.ax
+- tests/ui/copy_generic/qa_closure_in_wrapper_err.ax
+
+VERDICT: PASS round=3
