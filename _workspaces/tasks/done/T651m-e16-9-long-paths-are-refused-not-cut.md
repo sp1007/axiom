@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T651l]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [std/sys/windows/io.ax, std/sys/windows/iocp.ax, std/sys/windows/fs.ax, std/sys/windows/process.ax, tests/std/long_paths, tests/selfhost/bundle_common.py]
 spec: [spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015]
 started: 2026-12-24 11:50:18
-agent: T651m-impl
+finished: 2026-12-24 21:15:15
 ---
 # T651m — E16.9 — Opening a file with an over-long Windows path is an error, not another file
 
@@ -48,3 +48,4 @@ agent: T651m-impl
 - 2026-12-24 orchestrator: needs `utf8_to_wpath` public and strict (G1, fs.ax) and G2 (process.ax) of the report: paths are added after T651e; console write added to the scope
 - 2026-12-24 orchestrator: T651e is in HEAD; fs.ax and process.ax added to paths (G1, G2)
 - 2026-12-24 orchestrator: tests/selfhost/bundle_common.py added to paths (G3, needed for the self-build)
+- 2026-12-24 21:15:15 accepted by QA -> done
