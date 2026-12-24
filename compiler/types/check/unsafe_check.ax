@@ -110,6 +110,7 @@ use compiler.hir.hir.x64_feature_bit_from_bytes
 use compiler.hir.hir.x64_expand_implied_features
 use compiler.hir.hir.x64_effective_features
 use compiler.hir.hir.x64_intrinsic_required_features
+use compiler.types.types.PtrU32Map
 use compiler.types.types.TY_ARRAY
 use compiler.types.types.TY_BUILTIN_ADDRESS_OF
 use compiler.types.types.TY_BUILTIN_ADDRESS_OF_MUT
@@ -135,6 +136,9 @@ use compiler.types.types.TY_VIEW
 use compiler.types.types.Thir
 use compiler.types.types.mul_usize
 use compiler.types.types.ptr_itemmap_get
+use compiler.types.types.ptr_u32map_free
+use compiler.types.types.ptr_u32map_get
+use compiler.types.types.ptr_u32map_insert
 use compiler.types.types.thir_get_expr_method
 use compiler.types.types.thir_get_item_target_features
 use compiler.types.types.thir_record_tf_allowed_span
@@ -1091,20 +1095,49 @@ fn sec_is_raw_ptr_intrinsic_name(sv: view<StrView>) -> bool {
     sec_sv_in_csv(sv, "address_of|address_of_mut|ptr_add|ptr_sub|ptr_read|ptr_write|ptr_copy|ptr_copy_nonoverlapping|ptr_write_bytes|drop_in_place|volatile_load|volatile_store")
 }
 
-fn sec_find_mut_static_by_path(hir_file: view<HirFile>, sym_v: u32, name_v: u32) -> *const HirItem {
-    if sym_v == 0u32 && name_v == 0u32 {
-        return 0 as *const HirItem;
-    }
+// The `static mut` items of the file in declaration order, collected once: the body walk looks one up per path
+// expression, and a walk over all items there makes the check quadratic in the size of the program.
+struct SecMutStatic {
+    item: *const HirItem,
+    next: *mut SecMutStatic,
+}
+
+fn sec_collect_mut_statics(arena: mut_view<Arena>, hir_file: view<HirFile>) -> *mut SecMutStatic {
+    let mut head: *mut SecMutStatic = 0 as *mut SecMutStatic;
+    let mut tail: *mut SecMutStatic = 0 as *mut SecMutStatic;
     let mut it: *mut HirItem = hir_file.items;
     while (it as usize) != 0 {
         if (unsafe { (*it).kind }) == HIR_ITEM_STATIC && (unsafe { (*it).is_mut }) && !(unsafe { (*it).is_tls }) {
-            let isym = unsafe { (*it).symbol.v };
-            let iname = unsafe { (*it).name.v };
-            if (sym_v != 0u32 && isym == sym_v) || (sym_v == 0u32 && name_v != 0u32 && iname == name_v) {
-                return it as *const HirItem;
+            let n = arena_alloc_raw(mut_view(*arena), size_of<SecMutStatic>(), align_of<SecMutStatic>()) as *mut SecMutStatic;
+            unsafe {
+                (*n).item = it as *const HirItem;
+                (*n).next = 0 as *mut SecMutStatic;
             }
+            if (tail as usize) == 0 {
+                head = n;
+            } else {
+                unsafe { (*tail).next = n; }
+            }
+            tail = n;
         }
         it = unsafe { (*it).next };
+    }
+    head
+}
+
+fn sec_find_mut_static_by_path(statics: *mut SecMutStatic, sym_v: u32, name_v: u32) -> *const HirItem {
+    if sym_v == 0u32 && name_v == 0u32 {
+        return 0 as *const HirItem;
+    }
+    let mut n: *mut SecMutStatic = statics;
+    while (n as usize) != 0 {
+        let it = unsafe { (*n).item };
+        let isym = unsafe { (*it).symbol.v };
+        let iname = unsafe { (*it).name.v };
+        if (sym_v != 0u32 && isym == sym_v) || (sym_v == 0u32 && name_v != 0u32 && iname == name_v) {
+            return it;
+        }
+        n = unsafe { (*n).next };
     }
     0 as *const HirItem
 }
@@ -1122,6 +1155,9 @@ struct SecOsNode {
 struct SecOsGraph {
     nodes: *mut SecOsNode,
     count: usize,
+    // Node index by item address (even key) and by symbol (odd key `symbol << 1 | 1`); the first node of a key wins.
+    index: PtrU32Map,
+    mut_statics: *mut SecMutStatic,
     hir: *const HirFile,
     thir: *const Thir,
     interner: *const StrInterner,
@@ -1275,24 +1311,15 @@ fn sec_os_find_node(g: view<SecOsGraph>, target: *const HirItem) -> isize {
     if (target as usize) == 0 {
         return -1isize;
     }
-    let tsym_v = unsafe { (*target).symbol.v };
-    let mut i: usize = 0;
-    while i < g.count {
-        let np = unsafe { sec_os_node_const_at(g.nodes as *const SecOsNode, i) };
-        if (unsafe { (*np).item as usize }) == (target as usize) {
-            return i as isize;
-        }
-        i = i + 1;
+    let by_item = ptr_u32map_get(view(g.index), target as usize);
+    if (by_item as usize) != 0 {
+        return (unsafe { *by_item }) as isize;
     }
+    let tsym_v = unsafe { (*target).symbol.v };
     if tsym_v != 0u32 {
-        let mut j: usize = 0;
-        while j < g.count {
-            let np2 = unsafe { sec_os_node_const_at(g.nodes as *const SecOsNode, j) };
-            let nit2 = unsafe { (*np2).item };
-            if (nit2 as usize) != 0 && (unsafe { (*nit2).symbol.v }) == tsym_v {
-                return j as isize;
-            }
-            j = j + 1;
+        let by_sym = ptr_u32map_get(view(g.index), ((tsym_v as usize) << 1) | 1usize);
+        if (by_sym as usize) != 0 {
+            return (unsafe { *by_sym }) as isize;
         }
     }
     -1isize
@@ -1488,6 +1515,9 @@ fn sec_os_graph_build(
     let thir_ptr = unsafe { address_of(thir.interner.arena.head) as *const Thir };
     let int_ptr = unsafe { address_of(interner.bytes.head) as *const StrInterner };
 
+    let mut index = PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 };
+    let mut_statics = sec_collect_mut_statics(mut_view(*arena), hir_file);
+
     let mut count: usize = 0;
     let mut it0: *mut HirItem = hir_file.items;
     while (it0 as usize) != 0 {
@@ -1510,6 +1540,8 @@ fn sec_os_graph_build(
         return SecOsGraph {
             nodes: 0 as *mut SecOsNode,
             count: 0,
+            index: index,
+            mut_statics: mut_statics,
             hir: hir_ptr,
             thir: thir_ptr,
             interner: int_ptr,
@@ -1562,9 +1594,27 @@ fn sec_os_graph_build(
         it1 = unsafe { (*it1).next };
     }
 
+    let mut n: usize = 0;
+    while n < idx {
+        let nit = unsafe { (*sec_os_node_at(nodes, n)).item };
+        if (ptr_u32map_get(view(index), nit as usize) as usize) == 0 {
+            ptr_u32map_insert(mut_view(index), nit as usize, n as u32);
+        }
+        let nsym_v = unsafe { (*nit).symbol.v };
+        if nsym_v != 0u32 {
+            let nk = ((nsym_v as usize) << 1) | 1usize;
+            if (ptr_u32map_get(view(index), nk) as usize) == 0 {
+                ptr_u32map_insert(mut_view(index), nk, n as u32);
+            }
+        }
+        n = n + 1;
+    }
+
     let g = SecOsGraph {
         nodes: nodes,
         count: idx,
+        index: index,
+        mut_statics: mut_statics,
         hir: hir_ptr,
         thir: thir_ptr,
         interner: int_ptr,
@@ -1887,7 +1937,7 @@ fn sec_walk_expr(
         }
 
         if ek == HIR_EXPR_PATH {
-            let st_it: *const HirItem = unsafe { sec_find_mut_static_by_path(view(*w.hir), (*cur).path.symbol.v, (*cur).path.name.v) };
+            let st_it: *const HirItem = unsafe { sec_find_mut_static_by_path((*w.os_graph).mut_statics, (*cur).path.symbol.v, (*cur).path.name.v) };
             if (st_it as usize) != 0 {
                 if w.in_ctm_sandbox {
                     ctm_diag(w.sink, AX_CTM_CAPABILITY_DENIED, sp_f, sp_s, sp_e);
@@ -2319,7 +2369,7 @@ fn sec_check_single_item(
     let thir_ptr = unsafe { address_of(thir.interner.arena.head) as *const Thir };
     let int_ptr = unsafe { address_of(interner.bytes.head) as *const StrInterner };
     let sink_ptr = unsafe { address_of_mut(sink.arena.head) as *mut DiagSink };
-    let g_ptr = unsafe { address_of(os_graph.nodes) as *const SecOsGraph };
+    let g_ptr = unsafe { address_of(*os_graph) };
 
     if ik == HIR_ITEM_STRUCT {
         let mut fd: *mut HirFieldDecl = unsafe { (*it).struct_fields };
@@ -2565,7 +2615,7 @@ pub fn typeck_check_safety_profile(
     }
 
     // 2. Build OS authority call graph for `sandbox` and `comptime` verification
-    let os_graph = sec_os_graph_build(mut_view(sink.arena), hir_file, thir, interner, user_fids, user_fid_count);
+    let mut os_graph = sec_os_graph_build(mut_view(sink.arena), hir_file, thir, interner, user_fids, user_fid_count);
 
     // 3. Walk all user items and members
     let mut it: *mut HirItem = hir_file.items;
@@ -2656,6 +2706,7 @@ pub fn typeck_check_safety_profile(
         }
         it = unsafe { (*it).next };
     }
+    ptr_u32map_free(mut_view(os_graph.index));
 }
 
 fn sec_is_extern_block_clone(hir_file: view<HirFile>, it: *const HirItem) -> bool {

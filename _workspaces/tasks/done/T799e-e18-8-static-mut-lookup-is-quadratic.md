@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T558b]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/types/check/unsafe_check.ax, tests/ui/static_mut_lookup, tests/perf/typeck_growth]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-24 12:46:28
-agent: T799e-impl
+finished: 2026-12-24 15:38:46
 ---
 # T799e — E18.8 — Type checking walks all items for every path expression (about 500 of 745 s of a self-build)
 
@@ -42,3 +42,4 @@ every path expression, walks the whole item list for a `static mut`; a program w
 ## Log
 - 2026-12-24 created by orchestrator (T799, first finding)
 - 2026-12-24 12:46:28 started (attempt 1) T799e-impl
+- 2026-12-24 15:38:46 accepted by QA -> done

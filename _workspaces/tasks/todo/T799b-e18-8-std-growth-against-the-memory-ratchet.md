@@ -30,7 +30,11 @@ T651l's std with the compiler of T558a takes 13925288 (+2.06 %) and fails. Each 
 - Then lower the baseline with `--update-baseline`. Raising a number is the last resort: only with the measurement, a reasoned amendment of ADR-0064 and `--allow-raise`.
 - Say in the report what compile time does (`wc`, `json_fmt`, self-build CPU seconds); this belongs to the owner's wish for faster compiles (T799).
 
+- T651e (2026-12-24) raises the arena baseline of `b2_json_fmt_O1` to its measured number, because HEAD was already at the limit. This task must bring it back to 13644037 or lower.
+- The std index keeps the text of every std file, also of the other system (Linux files cost b2 +9500 bytes); five declarations in `host.ax` cost +20000. File paths are stored in arenas, so the number depends on the length of the root path: make the measurement independent of it.
+
 ## Acceptance
+- [ ] `b2_json_fmt_O1` arenas are at most 13644037 bytes and the baseline is lowered to the measured number; two root paths of different length give the same number.
 - [ ] memgate passes at HEAD with at least 3 % headroom on `b2_json_fmt_O1` against the present baseline number, or the ADR amendment says why not.
 - [ ] A test shows that the cost of unreachable std functions stays small: the same program with a much larger unused module stays within a fixed bound.
 - [ ] Diagnostics are unchanged (ui tests); output files of unchanged programs are byte-identical.
