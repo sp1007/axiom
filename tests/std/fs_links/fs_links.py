@@ -311,7 +311,7 @@ def windows(compiler, root, tmp):
 
 def check_provider(compiler, std, opt, tmp):
     """fs_provider.ax.in brings its own providers (no file system is touched): `remove_dir_all` must remove nothing when
-    the provider does not know the link query, or does not call a listable path a directory. Native only: the
+    the provider cannot describe an entry itself, does not call a listable path a directory, or answers nothing. Native only: the
     interpreter never calls a program's providers."""
     source = os.path.join(tmp, "fs_provider.ax")
     shutil.copyfile(os.path.join(HERE, "fs_provider.ax.in"), source)
@@ -319,8 +319,8 @@ def check_provider(compiler, std, opt, tmp):
     compile_program(compiler, ["build", source, opt, "-o", exe] + std, tmp)
     r = subprocess.run([exe], cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     lines = r.stdout.decode("utf-8", "replace").split()
-    # result, removals: the control (a directory with one entry), no mark, not a directory
-    expected = ["0", "2", "-9", "0", "-9", "0"]
+    # result, removals: the control (a directory with one entry), not available, not a directory, no answer
+    expected = ["0", "2", "-9", "0", "-9", "0", "-9", "0"]
     if r.returncode != 0 or lines != expected:
         return ["provider%s: exit %s, output %r, expected %r" % (opt, r.returncode, lines, expected)]
     return []

@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T799e]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/target/x64/frame.ax, tests/run/tls_clobber]
 spec: [spec/SPEC-17-diff-equivalence.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-24 16:23:48
+agent: T799k-impl
 ---
 # T799k — E18.8 — Reading a `@thread_local` static at -O1 can destroy a neighbouring variable (silent wrong result)
 
@@ -44,3 +46,4 @@ fn main() -> i32 { print_int(f(1000, 24)); 0 }
 
 ## Log
 - 2026-12-24 created by orchestrator (T799j); goes before the slot-to-register change, which puts many more values into registers
+- 2026-12-24 16:23:48 started (attempt 1) T799k-impl

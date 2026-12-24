@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T651, T651l]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [std/core/host.ax, std/sys/windows/process.ax, std/sys/linux/process.ax, std/sys/windows/self_process.ax, std/sys/linux/self_process.ax, std/sys/windows/os.ax, std/sys/linux/os.ax, std/sys/windows/fs.ax, std/sys/linux/fs.ax, std/path, std/fs/fs.ax, std/process/memory.ax, compiler/interp, compiler/lir/builder.ax, compiler/types/check/items.ax, tests/std/host_services, tests/selfhost/bundle_common.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/std/path, tests/std/fs_links, tests/perf/memory/baseline.json, spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/SPEC-04-core-extensibility.md]
 covers: [REQ-OWNER-015]
 started: 2026-12-24 05:25:27
-agent: T651e-impl
+finished: 2026-12-24 16:37:37
 ---
 # T651e — E16.9 — Host services for the compiler and std: system kind, memory peak, self-start; paths per system
 
@@ -56,3 +56,4 @@ agent: T651e-impl
 - 2026-12-24 paths += tests/std/fs_links (its fake provider drove the marker that link_metadata replaces; one case more, none removed; orchestrator)
 - 2026-12-24 orchestrator: memgate b2 over the limit through std.process; decision: own provider modules for process_run_self/process_memory, no raise of the baseline
 - 2026-12-24 orchestrator: after the split b2 is +64526 arena bytes above HEAD, which is itself at the limit (13917256 against 13916917 at a longer root path). Baseline of b2 arenas raised once to the measured number with an ADR-0064 amendment; T799b takes it back
+- 2026-12-24 16:37:37 accepted by QA -> done

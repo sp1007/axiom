@@ -48,6 +48,7 @@ STD_SYS_WINDOWS_FILES = [
     "std/sys/windows/fs.ax",
     "std/sys/windows/process.ax",
     "std/sys/windows/time.ax",
+    "std/sys/windows/os.ax",
 ]
 
 FULL_MODULES = [

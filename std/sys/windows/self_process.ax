@@ -1,0 +1,191 @@
+module std.sys.windows.self_process
+
+// Memory counters of this process and starting this program again (AXS-ELFS-060; T651e). A module of its own: the
+// driver adds it only for a program that uses `host.process_memory` or `host.process_run_self`.
+
+@link("kernel32")
+extern "system" {
+    fn GetProcessHeap() -> *mut u8;
+    fn HeapAlloc(hHeap: *mut u8, dwFlags: u32, dwBytes: usize) -> *mut u8;
+    fn HeapFree(hHeap: *mut u8, dwFlags: u32, lpMem: *mut u8) -> i32;
+    fn GetCommandLineW() -> *const u16;
+    fn GetEnvironmentVariableW(lpName: *const u16, lpBuffer: *mut u16, nSize: u32) -> u32;
+    fn GetModuleFileNameW(hModule: *mut u8, lpFilename: *mut u16, nSize: u32) -> u32;
+    fn SetEnvironmentVariableW(lpName: *const u16, lpValue: *const u16) -> i32;
+    fn GetCurrentProcess() -> *mut u8;
+    fn K32GetProcessMemoryInfo(process: *mut u8, counters: *mut u8, cb: u32) -> i32;
+    fn CreateProcessW(
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *mut u8,
+        lpThreadAttributes: *mut u8,
+        bInheritHandles: i32,
+        dwCreationFlags: u32,
+        lpEnvironment: *mut u8,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *mut u8,
+        lpProcessInformation: *mut u8
+    ) -> i32;
+    fn WaitForSingleObject(hHandle: *mut u8, dwMilliseconds: u32) -> u32;
+    fn GetExitCodeProcess(hProcess: *mut u8, lpExitCode: *mut u32) -> i32;
+    fn CloseHandle(hObject: *mut u8) -> i32;
+}
+
+@intrinsic pub unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+// `PROCESS_MEMORY_COUNTERS` (72 bytes) as nine u64 slots: [1] PeakWorkingSetSize, [2] WorkingSetSize,
+// [7] PagefileUsage (private commit), [8] PeakPagefileUsage.
+unsafe fn memory_of(handle: *mut u8, raw: *mut u64) -> bool {
+    *raw = 72u64;
+    K32GetProcessMemoryInfo(handle, raw as *mut u8, 72u32) != 0
+}
+
+pub unsafe fn __ax_host_process_memory(out: *mut u64) -> i64 {
+    let mut raw: [9]u64 = [0u64; 9];
+    if !memory_of(GetCurrentProcess(), address_of_mut(raw[0])) {
+        return -9;
+    }
+    *out = raw[2];
+    *(out + 1) = raw[1];
+    *(out + 2) = raw[7];
+    *(out + 3) = raw[8];
+    0
+}
+
+// UTF-8 to NUL-terminated UTF-16. `out` holds `count` + 1 units, which is always enough. A malformed sequence becomes
+// U+FFFD. False if the text holds NUL, or `=` when `name` is set (a variable name).
+unsafe fn wide_text(text: *const u8, count: usize, out: *mut u16, name: bool) -> bool {
+    let mut at: usize = 0;
+    let mut used: usize = 0;
+    while at < count {
+        let b0 = *(text + at) as u32;
+        if b0 == 0 || (name && b0 == 61) {
+            return false;
+        }
+        let mut cp: u32 = 0xFFFD;
+        let mut step: usize = 1;
+        if b0 < 0x80 {
+            cp = b0;
+        } else if (b0 & 0xE0) == 0xC0 && at + 1 < count {
+            cp = ((b0 & 0x1F) << 6) | (*(text + at + 1) as u32 & 0x3F);
+            step = 2;
+        } else if (b0 & 0xF0) == 0xE0 && at + 2 < count {
+            cp = ((b0 & 0x0F) << 12) | ((*(text + at + 1) as u32 & 0x3F) << 6) | (*(text + at + 2) as u32 & 0x3F);
+            step = 3;
+        } else if (b0 & 0xF8) == 0xF0 && at + 3 < count {
+            cp = ((b0 & 0x07) << 18) | ((*(text + at + 1) as u32 & 0x3F) << 12) |
+                 ((*(text + at + 2) as u32 & 0x3F) << 6) | (*(text + at + 3) as u32 & 0x3F);
+            step = 4;
+        }
+        at = at + step;
+        if cp <= 0xFFFF {
+            *(out + used) = cp as u16;
+            used = used + 1;
+        } else {
+            *(out + used) = (0xD800 + ((cp - 0x10000) >> 10)) as u16;
+            *(out + used + 1) = (0xDC00 + ((cp - 0x10000) & 0x3FF)) as u16;
+            used = used + 2;
+        }
+    }
+    *(out + used) = 0u16;
+    true
+}
+
+// A heap copy of the value of the environment variable `name`; null if it is not set.
+unsafe fn saved_variable(name: *const u16) -> *mut u16 {
+    let needed = GetEnvironmentVariableW(name, 0 as *mut u16, 0);
+    if needed == 0 {
+        return 0 as *mut u16;
+    }
+    let value = HeapAlloc(GetProcessHeap(), 8u32, needed as usize * 2) as *mut u16;
+    if value as usize != 0 {
+        GetEnvironmentVariableW(name, value, needed);
+    }
+    value
+}
+
+// Sets `name` back to what `saved_variable` returned (null removes it) and frees the copy.
+unsafe fn restore_variable(name: *const u16, value: *mut u16) {
+    SetEnvironmentVariableW(name, value as *const u16);
+    if value as usize != 0 {
+        HeapFree(GetProcessHeap(), 0u32, value as *mut u8);
+    }
+}
+
+// The child gets this process's command line and handles. AX_FT and AX_DT hold the addresses of the file and listing
+// tables of this process (`std.sys.windows.io` / `.fs`): they are hidden from the child, which makes its own.
+unsafe fn spawn_self(exe: *mut u16, line: *mut u16, out: *mut u64) -> i64 {
+    let mut table_names: [12]u16 = [65u16, 88u16, 95u16, 70u16, 84u16, 0u16, 65u16, 88u16, 95u16, 68u16, 84u16, 0u16];
+    let file_name = address_of_mut(table_names[0]) as *const u16;
+    let dir_name = address_of_mut(table_names[6]) as *const u16;
+    let files = saved_variable(file_name);
+    let dirs = saved_variable(dir_name);
+    SetEnvironmentVariableW(file_name, 0 as *const u16);
+    SetEnvironmentVariableW(dir_name, 0 as *const u16);
+    // STARTUPINFOW (104 bytes, `cb` first) and PROCESS_INFORMATION.
+    let mut startup: [13]u64 = [0u64; 13];
+    startup[0] = 104u64;
+    let mut info: [3]u64 = [0u64; 3];
+    let ok = CreateProcessW(exe as *const u16, line, 0 as *mut u8, 0 as *mut u8, 1, 0u32, 0 as *mut u8,
+                            0 as *const u16, address_of_mut(startup[0]) as *mut u8, address_of_mut(info[0]) as *mut u8);
+    restore_variable(file_name, files);
+    restore_variable(dir_name, dirs);
+    if ok == 0 {
+        return -9;
+    }
+    let child = (info[0] as usize) as *mut u8;
+    WaitForSingleObject(child, 0xFFFFFFFFu32);
+    let mut raw: [9]u64 = [0u64; 9];
+    let measured = memory_of(child, address_of_mut(raw[0]));
+    let mut code: [1]u32 = [1u32];
+    GetExitCodeProcess(child, address_of_mut(code[0]));
+    CloseHandle((info[1] as usize) as *mut u8);
+    CloseHandle(child);
+    *out = code[0] as u64;
+    *(out + 1) = 0u64;
+    *(out + 2) = if measured { raw[1] } else { 0u64 };
+    *(out + 3) = if measured { raw[8] } else { 0u64 };
+    0
+}
+
+pub unsafe fn __ax_host_process_run_self(name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut u64) -> i64 {
+    if name_len == 0 || name_len > 32766 || value_len > 32766 {
+        return -4;
+    }
+    // One block: the executable path (32768 units), then the name and the value.
+    let units = 32768 + name_len + 1 + value_len + 1;
+    let exe = HeapAlloc(GetProcessHeap(), 8u32, units * 2) as *mut u16;
+    if exe as usize == 0 {
+        return -9;
+    }
+    let wide_name = exe + 32768;
+    let wide_value = wide_name + (name_len + 1);
+    let mut result: i64 = -4;
+    if wide_text(name, name_len, wide_name, true) && wide_text(value, value_len, wide_value, false) {
+        result = -9;
+        let length = GetModuleFileNameW(0 as *mut u8, exe, 32767u32);
+        // CreateProcessW may write into the command line: give it a copy.
+        let own = GetCommandLineW();
+        let mut count: usize = 0;
+        while *(own + count) != 0u16 {
+            count = count + 1;
+        }
+        let line = HeapAlloc(GetProcessHeap(), 8u32, (count + 1) * 2) as *mut u16;
+        if length != 0 && length < 32767u32 && line as usize != 0 {
+            let mut i: usize = 0;
+            while i <= count {
+                *(line + i) = *(own + i);
+                i = i + 1;
+            }
+            let before = saved_variable(wide_name);
+            SetEnvironmentVariableW(wide_name, wide_value);
+            result = spawn_self(exe, line, out);
+            restore_variable(wide_name, before);
+        }
+        if line as usize != 0 {
+            HeapFree(GetProcessHeap(), 0u32, line as *mut u8);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0u32, exe as *mut u8);
+    result
+}

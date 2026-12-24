@@ -10,7 +10,7 @@ depends: [T066b, T651, T528a, T558b, T558k]
 priority: 10
 status: doing
 attempts: 1
-paths: [compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/lir/builder.ax, compiler/backend/session.ax, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/run/linux_x64, tests/ui/linux_target, compiler/diag/code.ax]
+paths: [compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/backend/session.ax, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/run/linux_x64, tests/ui/linux_target, compiler/diag/code.ax]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014, REQ-TGT-105]
 timeout_min: 300

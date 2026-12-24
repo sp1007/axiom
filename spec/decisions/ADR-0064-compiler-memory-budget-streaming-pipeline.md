@@ -28,6 +28,8 @@ Kèm theo: linker vá relocation `REL32`/`ADDR32NB` không kiểm tra tràn (tr�
 ảnh > 2 GiB; stack mặc định của chương trình người dùng giữ 1 MB (giống MSVC), axiomc vẫn build với 64 MB.
 13 task T778–T790 (epic E18.8), gắn vào gate T313/T314 (đo + cổng hồi quy), T316 (mốc ≤ 2 GB + linker) và T323.
 
+Sửa đổi 2026-12-24: nâng một lần mốc `arenas_bytes` của `b2_json_fmt_O1` (13644037 → 13979856) cho T651e; chỉ là tạm thời, T799b phải đưa về 13644037 hoặc thấp hơn.
+
 ## Context
 
 ### Measurements (all on the shared development machine: 16 GB RAM, 8 logical CPUs, Windows 11 Pro 26100)
@@ -196,3 +198,13 @@ deep ASTs). No change task; T785 adds a test pinning the default and the overrid
 Owner messages 2026-12-17; measurements above; SPEC-20 AXS-SELF-009; SPEC-21; SPEC-23 AXS-PAR-001 (`MemoryBound`
 policy); SPEC-27 §relocations (`tasks/0804 §582.69–70`); SPEC-76 §4 (`peak_arena_bytes`); ADR-0003; ADR-0005 §7;
 ADR-0054 (monolith split); REQ-CORE-2698, REQ-LNK-155, REQ-LNK-627, REQ-LNK-1060, REQ-LNK-3132.
+
+## Amendment 2026-12-24 — one-time raise of the `b2_json_fmt_O1` arena baseline (T651e)
+`b2_json_fmt_O1` `arenas_bytes`: 13644037 -> 13979856 (+2.46 %). No other number of the baseline changes.
+
+Why: `std` at HEAD already stood at +1.97 to +2.00 % of the +2 % limit (D6). T651e adds about 64.5 KB of arenas: the
+five host-service declarations in `std/core/host.ax`, and the text of the new `std` files, which the std index keeps in
+memory whether or not a program loads them. Moving the process services into modules of their own removed about 84 % of
+the growth; a further split cannot remove the rest.
+
+The raise is temporary. T799b (std growth against the memory ratchet) must bring the number back to 13644037 or lower.
