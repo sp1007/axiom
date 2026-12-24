@@ -1,0 +1,35 @@
+---
+id: T799f
+title: E18.8 — Smaller repeated lookups in type checking and the driver (self-build 166 to 111 s of CPU)
+phase: P18-compiler-architecture-2-0
+owner: axiom-semantics
+reviewer: axiom-qa
+model: sonnet
+gate_model: opus
+depends: [T799e, T651e, T651b]
+priority: 10
+status: todo
+attempts: 0
+paths: [compiler/types/check/items.ax, compiler/driver/pipeline.ax, compiler/typeck_traits/session.ax, tests/perf/typeck_growth]
+spec: [spec/SPEC-76-performance-contract.md]
+covers: [REQ-OWNER-014]
+---
+# T799f — E18.8 — Smaller repeated lookups in type checking and the driver (self-build 166 to 111 s of CPU)
+
+## Goal
+The next group of slow places that T799 found after T799e: `check_intrinsic_hir`, `pipe_check_spawn_send`, `pipe_pe_try_call`, `find_fn_item_by_sym`. T799 measured, one run each on a loaded machine at `-O1`: typeck 27.0 -> 12.5 s,
+own 43.2 -> 33.3 s, build 81.0 -> 53.3 s, output byte-identical.
+
+## Scope
+- Starting point: `_workspaces/parked/T799/fix2.patch`, against HEAD of 2026-12-24 and independent of T799e's change. Review it as if its author were not trusted, and rebase it on the work of T651e (`items.ax`) and T651b (`pipeline.ax`).
+- Every lookup finds the same item as before (same first match); same diagnostics in the same order.
+- Trap: casts like `address_of(x.first_field) as *Struct` break when a field is added, because the compiler sorts struct fields. Check them for every struct that gets a new field.
+
+## Acceptance
+- [ ] The compiled bundle is byte-identical with the compilers before and after the change (`-O0` and `-O1`); `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`.
+- [ ] CPU time per stage before and after, at least three alternating runs, in the report.
+- [ ] Same diagnostics as before over `tests/ui`; a test per changed lookup in which two candidates exist and the first must win, where that can happen.
+- [ ] memgate PASS; task gate passes; report `_workspaces/reports/T799f-report.md` with exact `## Files changed`.
+
+## Log
+- 2026-12-24 created by orchestrator (T799, second finding)
