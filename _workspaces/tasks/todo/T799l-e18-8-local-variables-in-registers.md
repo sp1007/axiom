@@ -1,0 +1,37 @@
+---
+id: T799l
+title: E18.8 — Local variables live in registers at -O1, not in stack slots
+phase: P18-compiler-architecture-2-0
+owner: axiom-backend
+reviewer: axiom-qa
+model: opus
+gate_model: opus
+depends: [T799e, T799k, T799j]
+priority: 10
+status: todo
+attempts: 0
+paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/run/slot_to_register]
+spec: [spec/SPEC-76-performance-contract.md]
+covers: [REQ-OWNER-014]
+timeout_min: 300
+---
+# T799l — E18.8 — Local variables live in registers at -O1, not in stack slots
+
+## Goal
+Owner, 2026-12-24: compare slow patterns with C and fix the causes. T799j found the main one: LIR lowering gives every MIR local a stack slot, and the register allocator never sees it. A prototype gives each scalar slot whose address does not
+escape one vreg. Single runs: the compiler built with it compiles the bundle in 108 s of CPU instead of 196 s, is 17 % smaller, needs the same memory and reaches a fixed point.
+
+## Scope
+- Start from the prototype patch of T799j (`_workspaces/parked/T799j`, `_workspaces/reports/T799j-codegen.md`). Review it as if its author were not trusted.
+- Silent wrong code is the danger. Cover: slots read before every path has written them, narrow types (upper bits), values live across calls, panics and drop flags, async frames, i128, floats, SIMD, inline asm operands and clobbers, slots that
+  share memory, callbacks and `extern` functions, `catch`-like exits, debug info that names a slot, Windows and Linux.
+- `-O0` stays as it is (its variables stay visible to a debugger).
+
+## Acceptance
+- [ ] Interpreter, `-O0` and `-O1` agree on a random program generator (at least 2000 programs, seeds in the report) and on `tests/run/slot_to_register`, which has a test per item above.
+- [ ] `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; memgate PASS; build time of the largest function in the report.
+- [ ] `tools/bench/vs_c` before and after; CPU time of a self-build at least 30 % lower (alternating runs).
+- [ ] Task gate passes, and the complete `non-selfhost` set runs once with this compiler, because every program changes; report `_workspaces/reports/T799l-report.md` with exact `## Files changed`.
+
+## Log
+- 2026-12-24 created by orchestrator (T799j prototype)
