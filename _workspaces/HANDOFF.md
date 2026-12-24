@@ -116,3 +116,4 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - T799j section 9, obvious spellings that fail (REQ-OWNER-014): `let x: i32` with one assignment in each arm of an `if` is refused as a second assignment, and others. Frontend/semantics task needed.
 - T651e-qa round 1: a program that defines one of `__ax_host_process_run_self` / `__ax_host_process_memory` itself and uses the other from std fails to link (they share self_process.ax). Open from round 0: Linux run_self peak includes the parent (matters for T651f), -9 with SIGCHLD ignored, env var `AX_FT` crashes Windows programs.
 - T799j-qa: tools/bench/vs_c/run.py ignores the exit code while calibrating (misleading message after a crash).
+- T799 (2026-12-24): the parser refuses struct fields separated only by line breaks although AXS-GRM-016 allows it. Drafts B to E: `_workspaces/reports/T799-profile.md` section 10.

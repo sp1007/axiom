@@ -407,6 +407,7 @@ def build_prelude_text(include_sym_pad=True, sym_pad_count=800, include_std_sys=
         else:
             src = read_bytes(os.path.join(root, rel)).decode("utf-8").replace("\r\n", "\n")
             src = src.replace("module std.sys.windows.", "module host_sys_", 1)
+            src = src.replace("use std.sys.windows.", "use host_sys_")
             src = src.replace("let len = GetEnvironmentVariableW", "let vlen = GetEnvironmentVariableW")
             src = src.replace("if len > 0 {", "if vlen > 0 {")
             src = src.replace("while idx < len as usize {", "while idx < vlen as usize {")

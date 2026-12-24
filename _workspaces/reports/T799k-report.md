@@ -51,10 +51,65 @@ scan; "flags" = `x64_mi_flags_effect` and the two EFLAGS scanners.
 | PREFETCH (102) | nothing | no register | unchanged |
 | any other value | - | no register, no flags, scans passed it | all registers read and written, EFLAGS read and written, all scans stop |
 
+The peephole def mask is now the allocator's mask (at HEAD the two differed only by the missing KCFI_CHECK and
+ENDBR64 entries).
+
 `tests/run/tls_clobber/opcode_table.test` reads the `X64_MI_*` constants of encode.ax and isel.ax (88) and fails when
 one is not named in `mi_inst_phys_def_mask`, the two use-mask functions or `x64_mi_flags_effect`, or when the default is
 no longer "everything". Checked: it fails on HEAD's frame.ax and with an invented opcode 74 added.
 
+## The other wrong entries: reachable today or not
+
+| entry | today | evidence / reason |
+|---|---|---|
+| INLINE_ASM: callee-saved registers not saved | **reachable, wrong result** | `asm_callee_saved.ax`: HEAD's compiler exits 139 at -O0 (the caller keeps a destination address in RBX across the call); fixed: 56750 at -O0 and -O1. An earlier probe printed 420505 instead of 420542 at -O1 |
+| `mi_rax_dead_after` ignored block live-out | no | LIR virtual registers are block-local; the objects of examples/json_fmt and tests/run/numeric/intrinsic_ops.ax are byte-identical before and after. T799l makes it reachable |
+| 1/2-byte MOV counted as a kill | no | isel clears the register (`mov $0, rcx; mov cl`) before a partial load |
+| KCFI_CHECK: peephole missed R11/R10, flags "preserve" | no | always followed by the indirect CALL, which reads the operand register, clobbers R11 and the flags |
+| VEC_STORE / VEC_MEM_MASKED passed by the forwarding scan | no program written | needs a store through a vector pointer into a slot that is also read directly as `[rbp-x]`; address-taken storage is read through a register pointer in the code seen. The scan stops there now |
+| FPREM scratch at [RSP] passed by the scan | no | writes below the outgoing-argument area, never an `[rbp-x]` slot |
+| vector opcodes taken as "overwrites EFLAGS" | no | isel keeps no flags across a vector operation |
+
+Not fixed, noted: inline asm does not preserve any register between two `asm` blocks of one function (the compiler may
+use it in between). That is the existing semantics, not a save-set fault.
+
+## Is `@thread_local` in std affected today?
+
+No miscompiled function found. Method: seven std/run programs (fiber_nested, qa_fiber_many, panic_containment,
+spawn_join_basic, local_executor_rc, two_threads_one_panics, block_on_basic) built to objects at -O0 and -O1 with
+HEAD's compiler and the fixed one; every function containing `mov %gs:0x58,%rax` compared instruction by instruction
+(16 functions per level: fiber create/resume/yield/slot lookup/id, spawn closure and trampoline, task poll functions,
+`thread_local_cleanup`, fiber panic hook; all four std files that declare thread-locals).
+
+4 functions differ at -O0 and 2 at -O1. All differences are the same kind, a move through RAX that is now folded
+because TLS_ADDR is known to overwrite RAX:
+
+```
+HEAD:  mov -0x90(%rbp),%rax; sub $0x1,%rax; mov %rax,%r11; mov %gs:0x58,%rax; mov _tls_index,%ecx; ...
+fixed: mov -0x90(%rbp),%r11; sub $0x1,%r11;                mov %gs:0x58,%rax; mov _tls_index,%ecx; ...
+```
+
+(`lookup_slot` -O1.) In every other instruction the two compilers agree, so HEAD's code kept no value in RAX or RCX
+across a thread-local access in these functions. The limit of this answer: it covers the functions those seven programs
+instantiate. User code is affected (the reproducer).
+
+## Tests (fail before, pass after)
+
+| test | HEAD -O0 | HEAD -O1 | fixed -O0/-O1 |
+|---|---|---|---|
+| tls_read.ax (1015 1017 2030 1015 43 1022 7) | ok | `7 1017 1022 1015 43 7 7` | ok |
+| tls_narrow_write_loop.ax (... 1015 215 1000 1000 1275 1491) | ok | `... 7 7 1000 1000 1275 350` | ok |
+| asm_callee_saved.ax (56750) | exit 139 | ok | ok |
+| opcode_table.test | fails (functions absent) | | OK (88 opcodes) |
+
+Narrow (i32/u8) thread-locals do not fail on HEAD: their load starts with `xor rcx,rcx`, which already stops forwarding,
+and narrow stores are not forwarded.
+
+## Commands and results
+
+- `python .claude/skills/axiom-tasks/scripts/taskctl.py snapshot T799k` -> HEAD ca77c4d + 6 files.
+- `python tools/build_axiomc.py` (in build-snap-T799k) -> FIXED-POINT (O1) OK, sha256(axiomc2)==sha256(axiomc3)
+  a1f98089a3350a42, 12954112 bytes; STAGE0-GUARD OK.
 ## Files changed
 
 - compiler/target/x64/frame.ax
