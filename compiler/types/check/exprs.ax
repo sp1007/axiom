@@ -177,13 +177,17 @@ use compiler.types.types.thir_set_item_type
 use compiler.types.types.thir_set_param_type
 use compiler.types.types.thir_set_sym_type
 use compiler.types.types.type_get
-use compiler.types.types.type_is_copy
+use compiler.types.types.type_copy_facts
+use compiler.types.types.ptr_u32map_insert
 use compiler.types.types.type_is_int
 use compiler.types.types.TY_COROUTINE
 use compiler.types.types.typeid_at
 use compiler.types.types.typeid_ptr_at
 use compiler.types.types.usize_at
 use compiler.traits.solver.TRAIT_DISPROVEN
+use compiler.traits.solver.copy_bounds_imply
+use compiler.traits.solver.copy_impl_is_drop
+use compiler.traits.solver.copy_item_params
 use compiler.traits.solver.emit_conc_bound_diag
 use compiler.traits.solver.find_method_in_scope
 use compiler.traits.solver.sv_eq
@@ -468,6 +472,52 @@ fn tc_is_builtin_drop_callee(
     true
 }
 
+// T558a (SPEC-10 AXS-OWN-003): is a value of type `ty` copied, not moved, by a by-value use in the function being
+// checked? A generic parameter is `Copy` only with a bound in scope, as in the ownership check of the same body.
+fn tc_is_copy_here(cx: mut_view<TypeckCtx>, ty: TypeId) -> bool {
+    let f = unsafe { type_copy_facts(ty, view(*cx.thir), view(*cx.str_in), false) };
+    if !f.ok || f.params == 0u32 {
+        return f.ok;
+    }
+    // A bare parameter is never `Copy`, see `type_is_copy`.
+    !f.bare && (f.params & tc_copy_scope(mut_view(*cx))) == f.params
+}
+
+// The generic parameters (`type_param_copy_bit`) that are `Copy` in the current function; `copy_req_record`
+// (compiler/own/unsafe.ax) gives the same answer for the ownership check.
+fn tc_copy_scope(cx: mut_view<TypeckCtx>) -> u32 {
+    let f = cx.current_fn;
+    if (f as usize) == 0 || (cx.hir as usize) == 0 {
+        return 0u32;
+    }
+    let parent = if (cx.current_impl as usize) != (f as usize) { cx.current_impl } else { 0 as *const HirItem };
+    if unsafe { copy_impl_is_drop(parent, view(*cx.str_in)) } {
+        return 0u32;
+    }
+    let mut mask = unsafe { copy_item_params(view(*cx.hir), f, parent, view(*cx.str_in)) };
+    // `where W<T>: Copy` holds only when the parameters `W<T>` stores are `Copy`.
+    let mut round: usize = 0;
+    while round < 2 {
+        let src = if round == 0 { f } else { parent };
+        let wc: *mut HirWhereClause = if (src as usize) != 0 { unsafe { (*src).where_clause } } else { 0 as *mut HirWhereClause };
+        let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
+        while (wp as usize) != 0 {
+            let mut assoc = false;
+            if unsafe { copy_bounds_imply(view(*cx.hir), (*wp).bounds as *const HirType, view(*cx.str_in), 0, mut_view(assoc)) } {
+                let wty: *mut HirType = unsafe { (*wp).ty };
+                let w_ty = hir_type_to_typeid(mut_view(*cx), wty);
+                let w = unsafe { type_copy_facts(w_ty, view(*cx.thir), view(*cx.str_in), false) };
+                if w.ok {
+                    mask = mask | w.params;
+                }
+            }
+            wp = unsafe { (*wp).next };
+        }
+        round = round + 1;
+    }
+    mask
+}
+
 fn scan_expr_captures(
     cx: mut_view<TypeckCtx>,
     expr: *const HirExpr,
@@ -562,7 +612,7 @@ fn scan_expr_captures(
             if !arg_move && unsafe { (*a).kind } == HIR_EXPR_PATH && unsafe { (*a).path.symbol.v } != 0u32 {
                 let vty = unsafe { thir_get_symbol_type(view(*cx.thir), (SymbolId { v: (*a).path.symbol.v })) };
                 if vty.v != 0u32 && (cx.str_in as usize) != 0 {
-                    let is_c = unsafe { type_is_copy((TypeId { v: vty.v }), view(*cx.thir), view(*cx.str_in)) };
+                    let is_c = tc_is_copy_here(mut_view(*cx), (TypeId { v: vty.v }));
                     if !is_c { arg_move = true; }
                 }
             }
@@ -1740,7 +1790,7 @@ pub fn check_expr_closure(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
                     }
                 } else {
                     let is_c = if (cx.str_in as usize) != 0 {
-                        unsafe { type_is_copy((TypeId { v: base_ty_v }), view(*cx.thir), view(*cx.str_in)) }
+                        tc_is_copy_here(mut_view(*cx), (TypeId { v: base_ty_v }))
                     } else {
                         true
                     };
@@ -2003,6 +2053,14 @@ fn finish_closure_item(
             };
             let fn_gn = tc_item_generic_count(cx.current_fn);
             let enc_gn = impl_gn + fn_gn;
+            if enc_gn == 0 {
+                // T558a: without generic parameters the closure is not tied to its function below, but `Self` in a default
+                // method can be `Copy` (`own_copy_scope_of`).
+                let scope = tc_copy_scope(mut_view(*cx));
+                if scope != 0u32 {
+                    unsafe { ptr_u32map_insert(mut_view((*cx.thir).copy_scopes), closure_sym as usize, scope); }
+                }
+            }
             if enc_gn > 0 {
                 let gbytes = mul_usize(enc_gn, size_of<TypeId>());
                 let clos_gargs = unsafe {
@@ -3679,7 +3737,7 @@ fn verify_closure_at_boundary(
             );
         } else {
             if (boundary_kind == 1u8 || boundary_kind == 2u8 || boundary_kind == 4u8) && mode != CAP_MOVE && mode != CAP_MUT_VIEW {
-                let is_c = unsafe { type_is_copy((TypeId { v: base_ty.v }), view(*cx.thir), view(*cx.str_in)) };
+                let is_c = tc_is_copy_here(mut_view(*cx), (TypeId { v: base_ty.v }));
                 if !is_c {
                     unsafe {
                         (*cc).mode = CAP_MOVE;
@@ -4224,7 +4282,7 @@ fn check_spawn_moves_expr(cx: mut_view<TypeckCtx>, expr: *const HirExpr, tr: mut
                     let at_v = unsafe { thir_get_expr_type(view(*cx.thir), a).v };
                     if at_v != 0u32 {
                         let arg_ty = resolve_ty(mut_view(*cx), TypeId { v: at_v });
-                        let is_c = unsafe { type_is_copy(arg_ty, view(*cx.thir), view(*cx.str_in)) };
+                        let is_c = tc_is_copy_here(mut_view(*cx), arg_ty);
                         if !is_c {
                             let asp = Span {
                                 file: (FileId { v: unsafe { (*a).span.file.v } }),

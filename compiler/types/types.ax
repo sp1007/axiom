@@ -173,12 +173,16 @@ pub struct AxType {
     pub elem: TypeId,
     pub ret_type: TypeId,
     pub fn_type: TypeId,
+    // T558a (SPEC-10 AXS-OWN-003): cached answer of `type_copy_facts` (`COPY_ST_*` bits) and, for a type that is
+    // `Copy` only under conditions, the generic parameters it stores by value (`type_param_copy_bit`).
+    pub copy_params: u32,
     pub kind: u8,
     pub is_unsafe: bool,
     pub is_mut: bool,
     pub is_repr_c: bool,
     pub is_union: bool,
     pub addr_space: u8,
+    pub copy_state: u8,
 }
 
 pub struct ConstValue {
@@ -260,6 +264,9 @@ pub struct TypeInterner {
     pub fixed_unhosted: bool,
     // T522 (SPEC-54 AXS-PAN-002): 0 = Abort (`--panic abort`), 1 = Unwind (`--panic unwind`).
     pub panic_strategy: u32,
+    // T558a (SPEC-10 AXS-OWN-003): generic parameters known to be `Copy` in the body under ownership checking
+    // (`type_param_copy_bit`); 0 outside such a check, so a bare parameter is not `Copy`.
+    pub copy_scope: u32,
 }
 
 pub const TY_PANIC_ABORT: u32 = 0u32;
@@ -352,6 +359,12 @@ pub struct Thir {
     pub tf_allowed_spans: *mut Span,
     pub tf_allowed_span_count: usize,
     pub tf_allowed_span_cap: usize,
+    // T558a: fn symbol -> generic parameters (`type_param_copy_bit`) with a `Copy` bound in scope, filled by
+    // `compiler.own.unsafe.unsafe_check`. A function without such a parameter has no entry.
+    pub copy_scopes: PtrU32Map,
+    // T558a: fn body -> the generic function it belongs to, for the functions in `copy_scopes`. An instance shares the
+    // body, so an error in an instance can name the function and its type arguments.
+    pub copy_items: PtrItemMap,
 }
 
 fn types_zero_bytes(ptr: *mut u8, n: usize) {
@@ -481,6 +494,8 @@ pub fn ax_type_reset(t: mut_view<AxType>, kind: u8) {
     t.captures = 0 as *mut ClosureCapture;
     t.capture_count = 0;
     t.target_features = 0u64;
+    t.copy_params = 0u32;
+    t.copy_state = 0u8;
 }
 
 pub fn copy_ax_type_into(dst: mut_view<AxType>, src: view<AxType>) {
@@ -516,6 +531,9 @@ pub fn copy_ax_type_into(dst: mut_view<AxType>, src: view<AxType>) {
     dst.captures = src.captures;
     dst.capture_count = src.capture_count;
     dst.target_features = src.target_features;
+    // The Copy answer belongs to one interned type; a copy (possibly with other members) starts without one.
+    dst.copy_params = 0u32;
+    dst.copy_state = 0u8;
 }
 
 pub fn copy_const_value_into(dst: mut_view<ConstValue>, src: view<ConstValue>) {
@@ -1166,6 +1184,7 @@ pub fn type_interner_init(ti: mut_view<TypeInterner>) {
     ti.next_int_var = 1u32;
     ti.fixed_unhosted = false;
     ti.panic_strategy = TY_PANIC_ABORT;
+    ti.copy_scope = 0u32;
     let scratch_ptr = arena_alloc_raw(mut_view(ti.arena), mul_usize(6, size_of<AxType>()), align_of<AxType>()) as *mut AxType;
 
     ti.scratch = scratch_ptr;
@@ -1353,117 +1372,269 @@ fn sv_is_copy(sv: view<StrView>) -> bool {
     }
 }
 
-pub fn type_is_copy(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
-    if id.v == 0 {
-        return false;
+// Does the definition carry `@derive(Copy)`?
+fn type_def_derives_copy(def: *const HirItem, str_in: view<StrInterner>) -> bool {
+    let mut attr: *mut HirAttr = unsafe { (*def).attrs };
+    while ((attr as usize) != 0) {
+        let aname_v = unsafe { (*attr).name.v };
+        if aname_v != 0u32 {
+            let sv = interner_get(str_in, StrId { v: aname_v });
+            if sv_is_derive(view(sv)) {
+                let mut arg: *mut HirAttrArg = unsafe { (*attr).args };
+                while ((arg as usize) != 0) {
+                    let mut arg_name_v = unsafe { (*arg).name.v };
+                    if arg_name_v == 0u32 {
+                        let aexpr: *mut HirExpr = unsafe { (*arg).expr };
+                        if (aexpr as usize) != 0 {
+                            let ek = unsafe { (*aexpr).kind };
+                            if ek == HIR_EXPR_PATH {
+                                arg_name_v = unsafe { (*aexpr).path.name.v };
+                            }
+                        }
+                    }
+                    if arg_name_v != 0u32 {
+                        let asv = interner_get(str_in, StrId { v: arg_name_v });
+                        if sv_is_copy(view(asv)) {
+                            return true;
+                        }
+                    }
+                    arg = unsafe { (*arg).next };
+                }
+            }
+        }
+        attr = unsafe { (*attr).next };
+    }
+    false
+}
+
+// T558a (SPEC-10 AXS-OWN-003, ADR-0066 D2): what decides whether a type is `Copy`.
+//   ok      false: never `Copy`; true: `Copy` when every parameter in `params` is
+//   params  generic parameters stored by value (`type_param_copy_bit`)
+//   stable  false: the type is not complete yet (inference variable, field-less shell, closure under inference),
+//           so the answer must not be cached
+//   bare    a parameter is stored outside of a `@derive(Copy)` type: the type is a parameter, or an array, tuple,
+//           `@repr(C)` union or closure capture of one
+pub struct CopyFacts {
+    pub ok: bool,
+    pub params: u32,
+    pub stable: bool,
+    pub bare: bool,
+}
+
+pub const COPY_PARAM_SELF_BIT: u32 = 0x80000000u32;
+const COPY_PARAM_MAX: u32 = 31u32;
+// `TC_SELF_PARAM_INDEX` (compiler/types/typeck.ax, which includes this module).
+const COPY_SELF_PARAM_INDEX: u32 = 0xFFFFFF00u32;
+
+// `AxType.copy_state`: the answer for the type as a value, and as a member of a `@derive(Copy)` type (where a
+// `Str` counts as `Copy`). The two differ only for arrays and tuples.
+const COPY_ST_VALUE_KNOWN: u8 = 1u8;
+const COPY_ST_VALUE_OK: u8 = 2u8;
+const COPY_ST_MEMBER_KNOWN: u8 = 4u8;
+const COPY_ST_MEMBER_OK: u8 = 8u8;
+const COPY_ST_ACTIVE: u8 = 16u8;
+const COPY_ST_BARE: u8 = 32u8;
+
+// The bit of a generic parameter in `CopyFacts.params` / `TypeInterner.copy_scope`; 0 when it has none (more than
+// 31 parameters, or an associated type of a generic trait), which makes it never `Copy`.
+pub fn type_param_copy_bit(param_index: u32) -> u32 {
+    if param_index < COPY_PARAM_MAX {
+        return 1u32 << param_index;
+    }
+    if param_index == COPY_SELF_PARAM_INDEX {
+        return COPY_PARAM_SELF_BIT;
+    }
+    0u32
+}
+
+fn copy_facts(ok: bool, params: u32, stable: bool) -> CopyFacts {
+    CopyFacts { ok: ok, params: if ok { params } else { 0u32 }, stable: stable, bare: false }
+}
+
+// All of `count` types at `items`, stopping at the first that is never `Copy`.
+fn copy_facts_all(
+    items: *mut TypeId,
+    count: usize,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    member: bool,
+    acc: mut_view<CopyFacts>
+) {
+    let mut i: usize = 0;
+    while i < count && acc.ok {
+        let f_v = unsafe { (*typeid_at(items, i)).v };
+        let f = type_copy_facts(TypeId { v: f_v }, thir, str_in, member);
+        acc.ok = f.ok;
+        acc.params = acc.params | f.params;
+        if !f.stable {
+            acc.stable = false;
+        }
+        if f.bare {
+            acc.bare = true;
+        }
+        i = i + 1;
+    }
+}
+
+fn copy_facts_adt(ty: *mut AxType, thir: view<Thir>, str_in: view<StrInterner>) -> CopyFacts {
+    let def = unsafe { (*ty).def };
+    if (def as usize) == 0 {
+        return copy_facts(false, 0u32, true);
+    }
+    let is_struct = (unsafe { (*ty).kind }) == TY_STRUCT;
+    let mut acc = copy_facts(true, 0u32, true);
+    if !type_def_derives_copy(def, str_in) {
+        // T507 (SPEC-51 AXS-MEM-011): a `@repr(C)` union whose fields are all `Copy` is `Copy`.
+        if is_struct && (unsafe { (*ty).is_union }) && (unsafe { (*ty).is_repr_c }) {
+            copy_facts_all(unsafe { (*ty).fields }, unsafe { (*ty).field_count }, thir, str_in, false, mut_view(acc));
+            return acc;
+        }
+        // Without names (a verifier call with an empty interner) a derive is not visible.
+        return copy_facts(false, 0u32, str_in.len > 0);
+    }
+    if (unsafe { (*ty).arg_count }) == 0 {
+        return acc;
+    }
+    if is_struct {
+        let count = unsafe { (*ty).field_count };
+        if count == 0 && ((unsafe { (*def).struct_fields as usize }) != 0 || (unsafe { (*def).tuple_types as usize }) != 0) {
+            return copy_facts(false, 0u32, false);
+        }
+        copy_facts_all(unsafe { (*ty).fields }, count, thir, str_in, true, mut_view(acc));
+        acc.bare = false;
+        return acc;
+    }
+    let vcount = unsafe { (*ty).variant_count };
+    let vcounts = unsafe { (*ty).variant_field_counts };
+    let vfields = unsafe { (*ty).variant_fields };
+    if vcount == 0 && (unsafe { (*def).variants as usize }) != 0 {
+        return copy_facts(false, 0u32, false);
+    }
+    if (vcounts as usize) == 0 || (vfields as usize) == 0 {
+        return acc;
+    }
+    let mut v: usize = 0;
+    while v < vcount && acc.ok {
+        let fc = unsafe { *usize_at(vcounts, v) };
+        if fc > 0 {
+            copy_facts_all(unsafe { *typeid_ptr_at(vfields, v) }, fc, thir, str_in, true, mut_view(acc));
+        }
+        v = v + 1;
+    }
+    acc.bare = false;
+    acc
+}
+
+// Decides `Copy` for `id` without looking at the parameters in scope. `member`: the type is stored in a
+// `@derive(Copy)` type. Each distinct array, tuple, struct and enum type is walked once and then answered from
+// `AxType.copy_state`, so nested instances cost linear time.
+pub fn type_copy_facts(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>, member: bool) -> CopyFacts {
+    if id.v == 0u32 {
+        return copy_facts(false, 0u32, false);
     }
     let ty = type_get(view(thir.interner), id);
     if (ty as usize) == 0 {
-        return false;
+        return copy_facts(false, 0u32, false);
     }
     let k = unsafe { (*ty).kind };
-    if k == TY_ERROR || k == TY_STR {
-        return false;
-    }
     if (k >= TY_UNIT && k <= TY_FN) || k == TY_I128 || k == TY_U128 || k == TY_PTR || k == TY_INT_VAR || k == TY_VIEW ||
        k == TY_F16 || k == TY_F32 || k == TY_F64 || k == TY_FLOAT_VAR || k == TY_VECTOR || k == TY_MASK {
-        return true;
+        return copy_facts(true, 0u32, true);
     }
-    if k == TY_ARRAY {
-        let elem_v = unsafe { (*ty).elem.v };
-        let elem_ty = TypeId { v: elem_v };
-        return type_is_copy(elem_ty, thir, str_in);
+    if k == TY_STR {
+        return copy_facts(member, 0u32, true);
     }
-    if k == TY_TUPLE {
-        let count = unsafe { (*ty).field_count };
-        let fields = unsafe { (*ty).fields };
-        let mut i: usize = 0;
-        while (i < count) {
-            let f_v = unsafe { (*typeid_at(fields, i)).v };
-            let f_ty = TypeId { v: f_v };
-            if !type_is_copy(f_ty, thir, str_in) {
-                return false;
-            }
-            i = i + 1;
-        }
-        return true;
+    if k == TY_ERROR {
+        // Already reported; a member of an unknown type adds no second error.
+        return copy_facts(member, 0u32, false);
+    }
+    if k == TY_PARAM {
+        let bit = type_param_copy_bit(unsafe { (*ty).param_index });
+        let mut pf = copy_facts(bit != 0u32, bit, true);
+        pf.bare = true;
+        return pf;
     }
     if k == TY_CLOSURE {
+        // Capture modes change while a body is inferred, so nothing is cached here.
         let count = unsafe { (*ty).capture_count };
         let caps = unsafe { (*ty).captures };
+        let mut acc = copy_facts(true, 0u32, false);
         let mut i: usize = 0;
         while (i < count) {
             let cap = unsafe { capture_at(caps, i) };
             let mode = unsafe { (*cap).mode };
             if mode == CAP_MUT_VIEW || mode == CAP_MOVE {
-                return false;
+                return copy_facts(false, 0u32, false);
             }
             let cty_v = unsafe { (*cap).ty.v };
-            let cty = TypeId { v: cty_v };
-            if !type_is_copy(cty, thir, str_in) {
-                return false;
+            let f = type_copy_facts(TypeId { v: cty_v }, thir, str_in, false);
+            if !f.ok {
+                return copy_facts(false, 0u32, false);
+            }
+            acc.params = acc.params | f.params;
+            if f.bare {
+                acc.bare = true;
             }
             i = i + 1;
         }
-        return true;
+        return acc;
     }
-    if k == TY_STRUCT || k == TY_ENUM {
-        let def = unsafe { (*ty).def };
-        if (def as usize) == 0 {
-            return false;
-        }
-        let mut attr: *mut HirAttr = unsafe { (*def).attrs };
-        while ((attr as usize) != 0) {
-            let aname_v = unsafe { (*attr).name.v };
-            if aname_v != 0u32 {
-                let sv = interner_get(str_in, StrId { v: aname_v });
-                if sv_is_derive(view(sv)) {
-                    let mut arg: *mut HirAttrArg = unsafe { (*attr).args };
-                    while ((arg as usize) != 0) {
-                        let mut arg_name_v = unsafe { (*arg).name.v };
-                        if arg_name_v == 0u32 {
-                            let aexpr: *mut HirExpr = unsafe { (*arg).expr };
-                            if (aexpr as usize) != 0 {
-                                let ek = unsafe { (*aexpr).kind };
-                                if ek == HIR_EXPR_PATH {
-                                    arg_name_v = unsafe { (*aexpr).path.name.v };
-                                }
-                            }
-                        }
-                        if arg_name_v != 0u32 {
-                            let asv = interner_get(str_in, StrId { v: arg_name_v });
-                            if sv_is_copy(view(asv)) {
-                                return true;
-                            }
-                        }
-                        arg = unsafe { (*arg).next };
-                    }
-                }
-            }
-            attr = unsafe { (*attr).next };
-        }
-        // T507 (SPEC-51 AXS-MEM-011): a `@repr(C)` union whose fields are all `Copy` is `Copy`.
-        if k == TY_STRUCT && (unsafe { (*ty).is_union }) && (unsafe { (*ty).is_repr_c }) {
-            let count = unsafe { (*ty).field_count };
-            let fields = unsafe { (*ty).fields };
-            let mut i: usize = 0;
-            let mut all_copy = true;
-            while i < count {
-                let f_v = unsafe { (*typeid_at(fields, i)).v };
-                let f_ty = TypeId { v: f_v };
-                if !type_is_copy(f_ty, thir, str_in) {
-                    all_copy = false;
-                    break;
-                }
-                i = i + 1;
-            }
-            if all_copy {
-                return true;
-            }
-        }
-        return false;
+    if k != TY_ARRAY && k != TY_TUPLE && k != TY_STRUCT && k != TY_ENUM {
+        return copy_facts(false, 0u32, k != TY_VAR);
     }
-    false
+    let st = unsafe { (*ty).copy_state };
+    let known: u8 = if member { COPY_ST_MEMBER_KNOWN } else { COPY_ST_VALUE_KNOWN };
+    let known_ok: u8 = if member { COPY_ST_MEMBER_OK } else { COPY_ST_VALUE_OK };
+    if (st & known) != 0u8 {
+        let mut kf = copy_facts((st & known_ok) != 0u8, unsafe { (*ty).copy_params }, true);
+        kf.bare = (st & COPY_ST_BARE) != 0u8;
+        return kf;
+    }
+    if (st & COPY_ST_ACTIVE) != 0u8 {
+        // By-value recursion: an infinite type, rejected elsewhere. It adds no member of its own.
+        return copy_facts(true, 0u32, true);
+    }
+    if k == TY_ARRAY || k == TY_TUPLE {
+        let mut acc = copy_facts(true, 0u32, true);
+        if k == TY_ARRAY {
+            acc = type_copy_facts(TypeId { v: unsafe { (*ty).elem.v } }, thir, str_in, member);
+        } else {
+            copy_facts_all(unsafe { (*ty).fields }, unsafe { (*ty).field_count }, thir, str_in, member, mut_view(acc));
+        }
+        copy_facts_store(ty, view(acc), known, known_ok);
+        return acc;
+    }
+    unsafe { (*ty).copy_state = st | COPY_ST_ACTIVE; }
+    let res = copy_facts_adt(ty, thir, str_in);
+    unsafe { (*ty).copy_state = st; }
+    // A struct or enum has the same answer as a value and as a member.
+    copy_facts_store(ty, view(res), COPY_ST_VALUE_KNOWN | COPY_ST_MEMBER_KNOWN, COPY_ST_VALUE_OK | COPY_ST_MEMBER_OK);
+    res
+}
+
+fn copy_facts_store(ty: *mut AxType, f: view<CopyFacts>, known: u8, known_ok: u8) {
+    if !f.stable {
+        return;
+    }
+    unsafe {
+        if f.ok {
+            (*ty).copy_params = f.params;
+            (*ty).copy_state = (*ty).copy_state | known | known_ok;
+            if f.bare {
+                (*ty).copy_state = (*ty).copy_state | COPY_ST_BARE;
+            }
+        } else {
+            (*ty).copy_state = (*ty).copy_state | known;
+        }
+    }
+}
+
+// SPEC-10 AXS-OWN-003: is a value of type `id` copied (not moved) by a by-value use? A generic parameter is `Copy`
+// only while `TypeInterner.copy_scope` says so (the ownership check of a body with a `T: Copy` bound), and only inside a
+// `@derive(Copy)` type: a value typed as a bare parameter can be of an associated type, which has no `Copy` bound (T599).
+pub fn type_is_copy(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
+    let f = type_copy_facts(id, thir, str_in, false);
+    f.ok && !f.bare && (f.params & thir.interner.copy_scope) == f.params
 }
 
 pub fn ptr_typemap_init(m: mut_view<PtrTypeMap>) {
@@ -2418,6 +2589,8 @@ pub fn thir_init(thir: mut_view<Thir>) {
     thir.tf_allowed_spans = 0 as *mut Span;
     thir.tf_allowed_span_count = 0;
     thir.tf_allowed_span_cap = 0;
+    ptr_u32map_init(mut_view(thir.copy_scopes));
+    ptr_itemmap_init(mut_view(thir.copy_items));
 }
 
 // T783 (ADR-0064 D3): releases the expression/pattern/param THIR side tables and unsafe-check
@@ -2464,6 +2637,8 @@ pub fn thir_free(thir: mut_view<Thir>) {
     thir.tf_allowed_span_count = 0;
     thir.tf_allowed_span_cap = 0;
     ptr_u64map_free(mut_view(thir.item_target_features));
+    ptr_u32map_free(mut_view(thir.copy_scopes));
+    ptr_itemmap_free(mut_view(thir.copy_items));
     ptr_trymap_free(mut_view(thir.expr_try_info));
     ptr_substmap_free(mut_view(thir.pat_substs));
     ptr_substmap_free(mut_view(thir.expr_substs));
