@@ -10,7 +10,7 @@ depends: [T651l]
 priority: 12
 status: doing
 attempts: 1
-paths: [std/sys/windows/io.ax, std/sys/windows/iocp.ax, tests/std/long_paths]
+paths: [std/sys/windows/io.ax, std/sys/windows/iocp.ax, std/sys/windows/fs.ax, std/sys/windows/process.ax, tests/std/long_paths]
 spec: [spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015]
 started: 2026-12-24 11:50:18
@@ -46,3 +46,4 @@ agent: T651m-impl
 - 2026-12-24 created by orchestrator (T651l report round 1)
 - 2026-12-24 11:50:18 started (attempt 1) T651m-impl
 - 2026-12-24 orchestrator: needs `utf8_to_wpath` public and strict (G1, fs.ax) and G2 (process.ax) of the report: paths are added after T651e; console write added to the scope
+- 2026-12-24 orchestrator: T651e is in HEAD; fs.ax and process.ax added to paths (G1, G2)

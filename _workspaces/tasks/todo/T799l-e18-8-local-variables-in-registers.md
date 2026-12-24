@@ -27,7 +27,12 @@ escape one vreg. Single runs: the compiler built with it compiles the bundle in 
   share memory, callbacks and `extern` functions, `catch`-like exits, debug info that names a slot, Windows and Linux.
 - `-O0` stays as it is (its variables stay visible to a debugger).
 
+- `tools/bench/vs_c/fuzz_native.py` cannot find the known thread-local fault as it is (T799j QA: 200 programs without a hit; found at once with a thread-local read as a statement of its own). Extend it: thread-local reads, calls, divisions,
+  shifts, block copies and atomics as statements between uses of variables, so that every instruction with fixed registers occurs.
+- The patch must be rebased on T799k's `frame.ax`; the thread-local part is then already there.
+
 ## Acceptance
+- [ ] The generator finds a planted fault for each kind of fixed-register instruction (one wrong clobber mask at a time, in a private copy).
 - [ ] Interpreter, `-O0` and `-O1` agree on a random program generator (at least 2000 programs, seeds in the report) and on `tests/run/slot_to_register`, which has a test per item above.
 - [ ] `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; memgate PASS; build time of the largest function in the report.
 - [ ] `tools/bench/vs_c` before and after; CPU time of a self-build at least 30 % lower (alternating runs).

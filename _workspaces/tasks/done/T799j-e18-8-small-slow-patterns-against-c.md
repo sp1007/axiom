@@ -8,13 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T799]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [tools/bench/vs_c]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-24 14:01:49
-agent: T799j-impl
+finished: 2026-12-24 16:50:32
 ---
 # T799j — E18.8 — Small programs against C: find why generated code is slow, and draft the fixes
 
@@ -42,3 +42,4 @@ loop takes 6.5 to 9 s with axiomc `-O1`, 7 to 8 s with `-O2`, 0.45 s with gcc `-
 - 2026-12-24 created by orchestrator (owner request; replaces "performance against C only after the core tasks" for this kind of work)
 - 2026-12-24 orchestrator: a linear-scan register allocator exists (T063, T627-T629), yet the measured loop keeps its variables in stack slots at -O1 and -O2: start there (not used, not on for this path, or are variables not promoted?)
 - 2026-12-24 14:01:49 started (attempt 1) T799j-impl
+- 2026-12-24 16:50:32 accepted by QA -> done
