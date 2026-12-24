@@ -36,6 +36,7 @@ use compiler.types.types.TY_ARRAY
 use compiler.types.types.TY_CLOSURE
 use compiler.types.types.TY_ENUM
 use compiler.types.types.TY_NEVER
+use compiler.types.types.TY_PANIC_UNWIND
 use compiler.types.types.TY_PARAM
 use compiler.types.types.TY_PTR
 use compiler.types.types.TY_SLICE
@@ -52,6 +53,7 @@ use compiler.types.types.type_is_copy
 use compiler.types.types.thir_get_orig_item_name
 use compiler.types.types.type_param_copy_bit
 use compiler.types.types.ptr_itemmap_get
+use compiler.types.types.ptr_u32map_get
 use compiler.types.types.thir_get_item_type
 use compiler.types.types.simd_sv_is
 use compiler.types.check.reflect.RflBuf
@@ -192,15 +194,22 @@ const OWN_LBL_MOVED_HERE: [10]u8 = [
     109u8, 111u8, 118u8, 101u8, 100u8, 32u8, 104u8, 101u8, 114u8, 101u8
 ];
 
-// `moved[k]`: the body gives away (a part of) capture `k`, which it holds by view. `gone`: the places that are empty at the
-// point the visitor has reached, as bits over `places` (addresses of `MirPlace`): moved out and not stored into since.
+const MOVED_AWAY: u8 = 1u8;
+pub const MOVED_BY_PANIC: u8 = 2u8;   // filled again, unless a panic comes first
+
+// `moved[k] != 0`: the body gives away (a part of) capture `k`, which it holds by view (`MOVED_*`). `places`: the `place_count` places
+// (addresses of `MirPlace`) that are moved out somewhere. `gone`: which of them are empty at the point the visitor has
+// reached, moved out and not stored into since, as bits in `words` words; no words while the places are collected.
 pub struct CaptureMoves {
     pub count: usize,
     pub once_params: u32,
-    pub moved: [64]bool,
-    pub gone: u64,
+    pub unwinds: bool,
+    pub moved: *mut u8,
+    pub gone: *mut u64,
+    pub words: usize,
+    pub places: *mut usize,
     pub place_count: usize,
-    pub places: [64]usize,
+    pub place_cap: usize,
 }
 
 pub struct OwnVisitor {
@@ -219,8 +228,17 @@ pub struct OwnVisitor {
 }
 
 unsafe fn capture_place_at(m: *mut CaptureMoves, i: usize) -> *const MirPlace {
-    let a: usize = (*m).places[i];
+    let a: usize = *capture_usize_at((*m).places, i);
     a as *const MirPlace
+}
+
+unsafe fn capture_usize_at(base: *mut usize, i: usize) -> *mut usize {
+    ((base as usize) + mul_usize(i, size_of<usize>())) as *mut usize
+}
+
+unsafe fn capture_is_gone(m: *mut CaptureMoves, i: usize) -> bool {
+    let w: u64 = *own_u64_at_mut((*m).gone, i >> 6usize);
+    (w & (1u64 << ((i & 63usize) as u64))) != 0u64
 }
 
 unsafe fn own_state_ptr_at_mut(base: *mut *mut OwnStateInfo, idx: usize) -> *mut *mut OwnStateInfo {
@@ -685,6 +703,7 @@ pub fn own_visit_bb(v: mut_view<OwnVisitor>, bb: view<MirBb>) {
     if tk == MIR_TERM_SWITCH_INT {
         own_visit_operand(v, view(bb.terminator.discr), loc);
     } else if tk == MIR_TERM_DROP {
+        own_note_capture_unwind(view(*v));
         if own_drop_replaces_element(view(bb.terminator)) {
             // T498e: the drop of the old element before `a[i] = v` replaces it in place; the array
             // must be OWNED and stays OWNED (AXS-OWN-006).
@@ -716,6 +735,8 @@ pub fn own_visit_bb(v: mut_view<OwnVisitor>, bb: view<MirBb>) {
             }
             a = a + 1;
         }
+        // The values that the call took are gone before its result arrives.
+        own_note_capture_unwind(view(*v));
         own_do_assign(v, view(bb.terminator.destination), loc);
     } else if tk == MIR_TERM_SUSPEND {
         // `.await`: the awaited future (`drop_place`) is consumed, the result lands in `destination`.
@@ -723,7 +744,8 @@ pub fn own_visit_bb(v: mut_view<OwnVisitor>, bb: view<MirBb>) {
         own_do_move(mut_view(*v), view(bb.terminator.drop_place), own_span_copy(view(loc)));
         own_do_assign(v, view(bb.terminator.destination), loc);
     } else if tk == MIR_TERM_ASSERT {
-        own_visit_operand(v, view(bb.terminator.cond), loc);
+        own_visit_operand(mut_view(*v), view(bb.terminator.cond), loc);
+        own_note_capture_unwind(view(*v));
     } else if tk == MIR_TERM_RETURN {
         let mut needs_check = true;
         let body_lcount = unsafe { (*v.body).local_count };
@@ -959,7 +981,7 @@ fn own_note_capture_move(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
         let pk = unsafe { (*mir_proj_at(place.projs, i)).kind };
         if pk != MIR_PROJ_DEREF && pk != MIR_PROJ_FIELD && pk != MIR_PROJ_DOWNCAST {
             // Elements are not tracked.
-            unsafe { (*v.moves).moved[k - 1] = true; }
+            unsafe { *((*v.moves).moved + (k - 1)) = MOVED_AWAY; }
             return;
         }
         i = i + 1;
@@ -973,31 +995,55 @@ fn own_note_capture_move(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
         }
         i = i + 1;
     }
-    if i >= 64 {
-        unsafe { (*v.moves).moved[k - 1] = true; }
+    if (unsafe { (*v.moves).words }) == 0 {
+        if i == n {
+            unsafe { own_collect_place(v.moves, address_of(*place) as usize); }
+        }
+        return;
+    }
+    if i == n {
+        unsafe { *((*v.moves).moved + (k - 1)) = MOVED_AWAY; }
         return;
     }
     unsafe {
-        if i == n {
-            (*v.moves).places[i] = address_of(*place) as usize;
-            (*v.moves).place_count = n + 1;
-        }
-        (*v.moves).gone = (*v.moves).gone | (1u64 << (i as u64));
+        let w = own_u64_at_mut((*v.moves).gone, i >> 6usize);
+        *w = *w | (1u64 << ((i & 63usize) as u64));
     }
+}
+
+unsafe fn own_collect_place(m: *mut CaptureMoves, addr: usize) {
+    let n: usize = (*m).place_count;
+    let cap: usize = (*m).place_cap;
+    if n == cap {
+        let new_cap: usize = if cap == 0 { 8 } else { cap + cap };
+        let fresh = heap_alloc(mul_usize(new_cap, size_of<usize>()), align_of<usize>()) as *mut usize;
+        let mut i: usize = 0;
+        while i < n {
+            *capture_usize_at(fresh, i) = *capture_usize_at((*m).places, i);
+            i = i + 1;
+        }
+        if cap > 0 {
+            heap_free((*m).places as *mut u8, mul_usize(cap, size_of<usize>()), align_of<usize>());
+        }
+        (*m).places = fresh;
+        (*m).place_cap = new_cap;
+    }
+    *capture_usize_at((*m).places, n) = addr;
+    (*m).place_count = n + 1;
 }
 
 // A use of a capture while (a part of) it is empty: the body does not put a value back in time, so it owns the capture.
 fn own_note_capture_use(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
-    if (v.moves as usize) == 0 {
+    if (v.moves as usize) == 0 || (unsafe { (*v.moves).words }) == 0 {
         return;
     }
-    let gone: u64 = unsafe { (*v.moves).gone };
+    let n: usize = unsafe { (*v.moves).place_count };
     let mut i: usize = 0;
-    while i < 64 && gone != 0u64 {
-        if (gone & (1u64 << (i as u64))) != 0u64 {
+    while i < n {
+        if unsafe { capture_is_gone(v.moves, i) } {
             let p = unsafe { capture_place_at(v.moves, i) };
             if (unsafe { own_place_covers(view(*p), place) }) || (unsafe { own_place_covers(place, view(*p)) }) {
-                unsafe { (*v.moves).moved[(place.local.v as usize) - 1] = true; }
+                unsafe { *((*v.moves).moved + ((place.local.v as usize) - 1)) = MOVED_AWAY; }
                 return;
             }
         }
@@ -1005,27 +1051,62 @@ fn own_note_capture_use(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
     }
 }
 
+// The body may end here: its owner finds every place that is empty now as if it were full, and drops it again.
+fn own_note_capture_end(m: *mut CaptureMoves, how: u8) {
+    if (unsafe { (*m).words }) == 0 {
+        return;
+    }
+    let n: usize = unsafe { (*m).place_count };
+    let mut i: usize = 0;
+    while i < n {
+        if unsafe { capture_is_gone(m, i) } {
+            let p = unsafe { capture_place_at(m, i) };
+            let k = unsafe { (*p).local.v as usize };
+            unsafe {
+                let cell = (*m).moved + (k - 1);
+                if how == MOVED_AWAY || *cell == 0u8 {
+                    *cell = how;
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// Under `--panic unwind` a call, a check and a destructor may end the body as well.
+fn own_note_capture_unwind(v: view<OwnVisitor>) {
+    if (v.moves as usize) != 0 && (unsafe { (*v.moves).unwinds }) {
+        own_note_capture_end(v.moves, MOVED_BY_PANIC);
+    }
+}
+
 // A store through the view fills `place` again. A store into a part of an empty place does not.
 fn own_note_capture_store(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
-    let mut left: u64 = unsafe { (*v.moves).gone };
+    if (unsafe { (*v.moves).words }) == 0 {
+        return;
+    }
+    let n: usize = unsafe { (*v.moves).place_count };
     let mut i: usize = 0;
-    while i < 64 && left != 0u64 {
-        let bit = 1u64 << (i as u64);
-        if (left & bit) != 0u64 {
+    while i < n {
+        if unsafe { capture_is_gone(v.moves, i) } {
             let p = unsafe { capture_place_at(v.moves, i) };
             if unsafe { own_place_covers(place, view(*p)) } {
-                unsafe { (*v.moves).gone = (*v.moves).gone ^ bit; }
+                unsafe {
+                    let w = own_u64_at_mut((*v.moves).gone, i >> 6usize);
+                    *w = *w ^ (1u64 << ((i & 63usize) as u64));
+                }
             }
-            left = left ^ bit;
         }
         i = i + 1;
     }
     own_note_capture_use(v, place);
 }
 
-// Which of the first `count` parameters of the closure body `body` (its captures) are given away through their view? A value
-// that is moved out and replaced on every way to the end of the body (`let old = x; x = new;`) is not. Every block counts, whatever leads to it. `once_params`: see `own_callee_use`. The visitor is the one of the ownership check, so both agree on what a move is.
-pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, count: usize, once_params: u32, moved: mut_view<[64]bool>) {
+// Which of the first `count` parameters of the closure body `body` (its captures) are given away through their view?
+// `moved[k]` is set for them. A value that is moved out and replaced on every way to the end of the body
+// (`let old = x; x = new;`) is not. Every block counts, whatever leads to it. `once_params`: see `own_callee_use`. The
+// visitor is the one of the ownership check, so both agree on what a move is.
+pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, count: usize, once_params: u32, moved: *mut u8) {
     let mut ctx = PathCtx {
         nodes: 0 as *mut PathNode,
         count: 0,
@@ -1048,7 +1129,17 @@ pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<Str
         }
         i = i + 1;
     }
-    let mut rec = CaptureMoves { count: count, once_params: once_params, moved: [false; 64], gone: 0u64, place_count: 0, places: [0usize; 64] };
+    let mut rec = CaptureMoves {
+        count: count,
+        once_params: once_params,
+        unwinds: thir.interner.panic_strategy == TY_PANIC_UNWIND,
+        moved: moved,
+        gone: 0 as *mut u64,
+        words: 0,
+        places: 0 as *mut usize,
+        place_count: 0,
+        place_cap: 0,
+    };
     let mut v = OwnVisitor {
         state: row,
         ctx: unsafe { address_of(ctx) },
@@ -1061,35 +1152,50 @@ pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<Str
         str_in: unsafe { address_of(*str_in) },
         moves: unsafe { address_of_mut(rec) },
     };
-    // `gone` at the start of each block: a forward may-analysis.
-    let in_bytes = mul_usize(body.bb_count + 1, 8);
-    let ins = unsafe { heap_alloc(in_bytes, 8) } as *mut u64;
     let mut b: usize = 0;
     while b < body.bb_count {
-        unsafe { *own_u64_at_mut(ins, b) = 0u64; }
+        unsafe { own_visit_bb(mut_view(v), view(*mir_bb_at(body.bbs, b))); }
         b = b + 1;
+    }
+    if rec.place_count > 0 {
+        own_capture_flow(body, mut_view(v), unsafe { address_of_mut(rec) });
+        unsafe { heap_free(rec.places as *mut u8, mul_usize(rec.place_cap, size_of<usize>()), align_of<usize>()); }
+    }
+    unsafe { heap_free(row as *mut u8, bytes, align_of<OwnStateInfo>()); }
+    path_ctx_free(mut_view(ctx));
+}
+
+// Follows the places of `rec` through the body: a forward may-analysis of `gone`, one row of words for each block.
+fn own_capture_flow(body: view<MirBody>, v: mut_view<OwnVisitor>, rec: *mut CaptureMoves) {
+    let words: usize = ((unsafe { (*rec).place_count }) + 63usize) >> 6usize;
+    let cells = mul_usize(body.bb_count + 1, words);
+    let rows = unsafe { heap_alloc(mul_usize(cells, 8), 8) } as *mut u64;
+    let mut i: usize = 0;
+    while i < cells {
+        unsafe { *own_u64_at_mut(rows, i) = 0u64; }
+        i = i + 1;
+    }
+    let now = unsafe { own_u64_at_mut(rows, mul_usize(body.bb_count, words)) };
+    unsafe {
+        (*rec).gone = now;
+        (*rec).words = words;
     }
     let mut again = true;
     while again {
         again = false;
-        b = 0;
+        let mut b: usize = 0;
         while b < body.bb_count {
             let bb = unsafe { mir_bb_at(body.bbs, b) };
-            unsafe {
-                rec.gone = *own_u64_at_mut(ins, b);
-                own_visit_bb(mut_view(v), view(*bb));
+            let from = unsafe { own_u64_at_mut(rows, mul_usize(b, words)) };
+            i = 0;
+            while i < words {
+                unsafe { *own_u64_at_mut(now, i) = *own_u64_at_mut(from, i); }
+                i = i + 1;
             }
+            unsafe { own_visit_bb(mut_view(*v), view(*bb)); }
             let tk = unsafe { (*bb).terminator.kind };
             if tk == MIR_TERM_RETURN {
-                i = 0;
-                while i < rec.place_count {
-                    if (rec.gone & (1u64 << (i as u64))) != 0u64 {
-                        let p = rec.places[i] as *const MirPlace;
-                        let k = unsafe { (*p).local.v as usize };
-                        rec.moved[k - 1] = true;
-                    }
-                    i = i + 1;
-                }
+                own_note_capture_end(rec, MOVED_AWAY);
             }
             let mut succ: [16]u32 = [0u32; 16];
             let many = tk == MIR_TERM_SWITCH_INT;
@@ -1106,12 +1212,18 @@ pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<Str
                     unsafe { (*bb).terminator.otherwise.v as usize }
                 };
                 if sb < body.bb_count {
-                    unsafe {
-                        let was = *own_u64_at_mut(ins, sb);
-                        if (was | rec.gone) != was {
-                            *own_u64_at_mut(ins, sb) = was | rec.gone;
-                            again = true;
+                    let to = unsafe { own_u64_at_mut(rows, mul_usize(sb, words)) };
+                    let mut w: usize = 0;
+                    while w < words {
+                        unsafe {
+                            let was = *own_u64_at_mut(to, w);
+                            let all = was | *own_u64_at_mut(now, w);
+                            if all != was {
+                                *own_u64_at_mut(to, w) = all;
+                                again = true;
+                            }
                         }
+                        w = w + 1;
                     }
                 }
                 i = i + 1;
@@ -1119,18 +1231,11 @@ pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<Str
             b = b + 1;
         }
     }
-    unsafe { heap_free(ins as *mut u8, in_bytes, 8); }
-    i = 0;
-    while i < count && i < 64 {
-        (*moved)[i] = rec.moved[i];
-        i = i + 1;
-    }
-    unsafe { heap_free(row as *mut u8, bytes, align_of<OwnStateInfo>()); }
-    path_ctx_free(mut_view(ctx));
+    unsafe { heap_free(rows as *mut u8, mul_usize(cells, 8), 8); }
 }
 
-// The name of the first value that the closure type `t` owns.
-pub fn own_captured_name(t: *const AxType, str_in: view<StrInterner>) -> StrView {
+// The parameter that stands for the first value that the closure type `t` owns, or null.
+fn own_captured_param(t: *const AxType) -> *const HirParam {
     let def = unsafe { (*t).def };
     let mut p = if (def as usize) != 0 { unsafe { (*def).params as *const HirParam } } else { 0 as *const HirParam };
     let mut i: usize = own_owned_capture(t);
@@ -1138,6 +1243,11 @@ pub fn own_captured_name(t: *const AxType, str_in: view<StrInterner>) -> StrView
         p = unsafe { (*p).next as *const HirParam };
         i = i - 1;
     }
+    p
+}
+
+pub fn own_captured_name(t: *const AxType, str_in: view<StrInterner>) -> StrView {
+    let p = own_captured_param(t);
     if (p as usize) == 0 || (unsafe { (*p).name.v }) == 0u32 {
         return StrView { ptr: 0 as *const u8, len: 0 };
     }
@@ -1160,7 +1270,20 @@ fn own_report_once(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span, mo
     }
     let is_closure = ty_v != 0u32 && (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE && own_owned_capture(t) < (unsafe { (*t).capture_count });
     if !is_closure && moved {
-        return false;
+        let lv = place.local.v as usize;
+        if lv >= (unsafe { (*v.body).local_count }) || (unsafe { (*v.sink).errors }) > 0 {
+            return false;
+        }
+        let name_v = unsafe { (*mir_local_at((*v.body).locals, lv)).name.v };
+        if name_v == 0u32 || !(unsafe { own_is_unwind_capture(view(*v.thir), view(move_loc), name_v) }) {
+            return false;
+        }
+        let vname = unsafe { interner_get(view(*v.str_in), StrId { v: name_v }) };
+        let what = unsafe { own_lit_sv(mut_view(*v.sink), "use of moved value") };
+        let why = own_once_help(unsafe { mut_view(*v.sink) }, view(vname), true);
+        let here = StrView { ptr: unsafe { address_of(OWN_LBL_MOVED_HERE[0]) }, len: 10 };
+        own_emit_once(unsafe { mut_view(*v.sink) }, AX_MOVE_USE_AFTER_MOVE, what, loc, here, move_loc, why);
+        return true;
     }
     if unsafe { (*v.sink).errors } > 0 {
         return true;
@@ -1171,9 +1294,30 @@ fn own_report_once(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span, mo
     own_push_captured(mut_view(b), view(name));
     let msg = unsafe { own_buf_sv(mut_view(*v.sink), view(b)) };
     let lbl = if moved { StrView { ptr: unsafe { address_of(OWN_LBL_MOVED_HERE[0]) }, len: 10 } } else { StrView { ptr: 0 as *const u8, len: 0 } };
-    let help = own_once_help(unsafe { mut_view(*v.sink) }, view(name));
+    let by_unwind = is_closure && (unsafe { own_once_by_unwind(view(*v.thir), t) });
+    let help = own_once_help(unsafe { mut_view(*v.sink) }, view(name), by_unwind);
     own_emit_once(unsafe { mut_view(*v.sink) }, AX_MOVE_USE_AFTER_MOVE, msg, loc, lbl, move_loc, help);
     true
+}
+
+// The key in `Thir.unwind_captures` of the variable `name_v` in the closure written at `loc`.
+pub fn own_unwind_key(loc: view<Span>, name_v: u32) -> usize {
+    ((loc.start as usize) << 32usize) | (name_v as usize)
+}
+
+// Does the closure written at `loc` own the variable `name_v` only because a panic could leave it empty?
+pub fn own_is_unwind_capture(thir: view<Thir>, loc: view<Span>, name_v: u32) -> bool {
+    let p = ptr_u32map_get(view(thir.unwind_captures), own_unwind_key(loc, name_v));
+    (p as usize) != 0 && (unsafe { *p }) == loc.file.v
+}
+
+// The same for the variable that `own_captured_name` names.
+pub fn own_once_by_unwind(thir: view<Thir>, t: *const AxType) -> bool {
+    let p = own_captured_param(t);
+    if (p as usize) == 0 {
+        return false;
+    }
+    unsafe { own_is_unwind_capture(thir, view((*(*t).def).span), (*p).name.v) }
 }
 
 fn own_push_captured(b: mut_view<RflBuf>, name: view<StrView>) {
@@ -1187,8 +1331,17 @@ fn own_push_captured(b: mut_view<RflBuf>, name: view<StrView>) {
 }
 
 // What to write instead of giving the captured value away on each call.
-pub fn own_once_help(sink: mut_view<DiagSink>, name: view<StrView>) -> StrView {
+pub fn own_once_help(sink: mut_view<DiagSink>, name: view<StrView>, by_unwind: bool) -> StrView {
     let mut b = rfl_buf_new();
+    if by_unwind {
+        let first = StrView { ptr: name.ptr, len: name.len };
+        rfl_buf_push_lit(mut_view(b), "with `--panic unwind`, a panic in the closure could leave `");
+        rfl_buf_push_sv(mut_view(b), view(first));
+        rfl_buf_push_lit(mut_view(b), "` empty; compute the new value from `view(");
+        rfl_buf_push_sv(mut_view(b), name);
+        rfl_buf_push_lit(mut_view(b), ")` before it is replaced, or build with `--panic abort`");
+        return own_buf_sv(mut_view(*sink), view(b));
+    }
     rfl_buf_push_lit(mut_view(b), "to call it more than once, read the value in the closure through `view(");
     let again = StrView { ptr: name.ptr, len: name.len };
     rfl_buf_push_sv(mut_view(b), view(again));
@@ -1196,6 +1349,12 @@ pub fn own_once_help(sink: mut_view<DiagSink>, name: view<StrView>) -> StrView {
     rfl_buf_push_sv(mut_view(b), name);
     rfl_buf_push_lit(mut_view(b), ".clone()`; or write the closure where it is called");
     own_buf_sv(mut_view(*sink), view(b))
+}
+
+fn own_lit_sv(sink: mut_view<DiagSink>, lit: Str) -> StrView {
+    let mut b = rfl_buf_new();
+    rfl_buf_push_lit(mut_view(b), lit);
+    own_buf_sv(sink, view(b))
 }
 
 pub fn own_buf_sv(sink: mut_view<DiagSink>, b: view<RflBuf>) -> StrView {

@@ -71,6 +71,8 @@ formula was never used. Since T799k, functions with inline asm save XMM6-XMM15.
 - compiler/target/x64/frame.ax
 - tests/link/dll/gnu_ld_run_oracle.py
 - tests/run/tls_clobber/unwind_xmm_restore.ax
+- tests/run/tls_clobber/qa_unwind_xmm_chain.ax
+- tests/run/tls_clobber/qa_unwind_probe_overflow.ax
 
 ## Tests
 
@@ -102,4 +104,11 @@ none
 - `tests/link/gnu_ld_t504/gnu_ld_t504_oracle.py` (outside this task's paths) has its own fixed provider list, also
   without `os.ax` and `self_process.ax`. It passes today, but has the same weakness.
 
-STATUS: COMPLETE round=0
+## Fix round 1
+
+QA finding 1 is right and was my mistake: ALLOC and SET_FPREG were noted after the stack allocation, so nothing described
+the frame while the probe loop moved RSP. They are relative to RBP and true as soon as the callee-saved GPRs are pushed.
+`x64_note_frame_base` is now called there in both prologues: before the allocation, and in the realigned one before
+`and rsp`. The code bytes do not change.
+
+STATUS: BLOCKED round 1 in progress

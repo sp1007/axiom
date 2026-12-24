@@ -10,7 +10,7 @@ depends: [T651b, T651e]
 priority: 12
 status: doing
 attempts: 1
-paths: [compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/target_linux.ax, tests/selfhost/bundle_common.py, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/driver/default_target, tools/bootstrap.py]
+paths: [compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/target_linux.ax, tests/selfhost/bundle_common.py, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/driver/default_target]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014, REQ-OWNER-012]
 timeout_min: 300
@@ -49,3 +49,4 @@ The compiler source can be compiled for Linux, and commands need no `--target` o
 - 2026-12-23 orchestrator: execute permission of output files added (left open by T066b)
 - 2026-12-25 05:19:13 started (attempt 1) T651f-impl
 - 2026-12-25 orchestrator: tools/bootstrap.py is being changed by T799n; touch it only after T799n is accepted (a message will say so)
+- 2026-12-25 orchestrator: tools/bootstrap.py taken out of paths until T799n is accepted (patch in the report meanwhile)

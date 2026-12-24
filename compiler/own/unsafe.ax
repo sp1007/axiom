@@ -148,6 +148,9 @@ use compiler.own.move.own_copy_scope_of
 use compiler.own.init.own_buf_sv
 use compiler.own.init.own_captured_name
 use compiler.own.init.own_emit_once
+use compiler.own.init.MOVED_BY_PANIC
+use compiler.own.init.own_once_by_unwind
+use compiler.own.init.own_unwind_key
 use compiler.own.init.own_once_help
 use compiler.types.check.reflect.rfl_buf_new
 use compiler.types.check.reflect.rfl_buf_push_lit
@@ -4651,7 +4654,7 @@ fn once_report(c: mut_view<UnsafeChecker>, key: *const HirExpr, f: *const HirIte
     rfl_buf_push_lit(mut_view(b), if by_bound { "` asks for one that can be called repeatedly" } else { "` can call it more than once" });
     unsafe {
         let msg = own_buf_sv(mut_view(*c.sink), view(b));
-        let help = own_once_help(mut_view(*c.sink), view(name));
+        let help = own_once_help(mut_view(*c.sink), view(name), own_once_by_unwind(view(*c.thir), t));
         let none = StrView { ptr: 0 as *const u8, len: 0 };
         let zero = conc_copy_span(view(sp));
         own_emit_once(mut_view(*c.sink), code_v, msg, sp, none, zero, help);
@@ -6321,9 +6324,6 @@ pub fn gen_collect_live_state_types(
 // moves a value out of a capture by view. Such a capture becomes `CAP_MOVE`, and everything after typeck (call, copy, drop,
 // bounds, nested closures) reads only the mode. The body that is compiled is thus free of moves through a captured view.
 
-// The most captures a closure can have (typeck, `record_cap`).
-const CAPTURE_MAX: usize = 64;
-
 // What the MIR builder and the checks need; the pointers live as long as the compilation.
 pub struct CaptureEnv {
     pub hir: *const HirFile,
@@ -6384,7 +6384,7 @@ pub fn own_decide_captures(env: view<CaptureEnv>) -> bool {
                 ptr_u32map_insert(mut_view(firsts), def as usize, id_v);
                 capture_decide(env, t);
             }
-            any = any || capture_owned_index(t) < CAPTURE_MAX;
+            any = any || capture_owns(t);
         }
         id_v = id_v + 1u32;
     }
@@ -6392,23 +6392,23 @@ pub fn own_decide_captures(env: view<CaptureEnv>) -> bool {
     any
 }
 
-// The first capture that the closure `t` owns (and gives away when it is called); `CAPTURE_MAX` when there is none.
-fn capture_owned_index(t: *const AxType) -> usize {
+// Does the closure `t` own a capture (and give it away when it is called)?
+fn capture_owns(t: *const AxType) -> bool {
     let n = unsafe { (*t).capture_count };
     let mut i: usize = 0;
     while i < n {
         if (unsafe { (*capture_at((*t).captures, i)).mode }) == CAP_MOVE {
-            return i;
+            return true;
         }
         i = i + 1;
     }
-    CAPTURE_MAX
+    false
 }
 
 fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
     let def = unsafe { (*t).def };
     let n = unsafe { (*t).capture_count };
-    if (unsafe { (*def).body as usize }) == 0 || n > CAPTURE_MAX {
+    if (unsafe { (*def).body as usize }) == 0 {
         return;
     }
     let scope = unsafe { own_copy_scope_of(def, view(*env.thir)) };
@@ -6447,15 +6447,23 @@ fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
     if (body as usize) != 0 {
         unsafe { own_set_copy_scope(view(*env.thir), scope); }
         let once = if has_param { capture_once_params(env, def) } else { 0u32 };
-        let mut moved: [64]bool = [false; 64];
-        unsafe { own_capture_moves(view(*body), view(*env.thir), view(*env.str_in), n, once, mut_view(moved)); }
+        let moved = arena_alloc_raw(mut_view(arena), n, 1);
+        i = 0;
+        while i < n {
+            unsafe { *(moved + i) = 0u8; }
+            i = i + 1;
+        }
+        unsafe { own_capture_moves(view(*body), view(*env.thir), view(*env.str_in), n, once, moved); }
         unsafe { own_set_copy_scope(view(*env.thir), 0u32); }
         changed = false;
         i = 0;
         while i < n {
-            if moved[i] && (unsafe { (*capture_at((*t).captures, i)).mode }) != CAP_MOVE {
+            if (unsafe { *(moved + i) }) != 0u8 && (unsafe { (*capture_at((*t).captures, i)).mode }) != CAP_MOVE {
                 capture_set(env, t, i, CAP_MOVE);
                 changed = true;
+                if (unsafe { *(moved + i) }) == MOVED_BY_PANIC {
+                    capture_note_unwind(env, def, i);
+                }
             }
             i = i + 1;
         }
@@ -6464,6 +6472,19 @@ fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
         }
     }
     arena_destroy(mut_view(arena));
+}
+
+// For the messages: capture `i` of the closure `def` is owned only because a panic could leave it empty.
+fn capture_note_unwind(env: view<CaptureEnv>, def: *const HirItem, i: usize) {
+    let mut p = unsafe { (*def).params as *const HirParam };
+    let mut k: usize = 0;
+    while k < i && (p as usize) != 0 {
+        p = unsafe { (*p).next as *const HirParam };
+        k = k + 1;
+    }
+    if (p as usize) != 0 {
+        unsafe { ptr_u32map_insert(mut_view((*env.thir).unwind_captures), own_unwind_key(view((*def).span), (*p).name.v), (*def).span.file.v); }
+    }
 }
 
 // The generic parameters around the closure item `def` whose only callable bound is `FnOnce`: calling a captured value of
@@ -6641,7 +6662,7 @@ fn capture_sync_fn_type(env: view<CaptureEnv>, t: *mut AxType) {
 // Does the closure type `id_v` own a captured value, so that it can be called only once?
 pub fn own_closure_is_once(env: view<CaptureEnv>, id_v: u32) -> bool {
     let t = capture_ty(env, id_v);
-    (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE && capture_owned_index(t) < CAPTURE_MAX
+    (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE && capture_owns(t)
 }
 
 const ONCE_YES: u32 = 1u32;
