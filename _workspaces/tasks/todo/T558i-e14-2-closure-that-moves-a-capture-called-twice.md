@@ -48,3 +48,5 @@ Cause named there: `scan_expr_captures` (`compiler/types/check/exprs.ax`) marks 
 ## Log
 - 2026-12-24 created by orchestrator (T558a-qa round 1; reproduced on HEAD)
 - 2026-12-24 architect (unblock-T558a cycle 2): order: after T558a, before T599 (same files). T558a decides captures with `tc_is_copy_here`; a captured bare `T: Copy` is moved until T599, as at HEAD, so no test here may need it twice
+
+- 2026-12-24 (T558a check, round 3): more urgent since T558a. `let c = || { x = b; }; c(); eat(x);` with `b` of a type `W<R>` leaked before and now drops `b` twice; plain structs already do so. Add the case `x = b` in a closure body to the tests.

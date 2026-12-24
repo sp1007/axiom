@@ -36,10 +36,8 @@ State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-re
 | Task | What | State | Next step |
 |---|---|---|---|
 | T651b | `axiomc build --target x86_64-linux` | works for all programs tried in WSL; official build on bfabde0b and final gates running | report COMPLETE -> QA -> accept -> T651f (axiomc without direct kernel32 calls) -> T651g (axiomc builds itself on Ubuntu) |
-| T558a | `@derive(Copy)` on a generic type, double drop in safe code | round 3: gate 1403 PASS, 0 FAIL; mutations running; memgate to be repeated on the new baseline | QA round 3; if it fails again, the architect splits the task |
-| T799k | a `@thread_local` read at -O1 destroys other registers | fix and opcode table being written | build, gates, QA (a strong model), then T799l |
 | T651m | Windows: too long or invalid paths must be refused, not cut | console write fixed; G1 (strict UTF-8 path conversion) and G2 (long names) being applied | gates, QA |
-| T559a | Default/PartialOrd/Hash for std core types | in `todo`; first files exist, waits for T558a | read its report, continue |
+| T559a | Default/PartialOrd/Hash for std core types | in `todo`; first files exist, T558a is accepted: ready | read its report, continue |
 
 Then: tier-1 sweep (`fullrun.py due`), T799h, T799f, T799g, T799i (compile speed), T799l (locals in registers).
 
@@ -117,3 +115,8 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - T651e-qa round 1: a program that defines one of `__ax_host_process_run_self` / `__ax_host_process_memory` itself and uses the other from std fails to link (they share self_process.ax). Open from round 0: Linux run_self peak includes the parent (matters for T651f), -9 with SIGCHLD ignored, env var `AX_FT` crashes Windows programs.
 - T799j-qa: tools/bench/vs_c/run.py ignores the exit code while calibrating (misleading message after a crash).
 - T799 (2026-12-24): the parser refuses struct fields separated only by line breaks although AXS-GRM-016 allows it. Drafts B to E: `_workspaces/reports/T799-profile.md` section 10.
+- **HIGH (T799k check, 2026-12-24):** unsupported inline-asm mnemonics are dropped without a message: `cli; hlt; ret` assembles to `ret` only, exit code 0; `out 32, al` disappears too (silent wrong code).
+- (T799k check) `@naked` functions with parameters emit `mov rax,rcx; mov [rax],rcx` before the author's asm, which writes through an argument (as before T799k). Every function with asm saves 17 registers, also Linux syscall wrappers; kernel entry code that runs before SSE is enabled would fault on `movaps`: narrow the set by the declared outputs and `clobbers(...)`.
+- (T558a, 2026-12-24) an instrumented compiler built at -O1 crashes inside the run-time heap code (scratchpad T558a/out/prof.ax); cause unknown, perhaps the thread-local fault that T799k fixes: check with a compiler that has T799k.
+- (T651m) Windows executables have no .pdata/.xdata, so the exit code of a crash depends on stack residue; async `open_rw`/`open_append` differ between interpreter and native; tests/std/fs_links/fs_links.py `wsl_path` should retry when wslpath answers empty (one flake in a gate).
+- T558a check, round 3: ADR-0067 D6 lacks one refused case (`let k = W { v: || eat(x) }` with a bare `x: T` in a body with `T: Copy` cannot be copied); the messages for refused copies do not say what to write instead (REQ-OWNER-014); two generic types that contain each other with growing arguments make the compiler run without end (as before). T558i is urgent (double drop through a closure).
