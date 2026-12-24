@@ -8,14 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T528a, T558b]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/pipeline.ax, tests/ui/instance_move_check, tests/run/instance_move_check]
 spec: [spec/SPEC-10-ownership.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CORE-2177]
 timeout_min: 180
 started: 2026-12-24 07:46:56
-agent: T558k-impl
+finished: 2026-12-24 12:25:24
 ---
 # T558k — E14.2 — `build` repeats the move check on each concrete instance, as `run` does
 
@@ -44,3 +44,4 @@ of T558a. They stand on their own: `run` has made the same call on the same bodi
 ## Log
 - 2026-12-24 created by architect (unblock-T558a cycle 2; ADR-0067 D1)
 - 2026-12-24 07:46:56 started (attempt 1) T558k-impl
+- 2026-12-24 12:25:24 accepted by QA -> done

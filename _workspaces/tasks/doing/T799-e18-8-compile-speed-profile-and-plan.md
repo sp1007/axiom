@@ -8,11 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T558b, T528a]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tools/bench/compile_speed, _workspaces/reports/T799-profile.md]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-24 11:59:54
+agent: T799-impl
 ---
 # T799 — E18.8 — Where the compiler spends its time: profile of the self-build and a ranked list of speed-ups
 
@@ -48,3 +50,4 @@ First numbers (2026-12-24, `--time-passes`, `-O1`, compiler of HEAD `7791b60e`, 
 ## Log
 - 2026-12-23 created by orchestrator (owner: faster compilation is welcome; Linux and safety fixes come first)
 - 2026-12-24 orchestrator: priority 13 -> 10, no longer waits for T558a (nothing here changes the compiler); first numbers added
+- 2026-12-24 11:59:57 started (attempt 1) T799-impl

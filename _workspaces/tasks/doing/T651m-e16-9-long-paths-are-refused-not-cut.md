@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T651l]
 priority: 12
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/sys/windows/io.ax, std/sys/windows/iocp.ax, tests/std/long_paths]
 spec: [spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015]
+started: 2026-12-24 11:50:18
+agent: T651m-impl
 ---
 # T651m — E16.9 — Opening a file with an over-long Windows path is an error, not another file
 
@@ -25,6 +27,7 @@ covers: [REQ-OWNER-015]
 ## Scope
 - Use the conversion of `std/sys/windows/fs.ax` as T651l left it (one shared function, no copy): a path that does not fit, holds a NUL byte or is not valid UTF-8 gives the same error kind there and here.
 - Search `std/sys/windows` for every other fixed path buffer (`process.ax`: `GetModuleFileNameW` with 2048 units, arguments, environment, library loading) and give an error instead of a cut value.
+- `__ax_host_write` (`io.ax`): output of more than 512 UTF-16 units to a real console must not leave its buffer; write in chunks (found by this task).
 - Linux: confirm that no buffer cuts a path (`std/sys/linux`).
 - Paths up to the limit work as before, also with non-ASCII names.
 
@@ -41,3 +44,5 @@ covers: [REQ-OWNER-015]
 
 ## Log
 - 2026-12-24 created by orchestrator (T651l report round 1)
+- 2026-12-24 11:50:18 started (attempt 1) T651m-impl
+- 2026-12-24 orchestrator: needs `utf8_to_wpath` public and strict (G1, fs.ax) and G2 (process.ax) of the report: paths are added after T651e; console write added to the scope
