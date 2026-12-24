@@ -113,11 +113,18 @@ would also work functionally, but it makes that test fail (see Follow-ups 1), so
 
 `process_run_self` and the argument functions have no cut buffer. `std/sys/windows` has no library loading.
 
-## Optional G3: `tests/selfhost/bundle_common.py`
+## G3 (required): `tests/selfhost/bundle_common.py`
 
-In the loop over `STD_SYS_WINDOWS_FILES`, add `src = src.replace("use std.sys.windows.", "use host_sys_")`. Without it the
-bundled `host_sys_io` imports the disk `std.sys.windows.fs` as a second copy of `fs`. `qa_kernel_arena` checks, builds and runs
-that way, so this is tidiness, not a failure.
+One line in the loop over `STD_SYS_WINDOWS_FILES`: `src = src.replace("use std.sys.windows.", "use host_sys_")`.
+I first called it optional; that was wrong. The compiler's own bundle kept the `use` in `host_sys_io`, and **stage 1 of the
+self-build failed** (`AX_NAME_UNRESOLVED_IMPORT`). The bundle check that passed (`qa_kernel_arena`) had resolved it from the
+disk `std`, which the bootstrap does not do.
+
+Checked: the only `use std.sys.windows.` line in the bundled files is `io.ax`'s import of `fs`, which the bundle defines
+(`os.ax` has no import, `self_process.ax` is not bundled and only names modules in a comment); no string or comment matches
+the pattern; the loop handles Windows files only, so the Linux providers are unaffected. `gen_interp_opt_tests.py` has its
+own file list but no other use of the helper's replacement. `gen_selfhost_bundles.py --force` and then `--check`: 47
+generators, 163 files, no difference.
 
 ## Linux (`std/sys/linux`)
 
@@ -187,6 +194,15 @@ non-ASCII name of 255 bytes or more is refused although it might fit 255 units.
 **Memory** (`memgate --only b2_json_fmt_O1`, the HEAD compiler from the cache): arenas 13962605 with HEAD std, 13860337
 with the new std; heap_peak 26031920 -> 25885080. The change costs nothing.
 
+**Build** (snapshot, shared lock): `python tools/build_axiomc.py` -> `FIXED-POINT (O1) OK`, axiomc2 sha256
+`3be7d254...6e42`.
+
+**Own tests** (`python tools/axtest.py tests/std/long_paths --compiler build/axiomc2.exe -j 2 --no-cache`): 5 of 5 pass,
+so `long_paths` now passes in the interpreter too.
+
+**Task gate:** `python tools/taskgate.py --task T651m --compiler build/axiomc2.exe -j 2`: planned 608 ids (ETA <= 3h12m);
+result below.
+
 ## Follow-ups
 
 1. Axiom PE images have no `.pdata`/`.xdata`. After an access violation the exit code depends on stack residue: the same
@@ -210,6 +226,7 @@ with the new std; heap_peak 26031920 -> 25885080. The change costs nothing.
 - tests/std/long_paths/console_write.py
 - tests/std/long_paths/console_write_windows.test
 - tests/std/long_paths/env_name.ax
+- tests/selfhost/bundle_common.py
 - _workspaces/reports/T651m-report.md
 
-STATUS: BLOCKED build and gate running
+STATUS: BLOCKED task gate running
