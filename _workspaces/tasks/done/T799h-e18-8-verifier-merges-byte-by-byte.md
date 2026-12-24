@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T799e]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/verify/verifier.ax, tests/perf/own_scaling]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-24 19:04:45
-agent: T799h-impl
+finished: 2026-12-25 02:01:46
 ---
 # T799h — E18.8 — The ownership verifier copies and merges its state byte by byte
 
@@ -41,3 +41,4 @@ agent: T799h-impl
 - 2026-12-24 created by orchestrator (owner request)
 - 2026-12-24 19:04:45 started (attempt 1) T799h-impl
 - 2026-12-25 orchestrator: criterion amended. Medians 20.5 s -> 7.2 s (2.85x); 51-56 % of the new time is the drop-cache clearing in compiler/mir/drop.ax, which is T799i's scope; without it about 5x (subtracted from the profile, not run). The 3x total stays as an acceptance item of T799i.
+- 2026-12-25 02:01:46 accepted by QA -> done
