@@ -1,6 +1,11 @@
 # T799k report — thread-local access clobbers registers at -O1
 
-## Summary (in progress)
+## Summary
+
+Fixed in `compiler/target/x64/frame.ax`: TLS_ADDR now records RAX, RCX and its destination; an opcode unknown to any of
+the register, flag or forwarding functions now counts as writing and reading everything and ends the scans; and a second
+reachable fault of the same class is fixed (a function with inline asm did not preserve its caller's callee-saved
+registers). Fixed point, stage-0 guard, task gate and full-corpus memgate pass.
 
 ## Cause
 `X64_MI_TLS_ADDR` expands to `mov rax, gs:[0x58]; mov ecx, [_tls_index]; mov rax, [rax+rcx*8]; lea dst, [rax+off]`, so it
@@ -116,6 +121,8 @@ and narrow stores are not forwarded.
   (b2_json_fmt_O1 arenas +1.9 %, under the 2 % limit). 6 full-bundle selfhost ids are deferred to the full run.
 - Objects of examples/json_fmt and tests/run/numeric/intrinsic_ops.ax at -O1: byte-identical between HEAD's compiler and
   the fixed one.
+- `python tools/memgate.py --corpus full --build-log <build_axiomc log>` -> MEMGATE PASS, 8 workloads
+  (b2_json_fmt_O1 arenas +1.9 %; b5_selfbuild_O1 929.9 MB, +2.2 %, cap 1024; b6 low-memory 326.4 MB, cap 512).
 
 ## Files changed
 
@@ -126,3 +133,5 @@ and narrow stores are not forwarded.
 - tests/run/tls_clobber/tls_narrow_write_loop.ax
 - tests/run/tls_clobber/tls_read.ax
 - _workspaces/reports/T799k-report.md
+
+STATUS: COMPLETE round=0

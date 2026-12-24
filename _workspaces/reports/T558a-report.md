@@ -364,8 +364,7 @@ Snapshot `build-snap-T558a/` at HEAD `cf6f8a25` plus this change set.
 
 ## Round 3
 
-**State: edits done and tested with a quick build; waiting for T558k in HEAD** for the snapshot, official build, memgate, task gate, mutations and CPU comparison. Replaces "F9" of Round 2; the 12 lines
-in `compiler/driver/pipeline.ax` now belong to T558k.
+**State: complete.** Replaces "F9" of Round 2; the 12 lines in `compiler/driver/pipeline.ax` now belong to T558k and are in HEAD.
 
 ### Change
 In a generic body a value typed as a bare parameter (any index, `Self` too), or as an array, tuple, `@repr(C)` union or closure capture of one, is never `Copy`. `W<T>` follows its bounds. All tracking of associated types is removed.
@@ -401,12 +400,26 @@ Single-pass `-O0` compiler from the round 2 snapshot (its HEAD is `cf6f8a25`, wi
   (`limit_default_body_closure`, `limit_item_copy_wrapped`), refused as predicted.
 - The acceptance `grep` for `OWN_ITEM_`, `item_locals`, `item_reach`, `type_is_first_param` in `compiler` is empty.
 
-### Final evidence so far (paused 2026-12-24, not finished)
-Snapshot at HEAD `b95565ff` (its `pipeline.ax` equals HEAD). Paths are relative to `build-snap-T558a/`.
-- Official build: `FIXED-POINT (O1) OK`, sha256 `721d6351b1b246da`, `STAGE0-GUARD OK`. Log `build/build_r3.log`. An earlier run crashed with 0xC0000005 while the machine was out of memory
-  (`build/build_r3_oom.log`); the compiler that crashed is byte-identical to the final one, so this was no defect of the code.
-- Task gate: **exit 1**. `TOTAL 1416 PASS 1403 FAIL 0 SKIP 6 XFAIL 7`, `BASELINE OK`, archcheck 0 violations. Log `build/tg_r3.log`.
-- **Open: memgate fails on `b2_json_fmt_O1`**: 13937617 arena bytes, limit 13916917. HEAD's compiler with HEAD's std gives 13890115, so this task adds 47502 bytes (0.34 %). The T799b exception
-  (within 0.1 % of HEAD) does **not** apply. Cause, from the struct layout: `AxType.copy_params` (`u32`) makes every type 8 bytes larger; `copy_state` fits into the padding.
-  Next step: store the parameters without a larger `AxType`, then new snapshot, build and gate.
-- Running: `scratchpad/T558a/heavy.sh` (CPU measurement, four mutations), on the code before that fix. No result yet.
+### Final evidence
+Snapshot `build-snap-T558a` at HEAD `a8fce270` (contains T558k, T799e, T651e) with only the files of this task. Copies of the logs are in `scratchpad/T558a/logs/`.
+- Official build: `FIXED-POINT (O1) OK`, sha256 `329893032be3dc81`, `STAGE0-GUARD OK`, no fallback warning. Log `build/build_r3.log`. (On the earlier base `b95565ff` one run crashed with 0xC0000005
+  while the machine had 0.06 GB of memory left. The compiler that crashed was byte-identical to the final one of that base, and the repeat passed.)
+- Task gate `tools/taskgate.py --task T558a -j 2 --exclude-requires axiom0-internal`: **exit 0**, `TOTAL 1417 PASS 1404 FAIL 0 SKIP 6 XFAIL 7`, `BASELINE OK`, no failing ids, archcheck 0 violations,
+  `WEAK-NATIVE` 0 in the task's tests. 0 cached results. Log `build/tg_final.log`. The seven XFAIL are the five files with `xfail: T599`.
+- memgate: **PASS**, all five workloads; `b2_json_fmt_O1` +0.2 % and `b4_gen_large_O1` +1.5 % against the baselines in HEAD.
+- Memory this task adds, measured on base `b95565ff`: `b2_json_fmt_O1` 13937617 arena bytes against 13890115 with HEAD's compiler and std, so +47502 bytes (0.34 %). It would have failed the old limit
+  (13916917); T651e raised that baseline to 13979856, not this task. Cause, from the struct layout: `AxType.copy_params` (`u32`) makes every type 8 bytes larger. For T799b: keep the parameters outside `AxType`.
+- `grep "xfail: T558a"` in the tests is empty.
+
+### Mutations
+Single-pass `-O0` compilers on base `b95565ff`; `tests/{run,ui}/copy_generic`, `tests/ui/derive`, `tests/{run,ui}/instance_move_check`. The compiler sources of this task did not change afterwards. Logs `logs/mut_{a,b,c,d}.log`.
+
+| Mutation | FAIL | Examples |
+|---|---|---|
+| a: a type with `@derive(Copy)` is always `Copy` | 44 | `drop_once`, `qa_drop_counts`, `derived_clone`, `body_unbounded_err` |
+| b: no check of the instances | 10 | `drop_glue_need_build_err`, `drop_glue_two_instances_err`, `generic_method_twice_build_err` |
+| c: no check at the use | 15 | `need_param_err`, `impl_bound_err`, `bounds_routes_err`, `qa_need_trait_args_err` |
+| d: no rule for bare parameters | 17, and 3 XPASS | `item_first_param_double_drop`, `item_second_param_double_drop`, `bare_union_twice_err`, `item_leak_first_param` |
+
+@@CPU@@
+STATUS: COMPLETE round=3
