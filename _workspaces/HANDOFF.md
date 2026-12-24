@@ -35,10 +35,13 @@ State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-re
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651b | `axiomc build --target x86_64-linux` | works for all programs tried in WSL; official build on bfabde0b and final gates running | report COMPLETE -> QA -> accept -> T651f (axiomc without direct kernel32 calls) -> T651g (axiomc builds itself on Ubuntu) |
-| T559a | Default/PartialOrd/Hash for std core types | in `todo`; first files exist, T558a is accepted: ready | read its report, continue |
+| T651b | `axiomc build --target x86_64-linux` | fix round 1 done (F1-F7 of the check), fixed point and memgate pass | check round 1 -> accept -> T651f |
+| T558i | a closure that moves a capture out is called once only | implementation COMPLETE (111 files, task gate 1419 pass) | check round 0 in a fresh snapshot -> accept |
+| T799m | GNU ld image crashes after unwinding through inline-asm frames; oracle lacks two host providers | root cause being looked for; evidence in the task file | finish -> check -> accept -> tier-1 sweep again |
+| T799n | build hashes the whole compiler cache to pick a seed; `axtest` accepts an empty selection | implementation started | finish -> check -> accept |
+| T559a | impls of Eq/Hash/Default/PartialOrd for core types | files in the tree, T558a is accepted | start the implementation again |
 
-Then: tier-1 sweep (`fullrun.py due`), T799h, T799f, T799g, T799i (compile speed), T799l (locals in registers).
+Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799g, T799i (compile speed), T799l (locals in registers).
 
 ## Open findings without a task (for the architect)
 
@@ -121,3 +124,7 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - T558a check, round 3: ADR-0067 D6 lacks one refused case (`let k = W { v: || eat(x) }` with a bare `x: T` in a body with `T: Copy` cannot be copied); the messages for refused copies do not say what to write instead (REQ-OWNER-014); two generic types that contain each other with growing arguments make the compiler run without end (as before). T558i is urgent (double drop through a closure).
 - T651m check (all older): Windows `env_get` replaces or cuts at NUL and misses names with 4-byte characters; U+FFFD replaces bad text in process arguments and listings; without `\\?\`, writing or removing `n.` acts on `n`.
 - Harness: `tools/axtest.py` ends with exit 0 and "BASELINE OK" when no test was selected (`TOTAL 0`), and `UNKNOWN-ID bundles` in an id file is only a remark: with `--id-file` or `--gate`, zero selected tests must be an error. `fullrun.py non-selfhost-ids` writes the id `bundles`, which does not exist.
+- T558i follow-ups (2026-12-25): (1) a trait method on `S<closure>` that calls the closure twice passes `check` but `run`/`build` refuse it; (2) a closure with more than 64 captures loses the rest without a message (silent, HIGH);
+  (3) the interpreter refuses some calls through an `F: Fn` parameter with `AX_VERIFY_CALL_SIGNATURE`, native code runs them; (4) `let z = *r` in a closure that captures a `view` parameter drops the caller's value again (T588);
+  (5) `v.x = ..` on a captured `mut_view` parameter and asm `out(..)` into a captured variable are refused by the verifier; (6) `own_term_successors` keeps only 16 successors of a switch: check long `match` tables (possible silent hole, HIGH).
+- Sweep 16: `_workspaces/reports/fullrun-16.md`; one real regression, T799m.
