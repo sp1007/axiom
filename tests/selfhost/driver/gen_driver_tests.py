@@ -180,8 +180,8 @@ def byte_table(name, data):
     return "\n".join(lines)
 
 
-def build_prelude_text():
-    return bc.build_prelude_text(include_sym_pad=True, sym_pad_count=16, include_std_sys=True, root=ROOT)
+def build_prelude_text(target="x86_64-windows"):
+    return bc.build_prelude_text(include_sym_pad=True, sym_pad_count=16, include_std_sys=True, root=ROOT, target=target)
 
 
 def assemble_modules(mod_list):

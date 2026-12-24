@@ -36,8 +36,8 @@ State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-re
 | Task | What | State | Next step |
 |---|---|---|---|
 | T651f | the compiler itself without direct kernel32 calls; default target = host | T651b is accepted (3cb71465); implementation started | finish -> check -> accept -> T651g (fixed point on Ubuntu) |
-| T558i | a closure that moves a capture out is called once only | implementation COMPLETE (111 files, task gate 1419 pass) | check round 0 in a fresh snapshot -> accept |
-| T799m | GNU ld image crashes after unwinding through inline-asm frames; oracle lacks two host providers | root cause being looked for; evidence in the task file | finish -> check -> accept -> tier-1 sweep again |
+| T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
+| T799m | wrong unwind offsets of saved XMM registers | fixed, check round 0 running | check -> accept -> tier-1 sweep again |
 | T799n | build hashes the whole compiler cache to pick a seed; `axtest` accepts an empty selection | implementation started | finish -> check -> accept |
 | T559a | impls of Eq/Hash/Default/PartialOrd for core types | files in the tree, T558a is accepted | start the implementation again |
 
@@ -131,3 +131,8 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - `tools/taskgate.py` without `--compiler` silently tests the frozen `axiom0` (2 GB per process, no Linux target): a gate run is only evidence when its JSON names `axiomc2.exe`. Make the default an error or `axiomc2` (seen 2026-12-25, T651b).
 - T651b check (2026-12-25): (1) Windows: a program function named `axiom_panic` makes a later panic crash, one named `ax_main` fails to link (Linux renames them, Windows does not; HIGH);
   (2) a project directory whose name ends in `.a` or contains `.so.` is refused as a library for Linux; (3) a std function that is only named in a `[f; n]` array or a static table is not emitted (`AX_LINK_UNDEFINED_SYMBOL`, both systems).
+- `tests/link/gnu_ld_t504/gnu_ld_t504_oracle.py` has a hand-written list of host providers without `os.ax` and `self_process.ax`; it passes today, use the directory scan of `tests/link/dll/gnu_ld_run_oracle.py` (T799m) there too.
+- T558i check (2026-12-25), programs in `_workspaces/parked/T558i-findings/`: (c) a closure in a trait default method that calls a required method of `self` passes `check`, then panics in the interpreter and does not link (`x5.ax`, see T558j);
+  (d) an or-pattern that binds a name is always refused (`small_or.ax`, `resolve_pat_inner`); (e) `once<F: FnOnce<R>>` declared before `often<F: Fn<i32>>` makes a correct call of `often` a type mismatch (`u1.ax`);
+  (f) a closure body that ends with `return s;` is refused by the verifier (`x4.ax`); (g) `let H { k, .. } = h` with a `Copy` field uses up `h`, the same pattern in `match` does not; `trait_gen.ax`: `check` accepts, `run`/`build` refuse;
+  SPEC-10 has no rule for closures that can be called once only (architect). (a) and (b) are T558l.

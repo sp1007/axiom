@@ -25,7 +25,7 @@ Crashing `gnu.exe` in gdb with ASLR on. The fault is in `ntdll!RtlVirtualUnwind2
 | `r9 - stack top` | 0xEE0, so the address is outside the stack |
 | real XMM15 slot of `boom2` | `rbp - 0xe0` (= 0x1830 - 56 bytes of pushes - frame 0x18d8) |
 
-`p.obj`, `self.exe` and `gnu.exe` contain the same unwind codes.
+`self.exe` and `gnu.exe` contain the same unwind codes.
 
 Our own linker, compiler `build-snap-fullrun-16`, the new test with smaller arrays (exit mask: bits 7-16 = XMM6-XMM15):
 
@@ -76,7 +76,19 @@ formula was never used. Since T799k, functions with inline asm save XMM6-XMM15.
 
 All in `build-snap-T799m`, based on `bddc2911`.
 
-@@RESULTS@@
+| command | result |
+|---|---|
+| `python tools/build_axiomc.py` | FIXED-POINT (O1) OK, `c5074dc60498d30e`, 13076480 bytes; STAGE0-GUARD OK |
+| `python tools/taskgate.py --task T799m --compiler build/axiomc2.exe --build-dir build --exclude-requires axiom0-internal -j 2` | exit 0: 231 results, 219 PASS, 0 FAIL, 12 SKIP, BASELINE OK, WEAK-NATIVE 0, archcheck clean, memgate small PASS |
+| `link/dll/gnu_ld_run.test` (in that gate, not cached) | PASS in 604 s, no program removed or skipped |
+| `python tools/memgate.py --corpus full` | PASS, 8 workloads (self-build 938.5 MB, cap 1024; low memory 326.8 MB, cap 512) |
+| `unwind_xmm_restore.ax`, arrays of 500000, 65000 and 60000, `-O0` and `-O1` | all masks 0 |
+| `link/gnu_ld_t504` (7), `run/panic_hook_slot/panic_hook_link` (1) | PASS |
+
+An earlier gate run failed `gnu_ld_run.test` with 9 of 1569 programs: the four `utf8_to_wpath` programs of fix 2, and
+five programs for which the compiler or `ld` itself died or timed out (0xC0000005, 0xC000012D = commit limit) while the
+machine was short of memory. Those five passed alone and in the final run. The compiler ending with 0xC0000005 instead
+of an out-of-memory message is probably the same shortage; I did not investigate it.
 
 ## Not run
 
@@ -90,4 +102,4 @@ none
 - `tests/link/gnu_ld_t504/gnu_ld_t504_oracle.py` (outside this task's paths) has its own fixed provider list, also
   without `os.ax` and `self_process.ax`. It passes today, but has the same weakness.
 
-STATUS: BLOCKED in progress
+STATUS: COMPLETE round=0

@@ -53,10 +53,10 @@ DIFF_CORPUS_SMOKE = [
 ]
 
 
-def axiomc_bundle_text():
-    """The complete `axiomc` program (prelude + every compiler module + entry point)."""
+def axiomc_bundle_text(target="x86_64-windows"):
+    """The complete `axiomc` program (prelude + every compiler module + entry point) with `target`'s providers."""
     mods = drv.assemble_modules(drv.FULL_MODULES + T085_MODULES)
-    return drv.build_prelude_text() + "\n" + mods
+    return drv.build_prelude_text(target) + "\n" + mods
 
 
 def reference_build(axiom0, flags, source, out_name):

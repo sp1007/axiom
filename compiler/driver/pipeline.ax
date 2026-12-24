@@ -9,6 +9,8 @@ use std.core.host.heap_alloc
 use std.core.host.heap_free
 use std.core.host.heap_stats
 use std.core.host.monotonic_ns
+use std.core.host.process_memory
+use std.core.host.process_run_self
 use std.core.host.remove
 use std.core.host.stdio
 use std.core.host.write
@@ -567,7 +569,9 @@ use compiler.driver.opts.derive_default_output_path
 use compiler.driver.opts.derive_default_output_path_for
 use compiler.driver.opts.DriverTarget
 use compiler.driver.opts.driver_target
+use compiler.driver.opts.driver_host_target
 use compiler.driver.opts.TARGET_OS_LINUX
+use compiler.driver.opts.TARGET_OS_UNKNOWN
 use compiler.driver.opts.TARGET_OS_WINDOWS
 use compiler.driver.target_linux.LinuxScan
 use compiler.driver.target_linux.linux_scan_new
@@ -577,6 +581,7 @@ use compiler.driver.target_linux.linux_check_request
 use compiler.driver.target_linux.linux_check_declarations
 use compiler.driver.target_linux.linux_check_reached
 use compiler.driver.target_linux.linux_report_command
+use compiler.driver.target_linux.run_report_foreign_target
 use compiler.driver.target_linux.linux_prepare_object
 use compiler.driver.target_linux.linux_link
 use compiler.driver.target_linux.linux_write_image
@@ -827,35 +832,8 @@ const BUILD_SUB_MISC: [22]u8 = [
 // pipeline order, then the `build.*` sub-phases, then `total`), or one JSON document with `--json`.
 // Without the flag nothing is sampled, formatted or printed (`mem_on` is false, `mem_samples` is null).
 //
-// The OS counters use kernel32 `K32GetProcessMemoryInfo` through direct FFI (the same call as
-// `std.process.memory.process_memory_info`; the selfhost bundle inlines only `std.core.host` and
-// `std.sys.windows.*`, so the driver carries its own copy). The MIR interpreter has no FFI (ADR-0002): under the
-// oracle the OS fields are never read because the call sits behind `mem_on`.
-
-@link("kernel32")
-extern "system" {
-    fn GetCurrentProcess() -> *mut u8;
-    fn K32GetProcessMemoryInfo(process: *mut u8, counters: *mut u8, cb: u32) -> i32;
-    fn GetModuleFileNameW(hModule: *mut u8, lpFilename: *mut u16, nSize: u32) -> u32;
-    fn GetCommandLineW() -> *const u16;
-    fn GetEnvironmentVariableA(lpName: *const u8, lpBuffer: *mut u8, nSize: u32) -> u32;
-    fn SetEnvironmentVariableA(lpName: *const u8, lpValue: *const u8) -> i32;
-    fn CreateProcessW(
-        lpApplicationName: *const u16,
-        lpCommandLine: *mut u16,
-        lpProcessAttributes: *mut u8,
-        lpThreadAttributes: *mut u8,
-        bInheritHandles: i32,
-        dwCreationFlags: u32,
-        lpEnvironment: *mut u8,
-        lpCurrentDirectory: *const u16,
-        lpStartupInfo: *mut u8,
-        lpProcessInformation: *mut u8
-    ) -> i32;
-    fn WaitForSingleObject(hHandle: *mut u8, dwMilliseconds: u32) -> u32;
-    fn GetExitCodeProcess(hProcess: *mut u8, lpExitCode: *mut u32) -> i32;
-    fn CloseHandle(hObject: *mut u8) -> i32;
-}
+// The OS counters come from `host.process_memory` (AXS-ELFS-060): working set and private commit on Windows, resident
+// set and address space on Linux. Under the MIR interpreter the call gives "not available"; it sits behind `mem_on`.
 
 // Slots: 0..9 = pipeline stages (`STAGE_*`, 9 = build), 10..15 = build sub-phase groups, 16 = total.
 const MEM_SLOT_BUILD: usize = 9;
@@ -939,19 +917,17 @@ fn mem_take_arenas(ctx: mut_view<PipelineCtx>, s: mut_view<MemSample>) {
     s.peak_arenas = ctx.mem_peak_arenas;
 }
 
-// `PROCESS_MEMORY_COUNTERS` (72 bytes) read as nine u64 slots: [1] PeakWorkingSetSize, [2] WorkingSetSize,
-// [7] PagefileUsage (private commit), [8] PeakPagefileUsage. A failed call leaves the previous values.
+// `process_memory` writes [0] resident, [1] peak resident, [2] committed, [3] peak committed, in bytes. A failed call
+// leaves the previous values.
 fn mem_take_os(s: mut_view<MemSample>) {
-    let mut raw: [9]u64 = [0u64; 9];
-    raw[0] = 72u64;
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), address_of_mut(raw[0]) as *mut u8, 72u32) };
-    if ok == 0 {
+    let mut raw: [4]u64 = [0u64; 4];
+    if unsafe { process_memory(address_of_mut(raw[0]) as *mut u64) } != 0i64 {
         return;
     }
-    s.ws = raw[2];
+    s.ws = raw[0];
     s.ws_peak = mem_u64_max(s.ws_peak, raw[1]);
-    s.commit = raw[7];
-    s.commit_peak = mem_u64_max(s.commit_peak, raw[8]);
+    s.commit = raw[2];
+    s.commit_peak = mem_u64_max(s.commit_peak, raw[3]);
 }
 
 // T779 (ADR-0064 D1): the deterministic host-heap counters (`heap_stats`: live bytes now, peak live bytes), read on every
@@ -2159,7 +2135,7 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.invalid_profile = false;
     ctx.eff_safety_profile = SAFETY_PROFILE_SYSTEM;
     ctx.eff_panic_strategy = PANIC_STRATEGY_ABORT;
-    ctx.target = DriverTarget { os: TARGET_OS_WINDOWS };
+    ctx.target = driver_host_target();
     ctx.pkg_forbid_unsafe = false;
     ctx.eff_target_features = X64_FEATURE_BASELINE;
     ctx.hardening_flags = 0u32;
@@ -12162,13 +12138,6 @@ fn driver_execute_run_ctx(
     out_buf: mut_view<DiagBuffer>,
     err_buf: mut_view<DiagBuffer>
 ) -> i32 {
-    if driver_target(view(dopts.target)).os == TARGET_OS_LINUX {
-        ctx.target = driver_target(view(dopts.target));
-        linux_report_command(mut_view(ctx.sess.diag_sink), "`run` from this system",
-            "use `build --target x86_64-linux <file> -o <name>` and run <name> on Linux");
-        driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
-        return AX_EXIT_USAGE;
-    }
     let ok = pipeline_run_stages(mut_view(*ctx), dopts, STAGE_INTERP, mut_view(*out_buf));
     if ctx.invalid_profile {
         driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
@@ -13269,111 +13238,21 @@ fn lm_spawn_unit_child(
     ws_peak_out: mut_view<u64>,
     commit_peak_out: mut_view<u64>
 ) -> i32 {
-    let env_name_sv = pipe_detail_str_to_sv("AXIOM_LM_UNIT_IDX");
-    let mut name_c: [24]u8 = [0u8; 24];
-    let mut ni: usize = 0;
-    while ni < env_name_sv.len {
-        name_c[ni] = unsafe { *(env_name_sv.ptr + ni) };
-        ni = ni + 1;
-    }
-    name_c[env_name_sv.len] = 0u8;
-
-    let mut val_buf = diag_buf_new();
-    diag_buf_push_u32(mut_view(val_buf), unit_idx as u32);
-    diag_buf_push_byte(mut_view(val_buf), 0u8);
-
-    let wexe_cap: usize = 32768;
-    let wexe = unsafe { heap_alloc(opts_mul_usize(wexe_cap, 2), 2) as *mut u16 };
-    let exe_n = unsafe { GetModuleFileNameW(0 as *mut u8, wexe, (wexe_cap - 1) as u32) };
-    if exe_n == 0u32 {
-        unsafe { heap_free(wexe as *mut u8, opts_mul_usize(wexe_cap, 2), 2); }
-        diag_buf_free(mut_view(val_buf));
-        return AX_EXIT_DIAG;
-    }
-    unsafe { *((wexe as usize + opts_mul_usize(exe_n as usize, 2)) as *mut u16) = 0u16; }
-
-    let raw_cmd = unsafe { GetCommandLineW() };
-    let mut cmd_len: usize = 0;
-    while (unsafe { *((raw_cmd as usize + opts_mul_usize(cmd_len, 2)) as *const u16) }) != 0u16 {
-        cmd_len = cmd_len + 1;
-    }
-    let wcmd_bytes = opts_mul_usize(cmd_len + 1, 2);
-    let wcmd = unsafe { heap_alloc(wcmd_bytes, 2) as *mut u16 };
-    let mut ci: usize = 0;
-    while ci <= cmd_len {
-        unsafe {
-            *((wcmd as usize + opts_mul_usize(ci, 2)) as *mut u16) =
-                *((raw_cmd as usize + opts_mul_usize(ci, 2)) as *const u16);
-        }
-        ci = ci + 1;
-    }
-
-    let mut si: [13]u64 = [0u64; 13];
-    si[0] = 104u64; // STARTUPINFOW.cb = 104
-    let mut pi: [3]u64 = [0u64; 3];
-
-    let mut ft_name: [6]u8 = [65u8, 88u8, 95u8, 70u8, 84u8, 0u8]; // "AX_FT\0"
-    let mut dt_name: [6]u8 = [65u8, 88u8, 95u8, 68u8, 84u8, 0u8]; // "AX_DT\0"
-    let mut saved_ft: [32]u8 = [0u8; 32];
-    let mut saved_dt: [32]u8 = [0u8; 32];
-    let ft_ptr = unsafe { address_of_mut(ft_name[0]) as *const u8 };
-    let dt_ptr = unsafe { address_of_mut(dt_name[0]) as *const u8 };
-    let saved_ft_len = unsafe { GetEnvironmentVariableA(ft_ptr, address_of_mut(saved_ft[0]), 32u32) };
-    let saved_dt_len = unsafe { GetEnvironmentVariableA(dt_ptr, address_of_mut(saved_dt[0]), 32u32) };
-
-    let name_ptr = unsafe { address_of_mut(name_c[0]) as *const u8 };
-    // Clear process-local host file/dir table pointers so the child allocates its own tables.
-    let _ = unsafe { SetEnvironmentVariableA(ft_ptr, 0 as *const u8) };
-    let _ = unsafe { SetEnvironmentVariableA(dt_ptr, 0 as *const u8) };
-    let _ = unsafe { SetEnvironmentVariableA(name_ptr, val_buf.ptr as *const u8) };
-    let ok_cp = unsafe {
-        CreateProcessW(
-            wexe as *const u16,
-            wcmd,
-            0 as *mut u8,
-            0 as *mut u8,
-            1,
-            0u32,
-            0 as *mut u8,
-            0 as *const u16,
-            address_of_mut(si[0]) as *mut u8,
-            address_of_mut(pi[0]) as *mut u8
-        )
+    let name = pipe_detail_str_to_sv("AXIOM_LM_UNIT_IDX");
+    let mut value = diag_buf_new();
+    diag_buf_push_u32(mut_view(value), unit_idx as u32);
+    // [0] exit code (128 + n after signal n), [1] signal, [2] peak resident, [3] peak committed (0 = unknown).
+    let mut child: [4]u64 = [0u64; 4];
+    let started = unsafe {
+        process_run_self(name.ptr, name.len, value.ptr as *const u8, value.len, address_of_mut(child[0]) as *mut u64)
     };
-    let _ = unsafe { SetEnvironmentVariableA(name_ptr, 0 as *const u8) };
-    if saved_ft_len > 0u32 && saved_ft_len < 32u32 {
-        let _ = unsafe { SetEnvironmentVariableA(ft_ptr, address_of_mut(saved_ft[0]) as *const u8) };
-    }
-    if saved_dt_len > 0u32 && saved_dt_len < 32u32 {
-        let _ = unsafe { SetEnvironmentVariableA(dt_ptr, address_of_mut(saved_dt[0]) as *const u8) };
-    }
-
-    diag_buf_free(mut_view(val_buf));
-    unsafe {
-        heap_free(wcmd as *mut u8, wcmd_bytes, 2);
-        heap_free(wexe as *mut u8, opts_mul_usize(wexe_cap, 2), 2);
-    }
-
-    if ok_cp == 0 {
+    diag_buf_free(mut_view(value));
+    if started != 0i64 {
         return AX_EXIT_DIAG;
     }
-
-    let h_proc = (pi[0] as usize) as *mut u8;
-    let h_thread = (pi[1] as usize) as *mut u8;
-    let _ = unsafe { WaitForSingleObject(h_proc, 0xFFFFFFFFu32) };
-
-    let mut pmc: [9]u64 = [0u64; 9];
-    pmc[0] = 72u64;
-    if unsafe { K32GetProcessMemoryInfo(h_proc, address_of_mut(pmc[0]) as *mut u8, 72u32) } != 0 {
-        *ws_peak_out = mem_u64_max(*ws_peak_out, pmc[1]);
-        *commit_peak_out = mem_u64_max(*commit_peak_out, pmc[8]);
-    }
-
-    let mut exit_code: [1]u32 = [1u32];
-    let _ = unsafe { GetExitCodeProcess(h_proc, address_of_mut(exit_code[0])) };
-    let _ = unsafe { CloseHandle(h_thread) };
-    let _ = unsafe { CloseHandle(h_proc) };
-    exit_code[0] as i32
+    *ws_peak_out = mem_u64_max(*ws_peak_out, child[2]);
+    *commit_peak_out = mem_u64_max(*commit_peak_out, child[3]);
+    child[0] as u32 as i32
 }
 
 // Runs per-module `--low-memory` build when eligible (> 1 module/unit, native EXE to disk).
@@ -14921,6 +14800,29 @@ pub fn driver_execute_build(
     driver_execute_build_into(dopts, mut_view(*out_buf), mut_view(*err_buf), 0 as *mut CoffBuf, true)
 }
 
+// `run --target` for a system that this host cannot run (AXS-ELFS-059): the file is built and named, not started.
+fn driver_refuse_run(dopts: mut_view<DriverOptions>, out_buf: mut_view<DiagBuffer>, err_buf: mut_view<DiagBuffer>) -> i32 {
+    dopts.cmd = CMD_BUILD;
+    let target = driver_target(view(dopts.target));
+    if dopts.output.len == 0 {
+        let stem = derive_file_stem_sv(view(dopts.input_file));
+        let name = derive_default_output_path_for(mut_view(dopts.arena), view(stem), ARTIFACT_EXE, target);
+        sv_copy_to(mut_view(dopts.output), view(name));
+    }
+    let built = driver_execute_build(view(*dopts), mut_view(*out_buf), mut_view(*err_buf));
+    if built != AX_EXIT_OK {
+        return built;
+    }
+    let ctx_ptr = pipeline_ctx_alloc();
+    unsafe {
+        pipeline_ctx_apply_opts(mut_view(*ctx_ptr), view(*dopts));
+        run_report_foreign_target(mut_view((*ctx_ptr).sess.diag_sink), target.os, view(dopts.output));
+        driver_flush_diagnostics(mut_view(*ctx_ptr), view(*dopts), mut_view(*out_buf), mut_view(*err_buf));
+    }
+    pipeline_ctx_dealloc(ctx_ptr);
+    AX_EXIT_USAGE
+}
+
 // =============================================================================
 // 4. Top-Level Driver Entrypoints (`driver_run_args`, `driver_main`)
 // =============================================================================
@@ -14953,7 +14855,12 @@ pub fn driver_run_args(
     } else if cmd == CMD_CHECK {
         rc = driver_execute_check(unsafe { view(*dopts_ptr) }, mut_view(*out_buf), mut_view(*err_buf));
     } else if cmd == CMD_RUN {
-        rc = driver_execute_run(unsafe { view(*dopts_ptr) }, mut_view(*out_buf), mut_view(*err_buf));
+        let wanted = driver_target(unsafe { view((*dopts_ptr).target) });
+        if wanted.os == TARGET_OS_UNKNOWN || wanted.os == driver_host_target().os {
+            rc = driver_execute_run(unsafe { view(*dopts_ptr) }, mut_view(*out_buf), mut_view(*err_buf));
+        } else {
+            rc = driver_refuse_run(unsafe { mut_view(*dopts_ptr) }, mut_view(*out_buf), mut_view(*err_buf));
+        }
     } else if cmd == CMD_BUILD {
         rc = driver_execute_build(unsafe { view(*dopts_ptr) }, mut_view(*out_buf), mut_view(*err_buf));
     }

@@ -281,13 +281,13 @@ def gate_compiler(given, root):
 
 
 def gate(opts, root):
-    tests = axtest.discover(root / "tests")
     tf = find_task_file(root, opts.task)
     if tf is None:
         raise GateError("no task file for %s under _workspaces/tasks/" % opts.task)
     paths = task_paths(tf)
-    opts.compiler = gate_compiler(opts.compiler, root)
+    opts.compiler = gate_compiler(opts.compiler, root)   # before the discovery, which takes minutes on a busy disk
     print("taskgate %s: compiler %s" % (opts.task, opts.compiler), file=sys.stderr, flush=True)
+    tests = axtest.discover(root / "tests")
     # change set
     if opts.range:
         change_args = [opts.range]
