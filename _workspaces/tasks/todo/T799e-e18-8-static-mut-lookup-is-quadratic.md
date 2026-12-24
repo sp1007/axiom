@@ -21,7 +21,9 @@ A self-build, and every large program, no longer pays quadratic time in the unsa
 every path expression, walks the whole item list for a `static mut`; a program without one walks to the end each time. About 90 % of the samples of `typeck` are in this function.
 
 ## Scope
-- Collect the `static mut` items once, in declaration order, and look up in that list. Index `sec_os_find_node` the same way. A patch against HEAD is ready: `_workspaces/parked/T799/fix1.patch` (T799-report has the numbers).
+- Collect the `static mut` items once, in declaration order, and look up in that list. Index `sec_os_find_node` the same way. The patch in T799's report is the starting point, once T799 has confirmed it.
+- **Trap:** `sec_check_single_item` made `*const SecOsGraph` from `address_of(os_graph.nodes)`. The compiler sorts struct fields, so a new field can move in front of `nodes` and the pointer is wrong (the first patch
+  crashed for this reason). Take the address of the whole value, and check every such cast of the structs that this task changes.
 - The check decides exactly as before: same first match by symbol, else by name; `@tls` statics excluded; same diagnostics in the same order; nothing about safety is relaxed.
 
 ## Acceptance
