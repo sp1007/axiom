@@ -10,7 +10,7 @@ depends: [T799f, T799h, T558a, T651b, T651e]
 priority: 11
 status: todo
 attempts: 0
-paths: [compiler/lir/builder.ax, compiler/backend/session.ax, compiler/mir/drop.ax]
+paths: [compiler/lir/builder.ax, compiler/backend/session.ax, compiler/mir/drop.ax, compiler/own/unsafe.ax]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 ---
@@ -22,6 +22,7 @@ the whole cache byte by byte whenever `expr_methods` has grown.
 
 ## Scope
 - Look up functions through the symbol cache of `compiler/backend/session.ax`; clear only what was written, or use an epoch.
+- `conc_find_static_item` (`compiler/own/unsafe.ax`) walks all items too: 15.9 % of the samples of a `json_fmt` compile (T799 QA, one run with 145 samples; confirm first). This one costs ordinary small programs.
 - Afterwards take a new profile: the self-build at `-O0`, `-O1` and `-O2`, the scale program, a program with many generics and closures, and one with one very large function. Every function that does avoidable repeated work and has more than 3 % of
   the samples gets a draft task with its evidence.
 
