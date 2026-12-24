@@ -12,6 +12,20 @@ Layout of `<cache-dir>` (default: `<main checkout>/_workspaces/artifacts/axtest-
                                                 (used by `--affected` rule 1)
     probe.json        `--dep-file` support per compiler binary hash (S2 probe)
     durations.json    per-id/per-mode durations in ms (longest-first scheduling, `--smoke --check`)
+    gc.json, gc.lock  where the next size maintenance starts, and the lock that keeps it to one run (T799c)
+
+Size limit (S7, T799c). No run walks the whole cache. `entries/` is split into units by the leading hex digits
+of the prekey (4096 units at the default limit), which sha256 fills evenly; every unit may hold `limit / units`
+bytes. A run that stored entries visits the next few units (at least UNIT_SHARE entries looked at per entry
+stored, for a time that depends on what the run stored, not on the cache size) and, in a unit over its share,
+deletes the longest unused entries. A hit renews an entry, so entries of compilers that no longer exist age
+out first. `gc.json` only says where to go on: losing or damaging it costs nothing but the order.
+`python tools/axtest_cache.py size|prune|clear` shows the size, prunes all units or empties the cache.
+
+What may be deleted (T799c). `--cache-dir` can name any directory, so every deletion goes through
+`_delete_owned`: only a path with exactly the layout above (hex shard, hex key folder, entry or temp name),
+reached without a link or junction, and a directory only when it is empty. Everything else stays. `prune` and
+`clear` refuse a directory that does not look like a cache.
 
 Key (S1). `prekey = sha256(canonical(pre-material))`, where the pre-material holds everything that is known
 before the run: schema version, sha256 of the compiler binary, sha256 of every runner module
@@ -44,7 +58,9 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -55,6 +71,12 @@ from pathlib import Path
 SCHEMA = 1
 MAX_CANDIDATES = 8
 DEFAULT_MAX_BYTES = 1 << 30           # LRU bound of the entries/ tree (1 GiB)
+UNIT_MIN_BYTES = 1 << 16              # T799c: split entries/ only as far as a unit still gets this share
+UNIT_KEEP = 0.8                       # a unit over its share is cut down to this part of it
+UNIT_SHARE = 8                        # entries looked at per entry the run stored
+MAINTAIN_SECONDS = 1.0                # time for one run's maintenance: this ...
+MAINTAIN_SECONDS_PER_STORE = 0.1      # ... plus this per entry it stored (a unit once begun is finished)
+STALE_SECONDS = 3600                  # age of a left-over temp file or an empty prekey directory to remove
 NONDET_STD_DIRS = ("thread", "sync", "async", "time")   # S4: scheduling and timing are not inputs
 # Std files the compiler loads without any `std.` text in the program (T437b, ADR-0042 §5 G2): the core
 # files of `project_append_std_core_files` and `project_append_std_host_if_needed` in compiler/driver/opts.ax
@@ -614,15 +636,8 @@ class Cache:
         except OSError:
             pass
         finally:
-            for p in sorted(tmpdir.rglob("*"), reverse=True) if tmpdir.exists() else []:
-                try:
-                    p.unlink() if p.is_file() else p.rmdir()
-                except OSError:
-                    pass
-            try:
-                tmpdir.rmdir()
-            except OSError:
-                pass
+            for p in (tmpdir / "probe.ax", tmpdir / "deps.txt", tmpdir):
+                _delete_owned(self.dir, p)
         doc = read_json(probe_path) or {}
         if not isinstance(doc, dict):
             doc = {}
@@ -729,6 +744,8 @@ class Cache:
             pass
         for f in files[:MAX_CANDIDATES]:
             rec = read_json(f)
+            if rec is None and not os.path.lexists(str(f)):
+                continue        # removed by another run since the listing: a plain miss
             ok = (isinstance(rec, dict) and rec.get("schema") == SCHEMA and rec.get("prekey") == prekey
                   and isinstance(rec.get("deps"), list) and isinstance(rec.get("results"), dict)
                   and rec.get("record_sha256") == self._record_sha(rec)
@@ -765,10 +782,7 @@ class Cache:
         return None
 
     def _delete(self, f):
-        try:
-            os.remove(str(f))
-        except OSError:
-            pass
+        _delete_owned(self.dir, f)
 
     def delete_record(self, rec):
         if rec and rec.get("prekey") and rec.get("key"):
@@ -816,38 +830,390 @@ class Cache:
                                    "compiler": self.compiler_sha, "created": rec["created"]})
         return ok
 
-    # -- LRU pruning (S7) -----------------------------------------------------------------------
+    # -- size limit (S7, T799c) -----------------------------------------------------------------
 
-    def prune(self):
-        base = self.dir / "entries"
-        if not base.is_dir():
+    def maintain(self):
+        """The share of the size maintenance that this run owes for what it stored. Returns entries removed."""
+        if not self.stored:
             return 0
-        files = []
-        total = 0
-        for dirpath, _dirs, names in os.walk(str(base)):
-            for n in names:
-                p = os.path.join(dirpath, n)
-                try:
-                    st = os.stat(p)
-                except OSError:
-                    continue
-                if n.startswith(".tmp-") and time.time() - st.st_mtime > 3600:
-                    self._delete(p)
-                    continue
-                files.append((st.st_mtime, st.st_size, p))
-                total += st.st_size
-        if total <= self.max_bytes:
-            return 0
+        return maintain(self.dir, self.max_bytes, self.stored,
+                        MAINTAIN_SECONDS + MAINTAIN_SECONDS_PER_STORE * self.stored)
+
+
+# ----------------------------------------------------------------------------------------------
+# Size maintenance (S7, T799c): a few units of entries/ per run, never the whole tree
+# ----------------------------------------------------------------------------------------------
+
+GC_STATE = "gc.json"
+GC_LOCK = "gc.lock"
+HEX = "0123456789abcdef"
+
+
+def unit_depth(max_bytes):
+    """Number of leading prekey digits that make a unit (0: the whole tree is one unit)."""
+    for depth in (3, 2):
+        if max_bytes >> (4 * depth) >= UNIT_MIN_BYTES:
+            return depth
+    return 0
+
+
+class _Lock:
+    """An OS file lock, so that a killed run never leaves it held. `ok` is False when another run holds it."""
+
+    def __init__(self, path):
+        self.ok = False
+        self.f = None
+        try:
+            self.f = open(path, "a+b")
+            self.f.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.ok = True
+        except OSError:
+            pass
+
+    def close(self):
+        if self.f is not None:
+            self.f.close()          # releases the lock
+            self.f = None
+
+
+def _listdir(path):
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
+
+HEX2_RE = re.compile(r"[0-9a-f]{2}")
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+TMP_RE = re.compile(r"\.tmp-[0-9]+-[0-9a-f]{32}")             # atomic_write_json
+PROBE_RE = re.compile(r"probe-[0-9a-f]{32}")                   # Cache.dep_mode
+REPARSE_POINT = 0x400                                          # Windows: junctions, symbolic links
+
+
+def _layout(parts):
+    """What the cache itself creates at this place below its directory: "file", "dir" or None (foreign)."""
+    top, n = parts[0], len(parts)
+    if PROBE_RE.fullmatch(top):
+        return "dir" if n == 1 else "file" if n == 2 and parts[1] in ("probe.ax", "deps.txt") else None
+    if n == 1:
+        return "dir" if top in ("entries", "deps-index") else "file" if top == GC_STATE else None
+    if top not in ("entries", "deps-index") or not HEX2_RE.fullmatch(parts[1]):
+        return None
+    if n == 2:
+        return "dir"
+    depth = 4 if top == "entries" else 3                       # entries/ has the key folder in between
+    hashed = parts[2]
+    if top == "entries" or not TMP_RE.fullmatch(hashed):
+        stem = hashed if top == "entries" else hashed[:-5] if hashed.endswith(".json") else ""
+        if not HEX64_RE.fullmatch(stem) or not stem.startswith(parts[1]):
+            return None
+    if n == 3:
+        return "dir" if top == "entries" else "file"
+    if n != depth:
+        return None
+    name = parts[3]
+    ok = TMP_RE.fullmatch(name) or (name.endswith(".json") and HEX64_RE.fullmatch(name[:-5]))
+    return "file" if ok else None
+
+
+def _is_link(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & REPARSE_POINT)
+
+
+def _owned(cache_dir, path):
+    """"file" or "dir" when `path` is something the cache may delete: it has the cache's layout, is of that
+    type, and no part of it below the cache directory is a link or a junction. None otherwise."""
+    try:
+        parts = os.path.relpath(str(path), str(cache_dir)).replace("\\", "/").split("/")
+    except ValueError:                                         # another drive
+        return None
+    kind = _layout(parts)
+    if kind is None:
+        return None
+    p = str(cache_dir)
+    for i, name in enumerate(parts):
+        p = os.path.join(p, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return None
+        want_dir = i + 1 < len(parts) or kind == "dir"
+        if _is_link(st) or not (stat.S_ISDIR if want_dir else stat.S_ISREG)(st.st_mode):
+            return None
+    return kind
+
+
+def _delete_owned(cache_dir, path):
+    """The only way this module deletes below a cache directory. True when `path` was removed."""
+    kind = _owned(cache_dir, path)
+    if kind is None:
+        return False
+    try:
+        (os.rmdir if kind == "dir" else os.remove)(str(path))  # rmdir: an empty directory only
+        return True
+    except OSError:
+        return False
+
+
+def _unit_dirs(base, depth, unit, shard_names):
+    """The prekey directories of one unit."""
+    if depth == 0:
+        return [os.path.join(base, x, n) for x in _listdir(base) if HEX2_RE.fullmatch(x)
+                for n in _listdir(os.path.join(base, x))]
+    prefix = "%0*x" % (depth, unit)
+    xx = prefix[:2]
+    names = shard_names.get(xx)
+    if names is None:
+        names = shard_names[xx] = _listdir(os.path.join(base, xx))
+    return [os.path.join(base, xx, n) for n in names if n.startswith(prefix)]
+
+
+def _prune_unit(cache_dir, dirs, share):
+    """Cut the entries under `dirs` down to UNIT_KEEP * share when they exceed `share` bytes, longest unused
+    first; the newest one stays whatever its size (it may have been stored just now), unless the share is 0.
+    Foreign files are neither counted nor touched. Returns (entries looked at, entries removed). Every error is
+    another run at work: skip the file."""
+    files = []
+    total = 0
+    now = time.time()
+    for d in dirs:
+        if _owned(cache_dir, d) != "dir":
+            continue
+        try:
+            with os.scandir(d) as it:
+                found = list(it)
+        except OSError:
+            continue
+        if not found:
+            # an empty prekey directory costs a read at every visit; a young one may be about to be written
+            try:
+                if now - os.stat(d).st_mtime > STALE_SECONDS:
+                    _delete_owned(cache_dir, d)
+            except OSError:
+                pass
+            continue
+        for e in found:
+            tmp = bool(TMP_RE.fullmatch(e.name))
+            if not (tmp or (e.name.endswith(".json") and HEX64_RE.fullmatch(e.name[:-5]))):
+                continue
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _is_link(st) or not stat.S_ISREG(st.st_mode):
+                continue
+            if tmp:
+                if now - st.st_mtime > STALE_SECONDS:
+                    _delete_owned(cache_dir, e.path)
+                continue
+            files.append((st.st_mtime, st.st_size, e.path))
+            total += st.st_size
+    looked = len(files)
+    removed = 0
+    if total > share:
         files.sort()
-        removed = 0
-        target = int(self.max_bytes * 0.8)
-        for _mt, size, p in files:
+        target = int(share * UNIT_KEEP)
+        for _mt, size, p in (files[:-1] if share > 0 else files):
             if total <= target:
                 break
-            self._delete(p)
+            if _delete_owned(cache_dir, p):
+                removed += 1
             total -= size
-            removed += 1
+    return looked, removed
+
+
+def maintain(cache_dir, max_bytes, stored, seconds):
+    """Visit the units after the recorded position until UNIT_SHARE * `stored` entries (plus what earlier runs
+    could not finish in their time) were looked at or `seconds` passed; at least one unit. Does nothing while
+    another run is at it. Returns the number of entries removed."""
+    cache_dir = Path(cache_dir)
+    base = str(cache_dir / "entries")
+    if _owned(cache_dir, base) != "dir":
+        return 0
+    lock = _Lock(str(cache_dir / GC_LOCK))
+    if not lock.ok:
+        lock.close()
+        return 0
+    try:
+        depth = unit_depth(max_bytes)
+        units = 16 ** depth
+        share = max_bytes // units
+        try:
+            state = read_json(cache_dir / GC_STATE)
+        except Exception:          # any unreadable state (RecursionError included) counts as missing
+            state = None
+        state = state if isinstance(state, dict) else {}
+        unit = state.get("next")
+        if not isinstance(unit, int) or state.get("units") != units or not 0 <= unit < units:
+            unit = random.randrange(units)      # no usable position: any start reaches every unit
+        owed = state.get("owed")
+        owed = owed if isinstance(owed, int) and owed > 0 else 0
+        owed += UNIT_SHARE * stored
+        deadline = time.monotonic() + seconds
+        removed = 0
+        shard_names = {}
+        written = time.monotonic()
+        for visited in range(1, units + 1):
+            looked, gone = _prune_unit(cache_dir, _unit_dirs(base, depth, unit, shard_names), share)
+            removed += gone
+            owed -= looked
+            unit = (unit + 1) % units
+            done = owed <= 0 or visited == units or time.monotonic() >= deadline
+            if done or time.monotonic() - written >= 0.5:    # a killed run goes on near where it was
+                written = time.monotonic()
+                atomic_write_json(cache_dir / GC_STATE, {"units": units, "next": unit,
+                                                         "owed": 0 if visited == units else max(0, owed)})
+            if done:
+                break
         return removed
+    finally:
+        lock.close()
+
+
+def _walk(cache_dir, top, errors):
+    """(path, "file" / "dir" / None) of everything below `top`, children first. Only directories of the cache's
+    own layout are entered, so links, junctions and foreign folders are listed, never followed."""
+    try:
+        with os.scandir(str(top)) as it:
+            children = sorted(e.path for e in it)
+    except OSError:
+        errors.append(str(top))
+        return
+    for p in children:
+        kind = _owned(cache_dir, p)
+        if kind is None and not os.path.lexists(p):
+            continue                                           # removed by another run meanwhile
+        if kind == "dir":
+            yield from _walk(cache_dir, p, errors)
+        yield p, kind
+
+
+def cache_size(cache_dir):
+    """(entries, bytes) of entries/ -- a full walk, for the `size` command only."""
+    count = total = 0
+    base = Path(cache_dir) / "entries"
+    if _owned(cache_dir, base) == "dir":
+        for p, kind in _walk(cache_dir, base, []):
+            if kind == "file" and p.endswith(".json"):
+                try:
+                    total += os.stat(p).st_size
+                    count += 1
+                except OSError:
+                    pass
+    return count, total
+
+
+def looks_like_cache(cache_dir):
+    """True when a runner has used this directory: its probe.json or gc.json, or an entry folder."""
+    d = Path(cache_dir)
+    try:
+        probe = read_json(d / "probe.json")
+        if isinstance(probe, dict) and probe and all(v in ("exact", "superset") for v in probe.values()):
+            return True
+        state = read_json(d / GC_STATE)
+        if isinstance(state, dict) and "units" in state and "next" in state:
+            return True
+    except Exception:
+        pass
+    base = str(d / "entries")
+    return any(_owned(d, os.path.join(base, x, n)) == "dir"
+               for x in _listdir(base) for n in _listdir(os.path.join(base, x)))
+
+
+def clear(cache_dir):
+    """Delete the entries and the dependency index, file by file. Returns (foreign paths left, failed paths)."""
+    d = Path(cache_dir)
+    left, failed = [], []
+
+    def drop(path, kind):
+        if _delete_owned(d, path) or not os.path.lexists(str(path)):
+            return
+        if kind == "file" or not _listdir(str(path)):          # a directory that still holds something stays
+            failed.append(os.path.relpath(str(path), str(d)).replace("\\", "/"))
+
+    for name in ("entries", "deps-index", GC_STATE):           # durations and peaks only order and pace runs
+        top = d / name
+        if not os.path.lexists(str(top)):
+            continue
+        kind = _owned(d, top)
+        if kind is None:
+            left.append(name)
+            continue
+        if kind == "dir":
+            for p, k in _walk(d, top, failed):
+                if k is None:
+                    left.append(os.path.relpath(p, str(d)).replace("\\", "/"))
+                else:
+                    drop(p, k)
+        drop(top, kind)
+    return left, failed
+
+
+def _some(names):
+    return ", ".join(names[:5]) + (" (and %d more)" % (len(names) - 5) if len(names) > 5 else "")
+
+
+def prune_all(cache_dir, max_bytes):
+    """Every unit once (the `prune` command). Returns entries removed, or None while another run holds the lock."""
+    cache_dir = Path(cache_dir)
+    base = str(cache_dir / "entries")
+    lock = _Lock(str(cache_dir / GC_LOCK)) if _owned(cache_dir, base) == "dir" else None
+    if lock is None:
+        return 0
+    try:
+        if not lock.ok:
+            return None
+        depth = unit_depth(max_bytes)
+        shard_names = {}
+        return sum(_prune_unit(cache_dir, _unit_dirs(base, depth, u, shard_names), max_bytes >> (4 * depth))[1]
+                   for u in range(16 ** depth))
+    finally:
+        lock.close()
+
+
+def command(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog="axtest_cache.py", description="Show, prune or empty the test result cache.")
+    ap.add_argument("action", choices=("size", "prune", "clear"))
+    ap.add_argument("--cache-dir", default=None, metavar="DIR")
+    ap.add_argument("--cache-max-mb", type=int, default=DEFAULT_MAX_BYTES >> 20, metavar="MB")
+    opts = ap.parse_args(argv)
+    if opts.cache_dir is not None and not opts.cache_dir.strip():
+        ap.error("--cache-dir is empty")
+    if opts.cache_max_mb < 0:
+        ap.error("--cache-max-mb must be >= 0")
+    try:
+        sys.stdout.reconfigure(errors="backslashreplace")      # foreign file names may be anything
+    except AttributeError:
+        pass
+    d = Path(opts.cache_dir) if opts.cache_dir else default_cache_dir(Path(__file__).resolve().parent.parent)
+    if opts.action != "size" and not looks_like_cache(d):
+        print("axtest_cache.py: %s does not look like a result cache; nothing was changed" % d.as_posix(),
+              file=sys.stderr)
+        return 2
+    status = 0
+    if opts.action == "clear":
+        left, failed = clear(d)
+        if left:
+            print("left alone, not part of the cache: %s" % _some(left))
+        if failed:
+            print("axtest_cache.py: could not delete: %s" % _some(failed), file=sys.stderr)
+            status = 1
+    elif opts.action == "prune":
+        removed = prune_all(d, opts.cache_max_mb << 20)
+        if removed is None:
+            print("another run is pruning %s" % d.as_posix())
+            return 1
+        print("removed %d entries" % removed)
+    count, total = cache_size(d)
+    print("%s: %d entries, %.1f MiB (limit %d MiB)" % (d.as_posix(), count, total / (1 << 20), opts.cache_max_mb))
+    return status
 
 
 def load_exact_deps_index(cache_dir):
@@ -1070,5 +1436,4 @@ def exact_deps_nondet(dep_rels, std_rel, std_index=None, root=None):
 
 
 if __name__ == "__main__":
-    print("axtest_cache is a library of tools/axtest.py", file=sys.stderr)
-    sys.exit(2)
+    sys.exit(command(sys.argv[1:]))

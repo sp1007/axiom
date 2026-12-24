@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T799a]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [tools/axtest_cache.py, tools/axtest.py, tools/tests/axtest]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
 started: 2026-12-24 09:46:33
-agent: T799c-impl
+finished: 2026-12-24 11:49:28
 ---
 # T799c — E18.8 — The test runner walks every entry of its result cache on each run (minutes on a busy disk)
 
@@ -45,3 +45,4 @@ A run of `tools/axtest.py` spends time on its tests, not on its cache. Facts (20
 ## Log
 - 2026-12-24 created by orchestrator (T799a-qa round 1, measured)
 - 2026-12-24 09:46:33 started (attempt 1) T799c-impl
+- 2026-12-24 11:49:28 accepted by QA -> done

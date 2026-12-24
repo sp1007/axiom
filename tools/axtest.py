@@ -1923,6 +1923,8 @@ def main(argv=None):
         ap.error("-j must be >= 1 and --timeout-scale > 0")
     if opts.check and not opts.smoke:
         ap.error("--check needs --smoke")
+    if opts.cache_dir is not None and not opts.cache_dir.strip():
+        ap.error("--cache-dir is empty")
     root = Path(native_path(opts.root)).resolve()
     info_stream = sys.stderr if opts.json else sys.stdout
 
@@ -2108,7 +2110,7 @@ def main(argv=None):
             pass
     if cache is not None and cache.stored:
         try:
-            cache.prune()
+            cache.maintain()
         except Exception:
             pass
 
