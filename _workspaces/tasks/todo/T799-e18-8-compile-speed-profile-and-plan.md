@@ -6,8 +6,8 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: opus
 gate_model: sonnet
-depends: [T558a, T558b, T528a]
-priority: 13
+depends: [T558b, T528a]
+priority: 10
 status: todo
 attempts: 0
 paths: [tools/bench/compile_speed, _workspaces/reports/T799-profile.md]
@@ -20,7 +20,11 @@ covers: [REQ-OWNER-014]
 The owner wants faster compilation (2026-12-23). This task measures and names the causes; it changes no compiler source. One self-compile at `-O1` took about 910 s of CPU and
 920 MB peak (T558a-report, one run on a loaded machine). Every stage build and most gates pay this cost.
 
+First numbers (2026-12-24, `--time-passes`, `-O1`, compiler of HEAD `7791b60e`, loaded machine, two runs): **`typeck` 602 and 607 s**, `build` 84 s, `own` 40 and 44 s, `source` 5.5 s, `parse` 4 s,
+`lex` 3 s, `hir` 2 s, `resolve` 1 s. Four fifths of a self-build are type checking, which looks like work that grows faster than the input.
+
 ## Scope
+- **First step:** find the cause inside `typeck` and report it at once (function, why it is slow, growth, a fix tried in a private copy with its time), before the rest of the profile.
 - Compile the compiler bundle at `-O0` and `-O1`, and two ordinary programs (`examples/json_fmt`, a small one). Record CPU time, not only wall time, and the peak memory. Repeat until
   the spread is known, and state the load of the machine. Use what exists: `--time-passes`, `--mem-report`, `tools/perf.py`.
 - Split the time by stage (parse, resolve, type check, ownership, MIR, optimiser passes, code generation, register allocation, object, link), then name the functions behind the largest
@@ -43,3 +47,4 @@ The owner wants faster compilation (2026-12-23). This task measures and names th
 
 ## Log
 - 2026-12-23 created by orchestrator (owner: faster compilation is welcome; Linux and safety fixes come first)
+- 2026-12-24 orchestrator: priority 13 -> 10, no longer waits for T558a (nothing here changes the compiler); first numbers added
