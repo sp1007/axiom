@@ -2,6 +2,8 @@
 // SPEC-80 AXS-ELFS-056..058, ADR-0068 D2..D4. The pipeline generates one object with every reachable function and asks
 // this module for three things: to reject what Linux does not have yet (`AX_TARGET_UNSUPPORTED_OP`), to replace the
 // few Windows-only symbols the shared back end still writes, and to link a static ELF executable with `compiler.elf`.
+// A name of the program that the runtime also uses (`ExitProcess`, `axiom_panic`, ...) is renamed before code is
+// generated, so the program's function and the runtime's never meet.
 module compiler.driver.target_linux
 
 use std.core.host.heap_alloc
@@ -14,6 +16,7 @@ use compiler.kernel.id.SymbolId
 use compiler.kernel.interner.StrInterner
 use compiler.kernel.interner.StrView
 use compiler.kernel.interner.interner_get
+use compiler.kernel.interner.interner_intern_bytes
 use compiler.source.span.Span
 use compiler.diag.code.AX_TARGET_UNSUPPORTED_OP
 use compiler.diag.code.AX_IO_WRITE_FAILED
@@ -36,19 +39,18 @@ use compiler.hir.hir.HIR_ITEM_STATIC
 use compiler.mir.mir.MirBody
 use compiler.mir.mir.MirOperand
 use compiler.mir.mir.MIR_LOCAL_TLS
+use compiler.mir.mir.MIR_LOCAL_TEMP
+use compiler.mir.mir.MIR_LOCAL_USER
 use compiler.mir.mir.MIR_OP_CONST
 use compiler.mir.mir.MIR_CONST_FN
 use compiler.mir.mir.MIR_STMT_ASSIGN
-use compiler.mir.mir.MIR_RVALUE_USE
 use compiler.mir.mir.MIR_RVALUE_CAST
-use compiler.mir.mir.MIR_RVALUE_BINARY_OP
-use compiler.mir.mir.MIR_RVALUE_UNARY_OP
-use compiler.mir.mir.MIR_RVALUE_AGGREGATE
-use compiler.mir.mir.MIR_TERM_CALL
+use compiler.mir.mir.MIR_CAST_INT_TO_PTR
 use compiler.mir.mir.mir_local_at
 use compiler.mir.mir.mir_bb_at
 use compiler.mir.mir.mir_stmt_at
 use compiler.mir.mir.mir_op_at
+use compiler.mir.mir.mir_asm_operand_at
 use compiler.obj.coff.CoffBuf
 use compiler.obj.coff.ObjModel
 use compiler.obj.coff.ObjSymbol
@@ -56,6 +58,12 @@ use compiler.obj.coff.SectionId
 use compiler.obj.coff.SYM_LOCAL
 use compiler.obj.coff.SYM_EXTERNAL
 use compiler.obj.coff.objmodel_get_section_mut
+use compiler.obj.coff.objmodel_get_section
+use compiler.obj.coff.objmodel_get_symbol
+use compiler.obj.coff.IMAGE_SCN_CNT_CODE
+use compiler.obj.coff.IMAGE_SCN_MEM_EXECUTE
+use compiler.obj.coff.IMAGE_SCN_MEM_READ
+use compiler.obj.coff.IMAGE_REL_AMD64_ADDR64
 use compiler.obj.coff.objmodel_symbol_names_changed
 use compiler.obj.coff.section_add_byte
 use compiler.link.pe.LinkerContext
@@ -65,6 +73,11 @@ use compiler.link.pe.PeReloc
 use compiler.link.pe.LinkerGlobalIndex
 use compiler.link.pe.linker_context_init
 use compiler.link.pe.linker_context_free
+use compiler.link.pe.linker_get_or_create_section_str
+use compiler.link.pe.linker_append_section_slice
+use compiler.link.pe.linker_add_global_str
+use compiler.link.pe.linker_add_reloc_str
+use compiler.backend.session.backend_format_static_sym_name
 use compiler.link.linker.linker_load_objmodel_consume
 use compiler.elf.image.elf_link_options_default
 use compiler.elf.image.elf_link_to_buf
@@ -73,8 +86,10 @@ use compiler.driver.opts.ProjectFile
 use compiler.driver.opts.project_file_const_at
 use compiler.driver.opts.pf_get_fid_v
 use compiler.driver.opts.pf_is_std
+use compiler.driver.opts.pf_get_display_path
 use compiler.driver.opts.opts_mul_usize
 use compiler.driver.opts.ARTIFACT_EXE
+use compiler.hir.hir.HirFile
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -86,6 +101,11 @@ const LX_FIBER: u32 = 2u32;
 const LX_AIO: u32 = 3u32;
 const LX_FOREIGN: u32 = 4u32;
 const LX_TLS: u32 = 5u32;
+const LX_AT: u32 = 6u32;
+
+// Pseudo symbols of the reachability scan.
+const LX_SYM_TLS: u32 = 0xFFFFFFFFu32;
+const LX_SYM_AT: u32 = 0xFFFFFFFEu32;
 
 fn lx_lit(s: str) -> StrView {
     unsafe { *(address_of(s) as *const StrView) }
@@ -187,15 +207,53 @@ fn lx_unsupported(sink: mut_view<DiagSink>, sp: Span, what: str, name: view<StrV
     diag_buf_free(mut_view(msg));
 }
 
+fn lx_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn lx_sv_ends_nocase(sv: view<StrView>, lit: str) -> bool {
+    let want = lx_lit(lit);
+    if want.len > sv.len {
+        return false;
+    }
+    let base: usize = sv.len - want.len;
+    let mut i: usize = 0;
+    while i < want.len {
+        if lx_lower(unsafe { *(sv.ptr + base + i) }) != (unsafe { *(want.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// An object, archive or shared-library input, by the names of either system (`libc.so.6` included).
+pub fn linux_is_foreign_input(sv: view<StrView>) -> bool {
+    if lx_sv_ends_nocase(sv, ".o") || lx_sv_ends_nocase(sv, ".so") || lx_sv_ends_nocase(sv, ".a") ||
+       lx_sv_ends_nocase(sv, ".obj") || lx_sv_ends_nocase(sv, ".lib") || lx_sv_ends_nocase(sv, ".dll") {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i + 4 <= sv.len {
+        let part = StrView { ptr: unsafe { sv.ptr + i }, len: 4 };
+        if lx_sv_is(view(part), ".so.") && !lx_sv_ends_nocase(sv, ".ax") {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
 // The command line asks for something that only Windows output has: an artifact other than an executable, `--panic
-// unwind`, `--rt-obj`, `-l`/`-L` or an object, archive or library input. False after the diagnostic.
+// unwind`, the stack protector, `--rt-obj`, `-l`/`-L` or an object, archive or library input. False after the diagnostic.
 pub fn linux_check_request(
     sink: mut_view<DiagSink>,
     artifact_kind: u32,
     panic_unwind: bool,
     foreign_input: view<StrView>,
     rt_obj: bool,
-    lib_request: bool
+    lib_request: bool,
+    stack_protector: bool
 ) -> bool {
     let empty = StrView { ptr: 0 as *const u8, len: 0 };
     let sp = lx_no_span();
@@ -213,6 +271,12 @@ pub fn linux_check_request(
     }
     if rt_obj || lib_request {
         lx_unsupported(mut_view(*sink), sp, "--rt-obj, -l and -L", view(empty), "remove these options");
+        return false;
+    }
+    if stack_protector {
+        // The canary comes from the Windows thread block (`gs:[0x14]`).
+        lx_unsupported(mut_view(*sink), sp, "the stack protector", view(empty),
+            "leave out --stack-protector; with --hardened, add --stack-protector=none after it (the other hardening stays)");
         return false;
     }
     true
@@ -292,6 +356,71 @@ pub fn linux_check_declarations(
     ok
 }
 
+// --- Names that the runtime uses ---
+
+// A symbol name the start code, the runtime stubs or `linux_prepare_object` give a meaning of their own. 0 is "no",
+// 1 is "always the runtime's", 2 is "the program may ask for this very symbol with `@no_mangle`".
+fn lx_reserved_name(name: view<StrView>, unhosted: bool) -> u32 {
+    if lx_sv_is(name, "ExitProcess") {
+        return 1u32;
+    }
+    if lx_sv_is(name, "axiom_panic") {
+        return 2u32;
+    }
+    // A freestanding image gets no start code and no stubs.
+    if unhosted {
+        return 0u32;
+    }
+    if lx_sv_is(name, "_start") {
+        return 1u32;
+    }
+    if lx_sv_is(name, "ax_main") || lx_sv_is(name, "__ax_panic_hook") || lx_sv_is(name, "__ax_panic_hook_set") ||
+       lx_sv_is(name, "__ax_host_print") || lx_sv_is(name, "__ax_host_print_int") || lx_sv_is(name, "__ax_linux_stack0") {
+        return 2u32;
+    }
+    0u32
+}
+
+// Gives the program's own items with such a name another one (`name$user`, which no program can spell), so a call of
+// the program's function reaches that function and the runtime's symbols keep their meaning. Before any MIR is built.
+pub fn linux_rename_reserved(
+    interner: mut_view<StrInterner>,
+    head: *mut HirItem,
+    files: *const ProjectFile,
+    file_count: usize,
+    unhosted: bool
+) {
+    let mut it = head;
+    while (it as usize) != 0 {
+        let kind = unsafe { (*it).kind };
+        if (kind == HIR_ITEM_FN || kind == HIR_ITEM_STATIC) && (unsafe { (*it).name.v }) != 0u32 &&
+           !lx_fid_is_std(files, file_count, unsafe { (*it).span.file.v }) {
+            let name = interner_get(view(*interner), unsafe { (*it).name });
+            let class = lx_reserved_name(view(name), unhosted);
+            let asked: bool = class == 2u32 && ((unsafe { (*it).is_no_mangle }) || (unsafe { (*it).is_panic_handler }));
+            if class != 0u32 && !asked {
+                let mut buf: [64]u8 = [0u8; 64];
+                let mut n: usize = 0;
+                while n < name.len && n < 58 {
+                    buf[n] = unsafe { *(name.ptr + n) };
+                    n = n + 1;
+                }
+                let suffix = lx_lit("$user");
+                let mut i: usize = 0;
+                while i < suffix.len {
+                    buf[n] = unsafe { *(suffix.ptr + i) };
+                    n = n + 1;
+                    i = i + 1;
+                }
+                let id = interner_intern_bytes(mut_view(*interner), unsafe { address_of(buf[0]) }, n);
+                unsafe { (*it).name = id; }
+            }
+        }
+        linux_rename_reserved(mut_view(*interner), unsafe { (*it).members }, files, file_count, unhosted);
+        it = unsafe { (*it).next };
+    }
+}
+
 // --- Reachability: what the emitted functions use ---
 
 // One use of the symbol `sym` by function number `from`, at `span`.
@@ -315,10 +444,12 @@ pub struct LinuxScan {
     bad: *mut LxBad,
     bad_count: usize,
     bad_cap: usize,
+    unhosted: bool,
 }
 
-pub fn linux_scan_new() -> LinuxScan {
-    LinuxScan { edges: 0 as *mut LxEdge, edge_count: 0, edge_cap: 0, bad: 0 as *mut LxBad, bad_count: 0, bad_cap: 0 }
+pub fn linux_scan_new(unhosted: bool) -> LinuxScan {
+    LinuxScan { edges: 0 as *mut LxEdge, edge_count: 0, edge_cap: 0, bad: 0 as *mut LxBad, bad_count: 0, bad_cap: 0,
+                unhosted: unhosted }
 }
 
 pub fn linux_scan_free(scan: mut_view<LinuxScan>) {
@@ -415,7 +546,36 @@ fn lx_operand(scan: mut_view<LinuxScan>, from: u32, op: view<MirOperand>, span: 
     }
 }
 
-// Records what function number `from` uses. `body` may be freed afterwards.
+// `X = <int> as *mut T` where `X` is the place temp of a block-scope `@addr(E)` / `@at(E)` binding: a user local has
+// exactly the span of `X` (the rule of `lb_cast_temp_is_addr_slot` in the LIR builder).
+fn lx_is_at_binding(body: *const MirBody, dst: usize) -> bool {
+    let locs = unsafe { (*body).locals };
+    let lcnt = unsafe { (*body).local_count };
+    if (locs as usize) == 0 || dst >= lcnt {
+        return false;
+    }
+    let ld = unsafe { mir_local_at(locs, dst) };
+    if (unsafe { (*ld).kind }) != MIR_LOCAL_TEMP || (unsafe { (*ld).span.end }) <= (unsafe { (*ld).span.start }) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < lcnt {
+        if i != dst {
+            let ls = unsafe { mir_local_at(locs, i) };
+            if (unsafe { (*ls).kind }) == MIR_LOCAL_USER &&
+               (unsafe { (*ls).span.start }) == (unsafe { (*ld).span.start }) &&
+               (unsafe { (*ls).span.end }) == (unsafe { (*ld).span.end }) &&
+               (unsafe { (*ls).span.file.v }) == (unsafe { (*ld).span.file.v }) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Records what function number `from` uses: every operand of every statement and terminator, used by its kind or not
+// (an unused one is zero). `body` may be freed afterwards.
 pub fn linux_scan_body(scan: mut_view<LinuxScan>, from: u32, body: *const MirBody) {
     if (body as usize) == 0 {
         return;
@@ -427,8 +587,7 @@ pub fn linux_scan_body(scan: mut_view<LinuxScan>, from: u32, body: *const MirBod
     while li < lcnt && (locs as usize) != 0 {
         let ldecl = unsafe { mir_local_at(locs, li) };
         if (unsafe { (*ldecl).kind }) == MIR_LOCAL_TLS {
-            // Symbol 0xFFFFFFFF stands for "a thread_local is read or written here".
-            lx_add_edge(mut_view(*scan), from, 0xFFFFFFFFu32, view(body_span));
+            lx_add_edge(mut_view(*scan), from, LX_SYM_TLS, view(body_span));
             break;
         }
         li = li + 1;
@@ -443,30 +602,46 @@ pub fn linux_scan_body(scan: mut_view<LinuxScan>, from: u32, body: *const MirBod
         let mut s: usize = 0;
         while s < stmt_cnt && (stmts as usize) != 0 {
             let st = unsafe { mir_stmt_at(stmts, s) };
-            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
-                let rvk = unsafe { (*st).rvalue.kind };
-                let sp = unsafe { (*st).span };
-                if rvk == MIR_RVALUE_USE || rvk == MIR_RVALUE_CAST || rvk == MIR_RVALUE_UNARY_OP {
-                    lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.use_op) }, view(sp));
-                } else if rvk == MIR_RVALUE_BINARY_OP {
-                    lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.lhs) }, view(sp));
-                    lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.rhs) }, view(sp));
-                } else if rvk == MIR_RVALUE_AGGREGATE {
-                    let ops = unsafe { (*st).rvalue.operands };
-                    let oc = unsafe { (*st).rvalue.operand_count };
-                    let mut oi: usize = 0;
-                    while oi < oc && (ops as usize) != 0 {
-                        let op = unsafe { mir_op_at(ops, oi) };
-                        lx_operand(mut_view(*scan), from, unsafe { view(*op) }, view(sp));
-                        oi = oi + 1;
-                    }
+            let sp = unsafe { (*st).span };
+            lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.use_op) }, view(sp));
+            lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.lhs) }, view(sp));
+            lx_operand(mut_view(*scan), from, unsafe { view((*st).rvalue.rhs) }, view(sp));
+            let ops = unsafe { (*st).rvalue.operands };
+            let oc = unsafe { (*st).rvalue.operand_count };
+            let mut oi: usize = 0;
+            while oi < oc && (ops as usize) != 0 {
+                let op = unsafe { mir_op_at(ops, oi) };
+                lx_operand(mut_view(*scan), from, unsafe { view(*op) }, view(sp));
+                oi = oi + 1;
+            }
+            let rco = unsafe { (*st).rvalue.repeat_count_op };
+            if (rco as usize) != 0 {
+                lx_operand(mut_view(*scan), from, unsafe { view(*rco) }, view(sp));
+            }
+            let asm_ptr = unsafe { (*st).inline_asm };
+            if (asm_ptr as usize) != 0 {
+                let aops = unsafe { (*asm_ptr).operands };
+                let ac = unsafe { (*asm_ptr).operand_count };
+                let mut ai: usize = 0;
+                while ai < ac && (aops as usize) != 0 {
+                    let ao = unsafe { mir_asm_operand_at(aops, ai) };
+                    lx_operand(mut_view(*scan), from, unsafe { view((*ao).in_op) }, view(sp));
+                    ai = ai + 1;
                 }
+            }
+            if !scan.unhosted && (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+               (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_CAST &&
+               (unsafe { (*st).rvalue.cast_kind }) == MIR_CAST_INT_TO_PTR &&
+               lx_is_at_binding(body, (unsafe { (*st).place.local.v }) as usize) {
+                lx_add_edge(mut_view(*scan), from, LX_SYM_AT, view(sp));
             }
             s = s + 1;
         }
-        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+        if unsafe { (*bb).has_terminator } {
             let sp = unsafe { (*bb).terminator.span };
+            lx_operand(mut_view(*scan), from, unsafe { view((*bb).terminator.discr) }, view(sp));
             lx_operand(mut_view(*scan), from, unsafe { view((*bb).terminator.func) }, view(sp));
+            lx_operand(mut_view(*scan), from, unsafe { view((*bb).terminator.cond) }, view(sp));
             let args = unsafe { (*bb).terminator.args };
             let ac = unsafe { (*bb).terminator.arg_count };
             let mut ai: usize = 0;
@@ -546,6 +721,8 @@ fn lx_report_use(sink: mut_view<DiagSink>, sp: Span, what: u32, name: view<StrVi
         lx_unsupported(mut_view(*sink), sp, "fiber intrinsics", name, "do not use std.fiber, or build with --target x86_64-windows");
     } else if what == LX_AIO {
         lx_unsupported(mut_view(*sink), sp, "aio_* intrinsics", name, "use the blocking functions of std.fs and std.io, or build with --target x86_64-windows");
+    } else if what == LX_AT {
+        lx_unsupported(mut_view(*sink), sp, "hosted `@at` bindings", name, "remove `@at`, or build with --profile freestanding");
     } else if what == LX_FOREIGN {
         lx_unsupported(mut_view(*sink), sp, "foreign functions", name, "define the function in Axiom; Linux builds cannot call libraries yet");
     } else {
@@ -568,7 +745,8 @@ pub fn linux_check_reached(
 ) -> bool {
     lx_collect_roots(mut_view(*scan), interner, hir_head, hir_head, host_fid_v);
     let empty = StrView { ptr: 0 as *const u8, len: 0 };
-    lx_add_bad(mut_view(*scan), 0xFFFFFFFFu32, LX_TLS, empty);
+    lx_add_bad(mut_view(*scan), LX_SYM_TLS, LX_TLS, empty);
+    lx_add_bad(mut_view(*scan), LX_SYM_AT, LX_AT, empty);
 
     // Mark std functions that lead to a banned symbol, until nothing changes. A user function is not marked: the place
     // where it leaves its own code is where the diagnostic belongs.
@@ -666,6 +844,171 @@ fn lx_copy_name(arena: mut_view<Arena>, s: str) -> StrView {
     StrView { ptr: buf as *const u8, len: sv.len }
 }
 
+// --- What is still undefined in the object ---
+
+fn lx_is_defined(obj: view<ObjModel>, name: view<StrView>) -> bool {
+    let mut j: usize = 0;
+    while j < obj.symbols_len {
+        let def = unsafe { lx_sym_at(obj.symbols, j) };
+        if (unsafe { (*def).section_id.v }) != 0u32 {
+            let dn = StrView { ptr: unsafe { (*def).name }, len: unsafe { (*def).name_len } };
+            if lx_sv_eq(view(dn), name) {
+                return true;
+            }
+        }
+        j = j + 1;
+    }
+    false
+}
+
+// The program's item (function or static) whose symbol is `sym_name`, or null.
+fn lx_item_of_symbol(
+    arena: mut_view<Arena>,
+    interner: view<StrInterner>,
+    hir: *const HirFile,
+    str_in: *const StrInterner,
+    head: *mut HirItem,
+    sym_name: view<StrView>
+) -> *mut HirItem {
+    let mut it = head;
+    while (it as usize) != 0 {
+        let kind = unsafe { (*it).kind };
+        if kind == HIR_ITEM_FN {
+            let name = interner_get(interner, unsafe { (*it).name });
+            if lx_sv_eq(view(name), sym_name) {
+                return it;
+            }
+        } else if kind == HIR_ITEM_STATIC {
+            let name = backend_format_static_sym_name(mut_view(*arena), hir, str_in, unsafe { (*it).symbol.v });
+            if lx_sv_eq(view(name), sym_name) {
+                return it;
+            }
+        }
+        let inner = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, unsafe { (*it).members }, sym_name);
+        if (inner as usize) != 0 {
+            return inner;
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *mut HirItem
+}
+
+// The feature a std function belongs to, by the module file that declares it; 0 for any other.
+fn lx_std_feature(files: *const ProjectFile, file_count: usize, fid_v: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < file_count {
+        let pf = unsafe { project_file_const_at(files, i) };
+        if pf_get_fid_v(pf) == fid_v {
+            if !pf_is_std(pf) {
+                return 0u32;
+            }
+            let path = pf_get_display_path(pf);
+            let mut k: usize = 0;
+            while k + 6 <= path.len {
+                let part = StrView { ptr: unsafe { path.ptr + k }, len: 6 };
+                if lx_sv_is(view(part), "thread") {
+                    return LX_THREAD;
+                }
+                if lx_sv_starts(view(part), "fiber") {
+                    return LX_FIBER;
+                }
+                k = k + 1;
+            }
+            return 0u32;
+        }
+        i = i + 1;
+    }
+    0u32
+}
+
+// The last resort behind `linux_check_reached`: a reference that is left in the object (a function stored in a static
+// table or `[f; n]`, say) to something Linux has no code for is reported with the function or static that holds it,
+// never as a bare link error.
+pub fn linux_check_object(
+    sink: mut_view<DiagSink>,
+    obj: view<ObjModel>,
+    arena: mut_view<Arena>,
+    interner: view<StrInterner>,
+    hir: *const HirFile,
+    str_in: *const StrInterner,
+    head: *mut HirItem,
+    files: *const ProjectFile,
+    file_count: usize
+) -> bool {
+    let mut s: usize = 0;
+    while s < obj.sections_len {
+        let sec = objmodel_get_section(obj, SectionId { v: (s + 1) as u32 });
+        let rc = unsafe { (*sec).relocs_len };
+        let mut r: usize = 0;
+        while r < rc {
+            let rel = unsafe { *((*sec).relocs + r) };
+            let sym = objmodel_get_symbol(obj, SymbolId { v: rel.symbol_id.v });
+            r = r + 1;
+            if (sym as usize) == 0 || (unsafe { (*sym).section_id.v }) != 0u32 {
+                continue;
+            }
+            let name = StrView { ptr: unsafe { (*sym).name }, len: unsafe { (*sym).name_len } };
+            let mut bare = name;
+            let mut what: u32 = 0u32;
+            if lx_sv_starts(view(name), "KERNEL32.dll$") {
+                bare = StrView { ptr: unsafe { name.ptr + 13 }, len: name.len - 13 };
+                what = LX_FOREIGN;
+            } else if lx_sv_starts(view(name), "__ax_host_") {
+                bare = StrView { ptr: unsafe { name.ptr + 10 }, len: name.len - 10 };
+                what = lx_intrinsic_feature(view(bare));
+            } else {
+                what = lx_intrinsic_feature(view(name));
+            }
+            if lx_is_defined(obj, view(name)) || lx_is_defined(obj, view(bare)) {
+                continue;
+            }
+            if what == 0u32 {
+                let target = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, view(bare));
+                if (target as usize) != 0 {
+                    if (unsafe { (*target).abi.v }) != 0u32 && (unsafe { (*target).body as usize }) == 0 {
+                        what = LX_FOREIGN;
+                    } else {
+                        what = lx_std_feature(files, file_count, unsafe { (*target).span.file.v });
+                    }
+                }
+            }
+            if what == 0u32 {
+                continue;
+            }
+            // The function or static that holds the reference: the nearest symbol at or before it.
+            let mut holder = StrView { ptr: 0 as *const u8, len: 0 };
+            let mut best: u64 = 0u64;
+            let mut j: usize = 0;
+            while j < obj.symbols_len {
+                let def = unsafe { lx_sym_at(obj.symbols, j) };
+                let at = unsafe { (*def).value };
+                if (unsafe { (*def).section_id.v }) == ((s + 1) as u32) && at <= (rel.offset as u64) && at >= best {
+                    let dn = StrView { ptr: unsafe { (*def).name }, len: unsafe { (*def).name_len } };
+                    if !lx_sv_starts(view(dn), ".") {
+                        holder = dn;
+                        best = at;
+                    }
+                }
+                j = j + 1;
+            }
+            let item = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, view(holder));
+            let sp = if (item as usize) != 0 { unsafe { (*item).span } } else { lx_no_span() };
+            let mut label = diag_buf_new();
+            lx_push(mut_view(label), view(bare));
+            if (item as usize) == 0 && holder.len > 0 {
+                lx_push_lit(mut_view(label), "` used by `");
+                lx_push(mut_view(label), view(holder));
+            }
+            let used = StrView { ptr: label.ptr as *const u8, len: label.len };
+            lx_report_use(mut_view(*sink), sp, what, view(used));
+            diag_buf_free(mut_view(label));
+            return false;
+        }
+        s = s + 1;
+    }
+    true
+}
+
 // The shared back end writes a few Windows names. No image may contain them (AXS-ELFS-057):
 // - `ExitProcess(101)` of a vector lane out of bounds becomes `exit_group(rcx)`;
 // - `KERNEL32.dll$f`, the name of an `extern` declaration without `@link`, is the definition `f` of this program;
@@ -675,13 +1018,15 @@ pub fn linux_prepare_object(obj: mut_view<ObjModel>, arena: mut_view<Arena>, tex
     let trap_code: [2]u8 = [0x0Fu8, 0x0Bu8];
     let count = obj.symbols_len;
     let mut renamed = false;
+    let panic_name = lx_lit("axiom_panic");
+    let has_panic: bool = unhosted && lx_is_defined(view(*obj), view(panic_name));
     let mut i: usize = 0;
     while i < count {
         let sym = unsafe { lx_sym_at(obj.symbols, i) };
         if (unsafe { (*sym).linkage }) == SYM_EXTERNAL && (unsafe { (*sym).section_id.v }) == 0u32 {
             let name = StrView { ptr: unsafe { (*sym).name }, len: unsafe { (*sym).name_len } };
-            if lx_sv_is(view(name), "ExitProcess") {
-                let fresh = lx_copy_name(mut_view(*arena), "__ax_linux_exit");
+            if lx_sv_is(view(name), "ExitProcess") && !lx_is_defined(view(*obj), view(name)) {
+                let fresh = lx_copy_name(mut_view(*arena), "__ax_linux_exit$rt");
                 unsafe {
                     (*sym).name = fresh.ptr;
                     (*sym).name_len = fresh.len;
@@ -710,7 +1055,8 @@ pub fn linux_prepare_object(obj: mut_view<ObjModel>, arena: mut_view<Arena>, tex
                     j = j + 1;
                 }
                 renamed = true;
-            } else if unhosted && lx_sv_is(view(name), "axiom_panic") {
+            } else if unhosted && lx_sv_is(view(name), "axiom_panic") && !has_panic {
+                // `has_panic`: the program's `@panic_handler` defines the symbol and every reference goes to it.
                 lx_define_code(mut_view(*obj), text_id, sym, unsafe { address_of(trap_code[0]) }, 2);
             }
         }
@@ -723,11 +1069,79 @@ pub fn linux_prepare_object(obj: mut_view<ObjModel>, arena: mut_view<Arena>, tex
 
 // --- Linking ---
 
+// True when the image needs a stub in front of the `@entry` function `entry_name`: any function but a `@naked` one.
+pub fn linux_entry_needs_stub(
+    interner: view<StrInterner>,
+    head: *mut HirItem,
+    files: *const ProjectFile,
+    file_count: usize,
+    entry_name: *const u8
+) -> bool {
+    if (entry_name as usize) == 0 {
+        return false;
+    }
+    let mut n: usize = 0;
+    while (unsafe { *(entry_name + n) }) != 0u8 {
+        n = n + 1;
+    }
+    let want = StrView { ptr: entry_name, len: n };
+    let mut it = head;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).body as usize }) != 0 &&
+           !lx_fid_is_std(files, file_count, unsafe { (*it).span.file.v }) {
+            let name = interner_get(interner, unsafe { (*it).name });
+            if lx_sv_eq(view(name), view(want)) {
+                return !(unsafe { (*it).is_naked });
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+// The kernel enters an image with `rsp % 16 == 0` and no return address; compiled code expects the state after a
+// `call` (AXS-ELFS-005) and a 32-byte home area (the Axiom convention).
+//     xor ebp, ebp ; cld ; and rsp, -16 ; sub rsp, 32
+//     movabs rax, entry               ; ADDR64 @13
+//     call rax ; mov edi, eax ; mov eax, 231 ; syscall ; ud2      ; exit with the result (`-> never` does not get here)
+const LX_ENTRY_CODE: [34]u8 = [
+    0x31u8, 0xEDu8, 0xFCu8, 0x48u8, 0x83u8, 0xE4u8, 0xF0u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8, 0x48u8,
+    0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xD0u8, 0x89u8,
+    0xC7u8, 0xB8u8, 0xE7u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8, 0x0Fu8, 0x0Bu8,
+];
+const LX_ENTRY_RELOC: u32 = 13u32;
+
+const LX_ENTRY_NAME: [10]u8 = [36u8, 97u8, 120u8, 46u8, 101u8, 110u8, 116u8, 114u8, 121u8, 0u8]; // "$ax.entry"
+
+// Appends the entry stub for `target` and returns its symbol name.
+fn lx_add_entry_stub(ctx: mut_view<LinkerContext>, target: *const u8) -> *const u8 {
+    let chars = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    let text = linker_get_or_create_section_str(mut_view(*ctx), { ".text" }, chars);
+    let code = LX_ENTRY_CODE;
+    let off = linker_append_section_slice(text, view(code), 16u32);
+    let name: Str = { "$ax.entry" };
+    let g = linker_add_global_str(mut_view(*ctx), name);
+    unsafe {
+        (*g).defined = true;
+        (*g).sec = text;
+        (*g).offset = off;
+    }
+    let mut n: usize = 0;
+    while (unsafe { *(target + n) }) != 0u8 {
+        n = n + 1;
+    }
+    let raw = StrView { ptr: target, len: n };
+    let target_str: Str = unsafe { *(address_of(raw) as *const Str) };
+    linker_add_reloc_str(mut_view(*ctx), text, off + LX_ENTRY_RELOC, IMAGE_REL_AMD64_ADDR64, target_str, 0i64);
+    unsafe { address_of(LX_ENTRY_NAME[0]) }
+}
+
 // Links `obj` (consumed) into a static executable in `out`. A null `entry_name` is a hosted image with `_start` and the
-// runtime stubs; otherwise the image starts at that symbol (`@entry`).
+// runtime stubs; otherwise the image starts at that symbol (`@entry`), through a stub when `entry_stub`.
 pub fn linux_link(
     obj: mut_view<ObjModel>,
     entry_name: *const u8,
+    entry_stub: bool,
     stack_reserve: u64,
     out: mut_view<CoffBuf>,
     sink: *mut DiagSink
@@ -752,6 +1166,9 @@ pub fn linux_link(
     let mut ok = linker_load_objmodel_consume(mut_view(ctx), mut_view(*obj), sink);
     if ok {
         ctx.entry_name = entry_name;
+        if entry_stub {
+            ctx.entry_name = lx_add_entry_stub(mut_view(ctx), entry_name);
+        }
         let mut opts = elf_link_options_default();
         opts.stack_reserve = stack_reserve;
         ok = elf_link_to_buf(mut_view(ctx), view(opts), mut_view(*out), sink);

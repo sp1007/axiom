@@ -84,6 +84,55 @@ fn main() -> i32 {
     v as i32
 }
 """, [], "@at", 1),
+    "at_binding": ("""fn main() -> i32 {
+    unsafe {
+        @at(0x20000000) let mut header: u32 = 55u32
+        header = header + 1u32
+    }
+    0
+}
+""", [], "@at", 3),
+    "thread_in_static_table": ("""@intrinsic fn thread_yield() {}
+
+static T: [2]fn() = [thread_yield, thread_yield]
+
+fn main() -> i32 {
+    T[0]()
+    0
+}
+""", [], "std.thread", 3),
+    "thread_std_in_static_table": ("""use std.thread.yield_now
+
+static T: [2]fn() = [yield_now, yield_now]
+
+fn main() -> i32 {
+    T[0]()
+    0
+}
+""", [], "std.thread", 3),
+    "thread_in_repeat": ("""use std.thread.yield_now
+
+fn main() -> i32 {
+    let t = [yield_now; 3]
+    t[0]()
+    0
+}
+""", [], "std.thread", 0),
+    "foreign_in_static_table": ("""extern "C" {
+    fn puts(s: *const u8) -> i32
+}
+
+static T: [1]unsafe extern "C" fn(*const u8) -> i32 = [puts]
+
+fn main() -> i32 {
+    let _t = T
+    0
+}
+""", [], "foreign functions", 5),
+    "stack_protector": (PLAIN, ["--stack-protector", "strong"], "--stack-protector", 0),
+    "hardened": (PLAIN, ["--hardened"], "--stack-protector=none", 0),
+    "missing_upper_case_input": (PLAIN, ["absent.SO"], "absent.SO", 0),
+    "versioned_library": (PLAIN, ["libabsent.so.6"], "libabsent.so.6", 0),
     "object_input": (PLAIN, ["extra.obj"], "foreign object", 0),
     "library_name": (PLAIN, ["-l", "user32"], "-l", 0),
     "panic_unwind": (PLAIN, ["--panic", "unwind"], "--panic unwind", 0),

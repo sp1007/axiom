@@ -580,6 +580,11 @@ use compiler.driver.target_linux.linux_report_command
 use compiler.driver.target_linux.linux_prepare_object
 use compiler.driver.target_linux.linux_link
 use compiler.driver.target_linux.linux_write_image
+use compiler.driver.target_linux.linux_rename_reserved
+use compiler.driver.target_linux.linux_check_object
+use compiler.driver.target_linux.linux_is_foreign_input
+use compiler.driver.target_linux.linux_entry_needs_stub
+use compiler.driver.opts.HARDEN_STACK_PROTECTOR
 use compiler.driver.opts.emit_driver_diag
 use compiler.driver.opts.driver_parse_u32_decimal
 use compiler.driver.opts.driver_options_new
@@ -10469,6 +10474,10 @@ fn driver_emit_objmodel_filtered_ex(
         ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unhosted) {
         return false;
     }
+    if for_linux {
+        linux_rename_reserved(mut_view(ctx.sess.interner), ctx.hir.items, ctx.proj.files as *const ProjectFile,
+            ctx.proj.file_count, unhosted);
+    }
     let text_name_sv = pipe_str_in_arena(mut_view(ctx.backend_arena), 132, 5);
     let rdata_name_sv = pipe_str_in_arena(mut_view(ctx.backend_arena), 137, 6);
     let mut text_id_v: u32 = 0u32;
@@ -11094,7 +11103,7 @@ fn driver_emit_objmodel_filtered_ex(
     // T651b (AXS-ELFS-058): what Linux does not have yet is an error at the place the program uses it, before any
     // code is generated. A body that `--low-memory` has released is built once more for the scan.
     if for_linux {
-        let mut scan = linux_scan_new();
+        let mut scan = linux_scan_new(unhosted);
         let mut si: usize = 0;
         while si < fn_count {
             let mut sbody = unsafe { *pipe_mir_body_ptr_at(bodies_buf, si) };
@@ -12044,6 +12053,14 @@ fn driver_emit_objmodel_filtered_ex(
     }
 
     if for_linux {
+        let obj_ok = linux_check_object(mut_view(ctx.sess.diag_sink), view(*obj), mut_view(ctx.backend_arena),
+            view(ctx.sess.interner), unsafe { address_of(ctx.hir.items) as *const HirFile },
+            unsafe { address_of(ctx.sess.interner.bytes.head) as *const StrInterner }, ctx.hir.items,
+            ctx.proj.files as *const ProjectFile, ctx.proj.file_count);
+        if !obj_ok {
+            coff_buf_free(mut_view(drectve_buf));
+            return false;
+        }
         linux_prepare_object(mut_view(*obj), mut_view(ctx.backend_arena), SectionId { v: text_id_v }, unhosted);
     }
 
@@ -14146,17 +14163,21 @@ fn driver_execute_build_into_ctx(
 
     if ctx.target.os == TARGET_OS_LINUX {
         let mut foreign = sv_empty();
+        if linux_is_foreign_input(view(dopts.input_file)) {
+            foreign = dopts.input_file;
+        }
         let mut fpi: usize = 1;
-        while fpi < dopts.pos_argc {
+        while fpi < dopts.pos_argc && foreign.len == 0 {
             let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, fpi);
-            if sv_is_obj_or_archive(view(arg_sv)) {
+            if linux_is_foreign_input(view(arg_sv)) {
                 foreign = arg_sv;
                 break;
             }
             fpi = fpi + 1;
         }
         if !linux_check_request(mut_view(ctx.sess.diag_sink), eff_kind, ctx.eff_panic_strategy != PANIC_STRATEGY_ABORT,
-            view(foreign), dopts.rt_obj.len > 0, dopts.lib_dir_count != 0 || dopts.lib_name_count != 0) {
+            view(foreign), dopts.rt_obj.len > 0, dopts.lib_dir_count != 0 || dopts.lib_name_count != 0,
+            (driver_hardening_flags(dopts) & HARDEN_STACK_PROTECTOR) != 0u32) {
             driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
             return AX_EXIT_DIAG;
         }
@@ -14551,21 +14572,7 @@ fn driver_execute_build_into_ctx(
                 let entry_cname: *const u8 = if fs_exe { pipe_find_entry_cname(mut_view(*ctx)) } else { 0 as *const u8 };
 
                 let no_extra_inputs: bool = extra_input_count == 0 && dopts.lib_dir_count == 0 && dopts.lib_name_count == 0 && attr_lib_count == 0;
-                if ctx.target.os == TARGET_OS_LINUX {
-                    // T651b: every Linux build links the one object with `compiler.elf` (AXS-ELFS-056); `-l`, `-L`,
-                    // foreign inputs and `@link` were rejected above. 0 is the default stack of `compiler.elf`.
-                    let linux_stack: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 0u32);
-                    if !linux_link(mut_view(obj), entry_cname, linux_stack as u64, mut_view(pe_buf), sink_ptr) {
-                        rc = AX_EXIT_DIAG;
-                    } else {
-                        if (out_artifact as usize) != 0 {
-                            coff_buf_put_bytes(unsafe { mut_view(*out_artifact) }, pe_buf.ptr as *const u8, pe_buf.len);
-                        }
-                        if write_to_disk && !linux_write_image(view(pe_buf), view(out_path), mut_view(ctx.sess.diag_sink)) {
-                            rc = AX_EXIT_DIAG;
-                        }
-                    }
-                } else if dopts.format_kind == FORMAT_BIN {
+                if dopts.format_kind == FORMAT_BIN {
                     // T528a (ADR-0065 D1): flat raw image linked from the ObjModel (64-bit addresses); extra `.obj` only.
                     if dopts.lib_dir_count != 0 || dopts.lib_name_count != 0 || attr_lib_count != 0 {
                         pipe_report_format_unsupported(mut_view(*ctx));
@@ -14599,6 +14606,22 @@ fn driver_execute_build_into_ctx(
                             if write_to_disk && !pe_write_buf_to_path_bytes(view(pe_buf), out_path.ptr, out_path.len) {
                                 rc = AX_EXIT_DIAG;
                             }
+                        }
+                    }
+                } else if ctx.target.os == TARGET_OS_LINUX {
+                    // T651b: every Linux build links the one object with `compiler.elf` (AXS-ELFS-056); `-l`, `-L`,
+                    // foreign inputs and `@link` were rejected above. 0 is the default stack of `compiler.elf`.
+                    let linux_stack: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 0u32);
+                    let entry_stub = linux_entry_needs_stub(view(ctx.sess.interner), ctx.hir.items,
+                        ctx.proj.files as *const ProjectFile, ctx.proj.file_count, entry_cname);
+                    if !linux_link(mut_view(obj), entry_cname, entry_stub, linux_stack as u64, mut_view(pe_buf), sink_ptr) {
+                        rc = AX_EXIT_DIAG;
+                    } else {
+                        if (out_artifact as usize) != 0 {
+                            coff_buf_put_bytes(unsafe { mut_view(*out_artifact) }, pe_buf.ptr as *const u8, pe_buf.len);
+                        }
+                        if write_to_disk && !linux_write_image(view(pe_buf), view(out_path), mut_view(ctx.sess.diag_sink)) {
+                            rc = AX_EXIT_DIAG;
                         }
                     }
                 } else if !fs_exe && !use_multi_mod_objs && eff_kind == ARTIFACT_EXE && has_ax_sources && no_extra_inputs {

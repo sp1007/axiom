@@ -196,6 +196,13 @@ def group_basic(ctx):
         check_elf(exe)
         expect("host_services " + level, ctx.execute(exe), 0, b"host services ok\n")
 
+        exe = ctx.build([program(ctx, "names")], "names" + tag, [level])
+        expect("names " + level, ctx.execute(exe), 58, b"after\n")
+
+        exe = ctx.build([program(ctx, "std_basics")], "hardened" + tag,
+                        [level, "--hardened", "--stack-protector=none"])
+        expect("hardened " + level, ctx.execute(exe), 0, STD_BASICS_OUT)
+
         exe = ctx.build([program(ctx, "panic")], "panic" + tag, [level])
         expect("panic " + level, ctx.execute(exe), 101, b"before\n", "l\u1ed7i c\u00f3 ch\u1ee7 \u00fd".encode("utf-8"))
 
@@ -337,6 +344,10 @@ def group_freestanding(ctx):
         exe = ctx.build([program(ctx, "freestanding")], "freestanding" + tag, [level, "--profile", "freestanding"])
         check_elf(exe)
         expect("freestanding " + level, ctx.execute(exe), 5, "Xin ch\u00e0o th\u1ebf gi\u1edbi\n".encode("utf-8"))
+
+        for name, code in (("entry_return", 42), ("panic_handler", 66)):
+            exe = ctx.build([program(ctx, name)], name + tag, [level, "--profile", "freestanding"])
+            expect(name + " " + level, ctx.execute(exe), code, b"")
 
 
 GROUPS = {
