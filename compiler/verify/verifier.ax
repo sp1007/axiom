@@ -655,27 +655,59 @@ fn verify_eq_u64s(a: *const u64, b: *const u64, count: usize) -> bool {
     true
 }
 
-fn verify_copy_bytes(dst: *mut u8, src: *const u8, count: usize) {
-    let mut i: usize = 0;
-    while i < count {
+// T799h: an ownership row is one state byte per local, padded with zero bytes to whole 8-byte words. States merge by
+// OR, which gives the same bytes word by word as byte by byte for every state value. Rows and `cur` are 8-byte aligned
+// (the interpreter rejects misaligned word access), and no padding byte is ever set.
+fn verify_row_stride(lc: usize) -> usize {
+    ((lc + 7) / 8) * 8
+}
+
+fn verify_row_zero(dst: *mut u8, stride: usize) {
+    let base = dst as usize;
+    let mut off: usize = 0;
+    while off < stride {
         unsafe {
-            *(dst + i) = *(src + i);
+            *((base + off) as *mut u64) = 0u64;
         }
-        i = i + 1;
+        off = off + 8;
     }
 }
 
-fn verify_eq_bytes(a: *const u8, b: *const u8, count: usize) -> bool {
-    let mut i: usize = 0;
-    while i < count {
-        let va = unsafe { *(a + i) };
-        let vb = unsafe { *(b + i) };
-        if va != vb {
-            return false;
+// Copies a row; true when any of its states is set, that is, the row is not all `VERIFY_ST_BOTTOM`.
+fn verify_row_load(dst: *mut u8, src: *const u8, stride: usize) -> bool {
+    let d = dst as usize;
+    let r = src as usize;
+    let mut any: u64 = 0u64;
+    let mut off: usize = 0;
+    while off < stride {
+        let w = unsafe { *((r + off) as *const u64) };
+        unsafe {
+            *((d + off) as *mut u64) = w;
         }
-        i = i + 1;
+        any = any | w;
+        off = off + 8;
     }
-    true
+    any != 0u64
+}
+
+// `dst |= src`; true when `dst` changed.
+fn verify_row_or(dst: *mut u8, src: *const u8, stride: usize) -> bool {
+    let d = dst as usize;
+    let r = src as usize;
+    let mut diff: u64 = 0u64;
+    let mut off: usize = 0;
+    while off < stride {
+        let old_w = unsafe { *((d + off) as *const u64) };
+        let new_w = old_w | (unsafe { *((r + off) as *const u64) });
+        if new_w != old_w {
+            unsafe {
+                *((d + off) as *mut u64) = new_w;
+            }
+            diff = diff | (new_w ^ old_w);
+        }
+        off = off + 8;
+    }
+    diff != 0u64
 }
 
 fn verify_set_bit(bits: *mut u64, idx: usize, max: usize) {
@@ -3609,26 +3641,14 @@ fn verify_own_push_target(
     dirty: *mut u8,
     cur: *const u8,
     bc: usize,
-    lc: usize,
+    stride: usize,
     tgt: usize
 ) -> bool {
     if tgt == 0 || tgt >= bc {
         return false;
     }
-    let dst = unsafe { bb_in + mir_mul_usize(tgt, lc) };
-    let mut any_changed = false;
-    let mut l: usize = 0;
-    while l < lc {
-        let old_v = unsafe { *(dst + l) };
-        let new_v = old_v | (unsafe { *(cur + l) });
-        if new_v != old_v {
-            unsafe {
-                *(dst + l) = new_v;
-            }
-            any_changed = true;
-        }
-        l = l + 1;
-    }
+    let dst = unsafe { bb_in + mir_mul_usize(tgt, stride) };
+    let any_changed = verify_row_or(dst, cur, stride);
     if any_changed {
         unsafe {
             *(dirty + tgt) = 1u8;
@@ -3637,38 +3657,24 @@ fn verify_own_push_target(
     any_changed
 }
 
+// As `verify_own_push_target`, with the state of local `v` (`v < lc`) replaced by `v_masked` on this edge only.
 fn verify_own_push_target_masked(
     bb_in: *mut u8,
     dirty: *mut u8,
-    cur: *const u8,
+    cur: *mut u8,
     bc: usize,
-    lc: usize,
+    stride: usize,
     tgt: usize,
     v: usize,
     v_masked: u8
 ) -> bool {
-    if tgt == 0 || tgt >= bc {
-        return false;
+    let saved = unsafe { *(cur + v) };
+    unsafe {
+        *(cur + v) = v_masked;
     }
-    let dst = unsafe { bb_in + mir_mul_usize(tgt, lc) };
-    let mut any_changed = false;
-    let mut l: usize = 0;
-    while l < lc {
-        let p_st: u8 = if l == v { v_masked } else { unsafe { *(cur + l) } };
-        let old_v = unsafe { *(dst + l) };
-        let new_v = old_v | p_st;
-        if new_v != old_v {
-            unsafe {
-                *(dst + l) = new_v;
-            }
-            any_changed = true;
-        }
-        l = l + 1;
-    }
-    if any_changed {
-        unsafe {
-            *(dirty + tgt) = 1u8;
-        }
+    let any_changed = verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, tgt);
+    unsafe {
+        *(cur + v) = saved;
     }
     any_changed
 }
@@ -3895,6 +3901,7 @@ fn verify_own_async_checks(
     sink: mut_view<DiagSink>,
     func: *const HirItem,
     bb_in: *const u8,
+    stride: usize,
     is_droppable: *const u8
 ) {
     if (func as usize) == 0 || (thir as usize) == 0 {
@@ -3968,14 +3975,13 @@ fn verify_own_async_checks(
         p = p + 1;
     }
 
-    let cur = arena_alloc_raw(mut_view(scratch), lc, 1);
+    let cur = arena_alloc_raw(mut_view(scratch), stride, 8);
     b = 0;
     while b < bc {
         let bb = unsafe { mir_bb_at(body.bbs, b) };
         if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_SUSPEND {
-            let row_off = mir_mul_usize(b, lc);
-            let in_row = unsafe { bb_in + row_off };
-            verify_copy_bytes(cur, in_row, lc);
+            let in_row = unsafe { bb_in + mir_mul_usize(b, stride) };
+            let _ = verify_row_load(cur, in_row, stride);
 
             let scnt = unsafe { (*bb).stmt_count };
             let stmts = unsafe { (*bb).stmts };
@@ -4060,20 +4066,19 @@ pub fn verify_mir_own(
 
     let lc = body.local_count;
     let bc = body.bb_count;
-    let total_cells = mir_mul_usize(bc, lc);
+    let stride = verify_row_stride(lc);
+    let in_bytes = mir_mul_usize(bc, stride);
 
     let mut scratch = arena_new();
-    let bb_in = arena_alloc_raw(mut_view(scratch), total_cells, 1);
-    let bb_out = arena_alloc_raw(mut_view(scratch), total_cells, 1);
-    let cur = arena_alloc_raw(mut_view(scratch), lc, 1);
+    let bb_in = arena_alloc_raw(mut_view(scratch), in_bytes, 8);
+    let cur = arena_alloc_raw(mut_view(scratch), stride, 8);
     let is_droppable = arena_alloc_raw(mut_view(scratch), lc, 1);
     let dirty = arena_alloc_raw(mut_view(scratch), bc, 1);
     let flag_of = arena_alloc_raw(mut_view(scratch), mir_mul_usize(lc, size_of<u32>()), align_of<u32>()) as *mut u32;
     let owner_of_flag = arena_alloc_raw(mut_view(scratch), mir_mul_usize(lc, size_of<u32>()), align_of<u32>()) as *mut u32;
     let is_flag_drop_bb = arena_alloc_raw(mut_view(scratch), mir_mul_usize(bc, size_of<u32>()), align_of<u32>()) as *mut u32;
-    verify_fill_bytes(bb_in, 0u8, total_cells);
-    verify_fill_bytes(bb_out, 0u8, total_cells);
-    verify_fill_bytes(cur, 0u8, lc);
+    verify_row_zero(bb_in, in_bytes);
+    verify_row_zero(cur, stride);
     verify_fill_bytes(is_droppable, 0u8, lc);
     verify_fill_bytes(dirty, 0u8, bc);
     verify_fill_u32(flag_of, 0u32, lc);
@@ -4340,21 +4345,9 @@ pub fn verify_mir_own(
             unsafe {
                 *(dirty + i) = 0u8;
             }
-            let row_off = mir_mul_usize(i, lc);
-            let in_row_ptr = unsafe { bb_in + row_off };
-            verify_copy_bytes(cur, in_row_ptr as *const u8, lc);
-            let mut reachable = false;
-            let mut lr: usize = 0;
-            while lr < lc {
-                if (unsafe { *(cur + lr) }) != VERIFY_ST_BOTTOM {
-                    reachable = true;
-                    break;
-                }
-                lr = lr + 1;
-            }
-            if !reachable {
-                verify_fill_bytes(cur, VERIFY_ST_BOTTOM, lc);
-            } else {
+            let in_row_ptr = unsafe { bb_in + mir_mul_usize(i, stride) };
+            // An unreachable block leaves `cur` all `VERIFY_ST_BOTTOM` and adds nothing to its successors.
+            if verify_row_load(cur, in_row_ptr as *const u8, stride) {
                 verify_own_step_bb(
                     body,
                     thir,
@@ -4373,118 +4366,116 @@ pub fn verify_mir_own(
                 );
             }
 
-            let out_row_ptr = unsafe { bb_out + row_off };
-            if !verify_eq_bytes(cur as *const u8, out_row_ptr as *const u8, lc) {
-                verify_copy_bytes(out_row_ptr, cur as *const u8, lc);
-                let pred = unsafe { mir_bb_at(body.bbs, i) };
-                if (unsafe { (*pred).has_terminator }) {
-                    let tk = unsafe { (*pred).terminator.kind };
-                    let mut handled_switch = false;
-                    if tk == MIR_TERM_SWITCH_INT {
-                        let dk = unsafe { (*pred).terminator.discr.kind };
-                        let dpc = unsafe { (*pred).terminator.discr.place.proj_count };
-                        let dloc = (unsafe { (*pred).terminator.discr.place.local.v }) as usize;
-                        let f: usize = if dk != MIR_OP_CONST && dpc == 0 && dloc < lc { dloc } else { 0 };
-                        let v: usize = if f < lc { (unsafe { *u32_at(owner_of_flag, f) }) as usize } else { 0 };
-                        if v != 0 && v < lc {
-                            handled_switch = true;
-                            let v_out = unsafe { *(cur + v) };
-                            let f1_masked = (v_out & VERIFY_MASK_F1) | (v_out & VERIFY_ST_WAS_DROPPED);
-                            let f0_masked = (v_out & VERIFY_MASK_F0) | (v_out & VERIFY_ST_WAS_DROPPED);
-                            let has_f1 = (v_out & VERIFY_MASK_F1) != 0u8;
-                            let has_f0 = (v_out & VERIFY_MASK_F0) != 0u8;
-                            let sc = unsafe { (*pred).terminator.switch_count };
-                            let vals = unsafe { (*pred).terminator.values };
-                            let tgts = unsafe { (*pred).terminator.targets };
-                            let ow = (unsafe { (*pred).terminator.otherwise.v }) as usize;
-                            let mut has_zero = false;
-                            let mut has_one = false;
-                            let mut k: usize = 0;
-                            while k < sc {
-                                let val = unsafe { *mir_u64_at(vals, k) };
-                                let tgt = (unsafe { (*mir_bb_id_at(tgts, k)).v }) as usize;
-                                if val == 0u64 {
-                                    has_zero = true;
-                                    if has_f0 && verify_own_push_target_masked(bb_in, dirty, cur as *const u8, bc, lc, tgt, v, f0_masked) {
-                                        changed = true;
-                                    }
-                                } else {
-                                    has_one = true;
-                                    if has_f1 && verify_own_push_target_masked(bb_in, dirty, cur as *const u8, bc, lc, tgt, v, f1_masked) {
-                                        changed = true;
-                                    }
+            // T799h: the block's output is pushed without comparing it with its previous output. The push is an OR into
+            // the successor's input, which only grows, so pushing an unchanged output again changes nothing.
+            let pred = unsafe { mir_bb_at(body.bbs, i) };
+            if (unsafe { (*pred).has_terminator }) {
+                let tk = unsafe { (*pred).terminator.kind };
+                let mut handled_switch = false;
+                if tk == MIR_TERM_SWITCH_INT {
+                    let dk = unsafe { (*pred).terminator.discr.kind };
+                    let dpc = unsafe { (*pred).terminator.discr.place.proj_count };
+                    let dloc = (unsafe { (*pred).terminator.discr.place.local.v }) as usize;
+                    let f: usize = if dk != MIR_OP_CONST && dpc == 0 && dloc < lc { dloc } else { 0 };
+                    let v: usize = if f < lc { (unsafe { *u32_at(owner_of_flag, f) }) as usize } else { 0 };
+                    if v != 0 && v < lc {
+                        handled_switch = true;
+                        let v_out = unsafe { *(cur + v) };
+                        let f1_masked = (v_out & VERIFY_MASK_F1) | (v_out & VERIFY_ST_WAS_DROPPED);
+                        let f0_masked = (v_out & VERIFY_MASK_F0) | (v_out & VERIFY_ST_WAS_DROPPED);
+                        let has_f1 = (v_out & VERIFY_MASK_F1) != 0u8;
+                        let has_f0 = (v_out & VERIFY_MASK_F0) != 0u8;
+                        let sc = unsafe { (*pred).terminator.switch_count };
+                        let vals = unsafe { (*pred).terminator.values };
+                        let tgts = unsafe { (*pred).terminator.targets };
+                        let ow = (unsafe { (*pred).terminator.otherwise.v }) as usize;
+                        let mut has_zero = false;
+                        let mut has_one = false;
+                        let mut k: usize = 0;
+                        while k < sc {
+                            let val = unsafe { *mir_u64_at(vals, k) };
+                            let tgt = (unsafe { (*mir_bb_id_at(tgts, k)).v }) as usize;
+                            if val == 0u64 {
+                                has_zero = true;
+                                if has_f0 && verify_own_push_target_masked(bb_in, dirty, cur, bc, stride, tgt, v, f0_masked) {
+                                    changed = true;
                                 }
-                                k = k + 1;
+                            } else {
+                                has_one = true;
+                                if has_f1 && verify_own_push_target_masked(bb_in, dirty, cur, bc, stride, tgt, v, f1_masked) {
+                                    changed = true;
+                                }
                             }
-                            if has_zero && !has_one {
-                                if has_f1 && verify_own_push_target_masked(bb_in, dirty, cur as *const u8, bc, lc, ow, v, f1_masked) {
-                                    changed = true;
-                                }
-                            } else if !has_zero {
-                                if has_f0 && verify_own_push_target_masked(bb_in, dirty, cur as *const u8, bc, lc, ow, v, f0_masked) {
-                                    changed = true;
-                                }
+                            k = k + 1;
+                        }
+                        if has_zero && !has_one {
+                            if has_f1 && verify_own_push_target_masked(bb_in, dirty, cur, bc, stride, ow, v, f1_masked) {
+                                changed = true;
+                            }
+                        } else if !has_zero {
+                            if has_f0 && verify_own_push_target_masked(bb_in, dirty, cur, bc, stride, ow, v, f0_masked) {
+                                changed = true;
                             }
                         }
                     }
+                }
 
-                    if !handled_switch {
-                        if tk == MIR_TERM_GOTO {
-                            let gt = (unsafe { (*pred).terminator.goto_target.v }) as usize;
-                            if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, gt) {
+                if !handled_switch {
+                    if tk == MIR_TERM_GOTO {
+                        let gt = (unsafe { (*pred).terminator.goto_target.v }) as usize;
+                        if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, gt) {
+                            changed = true;
+                        }
+                    } else if tk == MIR_TERM_SWITCH_INT {
+                        let sc = unsafe { (*pred).terminator.switch_count };
+                        let tgts = unsafe { (*pred).terminator.targets };
+                        let mut k: usize = 0;
+                        while k < sc {
+                            let tgt = (unsafe { (*mir_bb_id_at(tgts, k)).v }) as usize;
+                            if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, tgt) {
                                 changed = true;
                             }
-                        } else if tk == MIR_TERM_SWITCH_INT {
-                            let sc = unsafe { (*pred).terminator.switch_count };
-                            let tgts = unsafe { (*pred).terminator.targets };
-                            let mut k: usize = 0;
-                            while k < sc {
-                                let tgt = (unsafe { (*mir_bb_id_at(tgts, k)).v }) as usize;
-                                if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, tgt) {
-                                    changed = true;
-                                }
-                                k = k + 1;
-                            }
-                            let ow = (unsafe { (*pred).terminator.otherwise.v }) as usize;
-                            if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, ow) {
-                                changed = true;
-                            }
-                        } else if tk == MIR_TERM_DROP {
-                            let dt = (unsafe { (*pred).terminator.drop_target.v }) as usize;
-                            let du = (unsafe { (*pred).terminator.drop_unwind.v }) as usize;
-                            if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, dt) {
-                                changed = true;
-                            }
-                            if du > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, du) {
-                                changed = true;
-                            }
-                        } else if tk == MIR_TERM_CALL {
-                            let ct = (unsafe { (*pred).terminator.call_target.v }) as usize;
-                            let cu = (unsafe { (*pred).terminator.call_unwind.v }) as usize;
-                            if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, ct) {
-                                changed = true;
-                            }
-                            if cu > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, cu) {
-                                changed = true;
-                            }
-                        } else if tk == MIR_TERM_ASSERT {
-                            let at = (unsafe { (*pred).terminator.assert_target.v }) as usize;
-                            let au = (unsafe { (*pred).terminator.assert_unwind.v }) as usize;
-                            if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, at) {
-                                changed = true;
-                            }
-                            if au > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, au) {
-                                changed = true;
-                            }
-                        } else if tk == MIR_TERM_SUSPEND {
-                            let sr = (unsafe { (*pred).terminator.call_target.v }) as usize;
-                            let sd = (unsafe { (*pred).terminator.call_unwind.v }) as usize;
-                            if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, sr) {
-                                changed = true;
-                            }
-                            if sd > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, lc, sd) {
-                                changed = true;
-                            }
+                            k = k + 1;
+                        }
+                        let ow = (unsafe { (*pred).terminator.otherwise.v }) as usize;
+                        if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, ow) {
+                            changed = true;
+                        }
+                    } else if tk == MIR_TERM_DROP {
+                        let dt = (unsafe { (*pred).terminator.drop_target.v }) as usize;
+                        let du = (unsafe { (*pred).terminator.drop_unwind.v }) as usize;
+                        if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, dt) {
+                            changed = true;
+                        }
+                        if du > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, du) {
+                            changed = true;
+                        }
+                    } else if tk == MIR_TERM_CALL {
+                        let ct = (unsafe { (*pred).terminator.call_target.v }) as usize;
+                        let cu = (unsafe { (*pred).terminator.call_unwind.v }) as usize;
+                        if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, ct) {
+                            changed = true;
+                        }
+                        if cu > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, cu) {
+                            changed = true;
+                        }
+                    } else if tk == MIR_TERM_ASSERT {
+                        let at = (unsafe { (*pred).terminator.assert_target.v }) as usize;
+                        let au = (unsafe { (*pred).terminator.assert_unwind.v }) as usize;
+                        if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, at) {
+                            changed = true;
+                        }
+                        if au > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, au) {
+                            changed = true;
+                        }
+                    } else if tk == MIR_TERM_SUSPEND {
+                        let sr = (unsafe { (*pred).terminator.call_target.v }) as usize;
+                        let sd = (unsafe { (*pred).terminator.call_unwind.v }) as usize;
+                        if verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, sr) {
+                            changed = true;
+                        }
+                        if sd > 0 && verify_own_push_target(bb_in, dirty, cur as *const u8, bc, stride, sd) {
+                            changed = true;
                         }
                     }
                 }
@@ -4494,20 +4485,8 @@ pub fn verify_mir_own(
 
     let mut b_idx: usize = 0;
     while b_idx < bc {
-        let row_off = mir_mul_usize(b_idx, lc);
-        let in_row_ptr = unsafe { bb_in + row_off };
-        verify_copy_bytes(cur, in_row_ptr as *const u8, lc);
-
-        let mut reachable = false;
-        let mut lr: usize = 0;
-        while lr < lc {
-            if (unsafe { *(cur + lr) }) != VERIFY_ST_BOTTOM {
-                reachable = true;
-                break;
-            }
-            lr = lr + 1;
-        }
-        if reachable {
+        let in_row_ptr = unsafe { bb_in + mir_mul_usize(b_idx, stride) };
+        if verify_row_load(cur, in_row_ptr as *const u8, stride) {
             verify_own_step_bb(
                 body,
                 thir,
@@ -4528,7 +4507,7 @@ pub fn verify_mir_own(
         b_idx = b_idx + 1;
     }
 
-    verify_own_async_checks(body, thir, mut_view(*sink), func, bb_in as *const u8, is_droppable as *const u8);
+    verify_own_async_checks(body, thir, mut_view(*sink), func, bb_in as *const u8, stride, is_droppable as *const u8);
 
     arena_destroy(mut_view(scratch));
 }
