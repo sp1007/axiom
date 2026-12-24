@@ -8,14 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T066b, T651, T528a, T558b, T558k]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/mod.ax, compiler/backend/session.ax, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/run/linux_x64, tests/ui/linux_target, compiler/diag/code.ax, spec/SPEC-80-linux-x86-64-elf-static.md]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014, REQ-TGT-105]
 timeout_min: 300
 started: 2026-12-24 12:26:43
-agent: T651b-impl
+finished: 2026-12-25 05:17:50
 ---
 # T651b — E16.9 — `axiomc build --target x86_64-linux` makes static Linux programs with std (milestone M1)
 
@@ -53,3 +53,4 @@ A programmer on Windows builds a Linux program with one option and runs it on Ub
 - 2026-12-24 orchestrator, fix round 1 (F1 to F7 in T651b-qa.md). Decisions: (F1) for a non-naked `@entry` function the compiler emits a small entry stub as `e_entry`: it aligns the stack as after a call, calls the function, and ends the process with the
   returned value (0 for no value) when the function returns; a `@naked @entry` function is bound directly. Amend AXS-ELFS-004 and AXS-ELFS-038 accordingly. (F2) refuse the stack protector with AX_TARGET_UNSUPPORTED_OP now; a Linux canary is a later task.
   (F3) the runtime's exit call gets a name that a program cannot define. (F4) support `--format bin` if it is only the order of branches, otherwise refuse it.
+- 2026-12-25 05:17:50 accepted by QA -> done

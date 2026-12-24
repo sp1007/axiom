@@ -149,7 +149,11 @@ FULL_MODULES = [
     ("compiler.link.import", "compiler"),
     ("compiler.link.linker", "compiler"),
     ("compiler.link", "compiler"),
+    ("compiler.elf.start", "compiler"),
+    ("compiler.elf.image", "compiler"),
+    ("compiler.elf", "compiler"),
     ("compiler.driver.opts", "compiler"),
+    ("compiler.driver.target_linux", "compiler"),
     ("compiler.driver.pipeline", "compiler"),
     ("compiler.driver", "compiler"),
 ]
@@ -1775,7 +1779,12 @@ def gen_boundary_edges_member(axiom0, merged_path):
             b"tests/modules/hello",                                        # 28
             b"hello",                                                      # 29
         ]
-        blob_bytes, offs, lens = pack_blobs(blobs)
+    # T651b: Linux is a target now, so the unknown-target case uses another name. The expected text is this compiler's
+    # (AXS-ELFS-059), not axiom0's, and replaces the cached one.
+    blobs[4] = (b"axiom0: unknown target 'aarch64-unknown-linux-gnu' (supported: x86_64-windows, x86_64-linux)"
+                b" [AX_DRIVER_UNKNOWN_TARGET]\n")
+    blobs[16] = b"--target=aarch64-unknown-linux-gnu"
+    blob_bytes, offs, lens = pack_blobs(blobs)
 
     main_src = """\
 module selfhost_driver_boundary_edges_test
@@ -1937,7 +1946,7 @@ fn test_cli_edge_cases() -> i32 {
     set_arg_blob(a, 4, 14);
     if !check_err_case(ap, 5, AX_EXIT_USAGE, 3) { return 13; }
 
-    // 5. `axiom0 check --target=x86_64-unknown-linux-gnu tests/driver/test.ax` -> exact target error
+    // 5. `axiom0 check --target=aarch64-unknown-linux-gnu tests/driver/test.ax` -> exact target error
     set_arg_blob(a, 1, 15);
     set_arg_blob(a, 2, 16);
     set_arg_blob(a, 3, 13);
