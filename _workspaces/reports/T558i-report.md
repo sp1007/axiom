@@ -339,6 +339,7 @@ closure owns `w` and is called once; in the second-call tests the new value is c
 - tests/ui/closure_capture/twice_in_body_err.ax
 - tests/ui/closure_capture/unbounded_param_err.ax
 - tests/ui/closure_capture/unwind_check_err.ax
+- tests/ui/closure_capture/unwind_drop_err.ax
 - tests/ui/closure_capture/unwind_let_err.ax
 - tests/ui/closure_capture/unwind_step_err.ax
 - tests/ui/closure_capture/used_after_err.ax

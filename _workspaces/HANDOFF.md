@@ -31,15 +31,16 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-25 10:55. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
+State of 2026-12-25 11:10. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651f | the compiler itself without direct kernel32 calls; default target = host | implementation running; its tools/bootstrap.py change can go in, T799n is accepted | finish -> check -> accept -> T651g |
+| T651f | the compiler itself without direct kernel32 calls; default target = host | code complete; fixed point and STAGE0-GUARD OK; the Linux compiler builds and runs programs in WSL; task gate running | gate + memgate -> check (sonnet) -> accept -> T651g |
 | T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
-| T559a | impls of Eq/Hash/Default/PartialOrd for core types | implementation complete, check round 0 running (no failure so far) | verdict in `T559a-qa.md` -> accept. Before: start the implementation again |
+| T559a | impls of Eq/Hash/Default/PartialOrd for core types | implementation complete; check round 0: gate running, no failure so far | memgate -> verdict in `T559a-qa.md` -> accept |
+| T799g | method calls do not walk all impls (typeck of a program with 1600 impls 20 s -> 2.1 s) | code complete, full build and gate still to do; exponent 1.53 instead of 1.4, the rest belongs to T799f | build -> gate -> memgate -> check (opus) -> accept |
 
-Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799g, T799i (compile speed), T799l (locals in registers).
+Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799i (compile speed), T799l (locals in registers).
 
 ## Open findings without a task (for the architect)
 

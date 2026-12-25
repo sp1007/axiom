@@ -44,7 +44,7 @@ Scratch directory: C:/Users/sp/AppData/Local/Temp/claude/s/392722426017/scratchp
   0.724 / 2.093 s. 4x is 9.5 times faster. Exponent 2x to 4x: 2.19 before, 1.53 after. The limit of 1.4 is NOT met.
 - `typeck_scaling`: new3.exe paths 4.90 (limit 12), impls 3.64 (limit 8). Compiler before T799e and T799g: 55.95 and 23.77, both FAIL.
 - Tests `impl_choice_*`, `impl_ambiguous_*`, `same_name_*` pass with the compiler before the change (12 of 12).
-- Debug build of version 1 (each lookup done the old and the new way, crash on a difference): tests/ui + tests/verify, 873 files, 0 differ. Version 3: running.
+- Debug build (each lookup done the old and the new way, crash on a difference) against the compiler before the change, `check` of all tests, examples and
 - archcheck: 0 violations.
 
 ## Still open
