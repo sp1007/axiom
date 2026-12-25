@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
 gate_model: opus
-depends: [T589, T590]
+depends: [T589, T590, T558l]
 priority: 12
 status: todo
 attempts: 0
@@ -43,3 +43,4 @@ SPEC-10 AXS-OWN-008 for owner-like types (predicate of T589). At HEAD `ca4bba63`
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
+- 2026-12-25 architect (arch-findings-1225): depends += T558l, which refuses the last row of the table for every element that needs a drop; here remain `[e; N]` and `mut_view` elements

@@ -6,7 +6,7 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T313, T534, T699a]
+depends: [T313, T534, T699a, T534a]
 priority: 141
 status: todo
 attempts: 0
@@ -59,3 +59,4 @@ statement.
 
 ## Log
 - 2026-12-08 created by architect (plan-bootloader, ADR-0057)
+- 2026-12-25 architect (arch-findings-1225): depends += T534a: unknown mnemonics and bad operands are errors there already; this task adds instructions, labels and finer codes
