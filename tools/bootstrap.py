@@ -381,14 +381,15 @@ class heavy_stage(object):
         return False
 
 
-def load_bundle_text(root):
+def load_bundle_text(root, target=None):
+    """The compiler as one source file, with the providers of `target` (None: of this host)."""
     obj_link_dir = os.path.join(root, "tests", "selfhost", "obj_link_driver")
     selfhost_dir = os.path.join(root, "tests", "selfhost")
     for p in (obj_link_dir, selfhost_dir):
         if p not in sys.path:
             sys.path.insert(0, p)
     import gen_obj_link_driver_tests as gen
-    return gen.axiomc_bundle_text()
+    return gen.axiomc_bundle_text(target or ("x86_64-windows" if hostenv.WINDOWS else "x86_64-linux"))
 
 
 def _kill_process_tree(pid):
@@ -1292,7 +1293,7 @@ def cross_build(compiler, target, root, std_root, out_dir, opt_level="O1", stack
     work = os.path.abspath(os.path.join(out_dir, subdir))
     os.makedirs(work, exist_ok=True)
     out = os.path.join(work, name)
-    bundle_bytes = load_bundle_text(root).encode("utf-8")
+    bundle_bytes = load_bundle_text(root, target).encode("utf-8")
     bundle = os.path.join(work, "axiomc_bundle.ax")
     with open(bundle, "wb") as f:
         f.write(bundle_bytes)

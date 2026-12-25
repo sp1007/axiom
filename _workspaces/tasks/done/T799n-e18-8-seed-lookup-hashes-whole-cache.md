@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T799h]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [tools/bootstrap.py, tools/axtest.py, tools/taskgate.py, tests/tools, tools/tests/build_axiomc, tools/tests/axtest, tools/tests/taskgate]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-25 02:02:39
-agent: T799n-impl
+finished: 2026-12-25 08:51:43
 ---
 # T799n — E18.8 — The build reads the whole compiler cache to pick a seed; the test runner accepts a list that matches nothing
 
@@ -41,3 +41,4 @@ about 7 GB and about 15 minutes in one run (QA of T799h), with the shared build 
 - 2026-12-25 orchestrator: tools/tests/build_axiomc and tools/tests/axtest added to paths (the existing unit tests are there)
 - 2026-12-25 orchestrator: scope 3 and tools/taskgate.py added
 - 2026-12-25 orchestrator: tools/tests/taskgate added to paths
+- 2026-12-25 08:51:43 accepted by QA -> done

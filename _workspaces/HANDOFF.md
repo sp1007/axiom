@@ -31,14 +31,13 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-25 06:10. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
+State of 2026-12-25 08:30. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651f | the compiler itself without direct kernel32 calls; default target = host | implementation running; its tools/bootstrap.py change is a patch in the report until T799n is accepted | finish -> check -> accept -> T651g |
+| T651f | the compiler itself without direct kernel32 calls; default target = host | implementation running; its tools/bootstrap.py change can go in, T799n is accepted | finish -> check -> accept -> T651g |
 | T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
-| T799m | wrong unwind offsets of saved XMM registers after a caught panic | check round 0 FAIL (codes noted after the stack probe), fix round 1 running | build + gate -> check round 1 -> accept -> tier-1 sweep |
-| T799n | seed lookup without hashing the whole cache (440 s -> 2 s); empty selections and a missing compiler are errors | implementation COMPLETE, nobody has checked it yet | check by axiom-architect (opus) -> accept -> give tools/bootstrap.py back to T651f |
+| T799m | wrong unwind offsets of saved XMM registers after a caught panic | fix round 1 COMPLETE (fixed point OK, task gate 235/235, memgate PASS); check round 1 running | verdict in `T799m-qa.md` -> accept -> tier-1 sweep |
 | T559a | impls of Eq/Hash/Default/PartialOrd for core types | files in the tree, T558a is accepted | start the implementation again |
 
 Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799g, T799i (compile speed), T799l (locals in registers).
@@ -128,7 +127,7 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
   (3) the interpreter refuses some calls through an `F: Fn` parameter with `AX_VERIFY_CALL_SIGNATURE`, native code runs them; (4) `let z = *r` in a closure that captures a `view` parameter drops the caller's value again (T588);
   (5) `v.x = ..` on a captured `mut_view` parameter and asm `out(..)` into a captured variable are refused by the verifier; (6) `own_term_successors` keeps only 16 successors of a switch: check long `match` tables (possible silent hole, HIGH).
 - Sweep 16: `_workspaces/reports/fullrun-16.md`; one real regression, T799m.
-- Until T799n is accepted, `tools/taskgate.py` without `--compiler` silently tests the frozen `axiom0`: a gate run is only evidence when its JSON names `axiomc2.exe`.
+- `tools/taskgate.py` tests `build/axiomc2[.exe]` unless `--compiler` is given (T799n).
 - T651b check (2026-12-25): (1) Windows: a program function named `axiom_panic` makes a later panic crash, one named `ax_main` fails to link (Linux renames them, Windows does not; HIGH);
   (2) a project directory whose name ends in `.a` or contains `.so.` is refused as a library for Linux; (3) a std function that is only named in a `[f; n]` array or a static table is not emitted (`AX_LINK_UNDEFINED_SYMBOL`, both systems).
 - `tests/link/gnu_ld_t504/gnu_ld_t504_oracle.py` has a hand-written list of host providers without `os.ax` and `self_process.ax`; it passes today, use the directory scan of `tests/link/dll/gnu_ld_run_oracle.py` (T799m) there too.

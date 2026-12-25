@@ -22,7 +22,9 @@ MAGIC = {"x86_64-windows": b"MZ", "x86_64-linux": b"\x7fELF"}
 SUFFIX = {"x86_64-windows": ".exe", "x86_64-linux": ""}
 GREETING = "Xin chào thế giới".encode("utf-8")
 
-HELLO = """fn main() -> i32 {
+HELLO = """use std.io.println
+
+fn main() -> i32 {
     println("Xin chào thế giới")
     7
 }

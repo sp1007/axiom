@@ -87,7 +87,7 @@ class Fixture(unittest.TestCase):
             p.write_text(text, encoding="utf-8")
         self.patch(hostenv, "EXE_SUFFIX", "" if self.linux else ".exe")
         self.patch(bootstrap, "host_has_stage0", lambda: not self.linux)
-        self.patch(bootstrap, "load_bundle_text", lambda root: "module bundle\n")
+        self.patch(bootstrap, "load_bundle_text", lambda root, target=None: "module bundle\n")
         if os.name == "nt":
             self.patch(bootstrap, "stage_argv", lambda cmd: [sys.executable] + list(cmd))
         env = mock.patch.dict(os.environ, {
