@@ -6,7 +6,7 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 ## Tóm tắt
 - `main`: chỉ có việc đã đạt QA. Nhánh `wip/handover`: thêm phần đang làm dở, chưa được duyệt; không merge nguyên nhánh vào `main`.
 - Bắt đầu: đọc file này, `CLAUDE.md`, rồi báo cáo của task trong `_workspaces/reports/`.
-- Ưu tiên: chạy được trên Ubuntu trước (T651b → T651f → T651g), chỉ sau lỗi an toàn bộ nhớ và lỗi cho kết quả sai.
+- Ưu tiên: chạy được trên Ubuntu trước (T651f → T651g → T651h), chỉ sau lỗi an toàn bộ nhớ và lỗi cho kết quả sai.
 
 ## First steps
 1. `git fetch`, then look at the unfinished work: `git diff origin/main...origin/wip/handover --stat`. Take the files of one task at a time
@@ -28,18 +28,19 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - bootstrap/axiom0 (C) is frozen; the sources of axiomc must still compile with it. `docs/` belongs to the owner and is never edited. No force-push.
 - Language design: simple for people and AI (REQ-OWNER-013, REQ-OWNER-014). No new rule or annotation where the compiler can find it out itself.
 - LLVM: not wanted now. Speed of the compiler and of the generated code is wanted, behind Linux and safety. Measured drafts: `T799-profile.md` section 10, `T799j-codegen.md` section 8 (in reports).
-- Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l), `_workspaces/parked/T651m/` (T651m).
+- Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-24 17:15. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
+State of 2026-12-25 08:30. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651b | `axiomc build --target x86_64-linux` | works for all programs tried in WSL; official build on bfabde0b and final gates running | report COMPLETE -> QA -> accept -> T651f (axiomc without direct kernel32 calls) -> T651g (axiomc builds itself on Ubuntu) |
-| T651m | Windows: too long or invalid paths must be refused, not cut | console write fixed; G1 (strict UTF-8 path conversion) and G2 (long names) being applied | gates, QA |
-| T559a | Default/PartialOrd/Hash for std core types | in `todo`; first files exist, T558a is accepted: ready | read its report, continue |
+| T651f | the compiler itself without direct kernel32 calls; default target = host | implementation running; its tools/bootstrap.py change can go in, T799n is accepted | finish -> check -> accept -> T651g |
+| T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
+| T799m | wrong unwind offsets of saved XMM registers after a caught panic | fix round 1 COMPLETE (fixed point OK, task gate 235/235, memgate PASS); check round 1 running | verdict in `T799m-qa.md` -> accept -> tier-1 sweep |
+| T559a | impls of Eq/Hash/Default/PartialOrd for core types | files in the tree, T558a is accepted | start the implementation again |
 
-Then: tier-1 sweep (`fullrun.py due`), T799h, T799f, T799g, T799i (compile speed), T799l (locals in registers).
+Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799g, T799i (compile speed), T799l (locals in registers).
 
 ## Open findings without a task (for the architect)
 
@@ -120,3 +121,18 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - (T558a, 2026-12-24) an instrumented compiler built at -O1 crashes inside the run-time heap code (scratchpad T558a/out/prof.ax); cause unknown, perhaps the thread-local fault that T799k fixes: check with a compiler that has T799k.
 - (T651m) Windows executables have no .pdata/.xdata, so the exit code of a crash depends on stack residue; async `open_rw`/`open_append` differ between interpreter and native; tests/std/fs_links/fs_links.py `wsl_path` should retry when wslpath answers empty (one flake in a gate).
 - T558a check, round 3: ADR-0067 D6 lacks one refused case (`let k = W { v: || eat(x) }` with a bare `x: T` in a body with `T: Copy` cannot be copied); the messages for refused copies do not say what to write instead (REQ-OWNER-014); two generic types that contain each other with growing arguments make the compiler run without end (as before). T558i is urgent (double drop through a closure).
+- T651m check (all older): Windows `env_get` replaces or cuts at NUL and misses names with 4-byte characters; U+FFFD replaces bad text in process arguments and listings; without `\\?\`, writing or removing `n.` acts on `n`.
+- Harness: `tools/axtest.py` ends with exit 0 and "BASELINE OK" when no test was selected (`TOTAL 0`), and `UNKNOWN-ID bundles` in an id file is only a remark: with `--id-file` or `--gate`, zero selected tests must be an error. `fullrun.py non-selfhost-ids` writes the id `bundles`, which does not exist.
+- T558i follow-ups (2026-12-25): (1) a trait method on `S<closure>` that calls the closure twice passes `check` but `run`/`build` refuse it; (2) a closure with more than 64 captures loses the rest without a message (silent, HIGH);
+  (3) the interpreter refuses some calls through an `F: Fn` parameter with `AX_VERIFY_CALL_SIGNATURE`, native code runs them; (4) `let z = *r` in a closure that captures a `view` parameter drops the caller's value again (T588);
+  (5) `v.x = ..` on a captured `mut_view` parameter and asm `out(..)` into a captured variable are refused by the verifier; (6) `own_term_successors` keeps only 16 successors of a switch: check long `match` tables (possible silent hole, HIGH).
+- Sweep 16: `_workspaces/reports/fullrun-16.md`; one real regression, T799m.
+- `tools/taskgate.py` tests `build/axiomc2[.exe]` unless `--compiler` is given (T799n).
+- T651b check (2026-12-25): (1) Windows: a program function named `axiom_panic` makes a later panic crash, one named `ax_main` fails to link (Linux renames them, Windows does not; HIGH);
+  (2) a project directory whose name ends in `.a` or contains `.so.` is refused as a library for Linux; (3) a std function that is only named in a `[f; n]` array or a static table is not emitted (`AX_LINK_UNDEFINED_SYMBOL`, both systems).
+- `tests/link/gnu_ld_t504/gnu_ld_t504_oracle.py` has a hand-written list of host providers without `os.ax` and `self_process.ax`; it passes today, use the directory scan of `tests/link/dll/gnu_ld_run_oracle.py` (T799m) there too.
+- T558i check (2026-12-25), programs in `_workspaces/parked/T558i-findings/`: (c) a closure in a trait default method that calls a required method of `self` passes `check`, then panics in the interpreter and does not link (`x5.ax`, see T558j);
+  (d) an or-pattern that binds a name is always refused (`small_or.ax`, `resolve_pat_inner`); (e) `once<F: FnOnce<R>>` declared before `often<F: Fn<i32>>` makes a correct call of `often` a type mismatch (`u1.ax`);
+  (f) a closure body that ends with `return s;` is refused by the verifier (`x4.ax`); (g) `let H { k, .. } = h` with a `Copy` field uses up `h`, the same pattern in `match` does not; `trait_gen.ax`: `check` accepts, `run`/`build` refuse;
+  SPEC-10 has no rule for closures that can be called once only (architect). (a) and (b) are T558l.
+- The compiler cache (`default_compiler_cache_dir`) is never cleaned: 7.0 GB, 614 binaries (T799n).
