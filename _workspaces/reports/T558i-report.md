@@ -184,7 +184,12 @@ Panic tests, interpreter, -O0 and -O1, each value dropped once: `unwind_first` (
 `unwind_caught` and `unwind_caught_scoped` (caught at the end of a thread), `unwind_first_abort`. In `unwind_first` and `unwind_caught` the
 closure owns `w` and is called once; in the second-call tests the new value is computed from `view(w)`, because the other form is refused.
 
-@@RESULTS@@
+### State at the quota pause (11:13)
+
+Verified with single-pass compiler `n6.exe` (all sources of this round): 0 of the closure_capture tests fail (check, interpreter), the
+unwind/refill tests also at -O0 and -O1; mutations 1-30 each caught (23 and 30 by the new `unwind_drop_err`); fuzzers 0 findings so far.
+Running: `tools/build_axiomc.py` in the snapshot (scratch `T558i/build.log`), fuzz.py/fuzzu.py 20000 400 and fuzz2.py 20000 60 (`fzz/f3-f5.log`).
+Next: check build.log (FIXED-POINT, STAGE0-GUARD), then `tools/taskgate.py --task T558i --changed @changed.txt --compiler build/axiomc2.exe -j 2`.
 
 ## Files changed
 
