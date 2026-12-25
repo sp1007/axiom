@@ -31,13 +31,13 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-25 08:30. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
+State of 2026-12-25 10:55. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
 
 | Task | What | State | Next step |
 |---|---|---|---|
 | T651f | the compiler itself without direct kernel32 calls; default target = host | implementation running; its tools/bootstrap.py change can go in, T799n is accepted | finish -> check -> accept -> T651g |
 | T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
-| T559a | impls of Eq/Hash/Default/PartialOrd for core types | files in the tree, T558a is accepted | start the implementation again |
+| T559a | impls of Eq/Hash/Default/PartialOrd for core types | implementation complete, check round 0 running (no failure so far) | verdict in `T559a-qa.md` -> accept. Before: start the implementation again |
 
 Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799g, T799i (compile speed), T799l (locals in registers).
 
@@ -137,3 +137,5 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - The compiler cache (`default_compiler_cache_dir`) is never cleaned: 7.0 GB, 614 binaries (T799n).
 - An out-of-range SIMD lane index at run time (`simd_insert(v, i, x)`) ends the process with exit 101 inside `catch_unwind`, even with `--panic unwind`; the same error on an array is caught (check of T799m).
 - Tier-1 sweep 17 is due on main 998051fc (`fullrun.py plan` lists the steps).
+- HIGH, silent wrong value (check of T559a): the char literals `'\u{0}'` and `'\u{00}'` evaluate to 117 (`u`) in the interpreter and natively; `'\0'` and the string `"\u{0}"` are right. `print_int('\u{0}' as i64)` prints 117.
+- Language question for the architect (check of T559a, REQ-OWNER-014): a program with its own trait method `clone` on a primitive (or `cmp`/`eq` on `Str`, `i128`, `()`) becomes `AX_TRAIT_AMBIGUOUS_METHOD` as soon as `std.core.cmp` is loaded, also when it is loaded only indirectly. Method lookup should not see traits that the program never imported.

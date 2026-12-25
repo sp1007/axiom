@@ -1,6 +1,12 @@
 # T799g report — method calls do not walk all impls
 
-STATE: @STATE@
+STATE (2026-12-25): code complete in the main tree, NOT accepted yet. Full build waiting for the build lock (`fullbuild.log` in the scratch directory).
+The first full build failed: axiom0 reads `memo.len < memo.cap` as a type argument list; now written `memo.cap > memo.len`.
+Left to do, in this order:
+1. in build-snap-T799g: `python tools/build_axiomc.py --out build --time-passes` (lock, 4 GB): needs FIXED-POINT (O1) OK, STAGE0-GUARD OK
+2. compile one bundle (old.ax) with old.exe and with the new compiler at -O0 and -O1: same bytes
+3. `cmp_all3.log`: dbg3.exe against old.exe, `check` on tests, examples, std: 0 differ
+4. `python tools/taskgate.py --task T799g --compiler build/axiomc2.exe -j 2`; `python tools/memgate.py --corpus full`
 
 ## Change
 - `compiler/traits/solver.ax`: `ImplIndex`. The impls are grouped by the head of their registered self type (definition of a struct or enum,
@@ -34,7 +40,12 @@ It is found by the address of the `HirFile` in `thir.expr_methods` (scheme of `m
 
 ## Evidence
 Scratch directory: C:/Users/sp/AppData/Local/Temp/claude/s/392722426017/scratchpad/T799g. old.exe = HEAD 998051fc, new3.exe = this change, both compiled by the same compiler.
-@EVID@
+- `compile_speed --workload scale --runs 2`, busy machine, not measured at the same time. typeck old.exe: 0.883 / 4.370 / 19.980 s (1x/2x/4x); new3.exe: 0.383 /
+  0.724 / 2.093 s. 4x is 9.5 times faster. Exponent 2x to 4x: 2.19 before, 1.53 after. The limit of 1.4 is NOT met.
+- `typeck_scaling`: new3.exe paths 4.90 (limit 12), impls 3.64 (limit 8). Compiler before T799e and T799g: 55.95 and 23.77, both FAIL.
+- Tests `impl_choice_*`, `impl_ambiguous_*`, `same_name_*` pass with the compiler before the change (12 of 12).
+- Debug build of version 1 (each lookup done the old and the new way, crash on a difference): tests/ui + tests/verify, 873 files, 0 differ. Version 3: running.
+- archcheck: 0 violations.
 
 ## Still open
 - Exponent: `find_orig_impl_member_with_thir`, called by `check_intrinsic_hir` (items.ax) for every function, is what remains: 66 % of typeck at 1600 units,

@@ -2,12 +2,12 @@
 
 ## Design
 
-**One source: the MIR of the closure body, read by the visitor of the ownership check.** Typeck still picks a first capture mode
-from the syntax. After typeck and before anything uses a mode, `own_decide_captures` (`compiler/own/unsafe.ax`) builds the MIR of
+**One source: the MIR of the closure body, read by the visitor of the ownership check.** Typeck picks a first capture mode,
+read, write or copy, never "owned" (since fix round 1). After typeck and before anything uses a mode, `own_decide_captures` (`compiler/own/unsafe.ax`) builds the MIR of
 each closure body that holds a non-`Copy` capture by view and walks it with `own_visit_bb`, the function the ownership check itself
 runs. That visitor ignored moves whose place goes through a view: this was the hole. It now notes them, and a noted capture becomes
 `CAP_MOVE`. No list of syntax forms takes part. An operand counts as a move unless its type is known to be `Copy`; a place of unknown
-type, an element, and anything past the limit of 64 tracked places count as moves.
+type and an element count as moves. There is no limit on captures or tracked places (fix round 1).
 
 Not moves, each shown on the MIR:
 - the implicit drop directly before the store into the same place (`x = new`);
@@ -125,7 +125,7 @@ A build with one switch per rule (not in the sources). Each rule off, then the 1
 
 1. `check` accepts a call through a trait on `S<closure>` whose method calls the closure twice; `run` and `build` refuse it (they check
    the instance). So for this one shape check and build do not agree. No double drop.
-2. A closure with more than 64 captures loses the rest without a message (`record_cap`), before this task as well.
+2. (Removed: closures with more than 64 captures are fixed in fix round 1.)
 3. The interpreter refuses `fn call<F: Fn>(f: F) { f(1) }` with a value argument and result `i64` (`AX_VERIFY_CALL_SIGNATURE`); native
    runs it right. The same error for a generic `cancel<F: Future>`. Both before this task.
 4. `let z = *r` in a closure that captures a `view` parameter `r` drops the value of the caller again: a move out of a view, T588.
@@ -135,16 +135,80 @@ A build with one switch per rule (not in the sources). Each rule off, then the 1
 
 ## Fix round 1
 
-State 09:25: finding 1 (no capture limit), finding 2 (the MIR walk alone decides) and the `--panic unwind` hole are written in the main
-tree with their tests. No compiler with them has been built yet: waiting for BUILD-LOCK since 08:25 (T651f, T559a-qa, T799m-qa).
+### Finding 1: no limit on captures
+
+Limits removed: `record_cap` and its buffer (`types/check/exprs.ax`), `CAPTURE_MAX` and `[64]bool` (`own/unsafe.ax`), `places: [64]` and the
+one-word bit set (`own/init.ax`, now a growing list and rows of words), and `max_caps` in `lower_call_terminator` (`lir/builder.ax`): with
+the front end fixed, that one cut the arguments of a native call after 64 captures. Read and found without a limit of their own: MIR
+builder, `mir/drop.ax`, `async_lower`, layout, interpreter. `caps_200_paths.ax` runs 201 captures through a thread start, an `FnOnce`
+parameter, a struct field and an `await`.
+
+One size stays: `inner_syms[128]`, the names bound inside a closure body (`exprs.ax`). It does no harm: a name past it is not a variable of
+the outer function, which is asked next. Tried with 120, 127, 128, 129 and 300 locals, also with a shadowed outer name past the limit.
+
+### Finding 2: one fact decides, the MIR walk
+
+Typeck no longer sets `CAP_MOVE`. `w = step(w)` and `drop(w); w = new` stay callable. The walk says "owned" when a value is missing at any
+`return` of the body or used while it is missing, so a refill on one path only, an early return, a loop and `?` are refused
+(`refill_branch_err`, `refill_return_err`, `refill_loop_err`, `refill_try_err`); all paths refilled: `refill_paths`.
+
+One more place used the old typeck answer: a closure that leaves the function (`spawn`, return) must not hold a view of a local.
+`spawn(|| { w = step(w); w.x })` was accepted because `w` counted as moved. Such a capture is still taken by value there (`is_arg`).
+
+### Panic between the move and the refill, `--panic unwind`
+
+The caller's cleanup drops `w`, although the closure has just given it away. Reproduced with the round 0 compiler for
+`let o = w; w = step(o)`: `n1 d1 d1 panic: boom`, interpreter, -O0 and -O1. HEAD has the same hole.
+
+**Way taken: the fallback (refusal), not the drop flag.** The cleanup that must read the flag belongs to the function that owns `w`, not to
+the closure, and the closure can sit in a struct, another closure or a callee by then. So a flag needs: a hidden local in the owner, a
+hidden capture with its address in the environment (nested closures too), a store at each move and refill in the body, and a test in the
+owner's landing pads. That changes `mir/builder.ax` (building the closure and its parameters) and `mir/drop.ax` (flags and landing pads),
+the capture list that layout, interpreter, LIR and verifier read, and async frames. It is not a clean change inside my files.
+
+What the user sees: only under `--panic unwind`, only for a closure called more than once, and only if a panic is possible while the value
+is missing:
+```
+error[AX_MOVE_USE_AFTER_MOVE]: this closure is used up: a call gives away the captured `w`
+  = help: with `--panic unwind`, a panic in the closure could leave `w` empty; compute the new value from `view(w)` before it is replaced, or build with `--panic abort`
+```
+The refusal is kept small: a drop that finds nothing cannot panic, so `let n = ..; let o = w; w = n` and the swap of two captures are accepted
+under both strategies (`unwind_no_panic_between`, `unwind_swap`). `let n = step(view(w)); w = n` is always accepted.
+
+**Limitation:** `w = step(w)` in a closure that is called again compiles with `--panic abort` (default) and not with `--panic unwind`.
+Called once it compiles with both.
+**Proposed follow-up task:** "E14.2: hidden drop flag for captures that are moved and refilled, `--panic unwind`", paths `mir/builder.ax`,
+`mir/drop.ax`, `own/`, `types/types.ax`; done when `unwind_step_err`, `unwind_let_err` and `unwind_check_err` become run tests with one drop.
+
+Panic tests, interpreter, -O0 and -O1, each value dropped once: `unwind_first` (panic in the first call), `unwind_second` (second call),
+`unwind_caught` and `unwind_caught_scoped` (caught at the end of a thread), `unwind_first_abort`. In `unwind_first` and `unwind_caught` the
+closure owns `w` and is called once; in the second-call tests the new value is computed from `view(w)`, because the other form is refused.
+
+@@RESULTS@@
 
 ## Files changed
 
+- _workspaces/reports/T558i-report.md
+- compiler/lir/builder.ax
 - compiler/mir/async_lower.ax
 - compiler/own/init.ax
 - compiler/own/unsafe.ax
 - compiler/types/check/exprs.ax
 - compiler/types/types.ax
+- tests/run/closure_capture/caps_200_first.ax
+- tests/run/closure_capture/caps_200_last.ax
+- tests/run/closure_capture/caps_200_middle.ax
+- tests/run/closure_capture/caps_200_nested.ax
+- tests/run/closure_capture/caps_200_paths.ax
+- tests/run/closure_capture/caps_200_read.ax
+- tests/run/closure_capture/caps_63_last.ax
+- tests/run/closure_capture/caps_64_last.ax
+- tests/run/closure_capture/caps_65_first.ax
+- tests/run/closure_capture/caps_65_last.ax
+- tests/run/closure_capture/caps_65_middle.ax
+- tests/run/closure_capture/caps_65_nested.ax
+- tests/run/closure_capture/caps_65_read.ax
+- tests/run/closure_capture/caps_70_moved.ax
 - tests/run/closure_capture/chain.ax
 - tests/run/closure_capture/chain_read.ax
 - tests/run/closure_capture/form_after_return.ax
@@ -194,9 +258,20 @@ tree with their tests. No compiler with them has been built yet: waiting for BUI
 - tests/run/closure_capture/param_in_closure.ax
 - tests/run/closure_capture/part.ax
 - tests/run/closure_capture/part_refill.ax
+- tests/run/closure_capture/qa_async_paths.ax
+- tests/run/closure_capture/qa_paths.ax
 - tests/run/closure_capture/recursive.ax
+- tests/run/closure_capture/refill_arg.ax
+- tests/run/closure_capture/refill_paths.ax
 - tests/run/closure_capture/returned.ax
 - tests/run/closure_capture/same_signature.ax
+- tests/run/closure_capture/unwind_caught.ax
+- tests/run/closure_capture/unwind_caught_scoped.ax
+- tests/run/closure_capture/unwind_first.ax
+- tests/run/closure_capture/unwind_first_abort.ax
+- tests/run/closure_capture/unwind_no_panic_between.ax
+- tests/run/closure_capture/unwind_second.ax
+- tests/run/closure_capture/unwind_swap.ax
 - tests/run/closure_capture/view_capture.ax
 - tests/ui/closure_capture/bound_fn_err.ax
 - tests/ui/closure_capture/bound_fn_mut_err.ax
@@ -204,6 +279,16 @@ tree with their tests. No compiler with them has been built yet: waiting for BUI
 - tests/ui/closure_capture/bound_once_passed_on_err.ax
 - tests/ui/closure_capture/callable_err.ax
 - tests/ui/closure_capture/callable_in_closure_err.ax
+- tests/ui/closure_capture/caps_200_first_err.ax
+- tests/ui/closure_capture/caps_200_last_err.ax
+- tests/ui/closure_capture/caps_200_middle_err.ax
+- tests/ui/closure_capture/caps_200_nested_err.ax
+- tests/ui/closure_capture/caps_63_last_err.ax
+- tests/ui/closure_capture/caps_64_last_err.ax
+- tests/ui/closure_capture/caps_65_first_err.ax
+- tests/ui/closure_capture/caps_65_last_err.ax
+- tests/ui/closure_capture/caps_65_middle_err.ax
+- tests/ui/closure_capture/caps_65_nested_err.ax
 - tests/ui/closure_capture/chain_err.ax
 - tests/ui/closure_capture/copied_err.ax
 - tests/ui/closure_capture/element_err.ax
@@ -244,12 +329,18 @@ tree with their tests. No compiler with them has been built yet: waiting for BUI
 - tests/ui/closure_capture/move_in_loop_err.ax
 - tests/ui/closure_capture/param_in_closure_err.ax
 - tests/ui/closure_capture/passed_twice_err.ax
+- tests/ui/closure_capture/refill_branch_err.ax
+- tests/ui/closure_capture/refill_loop_err.ax
+- tests/ui/closure_capture/refill_return_err.ax
+- tests/ui/closure_capture/refill_try_err.ax
 - tests/ui/closure_capture/take_loop_err.ax
 - tests/ui/closure_capture/take_one_way_err.ax
 - tests/ui/closure_capture/take_read_err.ax
 - tests/ui/closure_capture/twice_in_body_err.ax
 - tests/ui/closure_capture/unbounded_param_err.ax
+- tests/ui/closure_capture/unwind_check_err.ax
+- tests/ui/closure_capture/unwind_let_err.ax
+- tests/ui/closure_capture/unwind_step_err.ax
 - tests/ui/closure_capture/used_after_err.ax
-- _workspaces/reports/T558i-report.md
 
 STATUS: IN PROGRESS round=1
