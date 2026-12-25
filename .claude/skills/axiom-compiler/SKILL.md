@@ -280,6 +280,10 @@ One unblock at a time, never beside a critical task, at most 2 cycles per task:
   `next` returns nothing (drain): let the running tasks and a running unblock finish, then the
   critical task starts alone; `unblock-begin` waits while it runs. Idle slots during a drain are
   intended — do not start other tasks by hand.
+- Every compiler build runs through `python $S/build_locked.py -- python tools/build_axiomc.py …` (`--need-gb 6` with
+  `--full-stage1-bundle`): one stage 1 at a time, the lock is free again as soon as stage 1 is over. Put this line into
+  each agent prompt; no lock by hand around a complete build, a Linux cross build or tests. The orchestrator's own checks
+  come after the builds of the tasks.
 - A charged `requeue` blocks a task at its 3rd attempt (crash loops go to the architect); `unblock`
   resets the attempt budget and is itself capped at 2 cycles per task. `start` refuses a task whose
   dependencies are not done.
