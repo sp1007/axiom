@@ -133,6 +133,11 @@ A build with one switch per rule (not in the sources). Each rule off, then the 1
 6. Inline asm `out(..)` into a captured variable: `AX_VERIFY_INLINE_ASM`, before this task.
 7. `own_term_successors` keeps 16 successors of a switch; longer `match` tables were not tested here.
 
+## Fix round 1
+
+State 09:25: finding 1 (no capture limit), finding 2 (the MIR walk alone decides) and the `--panic unwind` hole are written in the main
+tree with their tests. No compiler with them has been built yet: waiting for BUILD-LOCK since 08:25 (T651f, T559a-qa, T799m-qa).
+
 ## Files changed
 
 - compiler/mir/async_lower.ax
@@ -247,4 +252,4 @@ A build with one switch per rule (not in the sources). Each rule off, then the 1
 - tests/ui/closure_capture/used_after_err.ax
 - _workspaces/reports/T558i-report.md
 
-STATUS: COMPLETE round=0
+STATUS: IN PROGRESS round=1
