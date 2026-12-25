@@ -31,14 +31,16 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-25 11:10. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact.
+State of 2026-12-26 00:36. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 1d80f011.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651f | the compiler itself without direct kernel32 calls; default target = host | code complete; fixed point and STAGE0-GUARD OK; the Linux compiler builds and runs programs in WSL; task gate running | gate + memgate -> check (sonnet) -> accept -> T651g |
-| T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
+| T651f | the compiler itself without direct kernel32 calls; default target = host; runs on Ubuntu | fix round 1 complete, check round 1 running | verdict -> accept -> T651g |
+| T558i | a closure that moves a capture out is called once only | fix round 2 (opus): built, task gate running (`artifacts/T558i/gate-round2.log`) | check round 2 (opus) -> accept -> T799p |
+| T799l | local variables in registers at -O1 | code complete, last fuzz, planted faults and timing running | check -> accept -> sweep 17 |
+| T651p | Windows std: file tables not in the environment | in work | check (opus) -> accept only after T799p |
 
-Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799i (compile speed), T799l (locals in registers).
+Then: T651g first (Linux), T799p (one `static` makes builds slow, the Linux build most), sweep 17 (`fullrun.py due`), T799f, T799i.
 
 ## Open findings without a task (for the architect)
 

@@ -76,3 +76,27 @@ Saved 23:36:
   file `noext` (the default Linux name is the input itself). To compare with HEAD.
 - Candidate notes: `run --target <foreign> --json` prints two JSON documents; `build --target x86_64-linux .` without
   manifest fails with `AX_IO_WRITE_FAILED` on `./.`.
+
+Saved 00:20 (done so far):
+- Linux cross build OK (`build/linux/axiomc`, sha256 `023fba36...`). WSL Ubuntu-26.04: `version`; `run` and `build` of
+  Xin chào thế giới without options (mode 755, ELF, exit 7); `run pkg` 3; `run --target x86_64-windows pkg` names
+  `otherName.exe` (exists), exit 2; `examples/grep`, `json_fmt`, `wc` build.
+- HEAD 1d80f011 compiler built (`FIXED-POINT cf467217...`). CLI texts, stdout/stderr, exit codes and files written:
+  36 cases, 0 differ (Windows).
+- `--low-memory` / whole / `--mem-report` on 8 programs: image hashes identical to HEAD, same mem fields, same run
+  results. A package whose non-main module calls `std.io.println` fails the whole (non `--low-memory`) build with
+  `AX_LINK_UNDEFINED_SYMBOL println`, on HEAD too (pre-existing).
+- One `--low-memory` unit (`AXIOM_LM_UNIT_IDX=0`): CPU new 43.2 / 42.5 s, HEAD 42.9 s (no difference).
+- Mutation proof (copies of default_target.py): expected exit 7 -> program 8 gives `FAIL ... exit 8`; `area(6, 8)`
+  gives `FAIL whole.exe: exit 48`. The native leg is live.
+- F2 downgraded to follow-up: HEAD already overwrites an extensionless source with
+  `build --kind=exe --target x86_64-linux noext` (default-name rule of T651b); `run` is a second way to it.
+
+Saved 00:25:
+- WSL `tools/axtest.py --no-cache` with the new Linux compiler: `tests/driver/default_target` 2 PASS;
+  `tests/ui/linux_target` FAIL `run: exit 0` because that T651b test expects a Windows host (`run --target
+  x86_64-linux` must be refused); on Linux it correctly runs. Not this change set; follow-up.
+- WSL `python3 -m unittest test_t651a test_t651a_qa`: 24 tests OK.
+- HEAD moved to 3e54a7fa (harness lock script; one line in the smoke set of `tools/bootstrap.py`); the main-tree
+  `tools/bootstrap.py` differs from the new HEAD only by this task's lines.
+- Task gate still running (4 of 250 ids at 00:20; `fixedpoint.test` PASS after 2293 s under load).
