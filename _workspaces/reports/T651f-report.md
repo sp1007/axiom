@@ -64,11 +64,33 @@ bundle. `test_t651a.py`: 18 tests OK, 2 skipped.
 - The Linux compiler still calls itself `axiom0` in `version` and usage texts (as on Windows today).
 - Compiling the compiler for Linux is about 7 times slower than the Windows stage 3 (single-object path of T651b).
 
-## Next
-1. Running: final full chain + Linux cross build on the snapshot refreshed to 68a982b3, log
-   `<scratchpad>/T651f/final-build.log`; `--low-memory` self-compile, log `<scratchpad>/T651f/keep/lowmem.log`.
-2. `python tools/taskgate.py --task T651f --changed @<scratchpad>/T651f/changed.txt -j 2` in the snapshot.
-3. WSL check with the final Linux compiler.
+## Final build on the snapshot refreshed to 68a982b3
+| Check | Result |
+|---|---|
+| `build_axiomc.py --full-chain --stage 3 --target x86_64-linux` | reduced stage 1 OK (2488 stubs, peak commit 3326 MB, limit 3400, no fallback); `FIXED-POINT (O1) OK` `d313d63d83ce0d04583edd4d9bbd5d8be657b8f0c9aedd64dbeab49c771e24e1`; stage 3 and the Linux compiler were `REUSED` (identical inputs, built in the run above) |
+| `bootstrap.run_stage0_smoke_guard(axiomc1, axiomc2)` called directly (the seeded run reused every stage and skips it) | `STAGE0-GUARD OK`, 6 smoke programs, byte-identical, incl. `Xin chào thế giới` |
+| Linux compiler in WSL, `run` of `examples/grep`, `json_fmt`, `wc` | the three compile and run |
+
+Larger inputs in WSL: not tried further. The bundles under `tests/selfhost` are Windows programs and are refused
+(`@link`); the self-compile on Linux is T651g.
+
+## For T651g: `--low-memory` self-compile is slow (not an acceptance point of T651f)
+Both sides of every number here are native Windows (the Linux target never takes the per-module path, so `/mnt/d` and
+the Linux allocator play no part).
+- Command: `AXIOM... axiomc2.exe build bundle_win.ax --std-root=<std> --stack-reserve 67108864 -O1 --low-memory -o lowmem.exe`.
+- Stopped on the orchestrator's order after 7 of 122 units in 278 s (about 40 s per unit, so about 80 minutes in all);
+  other agents' tests were running at the same time.
+- One unit alone (`AXIOM_LM_UNIT_IDX=0`): new compiler 42.8 s wall / 42.1 s CPU, compiler of HEAD 3cb71465 with the
+  HEAD bundle 41.5 s / 40.2 s; peak 297 MB resident, 325 MB commit in both. So it is CPU time, the same before this
+  task, not contention and not input/output. Probable reason (not profiled): the bundle is one file, so every unit
+  child runs the front end over all 10 MB again. `memgate` b6 reports a much shorter whole-compiler time; why they
+  differ is open.
+- The `--low-memory` path itself is covered here by `tests/driver/default_target` (two modules, both hosts for the
+  Linux compiler's cross build to Windows).
+
+## Acceptance "no `extern \"system\"` in compiler/"
+`grep -rn "extern \"system\"|^@link" compiler/` as line-start declarations gives no hit; the remaining hits of the word are comments and
+string literals.
 
 Scratchpad `C:\Users\sp\AppData\Local\Temp\claude\s\392722426017\scratchpad\T651f`: `keep/` holds the built
 compilers and bundles, `withlock.sh <MB> cmd` takes BUILD-LOCK.

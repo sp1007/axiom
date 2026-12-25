@@ -10,7 +10,7 @@ depends: [T799e, T651e, T651b]
 priority: 10
 status: todo
 attempts: 0
-paths: [compiler/types/check/items.ax, compiler/driver/pipeline.ax, compiler/typeck_traits/session.ax, tests/perf/typeck_growth]
+paths: [compiler/types/check/items.ax, compiler/driver/pipeline.ax, compiler/typeck_traits/session.ax, tests/perf/typeck_scaling]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 ---

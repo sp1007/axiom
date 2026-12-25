@@ -100,6 +100,7 @@ use compiler.types.types.Thir
 use compiler.types.types.TypeInterner
 use compiler.types.types.capture_at
 use compiler.types.types.ptr_itemmap_get
+use compiler.types.types.ptr_itemmap_insert
 use compiler.types.types.thir_get_item_type
 use compiler.types.types.type_get
 use compiler.types.types.type_copy_facts
@@ -810,6 +811,8 @@ fn hir_item_is_std(it: *const HirItem, str_in: view<StrInterner>) -> bool {
 }
 
 @intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
 
 // Does the item's module path (`HirItem.module_path`, segments joined by '.') spell `m` exactly?
 fn hir_item_module_is(it: *const HirItem, m: StrView, str_in: view<StrInterner>) -> bool {
@@ -950,6 +953,17 @@ pub fn find_trait_default_method(
     str_in: view<StrInterner>,
     db: view<SourceDatabase>
 ) -> *mut HirItem {
+    trait_default_method_ix(0 as *mut ImplIndex, hir, tr, method_name, str_in, db)
+}
+
+fn trait_default_method_ix(
+    ix: *mut ImplIndex,
+    hir: view<HirFile>,
+    tr: *const HirItem,
+    method_name: view<StrView>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>
+) -> *mut HirItem {
     if (tr as usize) == 0 {
         return 0 as *mut HirItem;
     }
@@ -971,9 +985,9 @@ pub fn find_trait_default_method(
     }
     let mut st: *mut HirType = unsafe { (*tr).supertraits };
     while ((st as usize) != 0) {
-        let st_it = find_trait_by_type_path(hir, st, str_in, db);
+        let st_it = impl_index_trait_of_path(ix, hir, st as *const HirType, str_in, db);
         if (st_it as usize) != 0 && (st_it as usize) != (tr as usize) {
-            let found = find_trait_default_method(hir, st_it, method_name, str_in, db);
+            let found = trait_default_method_ix(ix, hir, st_it, method_name, str_in, db);
             if (found as usize) != 0 {
                 return found;
             }
@@ -1183,7 +1197,441 @@ pub fn receiver_matches_impl_self(
     impl_matches_receiver(view(thir.interner), str_in, impl_it, TypeId { v: base_v })
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Impl index (T799g)
+// ---------------------------------------------------------------------------------------------------------------
+// A method call asks for the impls whose self type fits the receiver. `ImplIndex` groups the impls by the head of
+// their self type. A bucket is a superset: `receiver_matches_impl_self` still decides every candidate, and candidates
+// come in item order, so the answer is the one of a walk over all items.
+//
+// The index lives in the THIR arena and is found in `thir.expr_methods` under `HirFile address | 1` (the address
+// itself is the key of `mb_item_cache`, compiler/mir/builder.ax). Only `impl_index_refresh` (it has the THIR mutably)
+// builds it. A reader that finds no index, or one that `impl_index_is_current` rejects, walks all items.
+//
+// Keys of the hash table (item and type nodes are 8-aligned):
+//   `def`, `TypeId << 3 | 2`, `field count << 3 | 1`   head of a self type -> first ImplNode of the bucket
+//   `member | 3`                                       impl member -> its first impl; trait member -> the trait
+//   `HirType address | 4`                              path of a trait -> the trait item | 1 (filled on demand)
+
+struct ImplNode {
+    item: *mut HirItem,
+    // The next node of the same list, and (in the first node of a list) the last node.
+    next: *mut ImplNode,
+    tail: *mut ImplNode,
+    // Position of the item among the impls and traits.
+    ord: usize,
+    // Resolving the self type again has an effect (a diagnostic, fresh inference variables): it is resolved for every
+    // call, as it was without the index.
+    volatile: bool,
+}
+
+struct ImplIndex {
+    items: *mut HirItem,
+    // The last item seen; only functions (closures, clones) may follow it.
+    last: *mut HirItem,
+    nodes: *mut ImplNode,
+    node_count: usize,
+    volatile_count: usize,
+    // Impls whose self type is not registered yet: candidates for every receiver.
+    untyped: *mut ImplNode,
+    traits: *mut ImplNode,
+    keys: *mut usize,
+    vals: *mut usize,
+    mask: usize,
+}
+
+fn impl_node_at(p: *mut ImplNode, i: usize) -> *mut ImplNode {
+    ((p as usize) + i * size_of<ImplNode>()) as *mut ImplNode
+}
+
+// The slot of `key`, or the empty slot where it belongs. The table is at most half full.
+fn impl_index_slot(ix: *mut ImplIndex, key: usize) -> usize {
+    let mask = unsafe { (*ix).mask };
+    let mut i = ((key >> 3) ^ (key >> 13) ^ (key << 2)) & mask;
+    loop {
+        let k = unsafe { *usize_at((*ix).keys, i) };
+        if k == key || k == 0 {
+            return i;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+fn impl_index_get(ix: *mut ImplIndex, key: usize) -> usize {
+    let i = impl_index_slot(ix, key);
+    unsafe { *usize_at((*ix).vals, i) }
+}
+
+fn impl_index_put(ix: *mut ImplIndex, key: usize, val: usize) {
+    let i = impl_index_slot(ix, key);
+    unsafe {
+        *usize_at((*ix).keys, i) = key;
+        *usize_at((*ix).vals, i) = val;
+    }
+}
+
+// The bucket of a type: two types that `receiver_matches_impl_self` lets meet without being the same type (same
+// definition, or tuples of the same size) have the same key.
+fn impl_head_key(ti: view<TypeInterner>, ty_v: u32) -> usize {
+    let t = type_get(ti, TypeId { v: ty_v });
+    if (t as usize) != 0 {
+        let k = unsafe { (*t).kind };
+        let def = unsafe { (*t).def as usize };
+        if (k == TY_STRUCT || k == TY_ENUM) && def != 0 {
+            return def;
+        }
+        if k == TY_TUPLE {
+            return ((unsafe { (*t).field_count }) << 3) | 1;
+        }
+    }
+    ((ty_v as usize) << 3) | 2
+}
+
+fn impl_list_push(first: *mut ImplNode, n: *mut ImplNode) -> *mut ImplNode {
+    unsafe {
+        (*n).next = 0 as *mut ImplNode;
+        if (first as usize) == 0 {
+            (*n).tail = n;
+            return n;
+        }
+        (*(*first).tail).next = n;
+        (*first).tail = n;
+    }
+    first
+}
+
+fn impl_type_list_len(first: *const HirType) -> usize {
+    let mut n: usize = 0;
+    let mut t = first;
+    while (t as usize) != 0 {
+        n = n + 1;
+        t = unsafe { (*t).next };
+    }
+    n
+}
+
+fn impl_index_find(hir: view<HirFile>, thir: view<Thir>) -> *mut ImplIndex {
+    let key = (unsafe { address_of(*hir) as usize }) | 1;
+    let p = ptr_itemmap_get(view(thir.expr_methods), key);
+    if (p as usize) == 0 {
+        return 0 as *mut ImplIndex;
+    }
+    (unsafe { *p }) as *mut ImplIndex
+}
+
+// Whether the index covers the whole item list. Type checking only ever appends functions; any other item after the
+// last one seen, or another list, makes the index stale.
+fn impl_index_is_current(ix: *mut ImplIndex, hir: view<HirFile>) -> bool {
+    if (unsafe { (*ix).items as usize }) != (hir.items as usize) {
+        return false;
+    }
+    let mut it = unsafe { (*ix).last };
+    if (it as usize) != 0 {
+        let mut next = unsafe { (*it).next };
+        while (next as usize) != 0 {
+            let k = unsafe { (*next).kind };
+            if k == HIR_ITEM_IMPL || k == HIR_ITEM_TRAIT {
+                return false;
+            }
+            it = next;
+            next = unsafe { (*it).next };
+        }
+        unsafe { (*ix).last = it; }
+    }
+    true
+}
+
+fn impl_index_current(hir: view<HirFile>, thir: view<Thir>) -> *mut ImplIndex {
+    let ix = impl_index_find(hir, thir);
+    if (ix as usize) == 0 || !impl_index_is_current(ix, hir) {
+        return 0 as *mut ImplIndex;
+    }
+    ix
+}
+
+// The registered self type of an impl, 0 before its registration.
+fn impl_self_ty_v(thir: view<Thir>, impl_it: *mut HirItem) -> u32 {
+    let p = thir_get_item_type(thir, impl_it as *const HirItem);
+    if (p as usize) == 0 {
+        return 0u32;
+    }
+    unsafe { (*p).v }
+}
+
+fn impl_node_is_typed(thir: view<Thir>, n: *mut ImplNode) -> bool {
+    impl_self_ty_v(thir, unsafe { (*n).item }) != 0u32
+}
+
+fn impl_index_build(hir: view<HirFile>, thir: mut_view<Thir>) {
+    let mut n_nodes: usize = 0;
+    let mut n_keys: usize = 0;
+    let mut it: *mut HirItem = hir.items;
+    let mut last: *mut HirItem = 0 as *mut HirItem;
+    while (it as usize) != 0 {
+        let k = unsafe { (*it).kind };
+        if k == HIR_ITEM_IMPL || k == HIR_ITEM_TRAIT {
+            n_nodes = n_nodes + 1;
+            // An impl needs a key for its self type and one for its trait path, a trait one per supertrait.
+            n_keys = n_keys + 2 + impl_type_list_len(unsafe { (*it).supertraits as *const HirType });
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                n_keys = n_keys + 1;
+                m = unsafe { (*m).next };
+            }
+        }
+        last = it;
+        it = unsafe { (*it).next };
+    }
+    let mut cap: usize = 8;
+    while cap < n_keys * 2 {
+        cap = cap * 2;
+    }
+    let ix = unsafe {
+        arena_alloc_raw(mut_view(thir.interner.arena), size_of<ImplIndex>(), align_of<ImplIndex>()) as *mut ImplIndex
+    };
+    let words = unsafe {
+        arena_alloc_raw(mut_view(thir.interner.arena), cap * 2 * size_of<usize>(), align_of<usize>()) as *mut usize
+    };
+    let node_bytes = (n_nodes + 1) * size_of<ImplNode>();
+    let nodes = unsafe {
+        arena_alloc_raw(mut_view(thir.interner.arena), node_bytes, align_of<ImplNode>()) as *mut ImplNode
+    };
+    let mut i: usize = 0;
+    while i < cap * 2 {
+        unsafe { *usize_at(words, i) = 0; }
+        i = i + 1;
+    }
+    unsafe {
+        (*ix).items = hir.items;
+        (*ix).last = last;
+        (*ix).nodes = nodes;
+        (*ix).node_count = n_nodes;
+        (*ix).volatile_count = 0;
+        (*ix).untyped = 0 as *mut ImplNode;
+        (*ix).traits = 0 as *mut ImplNode;
+        (*ix).keys = words;
+        (*ix).vals = usize_at(words, cap);
+        (*ix).mask = cap - 1;
+    }
+    let mut ord: usize = 0;
+    it = hir.items;
+    while (it as usize) != 0 {
+        let k = unsafe { (*it).kind };
+        if k == HIR_ITEM_IMPL || k == HIR_ITEM_TRAIT {
+            let n = impl_node_at(nodes, ord);
+            unsafe {
+                (*n).item = it;
+                (*n).ord = ord;
+                (*n).volatile = false;
+                (*n).tail = 0 as *mut ImplNode;
+            }
+            ord = ord + 1;
+            if k == HIR_ITEM_TRAIT {
+                unsafe { (*ix).traits = impl_list_push((*ix).traits, n); }
+            } else {
+                let self_v = impl_self_ty_v(view(*thir), it);
+                if self_v == 0u32 {
+                    unsafe { (*ix).untyped = impl_list_push((*ix).untyped, n); }
+                } else {
+                    let key = impl_head_key(view(thir.interner), self_v);
+                    let first = impl_index_get(ix, key) as *mut ImplNode;
+                    let list = impl_list_push(first, n);
+                    impl_index_put(ix, key, list as usize);
+                }
+                let mut m: *mut HirItem = unsafe { (*it).members };
+                while (m as usize) != 0 {
+                    if impl_index_get(ix, (m as usize) | 3) == 0 {
+                        impl_index_put(ix, (m as usize) | 3, it as usize);
+                    }
+                    m = unsafe { (*m).next };
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    // After all impls: an impl that has the same member node owns it.
+    let mut tn = unsafe { (*ix).traits };
+    while (tn as usize) != 0 {
+        let tr = unsafe { (*tn).item };
+        let mut m: *mut HirItem = unsafe { (*tr).members };
+        while (m as usize) != 0 {
+            if impl_index_get(ix, (m as usize) | 3) == 0 {
+                impl_index_put(ix, (m as usize) | 3, tr as usize);
+            }
+            m = unsafe { (*m).next };
+        }
+        tn = unsafe { (*tn).next };
+    }
+    let key = (unsafe { address_of(*hir) as usize }) | 1;
+    ptr_itemmap_insert(mut_view(thir.expr_methods), key, ix as *const HirItem);
+}
+
+// Makes the index current. Returns true when it was built: the caller then resolves the self type of every impl
+// (`impl_index_next_resolve` with `all`) and marks the volatile ones. An index built while impls are still being registered
+// is built again as soon as one of the impls at the ends of the untyped list has its type.
+pub fn impl_index_refresh(hir: view<HirFile>, thir: mut_view<Thir>) -> bool {
+    let ix = impl_index_current(hir, view(*thir));
+    if (ix as usize) != 0 {
+        let first = unsafe { (*ix).untyped };
+        if (first as usize) == 0 ||
+           (!impl_node_is_typed(view(*thir), first) && !impl_node_is_typed(view(*thir), unsafe { (*first).tail })) {
+            return false;
+        }
+    }
+    impl_index_build(hir, thir);
+    true
+}
+
+// The next impl, in item order from position `*pos`, whose self type the caller has to resolve: every impl (`all`), or
+// only the volatile ones. Null at the end.
+pub fn impl_index_next_resolve(hir: view<HirFile>, thir: view<Thir>, all: bool, pos: mut_view<usize>) -> *mut HirItem {
+    let ix = impl_index_find(hir, thir);
+    if (ix as usize) == 0 || (!all && (unsafe { (*ix).volatile_count }) == 0) {
+        return 0 as *mut HirItem;
+    }
+    while *pos < (unsafe { (*ix).node_count }) {
+        let n = impl_node_at(unsafe { (*ix).nodes }, *pos);
+        *pos = *pos + 1;
+        let it = unsafe { (*n).item };
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (all || (unsafe { (*n).volatile })) {
+            return it;
+        }
+    }
+    0 as *mut HirItem
+}
+
+// Marks the impl that `impl_index_next_resolve` returned last.
+pub fn impl_index_mark_volatile(hir: view<HirFile>, thir: view<Thir>, pos: usize) {
+    let ix = impl_index_find(hir, thir);
+    if (ix as usize) != 0 && pos > 0 {
+        let n = impl_node_at(unsafe { (*ix).nodes }, pos - 1);
+        unsafe {
+            (*n).volatile = true;
+            (*ix).volatile_count = (*ix).volatile_count + 1;
+        }
+    }
+}
+
+// The item that owns the member node `m`: the first impl in item order, or else the trait that declares it. Null when
+// the index does not know (no index, or a member added later): the caller must search.
+pub fn impl_index_member_owner(hir: view<HirFile>, thir: view<Thir>, m: *const HirItem) -> *mut HirItem {
+    let ix = impl_index_current(hir, thir);
+    if (ix as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    impl_index_get(ix, (m as usize) | 3) as *mut HirItem
+}
+
+// `find_trait_by_type_path`, remembered per path node.
+fn impl_index_trait_of_path(
+    ix: *mut ImplIndex,
+    hir: view<HirFile>,
+    path: *const HirType,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>
+) -> *mut HirItem {
+    if (ix as usize) == 0 || (path as usize) == 0 {
+        return find_trait_by_type_path(hir, path, str_in, db);
+    }
+    let i = impl_index_slot(ix, (path as usize) | 4);
+    let known = unsafe { *usize_at((*ix).vals, i) };
+    if known != 0 {
+        return (known - 1) as *mut HirItem;
+    }
+    let tr = find_trait_by_type_path(hir, path, str_in, db);
+    unsafe {
+        *usize_at((*ix).keys, i) = (path as usize) | 4;
+        *usize_at((*ix).vals, i) = (tr as usize) + 1;
+    }
+    tr
+}
+
+// Walks the impls (and, on request, the traits) that a lookup has to look at, in item order.
+struct ImplCursor {
+    // Without an index: the next item of the whole list.
+    item: *mut HirItem,
+    by_ty: *mut ImplNode,
+    by_pointee: *mut ImplNode,
+    untyped: *mut ImplNode,
+    traits: *mut ImplNode,
+    indexed: bool,
+}
+
+fn impl_cursor_new(ix: *mut ImplIndex, hir: view<HirFile>, thir: view<Thir>, base_v: u32, with_traits: bool) -> ImplCursor {
+    let none = 0 as *mut ImplNode;
+    if (ix as usize) == 0 {
+        return ImplCursor { item: hir.items, by_ty: none, by_pointee: none, untyped: none, traits: none, indexed: false };
+    }
+    let key = impl_head_key(view(thir.interner), base_v);
+    let by_ty = impl_index_get(ix, key) as *mut ImplNode;
+    let mut by_pointee = none;
+    let t = type_get(view(thir.interner), TypeId { v: base_v });
+    if (t as usize) != 0 && ((unsafe { (*t).kind }) == TY_VIEW || (unsafe { (*t).kind }) == TY_MUT_VIEW) {
+        let pkey = impl_head_key(view(thir.interner), unsafe { (*t).pointee.v });
+        if pkey != key {
+            by_pointee = impl_index_get(ix, pkey) as *mut ImplNode;
+        }
+    }
+    ImplCursor {
+        item: 0 as *mut HirItem,
+        by_ty: by_ty,
+        by_pointee: by_pointee,
+        untyped: unsafe { (*ix).untyped },
+        traits: if with_traits { unsafe { (*ix).traits } } else { none },
+        indexed: true,
+    }
+}
+
+fn impl_node_before(a: *mut ImplNode, b: *mut ImplNode) -> bool {
+    (a as usize) != 0 && ((b as usize) == 0 || (unsafe { (*a).ord }) < (unsafe { (*b).ord }))
+}
+
+fn impl_cursor_next(c: mut_view<ImplCursor>) -> *mut HirItem {
+    if !c.indexed {
+        let it = c.item;
+        if (it as usize) != 0 {
+            c.item = unsafe { (*it).next };
+        }
+        return it;
+    }
+    let mut best = c.by_ty;
+    if impl_node_before(c.by_pointee, best) {
+        best = c.by_pointee;
+    }
+    if impl_node_before(c.untyped, best) {
+        best = c.untyped;
+    }
+    if impl_node_before(c.traits, best) {
+        best = c.traits;
+    }
+    if (best as usize) == 0 {
+        return 0 as *mut HirItem;
+    }
+    let after = unsafe { (*best).next };
+    if (best as usize) == (c.by_ty as usize) {
+        c.by_ty = after;
+    } else if (best as usize) == (c.by_pointee as usize) {
+        c.by_pointee = after;
+    } else if (best as usize) == (c.untyped as usize) {
+        c.untyped = after;
+    } else {
+        c.traits = after;
+    }
+    unsafe { (*best).item }
+}
+
 pub fn find_method_in_impl(
+    hir: view<HirFile>,
+    impl_it: *const HirItem,
+    method_name: view<StrView>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>
+) -> *mut HirItem {
+    method_in_impl_ix(0 as *mut ImplIndex, hir, impl_it, method_name, str_in, db)
+}
+
+fn method_in_impl_ix(
+    ix: *mut ImplIndex,
     hir: view<HirFile>,
     impl_it: *const HirItem,
     method_name: view<StrView>,
@@ -1210,9 +1658,9 @@ pub fn find_method_in_impl(
     }
     let tp = unsafe { (*impl_it).trait_path };
     if (tp as usize) != 0 {
-        let tr_it = find_trait_by_type_path(hir, tp, str_in, db);
+        let tr_it = impl_index_trait_of_path(ix, hir, tp as *const HirType, str_in, db);
         if (tr_it as usize) != 0 {
-            return find_trait_default_method(hir, tr_it, method_name, str_in, db);
+            return trait_default_method_ix(ix, hir, tr_it, method_name, str_in, db);
         }
     }
     0 as *mut HirItem
@@ -1466,12 +1914,26 @@ pub fn find_method_in_scope(
     let mut found_fn: *mut HirItem = 0 as *mut HirItem;
     let mut match_count: usize = 0;
 
-    let mut it: *mut HirItem = hir.items;
+    // A trait counts only for a generic receiver (its bounds) and for a coroutine (`Future`).
+    let mut recv_v = base_v;
+    let recv_ptr = type_get(view(thir.interner), TypeId { v: base_v });
+    if (recv_ptr as usize) != 0 {
+        let rk = unsafe { (*recv_ptr).kind };
+        if rk == TY_VIEW || rk == TY_MUT_VIEW {
+            recv_v = unsafe { (*recv_ptr).pointee.v };
+        }
+    }
+    let c_ptr = type_get(view(thir.interner), TypeId { v: recv_v });
+    let c_kind = if (c_ptr as usize) != 0 { unsafe { (*c_ptr).kind } } else { TY_ERROR };
+
+    let ix = impl_index_current(hir, thir);
+    let mut cands = impl_cursor_new(ix, hir, thir, base_v, c_kind == TY_PARAM || c_kind == TY_COROUTINE);
+    let mut it: *mut HirItem = impl_cursor_next(mut_view(cands));
     while ((it as usize) != 0) {
         let ik = unsafe { (*it).kind };
         if ik == HIR_ITEM_IMPL && !unsafe { (*it).is_negative } {
             if receiver_matches_impl_self(thir, str_in, it, (TypeId { v: base_v })) {
-                let m = find_method_in_impl(hir, it, method_name, str_in, db);
+                let m = method_in_impl_ix(ix, hir, it, method_name, str_in, db);
                 if (m as usize) != 0 {
                     let m_body = unsafe { (*m).body as usize };
                     let f_body = if (found_fn as usize) != 0 { unsafe { (*found_fn).body as usize } } else { 0 };
@@ -1492,17 +1954,10 @@ pub fn find_method_in_scope(
                 }
             }
         } else if ik == HIR_ITEM_TRAIT {
-            let mut check_v = base_v;
-            let b_ptr = type_get(view(thir.interner), TypeId { v: base_v });
-            if (b_ptr as usize) != 0 {
-                let bk = unsafe { (*b_ptr).kind };
-                if bk == TY_VIEW || bk == TY_MUT_VIEW {
-                    check_v = unsafe { (*b_ptr).pointee.v };
-                }
-            }
-            let c_ptr = type_get(view(thir.interner), TypeId { v: check_v });
-            if (c_ptr as usize) != 0 && unsafe { (*c_ptr).kind } == TY_PARAM {
-                if ty_param_allows_trait(hir, current_fn, current_impl, c_ptr, it, str_in, db) {
+            if c_kind == TY_PARAM {
+                // The name first: the bounds are the expensive part.
+                if (find_trait_member_fn(it as *const HirItem, method_name, str_in, db) as usize) != 0 &&
+                   ty_param_allows_trait(hir, current_fn, current_impl, c_ptr, it, str_in, db) {
                     let mut m: *mut HirItem = unsafe { (*it).members };
                     while ((m as usize) != 0) {
                         if unsafe { (*m).kind } == HIR_ITEM_FN {
@@ -1515,7 +1970,7 @@ pub fn find_method_in_scope(
                         m = unsafe { (*m).next };
                     }
                 }
-            } else if (c_ptr as usize) != 0 && unsafe { (*c_ptr).kind } == TY_COROUTINE && (found_fn as usize) == 0 {
+            } else if c_kind == TY_COROUTINE && (found_fn as usize) == 0 {
                 let tr_name = hir_item_name_sv(it, str_in, db);
                 if sv_is_6(view(tr_name), 70u8, 117u8, 116u8, 117u8, 114u8, 101u8) {
                     let mut m: *mut HirItem = unsafe { (*it).members };
@@ -1533,7 +1988,7 @@ pub fn find_method_in_scope(
                 }
             }
         }
-        it = unsafe { (*it).next };
+        it = impl_cursor_next(mut_view(cands));
     }
 
     if match_count == 1 {
@@ -1589,17 +2044,19 @@ pub fn find_generic_trait_of_method_impls(
     }
     let mut the_trait: *mut HirItem = 0 as *mut HirItem;
     let mut count: usize = 0;
-    let mut it: *mut HirItem = hir.items;
+    let ix = impl_index_current(hir, thir);
+    let mut cands = impl_cursor_new(ix, hir, thir, base_v, false);
+    let mut it: *mut HirItem = impl_cursor_next(mut_view(cands));
     while ((it as usize) != 0) {
         if unsafe { (*it).kind } == HIR_ITEM_IMPL && !unsafe { (*it).is_negative } {
             if receiver_matches_impl_self(thir, str_in, it, (TypeId { v: base_v })) {
-                let m = find_method_in_impl(hir, it, method_name, str_in, db);
+                let m = method_in_impl_ix(ix, hir, it, method_name, str_in, db);
                 if (m as usize) != 0 {
                     let tp = unsafe { (*it).trait_path };
                     if (tp as usize) == 0 {
                         return 0 as *mut HirItem;
                     }
-                    let tr = find_trait_by_type_path(hir, tp, str_in, db);
+                    let tr = impl_index_trait_of_path(ix, hir, tp as *const HirType, str_in, db);
                     if (tr as usize) == 0 {
                         return 0 as *mut HirItem;
                     }
@@ -1612,7 +2069,7 @@ pub fn find_generic_trait_of_method_impls(
                 }
             }
         }
-        it = unsafe { (*it).next };
+        it = impl_cursor_next(mut_view(cands));
     }
     if count < 2 || solver_item_generic_count(the_trait) == 0u32 {
         return 0 as *mut HirItem;
