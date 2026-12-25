@@ -98,6 +98,11 @@ compilers and bundles, `withlock.sh <MB> cmd` takes BUILD-LOCK.
 `tools/bootstrap.py` and `tools/tests/build_axiomc/test_t651a.py` now carry the change in the main tree (on e9282391);
 the patch copy is `_workspaces/parked/T651f/bootstrap.patch`. 
 
+## Task gate (running since 09:38)
+`python tools/taskgate.py --task T651f --changed @<scratchpad>/T651f/changed.txt -j 2` in build-snap-T651f (compiler
+`build/axiomc2.exe`, sha256 `d313d63d...`), log `<scratchpad>/T651f/gate.log`: 249 ids, planned ETA 1h11m. It is much
+slower than planned here: another task's gate and builds run on the same 4 cores (free commit 2.5 GB at 10:12).
+
 ## Files changed
 - compiler/driver/pipeline.ax
 - compiler/driver/opts.ax

@@ -8,6 +8,7 @@ Tests: impl_choice_* / impl_ambiguous_* pass with the compiler before the change
 T799e (`scratchpad/T799/base.exe`): paths 55.95 > 12, impls 23.77 > 8.
 
 ## Files changed
+- compiler/traits/mono.ax
 - compiler/traits/solver.ax
 - compiler/types/check/calls.ax
 - compiler/types/check/items.ax
@@ -18,6 +19,14 @@ T799e (`scratchpad/T799/base.exe`): paths 55.95 > 12, impls 23.77 > 8.
 - tests/perf/typeck_scaling/impl_ambiguous_specific_first_ui.ax
 - tests/perf/typeck_scaling/impl_choice_blanket_first_run.ax
 - tests/perf/typeck_scaling/impl_choice_specific_first_run.ax
+- tests/perf/typeck_scaling/same_name_run/axiom.toml
+- tests/perf/typeck_scaling/same_name_run/src/a.ax
+- tests/perf/typeck_scaling/same_name_run/src/b.ax
+- tests/perf/typeck_scaling/same_name_run/src/main.ax
+- tests/perf/typeck_scaling/same_name_ui/axiom.toml
+- tests/perf/typeck_scaling/same_name_ui/src/a.ax
+- tests/perf/typeck_scaling/same_name_ui/src/b.ax
+- tests/perf/typeck_scaling/same_name_ui/src/main.ax
 - tests/perf/typeck_scaling/typeck_scaling.py
 - tests/perf/typeck_scaling/typeck_scaling.test
 

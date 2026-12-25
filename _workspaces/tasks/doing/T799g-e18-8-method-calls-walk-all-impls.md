@@ -10,7 +10,7 @@ depends: [T799e, T558a]
 priority: 11
 status: doing
 attempts: 1
-paths: [compiler/types/check/patterns.ax, compiler/types/check/calls.ax, compiler/types/check/items.ax, compiler/traits/solver.ax, tests/perf/typeck_scaling, tests/perf/typeck_growth]
+paths: [compiler/types/check/patterns.ax, compiler/types/check/calls.ax, compiler/types/check/items.ax, compiler/traits/solver.ax, compiler/traits/mono.ax, tests/perf/typeck_scaling, tests/perf/typeck_growth]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-25 09:28:14
@@ -43,3 +43,5 @@ walks all of them: with 1600 `impl`s, 18 of 24.5 s are type checking. The compil
 - 2026-12-25 09:28:14 started (attempt 1) T799g-impl
 - 2026-12-25 orchestrator: compiler/types/check/items.ax added (tc_method_impl_matches_receiver only)
 - 2026-12-25 orchestrator: tests/perf/typeck_growth added, to be removed after its shape is in typeck_scaling (acceptance: merge the guards)
+- 2026-12-25 orchestrator: compiler/typeck_traits/session.ax added (mono_seed_hir_items), items.ax also for tc_instantiate_default_methods
+- 2026-12-25 orchestrator: session.ax not needed; compiler/traits/mono.ax added instead (mono_seed_hir_items only)
