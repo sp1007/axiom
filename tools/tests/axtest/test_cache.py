@@ -616,6 +616,42 @@ class IdFileTests(CacheCase):
         self.assertEqual(sorted(res), ["run/a.ax [interp]"])
         self.assertIn("UNKNOWN-ID run/missing.ax", self.err)
 
+    # -- T799n: an --id-file that selects nothing is an error, not a green "TOTAL 0" --------------------------------
+    def select_nothing(self, ids, *args):
+        self.put("run/a.ax", PASS_RUN)
+        f = self.base / "ids.txt"
+        f.write_text(ids, encoding="utf-8")
+        res = self.ax("--id-file", str(f), *args)
+        self.assertEqual(self.rc, 2, self.err)
+        self.assertIn("selects no test", self.err)
+        self.assertIn("nothing was run", self.err)
+        self.assertNotIn("TOTAL", self.err)
+        self.assertFalse(res)
+
+    def test_id_file_with_only_unknown_ids_is_an_error(self):
+        self.select_nothing("run/missing.ax\n")
+        self.assertIn("UNKNOWN-ID run/missing.ax", self.err)
+
+    def test_id_file_without_any_id_is_an_error(self):
+        self.select_nothing("# nothing here\n\n")
+
+    def test_filter_that_removes_every_listed_id_is_an_error(self):
+        self.select_nothing("run/a.ax\n", "--filter", "other")
+        self.assertIn("FILTER", self.err)
+
+    def test_positional_filter_that_removes_every_listed_id_is_an_error(self):
+        self.select_nothing("run/a.ax\n", "other")
+
+    def test_listing_an_empty_id_file_selection_is_an_error(self):
+        self.select_nothing("run/missing.ax\n", "--list")
+
+    def test_id_file_with_a_matching_filter_still_runs(self):
+        self.put("run/a.ax", PASS_RUN)
+        f = self.base / "ids.txt"
+        f.write_text("run/a.ax\n", encoding="utf-8")
+        self.assertEqual(sorted(self.ax("--id-file", str(f), "--filter", "a.ax")), ["run/a.ax [interp]"])
+        self.assertEqual(self.rc, 0, self.err)
+
 
 if __name__ == "__main__":
     unittest.main()

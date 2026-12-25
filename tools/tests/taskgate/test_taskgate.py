@@ -21,6 +21,7 @@ sys.path.insert(0, str(TOOLS))
 import axtest  # noqa: E402
 import axtest_affected  # noqa: E402
 import axtest_cache  # noqa: E402
+import hostenv  # noqa: E402
 
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
@@ -662,7 +663,8 @@ class TaskgateTests(Fixture):
         self.assertEqual(s["planned"]["line"], planned[0].split(": ", 1)[1])
         self.assertIsNone(s["planned"]["eta_s"])
         self.assertIn("- " + s["planned"]["line"], self.out)
-        self.assertEqual(err.index(planned[0]), 0)                     # printed before any progress line
+        self.assertEqual(err[0], "taskgate T900: compiler %s" % self.compiler)   # T799n: the compiler comes first
+        self.assertEqual(err.index(planned[0]), 1)                     # printed before any progress line
         prog = [l for l in err if l.startswith("[")]
         self.assertEqual(len(prog), n, err)
         self.assertEqual([l.split("]")[0] for l in prog], ["[%d/%d" % (k, n) for k in range(1, n + 1)])
@@ -704,6 +706,41 @@ class TaskgateTests(Fixture):
         self.assertIsNone(taskgate.planned_set(parts, ids, {}, 2)["eta_s"])
         self.assertEqual(taskgate.fmt_duration(3 * 3600 + 5 * 60), "3h05m")
         self.assertEqual(taskgate.planned_set({"own": [], "affected": [], "smoke": []}, [], {}, 2)["ids"], 0)
+
+    # -- T799n: without --compiler the gate tests <root>/build/axiomc2, never axtest's default (the frozen axiom0) --
+    def bare_gate(self, env=None):
+        jo = self.base / "gate.json"
+        rc = self.tool("taskgate.py", "--task", "T900", "--cache-dir", str(self.cache), "--json-out", str(jo),
+                       "--seed", "3", "--exe-suffix", ".py", env=env)
+        self.json = json.loads(jo.read_text(encoding="utf-8")) if jo.exists() else None
+        return rc
+
+    def test_no_compiler_and_none_built_stops_the_gate(self):
+        self.write("build/axiom0.exe", "frozen")
+        self.write("build/axiom0", "frozen")
+        rc = self.bare_gate(env={"AXIOM0": str(self.compiler)})
+        self.assertEqual(rc, 2, self.out + self.err)
+        self.assertIn("no compiler under test", self.err)
+        self.assertIn("build/%s" % Path(hostenv.default_compiler_arg()).name, self.err)
+        self.assertIn("--compiler", self.err)
+        self.assertEqual(self.out, "")
+        self.assertIsNone(self.json)
+
+    def test_no_compiler_uses_axiomc2_of_the_root_and_says_so_first(self):
+        self.write("build/axiom0.exe", "frozen")
+        built = self.write(hostenv.default_compiler_arg(), "not a program")
+        self.bare_gate()                                    # the tests themselves cannot pass with a fake binary
+        want = built.resolve().as_posix()
+        self.assertEqual(self.err.splitlines()[0], "taskgate T900: compiler %s" % want)
+        self.assertIn("compiler `%s`" % want, self.out.splitlines()[0])
+        self.assertEqual(self.json["compiler"], want)
+
+    def test_explicit_compiler_is_kept_and_named_first(self):
+        self.write(hostenv.default_compiler_arg(), "not a program")
+        rc = self.gate()
+        self.assertEqual(rc, 0, self.out + self.err)
+        self.assertEqual(self.err.splitlines()[0], "taskgate T900: compiler %s" % self.compiler)
+        self.assertEqual(Path(self.json["compiler"]).name, "stubcc.py")
 
     def test_unknown_task_is_a_usage_error(self):
         rc = self.tool("taskgate.py", "--task", "T000", "--compiler", str(STUB))

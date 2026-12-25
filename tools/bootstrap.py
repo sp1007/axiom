@@ -658,6 +658,9 @@ def _explain_difference(old, new):
     return "; ".join(parts) or "inputs changed"
 
 
+_BINARY_MISMATCH = "binary does not match its manifest (replaced or damaged)"
+
+
 def reuse_blocker(binary, expected):
     """None when `binary` may be reused for the build described by `expected`; otherwise the reason it may not."""
     import json
@@ -682,7 +685,7 @@ def reuse_blocker(binary, expected):
         return _explain_difference(old, expected)
     try:
         if os.path.getsize(binary) != old.get("output_size") or sha256_file(binary) != old.get("output_sha256"):
-            return "binary does not match its manifest (replaced or damaged)"
+            return _BINARY_MISMATCH
     except OSError:
         return "previous binary unreadable"
     return None
@@ -1036,8 +1039,10 @@ def collect_head_source_hashes(root, current_source_files):
         return None
 
 
-def _valid_cached_stage2_manifest(cand, stack_reserve=None):
-    """Return the parsed manifest dict when `cand` is a valid Stage-2 binary matching its `.inputs.json`, else None."""
+def _cached_stage2_candidate(cand, stack_reserve=None):
+    """What is known about a cached Stage-2 entry without reading the binary: `(manifest, expected inputs)`, or None
+    when `.inputs.json` or the file size already rules it out. The binary is NOT verified: a caller must get
+    `reuse_blocker(cand, expected) is None` before it uses `cand` (T799n)."""
     import json
     if not os.path.isfile(cand):
         return None
@@ -1060,9 +1065,13 @@ def _valid_cached_stage2_manifest(cand, stack_reserve=None):
         old.get("bundle_sha256", ""),
         old.get("flags") or {},
     )
-    if reuse_blocker(cand, exp) is not None:
+    try:
+        size = os.path.getsize(cand)
+    except OSError:
         return None
-    return old
+    if size == 0 or size != old.get("output_size") or old.get("inputs_hash") != exp["inputs_hash"]:
+        return None
+    return old, exp
 
 
 def resolve_seed_compiler(
@@ -1115,6 +1124,7 @@ def resolve_seed_compiler(
             opts_order.append(o)
 
     # 1. Exact current-source input manifest match in cache_dir
+    refused = set()  # binaries whose hash already failed: not read a second time
     for opt in opts_order:
         fl = {"opt": opt, "stack_reserve": stack_reserve}
         if low_memory:
@@ -1122,11 +1132,15 @@ def resolve_seed_compiler(
         exp = seed_cache_inputs(source_files, bundle_sha, fl)
         lm_tag = "_lowmem" if low_memory else ""
         cand = os.path.join(eff_cache, exe_name("axiomc2_%s%s_%s" % (opt, lm_tag, exp["inputs_hash"][:16])))
-        if reuse_blocker(cand, exp) is None:
+        why = reuse_blocker(cand, exp)
+        if why is None:
             return cand, "cache hit (exact inputs %s)" % exp["inputs_hash"][:16]
+        if why == _BINARY_MISMATCH:
+            refused.add(cand)
 
-    # Collect all valid manifest-verified stage-2 binaries in eff_cache
-    valid_entries = []
+    # Rank the other stage-2 entries by manifest, size and mtime alone; a binary is hashed only when it is the best
+    # one left (T799n: hashing the whole cache read gigabytes before the build started).
+    entries = []
     try:
         names = sorted(os.listdir(eff_cache))
     except OSError:
@@ -1136,39 +1150,41 @@ def resolve_seed_compiler(
         if not _is_cached_compiler_name(fn):
             continue
         cand = os.path.join(eff_cache, fn)
-        m = _valid_cached_stage2_manifest(cand, stack_reserve=stack_reserve)
-        if m is not None:
+        known = _cached_stage2_candidate(cand, stack_reserve=stack_reserve)
+        if known is not None:
+            m, exp = known
             if not low_memory and (m.get("flags") or {}).get("low_memory"):
                 continue
             try:
                 mt = os.path.getmtime(cand)
             except OSError:
                 mt = 0.0
-            valid_entries.append((cand, m, mt))
+            entries.append((cand, m, mt, exp))
 
-    if not valid_entries:
-        return None, "no valid cached stage2 compiler in %s" % eff_cache
+    entries.sort(key=lambda e: ((e[1].get("flags") or {}).get("opt") == "O1", e[2], e[0]), reverse=True)
+
+    def first_verified(ranked):
+        for cand, m, _mt, exp in ranked:
+            if cand in refused:
+                continue
+            if reuse_blocker(cand, exp) is None:
+                return cand, m
+            refused.add(cand)
+        return None
 
     # 2. Match against base commit (HEAD) sources_sha256 when inside a git checkout
-    head_files = collect_head_source_hashes(root, source_files)
+    head_files = collect_head_source_hashes(root, source_files) if entries else None
     if head_files is not None:
         head_sources_sha = files_digest(head_files)
-        head_matches = [e for e in valid_entries if e[1].get("sources_sha256") == head_sources_sha]
-        if head_matches:
-            head_matches.sort(
-                key=lambda e: ((e[1].get("flags") or {}).get("opt") == "O1", e[2], e[0]),
-                reverse=True,
-            )
-            best_cand, best_m, _mt = head_matches[0]
-            return best_cand, "cache hit (HEAD base commit inputs %s)" % best_m["inputs_hash"][:16]
+        best = first_verified(e for e in entries if e[1].get("sources_sha256") == head_sources_sha)
+        if best is not None:
+            return best[0], "cache hit (HEAD base commit inputs %s)" % best[1]["inputs_hash"][:16]
 
     # 3. Newest manifest-verified stage-2 compiler in cache_dir (preferring O1)
-    valid_entries.sort(
-        key=lambda e: ((e[1].get("flags") or {}).get("opt") == "O1", e[2], e[0]),
-        reverse=True,
-    )
-    best_cand, best_m, _mt = valid_entries[0]
-    return best_cand, "cache hit (cached stage2 inputs %s)" % best_m["inputs_hash"][:16]
+    best = first_verified(entries)
+    if best is None:
+        return None, "no valid cached stage2 compiler in %s" % eff_cache
+    return best[0], "cache hit (cached stage2 inputs %s)" % best[1]["inputs_hash"][:16]
 
 
 # ---------------------------------------------------------------------------------------------------------------

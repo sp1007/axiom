@@ -1977,6 +1977,11 @@ def main(argv=None):
     if selected is not None:
         tests = [t for t in tests if t.id in selected]
     tests = select(tests, opts.filters + opts.filter)
+    if opts.id_file and not tests:
+        narrowed = " with the FILTER(s) given" if opts.filters or opts.filter else ""
+        print("axtest: --id-file %s selects no test%s: no listed id names a test under %s that the selection "
+              "keeps; nothing was run" % (opts.id_file, narrowed, root / "tests"), file=sys.stderr)
+        return 2
 
     if opts.list_directive:
         name, _, value = opts.list_directive.partition(":")
