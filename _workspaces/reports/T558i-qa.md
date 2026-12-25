@@ -100,4 +100,11 @@ SPEC-10 says nothing about closures that are called once; the architect should a
 - tests/run/closure_capture/qa_async_paths.ax
 - _workspaces/reports/T558i-qa.md
 
-VERDICT: FAIL round=0
+Result of round 0: FAIL.
+
+## Round 1
+
+IN PROGRESS. Finding 1 (blocking, regression against HEAD): taking the guess back (`ClosureCapture.lent`) for an inner closure that a
+spawned closure captures leaves a view of a dead stack frame in the thread: `thr_step.ax` (artifacts/T558i/qa1/g2_*.ax).
+
+VERDICT: FAIL round=1

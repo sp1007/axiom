@@ -38,7 +38,6 @@ State of 2026-12-25 11:10. The report of each task (`_workspaces/reports/<ID>-re
 | T651f | the compiler itself without direct kernel32 calls; default target = host | code complete; fixed point and STAGE0-GUARD OK; the Linux compiler builds and runs programs in WSL; task gate running | gate + memgate -> check (sonnet) -> accept -> T651g |
 | T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
 | T559a | impls of Eq/Hash/Default/PartialOrd for core types | implementation complete; check round 0: gate running, no failure so far | memgate -> verdict in `T559a-qa.md` -> accept |
-| T799g | method calls do not walk all impls (typeck of a program with 1600 impls 20 s -> 2.1 s) | code complete, full build and gate still to do; exponent 1.53 instead of 1.4, the rest belongs to T799f | build -> gate -> memgate -> check (opus) -> accept |
 
 Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799i (compile speed), T799l (locals in registers).
 
@@ -140,3 +139,5 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
 - Tier-1 sweep 17 is due on main 998051fc (`fullrun.py plan` lists the steps).
 - HIGH, silent wrong value (check of T559a): the char literals `'\u{0}'` and `'\u{00}'` evaluate to 117 (`u`) in the interpreter and natively; `'\0'` and the string `"\u{0}"` are right. `print_int('\u{0}' as i64)` prints 117.
 - Language question for the architect (check of T559a, REQ-OWNER-014): a program with its own trait method `clone` on a primitive (or `cmp`/`eq` on `Str`, `i128`, `()`) becomes `AX_TRAIT_AMBIGUOUS_METHOD` as soon as `std.core.cmp` is loaded, also when it is loaded only indirectly. Method lookup should not see traits that the program never imported.
+- T799g check (2026-12-25, older bugs, programs in `T799g-qa.md`): (1) `check` overflows the stack (0xC00000FD) when the array length in the self type of an impl calls a method (`impl [S { a: 4 }.n()]u8`); (2) a closure in a trait default method that calls a required method passes `check`, `build` stops with `AX_LINK_UNDEFINED_SYMBOL` (see T558j); (3) `check` reports the internal `AX_VERIFY_CALL_SIGNATURE` on some random programs, no reduced case.
+- T558i round 1 (2026-12-25): (1) with `--panic unwind`, `w = step(w)` on a captured variable of a closure that is called again is refused; the proper fix is a hidden drop flag in `mir/builder.ax` and `mir/drop.ax`; (2) found by reading, not reproduced: `gen_collect_live_state_types` looks at no more than 64 live types when it decides whether a generator may go to another thread, and is silent about the rest (possible safety hole).

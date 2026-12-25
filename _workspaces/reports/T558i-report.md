@@ -197,8 +197,24 @@ closure owns `w` and is called once; in the second-call tests the new value is c
 
 | Command | Result |
 |---|---|
-| `python tools/build_axiomc.py` | `FIXED-POINT (O1) OK` sha256 92ca4be934f4fea1, `STAGE0-GUARD OK`, `BUILD-AXIOMC OK` (`_workspaces/artifacts/T558i/build-round1.log`) |
-| `python tools/taskgate.py --task T558i .. -j 2` | running (`240805960321/scratchpad/T558i/gate.log`) |
+| `python tools/build_axiomc.py` | `FIXED-POINT (O1) OK` sha256 a98306151a8013b9, `STAGE0-GUARD OK`, `BUILD-AXIOMC OK` (`_workspaces/artifacts/T558i/build-round1.log`) |
+| `python tools/taskgate.py --task T558i --changed .. --compiler build/axiomc2.exe --build-dir build --exclude-requires axiom0-internal -j 2` | `TASKGATE T558i exit=0`: TOTAL 1689 PASS 1672 FAIL 0 SKIP 17; BASELINE OK; archcheck 290 files, 0 violations; WEAK-NATIVE 0 own (`_workspaces/artifacts/T558i/gate-round1.log`) |
+| memgate, small (in the gate) | `MEMGATE PASS`; `b4_gen_large_O1` arenas +1.5 % (limit 2 %) |
+| `python tools/axtest.py --compiler build/axiomc2.exe -j 2 std/ examples` | TOTAL 916 PASS 916 FAIL 0; `grep`, `json_fmt`, `wc` build at -O1 |
+| QA's `fuzz.py`, `fuzz2.py` and a version for `--panic unwind` (`fuzzu.py`), 340 seeds with the final sources | 0 findings; 860 seeds more before the last change of typeck, 0 findings |
+
+QA's programs `m_65_eat2`, `cap65_box` (refused at the second call), `cap65_once`, `step_arg`, `step_method` (right drops) checked again.
+A variable moved into a thread is still refused afterwards when it is the 70th capture (a 64-entry table in typeck only words that
+error; the ownership check finds it).
+
+Mutations 1-30 (one switch per rule, the list above and the rules of this round) were each caught; that ran before `ClosureCapture.lent`
+was added and was not repeated for it. Taking the guess back is covered by `refill_arg`, keeping it at a boundary by `unwind_caught`.
+
+Not run: `drop_oracle.test` (needs the optional C test driver, `requires: axiom0-internal`), `memgate --corpus full`, the full
+`tests/selfhost` suite, targets other than Windows x64.
+
+New follow-up, not changed: `compiler/own/unsafe.ax` reads at most 64 live types of a generator when it asks if the generator may go to
+another thread (`gen_collect_live_state_types`), and says nothing about the rest. Found by reading, not reproduced.
 
 ## Files changed
 
@@ -358,4 +374,4 @@ closure owns `w` and is called once; in the second-call tests the new value is c
 - tests/ui/closure_capture/unwind_step_err.ax
 - tests/ui/closure_capture/used_after_err.ax
 
-STATUS: IN PROGRESS round=1
+STATUS: COMPLETE round=1
