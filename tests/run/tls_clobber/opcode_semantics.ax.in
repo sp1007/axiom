@@ -1,0 +1,499 @@
+// Encodes every machine-IR opcode in every operand form and prints, per form, what the opcode table of
+// compiler/target/x64/frame.ax says about it next to the bytes the encoder produced. `opcode_semantics.py` puts this
+// file after the compiler modules it uses, runs it, decodes the bytes and compares (T799l).
+//
+// Line: E <opcode> <size> <operands> <registers written> <registers read> <EFLAGS effect> <bytes>
+// (numbers are decimal, bytes are pairs of letters 'a' + nibble). `P` instead of `E`: the bytes are those of the
+// instruction and of the one that follows it, the table entry is that of the first.
+
+module main
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_with_chunk_size
+use compiler.kernel.arena.arena_destroy
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.diag.format.DiagBuffer
+use compiler.diag.format.diag_buf_new
+use compiler.diag.format.diag_buf_push_byte
+use compiler.diag.format.diag_buf_push_u32
+use compiler.obj.coff.SEC_CODE
+use compiler.obj.coff.SEC_FLAG_EXEC
+use compiler.obj.coff.SEC_FLAG_READ
+use compiler.obj.coff.ObjModel
+use compiler.obj.coff.Section
+use compiler.obj.coff.objmodel_new
+use compiler.obj.coff.objmodel_add_section_str
+use compiler.obj.coff.objmodel_get_section_mut
+use compiler.target.x64.encode.X64_MI_MOV
+use compiler.target.x64.encode.X64_MI_LEA
+use compiler.target.x64.encode.X64_MI_CALL
+use compiler.target.x64.encode.X64_MI_SETCC
+use compiler.target.x64.encode.X64_MI_CMOVCC
+use compiler.target.x64.encode.X64_MI_SHLD
+use compiler.target.x64.encode.X64_MI_SHRD
+use compiler.target.x64.encode.X64_MI_AND
+use compiler.target.x64.encode.X64_MI_TLS_ADDR
+use compiler.target.x64.encode.X64_MI_INLINE_ASM
+use compiler.target.x64.encode.X64_MI_ATOMIC_RMW_LOOP
+use compiler.target.x64.encode.X64_MI_ADC
+use compiler.target.x64.encode.X64_MI_UDIV128
+use compiler.target.x64.encode.X64_MI_SHL
+use compiler.target.x64.encode.X64_MI_SAR
+use compiler.target.x64.encode.X64_MI_SHR
+use compiler.target.x64.encode.X64_MI_FADD
+use compiler.target.x64.encode.X64_MI_CVTSI2F
+use compiler.target.x64.encode.X64_MI_CVTTF2SI
+use compiler.target.x64.encode.X64_MI_FPREM
+use compiler.target.x64.encode.X64_MI_CVTF64_TO_F16
+use compiler.target.x64.isel.X64_MI_VEC_LOAD
+use compiler.target.x64.isel.X64_MI_VEC_STORE
+use compiler.target.x64.isel.X64_MI_PREFETCH
+use compiler.target.x64.isel.X64_MI_VEC_SPLAT
+use compiler.target.x64.isel.X64_MI_VEC_EXTRACT
+use compiler.target.x64.isel.X64_MI_VEC_INSERT
+use compiler.target.x64.isel.X64_MI_VEC_BINOP
+use compiler.target.x64.isel.X64_MI_VEC_UNOP
+use compiler.target.x64.isel.X64_MI_VEC_SELECT
+use compiler.target.x64.isel.X64_MI_VEC_FMA
+use compiler.target.x64.isel.X64_MI_VEC_SHUFFLE
+use compiler.target.x64.isel.X64_MI_VEC_BITMASK
+use compiler.target.x64.isel.X64_MI_VEC_REDUCE
+use compiler.target.x64.isel.X64_MI_VEC_MEM_MASKED
+use compiler.target.x64.isel.X64_VEC_FLAG_SSE41
+use compiler.target.x64.isel.X64_VEC_FLAG_YMM
+use compiler.target.x64.isel.X64_VEC_FLAG_FMA3
+use compiler.target.x64.isel.X64Op
+use compiler.target.x64.isel.X64MI
+use compiler.target.x64.isel.x64_op_none
+use compiler.target.x64.isel.x64_op_reg
+use compiler.target.x64.isel.x64_op_imm
+use compiler.target.x64.isel.x64_op_mem
+use compiler.target.x64.isel.x64_op_sym
+use compiler.target.x64.isel.x64_mi_new
+use compiler.target.x64.isel.x64_mi_add_op
+use compiler.target.x64.frame.X64FrameLayout
+use compiler.target.x64.frame.x64_mi_flags_effect
+use compiler.target.x64.frame.x64_mi_reg_effects
+use compiler.target.x64.frame.x64_encode_mi_inst_obj
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+struct Bytes {
+    ptr: *const u8,
+    len: usize,
+}
+
+// Operand forms. Registers are chosen outside every fixed register of an expansion (RAX, RCX, RDX, R8..R11,
+// XMM0..XMM5), so a fixed register that shows up in the bytes comes from the expansion itself.
+const K_NONE: u32 = 0u32;
+const K_GPR: u32 = 1u32;
+const K_XMM: u32 = 2u32;
+const K_MEM: u32 = 3u32;       // [rdi]
+const K_MEM_INDEX: u32 = 4u32; // [r13 + r14 * 4 + 64]
+const K_MEM_FRAME: u32 = 5u32; // [rbp - 24]
+const K_IMM1: u32 = 6u32;
+const K_IMM0: u32 = 7u32;
+const K_IMM64: u32 = 8u32;
+const K_RCX: u32 = 9u32;
+const K_SYM: u32 = 10u32;
+const K_COUNT: u32 = 11u32;
+
+fn operand(kind: u32, pos: usize) -> X64Op {
+    if kind == K_GPR {
+        return x64_op_reg(if pos == 0 { 3 } else if pos == 1 { 6 } else { 12 });
+    }
+    if kind == K_XMM {
+        return x64_op_reg(if pos == 0 { 22 } else if pos == 1 { 25 } else { 28 });
+    }
+    if kind == K_MEM { return x64_op_mem(7, -1, 1u8, 0, false); }
+    if kind == K_MEM_INDEX { return x64_op_mem(13, 14, 4u8, 64, false); }
+    if kind == K_MEM_FRAME { return x64_op_mem(5, -1, 1u8, -24, false); }
+    if kind == K_IMM1 { return x64_op_imm(1i64); }
+    if kind == K_IMM0 { return x64_op_imm(0i64); }
+    if kind == K_IMM64 { return x64_op_imm(0x1122334455667788i64); }
+    if kind == K_RCX { return x64_op_reg(1); }
+    if kind == K_SYM { return x64_op_sym(1u32); }
+    x64_op_none()
+}
+
+fn is_mem(k: u32) -> bool {
+    k == K_MEM || k == K_MEM_INDEX || k == K_MEM_FRAME
+}
+
+fn put_form(out: mut_view<DiagBuffer>, k: u32) {
+    diag_buf_push_byte(mut_view(*out), 97u8 + (k as u8)); // 'a' + kind
+}
+
+// Encodes `inst` into the empty section and appends its line; an instruction without bytes prints nothing.
+fn emit_line(
+    out: mut_view<DiagBuffer>,
+    obj: mut_view<ObjModel>,
+    sec: *mut Section,
+    inst: *mut X64MI,
+    form: u32
+) {
+    unsafe {
+        (*sec).bytes_len = 0;
+        (*sec).relocs_len = 0;
+    }
+    let layout = X64FrameLayout { slot_offsets: 0 as *mut i32, slot_count: 0u32, frame_size: 0u32 };
+    unsafe { x64_encode_mi_inst_obj(mut_view(*sec), view(*inst), view(layout), mut_view(*obj)); }
+    let after = unsafe { (*inst).next };
+    if (after as usize) != 0 {
+        unsafe { x64_encode_mi_inst_obj(mut_view(*sec), view(*after), view(layout), mut_view(*obj)); }
+    }
+    let n = unsafe { (*sec).bytes_len };
+    if n == 0 {
+        return;
+    }
+    let effects: u64 = unsafe { x64_mi_reg_effects(view(*inst)) };
+    let flags: u8 = unsafe { x64_mi_flags_effect(view(*inst)) };
+    diag_buf_push_byte(mut_view(*out), if (after as usize) != 0 { 80u8 } else { 69u8 }); // 'P' / 'E'
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    diag_buf_push_u32(mut_view(*out), unsafe { (*inst).opcode });
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    diag_buf_push_u32(mut_view(*out), unsafe { (*inst).size as u32 });
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    put_form(mut_view(*out), (form >> 0u32) & 255u32);
+    put_form(mut_view(*out), (form >> 8u32) & 255u32);
+    put_form(mut_view(*out), (form >> 16u32) & 255u32);
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    diag_buf_push_u32(mut_view(*out), (effects & 0xFFFFFFFFu64) as u32);
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    diag_buf_push_u32(mut_view(*out), (effects >> 32u64) as u32);
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    diag_buf_push_u32(mut_view(*out), flags as u32);
+    diag_buf_push_byte(mut_view(*out), 32u8);
+    let mut i: usize = 0;
+    while i < n {
+        let b = unsafe { *(((*sec).bytes as usize + i) as *const u8) };
+        diag_buf_push_byte(mut_view(*out), 97u8 + (b >> 4u8));
+        diag_buf_push_byte(mut_view(*out), 97u8 + (b & 15u8));
+        i = i + 1;
+    }
+    diag_buf_push_byte(mut_view(*out), 10u8);
+}
+
+fn new_inst(a: mut_view<Arena>, opc: u32, size: u8) -> *mut X64MI {
+    let inst = x64_mi_new(mut_view(*a), opc);
+    unsafe {
+        (*inst).size = size;
+        (*inst).sz = size;
+    }
+    inst
+}
+
+// Which operand kinds the encoder takes at all; everything else is tried and left to the encoder to refuse.
+fn form_is_possible(opc: u32, size: u8, k0: u32, k1: u32, k2: u32) -> bool {
+    let has_xmm = k0 == K_XMM || k1 == K_XMM || k2 == K_XMM;
+    let is_float = opc >= X64_MI_FADD && opc <= X64_MI_CVTF64_TO_F16;
+    if opc == X64_MI_MOV {
+        if k2 != K_NONE || k0 == K_RCX || k1 == K_RCX || k1 == K_SYM { return false; }
+        if is_mem(k0) && k1 == K_IMM64 { return false; }
+        if has_xmm {
+            if k1 == K_IMM0 || k1 == K_IMM1 || k1 == K_IMM64 { return false; }
+            if size == 32u8 || size == 16u8 { return k0 != K_GPR && k1 != K_GPR; }
+            return size == 4u8 || size == 8u8 || size == 0u8;
+        }
+        return size <= 8u8;
+    }
+    if size == 16u8 || size == 32u8 { return false; }
+    if k2 != K_NONE && opc != X64_MI_SHLD && opc != X64_MI_SHRD && opc != X64_MI_CMOVCC { return false; }
+    if has_xmm && !is_float { return false; }
+    if is_float {
+        // Register classes the selector uses: XMM, except the integer side of the two conversions.
+        if opc < X64_MI_FPREM && (k0 != (if opc == X64_MI_CVTTF2SI { K_GPR } else { K_XMM }) ||
+           k1 != (if opc == X64_MI_CVTSI2F { K_GPR } else { K_XMM })) { return false; }
+        if opc >= X64_MI_FPREM && (k1 != K_NONE || (k0 != K_NONE && k0 != K_IMM0 && k0 != K_IMM1)) { return false; }
+        return size == 0u8 || size == 4u8 || size == 8u8;
+    }
+    if (opc == X64_MI_SHL || opc == X64_MI_SAR || opc == X64_MI_SHR) && k0 != K_GPR && k0 != K_RCX { return false; }
+    if k1 == K_IMM64 || k0 == K_IMM64 || k2 == K_IMM64 { return false; }
+    if opc >= X64_MI_ADC && opc <= X64_MI_UDIV128 && (size == 1u8 || size == 2u8) { return false; }
+    true
+}
+
+fn scalar_forms(a: mut_view<Arena>, out: mut_view<DiagBuffer>, obj: mut_view<ObjModel>, sec: *mut Section, name: *const u8) {
+    let sizes: [7]u8 = [0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8];
+    let mut opc: u32 = 0u32;
+    while opc < 100u32 {
+        let mut s: usize = 0;
+        while s < 7 {
+            let size = sizes[s];
+            let mut k0: u32 = 0u32;
+            while k0 < K_COUNT {
+                let mut k1: u32 = 0u32;
+                while k1 < K_COUNT {
+                    let mut k2: u32 = 0u32;
+                    while k2 < K_COUNT {
+                        let ordered = (k0 != K_NONE || k1 == K_NONE) && (k1 != K_NONE || k2 == K_NONE);
+                        let asm_or_tls = opc == X64_MI_INLINE_ASM || (opc == X64_MI_TLS_ADDR && k0 != K_GPR);
+                        if ordered && !asm_or_tls && form_is_possible(opc, size, k0, k1, k2) {
+                            let inst = new_inst(mut_view(*a), opc, size);
+                            unsafe {
+                                if k0 != K_NONE { x64_mi_add_op(mut_view(*inst), operand(k0, 0)); }
+                                if k1 != K_NONE { x64_mi_add_op(mut_view(*inst), operand(k1, 1)); }
+                                if k2 != K_NONE { x64_mi_add_op(mut_view(*inst), operand(k2, 2)); }
+                                if opc == X64_MI_TLS_ADDR || (opc == X64_MI_CALL && k0 == K_NONE) ||
+                                   (opc == X64_MI_LEA && k1 == K_SYM) {
+                                    (*inst).msg = name;
+                                }
+                            }
+                            emit_line(mut_view(*out), mut_view(*obj), sec, inst, k0 | (k1 << 8u32) | (k2 << 16u32));
+                        }
+                        k2 = k2 + 1u32;
+                    }
+                    k1 = k1 + 1u32;
+                }
+                k0 = k0 + 1u32;
+            }
+            s = s + 1;
+        }
+        opc = opc + 1u32;
+    }
+    // `setcc r; and r, imm`: the old upper bits of `r` are not needed when the mask drops them.
+    let masks: [4]i64 = [1i64, 255i64, 256i64, -1i64];
+    let mut mk: usize = 0;
+    while mk < 4 {
+        let sc = new_inst(mut_view(*a), X64_MI_SETCC, 8u8);
+        let an = new_inst(mut_view(*a), X64_MI_AND, 8u8);
+        unsafe {
+            x64_mi_add_op(mut_view(*sc), operand(K_IMM1, 0));
+            x64_mi_add_op(mut_view(*sc), operand(K_GPR, 1));
+            x64_mi_add_op(mut_view(*an), operand(K_GPR, 1));
+            x64_mi_add_op(mut_view(*an), x64_op_imm(masks[mk]));
+            (*sc).next = an;
+        }
+        emit_line(mut_view(*out), mut_view(*obj), sec, sc, K_IMM1 | (K_GPR << 8u32));
+        mk = mk + 1;
+    }
+    // The three operations of the compare-exchange loop.
+    let mut op: i64 = 0i64;
+    while op < 16i64 {
+        let inst = new_inst(mut_view(*a), X64_MI_ATOMIC_RMW_LOOP, 2u8);
+        unsafe {
+            x64_mi_add_op(mut_view(*inst), operand(K_MEM, 0));
+            x64_mi_add_op(mut_view(*inst), operand(K_GPR, 1));
+            x64_mi_add_op(mut_view(*inst), x64_op_imm(op));
+        }
+        emit_line(mut_view(*out), mut_view(*obj), sec, inst, K_MEM | (K_GPR << 8u32) | (K_IMM1 << 16u32));
+        op = op + 1i64;
+    }
+}
+
+fn elem_bytes(ek: i64) -> i64 {
+    if ek == 1i64 || ek == 2i64 || ek == 11i64 { 1i64 }
+    else if ek == 3i64 || ek == 4i64 { 2i64 }
+    else if ek == 5i64 || ek == 6i64 || ek == 9i64 { 4i64 }
+    else { 8i64 }
+}
+
+// One vector instruction with the registers the selector always uses for it.
+fn vec_line(
+    a: mut_view<Arena>, out: mut_view<DiagBuffer>, obj: mut_view<ObjModel>, sec: *mut Section,
+    opc: u32, r0: i32, r1: i32, packed: i64, idx: *const u8, idx_len: usize
+) {
+    let inst = new_inst(mut_view(*a), opc, 8u8);
+    unsafe {
+        x64_mi_add_op(mut_view(*inst), x64_op_reg(r0));
+        if r1 >= 0 {
+            x64_mi_add_op(mut_view(*inst), x64_op_reg(r1));
+        }
+        x64_mi_add_op(mut_view(*inst), x64_op_imm(packed));
+        (*inst).msg = idx;
+        (*inst).msg_len = idx_len;
+    }
+    let kind0 = if r0 >= 16 { K_XMM } else { K_GPR };
+    let kind1 = if r1 < 0 { K_NONE } else if r1 >= 16 { K_XMM } else { K_GPR };
+    emit_line(mut_view(*out), mut_view(*obj), sec, inst, kind0 | (kind1 << 8u32) | (K_IMM1 << 16u32));
+}
+
+fn vector_forms(a: mut_view<Arena>, out: mut_view<DiagBuffer>, obj: mut_view<ObjModel>, sec: *mut Section) {
+    let x0: i32 = 16;
+    let x1: i32 = 17;
+    let none = 0 as *const u8;
+    let mut f: usize = 0;
+    while f < 3 {
+        let flag: i64 = if f == 0 { 0i64 } else if f == 1 { X64_VEC_FLAG_SSE41 } else { X64_VEC_FLAG_YMM };
+        let ymm = f == 2;
+        let mut ek: i64 = 1i64;
+        while ek <= 11i64 {
+            let esz = elem_bytes(ek);
+            let lanes: i64 = (if ymm { 32i64 } else { 16i64 }) / esz;
+            let is_flt = ek == 9i64 || ek == 10i64;
+
+            // Loads and stores: every width from one lane up, aligned / non-temporal / plain. RAX holds the address.
+            let mut n: i64 = lanes;
+            while n > 0i64 {
+                let mut mf: i64 = 0i64;
+                while mf <= 4i64 {
+                    let packed = ek | (n << 8) | (mf << 16) | flag;
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_LOAD, x0, 0, packed, none, 0);
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_STORE, 0, x0, packed, none, 0);
+                    mf = mf + 2i64;
+                }
+                n = if ymm { 0i64 } else { n >> 1 };
+            }
+
+            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_SPLAT, x0, if is_flt { x0 } else { 0 }, ek | flag, none, 0);
+            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_SELECT, x0, x1, ek | (lanes << 8) | flag, none, 0);
+            if ymm {
+                vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_SELECT, x0, x1, ek | (32i64 << 8) | flag, none, 0);
+            }
+            if is_flt {
+                vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_FMA, x0, x1, ek | (lanes << 8) | flag | X64_VEC_FLAG_FMA3, none, 0);
+            }
+            if !ymm {
+                let mut lane: i64 = 0i64;
+                while lane < lanes {
+                    let packed = ek | (lane << 8) | flag;
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_EXTRACT, if is_flt { x0 } else { 0 }, x0, packed, none, 0);
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_INSERT, x0, if is_flt { x1 } else { 0 }, packed, none, 0);
+                    lane = lane + 1i64;
+                }
+                // Reductions: 0..8 give an element, 9..12 a scalar from a mask.
+                let mut rop: i64 = 0i64;
+                while rop < 9i64 {
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_REDUCE, if is_flt { x0 } else { 0 }, x0,
+                             rop | (ek << 8) | (lanes << 16) | flag, none, 0);
+                    rop = rop + 1i64;
+                }
+            }
+
+            // Binary operations (117..143 without the unary kinds, and the pseudo kinds 0xF0 / 0xF3) and VCMP predicates.
+            let mut kind: i64 = 117i64;
+            while kind <= 138i64 {
+                let unary = kind == 123i64 || kind == 124i64 || kind == 127i64 || kind == 128i64 || kind == 129i64 || kind == 134i64;
+                let preds: i64 = if kind == 138i64 { 6i64 } else { 1i64 };
+                let mut sub: i64 = 0i64;
+                while !unary && sub < preds {
+                    if !(ymm && kind == 138i64) {
+                        vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_BINOP, x0, x1,
+                                 kind | (ek << 8) | (sub << 16) | (lanes << 24) | flag, none, 0);
+                    }
+                    sub = sub + 1i64;
+                }
+                if unary && kind != 128i64 {
+                    let modes: i64 = if kind == 129i64 { 4i64 } else { 1i64 };
+                    let mut mode: i64 = 0i64;
+                    while mode < modes {
+                        if kind != 129i64 || is_flt {
+                            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_UNOP, x0, -1,
+                                     kind | (ek << 8) | (mode << 16) | (lanes << 24) | flag, none, 0);
+                        }
+                        mode = mode + 1i64;
+                    }
+                }
+                kind = kind + 1i64;
+            }
+            if !ymm {
+                // Casts between every pair of element kinds.
+                let mut src: i64 = 1i64;
+                while src <= 11i64 {
+                    let wide = if elem_bytes(src) > esz { elem_bytes(src) } else { esz };
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_UNOP, x0, -1,
+                             141i64 | (ek << 8) | (src << 16) | ((16i64 / wide) << 24) | flag, none, 0);
+                    src = src + 1i64;
+                }
+            }
+
+            // Shuffles: from the first source, from the second, mixed and interleaved.
+            let mut pat: u32 = 0u32;
+            while pat < 5u32 {
+                let cnt: usize = lanes as usize;
+                let tab = arena_alloc_raw(mut_view(*a), 64 * 4, 4);
+                let mut i: usize = 0;
+                while i < 64 {
+                    let half = cnt >> 1;
+                    let v: usize = if i >= cnt { 0 }
+                        else if pat == 0u32 { cnt - 1 - i }
+                        else if pat == 1u32 { cnt + i }
+                        else if pat == 2u32 { if i < half { i } else { cnt + i } }
+                        else if pat == 3u32 { (i >> 1) + (if (i & 1) != 0 { cnt } else { 0 }) }
+                        else { half + (i >> 1) + (if (i & 1) != 0 { cnt } else { 0 }) };
+                    unsafe { *(((tab as usize) + (i << 2)) as *mut u32) = v as u32; }
+                    i = i + 1;
+                }
+                if !ymm {
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_SHUFFLE, x0, x1,
+                             ek | (lanes << 8) | (lanes << 16) | flag, tab as *const u8, cnt);
+                } else if esz >= 4i64 {
+                    // The native YMM forms `X64_YMM_SHUF_*`: 1 and 3 permute the first source, 2 and 4 the second,
+                    // 5 selects 128-bit halves of both.
+                    let mut form: i64 = 1i64;
+                    while form <= 5i64 {
+                        if form == 5i64 || pat == (if (form & 1i64) != 0i64 { 0u32 } else { 1u32 }) {
+                            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_SHUFFLE, x0, x1,
+                                     ek | (lanes << 8) | (lanes << 16) | (form << 24) | flag, tab as *const u8, cnt);
+                        }
+                        form = form + 1i64;
+                    }
+                }
+                pat = pat + 1u32;
+            }
+
+            // Masked memory (108..111); the YMM form is the gather of f32 / f64.
+            let mut mk: i64 = 108i64;
+            while mk <= 111i64 {
+                if !ymm || (is_flt && mk == 110i64) {
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_MEM_MASKED, x0, -1,
+                             mk | (ek << 8) | (lanes << 16) | flag, none, 0);
+                }
+                mk = mk + 1i64;
+            }
+            ek = ek + 1i64;
+        }
+        // Mask reductions up to 32 lanes, and the bit mask.
+        if !ymm {
+            let mut ml: i64 = 2i64;
+            while ml <= 32i64 {
+                let mut rop: i64 = 9i64;
+                while rop <= 12i64 {
+                    vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_REDUCE, 0, x0,
+                             rop | (11i64 << 8) | (ml << 16) | flag, none, 0);
+                    rop = rop + 1i64;
+                }
+                vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_BITMASK, 0, x0, ml, none, 0);
+                ml = ml << 1;
+            }
+        }
+        // Pseudo operations: merge two halves, byte shift, upper half, set half, VZEROUPPER.
+        if !ymm {
+            let mut part: i64 = 1i64;
+            while part <= 8i64 {
+                vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_BINOP, x0, x1, 0xF0i64 | (part << 16), none, 0);
+                vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_UNOP, x0, -1, 0xF1i64 | (part << 16), none, 0);
+                part = part << 1;
+            }
+        } else {
+            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_UNOP, x0, -1, 0xF2i64 | flag, none, 0);
+            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_BINOP, x0, x1, 0xF3i64 | flag, none, 0);
+            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_BINOP, x0, x1, 0xF3i64 | (1i64 << 16) | flag, none, 0);
+            vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_VEC_UNOP, x0, -1, 0xF4i64 | flag, none, 0);
+        }
+        f = f + 1;
+    }
+    let mut loc: i64 = 0i64;
+    while loc < 4i64 {
+        vec_line(mut_view(*a), mut_view(*out), mut_view(*obj), sec, X64_MI_PREFETCH, 0, -1, loc, none, 0);
+        loc = loc + 1i64;
+    }
+}
+
+pub fn main() -> i32 {
+    let mut a = arena_with_chunk_size(1048576);
+    let mut out = diag_buf_new();
+    let mut obj = objmodel_new();
+    let sid = objmodel_add_section_str(mut_view(obj), ".text", SEC_CODE, SEC_FLAG_EXEC | SEC_FLAG_READ, 16u32);
+    let sec = objmodel_get_section_mut(mut_view(obj), sid);
+    let mut name: [3]u8 = [116u8, 118u8, 0u8];
+    let name_p = unsafe { address_of(name[0]) };
+    // The external symbols exist before the first line, so that adding one does not move the section.
+    scalar_forms(mut_view(a), mut_view(out), mut_view(obj), sec, name_p);
+    vector_forms(mut_view(a), mut_view(out), mut_view(obj), sec);
+    let raw = Bytes { ptr: out.ptr as *const u8, len: out.len };
+    print(unsafe { *(address_of(raw) as *const Str) });
+    print("END\n");
+    arena_destroy(mut_view(a));
+    0
+}

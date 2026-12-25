@@ -1,8 +1,9 @@
 """Every `X64_MI_*` opcode must be classified in compiler/target/x64/frame.ax (T799k).
 
 The register allocator and the peephole passes know an instruction only through `mi_inst_phys_def_mask`,
-`mi_inst_phys_use_mask`, `peep_inst_phys_use_mask` and `x64_mi_flags_effect`. An opcode that is not named there is
-treated as writing everything (safe, but slow and never intended), so a new opcode must be added to each of them.
+`mi_inst_phys_read_mask` and `mi_flags_effect`. An opcode that is not named there is treated as writing and reading
+everything (safe, but slow and never intended), so a new opcode must be added to each of them. Whether the entries are
+right is the subject of opcode_semantics.py; `NO_FORM` lists the opcodes that test cannot encode.
 """
 import pathlib
 import re
@@ -49,17 +50,18 @@ def main():
 
     tables = {
         "registers written (mi_inst_phys_def_mask)": named("mi_inst_phys_def_mask", "mi_opcode_has_no_reg_def"),
-        "registers read (mi_inst_phys_use_mask)": named("mi_inst_phys_use_mask", "mi_opcode_has_no_reg_use"),
-        "registers read (peep_inst_phys_use_mask)": named("peep_inst_phys_use_mask", "mi_opcode_has_no_reg_use"),
-        "EFLAGS (x64_mi_flags_effect)": named("x64_mi_flags_effect"),
+        "registers read (mi_inst_phys_read_mask)": named("mi_inst_phys_read_mask", "mi_opcode_has_no_reg_use"),
+        "EFLAGS (mi_flags_effect)": named("mi_flags_effect"),
     }
     missing = ["%s (%d) not in %s" % (n, v, t)
                for t, have in tables.items() for n, v in sorted(opcodes.items(), key=lambda kv: kv[1]) if n not in have]
     if "X64_ALL_REGS_MASK" not in function(frame, "mi_inst_phys_def_mask"):
         missing.append("mi_inst_phys_def_mask: an unknown opcode no longer writes everything")
+    if "X64_ALL_REGS_MASK" not in function(frame, "mi_inst_phys_read_mask"):
+        missing.append("mi_inst_phys_read_mask: an unknown opcode no longer reads everything")
     for name in ("mi_inst_phys_use_mask", "peep_inst_phys_use_mask"):
-        if "X64_ALL_REGS_MASK" not in function(frame, name):
-            missing.append("%s: an unknown opcode no longer reads everything" % name)
+        if "mi_inst_phys_read_mask(" not in function(frame, name):
+            missing.append("%s: does not use the table mi_inst_phys_read_mask" % name)
     if missing:
         print("\n".join(missing))
         sys.exit(1)

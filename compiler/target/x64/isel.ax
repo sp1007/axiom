@@ -702,6 +702,8 @@ pub struct X64MIBody {
     pub string_count: usize,
     pub string_cap: usize,
     pub is_opt: bool,
+    // T799l: per LIR slot the vreg that replaces it (`LIR_VREG_NONE`: none); null when no slot was promoted.
+    pub slot_vreg: *mut u32,
     // T473a (ADR-0056): the body's x86-64 feature mask (`LirBody.frame_req.target_features`).
     pub target_features: u64,
     // T473b (SPEC-43 AXS-SBE-022): some MI of the body operates on a whole YMM register (VEX.256), so
@@ -781,6 +783,7 @@ pub fn x64_mi_body_reset(body: mut_view<X64MIBody>, arena_ptr: *mut Arena) {
     body.string_count = 0;
     body.string_cap = 0;
     body.is_opt = false;
+    body.slot_vreg = 0 as *mut u32;
     body.target_features = 3u64;
     body.touches_ymm = false;
 }
@@ -5742,6 +5745,10 @@ struct IselOptCtx {
     slot_const_val: *mut i64,
     slot_single_bb: *mut u8,
     slot_single_ld_v: *mut u32,
+    // T799l: number of `STACK_ADDR` of the slot, a vreg of its type, and the vreg that replaces the slot (or NONE).
+    slot_addr_cnt: *mut u32,
+    slot_tmpl_v: *mut u32,
+    slot_vreg: *mut u32,
     pred_cnt: *mut u32,
     bb_skip: *mut u8,
     vreg_const_state: *mut u8,
@@ -6881,10 +6888,15 @@ fn isel_opt_lower_load_store_inst(
         } else if size <= 8u32 {
             if is_slot_ld {
                 tag_vreg = dest_v;
-                if size < 8u32 {
-                    isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RCX, 0i64);
+                let pv = isel_slot_vreg(ctx, direct_slot);
+                if pv != LIR_VREG_NONE {
+                    isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RCX, slot_offset + pv, 0);
+                } else {
+                    if size < 8u32 {
+                        isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RCX, 0i64);
+                    }
+                    isel_mi_rf_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, size as u8, REG_RCX, direct_slot, 0);
                 }
-                isel_mi_rf_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, size as u8, REG_RCX, direct_slot, 0);
             } else {
                 let addr = isel_match_addr(ctx, lir, interner, ptr_v, cur_bb);
                 let act_idx = isel_emit_addr_load(ctx, lir, interner, mut_view(*mi), mut_view(*mbb), view(addr), REG_RAX, REG_R10);
@@ -6954,7 +6966,7 @@ fn isel_opt_lower_load_store_inst(
         } else if size <= 8u32 {
             if is_slot_st {
                 isel_emit_load_vreg(ctx, lir, interner, mut_view(*mi), mut_view(*mbb), REG_RCX, val_v);
-                isel_mi_fr_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, size as u8, direct_slot, 0, REG_RCX);
+                isel_emit_scalar_slot_store(ctx, mut_view(*mi), mut_view(*mbb), size as u8, direct_slot, REG_RCX);
                 if (direct_slot as usize) < ctx.slot_count && (unsafe { *(((ctx.slot_single_bb as usize) + (direct_slot as usize)) as *mut u8) }) != 0u8 {
                     tag_vreg = unsafe { *(((ctx.slot_single_ld_v as usize) + ((direct_slot as usize) << 2)) as *mut u32) };
                 }
@@ -7570,12 +7582,12 @@ fn isel_try_if_convert_diamond(
         let set_cc = if c_then == 1i64 { cc } else { x64_cc_invert(cc) };
         isel_mi_ir(mut_view(*mi), mut_view(*mbb), X64_MI_SETCC, set_cc as i64, REG_RAX);
         isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_AND, REG_RAX, 1i64);
-        isel_mi_fr_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, dst_sz, slot_then, 0, REG_RAX);
+        isel_emit_scalar_slot_store(ctx, mut_view(*mi), mut_view(*mbb), dst_sz, slot_then, REG_RAX);
     } else {
         isel_emit_load_vreg(ctx, lir, interner, mut_view(*mi), mut_view(*mbb), REG_RAX, val_else);
         isel_emit_load_vreg(ctx, lir, interner, mut_view(*mi), mut_view(*mbb), REG_RCX, val_then);
         isel_mi_cmovcc_rr(mut_view(*mi), mut_view(*mbb), cc, REG_RAX, REG_RCX);
-        isel_mi_fr_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, dst_sz, slot_then, 0, REG_RAX);
+        isel_emit_scalar_slot_store(ctx, mut_view(*mi), mut_view(*mbb), dst_sz, slot_then, REG_RAX);
     }
 
     isel_mi_i(mut_view(*mi), mut_view(*mbb), X64_MI_JMP, join_bb as i64);
@@ -8050,6 +8062,10 @@ fn isel_opt_pass2_slots(ctx: view<IselOptCtx>, lir: view<LirBody>, interner: vie
             if k == LIR_INST_STACK_ADDR {
                 let sv = unsafe { (*inst).slot.v as usize };
                 if sv < scnt {
+                    unsafe {
+                        let acp = ((ctx.slot_addr_cnt as usize) + (sv << 2)) as *mut u32;
+                        *acp = *acp + 1u32;
+                    }
                     let dvu = dv as usize;
                     if dvu >= vcnt ||
                        (unsafe { *((use_cnt_base + (dvu << 2)) as *mut u32) }) != 1u32 ||
@@ -8069,6 +8085,7 @@ fn isel_opt_pass2_slots(ctx: view<IselOptCtx>, lir: view<LirBody>, interner: vie
                         unsafe {
                             let lp = (slot_ld_base + ((sv as usize) << 2)) as *mut u32;
                             *lp = *lp + 1u32;
+                            *(((ctx.slot_tmpl_v as usize) + ((sv as usize) << 2)) as *mut u32) = dv;
                         }
                     } else {
                         unsafe { *((slot_esc_base + (sv as usize)) as *mut u8) = 1u8; }
@@ -8091,6 +8108,7 @@ fn isel_opt_pass2_slots(ctx: view<IselOptCtx>, lir: view<LirBody>, interner: vie
                         unsafe {
                             let sp = (slot_st_base + ((sv as usize) << 2)) as *mut u32;
                             *sp = *sp + 1u32;
+                            *(((ctx.slot_tmpl_v as usize) + ((sv as usize) << 2)) as *mut u32) = vv;
                         }
                     } else {
                         unsafe { *((slot_esc_base + (sv as usize)) as *mut u8) = 1u8; }
@@ -8337,6 +8355,95 @@ fn isel_opt_pass3_aliases(
     }
 }
 
+// The vreg that holds a promoted scalar slot, or `LIR_VREG_NONE` when the slot stays in memory.
+fn isel_slot_vreg(ctx: view<IselOptCtx>, slot: u32) -> u32 {
+    if (slot as usize) >= ctx.slot_count {
+        return LIR_VREG_NONE;
+    }
+    unsafe { *(((ctx.slot_vreg as usize) + ((slot as usize) << 2)) as *mut u32) }
+}
+
+// Whole-value store of a scalar slot. A promoted slot takes the full 64-bit register: the allocator keeps a vreg in a
+// register only when every access is a whole 8-byte `MOV`. The upper bits of a narrow value may be garbage; every load
+// of the slot extends again.
+fn isel_emit_scalar_slot_store(
+    ctx: view<IselOptCtx>,
+    mi: mut_view<X64MIBody>,
+    mbb: mut_view<X64MIBb>,
+    size: u8,
+    slot: u32,
+    reg: i32
+) {
+    let pv = isel_slot_vreg(ctx, slot);
+    if pv != LIR_VREG_NONE {
+        isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, ctx.slot_offset + pv, 0, reg);
+    } else {
+        isel_mi_fr_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, size, slot, 0, reg);
+    }
+}
+
+// Gives every scalar slot that is only loaded and stored whole a virtual register, so that the register allocator sees
+// the variable (T799l). A slot qualifies when nothing makes its address escape and every address computed for it is
+// consumed by one counted load or store: an address used by an instruction `isel_opt_pass2_slots` does not list makes
+// the two numbers differ. Such a slot shares memory with nothing, so its only accesses are these `MOV`s.
+// Slot 0 is the return place, which the epilogue reads; it stays in memory.
+//
+// The new vregs go behind those of the LIR: `slot_offset + v` numbers slots and vregs in one sequence and the later
+// passes (liveness, allocation, frame layout) size their tables by `lir.vreg_count`. They follow the lowering of the
+// same body directly, so the body itself is extended; no LIR instruction names the new vregs.
+// Returns whether any slot was promoted.
+fn isel_opt_promote_slots(
+    arena: mut_view<Arena>,
+    ctx: view<IselOptCtx>,
+    lir: view<LirBody>
+) -> bool {
+    let scnt = ctx.slot_count;
+    let vcnt = ctx.vreg_count;
+    let mut n: usize = 0;
+    let mut s: usize = 1;
+    while s < scnt {
+        let off4 = s << 2;
+        let ld = unsafe { *(((ctx.slot_load_cnt as usize) + off4) as *mut u32) };
+        let st = unsafe { *(((ctx.slot_store_cnt as usize) + off4) as *mut u32) };
+        let ac = unsafe { *(((ctx.slot_addr_cnt as usize) + off4) as *mut u32) };
+        let tv = unsafe { *(((ctx.slot_tmpl_v as usize) + off4) as *mut u32) };
+        let esc = unsafe { *(((ctx.slot_escaped as usize) + s) as *mut u8) };
+        if esc == 0u8 && ld + st > 0u32 && ac == ld + st && (tv as usize) < vcnt &&
+           !(unsafe { (*lir_slot_at(lir.slots, s)).is_const }) {
+            unsafe { *(((ctx.slot_vreg as usize) + off4) as *mut u32) = (vcnt + n) as u32; }
+            n = n + 1;
+        }
+        s = s + 1;
+    }
+    if n == 0 {
+        return false;
+    }
+    let vr_sz = size_of<LirVReg>();
+    let nv = arena_alloc_raw(mut_view(*arena), (vcnt + n) * vr_sz, align_of<LirVReg>());
+    unsafe { ptr_copy_nonoverlapping<u8>(lir.vregs as *const u8, nv, vcnt * vr_sz); }
+    s = 1;
+    while s < scnt {
+        let pv = isel_slot_vreg(ctx, s as u32);
+        if pv != LIR_VREG_NONE {
+            let tv = unsafe { *(((ctx.slot_tmpl_v as usize) + (s << 2)) as *mut u32) };
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(
+                    ((lir.vregs as usize) + ((tv as usize) * vr_sz)) as *const u8,
+                    ((nv as usize) + ((pv as usize) * vr_sz)) as *mut u8,
+                    vr_sz
+                );
+            }
+        }
+        s = s + 1;
+    }
+    let lp = (unsafe { address_of(*lir) }) as *mut LirBody;
+    unsafe {
+        (*lp).vregs = nv as *mut LirVReg;
+        (*lp).vreg_count = vcnt + n;
+    }
+    true
+}
+
 fn isel_opt_lower_terminator(
     ctx: view<IselOptCtx>,
     lir: view<LirBody>,
@@ -8479,6 +8586,9 @@ pub fn x64_isel_opt_in_arena(
     let slot_const_val = arena_alloc_raw(mut_view(*arena), s_alloc << 3, 8) as *mut i64;
     let slot_single_bb = arena_alloc_raw(mut_view(*arena), s_alloc, 1) as *mut u8;
     let slot_single_ld_v = arena_alloc_raw(mut_view(*arena), s_alloc << 2, 4) as *mut u32;
+    let slot_addr_cnt = arena_alloc_raw(mut_view(*arena), s_alloc << 2, 4) as *mut u32;
+    let slot_tmpl_v = arena_alloc_raw(mut_view(*arena), s_alloc << 2, 4) as *mut u32;
+    let slot_vreg = arena_alloc_raw(mut_view(*arena), s_alloc << 2, 4) as *mut u32;
 
     let pred_cnt = arena_alloc_raw(mut_view(*arena), b_alloc << 2, 4) as *mut u32;
     let bb_skip = arena_alloc_raw(mut_view(*arena), b_alloc, 1) as *mut u8;
@@ -8512,6 +8622,9 @@ pub fn x64_isel_opt_in_arena(
             *(((slot_const_val as usize) + off8) as *mut i64) = 0i64;
             *(((slot_single_bb as usize) + si) as *mut u8) = 0u8;
             *(((slot_single_ld_v as usize) + off4) as *mut u32) = LIR_VREG_NONE;
+            *(((slot_addr_cnt as usize) + off4) as *mut u32) = 0u32;
+            *(((slot_tmpl_v as usize) + off4) as *mut u32) = LIR_VREG_NONE;
+            *(((slot_vreg as usize) + off4) as *mut u32) = LIR_VREG_NONE;
         }
         si = si + 1;
     }
@@ -8549,6 +8662,9 @@ pub fn x64_isel_opt_in_arena(
         slot_const_val: slot_const_val,
         slot_single_bb: slot_single_bb,
         slot_single_ld_v: slot_single_ld_v,
+        slot_addr_cnt: slot_addr_cnt,
+        slot_tmpl_v: slot_tmpl_v,
+        slot_vreg: slot_vreg,
         pred_cnt: pred_cnt,
         bb_skip: bb_skip,
         vreg_const_state: 0 as *mut u8,
@@ -8558,6 +8674,9 @@ pub fn x64_isel_opt_in_arena(
     isel_opt_pass1_defs_and_uses(view(ctx), lir);
     isel_opt_pass2_slots(view(ctx), lir, interner);
     isel_opt_pass3_aliases(mut_view(*arena), view(ctx), lir, interner);
+    if isel_opt_promote_slots(mut_view(*arena), view(ctx), lir) {
+        unsafe { (*mi).slot_vreg = ctx.slot_vreg; }
+    }
 
     let vreg_const_state = arena_alloc_raw(mut_view(*arena), v_alloc, 1) as *mut u8;
     let vreg_const_val = arena_alloc_raw(mut_view(*arena), v_alloc << 3, 8) as *mut i64;
