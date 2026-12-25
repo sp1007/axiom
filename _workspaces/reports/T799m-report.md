@@ -111,4 +111,13 @@ the frame while the probe loop moved RSP. They are relative to RBP and true as s
 `x64_note_frame_base` is now called there in both prologues: before the allocation, and in the realigned one before
 `and rsp`. The code bytes do not change.
 
-STATUS: BLOCKED round 1 in progress
+Evidence of round 1. The implementer was paused by the quota after the code change; the orchestrator ran the commands below in
+`build-snap-T799m` (HEAD 3cb71465 + this change set). Logs: `_workspaces/artifacts/T799m/round1-*.log`.
+
+- `tools/build_axiomc.py --stage 3 --opt O1`: `FIXED-POINT (O1) OK` (a132422f…, 13214208 bytes), `STAGE0-GUARD OK`.
+- `tools/taskgate.py --task T799m --compiler build/axiomc2.exe -j 2`: 235 PASS, 0 FAIL, 0 SKIP, BASELINE OK. This includes the complete
+  `link/dll/gnu_ld_run.test`, `qa_unwind_probe_overflow.ax`, `qa_unwind_xmm_chain.ax` and `unwind_xmm_restore.ax`.
+- `tools/memgate.py --corpus full`: PASS (8 workloads).
+- Not done: the decoder `dec.py` was not run on the new images, and the two QA programs were not looked at separately under GNU ld.
+
+STATUS: COMPLETE round=1
