@@ -20,6 +20,7 @@ Verifies `SPEC-26` (`AXS-WLIB-032`) and `ADR-0034` section 4 (`OI-07b`):
 import concurrent.futures
 import importlib.util
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -158,6 +159,20 @@ def load_axtest_module(repo_root: Path):
     return mod
 
 
+def used_providers(src: Path) -> list[Path]:
+    """The other sources of the directory that `src` uses, directly or through another one (`use std.sys.windows.<mod>.`)."""
+    found: list[Path] = []
+    todo = [src]
+    while todo:
+        text = todo.pop().read_text(encoding="utf-8")
+        for mod in re.findall(r"^\s*use\s+std\.sys\.windows\.(\w+)", text, re.M):
+            dep = src.with_name(f"{mod}.ax")
+            if dep != src and dep not in found:
+                found.append(dep)
+                todo.append(dep)
+    return sorted(found)
+
+
 def main() -> int:
     if len(sys.argv) < 4:
         print("usage: gnu_ld_run_oracle.py <compiler> <tmp_dir> <repo_root>", file=sys.stderr)
@@ -218,17 +233,14 @@ def main() -> int:
     win_sys_dir = std_root / "sys" / "windows"
     host_providers_dir = tmp_dir / "host_providers"
     host_providers_dir.mkdir(parents=True, exist_ok=True)
+    # Every source of the directory is a provider, so a new one is linked without a change here. An object defines the
+    # functions of its first source and only refers to those of the other inputs; a source it uses but that is not an
+    # input would be copied into it and defined twice in the library.
     provider_specs: list[tuple[str, list[Path]]] = [
-        ("heap", [win_sys_dir / "heap.ax"]),
-        ("io", [win_sys_dir / "io.ax"]),
-        ("fs", [win_sys_dir / "fs.ax"]),
-        ("process", [win_sys_dir / "process.ax"]),
-        ("time", [win_sys_dir / "time.ax"]),
-        # The async I/O reactor providers (`__ax_host_aio_*`, IOCP + Winsock); the async run tests (T428a) need them.
-        ("iocp", [win_sys_dir / "iocp.ax"]),
-        ("thread", [win_sys_dir / "thread.ax", win_sys_dir / "fiber.ax"]),
-        ("fiber", [win_sys_dir / "fiber.ax", win_sys_dir / "thread.ax"]),
+        (src.stem, [src, *used_providers(src)]) for src in sorted(win_sys_dir.glob("*.ax"))
     ]
+    if not provider_specs:
+        raise ValidationError(f"no host providers (*.ax) in {win_sys_dir}")
     provider_objs: list[Path] = []
     for mod_name, src_files in provider_specs:
         out_obj = host_providers_dir / f"{mod_name}.obj"

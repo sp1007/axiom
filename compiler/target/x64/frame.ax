@@ -5891,6 +5891,51 @@ pub fn x64_frame_lower_raw(
 // 8. Prologue & Epilogue Synthesis (SPEC-77 §3.4, AXS-RA-021, REQ-OPT-212)
 // =============================================================================
 
+// T799m (SPEC-54 AXS-PAN-013): records where a frame with a frame pointer keeps its saved registers. Called directly after the
+// callee-saved pushes: the codes are true from there on, and they must already hold while the allocation moves RSP,
+// because its page probes are where a stack overflow is raised. The Windows x64 unwinder counts XMM save offsets from
+// `RBP - 16 * FrameOffset` (never from RSP), and an offset cannot be negative, so FrameOffset `f` must put that base at or
+// below the lowest save slot. The codes then never depend on RSP or on the size of the locals:
+//   SET_FPREG f           RSP := RBP - 16f
+//   ALLOC 16f - 8*pushed  RSP := the last pushed callee-saved GPR
+// `pushed` = callee-saved GPRs pushed after RBP. Returns 16f; a slot at `[rbp + off]` has the save offset `off + 16f`.
+fn x64_note_frame_base(sec: mut_view<Section>, pushed: u32, callee_mask: u32, xmm_save_offset: i32) -> i32 {
+    let mut f: u32 = (pushed + 1u32) / 2u32;
+    let xmm_mask: u32 = callee_mask & 0xFFC00000u32;
+    if xmm_mask != 0u32 && xmm_save_offset != 0 {
+        let lowest: i32 = xmm_save_offset - 16 * ((x64_popcount_u32(xmm_mask) as i32) - 1);
+        let need: u32 = (((0 - lowest) as u32) + 15u32) / 16u32;
+        if need > f {
+            f = need;
+        }
+    }
+    // FrameOffset has 4 bits. The save areas come first below RBP and take at most 7 * 8 + 8 + 10 * 16 = 224 bytes.
+    assert(f <= 15u32);
+    let gap: u32 = 16u32 * f - 8u32 * pushed;
+    if gap > 0u32 {
+        unwind_sec_note_op(mut_view(*sec), UNW_OP_ALLOC, 0u8, gap);
+    }
+    unwind_sec_note_op(mut_view(*sec), UNW_OP_SET_FPREG, 0u8, f);
+    (16u32 * f) as i32
+}
+
+// The end of both unwind-mode prologues: the RBP-relative XMM6..XMM15 saves with their unwind codes (`base` from
+// `x64_note_frame_base`).
+fn x64_emit_xmm_saves_unwind(sec: mut_view<Section>, base: i32, callee_mask: u32, xmm_save_offset: i32) {
+    if (callee_mask & 0xFFC00000u32) != 0u32 && xmm_save_offset != 0 {
+        let mut cur_off: i32 = xmm_save_offset;
+        let mut r: i32 = REG_XMM6;
+        while r <= REG_XMM15 {
+            if (callee_mask & (1u32 << (r as u32))) != 0u32 {
+                x64_movaps_mr(mut_view(*sec), x64_mem_frame_rbp(cur_off), r);
+                unwind_sec_note_op(mut_view(*sec), UNW_OP_SAVE_XMM128, (r - REG_XMM0) as u8, (cur_off + base) as u32);
+                cur_off = cur_off - 16;
+            }
+            r = r + 1;
+        }
+    }
+}
+
 // T473d (SPEC-43 AXS-SBE-021 rule 1, ADR-0060 D2): prologue of an over-aligned frame (a stack object with
 // alignment `realign` > 16). Same shape as `x64_emit_prologue_masked`, plus, right after the callee-saved pushes:
 //   and rsp, -realign          48 83 E4 <imm8> (imm32 form 48 81 E4 for realign > 128)
@@ -5904,10 +5949,8 @@ pub fn x64_emit_prologue_realigned(
     xmm_save_offset: i32,
     realign: u32
 ) {
-    // T523 (SPEC-54 AXS-PAN-013): the Windows x64 unwinder cannot follow `and rsp, -realign`, so the recorded codes describe the
-    // frame from RBP alone. Listing order (the unwinder applies it backwards): PUSH RBP, the real callee-saved pushes, `2f - k`
-    // placeholder pops (RAX, volatile, so the junk it receives is irrelevant), the XMM saves, then SET_FPREG with FrameOffset
-    // `f` (RSP := RBP - 16f, the lowest address the codes refer to). All notes are no-ops unless the function is recorded.
+    // The Windows x64 unwinder cannot follow `and rsp, -realign`: the codes describe the frame from RBP alone, as in
+    // every other frame (`x64_note_frame_base`). All notes are no-ops unless the function is recorded.
     let mut pushed: u32 = 0u32;
     x64_push_r(mut_view(*sec), REG_RBP);
     unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, REG_RBP as u8, 0u32);
@@ -5923,6 +5966,7 @@ pub fn x64_emit_prologue_realigned(
         }
         oi = oi + 1;
     }
+    let base: i32 = x64_note_frame_base(mut_view(*sec), pushed, callee_mask, xmm_save_offset);
 
     x64_and_ri(mut_view(*sec), 8u8, REG_RSP, 0 - (realign as i32));
     x64_test_rm(mut_view(*sec), 4u8, REG_RAX, x64_mem_base(REG_RSP));
@@ -5944,53 +5988,7 @@ pub fn x64_emit_prologue_realigned(
         }
     }
 
-    let mut xmm_count: u32 = 0u32;
-    if (callee_mask & 0xFFC00000u32) != 0u32 && xmm_save_offset != 0 {
-        let mut cur_off: i32 = xmm_save_offset;
-        let mut r: i32 = REG_XMM6;
-        while r <= REG_XMM15 {
-            if (callee_mask & (1u32 << (r as u32))) != 0u32 {
-                x64_movaps_mr(mut_view(*sec), x64_mem_frame_rbp(cur_off), r);
-                cur_off = cur_off - 16;
-                xmm_count = xmm_count + 1u32;
-            }
-            r = r + 1;
-        }
-    }
-
-    if unwind_sec_is_active(view(*sec)) {
-        // FrameOffset `f`: RBP - 16f must be at or below every address the codes name (the pushes and the XMM slots).
-        let mut f: u32 = (pushed + 1u32) / 2u32;
-        if xmm_count > 0u32 {
-            let lowest: i32 = xmm_save_offset - 16 * ((xmm_count as i32) - 1);
-            if lowest < 0 {
-                let need: u32 = (((0 - lowest) as u32) + 15u32) / 16u32;
-                if need > f {
-                    f = need;
-                }
-            }
-        }
-        // A frame whose callee-saved area is further than 240 bytes below RBP cannot be described: hard error.
-        assert(f <= 15u32);
-        let mut fake: u32 = 2u32 * f - pushed;
-        while fake > 0u32 {
-            unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, REG_RAX as u8, 0u32);
-            fake = fake - 1u32;
-        }
-        if xmm_count > 0u32 {
-            let mut cur2: i32 = xmm_save_offset;
-            let mut r2: i32 = REG_XMM6;
-            while r2 <= REG_XMM15 {
-                if (callee_mask & (1u32 << (r2 as u32))) != 0u32 {
-                    let rel: i32 = cur2 + 16 * (f as i32);
-                    unwind_sec_note_op(mut_view(*sec), UNW_OP_SAVE_XMM128, (r2 - REG_XMM0) as u8, rel as u32);
-                    cur2 = cur2 - 16;
-                }
-                r2 = r2 + 1;
-            }
-        }
-        unwind_sec_note_op(mut_view(*sec), UNW_OP_SET_FPREG, 0u8, f);
-    }
+    x64_emit_xmm_saves_unwind(mut_view(*sec), base, callee_mask, xmm_save_offset);
 }
 
 // T473d: epilogue of an over-aligned frame: RBP-relative XMM6..15 restores, then RSP is restored from RBP
@@ -6038,7 +6036,6 @@ fn x64_emit_prologue_unwind(sec: mut_view<Section>, frame_size: u32, callee_mask
     x64_push_r(mut_view(*sec), REG_RBP);
     unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, REG_RBP as u8, 0u32);
     x64_mov_rr(mut_view(*sec), 8u8, REG_RBP, REG_RSP);
-    unwind_sec_note_op(mut_view(*sec), UNW_OP_SET_FPREG, 0u8, 0u32);
     let order: [7]i32 = [REG_RBX, REG_RSI, REG_RDI, REG_R12, REG_R13, REG_R14, REG_R15];
     let mut oi: usize = 0;
     while oi < 7 {
@@ -6046,10 +6043,11 @@ fn x64_emit_prologue_unwind(sec: mut_view<Section>, frame_size: u32, callee_mask
         if (callee_mask & (1u32 << (reg as u32))) != 0u32 {
             x64_push_r(mut_view(*sec), reg);
             unwind_sec_note_op(mut_view(*sec), UNW_OP_PUSH_NONVOL, reg as u8, 0u32);
-            pushed = pushed + 8u32;
+            pushed = pushed + 1u32;
         }
         oi = oi + 1;
     }
+    let base: i32 = x64_note_frame_base(mut_view(*sec), pushed, callee_mask, xmm_save_offset);
     if frame_size > 0u32 {
         if frame_size > 4096u32 {
             x64_mov_ri(mut_view(*sec), 8u8, REG_RAX, frame_size as i64);
@@ -6065,22 +6063,8 @@ fn x64_emit_prologue_unwind(sec: mut_view<Section>, frame_size: u32, callee_mask
         } else {
             x64_sub_ri(mut_view(*sec), 8u8, REG_RSP, frame_size as i32);
         }
-        unwind_sec_note_op(mut_view(*sec), UNW_OP_ALLOC, 0u8, frame_size);
     }
-    if (callee_mask & 0xFFC00000u32) != 0u32 && xmm_save_offset != 0 {
-        let mut cur_off: i32 = xmm_save_offset;
-        let mut r: i32 = REG_XMM6;
-        while r <= REG_XMM15 {
-            if (callee_mask & (1u32 << (r as u32))) != 0u32 {
-                x64_movaps_mr(mut_view(*sec), x64_mem_frame_rbp(cur_off), r);
-                // SAVE_XMM128 offsets are relative to the RSP at the end of the prologue.
-                let rsp_rel: i32 = cur_off + (pushed as i32) + (frame_size as i32);
-                unwind_sec_note_op(mut_view(*sec), UNW_OP_SAVE_XMM128, (r - REG_XMM0) as u8, rsp_rel as u32);
-                cur_off = cur_off - 16;
-            }
-            r = r + 1;
-        }
-    }
+    x64_emit_xmm_saves_unwind(mut_view(*sec), base, callee_mask, xmm_save_offset);
 }
 
 pub fn x64_frame_emit_prologue(sec: mut_view<Section>, layout: view<X64FrameLayout>) {
