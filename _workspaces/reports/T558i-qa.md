@@ -189,3 +189,21 @@ double drop; 18 reports were a slip of my marker text (`Dd1`), checked by eye; t
 - _workspaces/reports/T558i-qa.md
 
 VERDICT: FAIL round=1
+
+## Round 2
+
+IN PROGRESS (state saved for a pause; no verdict yet). Snapshot on HEAD 48995a38; `taskctl changes`: no REFUSED line. Programs: `_workspaces/artifacts/T558i/qa2/`
+(`gen_a.py`, `gen_b.py`, `two.py` = new against HEAD). Findings so far, seen with the implementer's build `r2/final.exe`:
+- D: a closure in a value whose `Drop` starts a thread keeps a view (`a_safe_drop_spawn_step.ax`): dropped twice in the thread; right at HEAD.
+- E: an owned closure in an `async fn` that is not called is never dropped (`b_p_early.ax`, `b_o_late.ax`, `b_p_two.ax`); right at HEAD. Cause: `DropNeedsCache` is filled while the modes are on trial.
+- F: `w` moved while a value with a `Drop` that calls the closure lives (`a_once_moved_step.ax`): double drop, refused at HEAD (HEAD has the same hole for views).
+Left: confirm on my own build with native code, the task gate, fuzz, the 13 refused programs, the slow case.
+
+## Files changed
+
+- tests/run/closure_capture/qa_async_beside.ax
+- tests/run/closure_capture/qa_async_not_called.ax
+- tests/run/closure_capture/qa_async_one_way.ax
+- tests/run/closure_capture/qa_drop_starts_thread.ax
+- tests/ui/closure_capture/qa_guard_calls_moved_err.ax
+- _workspaces/reports/T558i-qa.md

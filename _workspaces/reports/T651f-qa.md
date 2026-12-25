@@ -100,3 +100,106 @@ Saved 00:25:
 - HEAD moved to 3e54a7fa (harness lock script; one line in the smoke set of `tools/bootstrap.py`); the main-tree
   `tools/bootstrap.py` differs from the new HEAD only by this task's lines.
 - Task gate still running (4 of 250 ids at 00:20; `fixedpoint.test` PASS after 2293 s under load).
+
+### State at pause (quota 95 %, about 00:45, 2026-12-26)
+
+Passed: forced full chain fixed point (`e0ca34f33621d2eb...`); Linux cross build; WSL hello world, `run`/`build`
+without options, `default_target` + `qa_refuse` tests, examples; F1 fixed; CLI against HEAD (36 cases, 0 differ);
+`--low-memory` images against HEAD; one-unit time; mutation proof; `tools/tests/build_axiomc` t651a tests in WSL.
+No blocking finding so far.
+
+Open:
+1. Task gate (snapshot, started 23:32, `-j 2`, 250 ids): 9 passed, no FAIL/TIMEOUT at about 00:42. Output
+   `_workspaces/artifacts/T651f/qa-gate-r1.log` (progress) and `qa-gate-r1.md` (result block, ends with the totals);
+   JSON `build-snap-T651f/_workspaces/artifacts/taskgate-T651f.json`. It runs in the background. If it died
+   (no totals and no `taskgate.py --task T651f` process), run it again.
+2. Then: check memgate / tool self-tests / archcheck / WEAK-NATIVE in the block, paste it here, write the verdict.
+
+Follow-ups for the final report (none blocking):
+- An extensionless source is overwritten by the default Linux output name (`run --target x86_64-linux noext`; HEAD
+  already does it with `build --kind=exe --target x86_64-linux noext`): refuse an output equal to an input.
+- `run --target <foreign> --json` prints two JSON documents on stderr (the build's and the refusal's).
+- `build --target x86_64-linux .` in a directory without a manifest: `AX_IO_WRITE_FAILED` on `./.`.
+- A package whose non-main module calls `std.io.println` fails the whole (non `--low-memory`) build with
+  `AX_LINK_UNDEFINED_SYMBOL println`, on HEAD too.
+- `tests/ui/linux_target` expects a Windows host (its `run` case fails on Linux).
+- `tools/ci_hosted.py --check` / `test_ci_hosted.py` fail on this machine from locally recorded durations > 120 s
+  (not from this change set).
+
+Scripts: `<scratchpad>/T651f-qa/r1/` (`cli.py`, `lm.py`, `unit.py`, `wsl.py`, `headbuild/`), scratchpad
+`C:/Users/sp/AppData/Local/Temp/claude/s/240805960321/scratchpad`.
+
+### Task gate result (2026-12-26 about 01:05; checked by QA at 02:22)
+
+`python tools/taskgate.py --task T651f -j 2` in the snapshot: exit 0, 250 ids (own 13, affected 217, smoke 38), wall 5559 s.
+The one skip is `selfhost/drop/drop_oracle.test` (requires axiom0-internal, excluded by the gate command). No UNMATCHED or
+UNRESOLVED entry. `reduced_compiler.test` is BASELINE NOW PASSING. Smoke draw seed 3425033102 (always: `run/str/hello.ax`,
+`ui/typeck/type_unknown.ax`, `diff/002-arithmetic.ax`). Affected rules: map `compiler/driver` to its test directories,
+`tests/selfhost/bundle_common.py` to the selfhost groups, cache-inputs naming `tools/bootstrap.py` or `stage1_stubs.txt`;
+the per-id derivation is in the full block `_workspaces/artifacts/T651f/qa-gate-r1.md`. Pasted summary:
+
+| part | ids | results | PASS | FAIL | SKIP | XFAIL | CACHED |
+|---|---|---|---|---|---|---|---|
+| own | 13 | 21 | 21 | 0 | 0 | 0 | 0 |
+| affected | 217 | 399 | 398 | 0 | 1 | 0 | 0 |
+| smoke | 38 | 59 | 59 | 0 | 0 | 0 | 0 |
+| **total (dedup)** | 250 | 451 | 450 | 0 | 1 | 0 | 0 |
+
+Skipped (1):
+- requires axiom0-internal (excluded for this compiler): `selfhost/drop/drop_oracle.test` []
+
+Cache: CACHED 0, miss 94, uncacheable 156, stored 87, dep_source exact, verification sample seed=None n=0 of 0 hits, mismatch none, rejected {}, producer snapshot
+WEAK-NATIVE: 0 in the run; 0 in the task's own/changed tests
+Baseline (`D:\projects\compiler\new lang\build-snap-T651f\_workspaces\baseline-failures.txt`): BASELINE OK; BASELINE NOW PASSING: build/stage1_bundle/reduced_compiler.test
+Failing ids: none
+Tool self-tests: `tools/tests/archcheck` PASS (SELFTEST 55 tests, 0 failures, 0 errors, 4.0 s); `tools/tests/build_axiomc` PASS (SELFTEST 93 tests, 0 failures, 0 errors, 11.5 s); `tools/tests/gatecheck` PASS (SELFTEST 39 tests, 0 failures, 0 errors, 25.1 s); `tools/tests/memsched` PASS (SELFTEST 46 tests, 0 failures, 0 errors, 15.6 s); `tools/tests/taskgate` PASS (SELFTEST 57 tests, 0 failures, 0 errors, 121.9 s)
+archcheck: clean (exit 0) archcheck: 292 files scanned, 0 violations
+smoke-check (tests/smoke.list): OK; est. worst-case draw 90 s
+memgate: PASS (exit 0, 9.6 s, milestone M2)
+
+### memgate (`tools/memgate.py`, corpus small, milestone M2)
+
+| workload | arenas MiB (vs baseline) | heap_peak MiB | rss MB (vs baseline) | cap | status |
+|---|---|---|---|---|---|
+| b1_hello_O0 | 0.13 (+1.7 %) | 0.85 (+0.1 %) | 11.4 (-0.9 %) | rss_mb<=32 | PASS |
+| b1_hello_O1 | 0.13 (+1.7 %) | 0.85 (+0.1 %) | 11.7 (+0.0 %) | rss_mb<=32 | PASS |
+| b2_json_fmt_O1 | 13.42 (+0.7 %) | 24.94 (+1.5 %) | 39.2 (+1.6 %) | rss_mb<=64 | PASS |
+| b3_intrinsic_ops_O1 | 17.63 (+0.2 %) | 45.74 (+0.0 %) | 59.0 (+0.0 %) | rss_mb<=128 | PASS |
+| b4_gen_large_O1 | 8.34 (+1.5 %) | 27.07 (+0.5 %) | 60.8 (+0.8 %) | rss_mb<=192 | PASS |
+
+MEMGATE PASS (5 workload(s))
+
+axtest: `TOTAL 451 PASS 450 FAIL 0 SKIP 1 XFAIL 0` (exit 0)
+
+TASKGATE T651f exit=0
+
+### Closing checks
+
+- `taskctl.py changes T651f` (02:22): 15 stage lines, no REFUSED (the one "ignored line" is the report's STATUS line).
+- Main tree against the gated snapshot: equal except `tools/bootstrap.py`, which in the main tree also carries the one
+  smoke-set line of commit 3e54a7fa (already in HEAD). The other dirty files of the main tree belong to other tasks.
+- Acceptance 1: no `@link`/`extern "system"` declaration in `compiler/`; full chain fixed point; `--mem-report` fields as
+  HEAD. The `--low-memory` self-compile fixed point is moved to T651g (not verified here).
+  Acceptance 2: verified in WSL. Acceptance 3: `tests/driver/default_target` (native leg proven live by mutation).
+  Acceptance 4: gate, warnings none seen in the build, archcheck clean, report present.
+
+## Follow-ups (none blocking)
+
+1. A source file without extension is overwritten by the default Linux output name: `run --target x86_64-linux noext`
+   (new way) and `build --kind=exe --target x86_64-linux noext` (already on HEAD; on a Linux host `build --kind=exe noext`).
+   Refuse an output path that equals an input.
+2. `run --target <foreign> --json` prints two JSON documents on stderr (the build's and the refusal's).
+3. `build --target x86_64-linux .` in a directory without a manifest: `AX_IO_WRITE_FAILED` on `./.`.
+4. A package whose non-main module calls `std.io.println` fails the whole (non `--low-memory`) build with
+   `AX_LINK_UNDEFINED_SYMBOL println`; the same on HEAD. Worth its own task.
+5. `tests/ui/linux_target` expects a Windows host (its `run` case fails on a Linux host).
+6. `tools/ci_hosted.py --check` and `test_ci_hosted.py` fail on this machine because of locally recorded durations over
+   120 s (ids outside this change set).
+
+## Files changed
+- _workspaces/reports/T651f-qa.md
+
+(The test `tests/driver/default_target/qa_refuse_names_built_file.{py,test}` was added by QA in round 0 and is listed in
+the implementer's report.)
+
+VERDICT: PASS round=1

@@ -31,18 +31,24 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-26 00:36. The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 1d80f011.
+State of 2026-12-26 03:10 (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 3e54a7fa.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651f | the compiler itself without direct kernel32 calls; default target = host; runs on Ubuntu | fix round 1 complete, check round 1 running | verdict -> accept -> T651g |
+| T651g | the compiler compiles itself on Ubuntu, same bytes as on Windows | started 02:23 (T651f accepted: 48995a38) | work -> check (opus) -> accept -> T651h, T651i |
 | T558i | a closure that moves a capture out is called once only | fix round 2 (opus): built, task gate running (`artifacts/T558i/gate-round2.log`) | check round 2 (opus) -> accept -> T799p |
 | T799l | local variables in registers at -O1 | code complete, last fuzz, planted faults and timing running | check -> accept -> sweep 17 |
 | T651p | Windows std: file tables not in the environment | in work | check (opus) -> accept only after T799p |
 
-Then: T651g first (Linux), T799p (one `static` makes builds slow, the Linux build most), sweep 17 (`fullrun.py due`), T799f, T799i.
+Then: T799p (one `static` makes builds slow, the Linux build most), sweep 17 (`fullrun.py due`), T799f, T799i.
 
 ## Open findings without a task (for the architect)
+
+From the check of T651f (2026-12-26), all also on HEAD before it unless noted:
+- A package whose non-main module calls `std.io.println` fails the normal build with `AX_LINK_UNDEFINED_SYMBOL println` (see T651o).
+- A source file without an extension is overwritten by the default Linux output name (`build --kind=exe --target x86_64-linux noext`, new: `run --target`): refuse an output equal to an input.
+- `run --target <foreign> --json` prints two JSON documents; `build --target x86_64-linux .` without a manifest: `AX_IO_WRITE_FAILED` on `./.`.
+- `tests/ui/linux_target` assumes a Windows host (T651i). `tools/ci_hosted.py --check` fails on this machine because of recorded durations.
 
 Open points for the board (no task yet unless noted). Batch arch-findings-1225 made T534a, T558m–T558p, T599d–T599h, T651n–T651p, T799o; see `_workspaces/reports/arch-findings-1225.md`:
 - (now T798) tests/selfhost/fixedpoint/fixedpoint.test fails on main since T794 (T558b agent's finding, not re-run by the orchestrator): the oracle calls

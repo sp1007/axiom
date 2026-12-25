@@ -300,13 +300,58 @@ The programs of A, B and C, reduced: `run/closure_capture/` `refill_to_thread`, 
 blocks, generic functions, closures and threads. An accepted program must create and drop each value once and print only live values; a
 refused one is compared with HEAD. On round 1 it reports 15 of 40 programs.
 
-### State 23:50, 2026-12-25 (to be replaced by the final checks)
+### Checks of round 2 (snapshot on HEAD 1d80f011 plus the files below)
 
-- Sources final. Snapshot on HEAD 1d80f011 (with the `impl_list_push` fix): `FIXED-POINT (O1) OK` sha256 6acfdd1f5b1b9956, `STAGE0-GUARD OK`
-  (`_workspaces/artifacts/T558i/build-round2.log`).
-- Running: the task gate (`gate-round2.log`), then `axtest std/ examples` (`std-round2.log`), then the fuzzers with the final compiler.
-- Done with the mutation build of the final sources: `closure_capture` tests 0 failing; `fuzz_esc.py` 10000 700: 0 bad.
-- Left: read these results, write the checks and the mutation table here, last line COMPLETE.
+| Command | Result |
+|---|---|
+| `python tools/build_axiomc.py` | `FIXED-POINT (O1) OK` sha256 6acfdd1f5b1b9956, `STAGE0-GUARD OK`, exit 0 (`_workspaces/artifacts/T558i/build-round2.log`) |
+| `python tools/taskgate.py --task T558i --changed @changed-round2.txt --compiler build/axiomc2.exe --build-dir build --exclude-requires axiom0-internal -j 2` | exit 0: TOTAL 1803 PASS 1786 FAIL 0 SKIP 17; BASELINE OK; archcheck 292 files, 0 violations; no own WEAK-NATIVE test (`gate-round2.log`) |
+| memgate, small (in the gate) | PASS, 5 of 5; largest: `b4_gen_large_O1` arenas +1.5 % (limit 2 %), as in round 1 |
+| `python tools/axtest.py --compiler build/axiomc2.exe -j 2 std/ examples` | TOTAL 932 PASS 931, one timeout: `std/float_fmt/qa_adv.ax` in the interpreter, limit 900 s. Not from this task: alone it passes in 754 s with this compiler and in 871 s with a compiler without this task, and both take the same time for the same 20 million steps. The limit is too tight for this machine under load |
+| `fuzz_esc.py 100 1500` | 0 bad. Mutation build before the change to one trial for each function |
+| `fuzz_esc.py 10000 700` | 0 bad. Mutation build of the final sources |
+| `fuzz_esc.py 20000 150 native`, final compiler | 0 bad |
+| QA's `fuzz.py`, `fuzz2.py`, `fuzzu.py`, 60 seeds each, final compiler | 0 findings |
+| QA's 122 hand-written programs of A, B, C and `g*` (`three.py`, build before the one-trial change) | refused now and accepted at HEAD: 13, each drops or reads a value wrongly at HEAD |
+
+Not run: `memgate --corpus full`, the full `tests/selfhost` suite, targets other than Windows x64.
+
+### Mutations of round 2
+
+One switch per rule in a separate build, interpreter only. Rules 1-30 of the earlier rounds ran again: all caught, except 11, which only
+native code shows (`same_signature`: exit 139 with the rule off, run by hand). Mutations 1-55 ran before the change to one trial for each
+function; 42, 44, 56 and 57 ran on the final sources.
+
+| Rule turned off | Failing tests |
+|---|---|
+| 31, 32 the guess is taken back; any view is kept | `refill_fn_mut` and more |
+| 34 async functions are a way out | `refill_unknown_callee_err`, `refill_leaves` |
+| 35 a changed variable is held by `mut_view` | `refill_conflict_err` |
+| 37 parameter types follow the mode | `form_drop_err`, `refill_branch_err` and more |
+| 41 always keep the view (round 1) | `refill_thread_twice_err` and more |
+| 42 the trial | `refill_conflict_err`, `refill_outlives`, `refill_outlives_call` |
+| 44 trait methods are a way out | `refill_trait_method` (added because this one was not caught) |
+| 45 search in the bodies of called functions | `refill_hidden_err` and more |
+| 46 store through a view | `refill_slot_err` |
+| 47 awaited future | `refill_awaited_err` |
+| 48 inner closures are searched | `qa_thread_nested`, `refill_leaves`, `refill_scoped_inner` |
+| 50 `mut` parameter (finding B) | `qa_thread_nested`, `refill_in_thread` |
+| 51 open mode in the solver (finding C) | `qa_fn_mut_refill`, `refill_fn_mut`, `refill_fn_mut_send` |
+| 52 bounds asked again | `refill_part_fn_mut_err` |
+| 53 function value | `refill_fn_value_err` |
+| 54 types of generic calls in the trial | `refill_outlives_call` |
+| 56 put the captures back after a conflict | `refill_conflict_err`, `refill_outlives`, `refill_outlives_call` |
+
+**Not caught by a test:** 33 (the closure must be found where it is made), 36 and 40 (only the text of an error), 38 (the same result
+either way), 39 (instances made before the decision: no program found that shows it), 43 (closure result) and 49 (raw pointer): another
+rule catches the same programs, 55 (a type that typeck left open counts as a way out: no program found), 57 (decide one by one at once:
+must give the same result, only slower). 33, 39, 43, 49 and 55 are a second net; if one is wrong, no test here says so.
+
+### Follow-ups of round 2 (not changed here)
+
+1. The hidden drop flag for `--panic unwind` (round 1) and the older defect h, both as above.
+2. `std/float_fmt/qa_adv.ax` needs a higher `timeout:` or fewer cases.
+3. A function with a conflict and very many refilling closures is slow to check (table above).
 
 ## Files changed
 
@@ -490,4 +535,4 @@ refused one is compared with HEAD. On round 1 it reports 15 of 40 programs.
 - tests/ui/closure_capture/unwind_step_err.ax
 - tests/ui/closure_capture/used_after_err.ax
 
-STATUS: IN PROGRESS round=2
+STATUS: COMPLETE round=2

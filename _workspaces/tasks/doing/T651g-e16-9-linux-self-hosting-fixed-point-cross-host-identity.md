@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T651f, T651a]
 priority: 12
-status: todo
-attempts: 0
-paths: [compiler/elf, compiler/driver/target_linux.ax, std/sys/linux, tools/bootstrap.py, tools/build_axiomc.py, tests/build_native/linux_host]
+status: doing
+attempts: 1
+paths: [compiler/elf, compiler/driver/target_linux.ax, std/sys/linux, tests/perf/memory/stage1_stubs.txt, tools/bootstrap.py, tools/build_axiomc.py, tests/build_native/linux_host]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-TGT-106]
 timeout_min: 300
+started: 2026-12-26 02:23:34
+agent: T651g-impl
 ---
 # T651g — E16.9 — axiomc compiles itself on Linux; output identical to the Windows-hosted compiler
 
@@ -45,3 +47,4 @@ timeout_min: 300
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-26 02:23:34 started (attempt 1) T651g-impl
