@@ -25,6 +25,7 @@ No thread reads a variable whose owner is gone. Reproduced 2026-12-25; `check` a
 | `fn go<F: FnOnce<i32> + Send>(f: F) -> JoinHandle<i32> { spawn(f) }`, called with `\|\| w.x` for a local `w` (`g2_gend_read.ax`) | reads 65537 instead of 1 |
 | the same with `let o = w; w = step(o)` in the closure (`g2_gen_let.ax`) | drops a garbage value |
 | the same with `w.x = ..` (`g2_gen_mut.ax`) | writes into a dead frame |
+| a guard whose `Drop` starts the thread: `struct Later<F: FnOnce<i32> + Send> { f: Option<F> }`, `drop` does `spawn(q)`, the closure holds a view of a local (`let old = w; w = step(old)`, or only reads `w.x`) | the thread runs after the frame of `w` is gone; no call of `spawn` is seen at the caller (T558i-qa round 2, finding D) |
 | scoped: `scope(\|s\| { let mut w = mk(1); let h = s.spawn(\|\| .. w ..); 0 })` (`g6_let_inner.ax`, `g6_mut_inner.ax`) | the thread runs after `w` was dropped |
 
 The direct forms `spawn(|| ..)`, `spawn(c)` and `spawn(id(|| ..))` are refused correctly.
@@ -33,6 +34,9 @@ The direct forms `spawn(|| ..)`, `spawn(c)` and `spawn(id(|| ..))` are refused c
 - **First run the programs on the HEAD that contains T558i.** Its fix rounds touch the same code and may have closed a part. What is closed gets only the regression test.
 - The decision belongs to the boundary: a value that is given to an unscoped thread, task or fibre may not contain a view of a local, whatever way it took (type parameter, struct field, return value, `Box`, tuple, several generic functions,
   a trait method). Check after the capture modes are final. When a type parameter flows into `spawn` inside a generic function, the caller's concrete argument is checked and the error stands at the caller.
+- A `Drop` impl is a function like the others: when the glue of a type gives a type argument to a thread, the concrete argument is checked where the value is made or dropped. Test it with the guard as a local, in a field, in `Option` / `Box`, dropped by `drop(g)`, by assignment and at the end of the scope.
+  `tests/run/closure_capture/qa_drop_starts_thread.ax` (T558i) is the right counterpart: that closure owns `w`.
+- T558r relies on this check to be complete ("no error" means that a view may stay): what it cannot see through is refused, with the variable named.
 - A scoped thread may use variables that outlive the call of `scope`, not variables of the scope closure itself.
 - The compiler decides this alone: no new bound, marker or annotation for the user (REQ-OWNER-014). `AX_CONC_ESCAPING_VIEW` names the captured variable and says what to write: move or clone the value into the closure, or declare it before `scope`.
 - The same question for `async` tasks (`spawn` of a future), channels and `static mut` / global stores of a closure: test them; fix them here when the cause is the same, otherwise report them.
@@ -51,3 +55,4 @@ The direct forms `spawn(|| ..)`, `spawn(c)` and `spawn(id(|| ..))` are refused c
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the check of T558i, round 1; reproduced)
+- 2026-12-26 architect (unblock-T558i, ADR-0070): route through a `Drop` impl added; T558i no longer turns owned captures into views, so it closes none of these programs

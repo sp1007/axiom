@@ -6,13 +6,15 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T558i]
+depends: [T799n]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/own/unsafe.ax, tests/perf/typeck_scaling]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
+started: 2026-12-26 03:46:09
+agent: T799p-impl
 ---
 # T799p — E18.8 — One `static` item makes the ownership checks walk all items for every path
 
@@ -39,3 +41,5 @@ this task, or each bootstrap and the CI become as slow.
 
 ## Log
 - 2026-12-25 created by the orchestrator (finding of T799l and T651f, checked in the source and in both bundles)
+- 2026-12-26 orchestrator: T799p goes first; T558i (blocked after its third check, change set parked) rebases on it
+- 2026-12-26 03:46:09 started (attempt 1) T799p-impl

@@ -56,7 +56,10 @@ Reinitialization restores ownership only for the assigned path, never for a wide
 A closure whose body moves a captured value out, and does not store a new one on every path, can be called once: the call uses the closure up, a
 second call is `AX_MOVE_USE_AFTER_MOVE`. The compiler finds this out from the body, for every form of use; the programmer writes no annotation. Such a
 closure satisfies `FnOnce`, not `Fn` or `FnMut`, and is not `Copy`. The error names the captured value and what to write (`view(w)`, `w.clone()`). A
-body that only reads its captures, or moves and refills them (`w = step(w)`), can be called as often as wanted. (T558i; refill with `--panic unwind`: T558o.)
+body that only reads its captures, or moves and refills them, can be called as often as wanted. (T558i; refill with `--panic unwind`: T558o.)
+Two steps (ADR-0070): with T558i `let old = w; w = step(old);` and `w = w.next()` can be called often, while `w = step(w)`, which passes the variable itself to a call, still
+moves `w` into the closure and is called once, with an error that says what to write; T558r accepts it too. The compiler may turn a captured view into an owned value, never the
+reverse, unless every ordinary check of the function accepts the view (T558r).
 
 ### AXS-OWN-007: Path Sensitivity at Control-Flow Joins
 Ownership analysis must track state across branches. If a place is `OWNED` on one branch and `MOVED` on another, its state at the join point is conditionally moved, and any subsequent unconditional read is invalid without reinitialization.

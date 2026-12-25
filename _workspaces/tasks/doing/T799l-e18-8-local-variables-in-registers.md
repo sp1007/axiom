@@ -41,11 +41,16 @@ escape one vreg. Single runs: the compiler built with it compiles the bundle in 
 - b2_json_fmt_O1 arenas are close to the memgate limit.
 
 ## Acceptance
-- [ ] The generator finds a planted fault for each kind of fixed-register instruction (one wrong clobber mask at a time, in a private copy).
+- [ ] For each kind of fixed-register instruction a planted wrong mask is found, by the generator or by the semantic opcode test `tests/run/tls_clobber/opcode_semantics` (one wrong mask at a time, in a private copy); the report says which one finds it. (Changed 2026-12-26 by the orchestrator, see Decision.)
 - [ ] Interpreter, `-O0` and `-O1` agree on a random program generator (at least 2000 programs, seeds in the report) and on `tests/run/slot_to_register`, which has a test per item above.
 - [ ] `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; memgate PASS; build time of the largest function in the report.
-- [ ] `tools/bench/vs_c` before and after; CPU time of a self-build at least 30 % lower (alternating runs).
-- [ ] Task gate passes, and the complete `non-selfhost` set runs once with this compiler, because every program changes; report `_workspaces/reports/T799l-report.md` with exact `## Files changed`.
+- [ ] `tools/bench/vs_c` before and after; CPU time of a self-build lower than before in alternating pairs, with the median in the report. (Was: at least 30 % lower. Changed 2026-12-26, see Decision.)
+- [ ] Task gate passes, and the complete `non-selfhost` set ran once with this change set; the run on the final compiler is sweep 17, started directly after the accept; report `_workspaces/reports/T799l-report.md` with exact `## Files changed`.
+
+## Decision (orchestrator, 2026-12-26, after the implementation report)
+Two points were not met as they were written; both are changed openly instead of being counted as met.
+- 30 % less self-build time came from single runs of T799j under changing load (196 s against 108 s). Ten alternating pairs give a median of 13 % less. The change is still worth having: 16 % smaller compiler, 6 to 54 % less time in 15 of 17 small programs. The rest of the compile time belongs to T799f, T799i, T799p.
+- For MUL, DIV, IMUL1, SAR, SHR, SETCC, CMOVCC, CMPXCHG, XADD, XCHG, FPREM, F2I128 and vector operations a wrong mask does not change any generated program, because the neighbouring moves keep the allocator away. A program generator cannot find what does not change the code; the opcode test decodes the bytes and does find it.
 
 ## Log
 - 2026-12-24 created by orchestrator (T799j prototype)
