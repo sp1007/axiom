@@ -9,6 +9,7 @@ T799e (`scratchpad/T799/base.exe`): paths 55.95 > 12, impls 23.77 > 8.
 
 ## Files changed
 - compiler/traits/solver.ax
+- compiler/types/check/calls.ax
 - compiler/types/check/items.ax
 - compiler/types/check/patterns.ax
 - tests/perf/typeck_growth/typeck_growth.py
