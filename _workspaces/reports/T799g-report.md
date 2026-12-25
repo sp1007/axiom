@@ -1,13 +1,47 @@
 # T799g report — method calls do not walk all impls
 
-State (10:30): third version compiling (`b_new4.log`); side-by-side debug build `dbg3.exe` runs over all tests (`cmp_all3.log`).
-Next: scale measurement with old.exe/new3.exe, identity of the bundle (-O0, -O1), full build in the snapshot, taskgate, memgate.
-Scratch: C:/Users/sp/AppData/Local/Temp/claude/s/392722426017/scratchpad/T799g (`refresh.sh` makes new.ax/dbg.ax bundles, `b1.sh NAME` compiles
-one with seed.exe, `locked.sh 2500 CMD` runs under the build lock; old.ax/old.exe = HEAD 998051fc; dbg = old and new lookup compared, crash
-on a difference; `cmpall.py OLD NEW ROOT PATTERN...` compares `check`).
+STATE: @STATE@
 
-Second version: typeck of scale_4x 19.98 s -> 2.75 s; dbg1 on tests/ui + tests/verify: 873 files, 0 differ.
-typeck_scaling fails on the compiler before T799e (`scratchpad/T799/base.exe`): paths 55.95 > 12, impls 23.77 > 8.
+## Change
+- `compiler/traits/solver.ax`: `ImplIndex`. The impls are grouped by the head of their registered self type (definition of a struct or enum,
+  number of tuple fields, else the `TypeId`). `find_method_in_scope` and `find_generic_trait_of_method_impls` read the bucket of the receiver, the
+  bucket of its pointee (a `view` receiver) and the impls without a registered type, merged in item order. A bucket is a superset: the old
+  test (`receiver_matches_impl_self`) and the old counting, ambiguity and default-instance rules run on every candidate, unchanged.
+- Blanket impls (`impl<T> Tr for T`) need no list of their own: `receiver_matches_impl_self` accepts them only for a receiver with the same `TypeId`
+  (a type parameter). They have the `TypeId` bucket. Existing behaviour, kept: such an impl gives no method to a concrete receiver.
+- Traits are candidates only for a generic receiver or a coroutine, as before; the method name is tested before the bounds.
+- `pre_find_method_types` (patterns.ax) resolves every self type when the index is built. After that it resolves again, for every call and in
+  item order, only the impls whose resolution left something behind (a diagnostic, inference variables, pending literal checks).
+- `tc_method_impl_matches_receiver` (items.ax) and the new `tc_fn_owner` (calls.ax, around `tc_fn_enclosing_impl`) take the owner of a method from the
+  index: the first impl in item order, by node or by function symbol. No entry means the old walk, never "no match".
+- `TraitMemo` (solver.ax): `find_trait_item` walks all items for every `impl Trait for`. One pass asks once per different trait path. Used by the index,
+  `check_impl_supertraits`, `check_send_share_impl_safety`, `tc_instantiate_default_methods` (items.ax), `mono_seed_hir_items` (mono.ax).
+- `traits_check_overlap` compares the same pairs in the same order, from an array of the trait impls instead of the item list.
+
+## Why the index cannot be stale
+It is found by the address of the `HirFile` in `thir.expr_methods` (scheme of `mb_item_cache`), so a new THIR has none. Every reader asks
+`impl_index_is_current`; if that fails, or there is no index, it walks all items as before.
+- Derived impls are made in `compiler/syntax/derive.ax`, before HIR; renamed `drop` members and default-method instances in `typeck_into` before pass 1a.
+  No lookup runs before that. Bodies of derived methods (`derive_ops.ax`) add statements, not items.
+- During body checking only closures are added: functions at the end of the list. `is_current` follows the tail; an impl or trait there, or another
+  list head, makes the index stale. Instances of generic functions, multiversion clones and async `impl Future` items come after type checking.
+- The self type of an impl changes once, from "not registered" to its type (pass 1b). An impl without a type is a candidate for every
+  receiver, so an early index is slow, not wrong; `impl_index_refresh` builds it again when types have arrived.
+- Aliases and associated types: the bucket uses the registered (resolved) type, not the text. Imports and visibility play no part in this lookup, before or after.
+- Primitives, arrays, slices, closures, functions, `dyn`: matched by equal `TypeId` only, which is the bucket. Auto-deref happens in the callers.
+- `TraitMemo` compares the whole input of `find_trait_item`: symbol, written name, and the definition recorded by name resolution (domain, module, own
+  name; scope and imports are decided there). It lives in one pass, or in the index and under its check.
+
+## Evidence
+Scratch directory: C:/Users/sp/AppData/Local/Temp/claude/s/392722426017/scratchpad/T799g. old.exe = HEAD 998051fc, new3.exe = this change, both compiled by the same compiler.
+@EVID@
+
+## Still open
+- Exponent: `find_orig_impl_member_with_thir`, called by `check_intrinsic_hir` (items.ax) for every function, is what remains: 66 % of typeck at 1600 units,
+  nothing else is above 5 %. It is cause 3 of the T799 profile and belongs to T799f. T799f can use `impl_index_fn_owner`, `impl_index_member_owner` and
+  `trait_memo_find` from solver.ax.
+- `check_expr_method_call` walks the items for a `const`/`static` of the same name when the receiver is a type name (`S.new()`). Not measured, not changed.
+- An operator or index expression on a user type builds no index; it uses the one of an earlier method call, else it walks (coercion.ax, exprs.ax).
 
 ## Files changed
 - compiler/traits/mono.ax

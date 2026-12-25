@@ -199,7 +199,8 @@ pub const MOVED_BY_PANIC: u8 = 2u8;   // filled again, unless a panic comes firs
 
 // `moved[k] != 0`: the body gives away (a part of) capture `k`, which it holds by view (`MOVED_*`). `places`: the `place_count` places
 // (addresses of `MirPlace`) that are moved out somewhere. `gone`: which of them are empty at the point the visitor has
-// reached, moved out and not stored into since, as bits in `words` words; no words while the places are collected.
+// reached, moved out and not stored into since, as bits in `words` words, and after them, in as many words, which may
+// be full; no words while the places are collected.
 pub struct CaptureMoves {
     pub count: usize,
     pub once_params: u32,
@@ -239,6 +240,10 @@ unsafe fn capture_usize_at(base: *mut usize, i: usize) -> *mut usize {
 unsafe fn capture_is_gone(m: *mut CaptureMoves, i: usize) -> bool {
     let w: u64 = *own_u64_at_mut((*m).gone, i >> 6usize);
     (w & (1u64 << ((i & 63usize) as u64))) != 0u64
+}
+
+unsafe fn capture_may_be_full(m: *mut CaptureMoves, i: usize) -> bool {
+    (*own_u64_at_mut((*m).gone, (*m).words + (i >> 6usize)) >> ((i & 63usize) as u64)) & 1u64 != 0u64
 }
 
 unsafe fn own_state_ptr_at_mut(base: *mut *mut OwnStateInfo, idx: usize) -> *mut *mut OwnStateInfo {
@@ -1009,8 +1014,11 @@ fn own_note_capture_move(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
         return;
     }
     unsafe {
+        let bit = 1u64 << ((i & 63usize) as u64);
         let w = own_u64_at_mut((*v.moves).gone, i >> 6usize);
-        *w = *w | (1u64 << ((i & 63usize) as u64));
+        *w = *w | bit;
+        let f = own_u64_at_mut((*v.moves).gone, (*v.moves).words + (i >> 6usize));
+        *f = (*f) & (~bit);
     }
 }
 
@@ -1085,19 +1093,15 @@ fn own_drop_finds_nothing(v: view<OwnVisitor>, bb: view<MirBb>, place: view<MirP
         return own_moved_in_block(v, bb, place.local.v);
     }
     let n: usize = unsafe { (*v.moves).place_count };
-    let mut found = false;
     let mut i: usize = 0;
     while i < n {
-        if unsafe { capture_is_gone(v.moves, i) } {
-            let p = unsafe { capture_place_at(v.moves, i) };
-            if !(unsafe { own_place_covers(view(*p), place) }) {
-                return false;
-            }
-            found = true;
+        let p = unsafe { capture_place_at(v.moves, i) };
+        if (unsafe { own_place_covers(view(*p), place) }) && !(unsafe { capture_may_be_full(v.moves, i) }) {
+            return true;
         }
         i = i + 1;
     }
-    found
+    false
 }
 
 // Is the last thing that `bb` does with `local` a move of the whole value?
@@ -1152,13 +1156,14 @@ fn own_note_capture_store(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
     let n: usize = unsafe { (*v.moves).place_count };
     let mut i: usize = 0;
     while i < n {
-        if unsafe { capture_is_gone(v.moves, i) } {
-            let p = unsafe { capture_place_at(v.moves, i) };
-            if unsafe { own_place_covers(place, view(*p)) } {
-                unsafe {
-                    let w = own_u64_at_mut((*v.moves).gone, i >> 6usize);
-                    *w = *w ^ (1u64 << ((i & 63usize) as u64));
-                }
+        let p = unsafe { capture_place_at(v.moves, i) };
+        if unsafe { own_place_covers(place, view(*p)) } {
+            unsafe {
+                let bit = 1u64 << ((i & 63usize) as u64);
+                let w = own_u64_at_mut((*v.moves).gone, i >> 6usize);
+                *w = (*w) & (~bit);
+                let f = own_u64_at_mut((*v.moves).gone, (*v.moves).words + (i >> 6usize));
+                *f = *f | bit;
             }
         }
         i = i + 1;
@@ -1230,20 +1235,23 @@ pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<Str
     path_ctx_free(mut_view(ctx));
 }
 
-// Follows the places of `rec` through the body: a forward may-analysis of `gone`, one row of words for each block.
+// Follows the places of `rec` through the body, forward, with two bits for each place: it may be empty, it may be full.
+// One row of words for each block, the first half for "empty", the second for "full".
 fn own_capture_flow(body: view<MirBody>, v: mut_view<OwnVisitor>, rec: *mut CaptureMoves) {
-    let words: usize = ((unsafe { (*rec).place_count }) + 63usize) >> 6usize;
+    let half: usize = ((unsafe { (*rec).place_count }) + 63usize) >> 6usize;
+    let words: usize = half + half;
     let cells = mul_usize(body.bb_count + 1, words);
     let rows = unsafe { heap_alloc(mul_usize(cells, 8), 8) } as *mut u64;
     let mut i: usize = 0;
     while i < cells {
-        unsafe { *own_u64_at_mut(rows, i) = 0u64; }
+        // At the start every capture is full.
+        unsafe { *own_u64_at_mut(rows, i) = if i >= half && i < words { ~0u64 } else { 0u64 }; }
         i = i + 1;
     }
     let now = unsafe { own_u64_at_mut(rows, mul_usize(body.bb_count, words)) };
     unsafe {
         (*rec).gone = now;
-        (*rec).words = words;
+        (*rec).words = half;
     }
     let mut again = true;
     while again {
