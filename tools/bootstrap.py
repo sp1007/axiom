@@ -912,6 +912,7 @@ STAGE0_SMOKE_SET = (
     "tests/run/str/hello.ax",
     "tests/run/basic/001-return.ax",
     "tests/run/basic/002-arithmetic.ax",
+    "tests/run/impl_lists/several_impls_run.ax",
     "tests/conformance/p5/0114_prog_a_hello.ax",
     "tests/conformance/p7/0017_generic_001_identity.ax",
     "tests/opt/const_fold_run.ax",
