@@ -104,7 +104,88 @@ Result of round 0: FAIL.
 
 ## Round 1
 
-IN PROGRESS. Finding 1 (blocking, regression against HEAD): taking the guess back (`ClosureCapture.lent`) for an inner closure that a
-spawned closure captures leaves a view of a dead stack frame in the thread: `thr_step.ax` (artifacts/T558i/qa1/g2_*.ax).
+PAUSED for quota on 2026-12-25; the verdict FAIL already stands because of finding A. "Left to do" is at the end.
+
+Snapshot `build-snap-T558i`, HEAD 1868617a plus the change set; `taskctl changes T558i`: no REFUSED line. Rebuilt first:
+`FIXED-POINT (O1) OK` sha256 9ce4aceaa9afabe2, `STAGE0-GUARD OK`, `BUILD-AXIOMC OK` (`_workspaces/artifacts/T558i/qa1-build.log`).
+Programs and scripts: `_workspaces/artifacts/T558i/qa1/` (`run.py <files>`, `AXC=<compiler>`). HEAD was compared through `head.exe`, the
+compiler of build-snap-T559a (HEAD 998051fc; that task changes only std).
+
+### Finding A (blocking, regression against HEAD): a thread uses a value of a function that has returned
+
+A closure with `w = step(w)` or `drop(w); w = new` that reaches a thread indirectly now holds a view of `w`. HEAD: the closure owns `w`,
+each value is dropped once. Now `check` accepts the program and the thread reads and drops dead stack memory.
+`g2_thr_step.ax`: `fn t() -> JoinHandle<i32> { let mut w = mk(1); let mut c = || -> i32 { w = step(w); w.x }; spawn(|| -> i32 { c() }) }`
+
+| | interp | -O0 | -O1 |
+|---|---|---|---|
+| HEAD | `n1 n2 d1 d2 v2` | the same | the same |
+| now | `n1 d1 n2 d1 v2` (1 dropped twice, 2 never) | `n1 d1 n65538 d65537 v65538` | `n1 d1 n4 d3 v4` |
+
+(Order of the lines of the two threads and the marker `v192` left out.) The same with:
+- the closure in a struct field `g2_fld_step.ax`, a tuple `g8_tup_step.ax`, an `Option` `g8_opt_step.ax`, through `Builder.spawn`
+  `g8_bld_step.ax`, through a generic `go<F: FnOnce<i32> + Send>(f)` `g2_gend_step.ax`; each also with `drop(w); w = new` where tried
+  (`g2_thr_drop`, `g2_fld_drop`, `g2_gend_drop`);
+- a scoped thread started with a local of the closure that `scope` calls: `g6_step_inner.ax`, `g6_drop_inner.ax`, `g6_*_innernest.ax`.
+
+Cause: `verify_closure_at_boundary` (`types/check/exprs.ax`) decides on the guess `CAP_MOVE` and sees no view. It clears `lent` only for
+the closure that is itself the argument of `spawn`; for a scoped spawn it keeps `lent`. `capture_decide` then turns the capture into a
+view, and nothing asks again. The spelling `let o = w; w = step(o)` is refused in the unscoped forms (`AX_CONC_ESCAPING_VIEW`, SPEC-30
+AXS-CONC-023). Direct `spawn(|| ..)`, `spawn(c)` and `spawn(id(|| ..))` are right.
+Suggestion: check for views at the boundary after the modes are final (that also closes new defect h), or clear `lent` in every closure
+that is reachable from the type at the boundary, and for a scoped spawn when the variable belongs to the scope closure.
+
+### Finding B (regression): correct program refused with an internal error
+
+`g2_in_step.ax`, `g2_in_drop.ax`: `spawn(|| -> i32 { let mut c = || -> i32 { w = step(w); w.x }; c() })` gives
+`AX_VERIFY_TYPE_MISMATCH: mutable borrow of immutable local in MIR`. HEAD accepts it, drops right.
+
+### Finding C: round 0 finding 2 is fixed for calls, not for `FnMut`
+
+`twice(|| -> i32 { w = step(w); w.x })` with `fn twice<F: FnMut<i32>>` is refused: `the trait bound is not satisfied`, without help
+(`g4_twice_step`, `g4_twice_drop`, `g4_wh_step`, `g4_wh_drop`, `g4_two_ord`). `let o = w; w = step(o)` is accepted (`g4_twice_let`). Cause:
+`satisfies_callable_bound` (`compiler/traits/solver.ax`, not in the task's `paths:`) reads the guessed mode during typeck. HEAD refuses it
+too. The report's "Typeck's guess is taken back" is not true for this consumer. `twice(|| eat(w))` rightly fails but with the same bare text.
+
+### Round 0 finding 1: fixed
+
+`m_65_eat2`, `cap65_box` refused at the second call; `cap65_once` right. 65, 130 and 200 values moved and refilled (`g7_mv*.ax`): all refilled
+is accepted with right drops; first, middle or last not refilled is refused with the right name. `caps_81_paths.ax` loses no coverage: 81 is
+above every old limit, and 201 captures through a thread, an `FnOnce` parameter, a field and an `await` (`g7_p_*.ax`) are right in 3 modes.
+
+### Limitation under `--panic unwind`: acceptable for this task
+
+It refuses, it never drops twice; the default is `--panic abort`; the message names the cause and a way out; the flag needs files outside
+the task. HEAD refuses the `w = step(w)` form in both strategies, and accepted `let o = w; w = step(o)` only with a double drop. The
+follow-up task must be filed. 21 bodies with panics at call 1, 2 or never, sync and async (`gen5.py`, compiler before the rebuild): no
+double drop; 18 reports were a slip of my marker text (`Dd1`), checked by eye; the script is corrected.
+
+### Other checks with no finding
+
+- `gen3.py`: about 45 programs: closures nested 2 and 3 deep, branches, match arms and values, loops with `break`/`continue`, fields, swaps,
+  generics, trait methods, async, arrays. Right or rightly refused (Box and Vec programs did not compile for reasons of my text: not tested).
+- `fuzz.py` seeds 20000-20149 with the rebuilt compiler: 150 programs, 0 findings; refill through a call argument counted as valid.
+
+### Notes, no fault of this task
+
+- `{ let mut w = ..; || { w = step(w); w.x } }` as a block value: HEAD accepts, now `AX_CAP_OUTLIVES_OWNER` (`g1_esc_*.ax`). Safe, and like `w.x = ..` at HEAD.
+- New defect h (HEAD has it, urgent, own task): a closure with a view capture passes into a thread through a generic function:
+  `fn go<F: FnOnce<i32> + Send>(f: F) -> JoinHandle<i32> { spawn(f) }` with `|| w.x` (`g2_gend_read`, `g2_gend_mut`, `g2_gen_*`), and a scoped
+  thread that outlives a local of the scope closure (`g6_let_inner`, `g6_mut_inner`).
+
+### Left to do
+
+1. Task gate: started in the snapshot, runs on in the background; result in `_workspaces/artifacts/T558i/qa1-taskgate.log` (not read to the end).
+2. Mutations of the `lent` rules (31-40) and of the old rules: sources and `mutrun.py` in the session scratchpad `T558i-qa/`; the build of
+   `mut.exe` was waiting for BUILD-LOCK. No mutation has run yet.
+3. `fuzz2.py`, `fuzzu.py` (seeds from 20000) and the corrected `gen5.py`: running, results in `qa1/f2.log`, `f3.log`, `g5b.log`.
+4. Snapshot refresh with the two new tests. `qa_thread_nested.ax` passes at HEAD in 3 modes and fails now (findings A, B);
+   `qa_fn_mut_refill.ax` fails at HEAD and now (finding C). Its expected output has not been seen from a compiler yet.
+
+## Files changed
+
+- tests/run/closure_capture/qa_thread_nested.ax
+- tests/run/closure_capture/qa_fn_mut_refill.ax
+- _workspaces/reports/T558i-qa.md
 
 VERDICT: FAIL round=1

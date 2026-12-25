@@ -1,7 +1,54 @@
 # T651f QA
 
-## Round 0
+## Round 0 (paused for quota at about 14:55, 2026-12-25; not finished)
 
-(in progress)
+### Findings so far
 
-VERDICT: FAIL round=0
+F1 (FAIL, confirmed): the refusal of `run` for a foreign target names the wrong file for a package whose
+`[package] name` differs from its directory (AXS-ELFS-059: "names the built file"; acceptance 3).
+- `compiler/driver/pipeline.ax`, `driver_refuse_run`: derives the output name from the input stem and passes that
+  name to `run_report_foreign_target`; `driver_execute_build` then replaces the default name by the manifest name
+  (`def_from_in` block, about line 14033), so the message is stale.
+- Repro: `pkgdir/axiom.toml` with `name = "otherName"`, two modules; `axiomc2 run --std-root=<std> --target
+  x86_64-linux pkgdir` from the parent directory: writes `otherName`, says "it is built: `pkgdir`" (the source
+  directory). With the Linux compiler and `--target x86_64-windows`: says `pkgdir.exe`, writes `otherName.exe`.
+- Test added: `tests/driver/default_target/qa_refuse_names_built_file.{py,test}` (fails on Linux in WSL as above;
+  not yet run through axtest on Windows).
+
+### Evidence so far
+
+- Provenance: `build-snap-T651f/build` compilers match the present sources: every file hash in the `inputs.json`
+  of axiomc1/axiomc2 matches, the Windows bundle regenerated now has sha256 `e7d362ed...` as recorded, the Linux
+  one `a360f93f...` as recorded for `build/linux/axiomc` (sha256 `c5df35cc...`). axiomc2 = axiomc3 (O1) =
+  `48847693...`. axiomc1 is the complete stage 1 (no stub strings). No rebuild needed.
+- `taskctl changes`: stage list only, no REFUSED line seen in the printed part.
+- `extern "system"` / `@link` declarations in `compiler/`: none (only comments and strings).
+- `stage1_stubs.txt`: one name removed (`mb_emit_storage_dead`); `reduced_compiler.test` passes in the QA gate.
+- `test_t651a.py` and the two selftest generators: no assertion removed or weakened (one added; target passed on).
+- `--low-memory` with the complete axiomc1 and with axiomc2 on `tests/modules/{hello,nested,reexport,mutual}`:
+  all build and run with the same exit codes; lm and whole images are identical between axiomc1 and axiomc2
+  (hello: lm differs from whole in both; still to compare with HEAD). A two-user-module package with a type error:
+  `--low-memory` exits 1 and writes no program (axiomc1 and axiomc2). `--mem-report` under lm and whole prints the
+  `total` line with non-zero OS counters (axiomc1: heap counters 0, as it is built by axiom0).
+- Observed, to compare with HEAD: a package whose non-main module calls `std.io.println` fails the whole (non-lm)
+  Windows build with `AX_LINK_UNDEFINED_SYMBOL println` (axiomc1 and axiomc2); with `--low-memory` it works.
+- WSL (Ubuntu-26.04), cross-built Linux compiler: `version`, `run` and `build` of Xin chao the gioi without options
+  (file mode 755), `default_target.py` PASS 11 cases.
+
+### Notes / follow-ups (not findings against this task)
+- Linux: `build <pkgdir>` without `-o` from the parent directory fails with `AX_IO_WRITE_FAILED` (default name
+  `<stem>` is the directory itself, AXS-ELFS-035); the same for `run --target x86_64-linux` on Windows for a package
+  without a manifest name.
+- Linux: `--mem-report` `peak_rss` = max(ws, commit) is the address space, not resident memory.
+
+### Left to check
+1. Task gate: running in the background (13+ of 249 at pause, no failure yet); output
+   `_workspaces/artifacts/T651f/qa-gate.md` / `.log`, JSON in the snapshot's `_workspaces/artifacts/`.
+2. HEAD compiler (998051fc): the queued build was neutralised for the pause. Restore
+   `<scratchpad>/T651f-qa/head/tools/build_axiomc.py.paused` to `build_axiomc.py`, then run
+   `<scratchpad>/T651f-qa/buildhead.sh`. Then `lm.py c2,head` (images and mem fields against HEAD) and the println case.
+3. Per-unit time, `AXIOM_LM_UNIT_IDX=0`, new against HEAD (under BUILD-LOCK).
+4. `b6_qa_gate.test` and `qa_encode_relocs_and_frames.ax` each alone, several times (after the gate).
+5. Native-evidence mutation proof; refresh the snapshot (copy logs out first) and run the added test with axtest.
+
+STATUS: IN PROGRESS (no verdict line yet; F1 already makes round 0 a FAIL)
