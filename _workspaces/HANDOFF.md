@@ -31,19 +31,19 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-26 05:00 (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 48995a38.
+State of 2026-12-26 05:50 (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 8118be2c.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651g | the compiler compiles itself on Ubuntu, same bytes as on Windows | **reached** at 48995a38 (A = B = C, both cross-host comparisons identical); change set is one test + report | check on the HEAD with T799p: cross build, WSL chain, the test, a mutated expectation -> accept -> T651h, T799q |
-| T799p | one `static` makes builds slow (Linux build 972-1175 s -> 406 s) | complete, check round 0 almost done | verdict -> accept |
-| T651p | Windows std: file tables not in the environment | complete, gate run green (2 unrelated failures explained in the report) | check (opus) -> accept only after T799p |
+| T651h | first compiler on a clean Ubuntu machine: seed in the repository, README steps | started 05:48 (T651g accepted 8b64879b: self-build on Ubuntu 4.5-5.5 min per stage) | work -> check (architect, opus) -> accept -> T651i |
+| T799q | the object check for Linux is quadratic | started 05:48 | check (sonnet) -> accept |
+| T651p | Windows std: file tables not in the environment | complete, gate run green (2 unrelated failures explained in the report) | check (opus) -> accept (T799p is in) |
 
 Not in work: T558i is back in todo after its third failed check, smaller scope (ADR-0070, `reports/unblock-T558i.md`), reusable patch in `parked/T558i-round2`; after T799p. T558q (a Drop that reads a view after its owner is gone, also on main) is urgent.
 
 Sweep 17 runs on a64bc7c4 without an agent: `sh _workspaces/artifacts/fullrun-17/run.sh` (restart continues from the cache), results in `suite.log`; afterwards `fullrun.py memgate`, `finish`.
 
-Then: T799q (Linux object check is quadratic), T799f, T799i.
+Then: T558q, T558i, T799f, T799i.
 
 ## Open findings without a task (for the architect)
 

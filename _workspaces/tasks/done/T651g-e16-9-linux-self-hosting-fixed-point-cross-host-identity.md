@@ -5,17 +5,17 @@ phase: P16-targets-platforms
 owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
-gate_model: opus
+gate_model: sonnet
 depends: [T651f, T651a]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [compiler/elf, compiler/driver/target_linux.ax, std/sys/linux, tests/perf/memory/stage1_stubs.txt, tools/bootstrap.py, tools/build_axiomc.py, tests/build_native/linux_host]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-TGT-106]
 timeout_min: 300
 started: 2026-12-26 02:23:34
-agent: T651g-impl
+finished: 2026-12-26 05:46:59
 ---
 # T651g — E16.9 — axiomc compiles itself on Linux; output identical to the Windows-hosted compiler
 
@@ -47,3 +47,5 @@ agent: T651g-impl
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-26 02:23:34 started (attempt 1) T651g-impl
+- 2026-12-26 orchestrator: gate_model opus -> sonnet (the change set has no product change, only a test; the proof is a script)
+- 2026-12-26 05:46:59 accepted by QA -> done
