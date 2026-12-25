@@ -118,3 +118,5 @@ diagnostic (now T534a). The Windows provider cuts paths at 1024 UTF-16 units wit
 - `tests/link/gnu_ld_t504/gnu_ld_t504_oracle.py` has a hand-written list of host providers without `os.ax` and `self_process.ax`; it passes today, use the directory scan of `tests/link/dll/gnu_ld_run_oracle.py` (T799m) there too.
 - The compiler cache (`default_compiler_cache_dir`) is never cleaned: 7.0 GB, 614 binaries (T799n).
 - Tier-1 sweep 17 is due on main 998051fc (`fullrun.py plan` lists the steps).
+- 2026-12-25 CI: `compiler/opt/escape/mod.ax:1147` reads through an untyped local taken from `members` (a field that points to its own struct); the frozen axiom0 mistypes that pattern. Check it in stage 1.
+- (T799p) one `static` item makes the ownership checks walk all items per path: the Linux cross build takes 890-1175 s instead of about 110 s. Accept T651p (statics in the Windows std) only after T799p.
