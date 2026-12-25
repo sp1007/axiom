@@ -3,7 +3,7 @@
 ## Design
 
 **One source: the MIR of the closure body, read by the visitor of the ownership check.** Typeck guesses a capture mode;
-its "owned" is only a guess, taken back before the walk (since fix round 1). After typeck and before anything uses a mode, `own_decide_captures` (`compiler/own/unsafe.ax`) builds the MIR of
+its "owned" is only a guess, taken back before the walk (since fix round 1; the last word is in fix round 2). After typeck and before anything uses a mode, `own_decide_captures` (`compiler/own/unsafe.ax`) builds the MIR of
 each closure body that holds a non-`Copy` capture by view and walks it with `own_visit_bb`, the function the ownership check itself
 runs. That visitor ignored moves whose place goes through a view: this was the hole. It now notes them, and a noted capture becomes
 `CAP_MOVE`. No list of syntax forms takes part. An operand counts as a move unless its type is known to be `Copy`; a place of unknown
@@ -153,6 +153,7 @@ Typeck still guesses `CAP_MOVE` for an argument of a call, but marks it (`Closur
 `return` of the body or used while it is missing, so a refill on one path only, an early return, a loop and `?` are refused
 (`refill_branch_err`, `refill_return_err`, `refill_loop_err`, `refill_try_err`); all paths refilled: `refill_paths`.
 
+(Replaced in fix round 2: this looked only at a closure written directly at the boundary, which is finding A.)
 A closure that leaves the function (`spawn`, return) must not hold a view of a local, so there the guess becomes final:
 `spawn(|| { w = step(w); w.x })` takes `w` along, as before (`verify_closure_at_boundary`).
 
@@ -262,32 +263,50 @@ does not leave a view of a dead frame. Typeck needs no special case at a boundar
 | `lir/builder.ax`, `verify/verifier.ax`, layout, interpreter | after MIR | final |
 | tests that run a phase directly after typeck (`selfhost/drop/qa_drop_all`) | typeck, then MIR | the guess "owned", which is a right program |
 
-### State at the pause (2026-12-25), to be replaced by the final text
+### One trial for each function, not for each closure
 
-Done:
-- Sources as in the main tree. Snapshot build: `FIXED-POINT (O1) OK` sha256 127fe158bbf7cff5, `STAGE0-GUARD OK` (`_workspaces/artifacts/T558i/build-round2.log`).
-- The last regression is fixed: a refilling closure passed through `id(c)` and leaving its block (`refill_outlives_call`). The trial check now
-  gives calls of generic functions their real types (`stay_bind_calls`).
-- All `closure_capture` tests pass in the interpreter with the mutation build without a switch. QA's programs `g*`: refused now and
-  accepted at HEAD are only programs that dropped or read a value wrongly at HEAD. `fuzz_esc.py` native, 40 seeds: 0 bad. QA fuzzers: 0 findings.
-- Mutations 31-55 ran. Not caught by the interpreter tests: 33, 36, 38, 39, 40, 43, 49, 55. 44 was not caught either; the new test
-  `refill_trait_method.ax` shows the difference by hand (`d1 d1 v2` with the rule off) and still needs a run through the runner.
+The first version ran rule 2 for every closure. `check` of a function with 80 refilling closures took 24 s to 39 s, also when each was called
+once, which HEAD accepts. Now all closures of a function are decided first as if no view gets in the way, and one trial shows if that is
+right. Only on a conflict the captures are put back and decided one by one (`capture_pass`: `DECIDE_ALL`, `TRY`, `RESTORE`, `ONE`).
 
-Running in the background when this was written, results not read:
-- task gate: `_workspaces/artifacts/T558i/gate-round2.log` (last line `EXIT n`);
-- mutations 11-30, then `fuzz_esc.py 100 1500`: `_workspaces/artifacts/T558i/r2/mut3.log`, `fz3.log`.
+| `check` | 20 closures | 80 closures |
+|---|---|---|
+| before | 1.0 s | 24.4 s |
+| now | 0.3 s | 2.0 s |
+| now, with one conflict in the function | 1.2 s | 21.2 s |
 
-Open problem found last: compile time. `check` of one function with n refilling closures, each called and passed to an `FnMut` parameter
-(`r2/perf20.ax`, `perf80.ax`): 1.0 s for 20, 24.4 s for 80. HEAD refuses these programs, so there is no HEAD time. Cause not measured yet;
-suspected: `stay_closure` and `stay_views_ok` build and check the whole function again for each closure.
+The last row is a limit that stays: a function with a conflict and very many refilling closures is slow. The time grows with the third power
+of their number.
 
-Next steps:
-1. Measure `perf80.ax` with n3.exe and `AXMUT` 0, 42 (trial off), 41 (always owned), and `perf80r.ax` (closures that only change a field).
-2. If the decision is the cause: decide all closures of one function together, one trial with all views, one by one only on a conflict.
-3. After a source change: `chk.sh`, new mutation build, `closure_capture` tests, snapshot, full build, gate again. Without one: read the
-   gate and the logs above.
-4. `axtest.py std/ examples`; QA fuzzers with the final compiler; final text here (checks, mutation table, limits, older defect h: not closed,
-   separate task); correct the round 0/1 sentences on `lent` and `verify_closure_at_boundary`; last line COMPLETE.
+### What a user sees, and limits
+
+- `scope(.., |s| s.spawn(|| { w = step(w); .. }))` takes `w` along, as at HEAD; reading `w` after the scope is refused, as at HEAD.
+- An `F: FnMut` or `F: FnMut + Send` parameter that is only called gets a view; one that hands the closure to a thread is refused, with the
+  variable named.
+- The closure stays owned, so it can be called once, when it goes to an async function, a function value, a trait method, or a slot
+  behind a view. Each is a refusal as at HEAD, no wrong program.
+- `--panic unwind`: as in round 1. The follow-up task (hidden drop flag) stays open.
+- **Older defect h is not closed.** A closure that never gives `w` away and only reads or changes it by view still reaches a thread through a generic
+  `Send` function, or a scoped thread outlives a local of the scope closure. HEAD does the same. It needs a rule for `Send` of views,
+  not for the capture mode, so it stays the separate task.
+
+### Tests
+
+The programs of A, B and C, reduced: `run/closure_capture/` `refill_to_thread`, `refill_scoped_inner`, `refill_in_thread`, `refill_fn_mut`,
+`refill_fn_mut_send`, `refill_outlives`, `refill_outlives_call`, `refill_stays`, `refill_leaves`, `refill_trait_method`, `copy_arg_thread`, and QA's
+`qa_thread_nested`, `qa_fn_mut_refill`; `ui/closure_capture/` ten `refill_*_err`.
+
+`fuzz_esc.py` (`_workspaces/artifacts/T558i/r2/`) is the test that would have found A: it takes a refilling closure at random through wrappers,
+blocks, generic functions, closures and threads. An accepted program must create and drop each value once and print only live values; a
+refused one is compared with HEAD. On round 1 it reports 15 of 40 programs.
+
+### State 23:50, 2026-12-25 (to be replaced by the final checks)
+
+- Sources final. Snapshot on HEAD 1d80f011 (with the `impl_list_push` fix): `FIXED-POINT (O1) OK` sha256 6acfdd1f5b1b9956, `STAGE0-GUARD OK`
+  (`_workspaces/artifacts/T558i/build-round2.log`).
+- Running: the task gate (`gate-round2.log`), then `axtest std/ examples` (`std-round2.log`), then the fuzzers with the final compiler.
+- Done with the mutation build of the final sources: `closure_capture` tests 0 failing; `fuzz_esc.py` 10000 700: 0 bad.
+- Left: read these results, write the checks and the mutation table here, last line COMPLETE.
 
 ## Files changed
 

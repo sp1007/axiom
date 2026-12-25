@@ -56,3 +56,23 @@ STATUS: IN PROGRESS (no verdict line yet; F1 already makes round 0 a FAIL)
 (The check agent ended at the quota pause with "round 0 will be a FAIL because of one confirmed defect", F1. The orchestrator added the next line from that statement.)
 
 VERDICT: FAIL round=0
+
+## Round 1 (2026-12-25, from 23:06; snapshot 1d80f011 + change set)
+
+State (23:15): snapshot files equal the main-tree files of the change set; `taskctl changes` has no REFUSED line; no
+`@link` / `extern "system"` declaration in `compiler/` (6 remaining hits are comments or strings). Running: forced
+full-chain rebuild (stage 3) plus Linux cross build (`<scratchpad>/T651f-qa/r1/build.sh`), then the HEAD compiler
+(`r1/buildhead.sh`) for the comparisons.
+
+Saved 23:36:
+- Build OK: forced full chain from axiom0, `FIXED-POINT (O1) OK` `e0ca34f33621d2eb...` (stage 2 = stage 3). Linux
+  cross build running; HEAD compiler waits for BUILD-LOCK; task gate running
+  (`_workspaces/artifacts/T651f/qa-gate-r1.md` / `.log`).
+- F1 verified fixed (Windows host): package `pkgdir` with `name = "otherName"`: `run --target x86_64-linux pkgdir`,
+  `pkgdir/`, with `--low-memory`, all name `otherName` (exists), exit 2; `run` native 42; `build` and
+  `build --low-memory` write `otherName.exe`. Package without manifest: names and writes `pkgdir/pkgdir`. `-o custom`
+  named. A directory that blocks the default name gives `AX_IO_WRITE_FAILED`, exit 1.
+- Candidate F2: `run --target x86_64-linux noext` (a source file without extension) writes the ELF over the source
+  file `noext` (the default Linux name is the input itself). To compare with HEAD.
+- Candidate notes: `run --target <foreign> --json` prints two JSON documents; `build --target x86_64-linux .` without
+  manifest fails with `AX_IO_WRITE_FAILED` on `./.`.

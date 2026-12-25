@@ -76,6 +76,7 @@ def gen(seed):
         if k==6: return "(%s.fetch_%s(%s, Ordering.SeqCst) as i64)"%(a,R.choice(["and","or","xor"]),m)
         if k==7: return "(%s.swap(%s, Ordering.SeqCst) as i64)"%(a,m)
         if k==8: return "(%s.compare_exchange(%s, (%s & 127i64) as %s, Ordering.SeqCst, Ordering.SeqCst).val as i64)"%(a,R.choice([m,a+".load(Ordering.SeqCst)"]),y,at)
+        if k==9 and R.random()<0.5: return "((((%s as u64 as u128) << 64u128 | (%s as u64 as u128)) %s ((%s & 1048575i64) as u128 + 3u128)) as i64)"%(x,y,R.choice("/%"),x)
         if k==9: return "((((%s as i128) << 64i128 | (%s as u64 as i128)) / ((%s & 1048575i64) as i128 + 3i128)) as i64)"%(x,y,x)
         if k==10: return "((((%s as i128) << (%s & 63i64) as i128) >> (%s & 31i64) as i128) as i64)"%(x,y,x)
         if k==11: return "((%s as u64 as u128) as f64 / 1024.0) as i64"%x
@@ -85,11 +86,12 @@ def gen(seed):
         if k==15: return "(((%s & 255i64) as f64) as f16) as f64 as i64"%x
         if k==16: return "(((%s & 2147483647i64) as u64 * (%s & 1023i64) as u64) as i64)"%(x,y)
         if k==17: return "(((%s & 1048575i64) as i128 * (%s & 1023i64) as i128) as i64)"%(x,y)
+        if k==19: return "(i32x4.from_array([(%s & 255i64) as i32, 3, (%s & 255i64) as i32, 1]).reduce_add() as i64)"%(x,y)
         return "(if %s < %s { %s } else { %s })"%(x,y,y,x)
     # A function without calls and with more live variables than registers, so that every register is handed out. It uses
     # one or two kinds of `inline`: a register that one instruction writes would otherwise be avoided because of another.
     def leaf(name):
-        ks=R.sample(range(19),R.choice([1,1,2])); W=["a%d"%i for i in range(6)]; N=R.randrange(8,16); out=[]
+        ks=R.sample(range(20 if simd else 19),R.choice([1,1,2])); W=["a%d"%i for i in range(6)]; N=R.randrange(8,16); out=[]
         S=["i64","i64","i64","i32","u8","u32","i16","bool"]; V=[]
         out.append("fn %s(%s) -> i64 {"%(name,", ".join(w+": i64" for w in W)))
         if set(ks)&{5,6,7,8}:
@@ -112,6 +114,13 @@ def gen(seed):
                 if q<0.3 and 0 in ks:
                     tl,tt=R.choice(TLS[:4]); w=R.choice(V[:6])[0]
                     out.append("%sunsafe { %s = %s }"%(ind,tl,val(tt,R.choice([w,"%s ^ %s"%(w,rd())]))))
+                elif q<0.3 and set(ks)&{14,15} and R.random()<0.6:
+                    # the two directions of an `f16` conversion apart, so that a value lives across only one of them
+                    # (divided by 2^23 the value is a subnormal `f16`, which has a code path of its own)
+                    h,x,y=[new().replace("v","t") for _ in range(3)]; f=R.choice(["f32","f64"]); sc=" %s 8388608.0"+("f32" if f=="f32" else ""); sub=R.random()<0.4; w=R.choice(V[:6])[0]; n=R.randrange(1,99)
+                    s1="%slet %s = ((%s & 255i64) as %s%s) as f16"%(ind,h,rd(),f,sc%"/" if sub else ""); s2="%slet %s: i64 = %s ^ %d"%(ind,x,w,n)
+                    if R.random()<0.5: out.extend([s1,s2]); e2="(%s as %s%s) as i64"%(h,f,sc%"*" if sub else ""); out.append("%slet %s = (%s) ^ %s"%(ind,y,e2,x)); out.append("%s%s = %s"%(ind,v,val(t,y)))
+                    else: out.extend([s2,s1,"%slet %s = %s ^ %s"%(ind,y,x,rd()),"%s%s = %s"%(ind,v,val(t,"((%s as %s%s) as i64) ^ %s"%(h,f,sc%"*" if sub else "",y)))])
                 elif q<0.3:
                     # `t` lives only across the instruction, so its interval has few other registers to avoid
                     x=new().replace("v","t"); w=R.choice(V[:6])[0]; y=new().replace("v","t")

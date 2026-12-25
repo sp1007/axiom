@@ -141,6 +141,7 @@ use compiler.types.types.TY_SLICE
 use compiler.types.types.TY_STRUCT
 use compiler.types.types.TY_STR
 use compiler.types.types.TY_ERROR
+use compiler.types.types.ClosureCapture
 use compiler.types.types.TY_VAR
 use compiler.types.types.thir_get_param_type
 use compiler.own.move.own_type_is_copy
@@ -6448,10 +6449,78 @@ fn capture_base_ty(env: view<CaptureEnv>, mode: u8, ty_v: u32) -> u32 {
     ty_v
 }
 
+const DECIDE_ALL: u8 = 0u8;
+const DECIDE_TRY: u8 = 1u8;
+const DECIDE_RESTORE: u8 = 2u8;
+const DECIDE_ONE: u8 = 3u8;
+
+// `saved`: the captures as typeck left them, in the order of the types. `tried`: function -> 1 (no conflict) or 2 (conflict).
+// `kept`: some closure has a view that depends on a trial.
+struct DecideRun {
+    saved: *mut ClosureCapture,
+    tried: PtrU32Map,
+    kept: bool,
+}
+
 // Decides the capture modes of all closures that typeck has added since the last call. Closures are interned in the order
 // in which they are written, inner ones first, so those that a closure captures or contains are decided before it.
 // Returns true when some closure of the program owns a captured value.
 pub fn own_decide_captures(env: view<CaptureEnv>, sink: mut_view<DiagSink>) -> bool {
+    let mut arena = arena_with_chunk_size(16384);
+    let mut run = DecideRun {
+        saved: 0 as *mut ClosureCapture,
+        tried: PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 },
+        kept: false,
+    };
+    ptr_u32map_init(mut_view(run.tried));
+    let n = capture_total(env);
+    if n > 0 {
+        run.saved = arena_alloc_raw(mut_view(arena), mul_usize(n, size_of<ClosureCapture>()), align_of<ClosureCapture>()) as *mut ClosureCapture;
+    }
+    // A trial checks a whole function. So all closures are decided first as if no view gets in the way, and one trial for each
+    // function shows if that is right. Only a function where it is not is decided again, with a trial for each closure.
+    capture_pass(env, mut_view(*sink), mut_view(run), DECIDE_ALL);
+    if run.kept {
+        capture_pass(env, mut_view(*sink), mut_view(run), DECIDE_TRY);
+        capture_pass(env, mut_view(*sink), mut_view(run), DECIDE_RESTORE);
+        capture_pass(env, mut_view(*sink), mut_view(run), DECIDE_ONE);
+    }
+    ptr_u32map_free(mut_view(run.tried));
+    arena_destroy(mut_view(arena));
+    capture_any_owned(env)
+}
+
+fn capture_is_closure(t: *const AxType) -> bool {
+    (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE && (unsafe { (*t).def as usize }) != 0 && (unsafe { (*t).capture_count }) > 0
+}
+
+fn capture_total(env: view<CaptureEnv>) -> usize {
+    let mut n: usize = 0;
+    let mut id_v: u32 = 1u32;
+    while (id_v as usize) <= (unsafe { (*env.thir).interner.len }) {
+        let t = capture_ty(env, id_v);
+        if capture_is_closure(t) {
+            n = n + (unsafe { (*t).capture_count });
+        }
+        id_v = id_v + 1u32;
+    }
+    n
+}
+
+fn capture_any_owned(env: view<CaptureEnv>) -> bool {
+    let mut id_v: u32 = 1u32;
+    while (id_v as usize) <= (unsafe { (*env.thir).interner.len }) {
+        let t = capture_ty(env, id_v);
+        if capture_is_closure(t) && capture_owns(t) {
+            return true;
+        }
+        id_v = id_v + 1u32;
+    }
+    false
+}
+
+// One step of the decision over all closures, inner ones first.
+fn capture_pass(env: view<CaptureEnv>, sink: mut_view<DiagSink>, run: mut_view<DecideRun>, step: u8) {
     let mut firsts = PtrU32Map {
         keys: 0 as *mut usize,
         vals: 0 as *mut u32,
@@ -6460,11 +6529,11 @@ pub fn own_decide_captures(env: view<CaptureEnv>, sink: mut_view<DiagSink>) -> b
         cap: 0,
     };
     ptr_u32map_init(mut_view(firsts));
-    let mut any = false;
+    let mut at: usize = 0;
     let mut id_v: u32 = 1u32;
     while (id_v as usize) <= (unsafe { (*env.thir).interner.len }) {
         let t = capture_ty(env, id_v);
-        if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE && (unsafe { (*t).def as usize }) != 0 && (unsafe { (*t).capture_count }) > 0 {
+        if capture_is_closure(t) {
             let def = unsafe { (*t).def };
             let fp = ptr_u32map_get(view(firsts), def as usize);
             if (fp as usize) != 0 {
@@ -6473,14 +6542,59 @@ pub fn own_decide_captures(env: view<CaptureEnv>, sink: mut_view<DiagSink>) -> b
                 capture_copy_modes(env, first, t);
             } else {
                 ptr_u32map_insert(mut_view(firsts), def as usize, id_v);
-                capture_decide(env, mut_view(*sink), t);
+                capture_step(env, mut_view(*sink), mut_view(*run), step, t, at);
+                at = at + (unsafe { (*t).capture_count });
             }
-            any = any || capture_owns(t);
         }
         id_v = id_v + 1u32;
     }
     ptr_u32map_free(mut_view(firsts));
-    any
+}
+
+fn capture_step(env: view<CaptureEnv>, sink: mut_view<DiagSink>, run: mut_view<DecideRun>, step: u8, t: *mut AxType, at: usize) {
+    let n = unsafe { (*t).capture_count };
+    if step == DECIDE_ALL {
+        let mut i: usize = 0;
+        while i < n {
+            unsafe { *capture_at(run.saved, at + i) = *capture_at((*t).captures, i); }
+            i = i + 1;
+        }
+        let kept = capture_decide(env, mut_view(*sink), t, false);
+        run.kept = run.kept || kept;
+        return;
+    }
+    let f = stay_function_of(env, unsafe { (*t).def });
+    if (f as usize) == 0 {
+        return;
+    }
+    let tp = ptr_u32map_get(view(run.tried), f as usize);
+    if step == DECIDE_TRY {
+        // `saved` tells which closures were guessed: only their functions need a trial.
+        let mut guessed = false;
+        let mut i: usize = 0;
+        while i < n {
+            guessed = guessed || (unsafe { (*capture_at(run.saved, at + i)).lent }) != 0u8;
+            i = i + 1;
+        }
+        if guessed && (tp as usize) == 0 {
+            let v = if stay_views_ok(env, mut_view(*sink), f) { 1u32 } else { 2u32 };
+            ptr_u32map_insert(mut_view(run.tried), f as usize, v);
+        }
+        return;
+    }
+    if (tp as usize) == 0 || (unsafe { *tp }) != 2u32 {
+        return;
+    }
+    if step == DECIDE_RESTORE {
+        let mut i: usize = 0;
+        while i < n {
+            unsafe { *capture_at((*t).captures, i) = *capture_at(run.saved, at + i); }
+            i = i + 1;
+        }
+        capture_sync(env, t);
+        return;
+    }
+    capture_decide(env, mut_view(*sink), t, true);
 }
 
 // Does the closure `t` own a capture (and give it away when it is called)?
@@ -6496,11 +6610,11 @@ fn capture_owns(t: *const AxType) -> bool {
     false
 }
 
-fn capture_decide(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxType) {
+fn capture_decide(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxType, trial: bool) -> bool {
     let def = unsafe { (*t).def };
     let n = unsafe { (*t).capture_count };
     if (unsafe { (*def).body as usize }) == 0 {
-        return;
+        return false;
     }
     let scope = unsafe { own_copy_scope_of(def, view(*env.thir)) };
     unsafe { own_set_copy_scope(view(*env.thir), scope); }
@@ -6543,14 +6657,13 @@ fn capture_decide(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxTyp
     if open {
         capture_walk(env, t, scope, has_param);
     }
-    if guessed {
-        capture_settle(env, sink, t);
-    }
+    guessed && capture_settle(env, sink, t, trial)
 }
 
 // A capture that typeck took for moved and the body gives back. The closure may hold a view of the variable when it stays
 // where the variable lives, and when no view gets in the way there. Else it owns the variable, as typeck assumed.
-fn capture_settle(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxType) {
+// Returns if it keeps a view. Without `trial` the second question is left to the caller.
+fn capture_settle(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxType, trial: bool) -> bool {
     let n = unsafe { (*t).capture_count };
     let mut open = false;
     let mut i: usize = 0;
@@ -6563,9 +6676,9 @@ fn capture_settle(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxTyp
         i = i + 1;
     }
     if !open {
-        return;
+        return false;
     }
-    let keep = stay_closure(env, sink, unsafe { (*t).def });
+    let keep = stay_closure(env, sink, unsafe { (*t).def }, trial);
     i = 0;
     while i < n {
         let cap = unsafe { capture_at((*t).captures, i) };
@@ -6580,6 +6693,7 @@ fn capture_settle(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxTyp
     if !keep {
         capture_sync(env, t);
     }
+    keep
 }
 
 // Marks the captures by view that the body of the closure `t` gives away as owned.
@@ -6837,7 +6951,7 @@ fn stay_function_of(env: view<CaptureEnv>, def: *const HirItem) -> *const HirIte
     if (fp as usize) == 0 { 0 as *const HirItem } else { unsafe { *fp } }
 }
 
-fn stay_closure(env: view<CaptureEnv>, sink: mut_view<DiagSink>, def: *const HirItem) -> bool {
+fn stay_closure(env: view<CaptureEnv>, sink: mut_view<DiagSink>, def: *const HirItem, trial: bool) -> bool {
     let f = stay_function_of(env, def);
     if (f as usize) == 0 {
         return false;
@@ -6846,7 +6960,7 @@ fn stay_closure(env: view<CaptureEnv>, sink: mut_view<DiagSink>, def: *const Hir
     let mut calls = PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 };
     let mut s = unsafe { stay_ctx(def, 0u32, address_of_mut(clean), address_of_mut(calls)) };
     let mut made = false;
-    let ok = stay_in_function(env, mut_view(s), f, false, mut_view(made), 0) && made && stay_views_ok(env, sink, f);
+    let ok = stay_in_function(env, mut_view(s), f, false, mut_view(made), 0) && made && (!trial || stay_views_ok(env, sink, f));
     ptr_u32map_free(mut_view(clean));
     ptr_u32map_free(mut_view(calls));
     ok

@@ -1,12 +1,12 @@
 module std.sys.windows.io
 
 use std.sys.windows.fs.utf8_to_wpath
+use std.sys.windows.fs.win_handle_region
+use std.sys.windows.fs.win_handle_lock
+use std.sys.windows.fs.win_handle_unlock
 
 @link("kernel32")
 extern "system" {
-    fn GetProcessHeap() -> *mut u8;
-    fn HeapAlloc(hHeap: *mut u8, dwFlags: u32, dwBytes: usize) -> *mut u8;
-    fn HeapFree(hHeap: *mut u8, dwFlags: u32, lpMem: *mut u8) -> i32;
     fn GetStdHandle(nStdHandle: u32) -> *mut u8;
     fn GetConsoleMode(hConsoleHandle: *mut u8, lpMode: *mut u32) -> i32;
     fn WriteConsoleW(hConsoleOutput: *mut u8, lpBuffer: *const u16, nNumberOfCharsToWrite: u32, lpNumberOfCharsWritten: *mut u32, lpReserved: *mut u8) -> i32;
@@ -16,59 +16,22 @@ extern "system" {
     fn CloseHandle(hObject: *mut u8) -> i32;
     fn GetFileSizeEx(hFile: *mut u8, lpFileSize: *mut i64) -> i32;
     fn SetFilePointer(hFile: *mut u8, lDistanceToMove: i32, lpDistanceToMoveHigh: *mut i32, dwMoveMethod: u32) -> u32;
-    fn GetEnvironmentVariableW(lpName: *const u16, lpBuffer: *mut u16, nSize: u32) -> u32;
-    fn SetEnvironmentVariableW(lpName: *const u16, lpValue: *const u16) -> i32;
     fn GetLastError() -> u32;
 }
 
 @intrinsic pub unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 
-unsafe fn get_file_table() -> *mut u8 {
-    let mut vname: [6]u16 = [65u16, 88u16, 95u16, 70u16, 84u16, 0u16];
-    let pvname = address_of_mut(vname[0]);
-    let mut val: [32]u16 = [0u16; 32];
-    let pval = address_of_mut(val[0]);
-    let len = GetEnvironmentVariableW(pvname, pval, 32);
-    if len > 0 {
-        let mut ptr_val: usize = 0;
-        let mut idx: usize = 0;
-        while idx < len as usize {
-            let ch = val[idx];
-            let mut digit: usize = 0;
-            if ch >= 48u16 && ch <= 57u16 {
-                digit = (ch - 48u16) as usize;
-            } else if ch >= 97u16 && ch <= 102u16 {
-                digit = (ch - 97u16 + 10u16) as usize;
-            } else if ch >= 65u16 && ch <= 70u16 {
-                digit = (ch - 65u16 + 10u16) as usize;
-            }
-            ptr_val = (ptr_val << 4) | digit;
-            idx = idx + 1;
-        }
-        return ptr_val as *mut u8;
-    }
-
-    let tbl = HeapAlloc(GetProcessHeap(), 8u32, 4096);
-    if tbl as usize == 0 {
+// The Windows handle of the open file `h` (3..255); null if `h` is not open.
+unsafe fn file_handle(h: i64) -> *mut u8 {
+    let region = win_handle_region();
+    if region as usize == 0 {
         return 0 as *mut u8;
     }
-
-    let mut sval: [17]u16 = [0u16; 17];
-    let mut cur: usize = tbl as usize;
-    let mut pos: usize = 16;
-    sval[pos] = 0u16;
-    while pos > 0 {
-        pos = pos - 1;
-        let nibble = (cur & 0x0F) as u16;
-        if nibble < 10u16 {
-            sval[pos] = 48u16 + nibble;
-        } else {
-            sval[pos] = 97u16 + (nibble - 10u16);
-        }
-        cur = cur >> 4;
+    let slot = region as usize + 64 + (h as usize) * 16;
+    if *((slot + 8) as *mut u32) == 0u32 {
+        return 0 as *mut u8;
     }
-    SetEnvironmentVariableW(pvname, address_of_mut(sval[0]));
-    tbl
+    *(slot as *mut *mut u8)
 }
 
 pub fn __ax_host_stdio(which: u32) -> i64 {
@@ -113,32 +76,32 @@ pub unsafe fn __ax_host_open(path: *const u8, path_len: usize, mode: u32) -> i64
         return -9;
     }
 
-    let tbl = get_file_table();
-    if tbl as usize == 0 {
+    let region = win_handle_region();
+    if region as usize == 0 {
         CloseHandle(h);
         return -9;
     }
+    let tbl = region as usize + 64;
 
+    win_handle_lock(region);
     let mut slot: usize = 3;
     let mut found_slot: usize = 0;
     while slot < 256 {
-        let is_open_ptr = (tbl as usize + slot * 16 + 8) as *mut u32;
+        let is_open_ptr = (tbl + slot * 16 + 8) as *mut u32;
         if *is_open_ptr == 0u32 {
             found_slot = slot;
+            *((tbl + slot * 16) as *mut *mut u8) = h;
+            *is_open_ptr = 1u32;
             break;
         }
         slot = slot + 1;
     }
+    win_handle_unlock(region);
 
     if found_slot == 0 {
         CloseHandle(h);
         return -9;
     }
-
-    let h_ptr = (tbl as usize + found_slot * 16) as *mut *mut u8;
-    let is_open_ptr = (tbl as usize + found_slot * 16 + 8) as *mut u32;
-    *h_ptr = h;
-    *is_open_ptr = 1u32;
 
     if mode == 2u32 {
         SetFilePointer(h, 0, 0 as *mut i32, 2u32); // FILE_END
@@ -156,11 +119,8 @@ pub unsafe fn __ax_host_read(h: i64, buf: *mut u8, cap: usize) -> i64 {
     if h == 0 {
         win_h = GetStdHandle(0xFFFFFFF6u32); // STD_INPUT_HANDLE
     } else if h >= 3 && h < 256 {
-        let tbl = get_file_table();
-        if tbl as usize == 0 { return -4; }
-        let is_open = *((tbl as usize + (h as usize) * 16 + 8) as *mut u32);
-        if is_open == 0u32 { return -4; }
-        win_h = *((tbl as usize + (h as usize) * 16) as *mut *mut u8);
+        win_h = file_handle(h);
+        if win_h as usize == 0 { return -4; }
     } else {
         return -4;
     }
@@ -263,11 +223,8 @@ pub unsafe fn __ax_host_write(h: i64, p: *const u8, count: usize) -> i64 {
         win_h = GetStdHandle(0xFFFFFFF6u32); // STD_INPUT_HANDLE
         is_stdio = true;
     } else if h >= 3 && h < 256 {
-        let tbl = get_file_table();
-        if tbl as usize == 0 { return -4; }
-        let is_open = *((tbl as usize + (h as usize) * 16 + 8) as *mut u32);
-        if is_open == 0u32 { return -4; }
-        win_h = *((tbl as usize + (h as usize) * 16) as *mut *mut u8);
+        win_h = file_handle(h);
+        if win_h as usize == 0 { return -4; }
     } else {
         return -4;
     }
@@ -292,17 +249,22 @@ pub fn __ax_host_close(h: i64) -> i64 {
         return 0;
     }
     if h >= 3 && h < 256 {
-        let tbl = unsafe { get_file_table() };
-        if tbl as usize == 0 { return -4; }
-        let is_open_ptr = (tbl as usize + (h as usize) * 16 + 8) as *mut u32;
-        let is_open = unsafe { *is_open_ptr };
-        if is_open == 0u32 { return -4; }
-        let h_ptr = (tbl as usize + (h as usize) * 16) as *mut *mut u8;
-        let win_h = unsafe { *h_ptr };
+        let region = unsafe { win_handle_region() };
+        if region as usize == 0 { return -4; }
+        let slot = region as usize + 64 + (h as usize) * 16;
+        let is_open_ptr = (slot + 8) as *mut u32;
+        let h_ptr = slot as *mut *mut u8;
         unsafe {
-            CloseHandle(win_h);
-            *is_open_ptr = 0u32;
+            win_handle_lock(region);
+            if *is_open_ptr == 0u32 {
+                win_handle_unlock(region);
+                return -4;
+            }
+            let win_h = *h_ptr;
             *h_ptr = 0 as *mut u8;
+            *is_open_ptr = 0u32;
+            win_handle_unlock(region);
+            CloseHandle(win_h);
         }
         return 0;
     }
@@ -313,11 +275,8 @@ pub fn __ax_host_file_size(h: i64) -> i64 {
     if h < 3 || h >= 256 {
         return -4;
     }
-    let tbl = unsafe { get_file_table() };
-    if tbl as usize == 0 { return -4; }
-    let is_open = unsafe { *((tbl as usize + (h as usize) * 16 + 8) as *mut u32) };
-    if is_open == 0u32 { return -4; }
-    let win_h = unsafe { *((tbl as usize + (h as usize) * 16) as *mut *mut u8) };
+    let win_h = unsafe { file_handle(h) };
+    if win_h as usize == 0 { return -4; }
 
     let mut sz: [1]i64 = [0i64];
     let ok = unsafe { GetFileSizeEx(win_h, address_of_mut(sz[0])) };

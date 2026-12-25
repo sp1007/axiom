@@ -105,7 +105,7 @@ line itself belongs to T796). An earlier gate run, cut off by the session end, s
 `qa_encode_relocs_and_frames.ax`; both pass in this run (that run shared the machine with another gate; cause not
 examined).
 
-## OPEN acceptance point: the fixed point "also with `--low-memory`" is NOT verified
+## Fixed point "also with `--low-memory`": not verified here (now an acceptance point of T651g)
 Verified: the normal fixed point; `--low-memory` builds of a two-module package (`default_target`); the `b6`/memory
 tests in the gate. Not verified: axiomc1 -> axiomc2 -> axiomc3 of the whole compiler with `--low-memory`.
 Attempt: `build_axiomc.py --full-chain --stage 3 --low-memory --out build-lm` (snapshot, 998051fc + change set).
@@ -120,6 +120,27 @@ in the first attempt), so the slowness is not from this change. It contradicts t
 build); that needs its own look. Proposal for the orchestrator: check this point in T651g or a small follow-up task, on
 an idle machine.
 
+## Fix round 1 (QA F1: `run --target <foreign>` named a file that was not written)
+- `compiler/driver/pipeline.ax`: new `driver_output_path` is the only place that chooses the output name; both build
+  paths record it in `PipelineCtx.written_path`, and `driver_refuse_run` names that file (it builds through the new
+  `driver_build_in_ctx` to read it).
+- Related note, fixed: when a package directory is the input and the default name is that directory itself (Linux
+  target, no `-o`), the file goes into it (`pkgdir/pkgdir`). Only the case that failed with `AX_IO_WRITE_FAILED` changes.
+  Test case added to `tests/driver/default_target/default_target.py`.
+### Verification of round 1
+| Check | Result |
+|---|---|
+| Snapshot on c70596a0 + change set, seeded build, stage 3 | `FIXED-POINT (O1) OK` `209d618115817225...` (13255168 bytes), `STAGE0-GUARD OK` |
+| Linux cross build | OK, 13513792 bytes, sha256 `084aa0d215fe05bc...`, wall 1175 s under load |
+| WSL: that compiler, `run` / `build` of `Xin chào thế giới` without options | prints it, file mode 755, `default_target.py` PASS 12 cases |
+| WSL: `tools/axtest.py tests/driver/default_target` | 2 PASS (includes `qa_refuse_names_built_file.test`) |
+| `tools/taskgate.py --task T651f -j 2` (same snapshot) | exit 0, 250 ids, `TOTAL 451 PASS 451 FAIL 0`, no WEAK-NATIVE, tool self-tests and archcheck clean, memgate PASS (`_workspaces/artifacts/T651f/gate-r1.md`) |
+| HEAD 1d80f011 + change set, `build_axiomc.py --force --cache-dir <empty> --stage 3` (full chain from axiom0, no seed) | `FIXED-POINT (O1) OK` `e0ca34f33621d2eb...`; `run_stage0_smoke_guard` OK (`force-r1.log`) |
+
+The broken axiom0 chain met on the way (16 `AX_TYPE_UNKNOWN_FIELD` at `SectionId.none()`) was HEAD's, from T799g: a
+complete axiomc1 without this change refused its own bundle the same way; seeded builds hid it. Fixed by 1d80f011.
+The coordinator's report of an endless Linux cross build did not hold: it finished (1175 s) and released BUILD-LOCK.
+
 ## Files changed
 - compiler/driver/pipeline.ax
 - compiler/driver/opts.ax
@@ -132,6 +153,8 @@ an idle machine.
 - tests/perf/memory/stage1_stubs.txt
 - tests/driver/default_target/default_target.py
 - tests/driver/default_target/default_target.test
+- tests/driver/default_target/qa_refuse_names_built_file.py
+- tests/driver/default_target/qa_refuse_names_built_file.test
 - _workspaces/reports/T651f-report.md
 
-STATUS: COMPLETE round=0
+STATUS: COMPLETE round=1

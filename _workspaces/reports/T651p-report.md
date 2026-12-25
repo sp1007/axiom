@@ -1,0 +1,35 @@
+# T651p report
+
+## Design
+
+Both tables (253 usable file slots, 64 listing slots) are in one region that the Windows provider makes with
+`VirtualAlloc` at the fixed address `0x7A5100000000` (`win_handle_region` in `std/sys/windows/fs.ax`).
+
+- Why no `static`: the task's scope says to check the frozen axiom0 first. It rejects every `static` item
+  (`AX_TYPE_UNSUPPORTED_IN_BOOTSTRAP`, `types/typeck.c`; probed with `static mut` scalar and array). The stage-1 bundle
+  concatenates these files, so no static form can be used. The stage-1 heap provider (`tests/selfhost/bundle_common.py`)
+  keeps its counters in a page at a fixed address; this is the same solution. A fixed address in the source cannot be
+  steered by the environment and is not inherited by child processes.
+- First use with several threads: `MEM_COMMIT` on the region, else `MEM_RESERVE|MEM_COMMIT` (succeeds for one thread
+  only), else `MEM_COMMIT` again. A magic word rejects a foreign mapping at that address (result: the same error as a
+  failed table allocation before).
+- Slot claim and release are under an SRW lock in the region (all-zero is its initial state). A listing slot is marked
+  open before `FindFirstFileW` and released if it fails.
+- `self_process.ax` no longer hides and restores `AX_FT` / `AX_DT`.
+
+## Follow-ups
+
+- `tests/std/fs/qa_binary_file_buf.ax` carries its own copy of the old provider code (environment-variable tables), so it
+  still fails with `AX_FT=x`. It is outside this task's paths; architect may file a task to delete the copy.
+- Stage-1 `AX_FT`/`AX_DT` copies also exist in the sources under `tests/perf` (out of scope by the task).
+
+## Files changed
+- std/sys/windows/fs.ax
+- std/sys/windows/io.ax
+- std/sys/windows/self_process.ax
+- tests/std/handle_tables/handle_tables.ax
+- tests/std/handle_tables/handle_tables_env.py
+- tests/std/handle_tables/handle_tables_env.test
+- tests/std/handle_tables/handle_threads.ax
+
+STATUS: IN PROGRESS round=0

@@ -35,33 +35,24 @@ See State below.
 - **tests/run/slot_to_register**: 14 programs. stdout pinned where interpreter, -O0 and -O1 of the HEAD compiler `axiomc2_O1_6f77cd209796949a.exe` agree (all 14 did). NOT yet run with the new compiler. Generator `artifacts/T799l/mk_tests.py`, pinning `pin.py <axiomc> <std>`.
 - **fuzz_native.py** extended (TLS, calls, divisions, shifts, block copies, atomics, i128/f16/float remainder, vectors in every fifth seed, integer minus). 38 programs with the HEAD compiler, 0 differences (18 of them before vectors were limited to every fifth seed). About 5 s per program on the busy machine.
 
-## State 18:56 (quota pause)
-- axiom0 crash: one expression in `mi_setcc_upper_bits_dropped`; rewritten with typed locals. Stub-list hit #02045 (`x64_mi_flags_effect`): the scans now call the private `mi_flags_effect`.
-- Build: FIXED-POINT (O1) OK, STAGE0-GUARD OK (`build_final1.log`). memgate full PASS (`memgate_full.txt`). Size 13206016 -> 10976256 bytes.
-- Task gate with the final sources: exit 0, TOTAL 273 PASS 261 FAIL 0 SKIP 12 (`gate.txt`).
-- Linux x86-64 (WSL, -O1): 11 of 14 slot_to_register programs build and match the pinned stdout; callbacks (`@link`), catch_unwind (`--panic unwind`), fixed_registers (thread_local) are refused by that target.
-- Fuzz seeds 1001..2100, older generator: 0 differences. Generator changed after that: thread-local and atomic values are now printed (stored values were not observed before: planted fault TLS_ADDR/RCX gave wrong code unnoticed), and values that live across one instruction only. Final run: seeds 20001..22100, `fuzz3.log`.
-- Planted faults, one mask bit at a time, two register preference orders: `faults.py`, `faults2.log`, `faults3.log`, `faults4_oldgen.log`, `faults5.log` (final generator, running).
-- Complete non-selfhost run: running, `ns.err`, `ns.log` (4649 ids).
-- Self-build CPU: `timing2.log` min head/new 115.2/117.3 s, median 150.0/129.7 s; machine too busy. To be repeated under BUILD-LOCK when my own runs are over.
-- Largest function: 1503 blocks, 2261 slots, 11763 LIR registers. vs_c before/after: `vsc_head.txt`, `vsc_new.txt`.
-- Golden `isel_peephole_mi.mi`: `inspect --emit=mi` prints the machine code before register allocation, so a promoted variable shows as a virtual register `frame#N`; in the real -O2 binary of that program they are in r8-r11 and the frame shrinks from 0x120 to 0x40 bytes.
+## State 22:42 (snapshot on HEAD 2cfa0d6f)
+- Final build: FIXED-POINT (O1) OK d34553287acf990f, 11019264 bytes (HEAD 13227008), STAGE0-GUARD OK (`build.log`). Task gate exit 0: TOTAL 273 PASS 261 FAIL 0 SKIP 12 (`gate2.txt`).
+- First complete non-selfhost run (`ns1.log`, compiler 7131fa79f3dd755c): TOTAL 9688 PASS 9646 FAIL 2 SKIP 33 XFAIL 7. One failure is in the baseline (`build/stage1_bundle/reduced_compiler.test`, T796); the other was new and mine: `conformance/p15/e15_8_regalloc_isel/e15_8_conformance.test`, because every unused slot of an optimised body lost its frame space. Fixed: `X64MIBody.slot_vreg` names the promoted slots and only those get no space; the test passes. Second complete run with the final compiler is running (`ns.log`).
+- Random programs: 2100 (seeds 20001..22100, compiler 7131fa79f3dd755c), 0 differences (`fuzz3.log`). The generator then got `f16` conversions apart (also subnormal), `u128` division and vector sums in leaf functions; final run with the final compiler: seeds 30001..32100, `fuzz4.log`, running.
+- Planted faults: `faults5.log`, `faults6.log`; final run `faults7.log` (final compiler and generator, also with `crosses_call` switched off), waiting for BUILD-LOCK.
+- Linux x86-64 (WSL, -O1): 11 of 14 slot_to_register programs build and match the pinned stdout; callbacks (`@link`), catch_unwind (`--panic unwind`) and fixed_registers (thread_local) are refused by that target.
+- Self-build CPU: `timing2.log` min head/new 115.2/117.3 s, median 150.0/129.7 s, very noisy. To be repeated (`pairs.sh` in the scratchpad).
+- Largest function: 1503 blocks, 2261 slots, 11763 LIR registers. vs_c before/after: `vsc_head.txt`, `vsc_new.txt`. memgate full PASS with compiler 7131fa79f3dd755c (`memgate_full.txt`); small corpus PASS in the last gate.
+- Golden `isel_peephole_mi.mi`: `inspect --emit=mi` prints the machine code before register allocation, so a promoted variable shows as a virtual register `frame#N`. In the real -O2 binary of that program they are in r8-r11, not in spill slots, and the frame shrinks from 0x120 to 0x40 bytes.
 
-## Planted faults so far (final generator, 60 seeds, reversed register preference, `faults5.log`)
-- FOUND: TLS_ADDR w RCX, TLS_ADDR w RAX, SHL r RCX, RMW_LOOP w R8 (U128TOF R8/R9 with the older generator).
-- LATENT (no program compiles differently): CALL RCX/RDX/R8/R9/R10, IDIV w RAX, DIV, IMUL1, SAR, SHR, CMOVCC, CMPXCHG, XADD, XCHG.
-- MISSED (code differs, output equal): MUL w RDX (seed 39 read: nothing new is written to rdx), CALL w R11 (one diff read partly), IDIV w RDX (one diff read: value not live across the idiv), SETCC w dest, RMW_LOOP w RAX (not read yet).
-- Acceptance point "finds a planted fault for each kind" is therefore NOT met as worded. Working explanation, not proven for each site: the moves before and after most of these instructions name the same registers, `crosses_call` protects calls, RAX is never handed out.
-- Seen on the way: a function deep in the call graph that reads a `static mut` makes the compiler run without end, the HEAD compiler too; needs its own task.
+## Finding for the board
+**One `static` item makes `check` quadratic in the size of the program** (HEAD too; not fixed here, `compiler/own/unsafe.ax` is outside this task).
+- Program: `_workspaces/artifacts/T799l/static_mut_endless.ax` (4000 small functions, one unused `static`). Command, in that folder: `./axiomc_HEAD.exe check static_mut_endless.ax --std-root std`. Two runs on the busy machine: 25.1 s and 22.2 s; without the `static` line 4.1 s and 4.0 s.
+- Correction: I first described this as "a function deep in the call graph reads a `static mut`". That was wrong. Any `static` item does it, also an unused immutable one; reading it or its place in the call graph does not matter. "Without end" was also not shown: I stopped the full bundle after 330 s CPU.
+- Place, from reading the source: `conc_find_static_item` (own/unsafe.ax:1459) returns at once when `static_count == 0`; with one static it walks the list of all items for every path it is asked about. Likely fix: keep the statics in their own list. `gen_find_static_item` (line 5580) has the same loop. Not confirmed by a changed compiler.
 
-## Running in the background (may finish during the pause)
-`faults5.log` (rest of the faults), `fuzz3.log` (seeds 20001..22100, prints at the end only), `ns.err`/`ns.log` (non-selfhost, 5 of 4649 ids at 18:53, longest first; runs in build-snap-T799l: do not refresh that snapshot before it ends).
-
-## Next steps
-1. Read the diffs of SETCC and RMW_LOOP w RAX: `python _workspaces/artifacts/T799l/show2.py <opcode> <wmask> <rmask> <faults_dir> <seeds>` (35 1 0; 21 0xffff 0); output of the last call in the task output b4nsesnkl.
-2. Finish faults5, record each fault; keep the acceptance point open in the report if it stays unmet.
-3. fuzz3 must end with 0 differences; non-selfhost run must have no new failure.
-4. Self-build CPU under BUILD-LOCK with none of my jobs running, 3+ alternating pairs, min and median: `timing.py` (scratchpad `T799l/`), `axiomc_HEAD.exe` against `axiomc_B.exe`. The 30 % goal is NOT shown so far.
-5. `fuzz_native.py` changed after the gated snapshot (compiler sources did not): refresh the snapshot and rerun the gate after the non-selfhost run. Remove `__pycache__` in tools/bench/vs_c and tests/run/tls_clobber.
+## Running since 22:42, state 23:50
+Complete non-selfhost run (`ns.err`, 13 of 4651 ids, the longest tests come first), `fuzz4.log`, `faults7.log` (UDIV128 w R9 is FOUND now, unsigned division was missing in the generator). Then 5 alternating timing pairs start by themselves (`timing4.log`, user time only, no BUILD-LOCK; HEAD compiler `axiomc_HEAD2.exe` = cached seed dae24f503ee138b3).
+Left after that: write the table of planted faults and the timing, remove `__pycache__`, final STATUS.
 
 STATUS: IN PROGRESS round=0

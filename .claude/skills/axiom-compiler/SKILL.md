@@ -162,6 +162,8 @@ them from any directory.
      plain fast-forward only, never `--force`/`-f`/`--delete`. A rejected push (remote ahead) or a
      network/auth error is logged (`<ID> push-failed <reason>`) and retried after the next accept or
      tick; it never blocks, rolls back or requeues the task, and never triggers a pull/rebase/force.
+     Then look at CI: `python $S/ci_status.py` (the result of the commits before; the new run takes about
+     50 minutes, the tick reads it). Red → "CI is red" below.
      Then `python $S/autopilot.py drop <ID>`, `python $S/taskctl.py snapshot <ID> --remove`, delete
      `build-<ID>`, log.
    - **FAIL**, round 0 → round 1: `autopilot.py run <ID> --stage fix --agent <ID>-impl --round 1`;
@@ -176,6 +178,24 @@ them from any directory.
 6. After any task leaves `doing/` (done or blocked): immediately refill the free slots with
    `python $S/taskctl.py next --max <free>` (do not wait for the 30-minute safety tick) — unless
    `python $S/autopilot.py backoff` exits 3.
+
+## CI is red (owner rule 2026-12-25)
+
+GitHub CI builds every push from nothing (no seed, no compiler cache): a free second check that finds what the local
+gates cannot. After every push and in every tick run `python $S/ci_status.py`: exit 0 green, 1 red (prints the first red
+commit, the last green one and the failed step), 3 no result yet, 4 GitHub cannot be read (log it, try again next tick).
+
+Red and not yet being handled (autopilot.log has no `ci-red <first red commit>` line, or its fix was pushed and CI is
+red again after it):
+1. Log `ci-red <first red commit> <failed step>` and tell the owner in one line.
+2. Reproduce the failed step in a clean worktree of HEAD the way `.github/workflows/ci.yml` runs it: `--force` and an
+   empty `--cache-dir`, otherwise the seed hides the fault. Compare with the last green commit.
+3. Cause in the repository → fix it before new tasks start: a priority-0 task, or, when a running task holds the file, a
+   small direct fix checked with the same steps. Add a test or guard that fails locally next time. Cause outside the
+   repository (runner, network, package mirror) → log it; the next push runs CI again.
+4. Hold back `accept` of other tasks while the cause is unknown, so faults do not pile up. A test is never removed from
+   the CI list and no step is weakened to get green.
+5. The incident is closed when `ci_status.py` prints `CI GREEN` for a commit that has the fix: log `ci-green <commit>`.
 
 ## Infrastructure failures (rate limit, quota, API or tool errors)
 
@@ -260,6 +280,10 @@ One unblock at a time, never beside a critical task, at most 2 cycles per task:
   `next` returns nothing (drain): let the running tasks and a running unblock finish, then the
   critical task starts alone; `unblock-begin` waits while it runs. Idle slots during a drain are
   intended — do not start other tasks by hand.
+- Every compiler build runs through `python $S/build_locked.py -- python tools/build_axiomc.py …` (`--need-gb 6` with
+  `--full-stage1-bundle`): one stage 1 at a time, the lock is free again as soon as stage 1 is over. Put this line into
+  each agent prompt; no lock by hand around a complete build, a Linux cross build or tests. The orchestrator's own checks
+  come after the builds of the tasks.
 - A charged `requeue` blocks a task at its 3rd attempt (crash loops go to the architect); `unblock`
   resets the attempt budget and is itself capped at 2 cycles per task. `start` refuses a task whose
   dependencies are not done.
@@ -275,6 +299,7 @@ One unblock at a time, never beside a critical task, at most 2 cycles per task:
 | `accept` refused | read the REFUSED lines: fix the report's Files changed, or `--include-unlisted`; never bypass |
 | Git commit fails (hook, conflict) | task is rolled back to doing; fix the cause, rerun `accept`; never `--no-verify` |
 | Done task without a commit (crash) | `taskctl.py reconcile --commit` |
+| CI is red after a push | "CI is red": reproduce without seed and cache, fix first, add a local guard |
 | Build broken on main by a committed task | architect creates a P0 fix task (priority 0, owner = module owner); it runs alone before anything else |
 | Task parked (unblock cap) | stays parked, listed in `_workspaces/STUCK.md`; other work continues |
 | Nothing ready, nothing running, tasks left | `taskctl.py stuck --write`; after 3 such ticks the autopilot stops and reports (tu-dong) |
