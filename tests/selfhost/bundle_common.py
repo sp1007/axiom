@@ -25,7 +25,50 @@ STD_SYS_WINDOWS_FILES = [
     "std/sys/windows/process.ax",
     "std/sys/windows/time.ax",
     "std/sys/windows/os.ax",
+    "std/sys/windows/self_process.ax",
 ]
+
+# The provider set of the compiler for Linux (T651f). The files are used as they are: no axiom0 compiles this bundle.
+STD_SYS_LINUX_FILES = [
+    "std/sys/linux/syscall.ax",
+    "std/sys/linux/path.ax",
+    "std/sys/linux/heap.ax",
+    "std/sys/linux/io.ax",
+    "std/sys/linux/fs.ax",
+    "std/sys/linux/process.ax",
+    "std/sys/linux/time.ax",
+    "std/sys/linux/os.ax",
+    "std/sys/linux/self_process.ax",
+]
+
+# Host functions of T651e that axiom0 does not know (it compiles their default bodies), each with the module that
+# provides it. The bundle gives them a body that calls the provider; a self-hosted compiler lowers the call by the
+# `@lang("host_intrinsic")` attribute and never compiles that body.
+HOST_SERVICE_PROVIDERS = {
+    "os_kind": "os",
+    "link_metadata": "fs",
+    "set_executable": "fs",
+    "process_memory": "self_process",
+    "process_run_self": "self_process",
+}
+
+
+def host_intrinsics_text(root=ROOT, forward_services=False):
+    src = read_bytes(os.path.join(root, "std/core/host.ax")).decode("utf-8").replace("\r\n", "\n")
+    src = src.replace("module std.core.host", "module host_intrinsics", 1)
+    if not forward_services:
+        return src.rstrip("\n") + "\n"
+    uses = []
+    for name, module in HOST_SERVICE_PROVIDERS.items():
+        pattern = re.compile(r'(@lang\("host_intrinsic"\)\npub (?:unsafe )?fn %s\(([^)]*)\)[^{\n]*\{\n)[^}]*\n\}' % name)
+        found = pattern.search(src)
+        if not found:
+            raise ValueError("std/core/host.ax: no host intrinsic `%s` with a one-block default body" % name)
+        args = ", ".join(p.split(":")[0].strip() for p in found.group(2).split(",") if p.strip())
+        src = src[:found.start()] + found.group(1) + "    __ax_host_%s(%s)\n}" % (name, args) + src[found.end():]
+        uses.append("use host_sys_%s.__ax_host_%s" % (module, name))
+    src = _inject_after_module_line(src, "\n".join(uses))
+    return src.rstrip("\n") + "\n"
 
 SESSION_SHIM_MODULE = """\
 module _session_mod_helper
@@ -300,7 +343,10 @@ def compiler_module_files(root=ROOT):
     return dict(found)
 
 
-def build_prelude_text(include_sym_pad=True, sym_pad_count=800, include_std_sys=True, root=ROOT):
+def build_prelude_text(include_sym_pad=True, sym_pad_count=800, include_std_sys=True, root=ROOT, target="x86_64-windows"):
+    if target not in ("x86_64-windows", "x86_64-linux"):
+        raise ValueError("no provider set for target %r" % target)
+    linux = target == "x86_64-linux"
     parts = []
     if include_sym_pad and sym_pad_count > 0:
         pad_variants = ", ".join("V%d" % i for i in range(sym_pad_count))
@@ -310,9 +356,21 @@ def build_prelude_text(include_sym_pad=True, sym_pad_count=800, include_std_sys=
             "struct __AxPtrPad { p0: *const u8, p1: *mut u8, p2: *mut *mut u8, p3: *const *const u8 }\n"
             % pad_variants
         )
-    host_src = read_bytes(os.path.join(root, "std/core/host.ax")).decode("utf-8").replace("\r\n", "\n")
-    host_src = host_src.replace("module std.core.host", "module host_intrinsics", 1)
-    parts.append(host_src.rstrip("\n") + "\n")
+    parts.append(host_intrinsics_text(root, forward_services=include_std_sys))
+
+    if linux:
+        for rel in STD_SYS_LINUX_FILES:
+            src = read_bytes(os.path.join(root, rel)).decode("utf-8").replace("\r\n", "\n")
+            src = src.replace("module std.sys.linux.", "module host_sys_", 1)
+            src = src.replace("use std.sys.linux.", "use host_sys_")
+            if rel == "std/sys/linux/process.ax":
+                # The image writer finds this symbol by its name, and in the bundle it is a "program's own" item.
+                declaration = "pub static mut __ax_linux_stack0"
+                if src.count(declaration) != 1:
+                    raise ValueError("%s: expected one `%s`" % (rel, declaration))
+                src = src.replace(declaration, "@no_mangle\n" + declaration, 1)
+            parts.append(src.rstrip("\n") + "\n")
+        return "\n".join(parts)
 
     sys_files = STD_SYS_WINDOWS_FILES if include_std_sys else ["std/sys/windows/heap.ax"]
     for rel in sys_files:

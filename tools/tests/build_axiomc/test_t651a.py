@@ -87,7 +87,9 @@ class Fixture(unittest.TestCase):
             p.write_text(text, encoding="utf-8")
         self.patch(hostenv, "EXE_SUFFIX", "" if self.linux else ".exe")
         self.patch(bootstrap, "host_has_stage0", lambda: not self.linux)
-        self.patch(bootstrap, "load_bundle_text", lambda root: "module bundle\n")
+        self.bundle_targets = []
+        self.patch(bootstrap, "load_bundle_text",
+                   lambda root, target=None: self.bundle_targets.append(target) or "module bundle\n")
         if os.name == "nt":
             self.patch(bootstrap, "stage_argv", lambda cmd: [sys.executable] + list(cmd))
         env = mock.patch.dict(os.environ, {
@@ -277,6 +279,7 @@ class CrossBuild(Fixture):
         self.assertEqual(linux.read_bytes()[:4], b"\x7fELF")
         self.assertEqual(Path(self.runs()[-1][1]).name, "axiomc2.exe", self.text)
         self.assertIn("CROSS (x86_64-linux) OK", self.text)
+        self.assertIn("x86_64-linux", self.bundle_targets)        # the Linux providers, not this host's
         self.assertEqual(self.cross(), 0, self.text)
         self.assertIn("REUSED %s" % linux, self.text)
         self.assertEqual(self.runs(), [], self.text)

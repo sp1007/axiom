@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T651b, T651e]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/target_linux.ax, tests/selfhost/bundle_common.py, tests/selfhost/driver, tests/selfhost/obj_link_driver, tests/driver/default_target, tools/bootstrap.py, tests/perf/memory/stage1_stubs.txt, tools/tests/build_axiomc/test_t651a.py]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014, REQ-OWNER-012]
 timeout_min: 300
 started: 2026-12-25 05:19:13
-agent: T651f-impl
+finished: 2026-12-26 02:23:15
 ---
 # T651f — E16.9 — The compiler has no direct kernel32 calls; the default target is the host; the compiler bundle has a target
 
@@ -52,3 +52,4 @@ The compiler source can be compiled for Linux, and commands need no `--target` o
 - 2026-12-25 orchestrator: tools/bootstrap.py taken out of paths until T799n is accepted (patch in the report meanwhile)
 - 2026-12-25 orchestrator: T799n accepted, tools/bootstrap.py is back in paths
 - 2026-12-25 orchestrator: added tests/perf/memory/stage1_stubs.txt (stub 259 is needed now) and test_t651a.py
+- 2026-12-26 02:23:15 accepted by QA -> done

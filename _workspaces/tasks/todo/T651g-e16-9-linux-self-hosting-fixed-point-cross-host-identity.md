@@ -10,7 +10,7 @@ depends: [T651f, T651a]
 priority: 12
 status: todo
 attempts: 0
-paths: [compiler/elf, compiler/driver/target_linux.ax, std/sys/linux, tools/bootstrap.py, tools/build_axiomc.py, tests/build_native/linux_host]
+paths: [compiler/elf, compiler/driver/target_linux.ax, std/sys/linux, tests/perf/memory/stage1_stubs.txt, tools/bootstrap.py, tools/build_axiomc.py, tests/build_native/linux_host]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-TGT-106]
 timeout_min: 300
