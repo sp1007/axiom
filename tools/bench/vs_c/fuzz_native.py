@@ -8,7 +8,8 @@ variables written on both arms of an `if`, narrow conversions, variables changed
 `drop`. Between the uses of those variables come statements whose machine code uses fixed registers: reads and writes of
 thread-local variables, calls (direct, indirect, with stack arguments), divisions, shifts by a variable, copies of whole
 structs, atomic operations of every width, `i128` and `f16` conversions, float remainders and vector operations. Functions
-without calls and with more live variables than registers make the register allocator hand out every register.
+without calls and with more live variables than registers make the register allocator hand out every register, and values
+that live only across one such instruction show a wrong mask of it.
 A difference in the output or the exit code is reported with its seed and makes the command fail.
 """
 import argparse
@@ -108,12 +109,23 @@ def gen(seed):
         def body(ind,d,k):
             for _ in range(k):
                 q=R.random(); v,t=R.choice(M)
-                if q<0.72: out.append("%s%s = %s"%(ind,v,val(t,e())))
+                if q<0.3 and 0 in ks:
+                    tl,tt=R.choice(TLS[:4]); w=R.choice(V[:6])[0]
+                    out.append("%sunsafe { %s = %s }"%(ind,tl,val(tt,R.choice([w,"%s ^ %s"%(w,rd())]))))
+                elif q<0.3:
+                    # `t` lives only across the instruction, so its interval has few other registers to avoid
+                    x=new().replace("v","t"); w=R.choice(V[:6])[0]; y=new().replace("v","t")
+                    out.append("%slet %s: i64 = %s"%(ind,x,R.choice(["%s ^ %d"%(w,R.randrange(1,99)),w,"%s & %s"%(w,rd())])))
+                    out.append("%slet %s = %s"%(ind,y,inline(R.choice(ks),R.choice([w,rd()]),rd())))
+                    out.append("%s%s = %s"%(ind,v,val(t,"%s ^ %s"%(x,y))))
+                elif q<0.72: out.append("%s%s = %s"%(ind,v,val(t,e())))
                 elif q<0.8: x=new().replace("v","t"); out.append("%slet %s = %s"%(ind,x,inline(R.choice(ks),rd(),rd()))); out.append("%s%s = %s"%(ind,v,val(t,"%s ^ %s"%(x,rd()))))
                 elif d<2 and q<0.9: out.append("%sif %s < %s {"%(ind,rd(),rd())); body(ind+"    ",d+1,R.randrange(1,4)); out.append(ind+"}")
                 elif d<2:
                     i=new().replace("v","c"); out.append("%slet mut %s: i64 = 0"%(ind,i)); out.append("%swhile %s < %d {"%(ind,i,R.randrange(2,5))); body(ind+"    ",d+1,R.randrange(1,5)); out.append("%s    %s = %s + 1"%(ind,i,i)); out.append(ind+"}")
         body("    ",0,R.randrange(6,16))
+        if set(ks)&{5,6,7,8}:
+            for t in ATOMIC: out.append("    print_int(a_%s.load(Ordering.SeqCst) as i64)"%t); out.append("    print(\" \")")
         out.append("    "+" ^ ".join("(if %s { %d } else { 0 })"%(v,1<<i) if t=="bool" else "((%s as i64) << %di64)"%(v,i%7) for i,(v,t) in enumerate(V))); out.append("}"); out.append("")
         return out
     # One statement whose machine code has fixed registers; `x` is an i64 variable or expression of the program.
@@ -203,11 +215,13 @@ def gen(seed):
         if f==0: args0=ps
         else: args1=ps
     for f in range(6): P+=leaf("g%d"%f)
-    P+=["fn main() -> i32 {"]
+    P+=["fn show_tls() {"]
+    for n,t in TLS: P+=["    let c%s = unsafe { %s }"%(n,n),show("c"+n,t,"    ")]
+    P+=["    print(\"\\n\")","}","","fn main() -> i32 {"]
     for f in range(6):
-        for _ in range(2): P+=["    print_int(g%d(%s))"%(f,", ".join(lit("i64") if R.random()<0.5 else "%di64"%R.randrange(1<<62) for _ in range(6))),"    print(\"\\n\")"]
+        for _ in range(2): P+=["    print_int(g%d(%s))"%(f,", ".join(lit("i64") if R.random()<0.5 else "%di64"%R.randrange(1<<62) for _ in range(6))),"    print(\"\\n\")","    show_tls()"]
     for f,ps in((0,args0),(1,args1)):
-        for _ in range(3): P.append("    f%d(%s)"%(f,", ".join(lit(t) for _,t in ps)))
+        for _ in range(3): P+=["    f%d(%s)"%(f,", ".join(lit(t) for _,t in ps)),"    show_tls()"]
     P+=["    0","}"]
     return "\n".join(P)+"\n"
 

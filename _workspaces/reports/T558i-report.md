@@ -216,6 +216,79 @@ Not run: `drop_oracle.test` (needs the optional C test driver, `requires: axiom0
 New follow-up, not changed: `compiler/own/unsafe.ax` reads at most 64 live types of a generator when it asks if the generator may go to
 another thread (`gen_collect_live_state_types`), and says nothing about the rest. Found by reading, not reproduced.
 
+## Fix round 2
+
+### One cause for A, B and C, and the rule in its place
+
+Round 1 took typeck's guess "this capture is moved" back for every closure whose body refills the value, and left a view. But typeck had
+already answered the boundary and bound questions from the guess, and nobody asked again. The rule is now:
+
+**A closure that refills what it gives away owns the variable, as at HEAD, unless it is shown that a view is safe.** `capture_settle`
+(`compiler/own/unsafe.ax`) decides this after the walk of round 1 has found that the body gives nothing away for good. The capture becomes
+a view only when both hold; else it stays `CAP_MOVE`:
+
+1. **The closure stays in the frame that writes it** (`stay_closure`). The MIR of the function, of all closures written in it and of every
+   generic function that receives the closure is searched by type. Ways out: a closure's result, a store through a view, a raw pointer, a
+   cast, an awaited future, an async function, a function value, a function without a body, and a trait method (its impl is not known).
+   `spawn` needs no rule of its own: its body puts the closure behind a raw pointer.
+2. **The view gets in nobody's way** (`stay_views_ok`): the capability check of the function and its closures reports no conflict with it.
+   So `w = other` before the call, and a closure that leaves the block of `w`, get a closure that owns `w`. Both work at HEAD and were
+   refused by round 1.
+
+Everything the search does not know counts as a way out. So a mistake of it costs a closure that is called twice (refused at HEAD too); it
+does not leave a view of a dead frame. Typeck needs no special case at a boundary any more (removed from `verify_closure_at_boundary`).
+
+- **A**: each spelling (closure in a closure, field, tuple, `Option`, `Builder.spawn`, generic function, scoped thread) is one way out of rule 1.
+- **B**: the parameter that holds an owned capture which the body changes was not `mut` in the lifted function, so an inner closure could not
+  borrow it. It is `mut` now (`finish_closure_item`).
+- **C**: `Fn` and `FnMut` are not refused while a mode is open (`capture_open_mode`, `traits/solver.ax`). With the final modes the bounds of each
+  use of a generic function are asked again (`once_bound_lost`): on the parameter, in `where`, and through an impl for a type with the
+  closure in it. An error names the variable and says what to write.
+
+### Every reader of the capture mode
+
+| Reader | Phase | Reads |
+|---|---|---|
+| `types/check/exprs.ax` `finish_closure_item` (`is_mut` of the parameter) | typeck | the guess; no longer matters: `mut` when the body changes the variable |
+| `types/check/exprs.ax` `verify_closure_at_boundary`, spawn tracker; `types/check/items.ax` `type_contains_view` | typeck | the guess "owned". Right, since a closure that reaches a boundary stays owned |
+| `traits/solver.ax` `satisfies_callable_bound` | typeck, mono | open while guessed; asked again after the decision |
+| `traits/solver.ax` auto traits (`Send`, `Share`) | typeck, `own` | the guess. A closure that needs `Send` for a thread stays owned; if a view is left, only code that calls it gets it |
+| `own/unsafe.ax` `capture_decide`, `capture_walk`, `capture_settle` | `own`, first step | writes the final mode |
+| `own/unsafe.ax` `once_check_use`, `once_bound_lost`, `once_lent_to_closure`, concurrency checks | `own`, later | final |
+| `own/init.ax` `own_owned_capture`, copied captures, `own_type_has_view` | `own`; during the decision for rules 1 and 2 | final; in rule 2 the mode on trial |
+| `types/types.ax` `type_copy_facts` | all | the guess in typeck (an owned capture is not `Copy`, a `mut_view` neither), then final |
+| `traits/mono.ax` copy to an instance | mono | final; `lent` is not copied, an instance never counts as open |
+| `mir/builder.ax`, `mir/drop.ax`, `mir/async_lower.ax` | MIR build | final |
+| `lir/builder.ax`, `verify/verifier.ax`, layout, interpreter | after MIR | final |
+| tests that run a phase directly after typeck (`selfhost/drop/qa_drop_all`) | typeck, then MIR | the guess "owned", which is a right program |
+
+### State at the pause (2026-12-25), to be replaced by the final text
+
+Done:
+- Sources as in the main tree. Snapshot build: `FIXED-POINT (O1) OK` sha256 127fe158bbf7cff5, `STAGE0-GUARD OK` (`_workspaces/artifacts/T558i/build-round2.log`).
+- The last regression is fixed: a refilling closure passed through `id(c)` and leaving its block (`refill_outlives_call`). The trial check now
+  gives calls of generic functions their real types (`stay_bind_calls`).
+- All `closure_capture` tests pass in the interpreter with the mutation build without a switch. QA's programs `g*`: refused now and
+  accepted at HEAD are only programs that dropped or read a value wrongly at HEAD. `fuzz_esc.py` native, 40 seeds: 0 bad. QA fuzzers: 0 findings.
+- Mutations 31-55 ran. Not caught by the interpreter tests: 33, 36, 38, 39, 40, 43, 49, 55. 44 was not caught either; the new test
+  `refill_trait_method.ax` shows the difference by hand (`d1 d1 v2` with the rule off) and still needs a run through the runner.
+
+Running in the background when this was written, results not read:
+- task gate: `_workspaces/artifacts/T558i/gate-round2.log` (last line `EXIT n`);
+- mutations 11-30, then `fuzz_esc.py 100 1500`: `_workspaces/artifacts/T558i/r2/mut3.log`, `fz3.log`.
+
+Open problem found last: compile time. `check` of one function with n refilling closures, each called and passed to an `FnMut` parameter
+(`r2/perf20.ax`, `perf80.ax`): 1.0 s for 20, 24.4 s for 80. HEAD refuses these programs, so there is no HEAD time. Cause not measured yet;
+suspected: `stay_closure` and `stay_views_ok` build and check the whole function again for each closure.
+
+Next steps:
+1. Measure `perf80.ax` with n3.exe and `AXMUT` 0, 42 (trial off), 41 (always owned), and `perf80r.ax` (closures that only change a field).
+2. If the decision is the cause: decide all closures of one function together, one trial with all views, one by one only on a conflict.
+3. After a source change: `chk.sh`, new mutation build, `closure_capture` tests, snapshot, full build, gate again. Without one: read the
+   gate and the logs above.
+4. `axtest.py std/ examples`; QA fuzzers with the final compiler; final text here (checks, mutation table, limits, older defect h: not closed,
+   separate task); correct the round 0/1 sentences on `lent` and `verify_closure_at_boundary`; last line COMPLETE.
+
 ## Files changed
 
 - _workspaces/reports/T558i-report.md
@@ -223,13 +296,13 @@ another thread (`gen_collect_live_state_types`), and says nothing about the rest
 - compiler/mir/async_lower.ax
 - compiler/own/init.ax
 - compiler/own/unsafe.ax
+- compiler/traits/solver.ax
 - compiler/types/check/exprs.ax
 - compiler/types/types.ax
 - tests/run/closure_capture/caps_200_first.ax
 - tests/run/closure_capture/caps_200_last.ax
 - tests/run/closure_capture/caps_200_middle.ax
 - tests/run/closure_capture/caps_200_nested.ax
-- tests/run/closure_capture/caps_81_paths.ax
 - tests/run/closure_capture/caps_200_read.ax
 - tests/run/closure_capture/caps_63_last.ax
 - tests/run/closure_capture/caps_64_last.ax
@@ -239,8 +312,10 @@ another thread (`gen_collect_live_state_types`), and says nothing about the rest
 - tests/run/closure_capture/caps_65_nested.ax
 - tests/run/closure_capture/caps_65_read.ax
 - tests/run/closure_capture/caps_70_moved.ax
+- tests/run/closure_capture/caps_81_paths.ax
 - tests/run/closure_capture/chain.ax
 - tests/run/closure_capture/chain_read.ax
+- tests/run/closure_capture/copy_arg_thread.ax
 - tests/run/closure_capture/form_after_return.ax
 - tests/run/closure_capture/form_array.ax
 - tests/run/closure_capture/form_assign.ax
@@ -289,10 +364,22 @@ another thread (`gen_collect_live_state_types`), and says nothing about the rest
 - tests/run/closure_capture/part.ax
 - tests/run/closure_capture/part_refill.ax
 - tests/run/closure_capture/qa_async_paths.ax
+- tests/run/closure_capture/qa_fn_mut_refill.ax
 - tests/run/closure_capture/qa_paths.ax
+- tests/run/closure_capture/qa_thread_nested.ax
 - tests/run/closure_capture/recursive.ax
 - tests/run/closure_capture/refill_arg.ax
+- tests/run/closure_capture/refill_fn_mut.ax
+- tests/run/closure_capture/refill_fn_mut_send.ax
+- tests/run/closure_capture/refill_in_thread.ax
+- tests/run/closure_capture/refill_leaves.ax
+- tests/run/closure_capture/refill_outlives.ax
+- tests/run/closure_capture/refill_outlives_call.ax
 - tests/run/closure_capture/refill_paths.ax
+- tests/run/closure_capture/refill_scoped_inner.ax
+- tests/run/closure_capture/refill_stays.ax
+- tests/run/closure_capture/refill_to_thread.ax
+- tests/run/closure_capture/refill_trait_method.ax
 - tests/run/closure_capture/returned.ax
 - tests/run/closure_capture/same_signature.ax
 - tests/run/closure_capture/unwind_caught.ax
@@ -359,10 +446,20 @@ another thread (`gen_collect_live_state_types`), and says nothing about the rest
 - tests/ui/closure_capture/move_in_loop_err.ax
 - tests/ui/closure_capture/param_in_closure_err.ax
 - tests/ui/closure_capture/passed_twice_err.ax
+- tests/ui/closure_capture/refill_awaited_err.ax
 - tests/ui/closure_capture/refill_branch_err.ax
+- tests/ui/closure_capture/refill_conflict_err.ax
+- tests/ui/closure_capture/refill_fn_mut_send_err.ax
+- tests/ui/closure_capture/refill_fn_value_err.ax
+- tests/ui/closure_capture/refill_hidden_err.ax
 - tests/ui/closure_capture/refill_loop_err.ax
+- tests/ui/closure_capture/refill_part_fn_mut_err.ax
+- tests/ui/closure_capture/refill_pointer_err.ax
 - tests/ui/closure_capture/refill_return_err.ax
+- tests/ui/closure_capture/refill_slot_err.ax
+- tests/ui/closure_capture/refill_thread_twice_err.ax
 - tests/ui/closure_capture/refill_try_err.ax
+- tests/ui/closure_capture/refill_unknown_callee_err.ax
 - tests/ui/closure_capture/take_loop_err.ax
 - tests/ui/closure_capture/take_one_way_err.ax
 - tests/ui/closure_capture/take_read_err.ax

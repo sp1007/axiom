@@ -23,7 +23,11 @@ After: 3 PASS.
 
 ## Verification (build-snap-T599d)
 - `tools/build_axiomc.py`: `FIXED-POINT (O1) OK` (sha256 423197b2a22bef3a...), `STAGE0-GUARD OK`.
-- Task gate: pending.
+- Task gate (`tools/taskgate.py --task T599d -j 2`): exit 0; `TOTAL 932 PASS 932 FAIL 0`; archcheck clean; memgate PASS;
+  0 WEAK-NATIVE in the task's own tests. 14 heavy selfhost ids are deferred by the gate to the periodic full run.
+
+## Open questions
+- None.
 
 ## Other places that were checked (not changed)
 - `compiler/types/exhaust.ax` (`cv != 0 ? cv : iv`) and `compiler/backend/session.ax` `TOK_CHAR`: equal, because a
@@ -41,4 +45,4 @@ After: 3 PASS.
 - tests/run/char_zero/char_zero.ax
 
 ## Status
-STATUS: IN PROGRESS round=0
+STATUS: COMPLETE round=0
