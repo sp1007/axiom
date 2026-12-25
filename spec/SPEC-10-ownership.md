@@ -1,7 +1,7 @@
 # SPEC-10: Ownership and Place Model
 
 ## Tóm tắt
-Đặc tả này chuẩn hóa mô hình Ownership của Axiom (lưu ý: Ownership ≠ Borrow Checker). Nó định nghĩa Place Model, các trạng thái khởi tạo (UNINIT, OWNED, MOVED) và quy tắc partial move, copy vs move semantics. Điểm quan trọng là Move không bắt buộc sinh ra physical copy trong MIR, tuỳ thuộc vào backend. Custom Drop ngăn cấm partial move. Phải thiết kế sao cho compiler đảm nhiệm tính đúng đắn thay vì bắt lập trình viên viết annotation. Gán lại chỉ khôi phục đúng đường dẫn được gán; ghi qua chỉ số (`a[i] = v`, `a[i].f = v`) không bao giờ khôi phục mảng và bị từ chối nếu mảng đã bị move (AXS-OWN-006, triage-1122).
+Đặc tả này chuẩn hóa mô hình Ownership của Axiom (lưu ý: Ownership ≠ Borrow Checker). Nó định nghĩa Place Model, các trạng thái khởi tạo (UNINIT, OWNED, MOVED) và quy tắc partial move, copy vs move semantics. Điểm quan trọng là Move không bắt buộc sinh ra physical copy trong MIR, tuỳ thuộc vào backend. Custom Drop ngăn cấm partial move. Phải thiết kế sao cho compiler đảm nhiệm tính đúng đắn thay vì bắt lập trình viên viết annotation. Gán lại chỉ khôi phục đúng đường dẫn được gán; ghi qua chỉ số (`a[i] = v`, `a[i].f = v`) không bao giờ khôi phục mảng và bị từ chối nếu mảng đã bị move (AXS-OWN-006, triage-1122). Closure đưa một giá trị đã bắt giữ ra ngoài thì chỉ gọi được một lần; compiler tự nhận ra, không cần chú thích (AXS-OWN-009).
 
 ## 1. Place Model & Ownership State
 
@@ -50,7 +50,13 @@ Reinitialization restores ownership only for the assigned path, never for a wide
   into the array. `N == 0` evaluates `e` and drops it once.
 - A non-`Copy` element cannot be moved out of an array by index, constant or not: `let a = s[i]` is `AX_MOVE_OUT_OF_PLACE`. The array would be
   moved as a whole and its other elements never dropped (element-level tracking is post-v1, REQ-OWN-049).
-- Enforced first for owner-like types (AXS-CAP-012) by T593, for every non-`Copy` type by T594. [ADR-0067 D4]
+- Enforced first for moves of elements that need a drop by T558l, for `[e; N]` and owner-like types (AXS-CAP-012) by T593, for every non-`Copy` type by T594. [ADR-0067 D4]
+
+### AXS-OWN-009: Closures That Give a Captured Value Away
+A closure whose body moves a captured value out, and does not store a new one on every path, can be called once: the call uses the closure up, a
+second call is `AX_MOVE_USE_AFTER_MOVE`. The compiler finds this out from the body, for every form of use; the programmer writes no annotation. Such a
+closure satisfies `FnOnce`, not `Fn` or `FnMut`, and is not `Copy`. The error names the captured value and what to write (`view(w)`, `w.clone()`). A
+body that only reads its captures, or moves and refills them (`w = step(w)`), can be called as often as wanted. (T558i; refill with `--panic unwind`: T558o.)
 
 ### AXS-OWN-007: Path Sensitivity at Control-Flow Joins
 Ownership analysis must track state across branches. If a place is `OWNED` on one branch and `MOVED` on another, its state at the join point is conditionally moved, and any subsequent unconditional read is invalid without reinitialization.

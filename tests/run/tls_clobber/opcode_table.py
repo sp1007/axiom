@@ -1,7 +1,7 @@
 """Every `X64_MI_*` opcode must be classified in compiler/target/x64/frame.ax (T799k).
 
 The register allocator and the peephole passes know an instruction only through `mi_inst_phys_def_mask`,
-`mi_inst_phys_read_mask` and `x64_mi_flags_effect`. An opcode that is not named there is treated as writing and reading
+`mi_inst_phys_read_mask` and `mi_flags_effect`. An opcode that is not named there is treated as writing and reading
 everything (safe, but slow and never intended), so a new opcode must be added to each of them. Whether the entries are
 right is the subject of opcode_semantics.py; `NO_FORM` lists the opcodes that test cannot encode.
 """
@@ -51,7 +51,7 @@ def main():
     tables = {
         "registers written (mi_inst_phys_def_mask)": named("mi_inst_phys_def_mask", "mi_opcode_has_no_reg_def"),
         "registers read (mi_inst_phys_read_mask)": named("mi_inst_phys_read_mask", "mi_opcode_has_no_reg_use"),
-        "EFLAGS (x64_mi_flags_effect)": named("x64_mi_flags_effect"),
+        "EFLAGS (mi_flags_effect)": named("mi_flags_effect"),
     }
     missing = ["%s (%d) not in %s" % (n, v, t)
                for t, have in tables.items() for n, v in sorted(opcodes.items(), key=lambda kv: kv[1]) if n not in have]

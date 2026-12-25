@@ -1,6 +1,6 @@
 # T799l - Local variables live in registers at -O1
 
-State at the quota pause, 2026-12-25 about 15:00. Nothing below is accepted yet: the new compiler has not been built once.
+See State below.
 
 ## Files changed
 - _workspaces/reports/T799l-report.md
@@ -10,6 +10,7 @@ State at the quota pause, 2026-12-25 about 15:00. Nothing below is accepted yet:
 - tests/run/tls_clobber/opcode_semantics.py
 - tests/run/tls_clobber/opcode_semantics.test
 - tests/run/tls_clobber/opcode_table.py
+- tests/mc/isel_peephole/isel_peephole_mi.mi
 - tools/bench/vs_c/fuzz_native.py
 - tests/run/slot_to_register/address_taken.ax
 - tests/run/slot_to_register/async_frame.ax
@@ -34,14 +35,13 @@ State at the quota pause, 2026-12-25 about 15:00. Nothing below is accepted yet:
 - **tests/run/slot_to_register**: 14 programs. stdout pinned where interpreter, -O0 and -O1 of the HEAD compiler `axiomc2_O1_6f77cd209796949a.exe` agree (all 14 did). NOT yet run with the new compiler. Generator `artifacts/T799l/mk_tests.py`, pinning `pin.py <axiomc> <std>`.
 - **fuzz_native.py** extended (TLS, calls, divisions, shifts, block copies, atomics, i128/f16/float remainder, vectors in every fifth seed, integer minus). 38 programs with the HEAD compiler, 0 differences (18 of them before vectors were limited to every fifth seed). About 5 s per program on the busy machine.
 
-## Open problem
-- The snapshot build (`artifacts/T799l/build.log`) chose the full chain instead of a cached seed (reason not looked at). axiom0 then failed on the reduced stage-1 bundle: `internal compiler error: TypeInterner: invalid id 0` (interner.c:114). Cause unknown: either the stub list or a construct in my changes. The build fell back to the complete bundle by itself and was still running at the pause; it holds BUILD-LOCK (mine) and `T799l/build.sh` in the scratchpad removes the lock when it ends.
-
-## Next steps
-1. Read build.log. If the complete bundle fails too, bisect my frame.ax/isel.ax changes against axiom0; if it passes, find why only the reduced bundle fails (compare with HEAD without my changes). `tests/perf/memory/stage1_stubs.txt` is not in this task's paths.
-2. With the new compiler: `pin.py` must leave the pinned stdout unchanged, `opcode_semantics.test`, then the fuzzer with 2000+ seeds (record them).
-3. Planted-fault run for the generator: private copy whose clobber masks depend on one constant that is patched in the exe, so one build serves all faults.
-4. FIXED-POINT (O1), STAGE0-GUARD, memgate, largest function (time, blocks, registers), `tools/bench/vs_c` before/after, alternating self-build CPU times (30 % lower wanted).
-5. Refresh the snapshot, task gate, then the complete non-selfhost run once.
+## State 17:55
+- axiom0 crash was one expression in `mi_setcc_upper_bits_dropped` (a chain of `(unsafe { (*n).ops[..] }) == .. && ..`); rewritten with typed locals. The stub-list hit #02045 was `x64_mi_flags_effect`; the scans now call the private `mi_flags_effect`.
+- Build: FIXED-POINT (O1) OK, STAGE0-GUARD OK (`build_final1.log`). memgate full PASS (`memgate_full.txt`). Size 13206016 -> 10976256.
+- slot_to_register: all 14 agree with the pinned stdout. Fuzz seeds 1001..2100 with the first generator: 0 differences.
+- Largest function: 1503 blocks, 2261 slots, 11763 LIR registers; most slots+registers 2338 + 12322.
+- vs_c before/after: `vsc_head.txt`, `vsc_new.txt`. Self-build CPU: `timing1.log`, `timing2.log` (very noisy); paired runs in progress (`pair.py` in the scratchpad).
+- Planted faults: `faults.py`, logs `faults2.log`, `faults3.log` (LATENT = same code for every program); second variant with reversed register preference in progress (`faults4.log`).
+Next: gate, fuzz with the extended generator (leaf functions), non-selfhost run.
 
 STATUS: IN PROGRESS round=0

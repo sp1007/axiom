@@ -27,7 +27,7 @@ T599 makes the types right; since then `-> S` for this function is a type error,
 
 ## Scope
 - Resolve `P.Item` for a type parameter `P` through its bounds and supertraits, in parameter types, return types, `where` clauses (`where S.Item: Copy`) and bodies. Reuse the projection of T599.
-- `Self.Item` in a trait whose supertrait declares `Item` resolves too (`AX_NAME_UNRESOLVED` at HEAD, T558a report round 2).
+- `Self.Item` in a trait whose supertrait declares `Item` resolves too (`AX_NAME_UNRESOLVED` at HEAD, T558a report round 2; reproduced 2026-12-25).
 - An ambiguous or missing associated type is a diagnostic at the path; for an ambiguous one it names the traits and says what to write.
 
 ## Acceptance

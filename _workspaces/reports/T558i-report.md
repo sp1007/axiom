@@ -374,4 +374,4 @@ another thread (`gen_collect_live_state_types`), and says nothing about the rest
 - tests/ui/closure_capture/unwind_step_err.ax
 - tests/ui/closure_capture/used_after_err.ax
 
-STATUS: COMPLETE round=1
+STATUS: IN PROGRESS round=2

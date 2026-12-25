@@ -141,7 +141,7 @@ Tài liệu `SPEC-61` chuẩn hóa mô hình phản chiếu tại thời điểm
    - Where the table says no for a trait other than `Copy`, an explicit impl found by the trait solver still makes the member valid.
    - Each distinct type is checked at most once per derive argument (linear cost), without a depth limit that accepts silently.
 4. **`@derive(Copy)` on a generic type is conditional (ADR-0066 D2, `T558a`)**: see `SPEC-10 AXS-OWN-003`.
-5. **Derived operations name the trait (`T558e`)**: an operation on a member, and an overloaded operator, selects the method of the trait's impl. An inherent method with the same name neither replaces it nor makes it ambiguous. An ordinary call `m.eq(o)` with both candidates stays `AX_TRAIT_AMBIGUOUS_METHOD`.
+5. **Derived operations name the trait (`T558e`)**: an operation on a member, and an overloaded operator, selects the method of the trait's impl. An inherent method with the same name neither replaces it nor makes it ambiguous. An ordinary call `m.eq(o)` with both candidates calls the inherent method (`SPEC-03 AXS-SEM-048`, ADR-0069).
 
 ### AXS-RFL-022 — Generation Identity, Source Provenance (`GenProvenanceId`), Hygiene & Conflict/Cycle Diagnostics (`AMETA-57..60`, `AMETA-69..70`, `AMETA-90..92`, `AGEN-21`, `COMPTIME-58..62`, `REQ-CORE-639`..`642`, `REQ-CORE-651`..`652`, `REQ-CORE-672`..`674`, `REQ-CORE-2170`..`2174`, `T558`)
 

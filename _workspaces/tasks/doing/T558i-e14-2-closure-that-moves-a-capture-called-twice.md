@@ -10,7 +10,7 @@ depends: [T558a]
 priority: 10
 status: doing
 attempts: 1
-paths: [compiler/types/check/exprs.ax, compiler/types/types.ax, compiler/own, compiler/mir/async_lower.ax, compiler/lir/builder.ax, tests/ui/closure_capture, tests/run/closure_capture]
+paths: [compiler/types/check/exprs.ax, compiler/types/types.ax, compiler/own, compiler/mir/async_lower.ax, compiler/lir/builder.ax, compiler/traits/solver.ax, tests/ui/closure_capture, tests/run/closure_capture]
 spec: [spec/SPEC-10-ownership.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300

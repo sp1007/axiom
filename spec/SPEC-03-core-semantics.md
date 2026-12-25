@@ -14,6 +14,8 @@ axiom0/axiomc **phải cho cùng một kết quả**. Các quyết định chín
   mã thoát **101** ở cả hai chế độ.
 - **`main`**: `fn main()` (thoát 0), `fn main() -> i32` hoặc `-> u32` (mã thoát = giá trị),
   `-> never`.
+- **Gọi hàm `x.m()`** (AXS-SEM-048, ADR-0069): hàm của chính kiểu trước, rồi trait mà module có nhắc tới, rồi trait khác;
+  người dùng không phải nhớ `use` trait.
 - **Thứ tự đánh giá** trái sang phải; phép gán đánh giá vế phải trước rồi mới tới vị trí đích;
   `&&`/`||` ngắn mạch; truy cập chỉ số `a[i]` qua `view<[N]T>` / `mut_view<[N]T>` tự giải tham
   chiếu từng mức như truy cập trường (`AXS-SEM-047`, `E14.5`), trong khi con trỏ thô `p[i]` luôn bị
@@ -234,7 +236,10 @@ The classification follows the types along the projection path, not the syntax.
 
 **AXS-SEM-045 — `let`.** `let p = e` evaluates `e` then binds; `let p = e else { … }` evaluates
 `e`, then tests the pattern; the `else` block runs only on mismatch and must diverge
-(AXS-GRM-042).
+(AXS-GRM-042). `let x: T` without a value declares `x`; without `mut` it may be assigned at most once on every path, so
+`if c { x = 1 } else { x = 2 }` is valid, and an assignment that can run a second time (a loop, after a branch that assigned) is
+`AX_TYPE_ASSIGN_IMMUTABLE`. A read needs an assignment on every path to it (`AX_INIT_USE_UNINIT`); a path that ends in an expression of type
+`never` (`panic(..)`, `return`, an endless `loop`) counts for neither. [T599g]
 
 **AXS-SEM-046 — Conditionals and matches.** `if c { a } else { b }` evaluates `c` once and then
 exactly one branch. `match s { … }` evaluates `s` once; arms are tried top to bottom; a guard is
@@ -272,6 +277,13 @@ field access: `a[i]` means `(*a)[i]` (and `(**a)[i]` for nested views `view<view
   `T572`); `bootstrap/axiom0` stays frozen at `axiom0-frozen` per `ROADMAP R3` (where `(*a)[i]` is
   used in Stage-0-compiled compiler sources).
 [ADR-0036 §1, §4; T141 QA N3; tasks/0539 §89 AMIR-83..90; REQ-CORE-3053..3060]
+
+**AXS-SEM-048 — Method calls.** `x.m(..)` takes the first tier that has a candidate for the receiver type (views removed):
+(1) inherent methods; (2) methods of traits visible at the call: declared in or imported into the module, in the prelude, or named in a
+bound of the enclosing item; (3) methods of every other trait implemented for the type in the program. Two candidates in the deciding
+tier are `AX_TRAIT_AMBIGUOUS_METHOD`, with the qualified call to write (`Trait.m(x)`). An impl is a candidate only if it matches the
+receiver type with its type arguments. Import order and modules loaded indirectly do not matter while tier 1 or 2 decides; no import is
+ever required for a method that is unique. Delivery: `axiomc` T599e; `bootstrap/axiom0` has one tier. [ADR-0069; REQ-RES-045, -046, -054]
 
 ## 6. Casts (`as`)
 

@@ -565,6 +565,7 @@ use compiler.driver.opts.driver_parse_profile
 use compiler.driver.opts.driver_parse_safety_profile
 use compiler.driver.opts.driver_parse_panic_strategy
 use compiler.driver.opts.derive_file_stem_sv
+use compiler.driver.opts.host_is_dir
 use compiler.driver.opts.derive_default_output_path
 use compiler.driver.opts.derive_default_output_path_for
 use compiler.driver.opts.DriverTarget
@@ -2022,6 +2023,8 @@ pub struct PipelineCtx {
     pub eff_panic_strategy: u32,
     // T651b (SPEC-80): the system the output is for, from `--target`.
     pub target: DriverTarget,
+    // T651f: the output path of the last build, as `driver_output_path` chose it (in `backend_arena`).
+    pub written_path: StrView,
     pub pkg_forbid_unsafe: bool,
     pub eff_target_features: u64,
     pub hardening_flags: u32,
@@ -13451,17 +13454,9 @@ fn driver_build_low_memory_per_module(
     // Release discovery context before extracting interfaces or compiling units.
     pipeline_ctx_dealloc(disc_ptr);
 
-    // Derive final output path (matching `driver_execute_build_into_ctx`).
-    let mut out_path = StrView { ptr: dopts.output.ptr, len: dopts.output.len };
-    if (eff_kind != dopts.artifact_kind && !dopts.has_explicit_kind) ||
-       (proj_has_manifest && proj_manifest_name.len > 0) {
-        let stem = derive_file_stem_sv(view(dopts.input_file));
-        let def_from_in = derive_default_output_path(mut_view(lm_arena), view(stem), dopts.artifact_kind);
-        if sv_eq(view(out_path), view(def_from_in)) {
-            let eff_stem = if proj_has_manifest && proj_manifest_name.len > 0 { proj_manifest_name } else { stem };
-            out_path = derive_default_output_path(mut_view(lm_arena), view(eff_stem), eff_kind);
-        }
-    }
+    let out_path = driver_output_path(mut_view(ctx.backend_arena), dopts, proj_has_manifest, view(proj_manifest_name), eff_kind,
+        ctx.target);
+    ctx.written_path = out_path;
 
     // 2. Sort multi-file modules in deterministic dependency order (SPEC-27 AXS-LNK-003).
     if !is_single_bundle {
@@ -13929,6 +13924,41 @@ fn driver_build_low_memory_per_module(
     true
 }
 
+// The file that a build writes. The only place that chooses it: the two build paths use it, and `run` of a foreign
+// target names it. A default name (no `-o`) takes the manifest name and the manifest's artifact kind; when a package
+// directory is the input and that name is this directory itself (no extension on Linux), the file goes into it.
+fn driver_output_path(
+    arena: mut_view<Arena>,
+    dopts: view<DriverOptions>,
+    has_manifest: bool,
+    manifest_name: view<StrView>,
+    eff_kind: u32,
+    target: DriverTarget
+) -> StrView {
+    let given = StrView { ptr: dopts.output.ptr, len: dopts.output.len };
+    let stem = derive_file_stem_sv(view(dopts.input_file));
+    let by_input = derive_default_output_path_for(mut_view(*arena), view(stem), dopts.artifact_kind, DriverTarget { os: target.os });
+    if !sv_eq(view(given), view(by_input)) {
+        return given;
+    }
+    let named = has_manifest && manifest_name.len > 0;
+    let mut out_path = given;
+    if named || (eff_kind != dopts.artifact_kind && !dopts.has_explicit_kind) {
+        let eff_stem = if named { StrView { ptr: manifest_name.ptr, len: manifest_name.len } } else { stem };
+        out_path = derive_default_output_path_for(mut_view(*arena), view(eff_stem), eff_kind, target);
+    }
+    if host_is_dir(view(dopts.input_file)) && host_is_dir(view(out_path)) {
+        let mut b = diag_buf_new();
+        diag_buf_push_bytes(mut_view(b), dopts.input_file.ptr, dopts.input_file.len);
+        mem_push_lit(mut_view(b), "/");
+        diag_buf_push_bytes(mut_view(b), out_path.ptr, out_path.len);
+        let joined = StrView { ptr: b.ptr as *const u8, len: b.len };
+        out_path = arena_clone_sv(mut_view(*arena), view(joined));
+        diag_buf_free(mut_view(b));
+    }
+    out_path
+}
+
 fn driver_execute_build_into_ctx(
     ctx: mut_view<PipelineCtx>,
     dopts: view<DriverOptions>,
@@ -14026,19 +14056,13 @@ fn driver_execute_build_into_ctx(
         eff_kind = manifest_kind;
     }
 
-    let mut out_path = StrView { ptr: dopts.output.ptr, len: dopts.output.len };
-    if (eff_kind != dopts.artifact_kind && !dopts.has_explicit_kind) ||
-       (ctx.proj.has_manifest && ctx.proj.manifest.name.len > 0) {
-        let stem = derive_file_stem_sv(view(dopts.input_file));
-        let def_from_in = derive_default_output_path_for(mut_view(ctx.backend_arena), view(stem), dopts.artifact_kind, ctx.target);
-        if sv_eq(view(out_path), view(def_from_in)) {
-            let mut eff_stem = stem;
-            if ctx.proj.has_manifest && ctx.proj.manifest.name.len > 0 {
-                eff_stem = ctx.proj.manifest.name;
-            }
-            out_path = derive_default_output_path_for(mut_view(ctx.backend_arena), view(eff_stem), eff_kind, ctx.target);
-        }
+    let mut manifest_name = sv_empty();
+    if ctx.proj.has_manifest {
+        manifest_name = ctx.proj.manifest.name;
     }
+    let out_path = driver_output_path(mut_view(ctx.backend_arena), dopts, ctx.proj.has_manifest, view(manifest_name), eff_kind,
+        ctx.target);
+    ctx.written_path = out_path;
 
     if ctx.target.os == TARGET_OS_LINUX {
         let mut foreign = sv_empty();
@@ -14778,6 +14802,20 @@ pub fn driver_execute_build_into(
     write_to_disk: bool
 ) -> i32 {
     let ctx_ptr = pipeline_ctx_alloc();
+    let rc = driver_build_in_ctx(ctx_ptr, dopts, mut_view(*out_buf), mut_view(*err_buf), out_artifact, write_to_disk);
+    pipeline_ctx_dealloc(ctx_ptr);
+    rc
+}
+
+// One whole build in `ctx_ptr`, which the caller frees (and may read first).
+fn driver_build_in_ctx(
+    ctx_ptr: *mut PipelineCtx,
+    dopts: view<DriverOptions>,
+    out_buf: mut_view<DiagBuffer>,
+    err_buf: mut_view<DiagBuffer>,
+    out_artifact: *mut CoffBuf,
+    write_to_disk: bool
+) -> i32 {
     let rc = driver_execute_build_into_ctx(
         unsafe { mut_view(*ctx_ptr) },
         dopts,
@@ -14788,7 +14826,6 @@ pub fn driver_execute_build_into(
     );
     pipe_mem_finish(unsafe { mut_view(*ctx_ptr) }, dopts, mut_view(*out_buf));
     pipe_write_dep_file(unsafe { view(*ctx_ptr) }, dopts);
-    pipeline_ctx_dealloc(ctx_ptr);
     rc
 }
 
@@ -14810,7 +14847,14 @@ fn driver_refuse_run(dopts: mut_view<DriverOptions>, out_buf: mut_view<DiagBuffe
         let name = derive_default_output_path_for(mut_view(dopts.arena), view(stem), ARTIFACT_EXE, target);
         sv_copy_to(mut_view(dopts.output), view(name));
     }
-    let built = driver_execute_build(view(*dopts), mut_view(*out_buf), mut_view(*err_buf));
+    let build_ptr = pipeline_ctx_alloc();
+    let built = driver_build_in_ctx(build_ptr, view(*dopts), mut_view(*out_buf), mut_view(*err_buf), 0 as *mut CoffBuf, true);
+    if built == AX_EXIT_OK {
+        // The name lives in the build context: keep a copy for the message.
+        let written = unsafe { arena_clone_sv(mut_view(dopts.arena), view((*build_ptr).written_path)) };
+        sv_copy_to(mut_view(dopts.output), view(written));
+    }
+    pipeline_ctx_dealloc(build_ptr);
     if built != AX_EXIT_OK {
         return built;
     }

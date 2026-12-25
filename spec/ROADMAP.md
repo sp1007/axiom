@@ -107,9 +107,9 @@ P0 foundation+traceability → P1 kernel → P2 frontend → P3 semantic core (o
 | P13 low-level & security | T500–T535 | T213 | T313 | P10 |
 | P14 language completion: comptime 2.0, reflection, generators, dyn | T058, T550–T574 | T214 | T314 | P10 |
 | P15 optimizer 2.0 + regalloc | T063, T064, T600–T629 | T215 | T315 | P10 (E15.5 needs P12) |
-| P16 targets & platforms | T066, T066a–T066c, T650–T699, T651a–T651k, T664a, T668a, T675a, T699a–T699k (E16.14, not gated) | T216 | T316 | P13 (except E16.9: P10, ADR-0068) |
+| P16 targets & platforms | T066, T066a–T066c, T650–T699, T651a–T651p, T664a, T668a, T675a, T699a–T699k (E16.14, not gated) | T216 | T316 | P13 (except E16.9: P10, ADR-0068) |
 | P17 debugging & introspection | T068, T700–T734 | T217 | T317 | P16 |
-| P18 compiler architecture 2.0 + Windows artifact kinds | T067, T750–T776, T778–T790, T793–T795 (E18.8, gated by T313/T314/T316/T323) | T218 | T318 | P10 |
+| P18 compiler architecture 2.0 + Windows artifact kinds | T067, T750–T776, T778–T790, T793–T795, T799, T799a–T799o (E18.8, gated by T313/T314/T316/T323) | T218 | T318 | P10 |
 | P19 developer tooling | T800–T819 | T219 | T319 | P18 |
 | P20 build & packages | T850–T881 | T220 | T320 | P16, P18 |
 | P21 std completion | T900–T949 | T221 | T321 | P11, P13 |
@@ -167,7 +167,7 @@ Exit (phase): numeric conformance + differential interp/native for float and vec
 ### P13 — Low-level systems, unsafe, freestanding, security
 - **E13.1 Unsafe & UB model** — builds on the minimal core version (T061a: raw pointers, unsafe blocks,
   memory intrinsics); here: full unsafe blocks/fns rules, raw pointer rules, provenance, trusted-unsafe
-  boundaries, canonical unsafe asm(...) syntax, clobber verification & x86-64 inline assembly codegen. Src 0071 0044 tasks/0339 tasks/0282, ADR-0039. *(T500–T505, T534)*
+  boundaries, canonical unsafe asm(...) syntax, clobber verification & x86-64 inline assembly codegen. Src 0071 0044 tasks/0339 tasks/0282, ADR-0039. *(T500–T505, T534, T534a)*
 - **E13.2 Raw memory, volatile, MMIO, layout control** — volatile, packed/aligned repr, unions (0072),
   address spaces, deterministic zero-initialization of all alignment padding bytes in @repr(C)/@repr(packed) struct constructors (ASLR infoleak defense). Src tasks/0328 tasks/0515 0067 0072, ADR-0039. *(T506–T510, T535)*
 - **E13.3 Runtime composition & freestanding profile** — hosted vs freestanding, `@entry`, optional
@@ -198,7 +198,7 @@ Exit: freestanding program boots without std; UB/safety conformance suite.
 - **E14.1 Comptime completion** — full comptime execution model, partial evaluation, specialization,
   sandboxed compile-time asset embedding (@embed_bytes, @embed_str) with package-root containment, QueryDb BLAKE3 invalidation, UTF-8 verification, and 64 MiB cap. Src 0102 0140 tasks/0340 tasks/0346 tasks/0509, ADR-0039. *(T550–T555, T573)*
 - **E14.2 Reflection & derive** — compile-time reflection API, derive framework, code generation
-  boundary (no textual macros unless specified). Src tasks/0343 tasks/0296 tasks/0433, ADR-0066. *(T556–T560, T558a–T558k, T559a–T559c)*
+  boundary (no textual macros unless specified). Src tasks/0343 tasks/0296 tasks/0433, ADR-0066. *(T556–T560, T558a–T558p, T559a–T559c)*
 - **E14.3 Generators & `yield`** — iterator state machines, lazy control flow, async generators (async gen fn -> AsyncIterator) with unified coroutine MIR state machine (no view/mut_view across suspension) and composite cancellation drop glue. Src tasks/0512, ADR-0039. *(T561–T565, T574)*
 - **E14.4 dyn Trait & vtables** — dyn compatibility, coercion, vtable layout, native emission in read-only .rdata [__ax_vtables_start, __ax_vtables_end) with 32-bit trait_id_hash CFI check on dispatch. Src tasks/0476 217.49-50, 0212, ADR-0039. *(T058, T566–T569)*
 - **E14.5 Surface ergonomics deferred by R7** — index auto-deref through `view`/`mut_view`
@@ -206,7 +206,7 @@ Exit: freestanding program boots without std; UB/safety conformance suite.
   Src ADR-0036, T141 QA N3. *(T570–T572)*
 - **E14.6 Ownership soundness fixes** — defects found by the P14 gates: moves out of views and array elements, `match` on a
   view scrutinee, trait default bodies, operator results, own-stage time, tuple-struct patterns, const-generic arrays, associated types.
-  Src SPEC-10 SPEC-11 SPEC-50, ADR-0067. *(T588–T599, T599a–T599c)*
+  Src SPEC-10 SPEC-11 SPEC-50, ADR-0067, ADR-0069. *(T588–T599, T599a–T599h)*
 Exit: derive(Debug/Eq/Hash/Serialize-style) implemented via reflection in std; generator tests.
 
 ### P15 — Optimizer 2.0
@@ -225,7 +225,7 @@ Exit: differential green at -O2; benchmark targets met and tracked in CI.
 
 ### P16 — Targets & platforms
 - **E16.9 Linux x86-64 static programs and Linux-hosted compiler** — owner requirement REQ-OWNER-015, ADR-0068; runs now,
-  before the P13 gate. Src 0192 0053 0181. *(T650, T066, T066a–T066c, T651, T651a–T651k, T652)*
+  before the P13 gate. Src 0192 0053 0181. *(T650, T066, T066a–T066c, T651, T651a–T651p, T652)*
   **M1** (T651b): `axiomc --target x86_64-linux` on Windows makes static programs with std for Ubuntu. Path: T066b + T651 → T651b.
   **M2** (T651i): clone, build, test and gate on Ubuntu. Path: T651b + T651e → T651f → T651g → T651h → T651i, with tools
   T651c → T651a and T651d beside it. After M2: threads T651j, fibers and `@at` T651k, C boundary T066c → T066, CI T066a,
@@ -308,7 +308,7 @@ Exit: step-through debugging in a standard debugger on Windows and Linux; saniti
   budget certification. Added after T318 closed, so gated by T313/T314 (T778, T780, T781), T316 (T782–T786: milestone
   M1 self-build ≤ 2 GB + linker) and T323 (T790: final budgets). After certification: B6 regression gate (T793) and axiom0 stage-1 headroom (T794), both
   gated by T314; idle-machine B6 wall time (T795), gated by T323. Src ADR-0064, SPEC-76 §5a, SPEC-27, SPEC-20
-  AXS-SELF-009. *(T778–T790, T793–T795)*
+  AXS-SELF-009. *(T778–T790, T793–T795, T799, T799a–T799o)*
 Exit: no-op rebuild < 100 ms on the compiler itself; edit-one-private-fn rebuild re-typechecks only
 that module. E18.8: ADR-0064 D2 budgets met (axiomc self-build ≤ 1 GB, ≤ 512 MB with `--low-memory`).
 
@@ -506,3 +506,4 @@ Exit (phase): defined by T224 per epic when the owner schedules P24.
 | 2026-12-23 | Unblock T528a (architect, unblock-T528a; ADR-0065 D2 limits, D7–D10): T528a finishes as it is, with one short round (overlays of 4 GiB or more allowed in `.obj` / `.lib` / `.dll`, one model-to-COFF function that never fails silently). New P13 tasks: T528e (sonnet, 13: PE images without pins with 95 or more sections or above 0x77000000 link but do not load), T528f (sonnet, 170: `AX_LINK_AT_UNPLACEABLE` names item, address and remedy; 64-bit JSON integers; unwritable output is reported). T528d depends += T528e, T528f; T528b and T598 extended; T313 depends += T528e, T528f. New P14 tasks: T558h (opus, 22: bounds of a generic impl are checked where it is used), T559c (sonnet, 181: trait impls for arrays, after T598); T314 depends += both. No requirement dropped | ADR-0065 |
 | 2026-12-23 | Linux first (owner, REQ-OWNER-015; architect, plan-linux-host-1223; ADR-0068). E16.9 no longer waits for the P13 gate T313: no E16.9 task uses an open P13 result. T316 still depends on T313 and now lists all E16.9 tasks; T313 is unchanged. T066, T066a, T651, T652 rescoped, 13 new tasks: T066b (sonnet, 12: static ELF image writer in `compiler/elf`), T066c (94: `.o`/`.a`), T651a (13: build scripts), T651b (12, gate opus: driver, milestone M1), T651c (13: test tools and WSL runner), T651d (14: board scripts), T651e (12: host services), T651f (12: compiler without kernel32, host default target), T651g (12, gate opus: Linux fixed point, cross-host identity), T651h (13, gate opus: seed in the repository, Ubuntu steps), T651i (13, gate opus: suite and gate on Ubuntu, milestone M2), T651j (60, gate opus: threads, TLS), T651k (90, gate opus: fibers, hosted `@at`). The Axiom calling convention is the same on Windows and Linux; SysV only for `extern "C"`. Other P16 epics, libc linking (T658, T659) and AArch64 do not move. T559a `paths` narrowed to its own files. | ADR-0068 |
 | 2026-12-24 | Unblock T558a, cycle 2 (architect; ADR-0067 D6): the value tracking for associated types is dropped; until T599 a bare type parameter is copied as before T558a, `W<T>` follows its bounds. T599 becomes a memory-safety task (165 -> 10, opus / opus, depends T558a instead of T592); its signature part is the new T599c; T592 follows T599. New T558k (sonnet / opus, 10): the per-instance move check in `pipeline.ax` on its own, so that T651b (Linux M1, now 10) no longer waits for T558a. T799b 11 -> 13. T314 depends += T558i, T558j, T558k, T599c. No requirement dropped. |
+| 2026-12-25 | Open findings become tasks (architect, arch-findings-1225; ADR-0069). Memory safety and silent wrong results, before the Linux tasks: T599d (10: `'\u{0}'` is 117), T558m (10: closures with views reach threads), T534a (10: unknown asm lines vanish), T558n (10: fixed limits that end a check in silence), T651n (11: runtime names on Windows, lane panic), T651p (11: file table address in the environment), T799o (11: casts from a first field). After the Linux tasks (REQ-OWNER-015), because the compiler refuses or crashes instead of making wrong code: T651o (14), T599e (14, method lookup tiers), T599f (14), T599g (15), T558o (15), T558p (15), T599h (16). Re-ordered: T558e 178 -> 13 (before T599e); T593 += T558l, whose scope now follows AXS-OWN-008; T699c += T534a; T799f += T799o. T313, T314, T316 gate the new tasks. New rules: SPEC-03 AXS-SEM-048, SPEC-10 AXS-OWN-009; SPEC-03 AXS-SEM-045 and SPEC-61 AXS-RFL-021 amended. No requirement dropped. |

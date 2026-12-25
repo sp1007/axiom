@@ -224,7 +224,28 @@ use compiler.mir.mir.mir_local_at
 use compiler.mir.mir.mir_op_at
 use compiler.traits.mono.MonoEngine
 use compiler.mir.builder.mir_build_fn_subst
+use compiler.own.cap.own_cap_check
 use compiler.own.init.own_capture_moves
+use compiler.own.init.own_mark_returned_view_calls
+use compiler.diag.code.AX_CAP_CONFLICT_MUT
+use compiler.diag.code.AX_CAP_CONFLICT_READ
+use compiler.diag.code.AX_CAP_OUTLIVES_OWNER
+use compiler.traits.solver.satisfies_bound
+use compiler.mir.mir.MIR_PROJ_DEREF
+use compiler.mir.mir.MIR_RVALUE_AGGREGATE
+use compiler.mir.mir.MIR_RVALUE_CAST
+use compiler.mir.mir.MIR_RVALUE_DISCRIMINANT
+use compiler.mir.mir.MIR_RVALUE_LEN
+use compiler.mir.mir.MIR_RVALUE_REF
+use compiler.mir.mir.MIR_RVALUE_USE
+use compiler.mir.mir.MIR_STMT_ASSIGN
+use compiler.mir.mir.MIR_TERM_SUSPEND
+use compiler.mir.mir.MirOperand
+use compiler.mir.mir.MirPlace
+use compiler.mir.mir.MirRvalue
+use compiler.mir.mir.MirTerminator
+use compiler.mir.mir.mir_proj_at
+use compiler.mir.mir.mir_stmt_at
 use compiler.own.init.own_check_init_only
 use compiler.own.init.own_place_type
 
@@ -357,6 +378,8 @@ pub struct UnsafeChecker {
     pub copy_callee: *const HirExpr,
     // T558i: does some closure own a captured value? `once_cache`: answers of `own_param_called_once`.
     pub once_any: bool,
+    // Types that hold no closure of that kind (T558i).
+    pub once_clean: PtrU32Map,
     pub once_cache: PtrU32Map,
 }
 
@@ -4596,6 +4619,7 @@ fn once_check_use(c: mut_view<UnsafeChecker>, key: *const HirExpr, call: *const 
     let mut recv_v: u32 = 0u32;
     let ps = copy_req_use_preds(view(*c), key, call, f, parent, mut_view(recv_v));
     let env = once_env(view(*c));
+    let mut clos_v: u32 = 0u32;
     let mut idx: usize = 0;
     let mut round: usize = 0;
     while round < 2 {
@@ -4620,10 +4644,68 @@ fn once_check_use(c: mut_view<UnsafeChecker>, key: *const HirExpr, call: *const 
                     return;
                 }
             }
+            if a_v != 0u32 && once_bound_lost(mut_view(*c), f, parent, gp as *const HirGenericParam, a_v, mut_view(clos_v)) {
+                once_report(mut_view(*c), key, f, clos_v, true);
+                return;
+            }
             idx = idx + 1;
             gp = unsafe { (*gp).next };
         }
     }
+}
+
+// Typeck answered the bounds of `gp` for the argument `a_v` before the capture modes were final. Does the answer change
+// because a closure in `a_v` (`clos_v`) owns a captured value? `Fn` and `FnMut` on the parameter itself are checked above.
+fn once_bound_lost(c: mut_view<UnsafeChecker>, f: *const HirItem, parent: *const HirItem, gp: *const HirGenericParam, a_v: u32, clos_v: mut_view<u32>) -> bool {
+    let env = once_env(view(*c));
+    let mut s = unsafe { stay_ctx(0 as *const HirItem, 0u32, address_of_mut(c.once_clean), 0 as *mut PtrU32Map) };
+    s.owners = true;
+    let hit = stay_holds(view(env), mut_view(s), a_v);
+    if !hit {
+        return false;
+    }
+    *clos_v = s.hit;
+    let t = capture_ty(view(env), s.hit);
+    if once_bounds_hold(view(env), f, parent, gp, a_v) {
+        return false;
+    }
+    stay_mark_owned(t, CAP_VIEW);
+    let before = once_bounds_hold(view(env), f, parent, gp, a_v);
+    stay_mark_owned(t, 0u8);
+    before
+}
+
+fn once_bounds_hold(env: view<CaptureEnv>, f: *const HirItem, parent: *const HirItem, gp: *const HirGenericParam, a_v: u32) -> bool {
+    if !once_list_holds(env, unsafe { (*gp).bounds as *const HirType }, a_v) {
+        return false;
+    }
+    let mut round: usize = 0;
+    while round < 2 {
+        let it = if round == 0 { f } else { parent };
+        round = round + 1;
+        let wc = if (it as usize) != 0 { unsafe { (*it).where_clause as *const HirWhereClause } } else { 0 as *const HirWhereClause };
+        let mut wp = if (wc as usize) != 0 { unsafe { (*wc).preds as *const HirWherePred } } else { 0 as *const HirWherePred };
+        while (wp as usize) != 0 {
+            if capture_where_names(wp, gp) && !once_list_holds(env, unsafe { (*wp).bounds as *const HirType }, a_v) {
+                return false;
+            }
+            wp = unsafe { (*wp).next as *const HirWherePred };
+        }
+    }
+    true
+}
+
+fn once_list_holds(env: view<CaptureEnv>, bounds: *const HirType, a_v: u32) -> bool {
+    let db = unsafe { (*env.thir).source_db as *const SourceDatabase };
+    let mut b = bounds;
+    while (b as usize) != 0 {
+        let ok = unsafe { satisfies_bound(view(*env.hir), view(*env.thir), TypeId { v: a_v }, b, view(*env.str_in), view(*db)) };
+        if !ok {
+            return false;
+        }
+        b = unsafe { (*b).next as *const HirType };
+    }
+    true
 }
 
 fn once_report(c: mut_view<UnsafeChecker>, key: *const HirExpr, f: *const HirItem, clos_v: u32, by_bound: bool) {
@@ -5251,6 +5333,13 @@ pub fn unsafe_check(
         },
         copy_callee: 0 as *const HirExpr,
         once_any: false,
+        once_clean: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
         once_cache: PtrU32Map {
             keys: 0 as *mut usize,
             vals: 0 as *mut u32,
@@ -5262,6 +5351,7 @@ pub fn unsafe_check(
     ptr_u32map_init(mut_view(c.unsafe_fns));
     ptr_u32map_init(mut_view(c.copy_traits));
     ptr_u32map_init(mut_view(c.once_cache));
+    ptr_u32map_init(mut_view(c.once_clean));
     // T485: one pass builds the item index (an impl's members are walked with `it_scan` too).
     it_scan = hir.items as *const HirItem;
     while ((it_scan as usize) != 0) {
@@ -5290,7 +5380,7 @@ pub fn unsafe_check(
         // The scopes just recorded say which captured values are `Copy`; the checks below use the final capture modes.
         if sink.errors == 0 {
             let env = once_env(view(c));
-            c.once_any = own_decide_captures(view(env));
+            c.once_any = own_decide_captures(view(env), mut_view(*sink));
         }
     }
 
@@ -5302,6 +5392,7 @@ pub fn unsafe_check(
     ptr_u32map_free(mut_view(c.unsafe_fns));
     ptr_u32map_free(mut_view(c.copy_traits));
     ptr_u32map_free(mut_view(c.once_cache));
+    ptr_u32map_free(mut_view(c.once_clean));
     gen_check_file(hir, thir, mut_view(*sink), interner);
 }
 
@@ -6360,7 +6451,7 @@ fn capture_base_ty(env: view<CaptureEnv>, mode: u8, ty_v: u32) -> u32 {
 // Decides the capture modes of all closures that typeck has added since the last call. Closures are interned in the order
 // in which they are written, inner ones first, so those that a closure captures or contains are decided before it.
 // Returns true when some closure of the program owns a captured value.
-pub fn own_decide_captures(env: view<CaptureEnv>) -> bool {
+pub fn own_decide_captures(env: view<CaptureEnv>, sink: mut_view<DiagSink>) -> bool {
     let mut firsts = PtrU32Map {
         keys: 0 as *mut usize,
         vals: 0 as *mut u32,
@@ -6382,7 +6473,7 @@ pub fn own_decide_captures(env: view<CaptureEnv>) -> bool {
                 capture_copy_modes(env, first, t);
             } else {
                 ptr_u32map_insert(mut_view(firsts), def as usize, id_v);
-                capture_decide(env, t);
+                capture_decide(env, mut_view(*sink), t);
             }
             any = any || capture_owns(t);
         }
@@ -6405,7 +6496,7 @@ fn capture_owns(t: *const AxType) -> bool {
     false
 }
 
-fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
+fn capture_decide(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxType) {
     let def = unsafe { (*t).def };
     let n = unsafe { (*t).capture_count };
     if (unsafe { (*def).body as usize }) == 0 {
@@ -6416,6 +6507,7 @@ fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
     let mut open = false;
     let mut has_param = false;
     let mut changed = false;
+    let mut guessed = false;
     let mut i: usize = 0;
     while i < n {
         let cap = unsafe { capture_at((*t).captures, i) };
@@ -6423,8 +6515,10 @@ fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
         if (lent == CAP_VIEW || lent == CAP_MUT_VIEW) && (unsafe { (*cap).mode }) == CAP_MOVE {
             // The walk below decides, not the guess of typeck.
             capture_set(env, t, i, lent);
-            unsafe { (*cap).lent = 0u8; }
+            guessed = true;
             changed = true;
+        } else {
+            unsafe { (*cap).lent = 0u8; }
         }
         let mode = unsafe { (*cap).mode };
         if mode != CAP_MOVE {
@@ -6446,12 +6540,57 @@ fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
     if changed {
         capture_sync(env, t);
     }
+    if open {
+        capture_walk(env, t, scope, has_param);
+    }
+    if guessed {
+        capture_settle(env, sink, t);
+    }
+}
+
+// A capture that typeck took for moved and the body gives back. The closure may hold a view of the variable when it stays
+// where the variable lives, and when no view gets in the way there. Else it owns the variable, as typeck assumed.
+fn capture_settle(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut AxType) {
+    let n = unsafe { (*t).capture_count };
+    let mut open = false;
+    let mut i: usize = 0;
+    while i < n {
+        let cap = unsafe { capture_at((*t).captures, i) };
+        if (unsafe { (*cap).mode }) == CAP_MOVE {
+            unsafe { (*cap).lent = 0u8; }
+        }
+        open = open || (unsafe { (*cap).lent }) != 0u8;
+        i = i + 1;
+    }
     if !open {
         return;
     }
+    let keep = stay_closure(env, sink, unsafe { (*t).def });
+    i = 0;
+    while i < n {
+        let cap = unsafe { capture_at((*t).captures, i) };
+        if (unsafe { (*cap).lent }) != 0u8 {
+            unsafe { (*cap).lent = 0u8; }
+            if !keep {
+                capture_set(env, t, i, CAP_MOVE);
+            }
+        }
+        i = i + 1;
+    }
+    if !keep {
+        capture_sync(env, t);
+    }
+}
+
+// Marks the captures by view that the body of the closure `t` gives away as owned.
+fn capture_walk(env: view<CaptureEnv>, t: *mut AxType, scope: u32, has_param: bool) {
+    let def = unsafe { (*t).def };
+    let n = unsafe { (*t).capture_count };
     let mut arena = arena_with_chunk_size(16384);
     let body = capture_build(env, mut_view(arena), def);
     if (body as usize) != 0 {
+        let mut changed = false;
+        let mut i: usize = 0;
         unsafe { own_set_copy_scope(view(*env.thir), scope); }
         let once = if has_param { capture_once_params(env, def) } else { 0u32 };
         let moved = arena_alloc_raw(mut_view(arena), n, 1);
@@ -6462,7 +6601,6 @@ fn capture_decide(env: view<CaptureEnv>, t: *mut AxType) {
         }
         unsafe { own_capture_moves(view(*body), view(*env.thir), view(*env.str_in), n, once, moved); }
         unsafe { own_set_copy_scope(view(*env.thir), 0u32); }
-        changed = false;
         i = 0;
         while i < n {
             if (unsafe { *(moved + i) }) != 0u8 && (unsafe { (*capture_at((*t).captures, i)).mode }) != CAP_MOVE {
@@ -6553,23 +6691,27 @@ pub fn capture_callable(env: view<CaptureEnv>, bounds: *const HirType) -> u8 {
     k
 }
 
+// Is the `where` predicate `wp` about the parameter `gp` itself?
+fn capture_where_names(wp: *const HirWherePred, gp: *const HirGenericParam) -> bool {
+    let ty = unsafe { (*wp).ty as *const HirType };
+    if (ty as usize) == 0 || (unsafe { (*ty).kind }) != HIR_TYPE_PATH {
+        return false;
+    }
+    let sym_v = unsafe { (*ty).path.symbol.v };
+    if sym_v != 0u32 && (unsafe { (*gp).symbol.v }) != 0u32 {
+        return sym_v == (unsafe { (*gp).symbol.v });
+    }
+    (unsafe { (*ty).path.name.v }) == (unsafe { (*gp).name.v })
+}
+
 // The callable traits that the `where` clause of `it` asks of the parameter `gp`.
 pub fn capture_where(env: view<CaptureEnv>, it: *const HirItem, gp: *const HirGenericParam) -> u8 {
     let wc = unsafe { (*it).where_clause };
     let mut wp = if (wc as usize) != 0 { unsafe { (*wc).preds as *const HirWherePred } } else { 0 as *const HirWherePred };
     let mut k: u8 = 0u8;
     while (wp as usize) != 0 {
-        let ty = unsafe { (*wp).ty as *const HirType };
-        if (ty as usize) != 0 && (unsafe { (*ty).kind }) == HIR_TYPE_PATH {
-            let sym_v = unsafe { (*ty).path.symbol.v };
-            let same = if sym_v != 0u32 && (unsafe { (*gp).symbol.v }) != 0u32 {
-                sym_v == (unsafe { (*gp).symbol.v })
-            } else {
-                (unsafe { (*ty).path.name.v }) == (unsafe { (*gp).name.v })
-            };
-            if same {
-                k = k | capture_callable(env, unsafe { (*wp).bounds as *const HirType });
-            }
+        if capture_where_names(wp, gp) {
+            k = k | capture_callable(env, unsafe { (*wp).bounds as *const HirType });
         }
         wp = unsafe { (*wp).next as *const HirWherePred };
     }
@@ -6606,6 +6748,7 @@ fn capture_copy_modes(env: view<CaptureEnv>, from: *const AxType, t: *mut AxType
             capture_set(env, t, i, mode);
             changed = true;
         }
+        unsafe { (*capture_at((*t).captures, i)).lent = 0u8; }
         i = i + 1;
     }
     if changed {
@@ -6664,6 +6807,463 @@ fn capture_sync_fn_type(env: view<CaptureEnv>, t: *mut AxType) {
     let r_v = unsafe { (*ft).ret_type.v };
     let f = unsafe { intern_fn_ty(mut_view((*env.thir).interner), false, StrId { v: 0u32 }, params, count, TypeId { v: r_v }) };
     unsafe { (*t).fn_type.v = f.v; }
+}
+
+// Does a closure stay where it is written? Only then may it hold a view of a variable of that frame when the variable
+// could be moved into it as well (`capture_settle`). The MIR of the function, of its closures and of the generic functions
+// that receive the closure is searched for a way out. Everything not known to be harmless counts as one, so a mistake costs
+// a closure that is called twice, and never leaves a view of a dead frame.
+pub struct StayCtx {
+    // The closure to follow, or null in a function that received it.
+    pub clos: *const HirItem,
+    // The generic parameters that stand for a type with the closure in it.
+    pub params: u32,
+    // Follow every closure that owns a captured value instead; `hit` is the one found.
+    pub owners: bool,
+    pub hit: u32,
+    // Types that hold nothing of the above.
+    pub clean: *mut PtrU32Map,
+    // Called functions with an answer (`ONCE_YES`, `ONCE_NO`), by symbol and parameters.
+    pub calls: *mut PtrU32Map,
+}
+
+fn stay_ctx(clos: *const HirItem, params: u32, clean: *mut PtrU32Map, calls: *mut PtrU32Map) -> StayCtx {
+    StayCtx { clos: clos, params: params, owners: false, hit: 0u32, clean: clean, calls: calls }
+}
+
+// The key in `Thir.expr_methods` of the function around a closure item (written by typeck, `finish_closure_item`).
+fn stay_function_of(env: view<CaptureEnv>, def: *const HirItem) -> *const HirItem {
+    let fp = unsafe { ptr_itemmap_get(view((*env.thir).expr_methods), (def as usize) | 5usize) };
+    if (fp as usize) == 0 { 0 as *const HirItem } else { unsafe { *fp } }
+}
+
+fn stay_closure(env: view<CaptureEnv>, sink: mut_view<DiagSink>, def: *const HirItem) -> bool {
+    let f = stay_function_of(env, def);
+    if (f as usize) == 0 {
+        return false;
+    }
+    let mut clean = PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 };
+    let mut calls = PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 };
+    let mut s = unsafe { stay_ctx(def, 0u32, address_of_mut(clean), address_of_mut(calls)) };
+    let mut made = false;
+    let ok = stay_in_function(env, mut_view(s), f, false, mut_view(made), 0) && made && stay_views_ok(env, sink, f);
+    ptr_u32map_free(mut_view(clean));
+    ptr_u32map_free(mut_view(calls));
+    ok
+}
+
+// The next closure type at or after `*id_v` that is written in `f`; moves `*id_v` behind it. Null at the end.
+fn stay_next_closure(env: view<CaptureEnv>, f: *const HirItem, id_v: mut_view<u32>) -> *const HirItem {
+    while ((*id_v) as usize) <= (unsafe { (*env.thir).interner.len }) {
+        let t = capture_ty(env, *id_v);
+        *id_v = *id_v + 1u32;
+        if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE && ((unsafe { (*t).closure_id }) & 0x40000000u32) == 0u32 {
+            let def = unsafe { (*t).def };
+            if (def as usize) != 0 && (stay_function_of(env, def) as usize) == (f as usize) {
+                return def;
+            }
+        }
+    }
+    0 as *const HirItem
+}
+
+// `f` and all closures written in it. `may_return`: the caller looks at the result of `f`.
+fn stay_in_function(env: view<CaptureEnv>, s: mut_view<StayCtx>, f: *const HirItem, may_return: bool, made: mut_view<bool>, depth: usize) -> bool {
+    if !stay_in_body(env, mut_view(*s), f, may_return, mut_view(*made), depth) {
+        return false;
+    }
+    let mut id_v: u32 = 1u32;
+    let mut def = stay_next_closure(env, f, mut_view(id_v));
+    while (def as usize) != 0 {
+        if !stay_in_body(env, mut_view(*s), def, false, mut_view(*made), depth) {
+            return false;
+        }
+        def = stay_next_closure(env, f, mut_view(id_v));
+    }
+    true
+}
+
+fn stay_in_body(env: view<CaptureEnv>, s: mut_view<StayCtx>, it: *const HirItem, may_return: bool, made: mut_view<bool>, depth: usize) -> bool {
+    let mut arena = arena_with_chunk_size(16384);
+    let body = capture_build(env, mut_view(arena), it);
+    let ok = (body as usize) != 0 && stay_in_mir(env, mut_view(*s), body, may_return, mut_view(*made), depth);
+    arena_destroy(mut_view(arena));
+    ok
+}
+
+fn stay_in_mir(env: view<CaptureEnv>, s: mut_view<StayCtx>, body: *const MirBody, may_return: bool, made: mut_view<bool>, depth: usize) -> bool {
+    let mut l: usize = 0;
+    while l < (unsafe { (*body).local_count }) {
+        let ty_v = unsafe { (*mir_local_at((*body).locals, l)).ty.v };
+        if ty_v != 0u32 && stay_holds(env, mut_view(*s), ty_v) {
+            let k = unsafe { (*capture_ty(env, ty_v)).kind };
+            if k == TY_PTR || (l == 0 && !may_return) {
+                return false;
+            }
+        }
+        l = l + 1;
+    }
+    let mut b: usize = 0;
+    while b < (unsafe { (*body).bb_count }) {
+        let bb = unsafe { mir_bb_at((*body).bbs, b) };
+        b = b + 1;
+        let mut i: usize = 0;
+        while i < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+            i = i + 1;
+            if (unsafe { (*st).kind }) != MIR_STMT_ASSIGN {
+                continue;
+            }
+            if !(unsafe { stay_store_ok(env, mut_view(*s), body, view((*st).place)) }) || !(unsafe { stay_rvalue_ok(env, mut_view(*s), body, view((*st).rvalue)) }) {
+                return false;
+            }
+            if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE && (s.clos as usize) != 0 {
+                let t = capture_ty(env, unsafe { own_place_type(view(*body), view(*env.thir), view((*st).place)).v });
+                *made = *made || ((t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE && ((unsafe { (*t).def }) as usize) == (s.clos as usize));
+            }
+        }
+        if (unsafe { (*bb).has_terminator }) && !(unsafe { stay_term_ok(env, mut_view(*s), body, view((*bb).terminator), depth) }) {
+            return false;
+        }
+    }
+    true
+}
+
+// A store through a view puts the value where this body cannot follow it.
+fn stay_store_ok(env: view<CaptureEnv>, s: mut_view<StayCtx>, body: *const MirBody, place: view<MirPlace>) -> bool {
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        if (unsafe { (*mir_proj_at(place.projs, i)).kind }) == MIR_PROJ_DEREF {
+            return !stay_place_holds(env, s, body, place);
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn stay_place_holds(env: view<CaptureEnv>, s: mut_view<StayCtx>, body: *const MirBody, place: view<MirPlace>) -> bool {
+    let ty = unsafe { own_place_type(view(*body), view(*env.thir), place) };
+    // An unknown type may hold anything.
+    ty.v == 0u32 || stay_holds(env, s, ty.v)
+}
+
+fn stay_operand_holds(env: view<CaptureEnv>, s: mut_view<StayCtx>, body: *const MirBody, op: view<MirOperand>) -> bool {
+    if op.kind == MIR_OP_CONST {
+        return op.constant.ty.v != 0u32 && stay_holds(env, s, op.constant.ty.v);
+    }
+    stay_place_holds(env, s, body, view(op.place))
+}
+
+fn stay_rvalue_ok(env: view<CaptureEnv>, s: mut_view<StayCtx>, body: *const MirBody, rv: view<MirRvalue>) -> bool {
+    let k = rv.kind;
+    if k == MIR_RVALUE_USE || k == MIR_RVALUE_REF || k == MIR_RVALUE_AGGREGATE || k == MIR_RVALUE_DISCRIMINANT || k == MIR_RVALUE_LEN {
+        // The type of the result shows what is in it.
+        return true;
+    }
+    if k == MIR_RVALUE_CAST {
+        return !stay_operand_holds(env, s, body, view(rv.use_op));
+    }
+    // The other operations are on numbers.
+    true
+}
+
+fn stay_term_ok(env: view<CaptureEnv>, s: mut_view<StayCtx>, body: *const MirBody, t: view<MirTerminator>, depth: usize) -> bool {
+    if t.kind == MIR_TERM_SUSPEND {
+        return !stay_place_holds(env, s, body, view(t.drop_place));
+    }
+    if t.kind != MIR_TERM_CALL {
+        return true;
+    }
+    if !stay_store_ok(env, mut_view(*s), body, view(t.destination)) {
+        return false;
+    }
+    let mut given = false;
+    let mut a: usize = 0;
+    while a < t.arg_count {
+        let op = unsafe { mir_op_at(t.args, a) };
+        given = given || (unsafe { stay_operand_holds(env, mut_view(*s), body, view(*op)) });
+        a = a + 1;
+    }
+    if !given {
+        return true;
+    }
+    if t.func.kind != MIR_OP_CONST {
+        // The bodies of the closures of this function are searched as well; a function value is unknown.
+        let mut ft = capture_ty(env, unsafe { own_place_type(view(*body), view(*env.thir), view(t.func.place)).v });
+        while (ft as usize) != 0 && ((unsafe { (*ft).kind }) == TY_VIEW || (unsafe { (*ft).kind }) == TY_MUT_VIEW) {
+            ft = capture_ty(env, unsafe { (*ft).pointee.v });
+        }
+        return (ft as usize) != 0 && (unsafe { (*ft).kind }) == TY_CLOSURE;
+    }
+    stay_call_ok(env, s, body, t, depth)
+}
+
+// The function that a call names, or null.
+fn once_callee(env: view<CaptureEnv>, t: view<MirTerminator>) -> *const HirItem {
+    if t.kind != MIR_TERM_CALL || t.func.kind != MIR_OP_CONST || t.func.constant.kind != MIR_CONST_FN {
+        return 0 as *const HirItem;
+    }
+    let mut sym_v = t.func.constant.sym.v;
+    if sym_v == 0u32 {
+        sym_v = t.func.constant.val as u32;
+    }
+    let fp = unsafe { ptr_itemmap_get(view((*env.thir).expr_methods), ((sym_v as usize) << 3usize) | 4usize) };
+    if (fp as usize) == 0 { 0 as *const HirItem } else { unsafe { *fp } }
+}
+
+// May the closure go into the call `t`? The body of the called function is searched like this one. `spawn` moves it behind a
+// raw pointer, which is one of the ways out.
+fn stay_call_ok(env: view<CaptureEnv>, s: mut_view<StayCtx>, body: *const MirBody, t: view<MirTerminator>, depth: usize) -> bool {
+    let g = once_callee(env, t);
+    if (g as usize) == 0 || depth >= 8 || (unsafe { (*g).kind }) != HIR_ITEM_FN || (unsafe { (*g).body as usize }) == 0 ||
+       (unsafe { (*g).is_async }) || (unsafe { (*g).is_gen }) {
+        return false;
+    }
+    let gp = unsafe { thir_get_item_type(view(*env.thir), g) };
+    let gt = if (gp as usize) != 0 { capture_ty(env, unsafe { (*gp).v }) } else { 0 as *mut AxType };
+    if (gt as usize) == 0 || (unsafe { (*gt).kind }) != TY_FN || (unsafe { (*gt).param_count }) < t.arg_count {
+        return false;
+    }
+    let parent = capture_parent_of(env, unsafe { (*g).symbol.v });
+    if (parent as usize) != 0 && (unsafe { (*parent).kind }) == HIR_ITEM_TRAIT {
+        // Which impl runs is not known here.
+        return false;
+    }
+    let mut mask: u32 = 0u32;
+    let mut a: usize = 0;
+    while a < t.arg_count {
+        let op = unsafe { mir_op_at(t.args, a) };
+        if unsafe { stay_operand_holds(env, mut_view(*s), body, view(*op)) } {
+            let m = stay_params_in(env, unsafe { (*typeid_at((*gt).param_types, a)).v });
+            if m == 0u32 {
+                return false;
+            }
+            mask = mask | m;
+        }
+        a = a + 1;
+    }
+    let key = ((unsafe { (*g).symbol.v } as usize) << 32usize) | (mask as usize);
+    let hit = unsafe { ptr_u32map_get(view(*s.calls), key) };
+    if (hit as usize) != 0 {
+        return (unsafe { *hit }) != ONCE_NO;
+    }
+    // A recursive function asks for itself: the open question counts as yes, the rest of the body decides.
+    unsafe { ptr_u32map_insert(mut_view(*s.calls), key, ONCE_YES); }
+    let mut clean = PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 };
+    let mut inner = unsafe { stay_ctx(0 as *const HirItem, mask, address_of_mut(clean), s.calls) };
+    let mut made = false;
+    let ok = stay_in_function(env, mut_view(inner), g, true, mut_view(made), depth + 1);
+    ptr_u32map_free(mut_view(clean));
+    if !ok {
+        unsafe { ptr_u32map_insert(mut_view(*s.calls), key, ONCE_NO); }
+    }
+    ok
+}
+
+// The generic parameters that occur in the type `id_v`.
+fn stay_params_in(env: view<CaptureEnv>, id_v: u32) -> u32 {
+    let mut mask: u32 = 0u32;
+    let mut p: u32 = 0u32;
+    while p < 32u32 {
+        let bit = type_param_copy_bit(p);
+        let mut clean = PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 };
+        let mut s = unsafe { stay_ctx(0 as *const HirItem, bit, address_of_mut(clean), 0 as *mut PtrU32Map) };
+        if bit != 0u32 && stay_holds(env, mut_view(s), id_v) {
+            mask = mask | bit;
+        }
+        ptr_u32map_free(mut_view(clean));
+        p = p + 1u32;
+    }
+    mask
+}
+
+// Does a value of the type `id_v` hold what `s` follows, directly, in a member or behind a view or pointer?
+fn stay_holds(env: view<CaptureEnv>, s: mut_view<StayCtx>, id_v: u32) -> bool {
+    let hit = stay_search(env, mut_view(*s), id_v);
+    if hit {
+        // The search stopped half-way: the types on its path are marked but not clean.
+        unsafe { ptr_u32map_free(mut_view(*s.clean)); }
+    }
+    hit
+}
+
+fn stay_search(env: view<CaptureEnv>, s: mut_view<StayCtx>, id_v: u32) -> bool {
+    let t = capture_ty(env, id_v);
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_PARAM {
+        return (type_param_copy_bit(unsafe { (*t).param_index }) & s.params) != 0u32;
+    }
+    if k != TY_CLOSURE && k != TY_VIEW && k != TY_MUT_VIEW && k != TY_PTR && k != TY_ARRAY && k != TY_SLICE && k != TY_TUPLE &&
+       k != TY_STRUCT && k != TY_ENUM && k != TY_COROUTINE {
+        return false;
+    }
+    if (unsafe { ptr_u32map_get(view(*s.clean), id_v as usize) as usize }) != 0 {
+        return false;
+    }
+    unsafe { ptr_u32map_insert(mut_view(*s.clean), id_v as usize, 1u32); }
+    if k == TY_CLOSURE {
+        if (s.clos as usize) != 0 && ((unsafe { (*t).def }) as usize) == (s.clos as usize) {
+            return true;
+        }
+        if s.owners && capture_owns(t) {
+            s.hit = id_v;
+            return true;
+        }
+        let mut c: usize = 0;
+        while c < (unsafe { (*t).capture_count }) {
+            if stay_search(env, mut_view(*s), unsafe { (*capture_at((*t).captures, c)).ty.v }) {
+                return true;
+            }
+            c = c + 1;
+        }
+        return false;
+    }
+    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
+        return stay_search(env, s, unsafe { (*t).pointee.v });
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        return stay_search(env, s, unsafe { (*t).elem.v });
+    }
+    if stay_search_list(env, mut_view(*s), unsafe { (*t).args }, unsafe { (*t).arg_count }) ||
+       (k != TY_ENUM && stay_search_list(env, mut_view(*s), unsafe { (*t).fields }, unsafe { (*t).field_count })) {
+        return true;
+    }
+    if k == TY_ENUM && (unsafe { (*t).variant_fields as usize }) != 0 && (unsafe { (*t).variant_field_counts as usize }) != 0 {
+        let mut v: usize = 0;
+        while v < (unsafe { (*t).variant_count }) {
+            let n = unsafe { *usize_at((*t).variant_field_counts, v) };
+            if stay_search_list(env, mut_view(*s), unsafe { *typeid_ptr_at((*t).variant_fields, v) }, n) {
+                return true;
+            }
+            v = v + 1;
+        }
+    }
+    false
+}
+
+fn stay_search_list(env: view<CaptureEnv>, s: mut_view<StayCtx>, ids: *mut TypeId, n: usize) -> bool {
+    let mut i: usize = 0;
+    while (ids as usize) != 0 && i < n {
+        if stay_search(env, mut_view(*s), unsafe { (*typeid_at(ids, i)).v }) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Does the view that the closure would hold conflict with nothing in `f` and its closures? `w = other` before the call, or a
+// closure that outlives the block of `w`, need a closure that owns `w`.
+fn stay_views_ok(env: view<CaptureEnv>, sink: mut_view<DiagSink>, f: *const HirItem) -> bool {
+    if !stay_views_ok_in(env, mut_view(*sink), f) {
+        return false;
+    }
+    let mut id_v: u32 = 1u32;
+    let mut def = stay_next_closure(env, f, mut_view(id_v));
+    while (def as usize) != 0 {
+        if !stay_views_ok_in(env, mut_view(*sink), def) {
+            return false;
+        }
+        def = stay_next_closure(env, f, mut_view(id_v));
+    }
+    true
+}
+
+// The capability check runs on instances, where a call names a function of known types. Here a call of a generic function
+// still has the types of its declaration: `id(c)` would hide that its result is the closure `c`. Puts the types of the
+// arguments and of the result in their place.
+fn stay_bind_calls(env: view<CaptureEnv>, body: *mut MirBody) {
+    let mut clean = PtrU32Map { keys: 0 as *mut usize, vals: 0 as *mut u32, states: 0 as *mut u8, len: 0, cap: 0 };
+    let mut s = unsafe { stay_ctx(0 as *const HirItem, 0xFFFF_FFFFu32, address_of_mut(clean), 0 as *mut PtrU32Map) };
+    let mut b: usize = 0;
+    while b < (unsafe { (*body).bb_count }) {
+        let bb = unsafe { mir_bb_at((*body).bbs, b) };
+        b = b + 1;
+        let g = unsafe { once_callee(env, view((*bb).terminator)) };
+        let ft = if (g as usize) != 0 { capture_ty(env, unsafe { (*bb).terminator.func.constant.ty.v }) } else { 0 as *mut AxType };
+        if (ft as usize) == 0 || (unsafe { (*ft).kind }) != TY_FN || (unsafe { (*ft).param_count }) != (unsafe { (*bb).terminator.arg_count }) {
+            continue;
+        }
+        let n = unsafe { (*ft).param_count };
+        let params = unsafe {
+            arena_alloc_raw(mut_view((*env.thir).interner.arena), mul_usize(n + 1, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId
+        };
+        let mut bound = false;
+        let mut i: usize = 0;
+        while i <= n {
+            // The result comes last.
+            let mut ty_v = if i < n { unsafe { (*typeid_at((*ft).param_types, i)).v } } else { unsafe { (*ft).ret_type.v } };
+            if stay_holds(env, mut_view(s), ty_v) {
+                let mut at = unsafe { own_place_type(view(*body), view(*env.thir), view((*bb).terminator.destination)).v };
+                if i < n {
+                    let op = unsafe { mir_op_at((*bb).terminator.args, i) };
+                    at = if (unsafe { (*op).kind }) == MIR_OP_CONST {
+                        unsafe { (*op).constant.ty.v }
+                    } else {
+                        unsafe { own_place_type(view(*body), view(*env.thir), view((*op).place)).v }
+                    };
+                }
+                if at != 0u32 {
+                    ty_v = at;
+                    bound = true;
+                }
+            }
+            unsafe { (*typeid_at(params, i)).v = ty_v; }
+            i = i + 1;
+        }
+        if bound {
+            let r_v = unsafe { (*typeid_at(params, n)).v };
+            let f = unsafe { intern_fn_ty(mut_view((*env.thir).interner), false, StrId { v: 0u32 }, params, n, TypeId { v: r_v }) };
+            unsafe { (*bb).terminator.func.constant.ty.v = f.v; }
+        }
+    }
+    ptr_u32map_free(mut_view(clean));
+}
+
+fn stay_views_ok_in(env: view<CaptureEnv>, sink: mut_view<DiagSink>, it: *const HirItem) -> bool {
+    let mut arena = arena_with_chunk_size(16384);
+    let body = capture_build(env, mut_view(arena), it);
+    let mut ok = true;
+    if (body as usize) != 0 {
+        let errors = sink.errors;
+        let warnings = sink.warnings;
+        let n0 = sink.len;
+        sink.errors = 0;
+        stay_bind_calls(env, body);
+        unsafe {
+            own_mark_returned_view_calls(mut_view(*body), view(*env.thir));
+            own_cap_check(view(*body), mut_view(*sink));
+            own_check_init_only(it, mut_view(*body), view(*env.thir), mut_view(*sink), view(*env.str_in));
+        }
+        let mut i = n0;
+        while i < sink.len {
+            let code_v = unsafe { (*(((sink.diags as usize) + mul_usize(i, size_of<Diagnostic>())) as *const Diagnostic)).code.v };
+            if code_v == AX_CAP_CONFLICT_MUT || code_v == AX_CAP_CONFLICT_READ || code_v == AX_CAP_OUTLIVES_OWNER {
+                ok = false;
+            }
+            i = i + 1;
+        }
+        sink.len = n0;
+        sink.errors = errors;
+        sink.warnings = warnings;
+    }
+    arena_destroy(mut_view(arena));
+    ok
+}
+
+// Sets or clears the mark of an open capture mode on the captures that `t` owns.
+fn stay_mark_owned(t: *mut AxType, lent: u8) {
+    let mut i: usize = 0;
+    while i < (unsafe { (*t).capture_count }) {
+        let cap = unsafe { capture_at((*t).captures, i) };
+        if (unsafe { (*cap).mode }) == CAP_MOVE {
+            unsafe { (*cap).lent = lent; }
+        }
+        i = i + 1;
+    }
 }
 
 // Does the closure type `id_v` own a captured value, so that it can be called only once?
@@ -6765,19 +7365,10 @@ fn once_calls_ok(env: view<CaptureEnv>, sink: mut_view<DiagSink>, cache: mut_vie
     while b < (unsafe { (*body).bb_count }) {
         let bb = unsafe { mir_bb_at((*body).bbs, b) };
         b = b + 1;
-        if (unsafe { (*bb).terminator.kind }) != MIR_TERM_CALL || (unsafe { (*bb).terminator.func.kind }) != MIR_OP_CONST ||
-           (unsafe { (*bb).terminator.func.constant.kind }) != MIR_CONST_FN {
+        let g = unsafe { once_callee(env, view((*bb).terminator)) };
+        if (g as usize) == 0 {
             continue;
         }
-        let mut sym_v = unsafe { (*bb).terminator.func.constant.sym.v };
-        if sym_v == 0u32 {
-            sym_v = (unsafe { (*bb).terminator.func.constant.val }) as u32;
-        }
-        let fp = unsafe { ptr_itemmap_get(view((*env.thir).expr_methods), ((sym_v as usize) << 3usize) | 4usize) };
-        if (fp as usize) == 0 || (unsafe { *fp as usize }) == 0 {
-            continue;
-        }
-        let g = unsafe { *fp };
         let gp = unsafe { thir_get_item_type(view(*env.thir), g) };
         let gt = if (gp as usize) != 0 { capture_ty(env, unsafe { (*gp).v }) } else { 0 as *mut AxType };
         if (gt as usize) == 0 || (unsafe { (*gt).kind }) != TY_FN {

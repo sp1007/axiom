@@ -22,12 +22,14 @@ Every element of an array is dropped exactly once, also when one element was mov
 - everywhere: `let a = [mk(1), mk(2)]; let r = a[0];` never drops element 2.
 
 ## Scope
-- First read what the spec says about moving out of an element with a constant and with a computed index, and what the compiler accepts today. Then make accepted programs right: constant index = the other elements are still dropped; computed index: if the
-  compiler cannot know which element is gone, refuse it with a message that says what to write instead (`view`, `clone`, taking the array apart). An amendment of the spec goes into the report as a proposal for the architect.
+- SPEC-10 AXS-OWN-008 (ADR-0067 D4) decides: a non-`Copy` element cannot be moved out by index, constant or computed; `let r = a[0]`, `eat(c[0])`, `c[0].u` and a pattern on `a[i]` are `AX_MOVE_OUT_OF_PLACE`. This task enforces it now for every
+  element type that needs a drop (closures and `Box` included), in `check`, `run` and `build`. The message says what to write: `view(a[0])`, `a[0].clone()`, or taking the array apart (`let [x, y] = a`).
+- What stays accepted is right: whole-array moves, array patterns that move one, some or all elements, iteration by value, and a call of a closure in an array that does not use it up. The elements that no name takes are dropped.
 - All places that decide "is this local still initialized" use the same facts: ordinary functions, `async fn`, generators, closures, unwinding.
 
 ## Acceptance
-- [ ] Drop counts are exactly one per element for: first, middle and last element moved; several moved; moved on one path only; in a loop; arrays in structs, tuples and nested arrays; `Box` elements; before, between and after awaits; a cancelled future; `--panic unwind`.
+- [ ] `tests/ui/array_move`: each refused form with exact code, place and the replacement text; all accepted today.
+- [ ] Drop counts are exactly one per element for elements taken by an array pattern: first, middle and last; several; on one path only; in a loop; arrays in structs, tuples and nested arrays; `Box` elements; before, between and after awaits; a cancelled future; `--panic unwind`.
   Interpreter and native, `-O0` and `-O1`.
 - [ ] No program of `std/`, `examples/`, `compiler/` and `tests/` that is right today is refused.
 - [ ] `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`, memgate PASS, task gate passes; report `_workspaces/reports/T558l-report.md` with exact `## Files changed`.
@@ -37,3 +39,4 @@ Every element of an array is dropped exactly once, also when one element was mov
 
 ## Log
 - 2026-12-25 created by orchestrator (found by the QA of T558i)
+- 2026-12-25 architect (arch-findings-1225): scope aligned with AXS-OWN-008, which already forbids moving out by index. T593 keeps `[e; N]` and the owner-like types without a drop (`mut_view`) and follows this task

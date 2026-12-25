@@ -52,3 +52,7 @@ F1 (FAIL, confirmed): the refusal of `run` for a foreign target names the wrong 
 5. Native-evidence mutation proof; refresh the snapshot (copy logs out first) and run the added test with axtest.
 
 STATUS: IN PROGRESS (no verdict line yet; F1 already makes round 0 a FAIL)
+
+(The check agent ended at the quota pause with "round 0 will be a FAIL because of one confirmed defect", F1. The orchestrator added the next line from that statement.)
+
+VERDICT: FAIL round=0

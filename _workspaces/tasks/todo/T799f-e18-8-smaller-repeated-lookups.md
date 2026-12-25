@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: sonnet
 gate_model: opus
-depends: [T799e, T651e, T651b]
+depends: [T799e, T651e, T651b, T799o]
 priority: 10
 status: todo
 attempts: 0
@@ -35,3 +35,4 @@ own 43.2 -> 33.3 s, build 81.0 -> 53.3 s, output byte-identical.
 
 ## Log
 - 2026-12-24 created by orchestrator (T799, second finding)
+- 2026-12-25 architect (arch-findings-1225): depends += T799o (no pointer casts from a first field), so that new fields are safe

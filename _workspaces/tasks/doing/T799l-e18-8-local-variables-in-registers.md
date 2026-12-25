@@ -10,7 +10,7 @@ depends: [T799e, T799k, T799j]
 priority: 10
 status: doing
 attempts: 1
-paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/run/slot_to_register, tests/run/tls_clobber, tools/bench/vs_c/fuzz_native.py]
+paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/run/slot_to_register, tests/run/tls_clobber, tools/bench/vs_c/fuzz_native.py, tests/mc/isel_peephole/isel_peephole_mi.mi]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300

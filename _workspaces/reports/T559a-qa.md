@@ -1,13 +1,6 @@
 # T559a QA
 
-## Round 0 (evidence gathered; paused for quota, one confirmation run left, no verdict yet)
-
-### Resume here
-A background job was started at the pause: re-snapshot on HEAD 1868617a (T799g changed method lookup: solver.ax,
-calls.ax, items.ax, patterns.ax), rebuild (`build_axiomc.py --stage 3`, takes and releases BUILD-LOCK itself) and a
-rerun of the trait/method/derive tests. Scratch dir S = C:/Users/sp/AppData/Local/Temp/claude/s/240805960321/scratchpad/T559a-gate.
-Read `S/build2.log` (FIXED-POINT, STAGE0-GUARD) and `S/re2.log` (TOTAL line). If both are green, the verdict is PASS:
-nothing else is open. If re2 has a failure, compare with HEAD std (`git archive HEAD std`, `--std-root`).
+## Round 0
 
 ### Checks done
 1. `taskctl changes T559a`: the 2 reports, 4 std files, 6 tests; no REFUSED line.
@@ -41,5 +34,17 @@ nothing else is open. If re2 has a failure, compare with HEAD std (`git archive 
 3. Follow-up: `build/stage1_bundle`, `tls_clobber` etc. need a compiler built from the snapshot's HEAD; a gate agent
    that re-snapshots must rebuild before `taskgate.py` (no staleness check in the harness).
 
+### Final confirmation on HEAD 1868617a (T799g changed method lookup during the gate)
+- Re-snapshot, rebuild under BUILD-LOCK: FIXED-POINT (O1) OK (5a237b2fe30fbd11), STAGE0-GUARD OK, BUILD-AXIOMC OK.
+- 266 listed ids (core_impls, ui/derive, derive_bodies, trait tests, typeck_scaling, tests that define their own
+  clone/eq/cmp/hash/partial_cmp/default): `TOTAL 640 PASS 637 FAIL 0 SKIP 0 XFAIL 3`, BASELINE OK.
+  (12 WEAK-NATIVE belong to older tests in the list, none to this task: the gate counted 0 in own tests.)
+- memgate (small) with this compiler: MEMGATE PASS. Finding 1 behaves the same on this HEAD.
+- The task's 4 std files and 6 tests in the snapshot are byte-equal to the main tree. `taskctl changes`: no REFUSED.
+- Not rerun on 1868617a: the whole 1217-id affected set. T799g is covered by its own gate; the seam with this task
+  (method and impl lookup) is what the 266 ids above exercise.
+
 ## Files changed
 - tests/std/core_impls/qa_limits_generic.ax
+
+VERDICT: PASS round=0

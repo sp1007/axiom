@@ -160,6 +160,13 @@ def main():
         images.append(name)
         cases += 1
 
+    # No -o and a default name that is the package directory itself (no extension on Linux): the file goes into it.
+    code, out, err = compile_(["build", std, "--target", "x86_64-linux", "multi"])
+    if code != 0:
+        die("build of a package without -o: exit %s, %r" % (code, (out + err)[-2000:]))
+    check_image(os.path.join("multi", "multi"), "x86_64-linux")
+    cases += 1
+
     print("DEFAULT-TARGET PASS %d cases (host %s)" % (cases, HOST))
 
 

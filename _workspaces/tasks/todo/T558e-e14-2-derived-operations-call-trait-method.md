@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T558b]
-priority: 178
+priority: 13
 status: todo
 attempts: 0
 paths: [compiler/types/check, tests/run/derive_trait_method, tests/ui/derive_trait_method]
@@ -45,3 +45,4 @@ Reproduced 2026-12-23 with the T558b snapshot compiler.
 
 ## Log
 - 2026-12-23 created by architect (T558b-qa follow-ups)
+- 2026-12-25 architect (arch-findings-1225): priority 178 -> 13: T599e (method lookup, ADR-0069) needs it first. The test "the ordinary call is still ambiguous" is right until T599e changes the rule
