@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T559a]
 priority: 10
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/mir/builder.ax, tests/run/char_zero]
 spec: [spec/SPEC-01-lexical.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-25 17:05:32
+finished: 2026-12-25 21:56:10
 ---
 # T599d — E14.6 — The char literals `'\u{0}'` and `'\x00'` have the value 0 (silent wrong value)
 
@@ -45,3 +47,5 @@ The scanner is right (`char_val` = 0). `mb_token_u128_val` (`compiler/mir/builde
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the check of T559a, `'\x00'` found while reproducing it)
+- 2026-12-25 17:05:32 started (attempt 1) T599d-impl
+- 2026-12-25 21:56:10 accepted by QA -> done
