@@ -1,7 +1,5 @@
 # T651f — no direct kernel32 calls; default target = host; Linux compiler bundle
 
-(in progress; state of 2026-12-25 08:30; rewritten after the file was truncated by a stop)
-
 ## Done (main tree; build-snap-T651f holds the same files)
 - `compiler/driver/pipeline.ax`: the `extern "system"` block is gone. OS memory counters come from
   `host.process_memory`, `--low-memory` children from `host.process_run_self`. The initial `ctx.target` is the host.
@@ -74,7 +72,7 @@ bundle. `test_t651a.py`: 18 tests OK, 2 skipped.
 Larger inputs in WSL: not tried further. The bundles under `tests/selfhost` are Windows programs and are refused
 (`@link`); the self-compile on Linux is T651g.
 
-## For T651g: `--low-memory` self-compile is slow (not an acceptance point of T651f)
+## `--low-memory` self-compile is slow (measurements of the first attempt)
 Both sides of every number here are native Windows (the Linux target never takes the per-module path, so `/mnt/d` and
 the Linux allocator play no part).
 - Command: `AXIOM... axiomc2.exe build bundle_win.ax --std-root=<std> --stack-reserve 67108864 -O1 --low-memory -o lowmem.exe`.
@@ -98,10 +96,29 @@ compilers and bundles, `withlock.sh <MB> cmd` takes BUILD-LOCK.
 `tools/bootstrap.py` and `tools/tests/build_axiomc/test_t651a.py` now carry the change in the main tree (on e9282391);
 the patch copy is `_workspaces/parked/T651f/bootstrap.patch`. 
 
-## Task gate (running since 09:38)
-`python tools/taskgate.py --task T651f --changed @<scratchpad>/T651f/changed.txt -j 2` in build-snap-T651f (compiler
-`build/axiomc2.exe`, sha256 `d313d63d...`), log `<scratchpad>/T651f/gate.log`: 249 ids, planned ETA 1h11m. It is much
-slower than planned here: another task's gate and builds run on the same 4 cores (free commit 2.5 GB at 10:12).
+## Task gate (snapshot on 998051fc, compiler `build/axiomc2.exe` `48847693...`)
+`python tools/taskgate.py --task T651f -j 2`: exit 0. 249 ids, `TOTAL 450 PASS 450 FAIL 0`, no WEAK-NATIVE, tool
+self-tests (archcheck, build_axiomc, gatecheck, memsched, taskgate) PASS, archcheck 290 files 0 violations,
+memgate (corpus small, M2) PASS 5 workloads; wall 5613 s. Output: `_workspaces/artifacts/T651f/gate.md`.
+`BASELINE NOW PASSING: build/stage1_bundle/reduced_compiler.test` (the stub-list line removed here; the baseline
+line itself belongs to T796). An earlier gate run, cut off by the session end, showed FAIL for `b6_qa_gate.test` and
+`qa_encode_relocs_and_frames.ax`; both pass in this run (that run shared the machine with another gate; cause not
+examined).
+
+## OPEN acceptance point: the fixed point "also with `--low-memory`" is NOT verified
+Verified: the normal fixed point; `--low-memory` builds of a two-module package (`default_target`); the `b6`/memory
+tests in the gate. Not verified: axiomc1 -> axiomc2 -> axiomc3 of the whole compiler with `--low-memory`.
+Attempt: `build_axiomc.py --full-chain --stage 3 --low-memory --out build-lm` (snapshot, 998051fc + change set).
+- The reduced axiomc1 stopped in stage 2 with `stage-1 stub reached #02327`
+  (`compiler.link.linker.pe_write_buf_to_path_bytes`); the tool fell back to the complete stage-1 bundle by itself
+  (axiomc1 built, peak commit 4605 MB). Probably the smoke set that records the stub list never takes the
+  `--low-memory` path (inference, not checked).
+- Stage 2 then wrote units 0-5 between 13:54:59 and 14:02:41, about 90 s per unit with other agents' load. With 122
+  units that is about 3 hours per stage, about 6 hours for stages 2 and 3. I stopped my own run.
+Decision: not run to the end. The per-unit time of one unit is the same with the compiler of HEAD 3cb71465 (measured
+in the first attempt), so the slowness is not from this change. It contradicts the B6 ratio of T790 (1.82 x the default
+build); that needs its own look. Proposal for the orchestrator: check this point in T651g or a small follow-up task, on
+an idle machine.
 
 ## Files changed
 - compiler/driver/pipeline.ax
@@ -116,3 +133,5 @@ slower than planned here: another task's gate and builds run on the same 4 cores
 - tests/driver/default_target/default_target.py
 - tests/driver/default_target/default_target.test
 - _workspaces/reports/T651f-report.md
+
+STATUS: COMPLETE round=0

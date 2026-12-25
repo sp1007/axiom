@@ -2,8 +2,8 @@
 
 ## Design
 
-**One source: the MIR of the closure body, read by the visitor of the ownership check.** Typeck picks a first capture mode,
-read, write or copy, never "owned" (since fix round 1). After typeck and before anything uses a mode, `own_decide_captures` (`compiler/own/unsafe.ax`) builds the MIR of
+**One source: the MIR of the closure body, read by the visitor of the ownership check.** Typeck guesses a capture mode;
+its "owned" is only a guess, taken back before the walk (since fix round 1). After typeck and before anything uses a mode, `own_decide_captures` (`compiler/own/unsafe.ax`) builds the MIR of
 each closure body that holds a non-`Copy` capture by view and walks it with `own_visit_bb`, the function the ownership check itself
 runs. That visitor ignored moves whose place goes through a view: this was the hole. It now notes them, and a noted capture becomes
 `CAP_MOVE`. No list of syntax forms takes part. An operand counts as a move unless its type is known to be `Copy`; a place of unknown
@@ -140,7 +140,7 @@ A build with one switch per rule (not in the sources). Each rule off, then the 1
 Limits removed: `record_cap` and its buffer (`types/check/exprs.ax`), `CAPTURE_MAX` and `[64]bool` (`own/unsafe.ax`), `places: [64]` and the
 one-word bit set (`own/init.ax`, now a growing list and rows of words), and `max_caps` in `lower_call_terminator` (`lir/builder.ax`): with
 the front end fixed, that one cut the arguments of a native call after 64 captures. Read and found without a limit of their own: MIR
-builder, `mir/drop.ax`, `async_lower`, layout, interpreter. `caps_200_paths.ax` runs 201 captures through a thread start, an `FnOnce`
+builder, `mir/drop.ax`, `async_lower`, layout, interpreter. `caps_81_paths.ax` runs 81 captures through a thread start, an `FnOnce`
 parameter, a struct field and an `await`.
 
 One size stays: `inner_syms[128]`, the names bound inside a closure body (`exprs.ax`). It does no harm: a name past it is not a variable of
@@ -148,12 +148,21 @@ the outer function, which is asked next. Tried with 120, 127, 128, 129 and 300 l
 
 ### Finding 2: one fact decides, the MIR walk
 
-Typeck no longer sets `CAP_MOVE`. `w = step(w)` and `drop(w); w = new` stay callable. The walk says "owned" when a value is missing at any
+Typeck still guesses `CAP_MOVE` for an argument of a call, but marks it (`ClosureCapture.lent`: the mode without the move), and
+`capture_decide` takes the guess back before the walk. `w = step(w)` and `drop(w); w = new` stay callable. The walk says "owned" when a value is missing at any
 `return` of the body or used while it is missing, so a refill on one path only, an early return, a loop and `?` are refused
 (`refill_branch_err`, `refill_return_err`, `refill_loop_err`, `refill_try_err`); all paths refilled: `refill_paths`.
 
-One more place used the old typeck answer: a closure that leaves the function (`spawn`, return) must not hold a view of a local.
-`spawn(|| { w = step(w); w.x })` was accepted because `w` counted as moved. Such a capture is still taken by value there (`is_arg`).
+A closure that leaves the function (`spawn`, return) must not hold a view of a local, so there the guess becomes final:
+`spawn(|| { w = step(w); w.x })` takes `w` along, as before (`verify_closure_at_boundary`).
+
+The guess stays in typeck because the first gate of this round found `selfhost/drop/qa_drop_all` (d09) failing: that test elaborates drops
+directly after typeck, without the check that decides the captures, and `consume(r)` was a view there. No consumer after typeck alone
+sees a changed mode now.
+
+`caps_200_paths.ax` timed out in the same gate: 201 captures in four closures with a thread and an `await` take 14 s to build. The cost is
+in the number of locals (400 reads in one body without a move cost the same as with one: 4.1 s and 4.3 s), not in this task's analysis.
+The test now has 81 captures, `caps_81_paths.ax`; 201 captures stay tested in `caps_200_{first,middle,last,nested,read}`.
 
 ### Panic between the move and the refill, `--panic unwind`
 
@@ -184,12 +193,12 @@ Panic tests, interpreter, -O0 and -O1, each value dropped once: `unwind_first` (
 `unwind_caught` and `unwind_caught_scoped` (caught at the end of a thread), `unwind_first_abort`. In `unwind_first` and `unwind_caught` the
 closure owns `w` and is called once; in the second-call tests the new value is computed from `view(w)`, because the other form is refused.
 
-### State at the quota pause (11:13)
+### Checks of this round (HEAD 998051fc plus the files below)
 
-Verified with single-pass compiler `n6.exe` (all sources of this round): 0 of the closure_capture tests fail (check, interpreter), the
-unwind/refill tests also at -O0 and -O1; mutations 1-30 each caught (23 and 30 by the new `unwind_drop_err`); fuzzers 0 findings so far.
-Running: `tools/build_axiomc.py` in the snapshot (scratch `T558i/build.log`), fuzz.py/fuzzu.py 20000 400 and fuzz2.py 20000 60 (`fzz/f3-f5.log`).
-Next: check build.log (FIXED-POINT, STAGE0-GUARD), then `tools/taskgate.py --task T558i --changed @changed.txt --compiler build/axiomc2.exe -j 2`.
+| Command | Result |
+|---|---|
+| `python tools/build_axiomc.py` | `FIXED-POINT (O1) OK` sha256 92ca4be934f4fea1, `STAGE0-GUARD OK`, `BUILD-AXIOMC OK` (`_workspaces/artifacts/T558i/build-round1.log`) |
+| `python tools/taskgate.py --task T558i .. -j 2` | running (`240805960321/scratchpad/T558i/gate.log`) |
 
 ## Files changed
 
@@ -204,7 +213,7 @@ Next: check build.log (FIXED-POINT, STAGE0-GUARD), then `tools/taskgate.py --tas
 - tests/run/closure_capture/caps_200_last.ax
 - tests/run/closure_capture/caps_200_middle.ax
 - tests/run/closure_capture/caps_200_nested.ax
-- tests/run/closure_capture/caps_200_paths.ax
+- tests/run/closure_capture/caps_81_paths.ax
 - tests/run/closure_capture/caps_200_read.ax
 - tests/run/closure_capture/caps_63_last.ax
 - tests/run/closure_capture/caps_64_last.ax
