@@ -143,11 +143,13 @@ def main():
     cases += 1
 
     # One child per module. Linux output is a single object, so the children are for the Windows target.
-    write("shapes.ax", SHAPES)
-    write("main.ax", MAIN)
+    os.makedirs(os.path.join(base, "multi", "src"))
+    write("multi/src/shapes.ax", SHAPES)
+    write("multi/src/main.ax", MAIN)
+    write("multi/axiom.toml", '[package]\nname = "multi"\n')
     images = []
     for name, extra in (("whole.exe", []), ("low.exe", ["--low-memory"])):
-        code, out, err = compile_(["build", std, "--target", "x86_64-windows"] + extra + ["main.ax", "-o", name])
+        code, out, err = compile_(["build", std, "--target", "x86_64-windows"] + extra + ["multi", "-o", name])
         if code != 0:
             die("build %s: exit %s, %r" % (extra, code, (out + err)[-2000:]))
         check_image(name, "x86_64-windows")

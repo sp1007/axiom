@@ -29,22 +29,44 @@ about 140 s for a Windows stage 2; still to be measured with `--time-passes`.
 Compiler of HEAD built in the snapshot before the change: FIXED-POINT (O1)
 `f1f765598199e1deee0913d012b897d48f5d0ae74b207f96764e135e30ebdd01`, STAGE0-GUARD OK.
 
+## Results (2026-12-25 09:15; snapshot build-snap-T651f, HEAD 3cb71465 + change set)
+| Check | Result |
+|---|---|
+| `tools/build_axiomc.py --full-chain --stage 3 --target x86_64-linux` | FIXED-POINT (O1) OK, sha256 `d313d63d83ce0d04583edd4d9bbd5d8be657b8f0c9aedd64dbeab49c771e24e1`, 13230080 bytes |
+| same, Linux cross build | OK, 13491736 bytes, sha256 `595a6b79dbab42ca...`, wall 972 s (stage 2/3 for Windows: 372 s / 132 s), peak commit 939 MB |
+| Linux compiler in WSL Ubuntu-26.04: `run hello.ax`, `build hello.ax -o ...` without any option | prints `Xin chào thế giới`; output file mode 755 on the native file system |
+| `tests/driver/default_target` with the Windows compiler / with the Linux compiler in WSL | PASS 11 cases / PASS 11 cases (includes `--mem-report` counters and `--low-memory` with two modules) |
+| `tests/ui/linux_target` | PASS 34 cases |
+| `tools/tests/build_axiomc` unit tests with the bootstrap patch | 70 tests OK, 5 skipped |
+
+## Open: the reduced stage-1 bundle fails (must be decided before accept)
+The reduced stage 1 (T794) stops with `axiomc1: stage-1 stub reached #00259` = `compiler.mir.builder.mb_emit_storage_dead`;
+the build falls back to the complete bundle (works, but stage 1 then needs 4.6 GB commit and about 9 minutes, and
+`tests/build/stage1_bundle/reduced_compiler.test` is expected to fail). The stub list is
+`tests/perf/memory/stage1_stubs.txt`, outside `paths:`. Fix: add it to `paths:`, then
+`python tools/bootstrap.py --record-stage1-stubs --seed <build/axiomc2.exe>` (or remove the name and check stage 1 + 2).
+
+## Other host assumptions found (not changed, outside `paths:`; all look like descriptive or sample data)
+- `compiler/driver/query_cmd/mod.ax:69,163`, `compiler/driver/workspace_cmd/mod.ax:154`: `x86_64-windows` as target name.
+- `compiler/pkg/resolver/mod.ax:860-861`, `compiler/pkg/distribution/mod.ax:221`, `compiler/build/graph/mod.ax:541-542`:
+  `x86_64-windows` as host and target.
+- `compiler/build/repro/mod.ax:608`, `compiler/driver/sdk_cmd/mod.ax:822`, `compiler/test_runner/mod.ax:447`: `.exe` names.
+- `compiler/driver/pipeline.ax` (`driver_build_low_memory_per_module`) uses `derive_default_output_path` (`.exe`): correct,
+  that path is for Windows targets only.
+
+## Notes
+- The Linux compiler still calls itself `axiom0` in `version` and usage texts (as on Windows today).
+- Compiling the compiler for Linux is about 7 times slower than the Windows stage 3 (single-object path of T651b).
+
 ## Next
-1. Running: `sh <scratchpad>/T651f/withlock.sh 4096 python -u tools/build_axiomc.py --full-chain --stage 3 --target
-   x86_64-linux --time-passes` in build-snap-T651f, log `<scratchpad>/T651f/new-build.log`.
-2. `--low-memory` fixed point (same command with `--low-memory`, without `--target`), `--mem-report` fields.
-3. Linux acceptance in WSL with `build-snap-T651f/build/linux/axiomc`.
-4. `python tools/taskgate.py --task T651f --changed @changed.txt --compiler build/axiomc2.exe -j 2` in the snapshot.
+1. `--low-memory` self-compile: log `<scratchpad>/T651f/keep/lowmem.log` (output must equal `axiomc2.exe`).
+2. Refresh the snapshot and run `python tools/taskgate.py --task T651f --changed @changed.txt -j 2`.
 
-`<scratchpad>` = `C:\Users\sp\AppData\Local\Temp\claude\s\392722426017\scratchpad`. In `T651f/`: `head.exe` (compiler
-of HEAD), `withlock.sh <MB> cmd` (takes BUILD-LOCK), `files.txt` (changed files to copy into the snapshot).
+Scratchpad `C:\Users\sp\AppData\Local\Temp\claude\s\392722426017\scratchpad\T651f`: `keep/` holds the built
+compilers and bundles, `withlock.sh <MB> cmd` takes BUILD-LOCK.
 
-## Patch for tools/bootstrap.py (not applied in the main tree)
-File: `_workspaces/parked/T651f/bootstrap.patch` (`git apply --check` passes on the main tree of 08:30). It is applied
-in build-snap-T651f only. It also changes `tools/tests/build_axiomc/test_t651a.py` (the stub of `load_bundle_text`);
-both files are outside `paths:` now and must go together. Content: `load_bundle_text(root, target=None)` gives the
-bundle with the providers of `target` (None: of this host), and `cross_build` passes its target. Without it the cross
-build and a build on a Linux host compile the Windows bundle.
+`tools/bootstrap.py` and `tools/tests/build_axiomc/test_t651a.py` now carry the change in the main tree (on e9282391);
+the patch copy is `_workspaces/parked/T651f/bootstrap.patch`. `test_t651a.py` is not under `paths:` (please add it).
 
 ## Files changed
 - compiler/driver/pipeline.ax
@@ -53,6 +75,8 @@ build and a build on a Linux host compile the Windows bundle.
 - tests/selfhost/bundle_common.py
 - tests/selfhost/driver/gen_driver_tests.py
 - tests/selfhost/obj_link_driver/gen_obj_link_driver_tests.py
+- tools/bootstrap.py
+- tools/tests/build_axiomc/test_t651a.py
 - tests/driver/default_target/default_target.py
 - tests/driver/default_target/default_target.test
 - _workspaces/reports/T651f-report.md
