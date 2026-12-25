@@ -33,6 +33,8 @@ never "the board is empty".
 4. **Reconcile commits** — `python $S/taskctl.py reconcile --commit`: a task that reached `done/`
    without its commit (crash between the two steps of `accept`, or a manual `finish`) is committed
    now. A refusal is logged and retried next tick; it never blocks the rest of the tick.
+4b. **CI** — `python $S/ci_status.py`: exit 1 (red) → axiom-compiler "CI is red", unless this first red
+   commit is already being handled; the other exits need nothing.
 5. **Backoff** — `python $S/autopilot.py backoff`. Exit 3 (infrastructure backoff after a rate
    limit, quota or API error): start **no** agent in this tick — skip the agent-spawning parts of
    steps 6–9 (still `accept` a PASS verdict that is already on disk), log `backoff <minutes>` and
