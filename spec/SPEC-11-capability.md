@@ -55,6 +55,11 @@ drop of an owner conflicts only with a view that is still used afterwards or tha
 owner (stored in a longer-lived place, returned): that is AXS-CAP-004 / `AX_CAP_OUTLIVES_OWNER`.
 [ADR-0036 §3; T141 QA round 0 note]
 
+Dropping a value uses the views in it when a `Drop` impl that runs can read them: the impl of a type with a view in a declared field, or of a generic type whose
+parameter stands for a type with a view and has a bound with methods (`F: FnOnce`). Then `let g = Guard { v: view(w) }; let z = w;` is `AX_CAP_OUTLIVES_OWNER`, and the help is
+``drop `g` first``. A type without a `Drop` of its own, and a container with an unbounded parameter (`Vec<view<R>>`), do not use their views when dropped; a value that was
+moved away is not dropped. The compiler finds this out from the types; there is no annotation. [ADR-0070 D4; T558q]
+
 ### AXS-CAP-010: Returned Views (Single-Root Elision)
 A function may return a type containing `view<T>` / `mut_view<T>` (directly or in an aggregate,
 `Option`, tuple) iff it has a *root parameter*: the receiver if it is `self: view<Self>` or

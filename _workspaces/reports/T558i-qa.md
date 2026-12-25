@@ -192,12 +192,80 @@ VERDICT: FAIL round=1
 
 ## Round 2
 
-IN PROGRESS (state saved for a pause; no verdict yet). Snapshot on HEAD 48995a38; `taskctl changes`: no REFUSED line. Programs: `_workspaces/artifacts/T558i/qa2/`
-(`gen_a.py`, `gen_b.py`, `two.py` = new against HEAD). Findings so far, seen with the implementer's build `r2/final.exe`:
-- D: a closure in a value whose `Drop` starts a thread keeps a view (`a_safe_drop_spawn_step.ax`): dropped twice in the thread; right at HEAD.
-- E: an owned closure in an `async fn` that is not called is never dropped (`b_p_early.ax`, `b_o_late.ax`, `b_p_two.ax`); right at HEAD. Cause: `DropNeedsCache` is filled while the modes are on trial.
-- F: `w` moved while a value with a `Drop` that calls the closure lives (`a_once_moved_step.ax`): double drop, refused at HEAD (HEAD has the same hole for views).
-Left: confirm on my own build with native code, the task gate, fuzz, the 13 refused programs, the slow case.
+Snapshot `build-snap-T558i` on HEAD 48995a38 plus the change set; `taskctl changes T558i`: no REFUSED line. Compiler rebuilt:
+`FIXED-POINT (O1) OK` sha256 b123810d70c4ffee, `STAGE0-GUARD OK`, `BUILD-AXIOMC OK` (`_workspaces/artifacts/T558i/qa2/build.log`).
+Programs: `_workspaces/artifacts/T558i/qa2/` (`gen_a.py` to `gen_d.py`; `two.py <files>` compares with HEAD, interpreter).
+D, E and F were run with this build in interp, -O0 and -O1; HEAD is `r2/headnow.exe`. `check` accepts every program below.
+
+### Finding D (blocking, regression, unsafe): a `Drop` that starts a thread is a way out the search does not know
+
+`stay_term_ok` (`compiler/own/unsafe.ax`) answers `true` for every terminator that is not a call, so `MIR_TERM_DROP` is never followed into the
+`Drop` impl. A guard `struct Later<F: FnOnce<i32> + Send> { f: Option<F> }` whose `drop` gives the closure to `spawn` gets a closure with a
+view of `w`, and the thread runs after the frame of `w` is gone. No `unsafe` in the program. Test: `qa_drop_starts_thread.ax`.
+
+| | interp | -O0 | -O1 |
+|---|---|---|---|
+| HEAD | `d1 d2 v2 end` | `d1 d2 v2 end` | `d1 d2 v2 end` |
+| now | `d1 d1 v2 end` | `d1 d3 v4 end` | `d1 d3 v4 end` |
+
+The same through a function that builds the guard, with `drop(g)`, and by assigning over the guard (`a_safe_drop_spawn*.ax`,
+`d_field_assign_drop.ax`; the interpreter reports a data race for some). This is finding A again by another way.
+Suggestion: a drop of a place that holds the closure counts as a way out when a type on the path has a `Drop` impl of its own, or its body is searched.
+
+### Finding E (blocking, regression, wrong result): an owned closure in an `async fn` is never dropped
+
+`async fn u(b: bool) { let mut w = ..; let j = Job { f: || { w = step(w); w.x } }; ready(1).await; if b { show(spawn(j.f)); } }` with `b == false`
+never drops `w`. Tests `qa_async_one_way.ax` and `qa_async_not_called.ax`: now `a b ..` in all three modes, HEAD `a d5 b ..` and `a d1 b ..`.
+No await is needed (`b_o_late_n.ax`); the sync spelling is right (`b_o_late_s.ax`). A closure beside it is hit as well: `qa_async_beside.ax`
+never drops `u` (d10) of a second closure that does not refill anything (HEAD drops twice there, the older async fault this task repairs).
+Probable cause, read in the code and not proven by a change: `mir_type_needs_drop_cached` (`compiler/mir/drop.ax`, `DropNeedsCache`) keeps its answer by type for the
+whole compile. `stay_*` builds the MIR of the `async fn` while the modes are still on trial, the answer "no drop" for a closure with a view is stored, and
+the mode then becomes `CAP_MOVE` without the cache being cleared. Any other cache by type that depends on a capture mode needs the same check.
+
+### Finding F (blocking, unsafe program newly accepted): `w` given away while a guard still calls the closure
+
+`let g = AtEnd { f: Option.Some(|| -> i32 { w = step(w); w.x }) }; drop(w);` where `Drop` of `AtEnd` calls the closure. HEAD: `AX_MOVE_USE_AFTER_MOVE`
+at `drop(w)`. Now accepted; `a_once_moved_step.ax` prints `n1 v1 end d1 n2 d1 v2` in all modes: 1 dropped twice, 2 never. Also when `w` is returned
+(`a_once_ret_step.ax`). Test: `qa_guard_calls_moved_err.ax`.
+The hole under it is older: the checks do not count the drop of a value as a use of the views in it. HEAD accepts the `let o = w; w = step(o)`
+spelling and even a plain `struct Vd { v: view<R> }` with a `Drop` that reads `v` (`a_old_view_moved_step.ax`, `a_old_clos_drop_step.ax`: a dropped
+value is read). But this task turns a refusal into a double drop. If a drop with an own `Drop` impl counts as a way out (finding D), F closes too.
+
+### Findings A, B, C of round 1: closed
+
+The eleven programs (thread through closure, field, tuple, `Option`, `Builder`, generic function, scope; closure inside a thread; `FnMut` bound)
+are right in interp, -O0 and -O1 with this build (`abc.log`; its `BAD` lines are only the place of the main thread's marker `v192`, every drop is right).
+
+### The 13 refused programs
+
+316 programs of round 1 and of the implementer compared with HEAD (with `r2/final.exe`; the 13 again with this build): 13 refused now and accepted at HEAD.
+Each one is wrong at HEAD: it drops a value twice (`g3_field_half_err`, `g3_loop_cont_err`, `g4_impl_eat`, `g7_mv{65,130,200}_{first,mid,last}`)
+or reads it after its drop (`g6_read_after`). No correct program among them is refused.
+
+### The slow case
+
+Polynomial, not exponential: with one conflict 0.7 s, 1.4 s and 6.8 s for 20, 40 and 80 refilling closures in one function (0.4 s to 0.5 s at HEAD). A real function
+has a few such closures. No fault.
+
+### Known points
+
+`w = step(w)` under `--panic unwind`: T558o is on the board. Defect h: T558m is on the board.
+
+### Task gate
+
+`python tools/taskgate.py --task T558i --compiler build/axiomc2.exe --build-dir build --exclude-requires axiom0-internal -j 2` (`qa2/taskgate.log`): exit 1.
+1073 ids (own 176, affected 1043, smoke 37), `TOTAL 1810 PASS 1780 FAIL 13 SKIP 17 XFAIL 0`; archcheck 292 files, 0 violations; `MEMGATE PASS`; WEAK-NATIVE 0 of own.
+The 13 failures are the five tests of findings D, E and F and nothing else. `qa_drop_starts_thread.ax` timed out in the interpreter because my
+waiting loop was too long; it is shorter now and was run again by hand (table of finding D).
+
+### Not done (quota)
+
+`fuzz.py`, `fuzz2.py`, `fuzzu.py` with this build; `fuzz_esc.py 40000 300` (interpreter) and `41000 40 native` had 0 findings; mutations of round 2 not repeated.
+`fuzz_esc.py` has neither guards with `Drop` nor `async`: it cannot find D, E or F and should get both.
+
+### Follow-ups
+
+- New defect, older than this task, needs its own urgent task: the drop of a value with a view in it is no use of that view (finding F, plain struct case).
 
 ## Files changed
 
@@ -207,3 +275,5 @@ Left: confirm on my own build with native code, the task gate, fuzz, the 13 refu
 - tests/run/closure_capture/qa_drop_starts_thread.ax
 - tests/ui/closure_capture/qa_guard_calls_moved_err.ax
 - _workspaces/reports/T558i-qa.md
+
+VERDICT: FAIL round=2

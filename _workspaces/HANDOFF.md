@@ -31,18 +31,24 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-26 03:10 (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 3e54a7fa.
+State of 2026-12-26 05:00 (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 48995a38.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651g | the compiler compiles itself on Ubuntu, same bytes as on Windows | started 02:23 (T651f accepted: 48995a38) | work -> check (opus) -> accept -> T651h, T651i |
-| T558i | a closure that moves a capture out is called once only | fix round 2 (opus): built, task gate running (`artifacts/T558i/gate-round2.log`) | check round 2 (opus) -> accept -> T799p |
-| T799l | local variables in registers at -O1 | code complete, last fuzz, planted faults and timing running | check -> accept -> sweep 17 |
-| T651p | Windows std: file tables not in the environment | in work | check (opus) -> accept only after T799p |
+| T651g | the compiler compiles itself on Ubuntu, same bytes as on Windows | **reached** at 48995a38 (A = B = C, both cross-host comparisons identical); change set is one test + report | check on the HEAD with T799p: cross build, WSL chain, the test, a mutated expectation -> accept -> T651h, T799q |
+| T799p | one `static` makes builds slow (Linux build 972-1175 s -> 406 s) | complete, check round 0 almost done | verdict -> accept |
+| T651p | Windows std: file tables not in the environment | complete, gate run green (2 unrelated failures explained in the report) | check (opus) -> accept only after T799p |
 
-Then: T799p (one `static` makes builds slow, the Linux build most), sweep 17 (`fullrun.py due`), T799f, T799i.
+Not in work: T558i is back in todo after its third failed check, smaller scope (ADR-0070, `reports/unblock-T558i.md`), reusable patch in `parked/T558i-round2`; after T799p. T558q (a Drop that reads a view after its owner is gone, also on main) is urgent.
+
+Sweep 17 runs on a64bc7c4 without an agent: `sh _workspaces/artifacts/fullrun-17/run.sh` (restart continues from the cache), results in `suite.log`; afterwards `fullrun.py memgate`, `finish`.
+
+Then: T799q (Linux object check is quadratic), T799f, T799i.
 
 ## Open findings without a task (for the architect)
+
+- From the check of T799l (2026-12-26): compile time grows faster than linearly with the size of one function, also on HEAD and at -O0 (0.50, 1.39, 8.23 s for 60, 120, 240 statement groups); three planted faults of the slot promotion are caught by no test (address count, escape flag, load type; no way to trigger them is known); `@naked` and `extern "interrupt"` functions with variables at -O1 are untested.
+- **Possible lost wake in the async executor (rare, real race?):** `tests/std/async/waker_qa/qa_wake_during_poll.ax`, native -O1, printed "lost 1" once in the gate of T651p (2026-12-26, loaded machine, then 21 clean runs); T444 saw the same test stall once under load. Needs a task: run it some thousand times under CPU load, read the wake-during-poll path (state bits, memory order), do not call it flaky before that.
 
 From the check of T651f (2026-12-26), all also on HEAD before it unless noted:
 - A package whose non-main module calls `std.io.println` fails the normal build with `AX_LINK_UNDEFINED_SYMBOL println` (see T651o).

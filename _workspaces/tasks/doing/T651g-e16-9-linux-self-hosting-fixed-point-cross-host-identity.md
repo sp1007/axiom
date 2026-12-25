@@ -29,10 +29,9 @@ agent: T651g-impl
 - Measure time and peak memory on Linux against the budgets of REQ-OWNER-012; use `--low-memory` where the machine has little memory (WSL has 7 GB).
 
 ## Acceptance
-- [ ] In WSL: B = C, for `-O1` (default) and `--low-memory`.
+- [ ] In WSL: B = C, for `-O1` (default). (`--low-memory` moved to T651q on 2026-12-26: it needs a change of that mode's design, not of the Linux host.)
 - [ ] The two cross-host comparisons are byte-identical for the compiler and for at least 30 programs of `tests/smoke.list` (objects, images, JSON diagnostics, MIR dumps).
 - [ ] The test `tests/build_native/linux_host` repeats the small comparison and skips without WSL; the full fixed point is a command written in the report and in the test header.
-- [ ] On Windows too (moved here from T651f, 2026-12-25): seed -> axiomc1 -> axiomc2 -> axiomc3 is a fixed point with `--low-memory`, and that output is identical to the default build. First find out why one unit takes 40 to 90 s (122 units, 80 min to 3 h per stage; T790 gave 1.82 times the default build): the report `T651f-report.md` has the measurements. The reduced stage 1 must also survive this path: it stops at the stub `compiler.link.linker.pe_write_buf_to_path_bytes` (`tests/perf/memory/stage1_stubs.txt`; add the file to `paths:` before the start).
 - [ ] Peak memory and wall time on Linux are in the report.
 - [ ] Task gate passes; build warning-free; archcheck clean; report `_workspaces/reports/T651g-report.md` with exact `## Files changed`.
 

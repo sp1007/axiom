@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
 gate_model: opus
-depends: [T558i, T558n]
+depends: [T558i, T558n, T558r]
 priority: 15
 status: todo
 attempts: 0
@@ -22,14 +22,14 @@ let mut w = R { x: 1 }
 let mut c = || -> i32 { w = step(w); w.x }
 c(); c()
 ```
-is correct in both panic modes. `step` takes `w` and returns the new value; the captured variable is empty only while `step` runs. With `--panic abort` T558i accepts it. With `--panic unwind` it is refused, because a panic in `step` would leave the closure
+is correct in both panic modes. `step` takes `w` and returns the new value; the captured variable is empty only while `step` runs. With `--panic abort` T558r accepts it (T558i accepts `let old = w; w = step(old);`). With `--panic unwind` it is refused, because a panic in `step` would leave the closure
 with a moved value that the owner drops again.
 
 ## Scope
 - The captured place gets a hidden drop flag for the time between the move and the refill (as a local variable has today). If the call unwinds, the owner does not drop the value a second time, and a later call of the closure after `catch_unwind` cannot see
   it: decide between "the closure counts as used up and calling it panics with a clear message" and what SPEC-54 already says for a captured value after a caught panic; put the choice in the report.
 - Members (`h.v = step(h.v)`), several captures, closures in closures, generators and `async` bodies, a closure stored in a struct or passed as `FnMut`.
-- `fn twice<F: FnMut<i32>>(f: F)` called with this closure: the bound is accepted from the final capture mode, not from the first guess of the type checker (T558i-qa round 1, finding C). Check first whether T558i has closed it.
+- `fn twice<F: FnMut<i32>>(f: F)` called with this closure: the bound is accepted from the final capture mode, not from the first guess of the type checker (T558i-qa round 1, finding C). T558r does this for `--panic abort`; check first what is left.
 - No flag and no cost where no panic can happen between the move and the refill, and none with `--panic abort`.
 
 ## Acceptance
@@ -42,3 +42,4 @@ with a moved value that the owner drops again.
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; T558i round 1). Not a safety hole: the compiler refuses today, hence after the Linux tasks
+- 2026-12-26 architect (unblock-T558i, ADR-0070): depends += T558r, which accepts the form under `--panic abort`

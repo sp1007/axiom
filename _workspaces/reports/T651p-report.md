@@ -26,15 +26,21 @@ Both tables (253 usable file slots, 64 listing slots) are in one region that the
   `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK` (7 smoke programs).
 - Before the build, with the compiler of T799l and this task's std: `handle_tables.ax` and `handle_threads.ax` right at
   -O0, -O1 and interp; the environment script passes. With the old std the program dies with `AX_FT=1000`.
-- Task gate with `build-full/dir_stage2_O1/axiomc2.exe`, `-j 2`, 589 ids: still running when this was written.
-  Output: `build-snap-T651p/gate_t651p.md`, `.json`, `.err`.
-- To do after the gate: add its totals here, delete `build-snap-T651p/build-full`.
+- Task gate with `build-full/dir_stage2_O1/axiomc2.exe`, `-j 2` (`build-snap-T651p/gate_t651p.{md,json,err}`, 6613 s):
+  589 ids, 1344 results, 1342 PASS, 2 FAIL; archcheck clean, memgate PASS, WEAK-NATIVE 0; the 3 own ids pass. Neither
+  failure comes from this change, and both pass when run again:
+  - `selfhost/drop/drop_oracle.test`: the C oracle was looked for beside the compiler under `build-full`, where no C
+    drivers are built. With `--build-dir build`: PASS (12 fixtures).
+  - `std/async/waker_qa/qa_wake_during_poll.ax` `[native-O1]`: `lost 1` instead of `lost 0` once. Rerun of the test
+    (interp, native, native-O1) PASS, and 20 runs of its -O1 program all print `lost 0`.
+- `build-snap-T651p/build-full` is deleted.
 
 ## Follow-ups
 
 - `tests/std/fs/qa_binary_file_buf.ax` carries its own copy of the old provider code (environment-variable tables), so it
   still fails with `AX_FT=x`. It is outside this task's paths; architect may file a task to delete the copy.
 - The stale stage-1 stub list met in the no-seed build (`mb_emit_storage_dead`) is already corrected by T651f.
+- `std/async/waker_qa/qa_wake_during_poll.ax` can report a lost wake natively on a loaded machine (seen once, above).
 - Stage-1 `AX_FT`/`AX_DT` copies also exist in the sources under `tests/perf` (out of scope by the task).
 
 ## Files changed
@@ -46,4 +52,4 @@ Both tables (253 usable file slots, 64 listing slots) are in one region that the
 - tests/std/handle_tables/handle_tables_env.test
 - tests/std/handle_tables/handle_threads.ax
 
-STATUS: IN PROGRESS round=0
+STATUS: COMPLETE round=0
