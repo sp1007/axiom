@@ -36,14 +36,14 @@ pub fn main() -> i32 {
 
 _Last updated: 2026-12-15._
 
-**What works today:** The self-hosted `axiomc` compiler runs on Windows x64. It compiles Axiom programs, and itself to a byte-identical Stage-2/Stage-3 fixed point, into native PE32+ `.exe`, `.dll`, `.lib`, and COFF `.obj` artifacts, and runs programs in the deterministic MIR interpreter (`run --interp`). Phases **P0–P12**, **P15**, **P18**, and **P19** are complete; the most recent gates are **P11** (concurrency & async) and **P12** (numeric, floating point & SIMD).
+**What works today:** The self-hosted `axiomc` compiler runs on Windows x64 and x86-64 Linux. It compiles Axiom programs, and itself to a byte-identical Stage-2/Stage-3 fixed point, into native PE32+ `.exe`, `.dll`, `.lib`, and COFF `.obj` artifacts (and into static ELF executables on and for x86-64 Linux, see [Ubuntu](#ubuntu)), and runs programs in the deterministic MIR interpreter (`run --interp`). Phases **P0–P12**, **P15**, **P18**, and **P19** are complete; the most recent gates are **P11** (concurrency & async) and **P12** (numeric, floating point & SIMD).
 
 **In progress:**
 - **P13**: the unsafe model, volatile/MMIO, freestanding, and security epics are implemented. Native unwinding is still open: `--panic unwind` and `std.panic.catch_unwind` currently unwind in the MIR interpreter only. The remaining `@at` fixed-address and module-relative binding work is also open.
 - **P14**: `comptime` functions and const generics, plus the front end for generators (`gen fn` / `yield`), have landed. Reflection/derive, generator lowering, and `dyn` vtables have not.
 - **P20**: workspaces, the package manager, registry, reproducible builds, ABI checks, plugins, and SDK bundles are implemented. Polyglot bindings (C header import and SDK export) remain.
 
-**Not available yet:** Windows x64 is the only supported target. Linux ELF, macOS Mach-O, Wasm, ARM64, and RISC-V (`P16`) have specifications but no backend. DWARF/PDB debug info (`P17`), the rest of the standard library (`P21`), GPU compute (`P22`), and the v1.0 release (`P23`) are planned.
+**Not available yet:** The supported targets are Windows x64 and, since `P16` started, x86-64 Linux (static ELF, still incomplete). macOS Mach-O, Wasm, ARM64, and RISC-V (`P16`) have specifications but no backend. DWARF/PDB debug info (`P17`), the rest of the standard library (`P21`), GPU compute (`P22`), and the v1.0 release (`P23`) are planned.
 
 Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisions/ADR-*`), requirement traceability (`spec/requirements/`), and the binding phase graph live in [`spec/ROADMAP.md`](spec/ROADMAP.md).
 
@@ -59,7 +59,7 @@ Canonical specifications (`SPEC-*`), Architecture Decision Records (`spec/decisi
 | **P13** | Unsafe/UB model, volatile/MMIO, freestanding & kernel profiles, security hardening, panic strategy | **In Progress** |
 | **P14** | `comptime` 2.0, reflection & derive, generators, `dyn` | **In Progress** |
 | **P20** | Build graph, package manager, registry, plugins, SDK bundles; polyglot bindings remaining | **In Progress** |
-| **P16** | Multi-target backends: Linux ELF, macOS Mach-O, Wasm, ARM64, RISC-V | **Specified, not implemented** |
+| **P16** | Multi-target backends: Linux ELF, macOS Mach-O, Wasm, ARM64, RISC-V | **In Progress** (x86-64 Linux) |
 | **P17, P21–P23** | DWARF/PDB debugging (`P17`), standard library completion (`P21`), GPU & heterogeneous compute (`P22`), v1.0 conformance & release freeze (`P23`) | **Planned** |
 
 ---
@@ -132,6 +132,52 @@ ctest --test-dir build --output-on-failure
 ```
 
 CMake options for `bootstrap/axiom0`: `-DCMAKE_BUILD_TYPE=Debug|Release`, `-DAX_WERROR=ON|OFF` (strict C11 `-Wall -Wextra -Wpedantic` by default), `-DAX_SANITIZE=ON` (ASan + UBSan where supported). Build directories (`build/`, `build-*/`) are git-ignored.
+
+---
+
+## Ubuntu
+
+Axiom can be built and used on x86-64 Ubuntu. No C compiler, CMake or Ninja is needed: the repository holds a compressed
+Linux compiler ([`bootstrap/seed/`](bootstrap/seed/README.md)) whose hash is checked before it is run.
+
+Install the packages (`binutils` is used only by some tests):
+
+```bash
+sudo apt install git python3 python-is-python3 binutils
+```
+
+Clone and build. The build compiles the compiler three times and checks that the last two results are identical; it
+takes about 15 minutes and 1 GB of free memory:
+
+```bash
+git clone https://github.com/sp1007/axiom.git
+cd axiom
+python tools/build_axiomc.py
+build/axiomc2 version
+```
+
+First program:
+
+```bash
+printf 'module main\npub fn main() -> i32 { print("Xin chào thế giới\\n"); 0 }\n' > hello.ax
+build/axiomc2 build -o hello hello.ax
+./hello
+build/axiomc2 run hello.ax
+```
+
+Tests:
+
+```bash
+python tools/axtest.py --compiler build/axiomc2 --build-dir build -j 2 run/basic
+```
+
+What differs from Windows:
+
+- The programs are `build/axiomc` and `build/axiomc2`, without `.exe`; there is no `axiom0` and no `axiomc1`.
+- Without `--target` the compiler builds for the system it runs on, so no `--target` is needed. From Windows, `--target x86_64-linux`
+  builds a Linux program.
+- Linux programs are static ELF executables. Parts of the standard library (threads among them) are not there yet, and
+  not every test group runs on Ubuntu yet.
 
 ---
 

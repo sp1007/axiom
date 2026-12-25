@@ -2,15 +2,17 @@
 """T799e, T799g, T799p: type checking must not walk every item for every path expression, nor every impl for every method
 call, nor every item for every path once the program has a `static`.
 
-Generates three program shapes at N and 4*N units, runs `<compiler> check --time-passes` on both sizes and requires
-typeck(4N) / typeck(N) <= LIMIT for each shape. Linear work gives 4 and a walk over everything per use 16 or more.
+Generates program shapes at N and 4*N units, times one stage of `<compiler> --time-passes` on both sizes and requires
+time(4N) / time(N) <= LIMIT for each shape (the `typeck` stage of `check`; for `linux`, T799q, the `obj_final` part of
+`build --target x86_64-linux`: the passes over the object must not search all symbols and items per relocation). Linear work gives 4 and a walk over everything per use 16 or more.
     paths   many cheap items and many path expressions
     impls   many impls and ten method calls for every two of them
     statics one unused `static`, many functions and many path expressions (1000 and 4000 functions)
+    linux   the `statics` program built for Linux (every checked `+` leaves a relocation to an undefined symbol)
 The check is a ratio of two compiles of the same binary, so it does not depend on the speed of the host; a round over
 the limit is measured again, and the check fails only when every round exceeds it (a load spike does not).
 
-usage: typeck_scaling.py --compiler PATH --tmp DIR [--shape paths|impls|statics] [--samples K] [--rounds R]
+usage: typeck_scaling.py --compiler PATH --tmp DIR [--shape paths|impls|statics|linux] [--samples K] [--rounds R]
 """
 
 import argparse
@@ -23,6 +25,7 @@ STRUCTS_PER_UNIT = 40
 LETS_PER_FN = 10
 CALL_PAIRS_PER_FN = 5
 TYPECK_RE = re.compile(r"^time:\s+typeck\s+([0-9.]+)\s*s", re.M)
+OBJ_FINAL_RE = re.compile(r"^time-build:\s+obj_final\s+([0-9.]+)\s*s", re.M)
 
 
 def gen_paths(units):
@@ -75,28 +78,36 @@ def gen_statics(units):
     return "\n".join(out) + "\n"
 
 
-# shape: generator, N, limit
+# shape: generator, N, limit, stage
 SHAPES = {
-    "paths": (gen_paths, 100, 12.0),
-    "impls": (gen_impls, 100, 8.0),
-    "statics": (gen_statics, 1000, 8.0),
+    "paths": (gen_paths, 100, 12.0, "typeck"),
+    "impls": (gen_impls, 100, 8.0, "typeck"),
+    "statics": (gen_statics, 1000, 8.0, "typeck"),
+    "linux": (gen_statics, 1000, 8.0, "obj_final"),
 }
 
 
-def typeck_seconds(compiler, path, timeout):
-    p = subprocess.run([os.path.abspath(compiler), "check", "--time-passes", path], stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, timeout=timeout)
+def stage_seconds(compiler, path, stage, timeout):
+    cmd = [os.path.abspath(compiler), "check", "--time-passes", path]
+    pattern = TYPECK_RE
+    if stage == "obj_final":
+        cmd = [os.path.abspath(compiler), "build", "--target", "x86_64-linux", "--time-passes", path,
+               "-o", os.path.splitext(path)[0] + ".elf"]
+        pattern = OBJ_FINAL_RE
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     text = p.stdout.decode("utf-8", "replace")
     if p.returncode != 0:
         raise RuntimeError("compiler exit %d on %s:\n%s" % (p.returncode, path, text[-2000:]))
-    m = TYPECK_RE.search(text)
+    m = pattern.search(text)
     if not m:
-        raise RuntimeError("no `typeck` line in --time-passes output:\n" + text[-2000:])
+        raise RuntimeError("no `%s` line in --time-passes output:\n" % stage + text[-2000:])
     return float(m.group(1))
 
 
 def check_shape(a, shape):
-    gen, units, limit = SHAPES[shape]
+    gen, units, limit, stage = SHAPES[shape]
+    # A build is many times the cost of a check, and a quadratic one costs a minute: one sample per round.
+    samples = 1 if stage == "obj_final" else a.samples
     paths = []
     for n in (units, 4 * units):
         path = os.path.join(a.tmp, "typeck_scaling_%s_%d.ax" % (shape, n))
@@ -106,15 +117,15 @@ def check_shape(a, shape):
     ratios = []
     for rnd in range(a.rounds):
         best = [None, None]
-        for _ in range(a.samples):
+        for _ in range(samples):
             for i, path in enumerate(paths):
-                t = typeck_seconds(a.compiler, path, a.timeout)
+                t = stage_seconds(a.compiler, path, stage, a.timeout)
                 best[i] = t if best[i] is None else min(best[i], t)
         floor = 0.02  # a timing below this is noise: a tiny N cannot fail the ratio
         ratio = best[1] / max(best[0], floor)
         ratios.append(ratio)
-        sys.stderr.write("%s round %d: typeck(%d)=%.3fs typeck(%d)=%.3fs ratio %.2f limit %.2f\n"
-                         % (shape, rnd + 1, units, best[0], 4 * units, best[1], ratio, limit))
+        sys.stderr.write("%s round %d: %s(%d)=%.3fs %s(%d)=%.3fs ratio %.2f limit %.2f\n"
+                         % (shape, rnd + 1, stage, units, best[0], stage, 4 * units, best[1], ratio, limit))
         if ratio <= limit:
             print("OK typeck scaling: %s" % shape)
             return True
