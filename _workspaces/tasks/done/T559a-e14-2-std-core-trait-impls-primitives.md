@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T557, T558b]
 priority: 177
-status: doing
+status: done
 attempts: 1
 paths: [std/core/cmp.ax, std/core/hash.ax, std/core/partial_ord.ax, std/core/default.ax, tests/std/core_impls]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, spec/SPEC-41-floating-point.md]
 covers: []
 started: 2026-12-25 08:55:30
-agent: T559a-impl
+finished: 2026-12-25 16:24:11
 ---
 # T559a — E14.2 — std.core trait impls for floats, i128/u128, `Str` and `()`; `Clone` for primitives; `PartialOrd` and `Default`
 
@@ -46,3 +46,4 @@ The impls in std agree with the derive field rule (SPEC-61 AXS-RFL-021 §3) and 
 - 2026-12-23 05:07:15 requeue: implementation complete, waits for T558b; full gate still to run (not charged: attempt refunded)
 - 2026-12-23 paths narrowed to the files the task changes, so that std/core/host.ax is free for T651e (architect, plan-linux-host-1223)
 - 2026-12-25 08:55:30 started (attempt 1) T559a-impl
+- 2026-12-25 16:24:11 accepted by QA -> done

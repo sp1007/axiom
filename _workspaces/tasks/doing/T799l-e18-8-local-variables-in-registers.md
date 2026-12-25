@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T799e, T799k, T799j]
 priority: 10
-status: todo
-attempts: 0
-paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/run/slot_to_register]
+status: doing
+attempts: 1
+paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, tests/run/slot_to_register, tests/run/tls_clobber, tools/bench/vs_c/fuzz_native.py]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
+started: 2026-12-25 14:18:56
+agent: T799l-impl
 ---
 # T799l — E18.8 — Local variables live in registers at -O1, not in stack slots
 
@@ -47,3 +49,4 @@ escape one vreg. Single runs: the compiler built with it compiles the bundle in 
 
 ## Log
 - 2026-12-24 created by orchestrator (T799j prototype)
+- 2026-12-25 14:18:56 started (attempt 1) T799l-impl
