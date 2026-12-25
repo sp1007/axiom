@@ -1,11 +1,13 @@
 # T799g report — method calls do not walk all impls
 
-State: code and tests written; first single-pass compile running. Next: compare build over all tests, identity checks, full build, gates.
+State (10:30): third version compiling (`b_new4.log`); side-by-side debug build `dbg3.exe` runs over all tests (`cmp_all3.log`).
+Next: scale measurement with old.exe/new3.exe, identity of the bundle (-O0, -O1), full build in the snapshot, taskgate, memgate.
 Scratch: C:/Users/sp/AppData/Local/Temp/claude/s/392722426017/scratchpad/T799g (`refresh.sh` makes new.ax/dbg.ax bundles, `b1.sh NAME` compiles
-one with seed.exe, `locked.sh 2500 CMD` runs under the build lock; old.ax = bundle of HEAD 998051fc; dbg.ax = old and new lookup compared).
+one with seed.exe, `locked.sh 2500 CMD` runs under the build lock; old.ax/old.exe = HEAD 998051fc; dbg = old and new lookup compared, crash
+on a difference; `cmpall.py OLD NEW ROOT PATTERN...` compares `check`).
 
-Tests: impl_choice_* / impl_ambiguous_* pass with the compiler before the change (seed.exe, 8/8). typeck_scaling fails on the compiler before
-T799e (`scratchpad/T799/base.exe`): paths 55.95 > 12, impls 23.77 > 8.
+Second version: typeck of scale_4x 19.98 s -> 2.75 s; dbg1 on tests/ui + tests/verify: 873 files, 0 differ.
+typeck_scaling fails on the compiler before T799e (`scratchpad/T799/base.exe`): paths 55.95 > 12, impls 23.77 > 8.
 
 ## Files changed
 - compiler/traits/mono.ax
