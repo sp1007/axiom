@@ -96,3 +96,67 @@ snapshot, each in a single pass.
 - tests/run/tls_clobber/qa_unwind_probe_overflow.ax
 
 VERDICT: FAIL round=0
+
+## Round 1
+
+**PASS.** Finding 1 is fixed. The unwind data is right at every instruction boundary of every prologue checked, a stack
+overflow is caught with every frame size tried, and the code bytes did not change.
+
+### Two corrections to round 0
+
+- **The decoder checked less than I wrote.** It stopped at the prologue size recorded in `.xdata`. With the fix that size
+  ends after the last push when no XMM register is saved, so "0 errors at every instruction boundary" for the suggested
+  fix did not include the probe loop of those frames. `dec.py` now walks to the real end of the prologue. All results
+  below come from the corrected version.
+- **"Only functions with inline asm save XMM registers, and always all ten" is wrong**; the report's narrower statement
+  ("in the images inspected") has the same gap. With SIMD operations, functions such as `u8x16.splat` save XMM6 alone at -O1. The old compiler
+  recorded a wrong offset for them too. The new data is right. I found no user program that shows the old error this way.
+
+### Compiler under test
+
+`build-snap-T799m/build/axiomc2.exe`, sha256 a132422f. I recomputed the hashes of all 340 source files, of the bundle and
+of the exe: all equal the manifest. `axiomc3.exe` is the same file. I did not rebuild. The snapshot's `frame.ax`, oracle
+and tests are identical to the main tree.
+
+### Checks
+
+| check | result |
+|---|---|
+| Decoder, 248 images at -O0 and -O1 (`tls_clobber`, `panic_native`, thread and catch tests, `tests/programs`, 40 random run tests) | 3674 functions, 18783 boundaries, **0 errors**; 32 frames above 4096 bytes, 6 above 512 KB, 48 realigned |
+| Decoder, compiler that also saves pseudo-random register subsets | 798 functions, 39 combinations, 7886 boundaries, **0 errors** |
+| Tests with that compiler | `run/tls_clobber` 23, `run/panic_native` 53, `panic_unwind` 120: all PASS |
+| Stack overflow, arrays of 128 bytes to 1 MB (16 sizes, ten of them from 3200 to 4800), main and second thread, -O0 and -O1 | caught, drop runs, exit 7 in all 64 runs |
+| The same with a realigned frame (6 sizes) | caught in all 24 runs; the compiler before the change died with 0xC00000FD in 20 of 24 |
+| GNU ld, filtered scratch copy of the oracle | my programs and `unwind_xmm_restore.ax`: 3 runs, all pass; then `tls_clobber`, `panic_native`, `thread_panic_unwind`: 37 of 37 |
+| `.text` before and after (140 programs, -O0 and -O1, `--panic unwind`) | identical in all 274 pairs that both compilers build; the same 6 builds as in round 0 have no pair |
+| `run/tls_clobber` with the snapshot compiler, no cache | 23 PASS |
+
+"Before the change" is the compiler of `build-snap-fullrun-16`, as in round 0.
+
+**Mutation:** `x64_note_frame_base` moved back behind the allocation in both prologues. `qa_unwind_probe_overflow.ax` and
+`qa_unwind_probe_overflow_realigned.ax` die with 0xC00000FD at -O0 and -O1, and the decoder reports 840 errors in 58 images.
+
+**New test:** `qa_unwind_probe_overflow_realigned.ax`, the overflow in a realigned frame, in the main and in a second
+thread. It fails with the compiler before the change; no test covered this case.
+
+### Run by the orchestrator; I read the logs and did not repeat the runs
+
+- `round1-build.log`: FIXED-POINT (O1) OK, STAGE0-GUARD OK, same hash as the exe above.
+- `round1-gate.log/.json`: exit 0, 235 PASS, 0 FAIL, BASELINE OK, archcheck clean, no WEAK-NATIVE among the task's tests,
+  memgate small PASS. It includes the complete `link/dll/gnu_ld_run.test` (PASS, 366 s). My new test was added later, so
+  it is not in that gate; it is in the runs above.
+- `round1-memgate.log`: 8 workloads PASS.
+
+### Follow-ups (not caused by this task)
+
+- An out-of-range lane index (`simd_insert(v, i, x)` with a run-time `i`) prints `panic: index out of bounds` and ends the
+  process with 101 inside `catch_unwind`, with `--panic unwind`. The same error on an array is caught. The compiler before
+  the change does the same.
+- Six full-bundle selfhost ids stay deferred to the full run.
+
+Evidence in `_workspaces/artifacts/T799m/`: `dec.py`, `qa-r1-*`.
+
+## Files changed
+- tests/run/tls_clobber/qa_unwind_probe_overflow_realigned.ax
+
+VERDICT: PASS round=1

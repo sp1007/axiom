@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T799e, T558a]
 priority: 11
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/types/check/patterns.ax, compiler/types/check/calls.ax, compiler/traits/solver.ax, tests/perf/typeck_scaling]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-25 09:28:14
+agent: T799g-impl
 ---
 # T799g — E18.8 — Method calls do not walk all impls
 
@@ -38,3 +40,4 @@ walks all of them: with 1600 `impl`s, 18 of 24.5 s are type checking. The compil
 
 ## Log
 - 2026-12-24 created by orchestrator (owner request)
+- 2026-12-25 09:28:14 started (attempt 1) T799g-impl

@@ -39,12 +39,18 @@ Compiler of HEAD built in the snapshot before the change: FIXED-POINT (O1)
 | `tests/ui/linux_target` | PASS 34 cases |
 | `tools/tests/build_axiomc` unit tests with the bootstrap patch | 70 tests OK, 5 skipped |
 
-## Open: the reduced stage-1 bundle fails (must be decided before accept)
-The reduced stage 1 (T794) stops with `axiomc1: stage-1 stub reached #00259` = `compiler.mir.builder.mb_emit_storage_dead`;
-the build falls back to the complete bundle (works, but stage 1 then needs 4.6 GB commit and about 9 minutes, and
-`tests/build/stage1_bundle/reduced_compiler.test` is expected to fail). The stub list is
-`tests/perf/memory/stage1_stubs.txt`, outside `paths:`. Fix: add it to `paths:`, then
-`python tools/bootstrap.py --record-stage1-stubs --seed <build/axiomc2.exe>` (or remove the name and check stage 1 + 2).
+## Reduced stage-1 bundle: an old failure, removed with one name
+`stage-1 stub reached #00259` = `compiler.mir.builder.mb_emit_storage_dead` is not from this task: the T796 log of
+2026-12-23 and `T651a-report.md` show the same stop and number on HEAD, and it is why
+`build/stage1_bundle/reduced_compiler.test` is in the baseline. (The HEAD build of this task did not show it because it
+ran seeded: its reduced axiomc1 compiled only the smoke set.) The name is removed from
+`tests/perf/memory/stage1_stubs.txt`; this may cure that test, the rest of T796 (record the list anew, lower the
+baseline) is still open. Result of the check: see the final build below.
+
+## test_t651a.py
+No assertion changed or removed. The stub of `load_bundle_text` accepts the new `target` argument and records it; one
+assertion is added to `test_builds_the_linux_compiler_and_reuses_it`: the cross build asks for the `x86_64-linux`
+bundle. `test_t651a.py`: 18 tests OK, 2 skipped.
 
 ## Other host assumptions found (not changed, outside `paths:`; all look like descriptive or sample data)
 - `compiler/driver/query_cmd/mod.ax:69,163`, `compiler/driver/workspace_cmd/mod.ax:154`: `x86_64-windows` as target name.
@@ -59,14 +65,16 @@ the build falls back to the complete bundle (works, but stage 1 then needs 4.6 G
 - Compiling the compiler for Linux is about 7 times slower than the Windows stage 3 (single-object path of T651b).
 
 ## Next
-1. `--low-memory` self-compile: log `<scratchpad>/T651f/keep/lowmem.log` (output must equal `axiomc2.exe`).
-2. Refresh the snapshot and run `python tools/taskgate.py --task T651f --changed @changed.txt -j 2`.
+1. Running: final full chain + Linux cross build on the snapshot refreshed to 68a982b3, log
+   `<scratchpad>/T651f/final-build.log`; `--low-memory` self-compile, log `<scratchpad>/T651f/keep/lowmem.log`.
+2. `python tools/taskgate.py --task T651f --changed @<scratchpad>/T651f/changed.txt -j 2` in the snapshot.
+3. WSL check with the final Linux compiler.
 
 Scratchpad `C:\Users\sp\AppData\Local\Temp\claude\s\392722426017\scratchpad\T651f`: `keep/` holds the built
 compilers and bundles, `withlock.sh <MB> cmd` takes BUILD-LOCK.
 
 `tools/bootstrap.py` and `tools/tests/build_axiomc/test_t651a.py` now carry the change in the main tree (on e9282391);
-the patch copy is `_workspaces/parked/T651f/bootstrap.patch`. `test_t651a.py` is not under `paths:` (please add it).
+the patch copy is `_workspaces/parked/T651f/bootstrap.patch`. 
 
 ## Files changed
 - compiler/driver/pipeline.ax
@@ -77,6 +85,7 @@ the patch copy is `_workspaces/parked/T651f/bootstrap.patch`. `test_t651a.py` is
 - tests/selfhost/obj_link_driver/gen_obj_link_driver_tests.py
 - tools/bootstrap.py
 - tools/tests/build_axiomc/test_t651a.py
+- tests/perf/memory/stage1_stubs.txt
 - tests/driver/default_target/default_target.py
 - tests/driver/default_target/default_target.test
 - _workspaces/reports/T651f-report.md

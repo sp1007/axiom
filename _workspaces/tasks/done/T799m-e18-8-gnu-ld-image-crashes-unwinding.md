@@ -8,13 +8,13 @@ model: opus
 gate_model: opus
 depends: [T799k, T651e]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/x64/frame.ax, compiler/obj, compiler/link, tests/link/dll, tests/run/tls_clobber]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-006]
 started: 2026-12-25 01:17:35
-agent: T799m-impl
+finished: 2026-12-25 09:26:43
 ---
 # T799m — E18.8 — A program linked by GNU ld crashes after unwinding through frames with inline asm; two host providers missing in the oracle
 
@@ -43,3 +43,4 @@ Sweep 16 (`b002fc69`): `tests/link/dll/gnu_ld_run.test` fails, also alone: 2 of 
 ## Log
 - 2026-12-25 created by orchestrator (new failure of sweep 16)
 - 2026-12-25 01:17:35 started (attempt 1) T799m-impl
+- 2026-12-25 09:26:43 accepted by QA -> done

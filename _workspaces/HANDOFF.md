@@ -37,7 +37,6 @@ State of 2026-12-25 08:30. The report of each task (`_workspaces/reports/<ID>-re
 |---|---|---|---|
 | T651f | the compiler itself without direct kernel32 calls; default target = host | implementation running; its tools/bootstrap.py change can go in, T799n is accepted | finish -> check -> accept -> T651g |
 | T558i | a closure that moves a capture out is called once only | check round 0 FAIL (more than 64 captures; one false refusal), fix round 1 running | check round 1 -> accept -> T558l |
-| T799m | wrong unwind offsets of saved XMM registers after a caught panic | fix round 1 COMPLETE (fixed point OK, task gate 235/235, memgate PASS); check round 1 running | verdict in `T799m-qa.md` -> accept -> tier-1 sweep |
 | T559a | impls of Eq/Hash/Default/PartialOrd for core types | files in the tree, T558a is accepted | start the implementation again |
 
 Then: tier-1 sweep (`fullrun.py due`, only after T799m), T799f, T799g, T799i (compile speed), T799l (locals in registers).
@@ -136,3 +135,5 @@ diagnostic: check whether an unknown asm mnemonic is an error today; if not, it 
   (f) a closure body that ends with `return s;` is refused by the verifier (`x4.ax`); (g) `let H { k, .. } = h` with a `Copy` field uses up `h`, the same pattern in `match` does not; `trait_gen.ax`: `check` accepts, `run`/`build` refuse;
   SPEC-10 has no rule for closures that can be called once only (architect). (a) and (b) are T558l.
 - The compiler cache (`default_compiler_cache_dir`) is never cleaned: 7.0 GB, 614 binaries (T799n).
+- An out-of-range SIMD lane index at run time (`simd_insert(v, i, x)`) ends the process with exit 101 inside `catch_unwind`, even with `--panic unwind`; the same error on an array is caught (check of T799m).
+- Tier-1 sweep 17 is due on main 998051fc (`fullrun.py plan` lists the steps).
