@@ -1,0 +1,395 @@
+// test: helper
+module test.linux_threads.qa_sync_channel_tls_panic
+
+use std.io.println
+use std.core.result.Result
+use std.core.panics.panic
+use std.core.host.thread_spawn
+use std.core.host.thread_join
+use std.core.host.thread_detach
+use std.core.host.thread_sleep_ns
+use std.core.host.futex_wait
+use std.core.host.futex_wake
+use std.core.host.open
+use std.core.host.read
+use std.core.host.close
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+use std.sync.arc.Arc
+use std.sync.mutex.Mutex
+use std.sync.barrier.Barrier
+use std.sync.condvar.Condvar
+use std.sync.channel.channel_bounded
+use std.thread.spawn
+use std.thread.JoinHandle
+use std.thread.ThreadPanic
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+// Multiple @thread_local statics: zero-initialized, negative-initialized, and 64-byte aggregate.
+@thread_local
+static mut TLS_ZERO: i64 = 0i64;
+
+@thread_local
+static mut TLS_NEG: i64 = -12345i64;
+
+@thread_local
+static mut TLS_ARR: [8]u64 = [0u64; 8];
+
+static mut SELF_JOIN_HANDLE: Atomic<i64> = Atomic { v: 0i64 };
+static mut DETACH_DONE: Atomic<u32> = Atomic { v: 0u32 };
+
+fn self_join_worker(_ctx: *mut u8) -> i64 {
+    unsafe {
+        let mut h = SELF_JOIN_HANDLE.load(Ordering.Acquire);
+        while h == 0i64 {
+            thread_sleep_ns(100_000u64);
+            h = SELF_JOIN_HANDLE.load(Ordering.Acquire);
+        }
+        let mut rv: i64 = 0i64;
+        // Self-join must return -4.
+        thread_join(h, address_of_mut(rv))
+    }
+}
+
+fn detached_short_worker(_ctx: *mut u8) -> i64 {
+    unsafe {
+        DETACH_DONE.fetch_add(1u32, Ordering.Release);
+    }
+    0i64
+}
+
+fn detached_panic_worker(_ctx: *mut u8) -> i64 {
+    unsafe {
+        DETACH_DONE.fetch_add(1u32, Ordering.Release);
+    }
+    if 1i64 == 1i64 {
+        panic("detached thread boom");
+    }
+    0i64
+}
+
+unsafe fn count_proc_maps_lines() -> i64 {
+    let path: [16]u8 = [
+        47u8, 112u8, 114u8, 111u8, 99u8, 47u8, 115u8, 101u8,
+        108u8, 102u8, 47u8, 109u8, 97u8, 112u8, 115u8, 0u8,
+    ];
+    let fd = open(address_of(path[0]), 15, 0);
+    if fd < 0i64 {
+        return -1i64;
+    }
+    let mut buf: [4096]u8 = [0u8; 4096];
+    let mut lines: i64 = 0i64;
+    loop {
+        let n = read(fd, address_of_mut(buf[0]), 4096);
+        if n <= 0i64 {
+            break;
+        }
+        let mut i: usize = 0;
+        while i < (n as usize) {
+            if buf[i] == 10u8 {
+                lines = lines + 1i64;
+            }
+            i = i + 1;
+        }
+    }
+    close(fd);
+    lines
+}
+
+fn inc_1000(m: view<Arc<Mutex<i64>>>) {
+    let mp = m.as_ptr();
+    let mut i: i64 = 0i64;
+    while i < 1000i64 {
+        let mut g = Mutex.lock_ptr(mp);
+        let cur = view(g).val();
+        mut_view(g).set(cur + 1i64);
+        i = i + 1i64;
+    }
+}
+
+pub fn main() -> i32 {
+    // 1. Multi-TLS zero-init + negative-init + aggregate isolation across 4 std.thread threads.
+    unsafe {
+        if TLS_ZERO != 0i64 || TLS_NEG != -12345i64 || TLS_ARR[0] != 0u64 || TLS_ARR[7] != 0u64 {
+            return 1;
+        }
+        TLS_ZERO = 777i64;
+        TLS_NEG = 888i64;
+        TLS_ARR[0] = 0xCAFEu64;
+        TLS_ARR[7] = 0xBEEFu64;
+    }
+
+    let barrier = Arc.new(Barrier.new(4));
+    let mutex = Arc.new(Mutex.new(0i64));
+
+    let b1 = view(barrier).clone();
+    let m1 = view(mutex).clone();
+    let h1 = spawn(|| -> i64 {
+        unsafe {
+            if TLS_ZERO != 0i64 || TLS_NEG != -12345i64 || TLS_ARR[0] != 0u64 || TLS_ARR[7] != 0u64 {
+                return -1i64;
+            }
+            TLS_ZERO = 10i64;
+            TLS_NEG = 11i64;
+            TLS_ARR[7] = 101u64;
+            let bp = view(b1).as_ptr();
+            let _ = view(*bp).wait();
+        }
+        inc_1000(view(m1));
+        unsafe {
+            let bp = view(b1).as_ptr();
+            let _ = view(*bp).wait();
+            TLS_ZERO + TLS_NEG + (TLS_ARR[7] as i64)
+        }
+    });
+
+    let b2 = view(barrier).clone();
+    let m2 = view(mutex).clone();
+    let h2 = spawn(|| -> i64 {
+        unsafe {
+            if TLS_ZERO != 0i64 || TLS_NEG != -12345i64 || TLS_ARR[0] != 0u64 || TLS_ARR[7] != 0u64 {
+                return -2i64;
+            }
+            TLS_ZERO = 20i64;
+            TLS_NEG = 22i64;
+            TLS_ARR[7] = 202u64;
+            let bp = view(b2).as_ptr();
+            let _ = view(*bp).wait();
+        }
+        inc_1000(view(m2));
+        unsafe {
+            let bp = view(b2).as_ptr();
+            let _ = view(*bp).wait();
+            TLS_ZERO + TLS_NEG + (TLS_ARR[7] as i64)
+        }
+    });
+
+    let b3 = view(barrier).clone();
+    let m3 = view(mutex).clone();
+    let h3 = spawn(|| -> i64 {
+        unsafe {
+            if TLS_ZERO != 0i64 || TLS_NEG != -12345i64 || TLS_ARR[0] != 0u64 || TLS_ARR[7] != 0u64 {
+                return -3i64;
+            }
+            TLS_ZERO = 30i64;
+            TLS_NEG = 33i64;
+            TLS_ARR[7] = 303u64;
+            let bp = view(b3).as_ptr();
+            let _ = view(*bp).wait();
+        }
+        inc_1000(view(m3));
+        unsafe {
+            let bp = view(b3).as_ptr();
+            let _ = view(*bp).wait();
+            TLS_ZERO + TLS_NEG + (TLS_ARR[7] as i64)
+        }
+    });
+
+    // Main thread is participant 4 of the barrier and mutex.
+    unsafe { let bp = view(barrier).as_ptr(); let _ = view(*bp).wait(); }
+    inc_1000(view(mutex));
+    unsafe { let bp = view(barrier).as_ptr(); let _ = view(*bp).wait(); }
+
+    let r1 = match h1.join() { Result.Ok(v) => v, Result.Err(_) => -100i64 };
+    let r2 = match h2.join() { Result.Ok(v) => v, Result.Err(_) => -100i64 };
+    let r3 = match h3.join() { Result.Ok(v) => v, Result.Err(_) => -100i64 };
+    if r1 != 122i64 || r2 != 244i64 || r3 != 366i64 {
+        return 2;
+    }
+    let total = {
+        let tg = Mutex.lock_ptr(view(mutex).as_ptr());
+        view(tg).val()
+    };
+    if total != 4000i64 {
+        return 3;
+    }
+    unsafe {
+        if TLS_ZERO != 777i64 || TLS_NEG != 888i64 || TLS_ARR[0] != 0xCAFEu64 || TLS_ARR[7] != 0xBEEFu64 {
+            return 4;
+        }
+    }
+
+    // 2. Condvar wake test.
+    let cv_pair = Arc.new(Mutex.new(0i64));
+    let cv = Arc.new(Condvar.new());
+    let cv_m2 = view(cv_pair).clone();
+    let cv2 = view(cv).clone();
+    let ch = spawn(|| -> i64 {
+        thread_sleep_ns(2_000_000u64);
+        {
+            let mut g = Mutex.lock_ptr(view(cv_m2).as_ptr());
+            mut_view(g).set(99i64);
+        }
+        unsafe { let cp = view(cv2).as_ptr(); view(*cp).notify_one(); }
+        0i64
+    });
+    {
+        let mut cg = Mutex.lock_ptr(view(cv_pair).as_ptr());
+        while view(cg).val() == 0i64 {
+            cg = unsafe { let cp = view(cv).as_ptr(); view(*cp).wait(cg) };
+        }
+        if view(cg).val() != 99i64 {
+            return 5;
+        }
+    }
+    let _ = ch.join();
+
+    // 3. Bounded channel MPMC (2 producers, 2 consumers).
+    let pair = channel_bounded<i64>(8);
+    let tx1 = pair.tx;
+    let tx2 = view(tx1).clone();
+    let rx1 = pair.rx;
+    let rx2 = view(rx1).clone();
+    let p1 = spawn(|| -> i64 {
+        let mut i: i64 = 1i64;
+        while i <= 100i64 {
+            let _ = view(tx1).send(i);
+            i = i + 1i64;
+        }
+        0i64
+    });
+    let p2 = spawn(|| -> i64 {
+        let mut i: i64 = 101i64;
+        while i <= 200i64 {
+            let _ = view(tx2).send(i);
+            i = i + 1i64;
+        }
+        0i64
+    });
+    let c1 = spawn(|| -> i64 {
+        let mut s: i64 = 0i64;
+        loop {
+            match view(rx1).recv() {
+                Result.Ok(v) => { s = s + v; },
+                Result.Err(_) => { break; },
+            }
+        }
+        s
+    });
+    let c2 = spawn(|| -> i64 {
+        let mut s: i64 = 0i64;
+        loop {
+            match view(rx2).recv() {
+                Result.Ok(v) => { s = s + v; },
+                Result.Err(_) => { break; },
+            }
+        }
+        s
+    });
+    let _ = p1.join();
+    let _ = p2.join();
+    let s1 = match c1.join() { Result.Ok(v) => v, Result.Err(_) => -1i64 };
+    let s2 = match c2.join() { Result.Ok(v) => v, Result.Err(_) => -1i64 };
+    // sum(1..=200) = 20100
+    if s1 + s2 != 20100i64 {
+        return 6;
+    }
+
+    // 4. Panic containment via std.thread.spawn: child panic returns Err, process stays alive.
+    let ph: JoinHandle<i64> = spawn(|| -> i64 {
+        if 1i64 == 1i64 {
+            panic("child panic contained");
+        }
+        0i64
+    });
+    let pr: Result<i64, ThreadPanic> = ph.join();
+    match pr {
+        Result.Ok(_) => { return 7; },
+        Result.Err(_) => {},
+    }
+
+    // 5. Raw host edge cases: self-join, double-join, invalid handle, unaligned futex, futex EAGAIN/wake(0).
+    unsafe {
+        if thread_join(0i64, 0 as *mut i64) != -4i64 {
+            return 8;
+        }
+        if thread_detach(0i64) != -4i64 {
+            return 9;
+        }
+        let mut fut: [2]u32 = [42u32, 0u32];
+        let faddr = address_of(fut[0]) as *const u32;
+        if futex_wait(((faddr as usize) + 1) as *const u32, 42u32, 0u64) != -4i64 {
+            return 10;
+        }
+        if futex_wake(faddr, 0u32) != 0i64 {
+            return 11;
+        }
+        // Expected mismatch (99 != 42) must return 0 (EAGAIN) immediately, not -5 (timeout).
+        if futex_wait(faddr, 99u32, 0u64) != 0i64 {
+            return 12;
+        }
+
+        let sh = thread_spawn(self_join_worker, 0 as *mut u8, 65536);
+        if sh <= 0i64 {
+            return 13;
+        }
+        SELF_JOIN_HANDLE.store(sh, Ordering.Release);
+        let mut srv: i64 = 0i64;
+        if thread_join(sh, address_of_mut(srv)) != 0i64 || srv != -4i64 {
+            return 14;
+        }
+        // Double-join must fail with -4.
+        if thread_join(sh, address_of_mut(srv)) != -4i64 {
+            return 15;
+        }
+
+        // 6. Detached panic + 1,000 detached short threads: verify no stack leak via /proc/self/maps.
+        let maps_before = count_proc_maps_lines();
+        let dph = thread_spawn(detached_panic_worker, 0 as *mut u8, 65536);
+        if dph <= 0i64 || thread_detach(dph) != 0i64 {
+            return 16;
+        }
+        // Double-detach must fail with -4.
+        if thread_detach(dph) != -4i64 {
+            return 17;
+        }
+        let mut k: u32 = 0u32;
+        while k < 1000u32 {
+            // Pace concurrency to <= 16 in-flight detached threads so the reusable slot pool
+            // high-water mark stays small even under heavy CPU load, while still exercising
+            // 1,000 detached stack+TLS allocations and reaps.
+            let mut pace: u32 = 0u32;
+            while k + 1u32 > DETACH_DONE.load(Ordering.Acquire) + 16u32 && pace < 50000u32 {
+                thread_sleep_ns(100_000u64);
+                pace = pace + 1u32;
+            }
+            let dh = thread_spawn(detached_short_worker, 0 as *mut u8, 65536);
+            if dh <= 0i64 || thread_detach(dh) != 0i64 {
+                return 18;
+            }
+            k = k + 1u32;
+        }
+        let mut spins: u32 = 0u32;
+        while DETACH_DONE.load(Ordering.Acquire) < 1001u32 && spins < 50000u32 {
+            thread_sleep_ns(100_000u64);
+            spins = spins + 1u32;
+        }
+        if DETACH_DONE.load(Ordering.Acquire) != 1001u32 {
+            return 19;
+        }
+        // Poll until the kernel finishes clearing final ctids and detached stacks are reaped
+        // (up to 500ms under heavy CPU load; a real leak of 1000 stacks adds ~2000+ VMA lines).
+        let mut maps_after: i64 = -1i64;
+        let mut reap_try: u32 = 0u32;
+        while reap_try < 50u32 {
+            thread_sleep_ns(10_000_000u64);
+            let fh = thread_spawn(detached_short_worker, 0 as *mut u8, 65536);
+            if fh <= 0i64 || thread_join(fh, 0 as *mut i64) != 0i64 {
+                return 20;
+            }
+            maps_after = count_proc_maps_lines();
+            if maps_after > 0i64 && maps_after <= maps_before + 64i64 {
+                break;
+            }
+            reap_try = reap_try + 1u32;
+        }
+        if maps_after <= 0i64 || maps_after > maps_before + 64i64 {
+            return 21;
+        }
+    }
+
+    println("QA_SYNC_CHANNEL_TLS_PANIC_OK");
+    0
+}

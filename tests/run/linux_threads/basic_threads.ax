@@ -1,0 +1,168 @@
+// test: helper
+module test.linux_threads.basic
+
+use std.io.println
+use std.core.host.thread_spawn
+use std.core.host.thread_join
+use std.core.host.thread_detach
+use std.core.host.thread_current_id
+use std.core.host.thread_yield
+use std.core.host.thread_sleep_ns
+use std.core.host.futex_wait
+use std.core.host.futex_wake
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+@thread_local
+static mut TLS_VAL: i64 = 42i64;
+
+@repr(C)
+struct Shared {
+    counter: Atomic<u64>,
+    ready: Atomic<u32>,
+    tls_sum: Atomic<i64>,
+    diff_tid_ok: Atomic<u32>,
+    main_tid: u64,
+}
+
+static mut SHARED: Shared = Shared {
+    counter: Atomic { v: 0u64 },
+    ready: Atomic { v: 0u32 },
+    tls_sum: Atomic { v: 0i64 },
+    diff_tid_ok: Atomic { v: 1u32 },
+    main_tid: 0u64,
+};
+
+fn worker_entry(ctx: *mut u8) -> i64 {
+    let id = unsafe { *(ctx as *const i64) };
+    let my_tid = thread_current_id();
+    unsafe {
+        if my_tid == 0u64 || my_tid == SHARED.main_tid {
+            SHARED.diff_tid_ok.store(0u32, Ordering.Relaxed);
+        }
+        // Check initial PT_TLS value is 42 on every thread.
+        let init_v = TLS_VAL;
+        TLS_VAL = init_v + id * 100i64;
+        let mut i: i64 = 0i64;
+        while i < 1000i64 {
+            TLS_VAL = TLS_VAL + 1i64;
+            SHARED.counter.fetch_add(1u64, Ordering.Relaxed);
+            if i == 250i64 || i == 750i64 {
+                thread_yield();
+            }
+            i = i + 1i64;
+        }
+        let final_v = TLS_VAL;
+        SHARED.tls_sum.fetch_add(final_v, Ordering.Relaxed);
+    }
+    id * 10i64
+}
+
+fn futex_worker(_ctx: *mut u8) -> i64 {
+    thread_sleep_ns(1_000_000u64);
+    unsafe {
+        SHARED.ready.store(1u32, Ordering.Release);
+        let addr = address_of(SHARED.ready) as *const u32;
+        futex_wake(addr, 1u32);
+    }
+    77i64
+}
+
+fn detached_worker(_ctx: *mut u8) -> i64 {
+    unsafe {
+        SHARED.counter.fetch_add(5u64, Ordering.Release);
+    }
+    0i64
+}
+
+pub fn main() -> i32 {
+    unsafe {
+        SHARED.main_tid = thread_current_id();
+        if SHARED.main_tid != 1u64 {
+            return 1;
+        }
+        if TLS_VAL != 42i64 {
+            return 2;
+        }
+        TLS_VAL = 999i64;
+
+        // Spawn 8 workers checking TLS isolation, atomic counter, yield, join return values.
+        let mut ids: [8]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64];
+        let mut handles: [8]i64 = [0i64; 8];
+        let mut i: usize = 0;
+        while i < 8 {
+            handles[i] = thread_spawn(worker_entry, address_of_mut(ids[i]) as *mut u8, 0);
+            if handles[i] <= 0i64 {
+                return 3;
+            }
+            i = i + 1;
+        }
+        let mut ret_sum: i64 = 0i64;
+        i = 0;
+        while i < 8 {
+            let mut rv: i64 = 0i64;
+            if thread_join(handles[i], address_of_mut(rv)) != 0i64 {
+                return 4;
+            }
+            ret_sum = ret_sum + rv;
+            i = i + 1;
+        }
+        // Main thread TLS must be untouched.
+        if TLS_VAL != 999i64 {
+            return 5;
+        }
+        if SHARED.diff_tid_ok.load(Ordering.Acquire) != 1u32 {
+            return 6;
+        }
+        if SHARED.counter.load(Ordering.Acquire) != 8000u64 {
+            return 7;
+        }
+        // sum_{i=1..8} (42 + 100*i + 1000) = 8*1042 + 100*36 = 8336 + 3600 = 11936
+        if SHARED.tls_sum.load(Ordering.Acquire) != 11936i64 {
+            return 8;
+        }
+        // sum_{i=1..8} (10*i) = 360
+        if ret_sum != 360i64 {
+            return 9;
+        }
+
+        // Test futex_wait / futex_wake and timeout.
+        let raddr = address_of(SHARED.ready) as *const u32;
+        if futex_wait(0 as *const u32, 0u32, 0u64) != -4i64 {
+            return 10;
+        }
+        if futex_wait(raddr, 0u32, 5_000_000u64) != -5i64 {
+            return 11;
+        }
+        let fh = thread_spawn(futex_worker, 0 as *mut u8, 0);
+        if fh <= 0i64 {
+            return 12;
+        }
+        while SHARED.ready.load(Ordering.Acquire) == 0u32 {
+            futex_wait(raddr, 0u32, 0xFFFFFFFFFFFFFFFFu64);
+        }
+        let mut frv: i64 = 0i64;
+        if thread_join(fh, address_of_mut(frv)) != 0i64 || frv != 77i64 {
+            return 13;
+        }
+
+        // Test detach.
+        let dh = thread_spawn(detached_worker, 0 as *mut u8, 0);
+        if dh <= 0i64 || thread_detach(dh) != 0i64 {
+            return 14;
+        }
+        let mut spins: u32 = 0u32;
+        while SHARED.counter.load(Ordering.Acquire) < 8005u64 && spins < 10000u32 {
+            thread_sleep_ns(100_000u64);
+            spins = spins + 1u32;
+        }
+        if SHARED.counter.load(Ordering.Acquire) != 8005u64 {
+            return 15;
+        }
+    }
+    println("BASIC_THREADS_OK");
+    0
+}

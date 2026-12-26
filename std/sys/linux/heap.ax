@@ -16,18 +16,53 @@ module std.sys.linux.heap
 //   - A larger block has its own mapping. Freeing it returns the memory to the kernel (REQ-OWNER-012), and
 //     heap_realloc moves its pages with mremap instead of copying them.
 //
-// Threads. Not safe for concurrent use yet. T651j must hold one lock around
+// Threads. Protected by a 3-state Linux futex mutex (`HEAP_LOCK`) around
 //   FREE_HEAD, BUMP_NEXT, BUMP_END, CHUNK_NEXT, CHUNK_END   (the small-block paths of alloc, free and realloc), and
 //   HEAP_LIVE, HEAP_PEAK, HEAP_COUNT, HEAP_TOTAL            (the accounting of all four entry points).
-// A large block's mapping and header belong to the thread that owns the block and need no lock.
+// A large block's mapping and header belong to the thread that owns the block and are mapped/unmapped outside the lock.
 
+use std.sys.linux.syscall.syscall3
+use std.sys.linux.syscall.syscall4
 use std.sys.linux.syscall.sys_map_memory
 use std.sys.linux.syscall.sys_unmap_memory
 use std.sys.linux.syscall.sys_remap_memory
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
 
 // Span header: [0] tag, [8] class index (small) or mapping length (large), [16] offset of the block (large).
 const TAG_SMALL: usize = 0x41584C534D414C4C;
 const TAG_LARGE: usize = 0x41584C4C41524745;
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// 0 = unlocked, 1 = locked (uncontended), 2 = locked (with waiters).
+static mut HEAP_LOCK: Atomic<u32> = Atomic { v: 0u32 };
+
+unsafe fn heap_lock() {
+    let l = view(HEAP_LOCK);
+    let mut spins: u32 = 0u32;
+    while spins < 32u32 {
+        if l.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).ok {
+            return;
+        }
+        spins = spins + 1u32;
+    }
+    let addr = address_of(HEAP_LOCK) as *const u32;
+    loop {
+        if l.swap(2u32, Ordering.Acquire) == 0u32 {
+            return;
+        }
+        syscall4(202i64, addr as usize as i64, 128i64, 2i64, 0i64);
+    }
+}
+
+unsafe fn heap_unlock() {
+    let l = view(HEAP_LOCK);
+    if l.swap(0u32, Ordering.Release) == 2u32 {
+        let addr = address_of(HEAP_LOCK) as *const u32;
+        syscall3(202i64, addr as usize as i64, 129i64, 1i64);
+    }
+}
 
 static mut FREE_HEAD: [36]usize = [0usize; 36];
 static mut BUMP_NEXT: [36]usize = [0usize; 36];
@@ -265,11 +300,27 @@ pub unsafe fn __ax_host_heap_alloc(size: usize, align: usize) -> *mut u8 {
     if size == 0 || !heap_request_ok(size, align) {
         return 0 as *mut u8;
     }
-    let block = alloc_block(size, align);
-    if block != 0 {
-        heap_note_grow(size as u64);
-        HEAP_COUNT = HEAP_COUNT + 1u64;
-        HEAP_TOTAL = HEAP_TOTAL + (size as u64);
+    let unit: usize = if align > 16 { align } else { 16 };
+    let rounded = round_up(size, unit);
+    let mut block: usize = 0;
+    if rounded <= 16384 {
+        heap_lock();
+        block = alloc_small(size, rounded, align);
+        if block != 0 {
+            heap_note_grow(size as u64);
+            HEAP_COUNT = HEAP_COUNT + 1u64;
+            HEAP_TOTAL = HEAP_TOTAL + (size as u64);
+        }
+        heap_unlock();
+    } else {
+        block = alloc_large(size, align);
+        if block != 0 {
+            heap_lock();
+            heap_note_grow(size as u64);
+            HEAP_COUNT = HEAP_COUNT + 1u64;
+            HEAP_TOTAL = HEAP_TOTAL + (size as u64);
+            heap_unlock();
+        }
     }
     block as *mut u8
 }
@@ -328,6 +379,7 @@ pub unsafe fn __ax_host_heap_realloc(p: *mut u8, old_size: usize, new_size: usiz
             }
         }
     } else {
+        heap_lock();
         result = alloc_block(new_size, align);
         if result != 0 {
             copy_block(result, block, kept);
@@ -336,18 +388,40 @@ pub unsafe fn __ax_host_heap_realloc(p: *mut u8, old_size: usize, new_size: usiz
             // A shrink never fails.
             result = block;
         } else {
+            heap_unlock();
             return 0 as *mut u8;
         }
+        note_resize(old_size, new_size);
+        heap_unlock();
+        return result as *mut u8;
     }
+    heap_lock();
     note_resize(old_size, new_size);
+    heap_unlock();
     result as *mut u8
 }
 
 pub unsafe fn __ax_host_heap_free(p: *mut u8, size: usize, align: usize) {
-    if p as usize != 0 {
-        if release_block(p as usize) {
-            heap_note_shrink(size as u64);
-        }
+    if p as usize == 0 {
+        return;
+    }
+    let block = p as usize;
+    let span = block / 65536 * 65536;
+    let tag = load_word(span);
+    if tag == TAG_LARGE {
+        sys_unmap_memory(span, load_word(span + 8));
+        heap_lock();
+        heap_note_shrink(size as u64);
+        heap_unlock();
+        return;
+    }
+    if tag == TAG_SMALL {
+        heap_lock();
+        let class = load_word(span + 8);
+        store_word(block, FREE_HEAD[class]);
+        FREE_HEAD[class] = block;
+        heap_note_shrink(size as u64);
+        heap_unlock();
     }
 }
 
@@ -356,9 +430,11 @@ pub unsafe fn __ax_host_heap_stats(out: *mut u64) -> i64 {
     if out as usize == 0 {
         return -4i64;
     }
+    heap_lock();
     *out = HEAP_LIVE;
     *((out as usize + 8) as *mut u64) = HEAP_PEAK;
     *((out as usize + 16) as *mut u64) = HEAP_COUNT;
     *((out as usize + 24) as *mut u64) = HEAP_TOTAL;
+    heap_unlock();
     0i64
 }

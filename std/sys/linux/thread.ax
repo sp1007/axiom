@@ -1,0 +1,775 @@
+module std.sys.linux.thread
+
+// Native backing of host.thread_* / futex_* on x86_64-linux (SPEC-80 AXS-ELFS-047, T651j).
+//
+// Threads are created with raw SYS_clone (56) through the linker-provided `__ax_linux_clone` stub
+// (`compiler/elf/start.ax`), each with its own mmap'd stack and a PROT_NONE guard page at the bottom.
+// When the executable has a PT_TLS segment, each spawned thread gets a fresh Variant II static TLS block
+// with its 16-byte TCB (self-pointer at fs:[0]), passed to the kernel via CLONE_SETTLS.
+//
+// Stack lifetime: CLONE_CHILD_CLEARTID instructs the kernel to clear `slot.ctid` to 0 and futex-wake
+// waiters only after the kernel has completely finished using the thread's stack and TLS.
+// - Joinable threads: `thread_join` waits until `ctid == 0`, then unmaps the stack and TLS immediately.
+// - Detached threads: exiting detached threads append themselves to a reap list; subsequent spawns and
+//   detaches unmap every entry whose `ctid == 0`.
+//
+// Panic containment mirrors `std/sys/windows/thread.ax`: the panic hook marks the thread slot panicked
+// (and sets the std.thread packet DONE bit) and exits only that thread via SYS_exit(60), unless the
+// thread opted out with EXEC_WORKER_CTX_MAGIC.
+
+use std.sys.linux.syscall.syscall1
+use std.sys.linux.syscall.syscall2
+use std.sys.linux.syscall.syscall3
+use std.sys.linux.syscall.syscall4
+use std.sys.linux.syscall.syscall6
+use std.sys.linux.syscall.sys_is_error
+use std.sys.linux.syscall.sys_interrupted
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+
+extern "C" {
+    fn __ax_panic_hook_set(hook: usize) -> usize;
+    // child_stack is 16-byte aligned and holds [slot_ptr, trampoline_addr].
+    // Uses parent_tid as both parent_tid and child_tid (CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID).
+    fn __ax_linux_clone(
+        flags: u64,
+        child_stack: usize,
+        parent_tid: *mut i32,
+        tls: usize
+    ) -> i64;
+}
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+// Initial stack pointer saved by `_start`, used to locate PT_TLS in auxv (AT_PHDR / AT_PHENT / AT_PHNUM).
+static mut __ax_linux_stack0: usize = 0;
+
+// Linux syscall numbers (x86-64).
+const SYS_MUNMAP: i64 = 11i64;
+const SYS_MPROTECT: i64 = 10i64;
+const SYS_MMAP: i64 = 9i64;
+const SYS_SCHED_YIELD: i64 = 24i64;
+const SYS_NANOSLEEP: i64 = 35i64;
+const SYS_EXIT: i64 = 60i64;
+const SYS_GETTID: i64 = 186i64;
+const SYS_FUTEX: i64 = 202i64;
+
+// mmap / mprotect flags.
+const PROT_NONE: i64 = 0i64;
+const PROT_READ_WRITE: i64 = 3i64;
+const MAP_PRIVATE_ANON: i64 = 0x22i64;
+const MAP_STACK_FLAGS: i64 = 0x24022i64; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK
+
+// futex ops.
+const FUTEX_WAIT: i64 = 0i64;
+const FUTEX_WAIT_PRIVATE: i64 = 128i64;
+const FUTEX_WAKE_PRIVATE: i64 = 129i64;
+
+// clone flags: VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | PARENT_SETTID | CHILD_CLEARTID | SETTLS.
+const CLONE_FLAGS_NO_TLS: u64 = 0x00350F00u64;
+const CLONE_FLAGS_WITH_TLS: u64 = 0x003D0F00u64;
+
+// Default thread stack size (2 MiB + 4 KiB guard page) and minimum stack size (64 KiB).
+const PAGE_SIZE: usize = 4096;
+const DEFAULT_STACK_SIZE: usize = 2097152;
+const MIN_STACK_SIZE: usize = 65536;
+
+// Spawn-context magic tags matching std/sys/windows/thread.ax.
+const EXEC_WORKER_CTX_MAGIC: u64 = 0x4158455857524B52u64; // "AXEXWRKR"
+const THREAD_PACKET_MAGIC: u64 = 0x4158544852504B54u64;   // "AXTHRPKT"
+
+// ELF auxiliary vector tags and PT_TLS.
+const AT_NULL: u64 = 0u64;
+const AT_PHDR: u64 = 3u64;
+const AT_PHENT: u64 = 4u64;
+const AT_PHNUM: u64 = 5u64;
+const PT_TLS: u32 = 7u32;
+
+@repr(C)
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+@repr(C)
+struct LinuxThreadSlot {
+    in_use: u32,
+    finished: u32,
+    detached: u32,
+    joining: u32,
+    panicked: u32,
+    ctid: Atomic<u32>,
+    generation: u32,
+    uncontained: u32,
+    logical_id: u64,
+    os_tid: u32,
+    pad0: u32,
+    stack_base: usize,
+    stack_total: usize,
+    tls_base: usize,
+    tls_total: usize,
+    entry: fn(*mut u8) -> i64,
+    ctx: *mut u8,
+    ret_val: i64,
+    reap_next: *mut LinuxThreadSlot,
+}
+
+@repr(C)
+struct LinuxThreadRt {
+    lock: Atomic<u32>,
+    main_tid: u32,
+    tls_scanned: u32,
+    tls_vaddr: usize,
+    tls_filesz: usize,
+    tls_memsz: usize,
+    tls_align: usize,
+    next_logical_id: u64,
+    slots: *mut *mut LinuxThreadSlot,
+    slot_cap: usize,
+    reap_head: *mut LinuxThreadSlot,
+}
+
+// Process-wide thread runtime; initialized lazily on first spawn/current_id.
+static mut LINUX_RT_LOCK: Atomic<u32> = Atomic { v: 0u32 };
+static mut LINUX_THREAD_RT: *mut LinuxThreadRt = 0 as *mut LinuxThreadRt;
+
+fn align_up(v: usize, a: usize) -> usize {
+    if a <= 1 {
+        v
+    } else {
+        (v + a - 1) / a * a
+    }
+}
+
+unsafe fn lock_acquire(l: view<Atomic<u32>>, addr: *const u32) {
+    let mut spins: u32 = 0u32;
+    while spins < 32u32 {
+        if l.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).ok {
+            return;
+        }
+        spins = spins + 1u32;
+    }
+    loop {
+        if l.swap(2u32, Ordering.Acquire) == 0u32 {
+            return;
+        }
+        syscall4(SYS_FUTEX, addr as usize as i64, FUTEX_WAIT_PRIVATE, 2i64, 0i64);
+    }
+}
+
+unsafe fn lock_release(l: view<Atomic<u32>>, addr: *const u32) {
+    if l.swap(0u32, Ordering.Release) == 2u32 {
+        syscall3(SYS_FUTEX, addr as usize as i64, FUTEX_WAKE_PRIVATE, 1i64);
+    }
+}
+
+unsafe fn slot_ptr_at(arr: *mut *mut LinuxThreadSlot, idx: usize) -> *mut *mut LinuxThreadSlot {
+    ((arr as usize) + idx * size_of<*mut LinuxThreadSlot>()) as *mut *mut LinuxThreadSlot
+}
+
+unsafe fn fn_entry_to_addr(f: fn(*mut u8) -> i64) -> usize {
+    let tmp: [1]fn(*mut u8) -> i64 = [f];
+    *(address_of(tmp[0]) as *const usize)
+}
+
+unsafe fn fn_tramp_to_addr(f: fn(*mut u8)) -> usize {
+    let tmp: [1]fn(*mut u8) = [f];
+    *(address_of(tmp[0]) as *const usize)
+}
+
+unsafe fn fn_panic_hook_to_addr(f: fn(*const u8, usize) -> u32) -> usize {
+    let tmp: [1]fn(*const u8, usize) -> u32 = [f];
+    *(address_of(tmp[0]) as *const usize)
+}
+
+unsafe fn mmap_anon(length: usize, flags: i64) -> usize {
+    let r = syscall6(SYS_MMAP, 0i64, length as i64, PROT_READ_WRITE, flags, -1i64, 0i64);
+    if sys_is_error(r) {
+        return 0;
+    }
+    r as usize
+}
+
+unsafe fn munmap_mem(addr: usize, length: usize) {
+    if addr != 0 && length != 0 {
+        syscall2(SYS_MUNMAP, addr as i64, length as i64);
+    }
+}
+
+unsafe fn linux_load_tls_info(rt: *mut LinuxThreadRt) {
+    if (*rt).tls_scanned != 0u32 {
+        return;
+    }
+    (*rt).tls_scanned = 1u32;
+    let stack = __ax_linux_stack0;
+    if stack == 0 {
+        return;
+    }
+    let argc = *(stack as *const usize);
+    let mut p = stack + 8 + (argc + 1) * 8;
+    // Skip envp array until NULL terminator.
+    while *(p as *const usize) != 0 {
+        p = p + 8;
+    }
+    p = p + 8;
+    let mut phdr: usize = 0;
+    let mut phent: usize = 0;
+    let mut phnum: usize = 0;
+    loop {
+        let key = *(p as *const u64);
+        let val = *((p + 8) as *const u64);
+        if key == AT_NULL {
+            break;
+        }
+        if key == AT_PHDR {
+            phdr = val as usize;
+        } else if key == AT_PHENT {
+            phent = val as usize;
+        } else if key == AT_PHNUM {
+            phnum = val as usize;
+        }
+        p = p + 16;
+    }
+    if phdr == 0 || phent < 56 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < phnum {
+        let ph = phdr + i * phent;
+        let p_type = *(ph as *const u32);
+        if p_type == PT_TLS {
+            (*rt).tls_vaddr = *((ph + 16) as *const u64) as usize;
+            (*rt).tls_filesz = *((ph + 32) as *const u64) as usize;
+            (*rt).tls_memsz = *((ph + 40) as *const u64) as usize;
+            let mut al = *((ph + 48) as *const u64) as usize;
+            if al < 16 {
+                al = 16;
+            }
+            (*rt).tls_align = al;
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+unsafe fn linux_alloc_thread_tls(rt: *mut LinuxThreadRt, out_base: *mut usize, out_total: *mut usize) -> usize {
+    *out_base = 0;
+    *out_total = 0;
+    if (*rt).tls_memsz == 0 {
+        return 0;
+    }
+    let tpoff = align_up((*rt).tls_memsz, (*rt).tls_align);
+    let total = align_up(tpoff + 16, PAGE_SIZE);
+    let base = mmap_anon(total, MAP_PRIVATE_ANON);
+    if base == 0 {
+        return 0;
+    }
+    let src = (*rt).tls_vaddr;
+    let n = (*rt).tls_filesz;
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        *((base + i) as *mut u64) = *((src + i) as *const u64);
+        i = i + 8;
+    }
+    while i < n {
+        *((base + i) as *mut u8) = *((src + i) as *const u8);
+        i = i + 1;
+    }
+    let tp = base + tpoff;
+    *(tp as *mut u64) = tp as u64;
+    *((tp + 8) as *mut u64) = 0u64;
+    *out_base = base;
+    *out_total = total;
+    tp
+}
+
+// Reap detached threads whose kernel ctid has already been cleared to 0. Caller holds rt->lock.
+unsafe fn linux_reap_detached(rt: *mut LinuxThreadRt) {
+    let mut prev: *mut LinuxThreadSlot = 0 as *mut LinuxThreadSlot;
+    let mut cur = (*rt).reap_head;
+    while (cur as usize) != 0 {
+        let next = (*cur).reap_next;
+        if (*cur).ctid.load(Ordering.Acquire) == 0u32 {
+            let sbase = (*cur).stack_base;
+            let stot = (*cur).stack_total;
+            let tbase = (*cur).tls_base;
+            let ttot = (*cur).tls_total;
+            (*cur).stack_base = 0;
+            (*cur).stack_total = 0;
+            (*cur).tls_base = 0;
+            (*cur).tls_total = 0;
+            (*cur).reap_next = 0 as *mut LinuxThreadSlot;
+            (*cur).in_use = 0u32;
+            if (prev as usize) == 0 {
+                (*rt).reap_head = next;
+            } else {
+                (*prev).reap_next = next;
+            }
+            munmap_mem(sbase, stot);
+            munmap_mem(tbase, ttot);
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
+}
+
+unsafe fn linux_rt_peek() -> *mut LinuxThreadRt {
+    LINUX_THREAD_RT
+}
+
+unsafe fn linux_thread_panic_contain() {
+    let rt = LINUX_THREAD_RT;
+    if (rt as usize) == 0 {
+        return;
+    }
+    let cur_tid = syscall1(SYS_GETTID, 0i64) as u32;
+    if cur_tid == (*rt).main_tid {
+        return;
+    }
+    lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+    let mut idx: usize = 1;
+    while idx < (*rt).slot_cap {
+        let s = *slot_ptr_at((*rt).slots, idx);
+        if (s as usize) != 0 && (*s).in_use != 0u32 && (*s).finished == 0u32 && (*s).os_tid == cur_tid {
+            if (*s).uncontained != 0u32 {
+                lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+                return;
+            }
+            (*s).panicked = 1u32;
+            (*s).ret_val = -101i64;
+            (*s).finished = 1u32;
+            (*s).os_tid = 0u32;
+            if (*s).detached != 0u32 {
+                (*s).reap_next = (*rt).reap_head;
+                (*rt).reap_head = s;
+            } else {
+                let p_ctx = (*s).ctx;
+                if (p_ctx as usize) != 0 && *(p_ctx as *const u64) == THREAD_PACKET_MAGIC {
+                    let lw = (p_ctx + 8) as *mut u32;
+                    *lw = (*lw) | 1u32;
+                }
+            }
+            lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+            syscall1(SYS_EXIT, 101i64);
+        }
+        idx = idx + 1;
+    }
+    lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+}
+
+fn linux_thread_panic_hook(_msg: *const u8, _msg_len: usize) -> u32 {
+    unsafe {
+        linux_thread_panic_contain();
+    }
+    0u32
+}
+
+unsafe fn linux_rt_get() -> *mut LinuxThreadRt {
+    let existing = LINUX_THREAD_RT;
+    if (existing as usize) != 0 {
+        return existing;
+    }
+    lock_acquire(view(LINUX_RT_LOCK), address_of(LINUX_RT_LOCK) as *const u32);
+    let again = LINUX_THREAD_RT;
+    if (again as usize) != 0 {
+        lock_release(view(LINUX_RT_LOCK), address_of(LINUX_RT_LOCK) as *const u32);
+        return again;
+    }
+    let rt_mem = mmap_anon(PAGE_SIZE, MAP_PRIVATE_ANON);
+    if rt_mem == 0 {
+        lock_release(view(LINUX_RT_LOCK), address_of(LINUX_RT_LOCK) as *const u32);
+        return 0 as *mut LinuxThreadRt;
+    }
+    let init_cap: usize = 256;
+    let slots_bytes = align_up(init_cap * size_of<*mut LinuxThreadSlot>(), PAGE_SIZE);
+    let slots_mem = mmap_anon(slots_bytes, MAP_PRIVATE_ANON);
+    if slots_mem == 0 {
+        munmap_mem(rt_mem, PAGE_SIZE);
+        lock_release(view(LINUX_RT_LOCK), address_of(LINUX_RT_LOCK) as *const u32);
+        return 0 as *mut LinuxThreadRt;
+    }
+    let rt = rt_mem as *mut LinuxThreadRt;
+    (*rt).main_tid = syscall1(SYS_GETTID, 0i64) as u32;
+    (*rt).next_logical_id = 2u64;
+    (*rt).slots = slots_mem as *mut *mut LinuxThreadSlot;
+    (*rt).slot_cap = init_cap;
+    linux_load_tls_info(rt);
+    LINUX_THREAD_RT = rt;
+    let prev = __ax_panic_hook_set(fn_panic_hook_to_addr(linux_thread_panic_hook));
+    if prev != 0usize {
+        let _ = __ax_panic_hook_set(prev);
+    }
+    lock_release(view(LINUX_RT_LOCK), address_of(LINUX_RT_LOCK) as *const u32);
+    rt
+}
+
+// Entry executed on the freshly cloned child stack (called by `__ax_linux_clone`). Never returns.
+fn linux_thread_trampoline(param: *mut u8) {
+    unsafe {
+        let rt = linux_rt_peek();
+        let s = param as *mut LinuxThreadSlot;
+        if (rt as usize) == 0 || (s as usize) == 0 {
+            syscall1(SYS_EXIT, 1i64);
+        }
+        let my_tid = syscall1(SYS_GETTID, 0i64) as u32;
+        lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        (*s).os_tid = my_tid;
+        let entry = (*s).entry;
+        let ctx = (*s).ctx;
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+
+        let rv = entry(ctx);
+
+        lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        (*s).ret_val = rv;
+        (*s).finished = 1u32;
+        (*s).os_tid = 0u32;
+        if (*s).detached != 0u32 {
+            (*s).reap_next = (*rt).reap_head;
+            (*rt).reap_head = s;
+        }
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        // Thread-only exit: kernel clears `slot.ctid` and wakes `thread_join`.
+        syscall1(SYS_EXIT, 0i64);
+    }
+}
+
+unsafe fn linux_alloc_slot(rt: *mut LinuxThreadRt) -> usize {
+    let mut idx: usize = 1;
+    while idx < (*rt).slot_cap {
+        let pp = slot_ptr_at((*rt).slots, idx);
+        let mut s = *pp;
+        if (s as usize) == 0 {
+            let mem = mmap_anon(PAGE_SIZE, MAP_PRIVATE_ANON);
+            if mem == 0 {
+                return 0;
+            }
+            s = mem as *mut LinuxThreadSlot;
+            *pp = s;
+            return idx;
+        }
+        if (*s).in_use == 0u32 {
+            return idx;
+        }
+        idx = idx + 1;
+    }
+    if (*rt).slot_cap >= 32768 {
+        return 0;
+    }
+    let old_cap = (*rt).slot_cap;
+    let new_cap = old_cap * 2;
+    let old_bytes = align_up(old_cap * size_of<*mut LinuxThreadSlot>(), PAGE_SIZE);
+    let new_bytes = align_up(new_cap * size_of<*mut LinuxThreadSlot>(), PAGE_SIZE);
+    let new_mem = mmap_anon(new_bytes, MAP_PRIVATE_ANON);
+    if new_mem == 0 {
+        return 0;
+    }
+    let new_arr = new_mem as *mut *mut LinuxThreadSlot;
+    let mut i: usize = 0;
+    while i < old_cap {
+        *slot_ptr_at(new_arr, i) = *slot_ptr_at((*rt).slots, i);
+        i = i + 1;
+    }
+    munmap_mem((*rt).slots as usize, old_bytes);
+    (*rt).slots = new_arr;
+    (*rt).slot_cap = new_cap;
+    let s_mem = mmap_anon(PAGE_SIZE, MAP_PRIVATE_ANON);
+    if s_mem == 0 {
+        return 0;
+    }
+    *slot_ptr_at((*rt).slots, old_cap) = s_mem as *mut LinuxThreadSlot;
+    old_cap
+}
+
+pub unsafe fn __ax_host_thread_spawn(entry: fn(*mut u8) -> i64, ctx: *mut u8, stack_size: usize) -> i64 {
+    if fn_entry_to_addr(entry) == 0usize {
+        return -4i64;
+    }
+    let rt = linux_rt_get();
+    if (rt as usize) == 0 {
+        return -9i64;
+    }
+    let mut want_stack = if stack_size == 0 { DEFAULT_STACK_SIZE } else { stack_size };
+    if want_stack < MIN_STACK_SIZE {
+        want_stack = MIN_STACK_SIZE;
+    }
+    want_stack = align_up(want_stack, PAGE_SIZE);
+    let total_stack = PAGE_SIZE + want_stack;
+    let stack_base = mmap_anon(total_stack, MAP_STACK_FLAGS);
+    if stack_base == 0 {
+        return -9i64;
+    }
+    let mp = syscall3(SYS_MPROTECT, stack_base as i64, PAGE_SIZE as i64, PROT_NONE);
+    if sys_is_error(mp) {
+        munmap_mem(stack_base, total_stack);
+        return -9i64;
+    }
+
+    let mut tls_base: usize = 0;
+    let mut tls_total: usize = 0;
+    let tp = linux_alloc_thread_tls(rt, address_of_mut(tls_base), address_of_mut(tls_total));
+    if (*rt).tls_memsz != 0 && tp == 0 {
+        munmap_mem(stack_base, total_stack);
+        return -9i64;
+    }
+
+    lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+    linux_reap_detached(rt);
+    let idx = linux_alloc_slot(rt);
+    if idx == 0 {
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        munmap_mem(stack_base, total_stack);
+        munmap_mem(tls_base, tls_total);
+        return -9i64;
+    }
+    let s = *slot_ptr_at((*rt).slots, idx);
+    let mut gen = (*s).generation + 1u32;
+    if gen == 0u32 || gen > 0x7FFFu32 {
+        gen = 1u32;
+    }
+    (*s).in_use = 1u32;
+    (*s).finished = 0u32;
+    (*s).detached = 0u32;
+    (*s).joining = 0u32;
+    (*s).panicked = 0u32;
+    (*s).ctid.store(1u32, Ordering.Relaxed);
+    (*s).generation = gen;
+    (*s).uncontained = 0u32;
+    (*s).logical_id = (*rt).next_logical_id;
+    (*rt).next_logical_id = (*rt).next_logical_id + 1u64;
+    (*s).os_tid = 0u32;
+    (*s).stack_base = stack_base;
+    (*s).stack_total = total_stack;
+    (*s).tls_base = tls_base;
+    (*s).tls_total = tls_total;
+    (*s).entry = entry;
+    (*s).ctx = ctx;
+    (*s).ret_val = 0i64;
+    (*s).reap_next = 0 as *mut LinuxThreadSlot;
+    if (ctx as usize) != 0 && *(ctx as *const u64) == THREAD_PACKET_MAGIC {
+        *((ctx + 32) as *mut u64) = (*s).logical_id;
+    }
+    if (ctx as usize) != 0 && *(ctx as *const u64) == EXEC_WORKER_CTX_MAGIC {
+        (*s).uncontained = 1u32;
+    }
+
+    let child_stack = stack_base + total_stack - 16;
+    *(child_stack as *mut u64) = (s as usize) as u64;
+    *((child_stack + 8) as *mut u64) = fn_tramp_to_addr(linux_thread_trampoline) as u64;
+
+    let flags: u64 = if tp != 0 { CLONE_FLAGS_WITH_TLS } else { CLONE_FLAGS_NO_TLS };
+    let ctid_ptr = address_of_mut((*s).ctid) as *mut i32;
+    let tid_res = __ax_linux_clone(flags, child_stack, ctid_ptr, tp);
+    if sys_is_error(tid_res) {
+        (*s).stack_base = 0;
+        (*s).stack_total = 0;
+        (*s).tls_base = 0;
+        (*s).tls_total = 0;
+        (*s).in_use = 0u32;
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        munmap_mem(stack_base, total_stack);
+        munmap_mem(tls_base, tls_total);
+        return -9i64;
+    }
+    (*s).os_tid = tid_res as u32;
+    let handle_val: i64 = ((gen as i64) << 16) | (idx as i64);
+    lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+    handle_val
+}
+
+pub unsafe fn __ax_host_thread_join(h: i64, out_ret: *mut i64) -> i64 {
+    if h <= 0i64 {
+        return -4i64;
+    }
+    let rt = linux_rt_peek();
+    if (rt as usize) == 0 {
+        return -4i64;
+    }
+    let idx = (h & 0xFFFFi64) as usize;
+    let gen = ((h >> 16) & 0x7FFFi64) as u32;
+    let cur_tid = syscall1(SYS_GETTID, 0i64) as u32;
+
+    lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+    if idx == 0 || idx >= (*rt).slot_cap {
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        return -4i64;
+    }
+    let s = *slot_ptr_at((*rt).slots, idx);
+    if (s as usize) == 0 || (*s).in_use == 0u32 || (*s).generation != gen || (*s).detached != 0u32 || (*s).joining != 0u32 {
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        return -4i64;
+    }
+    if (*s).finished == 0u32 && (*s).os_tid == cur_tid {
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        return -4i64;
+    }
+    (*s).joining = 1u32;
+    lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+
+    // Wait for kernel CLONE_CHILD_CLEARTID to set `slot.ctid` to 0: guarantees stack & TLS are unused.
+    loop {
+        let val = (*s).ctid.load(Ordering.Acquire);
+        if val == 0u32 {
+            break;
+        }
+        let addr = address_of((*s).ctid) as *const u32;
+        // Use shared FUTEX_WAIT (0): the kernel's CLONE_CHILD_CLEARTID wake is not private.
+        syscall4(SYS_FUTEX, addr as usize as i64, FUTEX_WAIT, val as i64, 0i64);
+    }
+
+    lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+    let rv = (*s).ret_val;
+    let sbase = (*s).stack_base;
+    let stot = (*s).stack_total;
+    let tbase = (*s).tls_base;
+    let ttot = (*s).tls_total;
+    (*s).stack_base = 0;
+    (*s).stack_total = 0;
+    (*s).tls_base = 0;
+    (*s).tls_total = 0;
+    (*s).joining = 0u32;
+    (*s).in_use = 0u32;
+    lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+
+    munmap_mem(sbase, stot);
+    munmap_mem(tbase, ttot);
+    if (out_ret as usize) != 0 {
+        *out_ret = rv;
+    }
+    0i64
+}
+
+pub fn __ax_host_thread_detach(h: i64) -> i64 {
+    if h <= 0i64 {
+        return -4i64;
+    }
+    unsafe {
+        let rt = linux_rt_peek();
+        if (rt as usize) == 0 {
+            return -4i64;
+        }
+        let idx = (h & 0xFFFFi64) as usize;
+        let gen = ((h >> 16) & 0x7FFFi64) as u32;
+        lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        linux_reap_detached(rt);
+        if idx == 0 || idx >= (*rt).slot_cap {
+            lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+            return -4i64;
+        }
+        let s = *slot_ptr_at((*rt).slots, idx);
+        if (s as usize) == 0 || (*s).in_use == 0u32 || (*s).generation != gen || (*s).detached != 0u32 || (*s).joining != 0u32 {
+            lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+            return -4i64;
+        }
+        (*s).detached = 1u32;
+        if (*s).finished != 0u32 {
+            (*s).reap_next = (*rt).reap_head;
+            (*rt).reap_head = s;
+            linux_reap_detached(rt);
+        }
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        0i64
+    }
+}
+
+pub fn __ax_host_thread_current_id() -> u64 {
+    unsafe {
+        let cur_tid = syscall1(SYS_GETTID, 0i64) as u32;
+        let rt = linux_rt_get();
+        if (rt as usize) == 0 {
+            return if cur_tid == 0u32 { 1u64 } else { cur_tid as u64 };
+        }
+        if cur_tid == (*rt).main_tid {
+            return 1u64;
+        }
+        lock_acquire(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        let mut idx: usize = 1;
+        while idx < (*rt).slot_cap {
+            let s = *slot_ptr_at((*rt).slots, idx);
+            if (s as usize) != 0 && (*s).in_use != 0u32 && (*s).finished == 0u32 && (*s).os_tid == cur_tid {
+                let lid = (*s).logical_id;
+                lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+                return lid;
+            }
+            idx = idx + 1;
+        }
+        lock_release(view((*rt).lock), address_of((*rt).lock) as *const u32);
+        0x8000000000000000u64 | (cur_tid as u64)
+    }
+}
+
+pub fn __ax_host_thread_yield() {
+    unsafe {
+        syscall1(SYS_SCHED_YIELD, 0i64);
+    }
+}
+
+pub fn __ax_host_thread_sleep_ns(ns: u64) {
+    if ns == 0u64 {
+        return;
+    }
+    let mut req = Timespec {
+        tv_sec: (ns / 1_000_000_000u64) as i64,
+        tv_nsec: (ns % 1_000_000_000u64) as i64,
+    };
+    let mut rem = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+    unsafe {
+        loop {
+            let r = syscall2(SYS_NANOSLEEP, address_of(req) as usize as i64, address_of_mut(rem) as usize as i64);
+            if !sys_interrupted(r) {
+                break;
+            }
+            req.tv_sec = rem.tv_sec;
+            req.tv_nsec = rem.tv_nsec;
+        }
+    }
+}
+
+pub unsafe fn __ax_host_futex_wait(addr: *const u32, expected: u32, timeout_ns: u64) -> i64 {
+    if (addr as usize) == 0 || ((addr as usize) & 3usize) != 0usize {
+        return -4i64;
+    }
+    let mut ts = Timespec { tv_sec: 0i64, tv_nsec: 0i64 };
+    let ts_ptr: i64 = if timeout_ns == 0xFFFFFFFFFFFFFFFFu64 {
+        0i64
+    } else {
+        ts.tv_sec = (timeout_ns / 1_000_000_000u64) as i64;
+        ts.tv_nsec = (timeout_ns % 1_000_000_000u64) as i64;
+        address_of(ts) as usize as i64
+    };
+    loop {
+        let r = syscall4(SYS_FUTEX, addr as usize as i64, FUTEX_WAIT_PRIVATE, expected as i64, ts_ptr);
+        if sys_interrupted(r) {
+            if timeout_ns != 0xFFFFFFFFFFFFFFFFu64 {
+                return 0i64;
+            }
+            continue;
+        }
+        if r == 0i64 || r == -11i64 {
+            // Woken or EAGAIN (value already changed).
+            return 0i64;
+        }
+        if r == -110i64 {
+            // ETIMEDOUT.
+            return -5i64;
+        }
+        return -4i64;
+    }
+}
+
+pub unsafe fn __ax_host_futex_wake(addr: *const u32, count: u32) -> i64 {
+    if (addr as usize) == 0 || ((addr as usize) & 3usize) != 0usize {
+        return -4i64;
+    }
+    if count == 0u32 {
+        return 0i64;
+    }
+    let r = syscall3(SYS_FUTEX, addr as usize as i64, FUTEX_WAKE_PRIVATE, count as i64);
+    if sys_is_error(r) {
+        return -4i64;
+    }
+    r
+}

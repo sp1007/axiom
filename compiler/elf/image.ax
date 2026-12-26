@@ -23,6 +23,8 @@ use compiler.obj.coff.coff_buf_put_u16
 use compiler.obj.coff.coff_buf_put_u32
 use compiler.obj.coff.coff_buf_put_u64
 use compiler.obj.coff.coff_buf_put_bytes
+use compiler.obj.coff.coff_write_u32_le
+use compiler.obj.coff.coff_write_u64_le
 use compiler.obj.coff.coff_mul_usize
 use compiler.obj.coff.cstr_len
 use compiler.obj.coff.IMAGE_SCN_CNT_CODE
@@ -36,6 +38,7 @@ use compiler.obj.coff.IMAGE_SCN_LNK_REMOVE
 use compiler.obj.coff.IMAGE_REL_AMD64_ADDR32
 use compiler.obj.coff.IMAGE_REL_AMD64_ADDR32NB
 use compiler.obj.coff.IMAGE_REL_AMD64_REL32
+use compiler.link.pe.IMAGE_REL_AMD64_SECREL
 use compiler.link.pe.IMAGE_REL_AMD64_REL32_5
 use compiler.link.pe.LinkerContext
 use compiler.link.pe.MergedSection
@@ -55,6 +58,10 @@ use compiler.link.linker.pe_write_buf_to_path_bytes
 use compiler.diag.code.AX_LINK_BAD_OBJECT
 use compiler.diag.emitter.DiagSink
 use compiler.elf.start.elf_emit_hosted_runtime
+use compiler.elf.start.ELF_START_TLS_MAP_SZ_OFF
+use compiler.elf.start.ELF_START_TLS_VADDR_OFF
+use compiler.elf.start.ELF_START_TLS_FILESZ_OFF
+use compiler.elf.start.ELF_START_TLS_TPOFF_OFF
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
@@ -71,7 +78,8 @@ const ELF_CLASS_TEXT: u32 = 0u32;
 const ELF_CLASS_RODATA: u32 = 1u32;
 const ELF_CLASS_DATA: u32 = 2u32;
 const ELF_CLASS_BSS: u32 = 3u32;
-const ELF_CLASS_DROP: u32 = 4u32;
+const ELF_CLASS_TLS: u32 = 4u32;
+const ELF_CLASS_DROP: u32 = 5u32;
 
 pub struct ElfLinkOptions {
     // Size of the main stack of a hosted image in bytes; 0 means the default of the Windows target (1 MiB).
@@ -92,12 +100,12 @@ pub fn elf_link_options_default() -> ElfLinkOptions {
     }
 }
 
-// Where each output class lies. `size` of BSS counts memory only.
+// Where each output class lies: 0=.text, 1=.rodata, 2=.data, 3=.bss (memory only), 4=.tdata (PT_TLS template).
 struct ElfLayout {
-    pub off: [4]u64,
-    pub addr: [4]u64,
-    pub size: [4]u64,
-    pub align: [4]u64,
+    pub off: [5]u64,
+    pub addr: [5]u64,
+    pub size: [5]u64,
+    pub align: [5]u64,
     pub num_phdrs: u64,
 }
 
@@ -178,6 +186,9 @@ fn elf_classify(sec: *mut MergedSection) -> u32 {
     if ((unsafe { (*sec).characteristics }) & not_loaded) != 0u32 {
         return ELF_CLASS_DROP;
     }
+    if elf_name_is(elf_full_name(sec), { ".tls" }) || elf_name_starts(elf_full_name(sec), { ".tls$" }) {
+        return ELF_CLASS_TLS;
+    }
     let chars = unsafe { (*sec).characteristics };
     if (chars & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0u32 {
         return ELF_CLASS_TEXT;
@@ -205,10 +216,6 @@ fn elf_check_inputs(ctx: view<LinkerContext>, diag: *mut DiagSink) -> bool {
         let sec = linker_section_at(ctx, i);
         if (unsafe { (*sec).size }) != 0u32 {
             let chars = unsafe { (*sec).characteristics };
-            if elf_name_is(elf_full_name(sec), { ".tls" }) || elf_name_starts(elf_full_name(sec), { ".tls$" }) {
-                elf_report_unsupported(diag, { "x86_64-linux: thread_local data (.tls section) is not supported yet" });
-                return false;
-            }
             if unsafe { (*sec).has_pinned_vma } {
                 elf_report_unsupported(diag, { "x86_64-linux: a section pinned with @at / @addr is not supported yet" });
                 return false;
@@ -407,9 +414,9 @@ fn elf_check_absolute_ranges(ctx: view<LinkerContext>, diag: *mut DiagSink) -> b
 // --- Layout (AXS-ELFS-031, -032) ---
 
 fn elf_layout(ctx: mut_view<LinkerContext>, classes: *mut u32, lay: mut_view<ElfLayout>) {
-    let mut total: [4]u64 = [0u64; 4];
+    let mut total: [5]u64 = [0u64; 5];
     let mut c: usize = 0;
-    while c < 4 {
+    while c < 5 {
         lay.off[c] = 0u64;
         lay.addr[c] = 0u64;
         lay.size[c] = 0u64;
@@ -422,7 +429,7 @@ fn elf_layout(ctx: mut_view<LinkerContext>, classes: *mut u32, lay: mut_view<Elf
         unsafe { (*sec).rva = 0u32; }
         let cls = unsafe { *elf_u32_at(classes, i) } as usize;
         let sz = unsafe { (*sec).size } as u64;
-        if cls < 4 && sz != 0u64 {
+        if cls < 5 && sz != 0u64 {
             total[cls] = total[cls] + sz;
             let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
             if a > lay.align[cls] {
@@ -431,28 +438,45 @@ fn elf_layout(ctx: mut_view<LinkerContext>, classes: *mut u32, lay: mut_view<Elf
         }
         i = i + 1;
     }
-    let has_ro = total[1] != 0u64;
+    let has_tls = total[4] != 0u64;
+    let has_ro = total[1] != 0u64 || has_tls;
     let has_rw = total[2] != 0u64 || total[3] != 0u64;
-    // PT_LOAD RX, [PT_LOAD R], [PT_LOAD RW], PT_GNU_STACK
-    lay.num_phdrs = 2u64 + (if has_ro { 1u64 } else { 0u64 }) + (if has_rw { 1u64 } else { 0u64 });
+    // PT_LOAD RX, [PT_LOAD R], [PT_LOAD RW], [PT_TLS], PT_GNU_STACK
+    lay.num_phdrs = 2u64 + (if has_ro { 1u64 } else { 0u64 }) + (if has_rw { 1u64 } else { 0u64 }) + (if has_tls { 1u64 } else { 0u64 });
 
     // Addresses are `ELF_IMAGE_BASE + file offset` for every byte that is in the file, so
-    // `p_vaddr % page == p_offset % page` holds by construction. `.bss` continues `.data` in memory.
+    // `p_vaddr % page == p_offset % page` holds by construction. `.tdata` follows `.rodata` inside
+    // the read-only PT_LOAD segment so both `_start` and `std.sys.linux.thread` can read it directly.
     let mut cur: u64 = ELF_EHDR_SIZE + ELF_PHDR_SIZE * lay.num_phdrs;
-    c = 0;
-    while c < 3 {
-        let present = c == 0 || (c == 1 && has_ro) || (c == 2 && has_rw);
-        if present {
-            if c != 0 {
-                cur = elf_align_up(cur, ELF_PAGE_SIZE);
-            }
-            cur = elf_align_up(cur, lay.align[c]);
-            lay.off[c] = cur;
-            lay.addr[c] = ELF_IMAGE_BASE + cur;
+    // Class 0: .text
+    cur = elf_align_up(cur, lay.align[0]);
+    lay.off[0] = cur;
+    lay.addr[0] = ELF_IMAGE_BASE + cur;
+    i = 0;
+    while i < ctx.num_sections {
+        let sec = linker_section_at(view(*ctx), i);
+        if (unsafe { *elf_u32_at(classes, i) }) == ELF_CLASS_TEXT {
+            let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+            cur = elf_align_up(cur, a);
+            unsafe { (*sec).rva = if cur > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { cur as u32 }; }
+            cur = cur + (unsafe { (*sec).size } as u64);
+        }
+        i = i + 1;
+    }
+    lay.size[0] = cur - lay.off[0];
+
+    // Class 1 (.rodata) and Class 4 (.tdata) inside PT_LOAD R.
+    if has_ro {
+        cur = elf_align_up(cur, ELF_PAGE_SIZE);
+        let ro_start = cur;
+        if total[1] != 0u64 {
+            cur = elf_align_up(cur, lay.align[1]);
+            lay.off[1] = cur;
+            lay.addr[1] = ELF_IMAGE_BASE + cur;
             i = 0;
             while i < ctx.num_sections {
                 let sec = linker_section_at(view(*ctx), i);
-                if (unsafe { *elf_u32_at(classes, i) }) == (c as u32) {
+                if (unsafe { *elf_u32_at(classes, i) }) == ELF_CLASS_RODATA {
                     let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
                     cur = elf_align_up(cur, a);
                     unsafe { (*sec).rva = if cur > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { cur as u32 }; }
@@ -460,9 +484,49 @@ fn elf_layout(ctx: mut_view<LinkerContext>, classes: *mut u32, lay: mut_view<Elf
                 }
                 i = i + 1;
             }
-            lay.size[c] = cur - lay.off[c];
+            lay.size[1] = cur - lay.off[1];
+        } else {
+            lay.off[1] = ro_start;
+            lay.addr[1] = ELF_IMAGE_BASE + ro_start;
+            lay.size[1] = 0u64;
         }
-        c = c + 1;
+        if has_tls {
+            cur = elf_align_up(cur, lay.align[4]);
+            lay.off[4] = cur;
+            lay.addr[4] = ELF_IMAGE_BASE + cur;
+            i = 0;
+            while i < ctx.num_sections {
+                let sec = linker_section_at(view(*ctx), i);
+                if (unsafe { *elf_u32_at(classes, i) }) == ELF_CLASS_TLS {
+                    let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+                    cur = elf_align_up(cur, a);
+                    unsafe { (*sec).rva = if cur > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { cur as u32 }; }
+                    cur = cur + (unsafe { (*sec).size } as u64);
+                }
+                i = i + 1;
+            }
+            lay.size[4] = cur - lay.off[4];
+        }
+    }
+
+    // Class 2 (.data) and Class 3 (.bss) inside PT_LOAD RW.
+    if has_rw {
+        cur = elf_align_up(cur, ELF_PAGE_SIZE);
+        cur = elf_align_up(cur, lay.align[2]);
+        lay.off[2] = cur;
+        lay.addr[2] = ELF_IMAGE_BASE + cur;
+        i = 0;
+        while i < ctx.num_sections {
+            let sec = linker_section_at(view(*ctx), i);
+            if (unsafe { *elf_u32_at(classes, i) }) == ELF_CLASS_DATA {
+                let a = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+                cur = elf_align_up(cur, a);
+                unsafe { (*sec).rva = if cur > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { cur as u32 }; }
+                cur = cur + (unsafe { (*sec).size } as u64);
+            }
+            i = i + 1;
+        }
+        lay.size[2] = cur - lay.off[2];
     }
     if total[3] != 0u64 {
         let start = elf_align_up(ELF_IMAGE_BASE + cur, lay.align[3]);
@@ -492,6 +556,50 @@ fn elf_layout(ctx: mut_view<LinkerContext>, classes: *mut u32, lay: mut_view<Elf
         }
         i = i + 1;
     }
+}
+
+// Resolve `IMAGE_REL_AMD64_SECREL` relocations to Linux Variant II thread-pointer offsets
+// (`sym_tls_off + addend - align_up(tls_size, tls_align)` as signed i32) and compact them out
+// before calling the shared PE relocation patcher.
+fn elf_apply_tls_relocs(ctx: mut_view<LinkerContext>, lay: view<ElfLayout>, diag: *mut DiagSink) -> bool {
+    let tpoff_base: i64 = elf_align_up(lay.size[4], lay.align[4]) as i64;
+    let tls_off: i64 = lay.off[4] as i64;
+    let mut kept: usize = 0;
+    let mut i: usize = 0;
+    while i < ctx.num_relocs {
+        let r = linker_reloc_at(view(*ctx), i);
+        if (unsafe { (*r).reloc_type }) == IMAGE_REL_AMD64_SECREL {
+            let mut sym_tls_off: i64 = 0i64;
+            let dsec = unsafe { (*r).dsec };
+            if (dsec as usize) != 0 {
+                sym_tls_off = ((unsafe { (*dsec).rva }) as i64) + ((unsafe { (*r).doffset }) as i64) - tls_off;
+            } else {
+                let g = linker_find_global(view(*ctx), unsafe { (*r).sym_name });
+                if (g as usize) == 0 || !(unsafe { (*g).defined }) {
+                    linker_report_undefined_symbol(diag, unsafe { (*r).sym_name });
+                    return false;
+                }
+                let gsec = unsafe { (*g).sec };
+                sym_tls_off = ((unsafe { (*gsec).rva }) as i64) + ((unsafe { (*g).offset }) as i64) - tls_off;
+            }
+            let val: i64 = sym_tls_off + (unsafe { (*r).addend }) - tpoff_base;
+            if val < (0i64 - 2147483648i64) || val > 2147483647i64 {
+                linker_report_reloc_out_of_range(view(*ctx), diag, r, true, val);
+                return false;
+            }
+            let sec = unsafe { (*r).sec };
+            unsafe { coff_write_u32_le((*sec).data, (*r).offset as usize, (val as i32) as u32); }
+        } else {
+            if kept != i {
+                let dst = linker_reloc_at(view(*ctx), kept);
+                unsafe { *dst = *r; }
+            }
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    ctx.num_relocs = kept;
+    true
 }
 
 // --- Symbol table ---
@@ -599,7 +707,7 @@ fn elf_put_shdr(out: mut_view<CoffBuf>, name: u32, sh_type: u32, flags: u64, add
 }
 
 // `.shstrtab`; the offsets of the names are the constants below.
-const ELF_SHSTRTAB: [52]u8 = [
+const ELF_SHSTRTAB: [59]u8 = [
     0u8,
     46u8, 116u8, 101u8, 120u8, 116u8, 0u8,                                     // 1  .text
     46u8, 114u8, 111u8, 100u8, 97u8, 116u8, 97u8, 0u8,                         // 7  .rodata
@@ -608,6 +716,7 @@ const ELF_SHSTRTAB: [52]u8 = [
     46u8, 115u8, 121u8, 109u8, 116u8, 97u8, 98u8, 0u8,                         // 26 .symtab
     46u8, 115u8, 116u8, 114u8, 116u8, 97u8, 98u8, 0u8,                         // 34 .strtab
     46u8, 115u8, 104u8, 115u8, 116u8, 114u8, 116u8, 97u8, 98u8, 0u8,           // 42 .shstrtab
+    46u8, 116u8, 100u8, 97u8, 116u8, 97u8, 0u8,                                // 52 .tdata
 ];
 
 fn elf_shname(cls: usize) -> u32 {
@@ -617,20 +726,23 @@ fn elf_shname(cls: usize) -> u32 {
         7u32
     } else if cls == 2 {
         15u32
+    } else if cls == 4 {
+        52u32
     } else {
         21u32
     }
 }
 
 fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, entry: u64, out: mut_view<CoffBuf>) {
-    let has_ro = lay.size[1] != 0u64;
+    let has_tls = lay.size[4] != 0u64;
+    let has_ro = lay.size[1] != 0u64 || has_tls;
     let has_rw = lay.size[2] != 0u64 || lay.size[3] != 0u64;
 
     // Section header indices of the present output sections.
-    let mut shndx: [4]u32 = [0u32; 4];
+    let mut shndx: [5]u32 = [0u32; 5];
     let mut next: u32 = 1u32;
     let mut c: usize = 0;
-    while c < 4 {
+    while c < 5 {
         if lay.size[c] != 0u64 {
             shndx[c] = next;
             next = next + 1u32;
@@ -667,10 +779,12 @@ fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, 
     }
     elf_sort_symbols(ctx, order, nsym);
 
-    // File contents: text (int3 between functions), rodata, data.
-    c = 0;
-    while c < 3 {
-        if c == 0 || (c == 1 && has_ro) || (c == 2 && has_rw) {
+    // File contents in ascending file-offset order: .text, .rodata, .tdata, .data.
+    let write_order: [4]usize = [0, 1, 4, 2];
+    let mut wo: usize = 0;
+    while wo < 4 {
+        c = write_order[wo];
+        if c == 0 || (c == 1 && has_ro) || (c == 4 && has_tls) || (c == 2 && has_rw) {
             let fill: u8 = if c == 0 { 0xCCu8 } else { 0u8 };
             elf_pad_to(mut_view(*out), lay.off[c], 0u8);
             i = 0;
@@ -691,7 +805,7 @@ fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, 
                 i = i + 1;
             }
         }
-        c = c + 1;
+        wo = wo + 1;
     }
 
     // .symtab and .strtab
@@ -714,9 +828,14 @@ fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, 
             let sec = unsafe { (*g).sec };
             if cls == ELF_CLASS_TEXT {
                 info = 0x12u8; // STB_GLOBAL, STT_FUNC
+                value = ELF_IMAGE_BASE + ((unsafe { (*sec).rva }) as u64) + ((unsafe { (*g).offset }) as u64);
+            } else if cls == ELF_CLASS_TLS {
+                info = 0x16u8; // STB_GLOBAL, STT_TLS
+                value = ((unsafe { (*sec).rva }) as u64) + ((unsafe { (*g).offset }) as u64) - lay.off[4];
+            } else {
+                value = ELF_IMAGE_BASE + ((unsafe { (*sec).rva }) as u64) + ((unsafe { (*g).offset }) as u64);
             }
             ndx = shndx[cls as usize] as u16;
-            value = ELF_IMAGE_BASE + ((unsafe { (*sec).rva }) as u64) + ((unsafe { (*g).offset }) as u64);
         }
         coff_buf_put_u32(mut_view(*out), name_off);
         coff_buf_put_u8(mut_view(*out), info);
@@ -740,7 +859,7 @@ fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, 
     let strtab_size = (out.len as u64) - strtab_off;
     let shstrtab_off = out.len as u64;
     let names = ELF_SHSTRTAB;
-    coff_buf_put_bytes(mut_view(*out), unsafe { address_of(names[0]) }, 52);
+    coff_buf_put_bytes(mut_view(*out), unsafe { address_of(names[0]) }, 59);
     elf_free_u32(order, ng);
     elf_free_u32(sym_cls, ng);
 
@@ -749,17 +868,17 @@ fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, 
     let shoff = out.len as u64;
     elf_put_shdr(mut_view(*out), 0u32, 0u32, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64);
     c = 0;
-    while c < 4 {
+    while c < 5 {
         if lay.size[c] != 0u64 {
             let sh_type: u32 = if c == 3 { 8u32 } else { 1u32 }; // SHT_NOBITS / SHT_PROGBITS
-            let flags: u64 = if c == 0 { 6u64 } else if c == 1 { 2u64 } else { 3u64 };
+            let flags: u64 = if c == 0 { 6u64 } else if c == 1 { 2u64 } else if c == 4 { 0x403u64 } else { 3u64 }; // SHF_TLS | SHF_WRITE | SHF_ALLOC
             elf_put_shdr(mut_view(*out), elf_shname(c), sh_type, flags, lay.addr[c], lay.off[c], lay.size[c], 0u32, 0u32, lay.align[c], 0u64);
         }
         c = c + 1;
     }
     elf_put_shdr(mut_view(*out), 26u32, 2u32, 0u64, 0u64, symtab_off, symtab_size, symtab_idx + 1u32, 1u32, 8u64, ELF_SYM_SIZE);
     elf_put_shdr(mut_view(*out), 34u32, 3u32, 0u64, 0u64, strtab_off, strtab_size, 0u32, 0u32, 1u64, 0u64);
-    elf_put_shdr(mut_view(*out), 42u32, 3u32, 0u64, 0u64, shstrtab_off, 52u64, 0u32, 0u32, 1u64, 0u64);
+    elf_put_shdr(mut_view(*out), 42u32, 3u32, 0u64, 0u64, shstrtab_off, 59u64, 0u32, 0u32, 1u64, 0u64);
 
     // Headers, written over the zeroes reserved at the start of the file.
     let end = out.len;
@@ -786,11 +905,16 @@ fn elf_write(ctx: view<LinkerContext>, classes: *mut u32, lay: view<ElfLayout>, 
     let rx_end = lay.off[0] + lay.size[0];
     elf_put_phdr(mut_view(*out), 1u32, 5u32, 0u64, ELF_IMAGE_BASE, rx_end, rx_end, ELF_PAGE_SIZE);
     if has_ro {
-        elf_put_phdr(mut_view(*out), 1u32, 4u32, lay.off[1], lay.addr[1], lay.size[1], lay.size[1], ELF_PAGE_SIZE);
+        let ro_end = if has_tls { lay.off[4] + lay.size[4] } else { lay.off[1] + lay.size[1] };
+        let ro_sz = ro_end - lay.off[1];
+        elf_put_phdr(mut_view(*out), 1u32, 4u32, lay.off[1], lay.addr[1], ro_sz, ro_sz, ELF_PAGE_SIZE);
     }
     if has_rw {
         let memsz: u64 = if lay.size[3] != 0u64 { lay.addr[3] + lay.size[3] - lay.addr[2] } else { lay.size[2] };
         elf_put_phdr(mut_view(*out), 1u32, 6u32, lay.off[2], lay.addr[2], lay.size[2], memsz, ELF_PAGE_SIZE);
+    }
+    if has_tls {
+        elf_put_phdr(mut_view(*out), 7u32, 4u32, lay.off[4], lay.addr[4], lay.size[4], lay.size[4], lay.align[4]);
     }
     elf_put_phdr(mut_view(*out), 0x6474E551u32, 6u32, 0u64, 0u64, 0u64, 0u64, 16u64); // PT_GNU_STACK
     out.len = end;
@@ -804,10 +928,23 @@ pub fn elf_link_to_buf(ctx: mut_view<LinkerContext>, opts: view<ElfLinkOptions>,
     if !elf_check_inputs(view(*ctx), diag) {
         return false;
     }
+    let mut has_tls = false;
+    let mut ti: usize = 0;
+    while ti < ctx.num_sections {
+        let sec = linker_section_at(view(*ctx), ti);
+        if (unsafe { (*sec).size }) != 0u32 &&
+           (elf_name_is(elf_full_name(sec), { ".tls" }) || elf_name_starts(elf_full_name(sec), { ".tls$" })) {
+            has_tls = true;
+            break;
+        }
+        ti = ti + 1;
+    }
+    let mut tls_patch_sec: *mut MergedSection = 0 as *mut MergedSection;
+    let mut tls_patch_off: u32 = 0u32;
     let start_name: [7]u8 = [95u8, 115u8, 116u8, 97u8, 114u8, 116u8, 0u8]; // "_start"
     let mut entry_name: *const u8 = ctx.entry_name;
     if (entry_name as usize) == 0 {
-        if !elf_emit_hosted_runtime(mut_view(*ctx), opts.stack_reserve, diag) {
+        if !elf_emit_hosted_runtime(mut_view(*ctx), opts.stack_reserve, has_tls, mut_view(tls_patch_sec), mut_view(tls_patch_off), diag) {
             return false;
         }
         entry_name = unsafe { address_of(start_name[0]) };
@@ -842,19 +979,35 @@ pub fn elf_link_to_buf(ctx: mut_view<LinkerContext>, opts: view<ElfLinkOptions>,
     }
 
     let mut lay = ElfLayout {
-        off: [0u64; 4],
-        addr: [0u64; 4],
-        size: [0u64; 4],
-        align: [0u64; 4],
+        off: [0u64; 5],
+        addr: [0u64; 5],
+        size: [0u64; 5],
+        align: [0u64; 5],
         num_phdrs: 0u64,
     };
     elf_layout(mut_view(*ctx), classes, mut_view(lay));
 
-    // Range-checked patching, undefined symbols and the image size limit are those of the PE linker.
-    let ok = elf_check_absolute_ranges(view(*ctx), diag) && linker_apply_relocations(mut_view(*ctx), ELF_IMAGE_BASE, diag);
+    // Patch `_start`'s TLS init stub with the finalized PT_TLS geometry.
+    if (tls_patch_sec as usize) != 0 && lay.size[4] != 0u64 {
+        let tpoff = elf_align_up(lay.size[4], lay.align[4]);
+        let map_sz = elf_align_up(tpoff + 16u64, ELF_PAGE_SIZE);
+        unsafe {
+            coff_write_u64_le((*tls_patch_sec).data, (tls_patch_off + ELF_START_TLS_MAP_SZ_OFF) as usize, map_sz);
+            coff_write_u64_le((*tls_patch_sec).data, (tls_patch_off + ELF_START_TLS_VADDR_OFF) as usize, lay.addr[4]);
+            coff_write_u64_le((*tls_patch_sec).data, (tls_patch_off + ELF_START_TLS_FILESZ_OFF) as usize, lay.size[4]);
+            coff_write_u64_le((*tls_patch_sec).data, (tls_patch_off + ELF_START_TLS_TPOFF_OFF) as usize, tpoff);
+        }
+    }
+
+    // Resolve TLS relocations as Linux Variant II TPOFF32 before calling the shared PE patcher.
+    let ok = elf_apply_tls_relocs(mut_view(*ctx), view(lay), diag) &&
+             elf_check_absolute_ranges(view(*ctx), diag) &&
+             linker_apply_relocations(mut_view(*ctx), ELF_IMAGE_BASE, diag);
     if ok {
         let entry = ELF_IMAGE_BASE + ((unsafe { (*entry_sec).rva }) as u64) + entry_off;
-        coff_buf_reserve(mut_view(*out), (lay.off[2] + lay.size[2] + 4096u64) as usize);
+        let has_rw_end = lay.size[2] != 0u64 || lay.size[3] != 0u64;
+        let file_end = if has_rw_end { lay.off[2] + lay.size[2] } else if lay.size[4] != 0u64 { lay.off[4] + lay.size[4] } else if lay.size[1] != 0u64 { lay.off[1] + lay.size[1] } else { lay.off[0] + lay.size[0] };
+        coff_buf_reserve(mut_view(*out), (file_end + 4096u64) as usize);
         elf_write(view(*ctx), classes, view(lay), entry, mut_view(*out));
     }
     elf_free_u32(classes, ns);

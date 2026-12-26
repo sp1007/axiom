@@ -11,6 +11,7 @@ priority: 11
 status: doing
 attempts: 1
 paths: [tests/opt/optir_verify_bounds, tests/run/opt_alias, tests/run/opt_loops, tests/run/opt_bce, tests/build/stage1_bundle, tests/std/float_fmt, tests/selfhost/obj_link_driver, tests/selfhost/driver, tests/selfhost/stage1, tests/selfhost/drop, tests/selfhost/backend, tests/selfhost/opt, tests/selfhost/interp_opt, tests/selfhost/own_mir_verify]
+locks: [tests/ci-hosted.list, tests/ci-hosted-linux.list]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
 started: 2026-12-26 14:06:59

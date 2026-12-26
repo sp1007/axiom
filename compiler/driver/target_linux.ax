@@ -45,6 +45,7 @@ use compiler.mir.mir.MIR_LOCAL_TLS
 use compiler.mir.mir.MIR_LOCAL_TEMP
 use compiler.mir.mir.MIR_LOCAL_USER
 use compiler.mir.mir.MIR_OP_CONST
+use compiler.mir.mir.MIR_CONST_INT
 use compiler.mir.mir.MIR_CONST_FN
 use compiler.mir.mir.MIR_STMT_ASSIGN
 use compiler.mir.mir.MIR_RVALUE_CAST
@@ -68,6 +69,8 @@ use compiler.obj.coff.IMAGE_SCN_CNT_CODE
 use compiler.obj.coff.IMAGE_SCN_MEM_EXECUTE
 use compiler.obj.coff.IMAGE_SCN_MEM_READ
 use compiler.obj.coff.IMAGE_REL_AMD64_ADDR64
+use compiler.obj.coff.AX_RELOC_X86_64_PC32
+use compiler.obj.coff.AX_RELOC_X86_64_TLSREL
 use compiler.obj.coff.objmodel_symbol_names_changed
 use compiler.obj.coff.section_add_byte
 use compiler.link.pe.LinkerContext
@@ -357,9 +360,6 @@ fn lx_check_decls(
             if lx_has_link_attr(it as *const HirItem, interner) {
                 lx_unsupported(mut_view(*sink), sp, "`@link` declarations", view(name), "remove the `@link` declaration");
                 *ok = false;
-            } else if (unsafe { (*it).kind }) == HIR_ITEM_STATIC && (unsafe { (*it).is_tls }) {
-                lx_unsupported(mut_view(*sink), sp, "thread_local", view(name), "use an ordinary `static` or pass the value as a parameter");
-                *ok = false;
             } else if !unhosted && (unsafe { (*it).addr_src as usize }) != 0 {
                 lx_unsupported(mut_view(*sink), sp, "hosted `@at` items", view(name), "remove `@at`, or build with --profile freestanding");
                 *ok = false;
@@ -400,7 +400,8 @@ fn tx_reserved_name(name: view<StrView>, unhosted: bool, for_linux: bool) -> u32
             return 1u32;
         }
         if lx_sv_is(name, "ax_main") || lx_sv_is(name, "__ax_panic_hook") || lx_sv_is(name, "__ax_panic_hook_set") ||
-           lx_sv_is(name, "__ax_host_print") || lx_sv_is(name, "__ax_host_print_int") || lx_sv_is(name, "__ax_linux_stack0") {
+           lx_sv_is(name, "__ax_host_print") || lx_sv_is(name, "__ax_host_print_int") ||
+           lx_sv_is(name, "__ax_linux_stack0") || lx_sv_is(name, "__ax_linux_clone") {
             return 2u32;
         }
         return 0u32;
@@ -606,8 +607,9 @@ fn lx_add_bad(scan: mut_view<LinuxScan>, sym: u32, what: u32, name: StrView) {
 }
 
 fn lx_operand(scan: mut_view<LinuxScan>, from: u32, op: view<MirOperand>, span: view<Span>) {
-    if op.kind == MIR_OP_CONST {
+    if op.kind == MIR_OP_CONST && op.constant.kind != MIR_CONST_INT {
         // A function constant names its symbol in `val` (as `const_sym_v` of the LIR builder reads it).
+        // `MIR_CONST_INT` may store a `TypeId` in `sym.v` (e.g. `TY_BUILTIN_DROP_IN_PLACE`), not a `SymbolId`.
         let sym: u32 = if op.constant.kind == MIR_CONST_FN && op.constant.val != 0u64 { op.constant.val as u32 } else { op.constant.sym.v };
         lx_add_edge(mut_view(*scan), from, sym, span);
     }
@@ -648,17 +650,6 @@ pub fn linux_scan_body(scan: mut_view<LinuxScan>, from: u32, body: *const MirBod
         return;
     }
     let body_span = unsafe { (*body).span };
-    let lcnt = unsafe { (*body).local_count };
-    let locs = unsafe { (*body).locals };
-    let mut li: usize = 0;
-    while li < lcnt && (locs as usize) != 0 {
-        let ldecl = unsafe { mir_local_at(locs, li) };
-        if (unsafe { (*ldecl).kind }) == MIR_LOCAL_TLS {
-            lx_add_edge(mut_view(*scan), from, LX_SYM_TLS, view(body_span));
-            break;
-        }
-        li = li + 1;
-    }
     let bbs = unsafe { (*body).bbs };
     let bb_cnt = unsafe { (*body).bb_count };
     let mut b: usize = 0;
@@ -723,9 +714,6 @@ pub fn linux_scan_body(scan: mut_view<LinuxScan>, from: u32, body: *const MirBod
 }
 
 fn lx_intrinsic_feature(name: view<StrView>) -> u32 {
-    if lx_sv_starts(name, "thread_") || lx_sv_starts(name, "futex_") {
-        return LX_THREAD;
-    }
     if lx_sv_starts(name, "fiber_") {
         return LX_FIBER;
     }
@@ -772,6 +760,8 @@ fn lx_collect_roots(
                     lx_add_bad(mut_view(*scan), sym, what, name);
                 }
             } else if (unsafe { (*it).abi.v }) != 0u32 && (unsafe { (*it).body as usize }) == 0 &&
+                      !lx_sv_is(view(name), "__ax_panic_hook_set") &&
+                      !lx_sv_is(view(name), "__ax_linux_clone") &&
                       !lx_has_extern_definition(interner, top, view(name)) {
                 lx_add_bad(mut_view(*scan), sym, LX_FOREIGN, name);
             }
@@ -816,7 +806,6 @@ pub fn linux_check_reached(
 ) -> bool {
     lx_collect_roots(mut_view(*scan), interner, hir_head, hir_head, host_fid_v);
     let empty = StrView { ptr: 0 as *const u8, len: 0 };
-    lx_add_bad(mut_view(*scan), LX_SYM_TLS, LX_TLS, empty);
     lx_add_bad(mut_view(*scan), LX_SYM_AT, LX_AT, empty);
 
     // Mark std functions that lead to a banned symbol, until nothing changes. A user function is not marked: the place
@@ -1101,12 +1090,9 @@ fn lx_std_feature(files: *const ProjectFile, file_count: usize, fid_v: u32) -> u
             }
             let path = pf_get_display_path(pf);
             let mut k: usize = 0;
-            while k + 6 <= path.len {
-                let part = StrView { ptr: unsafe { path.ptr + k }, len: 6 };
-                if lx_sv_is(view(part), "thread") {
-                    return LX_THREAD;
-                }
-                if lx_sv_starts(view(part), "fiber") {
+            while k + 5 <= path.len {
+                let part = StrView { ptr: unsafe { path.ptr + k }, len: 5 };
+                if lx_sv_is(view(part), "fiber") {
                     return LX_FIBER;
                 }
                 k = k + 1;
@@ -1178,7 +1164,9 @@ pub fn linux_check_object(
                 let target = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, mut_view(items), view(bare));
                 if (target as usize) != 0 {
                     if (unsafe { (*target).abi.v }) != 0u32 && (unsafe { (*target).body as usize }) == 0 {
-                        what = LX_FOREIGN;
+                        if !lx_sv_is(view(bare), "__ax_panic_hook_set") && !lx_sv_is(view(bare), "__ax_linux_clone") {
+                            what = LX_FOREIGN;
+                        }
                     } else {
                         what = lx_std_feature(files, file_count, unsafe { (*target).span.file.v });
                     }
@@ -1268,6 +1256,87 @@ pub fn linux_prepare_object(obj: mut_view<ObjModel>, arena: mut_view<Arena>, tex
     }
     if renamed {
         objmodel_symbol_names_changed(view(*obj));
+    }
+    // Rewrite every Windows `gs:[0x58]` TLS address sequence (emitted by `x64_emit_tls_addr_obj`)
+    // in-place to Linux `fs:[0]` + 10-byte NOP padding and drop its `_tls_index` PC32 relocation.
+    let mut si: usize = 0;
+    while si < obj.sections_len {
+        let sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: (si + 1) as u32 });
+        let bytes = unsafe { (*sec).bytes };
+        let blen = unsafe { (*sec).bytes_len };
+        let rcnt = unsafe { (*sec).relocs_len };
+        let mut r: usize = 0;
+        let mut dropped_any = false;
+        while r < rcnt {
+            let rel = unsafe { *((*sec).relocs + r) };
+            let off = rel.offset as usize;
+            if rel.kind == AX_RELOC_X86_64_TLSREL && off >= 22 && off + 4 <= blen {
+                let b = off - 22;
+                let match_gs =
+                    (unsafe { *(bytes + b + 0) }) == 0x65u8 &&
+                    (unsafe { *(bytes + b + 1) }) == 0x48u8 &&
+                    (unsafe { *(bytes + b + 2) }) == 0x8Bu8 &&
+                    (unsafe { *(bytes + b + 3) }) == 0x04u8 &&
+                    (unsafe { *(bytes + b + 4) }) == 0x25u8 &&
+                    (unsafe { *(bytes + b + 5) }) == 0x58u8 &&
+                    (unsafe { *(bytes + b + 6) }) == 0x00u8 &&
+                    (unsafe { *(bytes + b + 7) }) == 0x00u8 &&
+                    (unsafe { *(bytes + b + 8) }) == 0x00u8 &&
+                    (unsafe { *(bytes + b + 9) }) == 0x8Bu8 &&
+                    (unsafe { *(bytes + b + 10) }) == 0x0Du8 &&
+                    (unsafe { *(bytes + b + 15) }) == 0x48u8 &&
+                    (unsafe { *(bytes + b + 16) }) == 0x8Bu8 &&
+                    (unsafe { *(bytes + b + 17) }) == 0x04u8 &&
+                    (unsafe { *(bytes + b + 18) }) == 0xC8u8;
+                if match_gs {
+                    // mov rax, qword ptr fs:[0] (64 48 8B 04 25 00 00 00 00)
+                    unsafe {
+                        *(bytes + b + 0) = 0x64u8;
+                        *(bytes + b + 5) = 0x00u8;
+                        // Two 5-byte NOPs (0F 1F 44 00 00) covering bytes 9..19.
+                        *(bytes + b + 9) = 0x0Fu8;
+                        *(bytes + b + 10) = 0x1Fu8;
+                        *(bytes + b + 11) = 0x44u8;
+                        *(bytes + b + 12) = 0x00u8;
+                        *(bytes + b + 13) = 0x00u8;
+                        *(bytes + b + 14) = 0x0Fu8;
+                        *(bytes + b + 15) = 0x1Fu8;
+                        *(bytes + b + 16) = 0x44u8;
+                        *(bytes + b + 17) = 0x00u8;
+                        *(bytes + b + 18) = 0x00u8;
+                    }
+                    // Mark the `_tls_index` PC32 relocation at `b + 11` for removal by zeroing offset sentinel.
+                    let idx_off = (b + 11) as u32;
+                    let mut k: usize = 0;
+                    while k < rcnt {
+                        let kr = unsafe { (*sec).relocs + k };
+                        if (unsafe { (*kr).kind }) == AX_RELOC_X86_64_PC32 && (unsafe { (*kr).offset }) == idx_off {
+                            unsafe { (*kr).kind = 0xFFFFFFFFu32; }
+                            dropped_any = true;
+                            break;
+                        }
+                        k = k + 1;
+                    }
+                }
+            }
+            r = r + 1;
+        }
+        if dropped_any {
+            let mut kept: usize = 0;
+            let mut k2: usize = 0;
+            while k2 < rcnt {
+                let kr = unsafe { *((*sec).relocs + k2) };
+                if kr.kind != 0xFFFFFFFFu32 {
+                    if kept != k2 {
+                        unsafe { *((*sec).relocs + kept) = kr; }
+                    }
+                    kept = kept + 1;
+                }
+                k2 = k2 + 1;
+            }
+            unsafe { (*sec).relocs_len = kept; }
+        }
+        si = si + 1;
     }
 }
 

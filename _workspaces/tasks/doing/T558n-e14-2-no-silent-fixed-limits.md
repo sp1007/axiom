@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558i, T558m]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/own, compiler/types, compiler/traits, compiler/mir, compiler/lir, compiler/interp_opt/session.ax, tests/ui/checker_limits, tests/run/checker_limits]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-11-capability.md, spec/SPEC-12-drop.md, spec/SPEC-32-threads-sync.md, spec/SPEC-62-generators.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
+started: 2026-12-26 22:01:51
+agent: T558n-impl
 ---
 # T558n — E14.2 — No silent fixed limits in the safety checks: long functions and deep types are checked completely
 
@@ -54,3 +56,4 @@ that makes a real jump table opens the hole), `gen_collect_live_state_types` 64 
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; the switch and generator limits were found by T558i, the others while searching for the class)
+- 2026-12-26 22:01:51 started (attempt 1) T558n-impl
