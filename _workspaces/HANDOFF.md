@@ -31,18 +31,19 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-26 07:35 (T799q accepted, fbeac78f) (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 8118be2c.
+State of 2026-12-26 07:50 (accepted: T799q fbeac78f, T651h ff99b3ec) (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 8118be2c.
 
 | Task | What | State | Next step |
 |---|---|---|---|
-| T651h | first compiler on a clean Ubuntu machine: seed in the repository, README steps | complete; fresh clone in WSL works, gate run of the author green | check (architect, opus) -> accept -> T651i |
+| T558q | a Drop that reads a view after its owner is gone (use after free in safe code) | started 07:50 | work (opus) -> check (opus) -> accept |
+| T651i | test suite, task gate and task cycle on Ubuntu | started 07:50 | work (sonnet) -> check (architect, opus) -> accept |
 | T651p | Windows std: file tables not in the environment | complete, gate run green (2 unrelated failures explained in the report) | check (opus) -> accept (T799p is in) |
 
 Not in work: T558i is back in todo after its third failed check, smaller scope (ADR-0070, `reports/unblock-T558i.md`), reusable patch in `parked/T558i-round2`; after T799p. T558q (a Drop that reads a view after its owner is gone, also on main) is urgent.
 
 Sweep 17 runs on a64bc7c4 without an agent: `sh _workspaces/artifacts/fullrun-17/run.sh` (restart continues from the cache), results in `suite.log`; afterwards `fullrun.py memgate`, `finish`.
 
-Then: T558q, T558i, T799f, T799i.
+Then: T558i, T799f, T799i.
 
 ## Open findings without a task (for the architect)
 
