@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558a]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/own/init.ax, compiler/own/cap.ax, compiler/driver/pipeline.ax, tests/ui/drop_uses_view, tests/run/drop_uses_view]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-12-drop.md, spec/decisions/ADR-0070-closure-captures-keep-the-mode-of-typeck.md]
 covers: [REQ-OWNER-014]
 timeout_min: 240
 started: 2026-12-26 09:38:52
-agent: T558q-impl
+finished: 2026-12-26 11:22:28
 ---
 # T558q — E14.2 — A `Drop` that reads a view runs after the owner is gone (use after drop in safe code)
 
@@ -73,3 +73,4 @@ No annotation, no new code, nothing for the user to remember (REQ-OWNER-014).
 - 2026-12-26 07:49:36 started (attempt 1) T558q-impl
 - 2026-12-26 09:38:22 requeue: restart (not charged: attempt refunded)
 - 2026-12-26 09:38:52 started (attempt 1) T558q-impl
+- 2026-12-26 11:22:28 accepted by QA -> done

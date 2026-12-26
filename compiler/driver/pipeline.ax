@@ -29,11 +29,13 @@ use compiler.kernel.id.TypeId
 use compiler.kernel.interner.StrInterner
 use compiler.kernel.interner.StrView
 use compiler.kernel.interner.interner_get
+use compiler.kernel.interner.interner_intern_bytes
 use compiler.kernel.interner.interner_new
 use compiler.kernel.interner.interner_free
 use compiler.source.span.Span
 use compiler.source.manager.SourceDatabase
 use compiler.source.manager.source_db_span_text
+use compiler.source.manager.source_db_text
 use compiler.diag.code.AX_IO_FILE_NOT_FOUND
 use compiler.diag.code.AX_DRIVER_MEMORY_LIMIT
 use compiler.diag.code.AX_ICE_INTERNAL
@@ -147,6 +149,7 @@ use compiler.hir.hir.HIR_EXPR_JUMP
 use compiler.hir.hir.HIR_EXPR_CLOSURE
 use compiler.hir.hir.HIR_EXPR_COMPTIME
 use compiler.hir.hir.HIR_EXPR_UNSAFE
+use compiler.hir.hir.HIR_PAT_BINDING
 use compiler.hir.hir.HIR_STMT_LET
 use compiler.hir.hir.HIR_STMT_ASSIGN
 use compiler.hir.hir.HIR_STMT_EXPR
@@ -300,6 +303,7 @@ use compiler.opt.PE_MAX_STMTS
 use compiler.opt.PE_MAX_BBS
 use compiler.mir.drop.mir_type_needs_drop_in
 use compiler.mir.mir.MIR_LOCAL_ARG
+use compiler.mir.mir.MIR_LOCAL_USER
 use compiler.mir.mir.MIR_RVALUE_REF
 use compiler.mir.mir.MIR_BORROW_MUT
 use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
@@ -313,7 +317,9 @@ use compiler.opt.optir.optir_reconstruct_mir
 use compiler.opt.optir.optir_print
 use compiler.opt.optir.memssa_print
 use compiler.opt.optir.optir_inspect_mir_text
-use compiler.own.cap.own_cap_check
+use compiler.own.cap.cap_guards_free
+use compiler.own.cap.own_cap_check_guarded
+use compiler.own.init.own_guards_build
 use compiler.own.init.own_check_init_only
 use compiler.verify.verifier.verify_mir
 use compiler.verify.verifier.verify_mir_own
@@ -4572,6 +4578,165 @@ pub fn pipeline_stage_typeck(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptio
     }
 }
 
+fn pipe_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+fn pipe_is_ident_cont(b: u8) -> bool {
+    pipe_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn pipe_recover_ident_from_span(src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>, sp: view<Span>) -> u32 {
+    if sp.file.v == 0u32 {
+        return 0u32;
+    }
+    let text = source_db_text(src_db, FileId { v: sp.file.v });
+    let mut pos = sp.start as usize;
+    let mut end = sp.end as usize;
+    if pos >= end || end > text.len {
+        return 0u32;
+    }
+    if end - pos >= 3 &&
+       (unsafe { *(text.ptr + pos) }) == 109u8 &&
+       (unsafe { *(text.ptr + pos + 1) }) == 117u8 &&
+       (unsafe { *(text.ptr + pos + 2) }) == 116u8 &&
+       (end - pos == 3 || (unsafe { *(text.ptr + pos + 3) }) == 32u8 || (unsafe { *(text.ptr + pos + 3) }) == 9u8) {
+        pos = pos + 3;
+        while pos < text.len {
+            let c = unsafe { *(text.ptr + pos) };
+            if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        end = pos;
+        if end < text.len && pipe_is_ident_start(unsafe { *(text.ptr + end) }) {
+            end = end + 1;
+            while end < text.len && pipe_is_ident_cont(unsafe { *(text.ptr + end) }) {
+                end = end + 1;
+            }
+        }
+    }
+    let n = end - pos;
+    if n == 0 || (n == 1 && (unsafe { *(text.ptr + pos) }) == 95u8) {
+        return 0u32;
+    }
+    if !pipe_is_ident_start(unsafe { *(text.ptr + pos) }) {
+        return 0u32;
+    }
+    let mut k: usize = 1;
+    while k < n {
+        if !pipe_is_ident_cont(unsafe { *(text.ptr + pos + k) }) {
+            return 0u32;
+        }
+        k = k + 1;
+    }
+    let id = interner_intern_bytes(mut_view(*str_in), (text.ptr as usize + pos) as *const u8, n);
+    id.v
+}
+
+// T558q: `HIR_PAT_BINDING` carries no `StrId` name, so `MIR_LOCAL_USER` declarations leave `name.v == 0`.
+// Recover the identifier from the declaration span (skipping a leading `mut ` when present) for guard diagnostics.
+fn pipe_fill_mir_local_names(body: mut_view<MirBody>, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let lc = body.local_count;
+    let mut i: usize = 0;
+    while i < lc {
+        let decl = unsafe { mir_local_at(body.locals, i) };
+        let kind = unsafe { (*decl).kind };
+        let nv = unsafe { (*decl).name.v };
+        if kind == MIR_LOCAL_USER && nv == 0u32 {
+            let id_v = pipe_recover_ident_from_span(src_db, mut_view(*str_in), unsafe { view((*decl).span) });
+            if id_v != 0u32 {
+                unsafe { (*decl).name.v = id_v; }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn pipe_fill_hir_pat_names(p0: *mut HirPat, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let mut p = p0;
+    while (p as usize) != 0 {
+        if (unsafe { (*p).kind }) == HIR_PAT_BINDING && (unsafe { (*p).path.name.v }) == 0u32 {
+            let id_v = pipe_recover_ident_from_span(src_db, mut_view(*str_in), unsafe { view((*p).span) });
+            if id_v != 0u32 {
+                unsafe { (*p).path.name.v = id_v; }
+            }
+        }
+        pipe_fill_hir_pat_names(unsafe { (*p).payload }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*p).elems }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*p).pats }, src_db, mut_view(*str_in));
+        let mut f: *mut HirPatField = unsafe { (*p).fields };
+        while (f as usize) != 0 {
+            pipe_fill_hir_pat_names(unsafe { (*f).pat }, src_db, mut_view(*str_in));
+            f = unsafe { (*f).next };
+        }
+        p = unsafe { (*p).next };
+    }
+}
+
+fn pipe_fill_hir_expr_names(e0: *mut HirExpr, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let mut e = e0;
+    while (e as usize) != 0 {
+        pipe_fill_hir_block_names(unsafe { (*e).block }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*e).let_pat }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*e).pat }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).cond }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).else_branch }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).elems }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).inner }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).body }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).iter }, src_db, mut_view(*str_in));
+        let mut arm: *mut HirMatchArm = unsafe { (*e).arms };
+        while (arm as usize) != 0 {
+            pipe_fill_hir_pat_names(unsafe { (*arm).pat }, src_db, mut_view(*str_in));
+            pipe_fill_hir_expr_names(unsafe { (*arm).guard }, src_db, mut_view(*str_in));
+            pipe_fill_hir_expr_names(unsafe { (*arm).body }, src_db, mut_view(*str_in));
+            arm = unsafe { (*arm).next };
+        }
+        e = unsafe { (*e).next };
+    }
+}
+
+fn pipe_fill_hir_block_names(b: *mut HirBlock, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    if (b as usize) == 0 {
+        return;
+    }
+    let mut s: *mut HirStmt = unsafe { (*b).stmts };
+    while (s as usize) != 0 {
+        pipe_fill_hir_pat_names(unsafe { (*s).pat }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*s).expr }, src_db, mut_view(*str_in));
+        pipe_fill_hir_block_names(unsafe { (*s).else_block }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*s).left }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*s).right }, src_db, mut_view(*str_in));
+        s = unsafe { (*s).next };
+    }
+}
+
+// Fill `HIR_PAT_BINDING.path.name` on `async fn` bodies before `session_lower_all_async` builds their MIR and runs
+// `own_check`, so guard diagnostics inside `async fn` also print local names.
+fn pipe_fill_async_hir_pat_names(hir: view<HirFile>, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let mut it: *mut HirItem = hir.items;
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN {
+            if unsafe { (*it).is_async } {
+                pipe_fill_hir_block_names(unsafe { (*it).body }, src_db, mut_view(*str_in));
+            }
+        } else if ik == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).is_async }) {
+                    pipe_fill_hir_block_names(unsafe { (*m).body }, src_db, mut_view(*str_in));
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+}
+
 pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
     let mut oi: usize = 0;
     while oi < 8 {
@@ -4601,6 +4766,7 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
         return;
     }
 
+    pipe_fill_async_hir_pat_names(view(ctx.hir), view(ctx.sess.source_db), mut_view(ctx.sess.interner));
     session_lower_all_async(
         mut_view(ctx.sess),
         mut_view(ctx.mir_arena),
@@ -4687,7 +4853,12 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
                     if (pre as usize) == 0 && !(unsafe { (*body).async_lowered }) {
                         session_mark_body_copy_locals(view(ctx.sess), unsafe { mut_view(*body) }, view(ctx.thir));
                         t = monotonic_ns();
-                        own_cap_check(unsafe { view(*body) }, mut_view(ctx.sess.diag_sink));
+                        let guards = own_guards_build(unsafe { view(*body) }, view(ctx.thir), view(ctx.sess.interner));
+                        if (guards as usize) != 0 {
+                            pipe_fill_mir_local_names(unsafe { mut_view(*body) }, view(ctx.sess.source_db), mut_view(ctx.sess.interner));
+                        }
+                        own_cap_check_guarded(unsafe { view(*body) }, guards, view(ctx.sess.interner), mut_view(ctx.sess.diag_sink));
+                        cap_guards_free(guards);
                         t = ot_add(mut_view(*ctx), OT_OWN_CAP, t);
 
                         own_check_init_only(
@@ -5122,6 +5293,7 @@ fn pipe_check_spawn_send(ctx: mut_view<PipelineCtx>) {
 // Lowers every `async fn` into its state machine before any other body is built (T088).
 fn pipe_lower_all_async_functions(ctx: mut_view<PipelineCtx>) {
     let mono_ptr = unsafe { ptr_from_mut(mut_view(ctx.mono)) };
+    pipe_fill_async_hir_pat_names(view(ctx.hir), view(ctx.sess.source_db), mut_view(ctx.sess.interner));
     session_lower_all_async(
         mut_view(ctx.sess),
         mut_view(ctx.mir_arena),
@@ -6576,6 +6748,11 @@ fn pipe_build_item_body(
     // concrete instance, as `run` does.
     if (unsafe { (*it).span.file.v }) == 0xFFFFFFFEu32 || (unsafe { (*it).symbol.v }) >= 0x08000000u32 {
         session_mark_body_copy_locals(view(ctx.sess), unsafe { mut_view(*body) }, view(ctx.thir));
+        let inst_guards = own_guards_build(unsafe { view(*body) }, view(ctx.thir), view(ctx.sess.interner));
+        if (inst_guards as usize) != 0 {
+            pipe_fill_mir_local_names(unsafe { mut_view(*body) }, view(ctx.sess.source_db), mut_view(ctx.sess.interner));
+            cap_guards_free(inst_guards);
+        }
         own_check_init_only(
             it as *const HirItem,
             unsafe { mut_view(*body) },
