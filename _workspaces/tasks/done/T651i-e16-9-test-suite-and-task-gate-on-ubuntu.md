@@ -8,14 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T651h, T651c, T651d]
 priority: 13
-status: doing
+status: done
 attempts: 1
 paths: [tools/axtest.py, tools/hostenv.py, tools/taskgate.py, tools/gatecheck.py, tools/tests/axtest, tests/windows-only.list, tests/smoke.list, tests/README.md, _workspaces/baseline-failures.txt, .claude/agents/axiom-qa.md]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
 started: 2026-12-26 09:38:52
-agent: T651i-impl
+finished: 2026-12-26 10:54:42
 ---
 # T651i — E16.9 — Test suite, task gate and task cycle work on Ubuntu (milestone M2)
 
@@ -47,3 +47,4 @@ A developer or agent can do a complete task on Ubuntu: edit, build, test, gate, 
 - 2026-12-26 07:49:38 started (attempt 1) T651i-impl
 - 2026-12-26 09:38:23 requeue: restart (not charged: attempt refunded)
 - 2026-12-26 09:38:52 started (attempt 1) T651i-impl
+- 2026-12-26 10:54:42 accepted by QA -> done

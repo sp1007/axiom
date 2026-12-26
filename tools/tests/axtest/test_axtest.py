@@ -911,6 +911,48 @@ class OutputTests(Case):
         self.assertEqual(self.state(res, "lir/empty_sf.test [directives]"), "FAIL")
         self.assertEqual(self.state(res, "lir/dup_sf.test [directives]"), "FAIL")
 
+    def test_windows_only_list(self):
+        self.put("run/win_whole.ax", hdr("test: run", "stdout: hi") + "//@ out hi\n")
+        self.put("run/win_nat.ax", hdr("test: run", "stdout: ok") + "//@ out ok\n")
+        wlist = self.root / "windows-only.list"
+        wlist.write_text(
+            "# comment\n"
+            "run/win_whole.ax | needs kernel32\n"
+            "run/win_nat.ax [[]native] | no threads yet (T651j)\n",
+            encoding="utf-8",
+        )
+        res = self.run_axtest("--windows-only-list", str(wlist), "run/win_whole", "run/win_nat",
+                              env={"STUB_FEATURES": "interp,native"})
+        self.assertEqual(self.rc, 0, res)
+        st, msg = res["run/win_whole.ax [interp]"]
+        self.assertEqual(st, "SKIP")
+        self.assertIn("windows-only: needs kernel32", msg)
+        st, msg = res["run/win_whole.ax [native]"]
+        self.assertEqual(st, "SKIP")
+        self.assertIn("windows-only: needs kernel32", msg)
+        self.assertEqual(self.state(res, "run/win_nat.ax [interp]"), "PASS")
+        st, msg = res["run/win_nat.ax [native]"]
+        self.assertEqual(st, "SKIP")
+        self.assertIn("windows-only: no threads yet (T651j)", msg)
+        err_lines = self.proc.stderr.decode("utf-8").splitlines()
+        self.assertEqual(err_lines[-2], "WINDOWS-ONLY skipped 3 (patterns 2)")
+        self.assertTrue(err_lines[-1].startswith("TOTAL "))
+
+        # text output also prints WINDOWS-ONLY skipped line before TOTAL
+        self.run_axtest("--windows-only-list", str(wlist), "run/win_whole", "run/win_nat",
+                        json_mode=False, env={"STUB_FEATURES": "interp,native"})
+        self.assertEqual(self.rc, 0)
+        lines = self.proc.stdout.decode("utf-8").splitlines()
+        self.assertEqual(lines[-2], "WINDOWS-ONLY skipped 3 (patterns 2)")
+        self.assertTrue(lines[-1].startswith("TOTAL "))
+
+        # line without a reason is a usage error (exit 2)
+        bad = self.root / "bad-windows-only.list"
+        bad.write_text("run/win_whole.ax\n", encoding="utf-8")
+        self.run_axtest("--windows-only-list", str(bad), "run/win_whole", json_mode=False)
+        self.assertEqual(self.rc, 2)
+        self.assertIn("expected `<pattern> | <reason>`", self.proc.stderr.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,14 @@ The runner builds nothing. A task's verdict is given from inside its snapshot wi
 Text output prints `WEAK-NATIVE n` immediately before the final `TOTAL n PASS p FAIL f SKIP s XFAIL x` line (and with `--verbose` lists each `WEAK    <entry>` above `WEAK-NATIVE n`); FAIL includes XPASS, CRASH and TIMEOUT.
 Exit status: 0 when FAIL = 0, 1 otherwise, 2 for a usage error. Zero tests is not a failure.
 
+## Hosts other than Windows
+
+On Linux (`python3 tools/axtest.py`, compiler `build/axiomc2`) the tests listed in `tests/windows-only.list` are
+reported as `SKIP (windows-only: <reason>)`, and `WINDOWS-ONLY skipped n (patterns m)` is printed before the
+`TOTAL` line. One entry per line, `<pattern> | <reason>`; the pattern is matched with `fnmatch` against the test id
+or `<id> [<mode>]`; a line without a reason is an error. `--windows-only-list PATH` applies a list on any host. A test
+that only builds Windows files does not belong in the list: give it `target: x86_64-windows` and it runs everywhere.
+
 ## Test kinds
 
 A test is one of:

@@ -143,6 +143,10 @@ Run the whole scope from inside the snapshot with one command and paste its Mark
 Cache hygiene (ADR-0041 §4 S4, ADR-0042 §5): a test you add that reads files outside its own directory at run time declares `// nocache: <reason>` or lists those files in `cache-inputs:` (otherwise a cached PASS can survive a change of that file, finding G1 of T437a). A test whose output depends on addresses (ASLR) or timing is broken on its own: fix it or mark it `nocache:`; it is never baselined as flaky.
 Load-related timeouts: on the shared machine a test killed on timeout (exit 143, `TIMEOUT ... did not finish`) is re-run once alone with `--timeout-scale 6` before it counts as failing; state both results in the QA file. A timeout that reproduces under `--timeout-scale 6` is a real failure.
 
+### Gate on Ubuntu (T651i, ADR-0068)
+
+The gate may run on Ubuntu: same commands with `python3` and `--compiler build/axiomc2`. Tests that cannot run there are listed with a reason in `tests/windows-only.list` and reported as `SKIP (windows-only: ...)`; never add a pattern to hide another failure. A change made on one system is gated there: a gate on Ubuntu runs the Linux tests and also cross-builds the Windows smoke programs (`build/axiomc2 build --target x86_64-windows -o <tmp>/<name>.exe <test>.ax` for the `run` ids of the smoke draw). A task that touches `compiler/link`, `std/sys/windows` or the PE path additionally needs a full run on Windows before it counts as covered by a periodic sweep.
+
 ### Periodic full run (2-tier sweep; owner decision 2026-11-14)
 
 The orchestrator runs a 2-tier periodic sweep on a snapshot of HEAD (`fullrun-<n>`), tracked in `_workspaces/fullrun-state.json` via `fullrun.py`:

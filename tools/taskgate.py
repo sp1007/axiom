@@ -502,7 +502,7 @@ def gate(opts, root):
         "smoke": smoke.as_dict(),
         "cache": (doc or {}).get("cache"),
         "axtest": {"exit": ax_rc, "wall_s": round(ax_wall, 1), "total_line": (doc or {}).get("total_line"),
-                   "lines": [l for l in ax_lines if re.match(r"^(CACHED|VERIFY-SAMPLE|CACHE-|BASELINE|NEW FAILURES|UNKNOWN-ID)", l)]},
+                   "lines": [l for l in ax_lines if re.match(r"^(CACHED|VERIFY-SAMPLE|CACHE-|BASELINE|NEW FAILURES|UNKNOWN-ID|WINDOWS-ONLY)", l)]},
         "failing": failing,
         "failures": failures,
         "baseline": {"file": str(baseline), "new_failures": new_fail, "now_passing": base_doc.get("now_passing", []),
