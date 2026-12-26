@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T651f, T799l]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/driver/target_linux.ax, compiler/target/x64/frame.ax, compiler/mir/builder.ax, compiler/lir/builder.ax, compiler/link, compiler/elf, tests/run/runtime_names, tests/run/simd_lane_panic]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/SPEC-54-panic-unwinding.md, spec/SPEC-42-simd.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-26 13:44:14
-agent: T651n-impl
+finished: 2026-12-26 16:15:57
 ---
 # T651n — E16.9 — Windows: a program function named like a runtime symbol works; a vector lane out of bounds is an ordinary panic
 
@@ -56,3 +56,4 @@ the same error on an array is caught. Linux rewrites the call to `exit_group` wh
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the check of T651b, two more names found while reproducing; the lane panic by the check of T799m)
 - 2026-12-26 13:44:14 started (attempt 1) T651n-impl
+- 2026-12-26 16:15:57 accepted by QA -> done
