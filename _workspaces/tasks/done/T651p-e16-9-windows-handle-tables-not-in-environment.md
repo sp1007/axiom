@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T651e]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [std/sys/windows/io.ax, std/sys/windows/fs.ax, std/sys/windows/self_process.ax, tests/std/handle_tables]
 spec: [spec/SPEC-04-core-extensibility.md]
 covers: [REQ-OWNER-015]
 started: 2026-12-25 21:56:59
-agent: T651p-impl
+finished: 2026-12-26 10:49:16
 ---
 # T651p — E16.9 — Windows std keeps its file tables in the program, not as an address in the environment (`AX_FT`, `AX_DT`)
 
@@ -42,3 +42,4 @@ used as an address, read and written through. Every child process inherits the a
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the check of T651e)
 - 2026-12-25 21:56:59 started (attempt 1) T651p-impl
+- 2026-12-26 10:49:16 accepted by QA -> done
