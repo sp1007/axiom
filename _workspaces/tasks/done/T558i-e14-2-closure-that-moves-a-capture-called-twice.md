@@ -8,13 +8,15 @@ model: opus
 gate_model: opus
 depends: [T558a, T799p]
 priority: 10
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/types/check/exprs.ax, compiler/types/types.ax, compiler/own, compiler/mir/async_lower.ax, compiler/mir/drop.ax, compiler/lir/builder.ax, compiler/traits/solver.ax, tests/ui/closure_capture, tests/run/closure_capture]
 spec: [spec/SPEC-10-ownership.md, spec/decisions/ADR-0067-move-out-of-views.md, spec/decisions/ADR-0070-closure-captures-keep-the-mode-of-typeck.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
 unblocks: 1
+started: 2026-12-26 11:29:23
+finished: 2026-12-26 12:38:58
 ---
 # T558i — E14.2 — A closure that moves a captured value can be called more than once (repeated drop in safe code)
 
@@ -97,3 +99,5 @@ Start: HEAD with T799p in it. `git apply --3way _workspaces/parked/T558i-round2/
 - 2026-12-26 03:45:57 block: QA round 2 FAIL (3rd): D a Drop impl that starts its closure in a thread gets a view (use after the frame, regression); E async fn that does not call a kept closure never drops the capture (regression, DropNeedsCache); F value given away while a guard calls the closure in its Drop. Change set in _workspaces/parked/T558i-round2
 - 2026-12-26 03:52:22 unblocked (cycle 1) 
 - 2026-12-26 architect (unblock-T558i, ADR-0070): rescoped to the safety part (modes are only raised); refilling closures with more than one call move to T558r, the drop that reads a view to T558q; depends += T799p, paths += compiler/mir/drop.ax
+- 2026-12-26 11:29:23 started (attempt 1) T558i-impl
+- 2026-12-26 12:38:58 accepted by QA -> done

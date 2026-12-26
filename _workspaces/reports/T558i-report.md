@@ -353,14 +353,65 @@ must give the same result, only slower). 33, 39, 43, 49 and 55 are a second net;
 2. `std/float_fmt/qa_adv.ax` needs a higher `timeout:` or fewer cases.
 3. A function with a conflict and very many refilling closures is slow to check (table above).
 
+
+## Round 3 (ADR-0070)
+
+Rescoped per ADR-0070 to the safety-only rule (D1/D2/D3) on top of HEAD (`0ed6219a`, which includes `T558q` and `T799p`).
+
+### Changes applied
+1. **`compiler/types/types.ax`**: removed `ClosureCapture.lent`; kept `Thir.source_db`, `Thir.once_params`, `Thir.unwind_captures`.
+2. **`compiler/types/check/exprs.ax`**: removed `lent` writes and the `| 5usize` enclosing-function map entry (no longer read); kept unlimited `record_cap` / `cap_bytes`, `HIR_EXPR_LOOP` in `scan_expr_captures`, `Copy` before `is_moved`, `source_db`, and `is_mut` on captured parameters mutated in the closure body.
+3. **`compiler/traits/solver.ax`**: reverted to HEAD (removed `capture_open_mode` and its uses; `CAP_MOVE` never satisfies `Fn`/`FnMut`).
+4. **`compiler/own/unsafe.ax`**:
+   - Merged cleanly with HEAD, preserving T799p (`conc_static_index_add`) and T558q (`own_drop_reads_view`, `CapGuards`, `own_cap_check_guarded`).
+   - Removed all capture-lowering and escape-analysis code (`DECIDE_*`, `DecideRun`, `capture_total`, `capture_step`, `capture_settle`, `stay_*`, `StayCtx`).
+   - `own_decide_captures` is now a single inner-first pass calling `capture_decide` (and `capture_copy_modes` for pre-existing instances). `capture_decide` skips `CAP_MOVE` captures and only raises non-`Copy` view/copy captures via `capture_walk`.
+   - `capture_set` enforces ADR-0070 D1/D2: only allows transitions to `CAP_MOVE`, or `CAP_COPY -> CAP_VIEW` for a non-`Copy` type; any other transition emits `AX_ICE_INTERNAL`. Every mode change calls `drop_needs_cache_reset(view(*env.thir))`.
+   - Renamed `StayCtx`/`stay_holds`/`stay_search`/`stay_search_list` to `HoldsCtx`/`holds_owned`/`holds_search`/`holds_search_list`, tracking closures raised by `capture_walk` in `UnsafeChecker.once_raised` (`PtrU32Map`) so `once_bound_lost` checks only raised closures without needing `ClosureCapture.lent`.
+5. **`compiler/mir/drop.ax`**: added `pub fn drop_needs_cache_reset(thir: view<Thir>)` which zeroes `DropNeedsCache.states` while preserving `copy_states` (ADR-0070 D2, fixing finding E).
+6. **`compiler/own/init.ax`, `compiler/lir/builder.ax`, `compiler/mir/async_lower.ax`**: kept from the Round 2 patch (fixed duplicate `TY_PANIC_UNWIND` import in `init.ax`), and updated `own_once_help` + `own_captured_is_mut` so an owned capture that the closure body assigns to (`is_mut`) emits the ADR-0070 D3 help: ``to call it more than once, move the value into a local first: `let old = w;` and then `w = ..old..` `` (both in `own_report_once` and `once_report`). Typeck's own `AX_TRAIT_UNSATISFIED_BOUND` in `compiler/types/check/calls.ax` is outside T558i's `paths` and left for T558r.
+
+### Audit of `ClosureCapture.mode` writes (ADR-0070 D1)
+Search of `git diff -- compiler/` for `.mode =`:
+- `compiler/types/check/exprs.ax` (`check_expr_closure`): initial mode assigned by typeck (`CAP_COPY`, `CAP_MOVE`, `CAP_MUT_VIEW`, or `CAP_VIEW`).
+- `compiler/own/unsafe.ax` (`capture_set`): guarded by `mode == CAP_MOVE || (cur == CAP_COPY && mode == CAP_VIEW && !type_is_copy(...))`; any other transition emits `AX_ICE_INTERNAL` and returns without writing.
+No code path can turn `CAP_MOVE` into a view, `mut_view`, or copy.
+
+### Audit of caches by `TypeId` or closure (ADR-0070 D2, point 6)
+Every cache in `compiler/` that reads a capture mode directly or via `type_copy_facts` / `type_is_copy` / layout:
+- `DropNeedsCache.states` (`compiler/mir/drop.ax`, `thir.interner.scratch[2].fields`): **cleared here** by `drop_needs_cache_reset` inside `capture_set` on every mode change (`DropNeedsCache.copy_states` records only struct `@derive(Copy)` facts and does not depend on closure capture modes).
+- `X64TypeLayoutCache` (`compiler/target/x64/isel.ax`, `thir.interner.scratch[2].args`): **filled only after the decision** (x64 instruction selection runs after ownership/MIR/LIR).
+- `BackendSymCache` (`compiler/backend/session.ax`) and `LirSymCache` (`compiler/lir/builder.ax`): **filled only after the decision** (LIR/backend symbol lookups run after ownership).
+- `UnsafeChecker.once_clean` and `UnsafeChecker.once_cache` (`compiler/own/unsafe.ax`): **filled only after the decision** (`own_decide_captures` completes before `unsafe_check_item` populates them).
+- `type_copy_facts` / `type_is_copy` (`compiler/types/types.ax`): **not cached** (recomputed from `AxType.captures` on each call).
+
+### Tests & T558r deferrals
+- Omitted the 8 T558r run tests from `new-files.tar` (`refill_arg`, `refill_fn_mut`, `refill_fn_mut_send`, `refill_in_thread`, `refill_paths`, `refill_stays`, `qa_fn_mut_refill`; `unwind_first_abort` replaced with `--panic abort` + `let old = w; w = step(old);` body) plus 1 additional run test that fails *only* because an owned refilling closure (`w0 = step(w0)`) is called twice:
+  - `tests/run/closure_capture/caps_70_moved.ax` (deferred to T558r; remains in `_workspaces/parked/T558i-round2/new-files.tar`).
+- Updated `tests/run/closure_capture/qa_async_beside.ax` expected stdout to `a d8 d9 g d10 end ` (verified identical to HEAD; Round 2 expected `a d8 g d10 d9 end ` only because Round 2 lowered `w = step(w)` to `mut_view`).
+- Added new tests:
+  - `tests/run/closure_capture/refill_local.ax` (`let old = w; w = step(old);`, `w = w.next()`, `let old = z; ... drop(old); z = nx;` called repeatedly, passed as `FnMut`, and called from another closure).
+  - `tests/run/closure_capture/unwind_first_abort.ax` (`let old = w; w = step(old);` under `--panic abort`).
+  - `tests/ui/closure_capture/refill_owned_err.ax`, `tests/ui/closure_capture/refill_owned_drop_err.ax`, `tests/ui/closure_capture/refill_owned_fn_mut_err.ax` (exact code, line, and verified ADR-0070 D3 help text).
+- Updated outdated view/stays comments in `tests/ui/closure_capture/refill_conflict_err.ax` and `tests/ui/closure_capture/refill_fn_mut_send_err.ax`.
+- Changes required in `std/`, `examples/`, or `compiler/` to satisfy the new rule: none.
+
+### Checks (Round 3, in `build-snap-T558i` on HEAD `0ed6219a`)
+- `python tools/build_axiomc.py --stage 3 --out build`: `FIXED-POINT (O1) OK` (`sha256=32e13923ce10032e8cca688fd872c4724e3f171c49c96af636a36716017a7147`, 11175936 bytes, `peak_ws=951.6MB`), `STAGE0-GUARD OK`, `BUILD-AXIOMC OK`.
+- `python tools/axtest.py --compiler build/axiomc2.exe -j 2 --no-cache ui/closure_capture run/closure_capture ui/drop_uses_view run/drop_uses_view selfhost/own_mir_verify run/copy_generic run/async ui/async`: `TOTAL 723 PASS 720 FAIL 0 SKIP 0 XFAIL 3`, `WEAK-NATIVE 0`.
+- `python tools/axtest.py --compiler build/axiomc2.exe -j 2 --smoke`: `TOTAL 59 PASS 59 FAIL 0 SKIP 0 XFAIL 0`, `WEAK-NATIVE 0`.
+- `examples/{grep,json_fmt,wc}/main.ax -O1`: all 3 built with exit 0.
+- Differential fuzz check (`320` programs: 200 escape/wrapper/Drop-guard/`async fn` + 120 random closure bodies, interp + `-O0`/`-O1` sample vs HEAD `axiomc2_O1_97865cc92708c5ef.exe`): `REGRESSIONS=0`, 0 ICEs; every program refused by T558i and accepted by HEAD dropped wrongly at HEAD (the 4 `esc` view-to-thread leaks and trailing-`return` verifier mismatch reproduce identically on HEAD and are out-of-scope T558m / generator artifacts).
+- `python tools/archcheck.py`: `292 files scanned, 0 violations`.
+
 ## Files changed
 
 - _workspaces/reports/T558i-report.md
 - compiler/lir/builder.ax
 - compiler/mir/async_lower.ax
+- compiler/mir/drop.ax
 - compiler/own/init.ax
 - compiler/own/unsafe.ax
-- compiler/traits/solver.ax
 - compiler/types/check/exprs.ax
 - compiler/types/types.ax
 - tests/run/closure_capture/caps_200_first.ax
@@ -375,7 +426,6 @@ must give the same result, only slower). 33, 39, 43, 49 and 55 are a second net;
 - tests/run/closure_capture/caps_65_middle.ax
 - tests/run/closure_capture/caps_65_nested.ax
 - tests/run/closure_capture/caps_65_read.ax
-- tests/run/closure_capture/caps_70_moved.ax
 - tests/run/closure_capture/caps_81_paths.ax
 - tests/run/closure_capture/chain.ax
 - tests/run/closure_capture/chain_read.ax
@@ -427,21 +477,19 @@ must give the same result, only slower). 33, 39, 43, 49 and 55 are a second net;
 - tests/run/closure_capture/param_in_closure.ax
 - tests/run/closure_capture/part.ax
 - tests/run/closure_capture/part_refill.ax
+- tests/run/closure_capture/qa_async_beside.ax
+- tests/run/closure_capture/qa_async_not_called.ax
+- tests/run/closure_capture/qa_async_one_way.ax
 - tests/run/closure_capture/qa_async_paths.ax
-- tests/run/closure_capture/qa_fn_mut_refill.ax
+- tests/run/closure_capture/qa_drop_starts_thread.ax
 - tests/run/closure_capture/qa_paths.ax
 - tests/run/closure_capture/qa_thread_nested.ax
 - tests/run/closure_capture/recursive.ax
-- tests/run/closure_capture/refill_arg.ax
-- tests/run/closure_capture/refill_fn_mut.ax
-- tests/run/closure_capture/refill_fn_mut_send.ax
-- tests/run/closure_capture/refill_in_thread.ax
 - tests/run/closure_capture/refill_leaves.ax
+- tests/run/closure_capture/refill_local.ax
 - tests/run/closure_capture/refill_outlives.ax
 - tests/run/closure_capture/refill_outlives_call.ax
-- tests/run/closure_capture/refill_paths.ax
 - tests/run/closure_capture/refill_scoped_inner.ax
-- tests/run/closure_capture/refill_stays.ax
 - tests/run/closure_capture/refill_to_thread.ax
 - tests/run/closure_capture/refill_trait_method.ax
 - tests/run/closure_capture/returned.ax
@@ -510,6 +558,7 @@ must give the same result, only slower). 33, 39, 43, 49 and 55 are a second net;
 - tests/ui/closure_capture/move_in_loop_err.ax
 - tests/ui/closure_capture/param_in_closure_err.ax
 - tests/ui/closure_capture/passed_twice_err.ax
+- tests/ui/closure_capture/qa_guard_calls_moved_err.ax
 - tests/ui/closure_capture/refill_awaited_err.ax
 - tests/ui/closure_capture/refill_branch_err.ax
 - tests/ui/closure_capture/refill_conflict_err.ax
@@ -517,6 +566,9 @@ must give the same result, only slower). 33, 39, 43, 49 and 55 are a second net;
 - tests/ui/closure_capture/refill_fn_value_err.ax
 - tests/ui/closure_capture/refill_hidden_err.ax
 - tests/ui/closure_capture/refill_loop_err.ax
+- tests/ui/closure_capture/refill_owned_drop_err.ax
+- tests/ui/closure_capture/refill_owned_err.ax
+- tests/ui/closure_capture/refill_owned_fn_mut_err.ax
 - tests/ui/closure_capture/refill_part_fn_mut_err.ax
 - tests/ui/closure_capture/refill_pointer_err.ax
 - tests/ui/closure_capture/refill_return_err.ax
@@ -535,4 +587,4 @@ must give the same result, only slower). 33, 39, 43, 49 and 55 are a second net;
 - tests/ui/closure_capture/unwind_step_err.ax
 - tests/ui/closure_capture/used_after_err.ax
 
-STATUS: COMPLETE round=2
+STATUS: COMPLETE round=0

@@ -277,3 +277,62 @@ waiting loop was too long; it is shorter now and was run again by hand (table of
 - _workspaces/reports/T558i-qa.md
 
 VERDICT: FAIL round=2
+
+## Round 0 (ADR-0070 rescope)
+
+Snapshot `build-snap-T558i` on HEAD `0ed6219` + T558i's 181 changed files (bundles regenerated; `build/axiomc2.exe` built at `-O1` fixed point: `axiomc2.exe` == `axiomc3.exe` == `axiomc2_O1.exe` == `axiomc3_O1.exe`, `sha256=32E13923CE10032E8CCA688FD872C4724E3F171C49C96AF636A36716017A7147`).
+
+### ADR-0070 acceptance verification
+
+1. **Monotonicity rule (ADR-0070 D1):**
+   - `compiler/traits/solver.ax`: identical to HEAD (`capture_open_mode` removed).
+   - `compiler/types/types.ax:142-146`: `ClosureCapture.lent` removed.
+   - `compiler/own/unsafe.ax`: all lowering and escape-analysis code (`DECIDE_*`, `DecideRun`, `capture_settle`, `stay_*`) removed; `own_decide_captures` is a single inner-first pass calling `capture_decide` (skipping `CAP_MOVE`, raising only via `capture_walk`).
+   - `capture_set` (`compiler/own/unsafe.ax:6797-6818`): enforces `mode == CAP_MOVE || (cur == CAP_COPY && mode == CAP_VIEW && !type_is_copy(...))`; any other transition emits `AX_ICE_INTERNAL` (`capture_ice_mode`) and returns without writing.
+   - Full grep of `.mode =` across `compiler/`: only initial assignment (`compiler/types/check/exprs.ax:1789,1794,1800`, and boundary raise to `CAP_MOVE` at `:3739`), `capture_set` (`compiler/own/unsafe.ax:6814`), and monomorphization copy (`compiler/traits/mono.ax:744`). No code path turns `CAP_MOVE` into a view, `mut_view`, or copy.
+   - Non-blocking style nit: a comment in `compiler/own/unsafe.ax` above `own_decide_captures` still mentions `ClosureCapture.lent`.
+
+2. **Cache invalidation (ADR-0070 D2):**
+   - `compiler/mir/drop.ax:568-578`: `drop_needs_cache_reset(thir)` zeroes `DropNeedsCache.states` while preserving `copy_states`.
+   - Called on every mode change inside `capture_set` (`compiler/own/unsafe.ax:6816`).
+   - Audited all `interner.scratch` and `TypeId`/closure caches across `compiler/`: `DropNeedsCache.states` (cleared here), `X64TypeLayoutCache` (`compiler/target/x64/isel.ax`), `BackendSymCache` (`compiler/backend/session.ax`), `LirSymCache` (`compiler/lir/builder.ax`), `UnsafeChecker.once_clean`/`once_cache` (`compiler/own/unsafe.ax`) are all populated strictly after `own_decide_captures`; `type_copy_facts`/`type_is_copy` are not cached. Matches the table in `T558i-report.md`.
+
+3. **Diagnostic help (ADR-0070 D3):**
+   - Verified real `build/axiomc2.exe check --std-root std` output:
+     - `tests/ui/closure_capture/refill_owned_err.ax`: `error[AX_MOVE_USE_AFTER_MOVE]` at `20:13`, `= help: to call it more than once, move the value into a local first: `let old = w;` and then `w = ..old..``
+     - `tests/ui/closure_capture/refill_owned_drop_err.ax`: `error[AX_MOVE_USE_AFTER_MOVE]` at `18:13`, `= help: to call it more than once, move the value into a local first: `let old = w;` and then `w = ..old..``
+     - `tests/ui/closure_capture/refill_owned_fn_mut_err.ax`: `error[AX_TRAIT_UNSATISFIED_BOUND]` at `23:5` and `28:5` (emitted by typeck `compiler/types/check/calls.ax`, outside T558i paths and deferred to T558r per task spec point 8; `once_report` in `compiler/own/unsafe.ax:4751` passes `own_captured_is_mut(t)` to `own_once_help` for raised closures).
+
+4. **Tests & native-evidence spot-proof:**
+   - All 172 own tests under `tests/run/closure_capture` and `tests/ui/closure_capture` (including `qa_drop_starts_thread`, `qa_async_one_way`, `qa_async_not_called`, `qa_async_beside`, `ui/qa_guard_calls_moved_err`, `refill_local.ax`, `unwind_first_abort.ax`) PASS with `0 WEAK-NATIVE`.
+   - Native mutation spot-proof (in snapshot only, restored afterwards): mutated `d22 d15 d8 ` -> `d22 d15 d999 ` in `tests/run/closure_capture/refill_local.ax`, ran `python tools/axtest.py --compiler build/axiomc2.exe --no-cache run/closure_capture/refill_local.ax` -> `TOTAL 3 PASS 0 FAIL 3` (failed in `interp`, `native`, and `native-O1` at byte 77); restored from main tree and re-ran -> `TOTAL 3 PASS 3 FAIL 0 SKIP 0 XFAIL 0`, `WEAK-NATIVE 0`.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `python .claude/skills/axiom-tasks/scripts/taskctl.py changes T558i` | exit 0, 0 `REFUSED` lines (182 files staged; `qa_fn_mut_refill.ax` deferred to T558r and ignored) |
+| `python ../.claude/skills/axiom-tasks/scripts/harness_check.py` (in snapshot) | `HARNESS OK` (exit 0) |
+| `python tools/archcheck.py` (in snapshot) | `archcheck: 292 files scanned, 0 violations` (exit 0) |
+| `python tools/taskgate.py --task T558i --compiler build/axiomc2.exe --build-dir build --exclude-requires axiom0-internal -j 2 --cache-dir "D:\projects\compiler\new lang\_workspaces\artifacts\axtest-cache" --json-out _workspaces/artifacts/taskgate-T558i-qa-r0.json` | `TASKGATE T558i exit=0` (16m59s) |
+
+### Taskgate summary
+
+- Planned: `1039 ids (own 172, affected 1009, smoke 38; deduplicated), 31 under selfhost/` (21 heavy selfhost ids deferred to periodic full run; `unmatched changed files: none`)
+- `axtest`: `TOTAL 1730 PASS 1713 FAIL 0 SKIP 17 XFAIL 0` (exit 0)
+- `WEAK-NATIVE`: `30 in the run; 0 in the task's own/changed tests`
+- `Baseline`: `BASELINE OK`, `Failing ids: none`
+- `Cache`: `CACHED 0, miss 583, uncacheable 456, stored 561, dep_source exact, mismatch none`
+- `archcheck`: `292 files scanned, 0 violations`
+- `smoke-check (tests/smoke.list)`: `OK`
+- `memgate` (`tools/memgate.py`, corpus small, milestone M2): `MEMGATE PASS (5 workload(s))` (exit 0, 9.1 s)
+
+| workload | arenas MiB (vs baseline) | heap_peak MiB | rss MB (vs baseline) | cap | status |
+|---|---|---|---|---|---|
+| b1_hello_O0 | 0.13 (+1.7 %) | 0.85 (+0.1 %) | 10.8 (-6.1 %) | rss_mb<=32 | PASS |
+| b1_hello_O1 | 0.13 (+1.7 %) | 0.85 (+0.1 %) | 10.9 (-6.8 %) | rss_mb<=32 | PASS |
+| b2_json_fmt_O1 | 13.28 (-0.4 %) | 24.69 (+0.5 %) | 37.5 (-2.8 %) | rss_mb<=64 | PASS |
+| b3_intrinsic_ops_O1 | 17.63 (+0.2 %) | 45.85 (+0.2 %) | 58.0 (-1.7 %) | rss_mb<=128 | PASS |
+| b4_gen_large_O1 | 8.34 (+1.5 %) | 27.40 (+1.7 %) | 51.9 (-13.9 %) | rss_mb<=192 | PASS |
+
+VERDICT: PASS round=0
