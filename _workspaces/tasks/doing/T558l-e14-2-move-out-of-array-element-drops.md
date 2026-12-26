@@ -10,7 +10,7 @@ depends: [T558i]
 priority: 10
 status: doing
 attempts: 1
-paths: [compiler/diag, compiler/mir/async_lower.ax, compiler/mir/drop.ax, compiler/own, tests/run/array_move, tests/ui/array_move]
+paths: [compiler/diag, compiler/mir/async_lower.ax, compiler/mir/drop.ax, compiler/own, tests/run/array_move, tests/ui/array_move, tests/ui/closure_capture/element_err.ax, tests/ui/own_index_moved/qa_explicit_drop_then_index_write.ax]
 spec: [spec/SPEC-10-ownership.md, spec/diagnostics.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-26 12:49:50
