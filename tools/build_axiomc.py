@@ -33,13 +33,21 @@ Python 3 standard library only.
 6. Stage-1 bundle (T794): by default axiom0 compiles the reduced bundle (functions a compiler build never executes
    are stubs, see tools/bootstrap.py); stage 2/3 compile the complete bundle. `--full-stage1-bundle` restores the old
    behaviour; a failure the reduction can explain falls back to it with a WARNING.
+7. Repository seed (T651h): `bootstrap/seed/` holds the compiler for x86_64-linux of one recorded commit, so that
+   a clean Linux machine needs nothing else (bootstrap.unpack_repo_seed checks its hash before the first run).
+   `--verify-seed` and `--refresh-seed [<commit>]` (Windows) rebuild it from that commit in a temporary worktree
+   and compare or rewrite; see bootstrap/seed/README.md.
 """
 
 import argparse
+import hashlib
+import json
+import lzma
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -264,6 +272,112 @@ def ensure_stage0(out_dir, root, explicit_stage0=None, cc="clang", build_type="R
     return cand
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# The repository seed (T651h).
+# ---------------------------------------------------------------------------------------------------------------
+
+SEED_TARGET = "x86_64-linux"
+# How the seed is made from a checkout of the recorded commit (also written to seed.json).
+SEED_BUILD_ARGS = ["--full-chain", "--target", SEED_TARGET]
+SEED_BUILD_COMMANDS = [
+    "git worktree add --detach <dir> <source_commit>",
+    "python <dir>/tools/build_axiomc.py --out <build> " + " ".join(SEED_BUILD_ARGS),
+    "xz -9e <build>/linux/axiomc",
+]
+
+
+def _git(root, *args):
+    r = subprocess.run(["git", "-C", root, "-c", "core.longpaths=true"] + list(args), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        raise bootstrap.SeedError("git %s failed: %s" % (args[0], r.stderr.decode("utf-8", "replace").strip()))
+    return r.stdout.decode("utf-8", "replace").strip()
+
+
+def private_paths(data, paths):
+    """The local paths that occur in `data` (the repository is public): `paths` and any home or mount directory."""
+    needles = ["/home/", "/mnt/", "\\Users\\", "/Users/"]
+    for p in paths:
+        needles += [p.replace("\\", "/"), p.replace("/", "\\")]
+    low = data.lower()
+    return sorted(set(n for n in needles if len(n) > 3 and n.lower().encode("utf-8") in low))
+
+
+def write_seed_files(root, data, commit):
+    """Write `bootstrap/seed/<name>.xz` and `seed.json` for the compiler `data` built from `commit`."""
+    packed_path = os.path.join(root, *bootstrap.REPO_SEED_REL.split("/"))
+    info_path = os.path.join(root, *bootstrap.REPO_SEED_JSON_REL.split("/"))
+    packed = lzma.compress(data, preset=9 | lzma.PRESET_EXTREME)
+    info = {
+        "file": os.path.basename(packed_path),
+        "target": SEED_TARGET,
+        "source_commit": commit,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+        "packed_sha256": hashlib.sha256(packed).hexdigest(),
+        "packed_size": len(packed),
+        "build_commands": SEED_BUILD_COMMANDS,
+    }
+    os.makedirs(os.path.dirname(packed_path), exist_ok=True)
+    text = (json.dumps(info, indent=2) + "\n").encode("utf-8")
+    for path, content in ((packed_path, packed), (info_path, text)):
+        with open(path + ".tmp", "wb") as f:
+            f.write(content)
+        os.replace(path + ".tmp", path)
+    return info
+
+
+def build_seed_from_commit(root, commit, work):
+    """Build the Linux compiler of `commit` in a temporary worktree under `work` and return its bytes."""
+    src = os.path.join(work, "src")
+    out = os.path.join(work, "build")
+    _git(root, "worktree", "add", "--detach", src, commit)
+    try:
+        cmd = [sys.executable, os.path.join(src, "tools", "build_axiomc.py"), "--out", out,
+               "--cache-dir", os.path.join(work, "cache")] + SEED_BUILD_ARGS
+        sys.stdout.flush()
+        rc = subprocess.run(cmd, cwd=src, stdin=subprocess.DEVNULL).returncode
+        if rc != 0:
+            raise bootstrap.SeedError("the build of %s failed with exit code %d" % (commit, rc))
+        with open(os.path.join(out, "linux", "axiomc"), "rb") as f:
+            return f.read()
+    finally:
+        _git(root, "worktree", "remove", "--force", src)
+
+
+def verify_seed(root):
+    """`--verify-seed`: the packed file unpacks to the recorded hash, and the recorded commit builds that hash."""
+    with tempfile.TemporaryDirectory(prefix="axiom-seed-", ignore_cleanup_errors=True) as work:
+        if not bootstrap.repo_seed_present(root):
+            raise bootstrap.SeedError("no %s" % bootstrap.REPO_SEED_REL)
+        bootstrap.unpack_repo_seed(root, work)
+        info_path = os.path.join(root, *bootstrap.REPO_SEED_JSON_REL.split("/"))
+        with open(info_path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+        commit, want = info.get("source_commit"), info["sha256"].lower()
+        if not commit:
+            raise bootstrap.SeedError('no "source_commit" in %s' % info_path)
+        got = hashlib.sha256(build_seed_from_commit(root, commit, work)).hexdigest()
+    if got != want:
+        raise bootstrap.SeedError("wrong hash, refused: commit %s builds sha256 %s but seed.json says %s"
+                                  % (commit, got, want))
+    print("VERIFY-SEED OK: commit %s builds the repository seed (sha256=%s)" % (commit, got))
+
+
+def refresh_seed(root, rev):
+    """`--refresh-seed`: build the compiler of `rev` (a commit of this branch) and write both seed files."""
+    commit = _git(root, "rev-parse", "--verify", rev + "^{commit}")
+    _git(root, "merge-base", "--is-ancestor", commit, "HEAD")
+    with tempfile.TemporaryDirectory(prefix="axiom-seed-", ignore_cleanup_errors=True) as work:
+        data = build_seed_from_commit(root, commit, work)
+        found = private_paths(data, [work, root, os.path.expanduser("~")])
+    if found:
+        raise bootstrap.SeedError("refused: the compiler contains local paths: %s" % ", ".join(found))
+    info = write_seed_files(root, data, commit)
+    print("REFRESH-SEED OK: commit %s, %d bytes (%d packed), sha256=%s"
+          % (commit, info["size"], info["packed_size"], info["sha256"]))
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -326,11 +440,38 @@ def main(argv=None):
         action="store_true",
         help="Build self-hosted stages with --low-memory per-module compilation (ADR-0064 D5 / B6)",
     )
+    seed_mode = ap.add_mutually_exclusive_group()
+    seed_mode.add_argument(
+        "--verify-seed",
+        action="store_true",
+        help="Windows: rebuild the commit recorded in bootstrap/seed/seed.json and compare the hashes (nothing else)",
+    )
+    seed_mode.add_argument(
+        "--refresh-seed",
+        nargs="?",
+        const="HEAD",
+        metavar="COMMIT",
+        help="Windows: write bootstrap/seed/ anew from a commit of this branch (default HEAD; nothing else)",
+    )
     args = ap.parse_args(argv)
 
     root = os.path.abspath(args.root)
     out_dir = os.path.abspath(args.out or os.path.join(root, "build"))
     has_stage0 = bootstrap.host_has_stage0()
+    if args.verify_seed or args.refresh_seed:
+        if not has_stage0:
+            print("build_axiomc: error: %s needs axiom0, which only a Windows host has"
+                  % ("--verify-seed" if args.verify_seed else "--refresh-seed"), file=sys.stderr)
+            return 2
+        try:
+            if args.verify_seed:
+                verify_seed(root)
+            else:
+                refresh_seed(root, args.refresh_seed)
+        except (bootstrap.SeedError, OSError, ValueError, KeyError) as exc:
+            print("build_axiomc: error: %s" % exc, file=sys.stderr)
+            return 1
+        return 0
     if args.target and has_stage0 and args.stage < 2:
         print("build_axiomc: error: --target needs --stage 2 or 3", file=sys.stderr)
         return 2
