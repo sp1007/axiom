@@ -642,18 +642,20 @@ self-hosting). [tasks/0476 §49]
 ## 9. Patterns
 
 ```ebnf
-Pattern    = PatNoOr , { "|" , PatNoOr } ;
-PatNoOr    = "_" | RangePat | LiteralPat | BindingPat | PathPat | TuplePat ;
-BindingPat = "mut" , IDENT ;
-PathPat    = PatPath , [ "(" , [ Pattern , { "," , Pattern } , [ "," ] ] , ")" | "{" , [ FieldPats ] , "}" ] ;
-PatPath    = ( IDENT | "Self" ) , { "." , IDENT } ;
-FieldPats  = ".." | FieldPat , { Sep , FieldPat } , [ Sep , ".." ] , [ Sep ] ;
-FieldPat   = IDENT , [ ":" , Pattern ] | "mut" , IDENT ;
-TuplePat   = "(" , ")" | "(" , Pattern , ")" | "(" , Pattern , "," , [ Pattern , { "," , Pattern } , [ "," ] ] , ")" ;
-LiteralPat = PatNumber | CHAR | "true" | "false" ;
-RangePat   = RangeBound , ( "..=" | ".." ) , RangeBound ;
-RangeBound = PatNumber | CHAR ;
-PatNumber  = [ "-" ] , INT ;
+Pattern       = PatNoOr , { "|" , PatNoOr } ;
+PatNoOr       = "_" | RangePat | LiteralPat | BindingPat | PathPat | TuplePat | ArrayPat ;
+BindingPat    = "mut" , IDENT ;
+PathPat       = PatPath , [ "(" , [ Pattern , { "," , Pattern } , [ "," ] ] , ")" | "{" , [ FieldPats ] , "}" ] ;
+PatPath       = ( IDENT | "Self" ) , { "." , IDENT } ;
+FieldPats     = ".." | FieldPat , { Sep , FieldPat } , [ Sep , ".." ] , [ Sep ] ;
+FieldPat      = IDENT , [ ":" , Pattern ] | "mut" , IDENT ;
+TuplePat      = "(" , ")" | "(" , Pattern , ")" | "(" , Pattern , "," , [ Pattern , { "," , Pattern } , [ "," ] ] , ")" ;
+ArrayPat      = "[" , [ ArrayPatElem , { "," , ArrayPatElem } , [ "," ] ] , "]" ;
+ArrayPatElem  = Pattern | ".." ;
+LiteralPat    = PatNumber | CHAR | "true" | "false" ;
+RangePat      = RangeBound , ( "..=" | ".." ) , RangeBound ;
+RangeBound    = PatNumber | CHAR ;
+PatNumber     = [ "-" ] , INT ;
 ```
 
 **AXS-GRM-090 — Where patterns occur.** `let`, `let … else`, `if let`, `while let`, `for`, and
@@ -680,6 +682,8 @@ integer or character bounds: `'a'..='z'`, `0..10`, `b'0'..=b'9'`. [ADR-0004 §7;
 `Shape.Rect { w, h }`; `..` (last) ignores the remaining fields. [tasks/0476 §115-116]
 
 **AXS-GRM-097 — Tuple patterns.** `()`, `(p)` (grouping), `(p,)`, `(a, b)`.
+
+**AXS-GRM-097a — Array patterns.** `[]`, `[a, b]`, `[a, _, c]`, `[a, ..]`, `[.., b]`, `[a, .., b]`, `[..]`. At most one `..` rest wildcard may appear in an array pattern (a second `..` is a parse error). Matches fixed-size `[N]T` arrays (exact length without `..`; `prefix + suffix <= N` with `..`); unmatched elements covered by `_` or `..` are dropped once when the array is consumed by value. Implemented by T558s. [REQ-PAT-127, REQ-PAT-231]
 
 **AXS-GRM-098 — Or-patterns.** `p | q | r`, at the top of a pattern or nested inside parentheses,
 tuple, variant and field patterns. No leading `|`. [tasks/0476 §118; ADR-0004 §7]

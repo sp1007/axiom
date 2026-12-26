@@ -63,6 +63,7 @@ The same happens in methods (`self.r` with `self: view<Self>`), with a view stor
 - `mut_view` places (T590), array elements and `[e; N]` (T593), plain non-`Copy` structs without destructor (T594).
 
 ## Notes
+- `AX_MOVE_OUT_OF_PLACE` is defined in `compiler/diag/code.ax` by T558l (if already present when T589 runs, reuse it).
 - `compiler/` has few droppable types (`Arena`, `CoffBuf`, `ObjModel`, `Vec`, `String`, `Box`). If a compiler file outside `paths:` breaks the rule, ask the
   orchestrator to extend `paths:` instead of weakening the check.
 - The number of explained codes and the list of codes are pinned by tests; search `tests` for the last added code.

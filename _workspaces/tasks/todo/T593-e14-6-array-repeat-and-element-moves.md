@@ -44,3 +44,4 @@ SPEC-10 AXS-OWN-008 for owner-like types (predicate of T589). At HEAD `ca4bba63`
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-25 architect (arch-findings-1225): depends += T558l, which refuses the last row of the table for every element that needs a drop; here remain `[e; N]` and `mut_view` elements
+- 2026-12-26 architect (unblock-T558l): array destructuring patterns (`let [x, y] = a`) are implemented by T558s (not a prerequisite for T593; if T558s is not yet done, T593 only preserves whole-array moves and iteration by value)
