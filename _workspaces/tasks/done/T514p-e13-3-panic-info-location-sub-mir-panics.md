@@ -8,14 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: [T514c, T558a]
 priority: 12
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/lir, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/target/x64/isel.ax, tests/link/freestanding_panic_info_glue]
 locks: [compiler/types/types.ax, compiler/driver/pipeline.ax]
 spec: [spec/SPEC-52-freestanding-runtime-composition.md, spec/decisions/ADR-0058-returned-views-alloc-dispatch-panic-info.md, spec/decisions/ADR-0004-self-host-subset-additions.md, 0143, tasks/0359]
 covers: [REQ-OWNER-011, REQ-RT-018]
-started: 2026-12-14 05:03:06
+started: 2026-12-26 16:23:24
 unblocks: 1
+finished: 2026-12-26 17:41:56
 ---
 # T514p — `PanicInfo` for sub-MIR panic sites
 
@@ -79,3 +80,5 @@ Today they pass the message only, with an empty file and zero line/col (T514c re
 - 2026-12-14 05:09:35 unblocked (cycle 1) 
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558a (memory-safety fix that owns `compiler/types/types.ax`)
 - 2026-12-26 orchestrator: priority -> 12 (owner request: close near-complete P13 phase early)
+- 2026-12-26 16:23:24 started (attempt 1) T514p-impl
+- 2026-12-26 17:41:56 accepted by QA -> done

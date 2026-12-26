@@ -4,6 +4,7 @@ module compiler.lir.builder
 
 use compiler.kernel.arena.Arena
 use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.FileId
 use compiler.kernel.id.StrId
 use compiler.kernel.id.SymbolId
 use compiler.kernel.id.TypeId
@@ -11,6 +12,9 @@ use compiler.kernel.interner.StrInterner
 use compiler.kernel.interner.StrView
 use compiler.kernel.interner.interner_get
 use compiler.source.manager.SourceDatabase
+use compiler.source.manager.source_db_line_col
+use compiler.source.manager.source_db_path
+use compiler.source.span.Span
 use compiler.syntax.ast.BINOP_ADD
 use compiler.syntax.ast.BINOP_BITAND
 use compiler.syntax.ast.BINOP_BITOR
@@ -646,6 +650,12 @@ pub struct LirBuilder {
     pub uses_vec128: bool,
     pub uses_vec256: bool,
     pub max_slot_align: u32,
+    // T514p (SPEC-52 AXS-FRE-011 item 3, ADR-0058 D3): current MIR statement span and freestanding PanicInfo
+    // forwarding state (0 = unresolved, 1 = off, 2 = on) for sub-MIR asserts (`lb_emit_simd_assert`, async glue).
+    pub cur_span: Span,
+    pub pi_state: u8,
+    pub pi_handler: *mut HirItem,
+    pub pi_param_count: usize,
 }
 
 unsafe fn vreg_id_at(base: *mut LirVRegId, idx: usize) -> *mut LirVRegId {
@@ -3158,6 +3168,10 @@ pub fn lir_build_placed_redirect_helper(
         uses_vec128: false,
         uses_vec256: false,
         max_slot_align: 0u32,
+        cur_span: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
+        pi_param_count: 0,
     };
     let c = lb_get_sym_cache(view(probe));
     if (c as usize) == 0 || (unsafe { (*c).placed_count }) == 0 {
@@ -3246,6 +3260,10 @@ pub fn lir_build_placed_redirect_helper(
         uses_vec128: false,
         uses_vec256: false,
         max_slot_align: 0u32,
+        cur_span: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
+        pi_param_count: 0,
     };
 
     let callee_v = make_vreg(mut_view(b), usize_ty);
@@ -3639,6 +3657,10 @@ pub fn lir_build_placed_slots_init_helper(
         uses_vec128: false,
         uses_vec256: false,
         max_slot_align: 0u32,
+        cur_span: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
+        pi_param_count: 0,
     };
     let c = lb_get_sym_cache(view(probe));
     let pcnt = if (c as usize) != 0 { unsafe { (*c).placed_count } } else { 0 };
@@ -3726,6 +3748,10 @@ pub fn lir_build_placed_slots_init_helper(
         uses_vec128: false,
         uses_vec256: false,
         max_slot_align: 0u32,
+        cur_span: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
+        pi_param_count: 0,
     };
 
     let mut i: usize = 0;
@@ -4957,6 +4983,12 @@ fn lb_emit_simd_assert(b: mut_view<LirBuilder>, cond_ok: u32, msg: Str) {
         let fin_bb = b.cur_bb;
         finish_switch1_bb(mut_view(*b), fin_bb, cond_ok, 0u64, pbb as u32, next_bb as u32);
         lb_emit_panic_block(mut_view(*b), pbb, msv.ptr, msv.len, 0u32);
+    } else if lb_pi_enabled(mut_view(*b)) {
+        let pbb = add_lir_bb(mut_view(*b));
+        let fin_bb = b.cur_bb;
+        let sp = b.cur_span;
+        finish_switch1_bb(mut_view(*b), fin_bb, cond_ok, 0u64, pbb as u32, next_bb as u32);
+        lb_emit_panic_info_block(mut_view(*b), pbb, msv.ptr, msv.len, sp);
     } else {
         let bb_ptr = finish_bb_insts(mut_view(*b), b.cur_bb);
         unsafe {
@@ -7520,6 +7552,7 @@ fn lb_local_dead_after_call(b: mut_view<LirBuilder>, start_bb: u32, loc_v: u32, 
         let mut j: usize = 0;
         while j < stmt_cnt {
             let stmt = unsafe { mir_stmt_at(stmts, j) };
+            b.cur_span = unsafe { (*stmt).span };
             let sk = unsafe { (*stmt).kind };
             if sk == MIR_STMT_ASSIGN {
                 if unsafe { lb_rvalue_mentions_local(view((*stmt).rvalue), loc_v) } {
@@ -8056,6 +8089,128 @@ fn lb_emit_panic_block(b: mut_view<LirBuilder>, pbb: usize, msg_ptr: *const u8, 
     let str_ty: u32 = unsafe { (*b.interner).t_str.v };
     let sv = emit_const_str(mut_view(*b), msg_ptr, msg_len, str_ty);
     lb_emit_rt_call(mut_view(*b), "__ax_unwind_raise", 1, sv, LIR_VREG_NONE, unwind_v);
+    finish_jmp_bb(mut_view(*b), pbb, pbb as u32);
+}
+
+// T514p (SPEC-52 AXS-FRE-011 item 3, ADR-0058 D3): whether sub-MIR panics in this body are forwarded directly to a
+// user `@panic_handler` with a stack-allocated `PanicInfo { message, file, line, col }` descriptor (no heap, REQ-RT-018).
+fn lb_pi_enabled(b: mut_view<LirBuilder>) -> bool {
+    if b.pi_state == 0u8 {
+        b.pi_state = 1u8;
+        if (b.interner as usize) != 0 && (b.hir as usize) != 0 && (unsafe { (*b.interner).fixed_unhosted }) {
+            let mut it: *mut HirItem = unsafe { (*b.hir).items };
+            while (it as usize) != 0 {
+                if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).is_panic_handler }) {
+                    let mut pc: usize = 0;
+                    let mut pp = unsafe { (*it).params };
+                    while (pp as usize) != 0 {
+                        pc = pc + 1;
+                        pp = unsafe { (*pp).next };
+                    }
+                    if pc == 0 || pc == 1 {
+                        b.pi_handler = it;
+                        b.pi_param_count = pc;
+                        b.pi_state = 2u8;
+                    }
+                    break;
+                }
+                it = unsafe { (*it).next };
+            }
+        }
+    }
+    b.pi_state == 2u8
+}
+
+// Fills LIR block `pbb` (already added) with a stack-allocated `PanicInfo { message, file, line, col }` (40 bytes,
+// matching `std.core.panic.PanicInfo`) and a direct call to the user's `@panic_handler`.
+fn lb_emit_panic_info_block(b: mut_view<LirBuilder>, pbb: usize, msg_ptr: *const u8, msg_len: usize, sp: Span) {
+    b.cur_bb = pbb;
+    b.cur_inst_count = 0;
+    let h = b.pi_handler;
+    let ph_sym = get_fn_sym_name(view(*b), unsafe { (*h).symbol.v });
+    let ret_ty: u32 = unsafe { (*b.interner).t_never.v };
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let u32_ty: u32 = unsafe { (*b.interner).t_u32.v };
+    let u64_ty: u32 = unsafe { (*b.interner).t_u64.v };
+    let str_ty: u32 = unsafe { (*b.interner).t_str.v };
+    let mut ptys: *mut TypeId = 0 as *mut TypeId;
+    let nargs: usize = b.pi_param_count;
+    if nargs == 1 {
+        let mut line: u32 = 0u32;
+        let mut col: u32 = 0u32;
+        let mut file_ptr = 0 as *const u8;
+        let mut file_len: usize = 0;
+        let db_raw = unsafe { (*b.interner).source_db };
+        if (db_raw as usize) != 0 && sp.file.v != 0u32 {
+            let db = db_raw as *const SourceDatabase;
+            let lsp = Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end };
+            let lc = unsafe { source_db_line_col(view(*db), lsp) };
+            line = lc.line;
+            col = lc.col_chars;
+            let pth = unsafe { source_db_path(view(*db), FileId { v: sp.file.v }) };
+            if pth.len > 0 && (pth.ptr as usize) != 0 {
+                let buf = unsafe { arena_alloc_raw(mut_view(*b.arena), pth.len + 1, 1) };
+                let mut i: usize = 0;
+                while i < pth.len {
+                    let mut ch = unsafe { *(pth.ptr + i) };
+                    if ch == 92u8 {
+                        ch = 47u8;
+                    }
+                    unsafe {
+                        *(buf + i) = ch;
+                    }
+                    i = i + 1;
+                }
+                unsafe {
+                    *(buf + pth.len) = 0u8;
+                }
+                file_ptr = buf as *const u8;
+                file_len = pth.len;
+            }
+        }
+        // 40-byte, 8-byte-aligned slot matching `PanicInfo { message: Str, file: Str, line: u32, col: u32 }`.
+        let info_ty = unsafe { intern_array_ty(mut_view(*b.interner), TypeId { v: u64_ty }, 5u64) };
+        let info_slot = add_lir_slot(mut_view(*b), info_ty.v);
+        if (b.max_slot_align) < 8u32 {
+            b.max_slot_align = 8u32;
+        }
+        let base = emit_stack_addr(mut_view(*b), info_slot);
+        let msg_v = emit_const_str(mut_view(*b), msg_ptr, msg_len, str_ty);
+        emit_store(mut_view(*b), base, msg_v);
+        let file_v = emit_const_str(mut_view(*b), file_ptr, file_len, str_ty);
+        let off16 = emit_const(mut_view(*b), 16u64, usize_ty);
+        let file_addr = emit_offset(mut_view(*b), base, off16);
+        emit_store(mut_view(*b), file_addr, file_v);
+        let off32 = emit_const(mut_view(*b), 32u64, usize_ty);
+        let line_addr = emit_offset(mut_view(*b), base, off32);
+        let line_v = emit_const(mut_view(*b), line as u64, u32_ty);
+        emit_store(mut_view(*b), line_addr, line_v);
+        let off36 = emit_const(mut_view(*b), 36u64, usize_ty);
+        let col_addr = emit_offset(mut_view(*b), base, off36);
+        let col_v = emit_const(mut_view(*b), col as u64, u32_ty);
+        emit_store(mut_view(*b), col_addr, col_v);
+
+        ptys = unsafe { arena_alloc_raw(mut_view(*b.arena), size_of<TypeId>(), align_of<TypeId>()) as *mut TypeId };
+        unsafe { (*typeid_at(ptys, 0)).v = usize_ty; }
+        let ainst = push_new_inst(mut_view(*b), LIR_INST_ABI_ARG);
+        unsafe {
+            (*ainst).dest.v = LIR_VREG_NONE;
+            (*ainst).index = 0u32;
+            (*ainst).val.v = base;
+        }
+    }
+    let callee_ty = unsafe {
+        intern_fn_ty(mut_view(*b.interner), false, StrId { v: 0u32 }, ptys, nargs, TypeId { v: ret_ty })
+    };
+    let call_inst = push_new_inst(mut_view(*b), LIR_INST_CALL);
+    unsafe {
+        (*call_inst).sym_name = ph_sym.ptr;
+        (*call_inst).sym_len = ph_sym.len;
+        (*call_inst).callee_ty.v = callee_ty.v;
+        (*call_inst).dst_addr.v = LIR_VREG_NONE;
+        (*call_inst).callee_vreg.v = LIR_VREG_NONE;
+        (*call_inst).unwind_bb = 0u32;
+    }
     finish_jmp_bb(mut_view(*b), pbb, pbb as u32);
 }
 
@@ -9081,6 +9236,10 @@ pub fn lir_lower_ext_opt(
         uses_vec128: false,
         uses_vec256: false,
         max_slot_align: 0u32,
+        cur_span: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
+        pi_state: 0u8,
+        pi_handler: 0 as *mut HirItem,
+        pi_param_count: 0,
     };
 
     if local_count > 0 {
@@ -9171,6 +9330,7 @@ pub fn lir_lower_ext_opt(
         let mut j: usize = 0;
         while j < stmt_cnt {
             let stmt = unsafe { mir_stmt_at(stmts, j) };
+            b.cur_span = unsafe { (*stmt).span };
             let sk = unsafe { (*stmt).kind };
             if sk == MIR_STMT_ASSIGN {
                 let mut skip_dummy_init = false;
@@ -9267,6 +9427,15 @@ pub fn lir_lower_ext_opt(
                 unsafe {
                     finish_switch1_bb(mut_view(b), fin_bb, cond_vreg, 0u64, pbb as u32, (*mbb).terminator.assert_target.v);
                     lb_emit_panic_block(mut_view(b), pbb, (*mbb).terminator.msg_ptr, (*mbb).terminator.msg_len, uw);
+                }
+            } else if lb_pi_enabled(mut_view(b)) {
+                let pbb = add_lir_bb(mut_view(b));
+                let fin_bb = b.cur_bb;
+                let msp = unsafe { (*mbb).terminator.span };
+                let tsp = if msp.file.v != 0u32 { msp } else { unsafe { (*mbb).terminator.location } };
+                unsafe {
+                    finish_switch1_bb(mut_view(b), fin_bb, cond_vreg, 0u64, pbb as u32, (*mbb).terminator.assert_target.v);
+                    lb_emit_panic_info_block(mut_view(b), pbb, (*mbb).terminator.msg_ptr, (*mbb).terminator.msg_len, tsp);
                 }
             } else {
                 let fin_bb = b.cur_bb;

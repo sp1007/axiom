@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558i]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/own, compiler/types/check, compiler/types/typeck.ax, compiler/traits/solver.ax, tests/ui/thread_capture_escape, tests/run/thread_capture_escape]
 spec: [spec/SPEC-30-concurrency.md, spec/SPEC-32-threads-sync.md, spec/SPEC-10-ownership.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
+started: 2026-12-26 16:23:25
+agent: T558m-impl
 ---
 # T558m — E14.2 — A closure with a view capture reaches a thread through a generic function (use after free in safe code)
 
@@ -56,3 +58,4 @@ The direct forms `spawn(|| ..)`, `spawn(c)` and `spawn(id(|| ..))` are refused c
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the check of T558i, round 1; reproduced)
 - 2026-12-26 architect (unblock-T558i, ADR-0070): route through a `Drop` impl added; T558i no longer turns owned captures into views, so it closes none of these programs
+- 2026-12-26 16:23:25 started (attempt 1) T558m-impl
