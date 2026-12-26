@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T651f]
 priority: 14
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/backend/session.ax, compiler/link, tests/build/std_reach]
 spec: [spec/SPEC-26-windows-artifact-kinds.md, spec/SPEC-27-separate-compilation-linker-v2.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-26 18:17:28
+finished: 2026-12-26 19:55:57
 ---
 # T651o — E16.9 — Every function a program uses is emitted: std calls in any module, functions in tables, generic instances in libraries
 
@@ -52,3 +54,5 @@ not visited at all. The walk covers `bodies_buf[0..fn_count]`; why the module af
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by T651b, its check, and the check of T651f)
+- 2026-12-26 18:17:28 started (attempt 1) T651o-impl
+- 2026-12-26 19:55:57 accepted by QA -> done
