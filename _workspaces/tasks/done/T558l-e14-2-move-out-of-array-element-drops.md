@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558i]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/diag, compiler/mir/async_lower.ax, compiler/mir/drop.ax, compiler/own, tests/run/array_move, tests/ui/array_move, tests/ui/closure_capture/element_err.ax, tests/ui/own_index_moved/qa_explicit_drop_then_index_write.ax]
 spec: [spec/SPEC-10-ownership.md, spec/diagnostics.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-26 12:49:50
 unblocks: 1
-agent: T558l-impl
+finished: 2026-12-26 14:57:58
 ---
 # T558l — E14.2 — A value moved out of an array element is dropped twice after an await, and the other elements leak
 
@@ -53,3 +53,4 @@ Every element of an array is dropped exactly once, also when code attempts to mo
 - 2026-12-26 architect (unblock-T558l): added `compiler/diag` to `paths:` so T558l defines `AX_MOVE_OUT_OF_PLACE`; split array destructuring patterns (`let [x, y] = a`) and their drop-count matrix to follow-up task T558s so T558l closes the safe-code double-drop/leak bug immediately without suggesting unimplemented syntax
 - 2026-12-26 12:48:10 unblocked (cycle 1) 
 - 2026-12-26 12:49:50 started (attempt 1) T558l-impl
+- 2026-12-26 14:57:58 accepted by QA -> done

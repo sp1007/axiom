@@ -10,7 +10,7 @@ depends: [T651f, T799l]
 priority: 11
 status: doing
 attempts: 1
-paths: [compiler/driver/pipeline.ax, compiler/driver/target_linux.ax, compiler/target/x64/frame.ax, compiler/link, compiler/elf, tests/run/runtime_names, tests/run/simd_lane_panic]
+paths: [compiler/driver/pipeline.ax, compiler/driver/target_linux.ax, compiler/target/x64/frame.ax, compiler/mir/builder.ax, compiler/lir/builder.ax, compiler/link, compiler/elf, tests/run/runtime_names, tests/run/simd_lane_panic]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/SPEC-54-panic-unwinding.md, spec/SPEC-42-simd.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-26 13:44:14

@@ -13,6 +13,7 @@ use compiler.kernel.interner.StrView
 use compiler.kernel.interner.interner_get
 use compiler.source.span.Span
 use compiler.diag.code.AX_INIT_USE_UNINIT
+use compiler.diag.code.AX_MOVE_OUT_OF_PLACE
 use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
 use compiler.diag.code.AX_CAP_DMA_ACTIVE_CONFLICT
 use compiler.diag.code.DiagCode
@@ -27,6 +28,7 @@ use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HIR_ITEM_IMPL
 use compiler.hir.hir.HIR_TYPE_PATH
 use compiler.hir.hir.HirFile
+use compiler.hir.hir.HirFieldDecl
 use compiler.hir.hir.HirGenericArg
 use compiler.hir.hir.HirGenericArgs
 use compiler.hir.hir.HirGenericParam
@@ -69,14 +71,17 @@ use compiler.types.check.reflect.RflBuf
 use compiler.types.check.reflect.rfl_buf_new
 use compiler.types.check.reflect.rfl_buf_push_lit
 use compiler.types.check.reflect.rfl_buf_push_sv
+use compiler.types.check.reflect.rfl_buf_push_u64
 use compiler.types.check.reflect.rfl_fmt_type
 use compiler.traits.solver.copy_param_count
 use compiler.types.types.typeid_at
 use compiler.types.types.typeid_ptr_at
 use compiler.types.types.usize_at
 use compiler.mir.drop.drop_find_impl_fn_with_thir
+use compiler.mir.drop.mir_type_needs_drop
 use compiler.source.manager.SourceDatabase
 use compiler.mir.mir.MIR_BORROW_MUT
+use compiler.mir.mir.MIR_CONST_INT
 use compiler.mir.mir.MIR_LOCAL_ARG
 use compiler.mir.mir.MIR_LOCAL_CONST
 use compiler.mir.mir.MIR_LOCAL_STATIC
@@ -522,6 +527,195 @@ fn own_operand_is_indexed_copy_read(
     unsafe { type_is_copy(TypeId { v: ty.v }, view(*thir), view(*str_in)) }
 }
 
+// T558l (SPEC-10 AXS-OWN-008): true when `place` moves a value that needs a drop out through an array index
+// (no deref in `place`; callers already returned early when `had_deref` is true).
+fn own_is_indexed_drop_move(
+    body: *const MirBody,
+    thir: *const Thir,
+    str_in: *const StrInterner,
+    place: view<MirPlace>
+) -> bool {
+    if (body as usize) == 0 || (thir as usize) == 0 || (str_in as usize) == 0 {
+        return false;
+    }
+    if !own_place_indexed(place) {
+        return false;
+    }
+    let ty = unsafe { own_place_type(view(*body), view(*thir), place) };
+    if ty.v == 0u32 {
+        return false;
+    }
+    let none = HirFile { items: 0 as *mut HirItem };
+    unsafe { mir_type_needs_drop(TypeId { v: ty.v }, view(*thir), view(none), view(*str_in)) }
+}
+
+// T558l: looks up the index expression for an unnamed index temp `_t`: a constant integer (`0`) or a named local (`i`).
+// Returns 1 when `out_const` is filled, 2 when `out_name` is filled, 0 otherwise.
+fn own_resolve_index_label(body: view<MirBody>, idx_local_v: u32, out_const: mut_view<u64>, out_name: mut_view<u32>) -> u8 {
+    let mut cur_v = idx_local_v;
+    let mut hops: usize = 0;
+    while hops < 4 {
+        if (cur_v as usize) >= body.local_count {
+            return 0u8;
+        }
+        let decl = unsafe { mir_local_at(body.locals, cur_v as usize) };
+        let nv = unsafe { (*decl).name.v };
+        if nv != 0u32 {
+            *out_name = nv;
+            return 2u8;
+        }
+        let mut found_next = false;
+        let mut b: usize = 0;
+        while b < body.bb_count && !found_next {
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let sc = unsafe { (*bb).stmt_count };
+            let mut s: usize = 0;
+            while s < sc {
+                let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+                if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+                   (unsafe { (*st).place.local.v }) == cur_v &&
+                   (unsafe { (*st).place.proj_count }) == 0 {
+                    let rk = unsafe { (*st).rvalue.kind };
+                    if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_CAST {
+                        let ok = unsafe { (*st).rvalue.use_op.kind };
+                        if ok == MIR_OP_CONST && (unsafe { (*st).rvalue.use_op.constant.kind }) == MIR_CONST_INT {
+                            *out_const = unsafe { (*st).rvalue.use_op.constant.val };
+                            return 1u8;
+                        }
+                        if (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) && (unsafe { (*st).rvalue.use_op.place.proj_count }) == 0 {
+                            cur_v = unsafe { (*st).rvalue.use_op.place.local.v };
+                            found_next = true;
+                            break;
+                        }
+                    }
+                    return 0u8;
+                }
+                s = s + 1;
+            }
+            b = b + 1;
+        }
+        if !found_next {
+            return 0u8;
+        }
+        hops = hops + 1;
+    }
+    0u8
+}
+
+// T558l: formats `place` (e.g. `a[0]`, `a[i]`, `c[0].u`) into `b`. Returns false when the root local has no user name.
+fn own_format_place(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, place: view<MirPlace>, b: mut_view<RflBuf>) -> bool {
+    let lv = place.local.v as usize;
+    if lv >= body.local_count {
+        return false;
+    }
+    let decl = unsafe { mir_local_at(body.locals, lv) };
+    let root_nv = unsafe { (*decl).name.v };
+    if root_nv == 0u32 {
+        return false;
+    }
+    let root_sv = interner_get(str_in, StrId { v: root_nv });
+    rfl_buf_push_sv(mut_view(*b), view(root_sv));
+    let mut cur_ty_v: u32 = unsafe { (*decl).ty.v };
+    let mut has_variant = false;
+    let mut variant: usize = 0;
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        let pr = unsafe { mir_proj_at(place.projs, i) };
+        let pk = unsafe { (*pr).kind };
+        let t = if cur_ty_v != 0u32 && (cur_ty_v as usize) <= thir.interner.len {
+            type_get(view(thir.interner), TypeId { v: cur_ty_v })
+        } else {
+            0 as *mut AxType
+        };
+        let tk = if (t as usize) != 0 { unsafe { (*t).kind } } else { 0u8 };
+        if pk == MIR_PROJ_INDEX {
+            rfl_buf_push_lit(mut_view(*b), "[");
+            let mut cval: u64 = 0u64;
+            let mut nval: u32 = 0u32;
+            let rk = own_resolve_index_label(body, unsafe { (*pr).index_local.v }, mut_view(cval), mut_view(nval));
+            if rk == 1u8 {
+                rfl_buf_push_u64(mut_view(*b), cval);
+            } else if rk == 2u8 {
+                let nsv = interner_get(str_in, StrId { v: nval });
+                rfl_buf_push_sv(mut_view(*b), view(nsv));
+            } else {
+                rfl_buf_push_lit(mut_view(*b), "..");
+            }
+            rfl_buf_push_lit(mut_view(*b), "]");
+            cur_ty_v = if (t as usize) != 0 && (tk == TY_ARRAY || tk == TY_SLICE) { unsafe { (*t).elem.v } } else { 0u32 };
+        } else if pk == MIR_PROJ_SUB_SLICE {
+            rfl_buf_push_lit(mut_view(*b), "[..]");
+        } else if pk == MIR_PROJ_DOWNCAST {
+            if (t as usize) != 0 && tk == TY_ENUM {
+                variant = (unsafe { (*pr).variant_idx }) as usize;
+                has_variant = true;
+            }
+        } else if pk == MIR_PROJ_FIELD {
+            let fi = (unsafe { (*pr).field_idx }) as usize;
+            rfl_buf_push_lit(mut_view(*b), ".");
+            let mut pushed_name = false;
+            if !has_variant && (t as usize) != 0 && tk == TY_STRUCT && (unsafe { (*t).def as usize }) != 0 {
+                let mut f: *mut HirFieldDecl = unsafe { (*(*t).def).struct_fields };
+                let mut fk: usize = 0;
+                while (f as usize) != 0 && fk < fi {
+                    f = unsafe { (*f).next };
+                    fk = fk + 1;
+                }
+                if (f as usize) != 0 && (unsafe { (*f).name.v }) != 0u32 {
+                    let fsv = interner_get(str_in, StrId { v: unsafe { (*f).name.v } });
+                    rfl_buf_push_sv(mut_view(*b), view(fsv));
+                    pushed_name = true;
+                }
+            }
+            if !pushed_name {
+                rfl_buf_push_u64(mut_view(*b), fi as u64);
+            }
+            if has_variant && (t as usize) != 0 && tk == TY_ENUM {
+                cur_ty_v = own_payload_type(t, variant, fi);
+                has_variant = false;
+            } else if (t as usize) != 0 && (tk == TY_STRUCT || tk == TY_TUPLE) && fi < (unsafe { (*t).field_count }) {
+                cur_ty_v = unsafe { (*typeid_at((*t).fields, fi)).v };
+            } else {
+                cur_ty_v = 0u32;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// T558l (SPEC-10 AXS-OWN-008, REQ-OWNER-014): reports `AX_MOVE_OUT_OF_PLACE` for an indexed move of a droppable
+// array element, naming the place and suggesting only forms that compile today (`view(...)` or `.clone()`).
+fn own_report_move_out_of_array(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
+    if (v.sink as usize) == 0 || (unsafe { (*v.sink).errors }) > 0 {
+        return;
+    }
+    let mut pbuf = rfl_buf_new();
+    let has_place = (v.body as usize) != 0 && (v.thir as usize) != 0 && (v.str_in as usize) != 0 &&
+        unsafe { own_format_place(view(*v.body), view(*v.thir), view(*v.str_in), place, mut_view(pbuf)) };
+    let mut mbuf = rfl_buf_new();
+    let mut hbuf = rfl_buf_new();
+    if has_place {
+        let psv = unsafe { own_buf_sv(mut_view(*v.sink), view(pbuf)) };
+        rfl_buf_push_lit(mut_view(mbuf), "cannot move out of `");
+        rfl_buf_push_sv(mut_view(mbuf), view(psv));
+        rfl_buf_push_lit(mut_view(mbuf), "`, which is behind an array index");
+        rfl_buf_push_lit(mut_view(hbuf), "read it through `view(");
+        rfl_buf_push_sv(mut_view(hbuf), view(psv));
+        rfl_buf_push_lit(mut_view(hbuf), ")` or copy it with `");
+        rfl_buf_push_sv(mut_view(hbuf), view(psv));
+        rfl_buf_push_lit(mut_view(hbuf), ".clone()`");
+    } else {
+        rfl_buf_push_lit(mut_view(mbuf), "cannot move out of an array element");
+        rfl_buf_push_lit(mut_view(hbuf), "read the element through `view(...)` or copy it with `.clone()`");
+    }
+    let msg = unsafe { own_buf_sv(mut_view(*v.sink), view(mbuf)) };
+    let help = unsafe { own_buf_sv(mut_view(*v.sink), view(hbuf)) };
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    let zloc = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+    own_emit_once(unsafe { mut_view(*v.sink) }, AX_MOVE_OUT_OF_PLACE, msg, loc, empty, zloc, help);
+}
+
 pub fn own_check_use(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
     own_note_capture_use(mut_view(*v), place);
     let mut base = mir_place_local(MirLocalId { v: 0u32 });
@@ -564,6 +758,12 @@ pub fn own_do_move(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
     }
     if had_deref {
         own_check_use(v, view(base), loc);
+        return;
+    }
+    if own_is_indexed_drop_move(v.body, v.thir, v.str_in, place) {
+        if v.report {
+            own_report_move_out_of_array(v, place, loc);
+        }
         return;
     }
     let node = unsafe { own_resolve_node(view(*v.ctx), place) };
@@ -1657,7 +1857,7 @@ fn own_bits_check_use(bits: *const u64, ctx: view<PathCtx>, place: view<MirPlace
     }
 }
 
-fn own_bits_do_move(bits: *mut u64, ctx: view<PathCtx>, body: *const MirBody, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
+fn own_bits_do_move(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
     let mut had_deref = false;
     let node = own_bits_resolve(ctx, place, mut_view(had_deref));
     if had_deref {
@@ -1666,9 +1866,13 @@ fn own_bits_do_move(bits: *mut u64, ctx: view<PathCtx>, body: *const MirBody, pl
         }
         return;
     }
+    if check_errors && !(*found_error) && own_is_indexed_drop_move(env.body, env.thir, env.str_in, place) {
+        *found_error = true;
+        return;
+    }
     let np = unsafe { path_node_at(ctx.nodes as *const PathNode, node as usize) };
     if !(unsafe { (*np).is_copy }) {
-        if own_local_is_static_or_tls(body, place.local.v) {
+        if own_local_is_static_or_tls(env.body, place.local.v) {
             if check_errors {
                 *found_error = true;
             }
@@ -1702,7 +1906,7 @@ fn own_bits_do_assign(bits: *mut u64, ctx: view<PathCtx>, place: view<MirPlace>,
     }
 }
 
-fn own_bits_use_and_move(bits: *mut u64, ctx: view<PathCtx>, body: *const MirBody, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
+fn own_bits_use_and_move(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
     let mut had_deref = false;
     let node = own_bits_resolve(ctx, place, mut_view(had_deref));
     if check_errors && !(*found_error) && !own_bit_test(bits as *const u64, node as usize) {
@@ -1711,9 +1915,13 @@ fn own_bits_use_and_move(bits: *mut u64, ctx: view<PathCtx>, body: *const MirBod
     if had_deref {
         return;
     }
+    if check_errors && !(*found_error) && own_is_indexed_drop_move(env.body, env.thir, env.str_in, place) {
+        *found_error = true;
+        return;
+    }
     let np = unsafe { path_node_at(ctx.nodes as *const PathNode, node as usize) };
     if !(unsafe { (*np).is_copy }) {
-        if own_local_is_static_or_tls(body, place.local.v) {
+        if own_local_is_static_or_tls(env.body, place.local.v) {
             if check_errors {
                 *found_error = true;
             }
@@ -1739,7 +1947,7 @@ fn own_bits_visit_operand(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv
             own_bits_check_use(bits as *const u64, ctx, view(op.place), check_errors, found_error);
             return;
         }
-        own_bits_use_and_move(bits, ctx, env.body, view(op.place), check_errors, found_error);
+        own_bits_use_and_move(bits, ctx, env, view(op.place), check_errors, found_error);
     }
 }
 
@@ -1788,7 +1996,7 @@ fn own_bits_visit_bb(
             }
         } else if sk == MIR_STMT_DROP {
             unsafe {
-                own_bits_use_and_move(bits, ctx, env.body, view((*st).place), check_errors, mut_view(*found_error));
+                own_bits_use_and_move(bits, ctx, env, view((*st).place), check_errors, mut_view(*found_error));
             }
         }
         i = i + 1;
@@ -1803,9 +2011,9 @@ fn own_bits_visit_bb(
         if own_drop_replaces_element(view(bb.terminator)) {
             own_bits_check_use(bits as *const u64, ctx, view(bb.terminator.drop_place), check_errors, found_error);
         } else if bb.terminator.expected {
-            own_bits_use_and_move(bits, ctx, env.body, view(bb.terminator.drop_place), check_errors, found_error);
+            own_bits_use_and_move(bits, ctx, env, view(bb.terminator.drop_place), check_errors, found_error);
         } else {
-            own_bits_do_move(bits, ctx, env.body, view(bb.terminator.drop_place), check_errors, found_error);
+            own_bits_do_move(bits, ctx, env, view(bb.terminator.drop_place), check_errors, found_error);
         }
     } else if tk == MIR_TERM_CALL {
         let use_k = own_callee_use(env.body, env.thir, view(bb.terminator.func), unsafe { (*env.thir).once_params });
@@ -1827,7 +2035,7 @@ fn own_bits_visit_bb(
         }
         own_bits_do_assign(bits, ctx, view(bb.terminator.destination), check_errors, found_error);
     } else if tk == MIR_TERM_SUSPEND {
-        own_bits_use_and_move(bits, ctx, env.body, view(bb.terminator.drop_place), check_errors, mut_view(*found_error));
+        own_bits_use_and_move(bits, ctx, env, view(bb.terminator.drop_place), check_errors, mut_view(*found_error));
         own_bits_do_assign(bits, ctx, view(bb.terminator.destination), check_errors, found_error);
     } else if tk == MIR_TERM_ASSERT {
         own_bits_visit_operand(bits, ctx, env, view(bb.terminator.cond), check_errors, found_error);
@@ -3974,7 +4182,115 @@ pub fn own_guards_build(body: view<MirBody>, thir: view<Thir>, str_in: view<StrI
         }
         b = b + 1;
     }
+    // T558l: if the body moves a droppable value out through an array index, return an empty CapGuards table so
+    // the driver fills `MirLocalDecl.name` for `AX_MOVE_OUT_OF_PLACE` place/help formatting.
+    if (gs as usize) == 0 && own_body_has_indexed_drop_move(body, thir, str_in) {
+        gs = cap_guards_new(body, false);
+    }
     gs
+}
+
+fn own_place_has_deref_any(place: view<MirPlace>) -> bool {
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        let pr = unsafe { mir_proj_at(place.projs, i) };
+        if (unsafe { (*pr).kind }) == MIR_PROJ_DEREF {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn own_op_is_indexed_drop_move(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, op: view<MirOperand>) -> bool {
+    if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
+        return false;
+    }
+    if op.place.proj_count == 0 || own_place_has_deref_any(view(op.place)) {
+        return false;
+    }
+    own_is_indexed_drop_move(unsafe { address_of(*body) }, unsafe { address_of(*thir) }, unsafe { address_of(*str_in) }, view(op.place))
+}
+
+fn own_body_has_indexed_drop_move(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN {
+                let rk = unsafe { (*st).rvalue.kind };
+                if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_REPEAT || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_UNARY_OP {
+                    if own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view((*st).rvalue.use_op) }) {
+                        return true;
+                    }
+                } else if rk == MIR_RVALUE_BINARY_OP || rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+                    if own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view((*st).rvalue.lhs) }) ||
+                       own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view((*st).rvalue.rhs) }) {
+                        return true;
+                    }
+                } else if rk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rk) {
+                    let oc = unsafe { (*st).rvalue.operand_count };
+                    let mut i: usize = 0;
+                    while i < oc {
+                        let op = unsafe { mir_op_at((*st).rvalue.operands, i) };
+                        if own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view(*op) }) {
+                            return true;
+                        }
+                        i = i + 1;
+                    }
+                }
+            } else if sk == MIR_STMT_DROP {
+                if !(unsafe { own_place_has_deref_any(view((*st).place)) }) &&
+                   own_is_indexed_drop_move(unsafe { address_of(*body) }, unsafe { address_of(*thir) }, unsafe { address_of(*str_in) }, unsafe { view((*st).place) }) {
+                    return true;
+                }
+            }
+            s = s + 1;
+        }
+        if unsafe { (*bb).has_terminator } {
+            let tk = unsafe { (*bb).terminator.kind };
+            if tk == MIR_TERM_CALL {
+                if own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view((*bb).terminator.func) }) {
+                    return true;
+                }
+                let ac = unsafe { (*bb).terminator.arg_count };
+                let mut a: usize = 0;
+                while a < ac {
+                    let op = unsafe { mir_op_at((*bb).terminator.args, a) };
+                    if own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view(*op) }) {
+                        return true;
+                    }
+                    a = a + 1;
+                }
+            } else if tk == MIR_TERM_DROP {
+                if !(unsafe { own_drop_replaces_element(view((*bb).terminator)) }) {
+                    if !(unsafe { own_place_has_deref_any(view((*bb).terminator.drop_place)) }) &&
+                       own_is_indexed_drop_move(unsafe { address_of(*body) }, unsafe { address_of(*thir) }, unsafe { address_of(*str_in) }, unsafe { view((*bb).terminator.drop_place) }) {
+                        return true;
+                    }
+                }
+            } else if tk == MIR_TERM_SUSPEND {
+                if !(unsafe { own_place_has_deref_any(view((*bb).terminator.drop_place)) }) &&
+                   own_is_indexed_drop_move(unsafe { address_of(*body) }, unsafe { address_of(*thir) }, unsafe { address_of(*str_in) }, unsafe { view((*bb).terminator.drop_place) }) {
+                    return true;
+                }
+            } else if tk == MIR_TERM_SWITCH_INT {
+                if own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view((*bb).terminator.discr) }) {
+                    return true;
+                }
+            } else if tk == MIR_TERM_ASSERT {
+                if own_op_is_indexed_drop_move(body, thir, str_in, unsafe { view((*bb).terminator.cond) }) {
+                    return true;
+                }
+            }
+        }
+        b = b + 1;
+    }
+    false
 }
 
 // The provenance a call result takes in the callee rule: the union of its root arguments' provenance.
