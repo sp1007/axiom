@@ -125,6 +125,7 @@ use compiler.hir.hir.HIR_EXPR_LITERAL
 use compiler.hir.hir.X64_FEATURE_BASELINE
 use compiler.hir.hir.x64_parse_cli_target_features
 use compiler.diag.code.AX_TARGET_UNKNOWN_FEATURE
+use compiler.diag.code.AX_TARGET_UNSUPPORTED_OP
 use compiler.hir.hir.HIR_EXPR_CALL
 use compiler.hir.hir.HIR_EXPR_METHOD_CALL
 use compiler.hir.hir.HIR_EXPR_PATH
@@ -154,6 +155,7 @@ use compiler.hir.hir.HIR_STMT_LET
 use compiler.hir.hir.HIR_STMT_ASSIGN
 use compiler.hir.hir.HIR_STMT_EXPR
 use compiler.hir.hir.HirFieldInit
+use compiler.hir.hir.HirAsmOperand
 use compiler.hir.hir.HirFieldDecl
 use compiler.hir.hir.HirVariantDecl
 use compiler.hir.hir.HirMatchArm
@@ -403,6 +405,7 @@ use compiler.obj.coff.SYM_LOCAL
 use compiler.obj.coff.SYM_EXTERNAL
 use compiler.obj.coff.RELOC_X86_64_PC32
 use compiler.obj.coff.RELOC_X86_64_64
+use compiler.obj.coff.Section
 use compiler.obj.coff.ObjSymbol
 use compiler.obj.coff.ObjModel
 use compiler.obj.coff.objmodel_new
@@ -438,11 +441,22 @@ use compiler.target.x64.encode.x64_nop
 use compiler.target.x64.encode.x64_patch_rel32
 use compiler.target.x64.encode.x64_emit_panic_sequence
 use compiler.target.x64.encode.x64_emit_panic_handler_thunk
+use compiler.target.x64.encode.X64_MI_INLINE_ASM
+use compiler.target.x64.encode.X64_ASM_ERR_UNKNOWN_MN
+use compiler.target.x64.encode.X64_ASM_ERR_BAD_OPERAND
+use compiler.target.x64.encode.X64_ASM_ERR_OPERAND_COUNT
+use compiler.target.x64.encode.X64_ASM_ERR_BYTE_RANGE
+use compiler.target.x64.encode.X64_ASM_ERR_BAD_NUM
+use compiler.target.x64.encode.X64AsmErr
+use compiler.target.x64.encode.x64_asm_err_none
+use compiler.target.x64.encode.x64_encode_inline_asm_checked
+use compiler.target.x64.encode.x64_encode_inline_asm
 use compiler.target.x64.isel.X64MIBody
 use compiler.target.x64.isel.x64_mi_bb_at
 use compiler.target.x64.frame.X64_VERIFY_OK
 use compiler.target.x64.frame.X64FrameLayout
 use compiler.target.x64.frame.x64_frame_emit_prologue
+use compiler.target.x64.frame.x64_frame_kind
 use compiler.target.x64.frame.x64_frame_set_kind
 use compiler.target.x64.frame.X64_FRAME_KIND_NAKED
 use compiler.target.x64.frame.X64_FRAME_KIND_INTERRUPT
@@ -4737,6 +4751,246 @@ fn pipe_fill_async_hir_pat_names(hir: view<HirFile>, src_db: view<SourceDatabase
     }
 }
 
+fn pipe_asm_copy_bytes(dst: *mut u8, pos: mut_view<usize>, src: *const u8, len: usize) {
+    let mut i: usize = 0;
+    while i < len {
+        unsafe { *(dst + *pos + i) = *(src + i); }
+        i = i + 1;
+    }
+    *pos = *pos + len;
+}
+
+fn pipe_asm_copy_sv(dst: *mut u8, pos: mut_view<usize>, sv: StrView) {
+    if (sv.ptr as usize) != 0 && sv.len > 0 {
+        pipe_asm_copy_bytes(dst, mut_view(*pos), sv.ptr, sv.len);
+    }
+}
+
+fn pipe_asm_byte_eq_ci(ptr: *const u8, len: usize, lit: str) -> bool {
+    let raw: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if len != raw.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        let mut a = unsafe { *(ptr + i) };
+        if a >= 65u8 && a <= 90u8 { a = a + 32u8; }
+        let b = unsafe { *(raw.ptr + i) };
+        if a != b {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn pipe_asm_byte_hint(arena: mut_view<Arena>, tok_ptr: *const u8, tok_len: usize) -> StrView {
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "hlt") { return pipe_lit(mut_view(*arena), ".byte 0xF4"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "cli") { return pipe_lit(mut_view(*arena), ".byte 0xFA"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "sti") { return pipe_lit(mut_view(*arena), ".byte 0xFB"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "iretq") { return pipe_lit(mut_view(*arena), ".byte 0x48, 0xCF"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "cld") { return pipe_lit(mut_view(*arena), ".byte 0xFC"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "std") { return pipe_lit(mut_view(*arena), ".byte 0xFD"); }
+    pipe_lit(mut_view(*arena), ".byte ...")
+}
+
+fn pipe_report_inline_asm_err(
+    sink: mut_view<DiagSink>,
+    sp: Span,
+    tpl: StrView,
+    err: view<X64AsmErr>
+) {
+    let tok_ptr = unsafe { tpl.ptr + err.tok_start };
+    let tok_len = err.tok_end - err.tok_start;
+    let line_ptr = unsafe { tpl.ptr + err.line_start };
+    let line_len = err.line_end - err.line_start;
+    let k = err.kind;
+
+    let mut p0 = pipe_lit(mut_view(sink.arena), "`");
+    let mut p1 = pipe_lit(mut_view(sink.arena), "`");
+    let mut p2 = pipe_lit(mut_view(sink.arena), "");
+    let mut p3 = pipe_lit(mut_view(sink.arena), "");
+    if k == X64_ASM_ERR_UNKNOWN_MN {
+        p1 = pipe_lit(mut_view(sink.arena), "` is not supported in `unsafe asm`; write its bytes, e.g. `");
+        p2 = pipe_asm_byte_hint(mut_view(sink.arena), tok_ptr, tok_len);
+        p3 = pipe_lit(mut_view(sink.arena), "` (line `");
+    } else if k == X64_ASM_ERR_BAD_OPERAND {
+        p0 = pipe_lit(mut_view(sink.arena), "invalid operand `");
+        p1 = pipe_lit(mut_view(sink.arena), "` in `unsafe asm` line `");
+    } else if k == X64_ASM_ERR_OPERAND_COUNT {
+        p0 = pipe_lit(mut_view(sink.arena), "wrong operand count for `");
+        p1 = pipe_lit(mut_view(sink.arena), "` in `unsafe asm` line `");
+    } else if k == X64_ASM_ERR_BYTE_RANGE {
+        p0 = pipe_lit(mut_view(sink.arena), "`.byte` value `");
+        p1 = pipe_lit(mut_view(sink.arena), "` is out of range (0..255) in `unsafe asm` line `");
+    } else if k == X64_ASM_ERR_BAD_NUM {
+        p0 = pipe_lit(mut_view(sink.arena), "invalid number `");
+        p1 = pipe_lit(mut_view(sink.arena), "` in `.byte` in `unsafe asm` line `");
+    }
+    let mut tail = pipe_lit(mut_view(sink.arena), "`");
+    if k == X64_ASM_ERR_UNKNOWN_MN {
+        tail = pipe_lit(mut_view(sink.arena), "`)");
+    }
+    let total = p0.len + tok_len + p1.len + p2.len + p3.len + line_len + tail.len;
+    let buf = arena_alloc_raw(mut_view(sink.arena), total + 1, 1);
+    let mut pos: usize = 0;
+    pipe_asm_copy_sv(buf, mut_view(pos), p0);
+    pipe_asm_copy_bytes(buf, mut_view(pos), tok_ptr, tok_len);
+    pipe_asm_copy_sv(buf, mut_view(pos), p1);
+    pipe_asm_copy_sv(buf, mut_view(pos), p2);
+    pipe_asm_copy_sv(buf, mut_view(pos), p3);
+    pipe_asm_copy_bytes(buf, mut_view(pos), line_ptr, line_len);
+    pipe_asm_copy_sv(buf, mut_view(pos), tail);
+    unsafe { *(buf + pos) = 0u8; }
+
+    let d = Diagnostic {
+        code: DiagCode { v: AX_TARGET_UNSUPPORTED_OP },
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: buf as *const u8, len: pos },
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(*sink), view(d));
+}
+
+fn pipe_check_inline_asm_tpl(tpl: *const u8, tpl_len: usize, err: mut_view<X64AsmErr>) -> bool {
+    let mut obj = objmodel_new();
+    let sid = objmodel_add_section_bytes(mut_view(obj), 0 as *const u8, 0, 0u32, 0u32, 1u32);
+    let sec: *mut Section = objmodel_get_section_mut(mut_view(obj), sid);
+    let ok = x64_encode_inline_asm_checked(unsafe { mut_view(*sec) }, tpl, tpl_len, mut_view(*err));
+    objmodel_free(mut_view(obj));
+    ok
+}
+
+fn pipe_check_asm_expr(
+    e: *mut HirExpr,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) {
+    if (e as usize) == 0 {
+        return;
+    }
+    unsafe {
+        if (*e).kind == HIR_EXPR_UNSAFE && (*e).is_inline_asm {
+            let tpl_v = (*e).asm_template.v;
+            if tpl_v != 0u32 {
+                let tpl = interner_get(interner, StrId { v: tpl_v });
+                let mut err = x64_asm_err_none();
+                if !pipe_check_inline_asm_tpl(tpl.ptr, tpl.len, mut_view(err)) {
+                    let sp = Span {
+                        file: FileId { v: (*e).span.file.v },
+                        start: (*e).span.start,
+                        end: (*e).span.end,
+                    };
+                    pipe_report_inline_asm_err(mut_view(*sink), sp, tpl, view(err));
+                }
+            }
+            let mut aop: *mut HirAsmOperand = (*e).asm_operands;
+            while (aop as usize) != 0 {
+                pipe_check_asm_expr((*aop).expr, interner, mut_view(*sink));
+                aop = (*aop).next;
+            }
+            return;
+        }
+        let mut el: *mut HirExpr = (*e).elems;
+        while (el as usize) != 0 {
+            pipe_check_asm_expr(el, interner, mut_view(*sink));
+            el = (*el).next;
+        }
+        pipe_check_asm_expr((*e).count_expr, interner, mut_view(*sink));
+        let mut fi: *mut HirFieldInit = (*e).fields;
+        while (fi as usize) != 0 {
+            pipe_check_asm_expr((*fi).expr, interner, mut_view(*sink));
+            fi = (*fi).next;
+        }
+        pipe_check_asm_block((*e).block, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).cond, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).else_branch, interner, mut_view(*sink));
+        let mut arm: *mut HirMatchArm = (*e).arms;
+        while (arm as usize) != 0 {
+            pipe_check_asm_expr((*arm).guard, interner, mut_view(*sink));
+            pipe_check_asm_expr((*arm).body, interner, mut_view(*sink));
+            arm = (*arm).next;
+        }
+        pipe_check_asm_expr((*e).iter, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).inner, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).body, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).start_expr, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).end_expr, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).left, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).right, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).base, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).callee, interner, mut_view(*sink));
+        let mut arg: *mut HirExpr = (*e).args;
+        while (arg as usize) != 0 {
+            pipe_check_asm_expr(arg, interner, mut_view(*sink));
+            arg = (*arg).next;
+        }
+        pipe_check_asm_expr((*e).receiver, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).index_arg, interner, mut_view(*sink));
+    }
+}
+
+fn pipe_check_asm_block(
+    blk: *mut HirBlock,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) {
+    if (blk as usize) == 0 {
+        return;
+    }
+    unsafe {
+        let mut s: *mut HirStmt = (*blk).stmts;
+        while (s as usize) != 0 {
+            pipe_check_asm_expr((*s).expr, interner, mut_view(*sink));
+            pipe_check_asm_expr((*s).left, interner, mut_view(*sink));
+            pipe_check_asm_expr((*s).right, interner, mut_view(*sink));
+            pipe_check_asm_block((*s).else_block, interner, mut_view(*sink));
+            s = (*s).next;
+        }
+    }
+}
+
+fn pipe_check_asm_item(
+    it: *mut HirItem,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) {
+    if (it as usize) == 0 {
+        return;
+    }
+    unsafe {
+        let k = (*it).kind;
+        if k == HIR_ITEM_FN {
+            pipe_check_asm_block((*it).body, interner, mut_view(*sink));
+        } else if k == HIR_ITEM_TRAIT {
+            let mut m: *mut HirItem = (*it).members;
+            while (m as usize) != 0 {
+                pipe_check_asm_item(m, interner, mut_view(*sink));
+                m = (*m).next;
+            }
+        }
+        pipe_check_asm_expr((*it).expr, interner, mut_view(*sink));
+    }
+}
+
+fn pipe_check_inline_asm_hir(ctx: mut_view<PipelineCtx>) {
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        pipe_check_asm_item(it, view(ctx.sess.interner), mut_view(ctx.sess.diag_sink));
+        it = unsafe { (*it).next };
+    }
+}
+
 pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
     let mut oi: usize = 0;
     while oi < 8 {
@@ -4765,6 +5019,8 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
     if !ok_unsafe {
         return;
     }
+
+    pipe_check_inline_asm_hir(mut_view(*ctx));
 
     pipe_fill_async_hir_pat_names(view(ctx.hir), view(ctx.sess.source_db), mut_view(ctx.sess.interner));
     session_lower_all_async(
@@ -6247,6 +6503,28 @@ fn driver_emit_build_mi_body_obj(
     let text_id_v = text_sec_id.v;
     let rdata_id_v = rdata_sec_id.v;
     let text_sec0 = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+    if x64_frame_kind(layout) == X64_FRAME_KIND_NAKED {
+        let mut nb: usize = 0;
+        while nb < body.bb_count {
+            let nmbb = unsafe { x64_mi_bb_at(body.bbs, nb) };
+            let mut ninst = unsafe { (*nmbb).first_inst };
+            while (ninst as usize) != 0 {
+                let n_opc: u32 = unsafe { (*ninst).opcode };
+                if n_opc == X64_MI_INLINE_ASM {
+                    let n_msg: *const u8 = unsafe { (*ninst).msg };
+                    let n_len: usize = unsafe { (*ninst).msg_len };
+                    x64_encode_inline_asm(
+                        unsafe { mut_view(*text_sec0) },
+                        n_msg,
+                        n_len
+                    );
+                }
+                ninst = unsafe { (*ninst).next };
+            }
+            nb = nb + 1;
+        }
+        return;
+    }
     x64_frame_emit_prologue(unsafe { mut_view(*text_sec0) }, layout);
     if body.bb_count == 0 {
         return;

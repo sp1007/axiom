@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T534, T651f, T799l]
 priority: 10
-status: doing
+status: done
 attempts: 1
-paths: [compiler/target/x64, compiler/driver/pipeline.ax, tests/ui/inline_asm, tests/run/inline_asm]
+paths: [compiler/target/x64, compiler/driver/pipeline.ax, tests/ui/inline_asm, tests/run/inline_asm, tests/encode/axiom/gnu_as_vectors.ax]
 spec: [spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0057-boot-kernel-capability-primitives.md]
 covers: [REQ-OWNER-008, REQ-OWNER-011]
 started: 2026-12-26 11:23:25
-agent: T534a-impl
+finished: 2026-12-26 13:43:18
 ---
 # T534a — E13.1 — An assembler line the compiler does not know is an error; `@naked` functions contain only the author's code
 
@@ -52,3 +52,4 @@ agent: T534a-impl
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the check of T799k; reproduced)
 - 2026-12-26 11:23:25 started (attempt 1) T534a-impl
+- 2026-12-26 13:43:18 accepted by QA -> done
