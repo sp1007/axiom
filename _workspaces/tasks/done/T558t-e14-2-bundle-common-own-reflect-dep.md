@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T558i, T558q]
 priority: 0
-status: doing
+status: done
 attempts: 1
 paths: [tests/selfhost/bundle_common.py, tests/selfhost/bundle_common_selftest.py, tests/selfhost/bundle_common_selftest.test]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/decisions/ADR-0042-architect-inbox-1-baseline-admissions-and-followups.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-26 14:16:49
-agent: T558t-impl
+finished: 2026-12-26 16:22:27
 ---
 # T558t — E14.2 — Auto-include `compiler.types.layout` and `compiler.types.check.reflect` in bundles containing `compiler.own.{cap,init,unsafe}`
 
@@ -61,3 +61,4 @@ Restore green GitHub Actions CI (`tools/ci_hosted.py`) on `main`. `T558q` (`0980
 ## Log
 - 2026-12-26 created by axiom-architect (CI triage of GitHub Actions runs 51896870763 / 51905231751; report `_workspaces/reports/ci-triage-1226.md`)
 - 2026-12-26 14:16:49 started (attempt 1) T558t-impl
+- 2026-12-26 16:22:27 accepted by QA -> done

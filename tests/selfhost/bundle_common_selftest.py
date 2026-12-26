@@ -101,6 +101,28 @@ def main():
     assert bc.find_duplicate_modules(["compiler.kernel", "compiler.kernel.id", "compiler.own.move", "compiler.own.unsafe"]) == []
     ok("no false positive for distinct modules")
 
+    # 11. T558t: compiler.own.{cap,init,unsafe,unsafe_ck} auto-includes layout and reflect once in order
+    own_text = bc.assemble_compiler_modules(["compiler.kernel.id", "compiler.own.cap"], root=bc.ROOT, caller=CALLER)
+    assert module_lines(own_text) == [
+        "compiler.kernel.id",
+        "compiler.types.layout",
+        "compiler.types.check.reflect",
+        "_own_mir_shim",
+        "compiler.own.cap",
+    ], "unexpected own reflect expansion: %r" % module_lines(own_text)
+    explicit_text = bc.assemble_compiler_modules(
+        ["compiler.kernel.id", "compiler.types.layout", "compiler.types.check.reflect", "compiler.own.unsafe"],
+        root=bc.ROOT,
+        caller=CALLER,
+    )
+    assert module_lines(explicit_text) == [
+        "compiler.kernel.id",
+        "compiler.types.layout",
+        "compiler.types.check.reflect",
+        "compiler.own.unsafe_ck",
+    ], "explicit layout/reflect duplicated or reordered: %r" % module_lines(explicit_text)
+    ok("own.{cap,init,unsafe_ck} auto-includes layout and reflect without duplication")
+
     print("bundle_common selftest: %d checks passed" % _passed)
 
     # T488 merge-group unit checks

@@ -552,6 +552,35 @@ def _expand_split_submodules(names, files):
     return out
 
 
+OWN_REFLECT_TRIGGERS = frozenset((
+    "compiler.own.cap",
+    "compiler.own.init",
+    "compiler.own.unsafe_ck",
+))
+OWN_REFLECT_DEPS = (
+    "compiler.types.layout",
+    "compiler.types.check.reflect",
+)
+
+
+def _expand_own_reflect_deps(names, files):
+    """Auto-include layout and reflect before the first compiler.own.{cap,init,unsafe_ck} module (T558t)."""
+    existing = {_canonical_module_name(n) for n in names}
+    if not (existing & OWN_REFLECT_TRIGGERS):
+        return names
+    missing = [d for d in OWN_REFLECT_DEPS if d not in existing and d in files]
+    if not missing:
+        return names
+    out = []
+    inserted = False
+    for raw_name in names:
+        if not inserted and _canonical_module_name(raw_name) in OWN_REFLECT_TRIGGERS:
+            out.extend(missing)
+            inserted = True
+        out.append(raw_name)
+    return out
+
+
 def assemble_compiler_modules(mod_list, root=ROOT, caller=None):
     files = compiler_module_files(root)
     names = [m[0] if isinstance(m, tuple) else m for m in mod_list]
@@ -563,6 +592,7 @@ def assemble_compiler_modules(mod_list, root=ROOT, caller=None):
             caller = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "<unknown caller>"
         raise ValueError("duplicate module(s) %s in module list of %s" % (dups, caller))
     names = _expand_split_submodules(names, files)
+    names = _expand_own_reflect_deps(names, files)
     name_set = set(names)
     has_own_session = (
         "compiler.own_mir_verify.session" in name_set
