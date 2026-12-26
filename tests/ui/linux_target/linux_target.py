@@ -22,27 +22,6 @@ PLAIN = """fn main() -> i32 {
 
 # name -> (source, extra arguments, text the diagnostics must contain, 1-based line of the reported place or 0)
 REFUSED = {
-    "thread_local_static": ("""@thread_local
-static mut COUNTER: u32 = 0u32
-
-fn main() -> i32 {
-    0
-}
-""", [], "thread_local", 1),
-    "thread_intrinsic": ("""use std.core.host.thread_yield
-
-fn main() -> i32 {
-    thread_yield()
-    0
-}
-""", [], "std.thread", 4),
-    "thread_through_std": ("""use std.thread.yield_now
-
-fn main() -> i32 {
-    yield_now()
-    0
-}
-""", [], "std.thread", 4),
     "fiber_intrinsic": ("""use std.core.host.fiber_destroy
 
 fn main() -> i32 {
@@ -92,32 +71,6 @@ fn main() -> i32 {
     0
 }
 """, [], "@at", 3),
-    "thread_in_static_table": ("""@intrinsic fn thread_yield() {}
-
-static T: [2]fn() = [thread_yield, thread_yield]
-
-fn main() -> i32 {
-    T[0]()
-    0
-}
-""", [], "std.thread", 3),
-    "thread_std_in_static_table": ("""use std.thread.yield_now
-
-static T: [2]fn() = [yield_now, yield_now]
-
-fn main() -> i32 {
-    T[0]()
-    0
-}
-""", [], "std.thread", 3),
-    "thread_in_repeat": ("""use std.thread.yield_now
-
-fn main() -> i32 {
-    let t = [yield_now; 3]
-    t[0]()
-    0
-}
-""", [], "std.thread", 0),
     "foreign_in_static_table": ("""extern "C" {
     fn puts(s: *const u8) -> i32
 }

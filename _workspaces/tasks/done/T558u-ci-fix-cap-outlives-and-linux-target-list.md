@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T558n, T651j]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/own/init.ax, compiler/own/cap.ax, tests/ui/linux_target/linux_target.py, tests/ui/cap_store_via_mut_view]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-014, REQ-OWNER-015]
 started: 2026-12-27 05:12:15
-agent: T558u-impl
+finished: 2026-12-27 05:47:11
 ---
 # T558u — CI fix: `AX_CAP_OUTLIVES_OWNER` regression (T558n) + `ui/linux_target` update (T651j)
 
@@ -46,3 +46,4 @@ Restore Windows CI (`Hosted test subset`) to **0 FAIL** (`CI GREEN`):
 ## Log
 - 2026-12-27 created by orchestrator from CI run 52010658676 (`2aec0dac`) Windows failures
 - 2026-12-27 05:12:15 started (attempt 1) T558u-impl
+- 2026-12-27 05:47:11 accepted by QA -> done
