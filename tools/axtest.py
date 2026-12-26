@@ -21,6 +21,7 @@ The last line of the normal output is `TOTAL n PASS p FAIL f SKIP s XFAIL x`
 
 import argparse
 import concurrent.futures
+import fnmatch
 import json
 import os
 import re
@@ -129,6 +130,23 @@ def static_skip(reason):
         return skipped(reason)
     fn._static_skip = True
     return fn
+
+
+def read_windows_only(path):
+    """`tests/windows-only.list` (T651i): `<pattern> | <reason>` per line, `#` comments. The pattern is matched against
+    the test id and against `<id> [<mode>]` (fnmatch, case sensitive; `[` is literal when written `[[]`).
+    A line without a reason is an error: no test is skipped without one."""
+    rules = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            pat, sep, reason = line.partition("|")
+            if not sep or not pat.strip() or not reason.strip():
+                raise ValueError("%s:%d: expected `<pattern> | <reason>`" % (path, n))
+            rules.append((pat.strip(), reason.strip()))
+    return rules
 
 
 _TLS = threading.local()   # per worker thread: the `--dep-file` sink of the test group being run
@@ -707,6 +725,11 @@ class Runner:
         self.exe_suffix = opts.exe_suffix
         self.std_root_args = self._std_root_args(opts.std_root)
         self._features = None
+        # T651i: by default the list applies on hosts other than Windows only
+        listed = opts.windows_only_list
+        if listed is None and not hostenv.WINDOWS and (self.root / "tests" / "windows-only.list").is_file():
+            listed = str(self.root / "tests" / "windows-only.list")
+        self.windows_only = read_windows_only(native_path(listed)) if listed else None
 
     # -- configuration helpers --------------------------------------------------------------
 
@@ -792,7 +815,16 @@ class Runner:
 
     # -- skip logic common to all kinds -----------------------------------------------------
 
+    def windows_only_skip(self, name):
+        for pat, reason in self.windows_only or ():
+            if fnmatch.fnmatchcase(name, pat):
+                return "windows-only: " + reason
+        return None
+
     def common_skip(self, test):
+        listed = self.windows_only_skip(test.id)
+        if listed:
+            return listed
         for r in test.requires:
             if r in self.exclude_requires:
                 return "requires %s (excluded for this compiler)" % r
@@ -861,8 +893,11 @@ class Runner:
         ctx = {"interp_obs": None}
         entries = []
         for label, mode, extra in variants:
+            listed = None if skip else self.windows_only_skip("%s [%s]" % (test.id, label))
             if skip:
                 run = static_skip(skip)
+            elif listed:
+                run = static_skip(listed)
             elif mode == "native" and test.native_after:
                 run = static_skip("native after " + test.native_after)
             elif mode not in self.features:
@@ -1481,6 +1516,9 @@ def build_parser():
     ap.add_argument("--list", action="store_true", help="list the selected test ids and exit")
     ap.add_argument("--list-directive", metavar="NAME[:VALUE]",
                     help="list files that carry the directive (e.g. native-after:T033) and exit")
+    ap.add_argument("--windows-only-list", metavar="PATH", default=None,
+                    help="SKIP the tests listed in PATH as windows-only (default: tests/windows-only.list on hosts "
+                         "other than Windows, nothing on Windows)")
     ap.add_argument("--exe-suffix", default=hostenv.EXE_SUFFIX,
                     help=argparse.SUPPRESS)  # self-test hook: stub compilers write .py "executables"
     ap.add_argument("--progress", action="store_true",
@@ -1990,7 +2028,11 @@ def main(argv=None):
             print(h)
         return 0
 
-    runner = Runner(opts)
+    try:
+        runner = Runner(opts)
+    except (OSError, ValueError) as e:
+        print("axtest: %s" % e, file=sys.stderr)
+        return 2
     entry_groups = []
     for t in tests:
         grp = runner.entries_for(t, bless=opts.bless)
@@ -2155,6 +2197,11 @@ def main(argv=None):
 
     weak_entries = [e for e, o, _ms in results if is_weak_native_evidence(e, o)]
     line = total_line(results)
+    listed_line = None
+    if runner.windows_only is not None:
+        listed_line = "WINDOWS-ONLY skipped %d (patterns %d)" % (
+            sum(1 for _e, o, _ms in results if o.state == "SKIP" and o.msg.startswith("windows-only: ")),
+            len(runner.windows_only))
     if opts.json:
         counts, fail, total = count(results)
         doc = {
@@ -2193,7 +2240,7 @@ def main(argv=None):
         doc.update(doc_extra)
         sys.stdout.write(json.dumps(doc, ensure_ascii=False, indent=1) + "\n")
         sys.stdout.flush()
-        for ln in cache_lines + baseline_lines:
+        for ln in cache_lines + baseline_lines + ([listed_line] if listed_line else []):
             print(ln, file=sys.stderr)
         print(line, file=sys.stderr)
     else:
@@ -2214,6 +2261,8 @@ def main(argv=None):
         for ln in cache_lines + baseline_lines:
             print(ln)
         print("WEAK-NATIVE %d" % len(weak_entries))
+        if listed_line:
+            print(listed_line)
         print(line)
         sys.stdout.flush()
     _c, fail, _t = count(results)

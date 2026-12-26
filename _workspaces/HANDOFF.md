@@ -47,6 +47,7 @@ Then: T558i, T799f, T799i.
 
 ## Open findings without a task (for the architect)
 
+- Clone from GitHub on Ubuntu (WSL) at ff99b3ec, README steps: works, fixed point 06471bea.. = Windows cross build. Build 1059 s, stage 3 311 s (machine loaded): NOT faster than before T799q (284 s), although the cross build on Windows fell from 231 to 90 s. Measure where the time goes on Linux (stage times with --mem-stats on an idle machine; compare CPU and wall time).
 - From T799q (2026-12-26): a `@panic_handler -> never` whose body is `while true {}` is refused with `AX_VERIFY_UNINIT_USE` on a hosted x86_64-linux build (old and new compiler).
 - From T651h (2026-12-26): ADR-0068 D6 says `axiomc build x.ax` writes `x`, but the compiler requires `-o`; `axiomc2 version` and messages still say `axiom0`.
 

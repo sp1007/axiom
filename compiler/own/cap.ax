@@ -18,6 +18,12 @@ use compiler.kernel.id.FileId
 use compiler.kernel.id.TypeId
 use compiler.kernel.interner.StrInterner
 use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.kernel.id.StrId
+use compiler.types.check.reflect.RflBuf
+use compiler.types.check.reflect.rfl_buf_new
+use compiler.types.check.reflect.rfl_buf_push_lit
+use compiler.types.check.reflect.rfl_buf_push_sv
 use compiler.source.span.Span
 use compiler.diag.code.AX_CAP_CONFLICT_MUT
 use compiler.diag.code.AX_CAP_CONFLICT_READ
@@ -575,6 +581,18 @@ pub fn mir_cap_tracker_pop(tracker: mut_view<MirCapTracker>) {
 }
 
 fn emit_cap_diag(sink: mut_view<DiagSink>, code_v: u32, loc: Span) {
+    emit_cap_diag_with(sink, code_v, loc, 0 as *mut DiagLabel, 0, 0 as *mut StrView, 0);
+}
+
+fn emit_cap_diag_with(
+    sink: mut_view<DiagSink>,
+    code_v: u32,
+    loc: Span,
+    labels: *mut DiagLabel,
+    label_count: usize,
+    helps: *mut StrView,
+    help_count: usize
+) {
     let mut msg_len: usize = 48;
     if code_v == AX_CAP_CONFLICT_MUT {
         msg_len = 71;
@@ -606,12 +624,12 @@ fn emit_cap_diag(sink: mut_view<DiagSink>, code_v: u32, loc: Span) {
         severity: DiagSeverity.Error,
         message: StrView { ptr: buf as *const u8, len: msg_len },
         primary: Span { file: FileId { v: loc.file.v }, start: loc.start, end: loc.end },
-        labels: 0 as *mut DiagLabel,
-        label_count: 0,
+        labels: labels,
+        label_count: label_count,
         notes: 0 as *mut StrView,
         note_count: 0,
-        helps: 0 as *mut StrView,
-        help_count: 0,
+        helps: helps,
+        help_count: help_count,
         fixes: 0 as *mut DiagFix,
         fix_count: 0,
         data: 0 as *mut DiagDataEntry,
@@ -1387,6 +1405,8 @@ struct FastCapCtx {
     // T514o (SPEC-11 AXS-CAP-009): per-body liveness facts and `has_use[local]` table.
     facts: *mut OwnCapFacts,
     has_use: *mut u8,
+    // T558q: the guards of the body, or null.
+    guards: *mut CapGuards,
 }
 
 // T514h (SPEC-11 AXS-CAP-011, ADR-0059 D3): owner accesses while a capability is live. A second run of the same slot
@@ -1412,6 +1432,9 @@ struct CapPend {
     start: u32,
     end: u32,
     rank: u8,
+    // T558q: the guard whose drop reads `owner`, or CAP_SLOT_NONE.
+    guard: u32,
+    owner: u32,
 }
 
 struct CapAccess {
@@ -2003,7 +2026,7 @@ fn cap_fast_visit_stmt(
                                         let iv = (unsafe { (*inner).view_kind }) | CAP_VK_RETURNED;
                                         let _ = unsafe { cap_fast_weak_add(bits, caps, mut_view(*fctx), ds, view((*inner).place), iv) };
                                         if report && !reported_outlives && (unsafe { cap_store_outlives(dest_v, view((*inner).place)) }) {
-                                            emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                            cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), dest_v, unsafe { (*inner).place.local.v });
                                             reported_outlives = true;
                                         }
                                     }
@@ -2015,7 +2038,7 @@ fn cap_fast_visit_stmt(
                     if report && !reported_outlives {
                         let dest_v = stmt.place.local.v;
                         if cap_store_outlives(dest_v, view(stmt.rvalue.place)) {
-                            emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                            cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), dest_v, unsafe { stmt.rvalue.place.local.v });
                         }
                     }
                 }
@@ -2043,7 +2066,7 @@ fn cap_fast_visit_stmt(
                                     let dest_v = stmt.place.local.v;
                                     let dst_cap = unsafe { mir_cap_at(caps as *const MirCap, dk) };
                                     if unsafe { cap_store_outlives(dest_v, view((*dst_cap).place)) } {
-                                        emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                        cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), dest_v, unsafe { (*dst_cap).place.local.v });
                                         reported = true;
                                     }
                                 }
@@ -2061,7 +2084,7 @@ fn cap_fast_visit_stmt(
                             if cap_bit_test(bits as *const u64, (ss as usize) + k) {
                                 let src_cap = unsafe { mir_cap_at(caps as *const MirCap, (ss as usize) + k) };
                                 if report && !reported && (unsafe { cap_store_outlives(stmt.place.local.v, view((*src_cap).place)) }) {
-                                    emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                    cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), stmt.place.local.v, unsafe { (*src_cap).place.local.v });
                                     reported = true;
                                 }
                                 let _ = unsafe { cap_fast_weak_add(bits, caps, mut_view(*fctx), ds, view((*src_cap).place), (*src_cap).view_kind) };
@@ -2115,7 +2138,7 @@ fn cap_fast_visit_stmt(
                                         unsafe { mir_copy_cap(mut_view(*dst_cap), view(*sc)); }
                                         cap_bit_set(bits, dk);
                                         if report && !reported && (unsafe { cap_store_outlives(stmt.place.local.v, view((*dst_cap).place)) }) {
-                                            emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                            cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), stmt.place.local.v, unsafe { (*dst_cap).place.local.v });
                                             reported = true;
                                         }
                                     } else {
@@ -2128,7 +2151,7 @@ fn cap_fast_visit_stmt(
                                 while k < m {
                                     let sc = unsafe { mir_cap_at(fctx.scratch as *const MirCap, k) };
                                     if report && !reported && (unsafe { cap_store_outlives(stmt.place.local.v, view((*sc).place)) }) {
-                                        emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                        cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), stmt.place.local.v, unsafe { (*sc).place.local.v });
                                         reported = true;
                                     }
                                     let _ = unsafe { cap_fast_weak_add(bits, caps, mut_view(*fctx), ds, view((*sc).place), (*sc).view_kind) };
@@ -2244,6 +2267,7 @@ fn cap_fast_wb_to_target(
     bits: *mut u64,
     caps: *mut MirCap,
     fctx: mut_view<FastCapCtx>,
+    body: view<MirBody>,
     target_l: u32,
     n_wb: usize,
     loc: view<Span>,
@@ -2258,7 +2282,7 @@ fn cap_fast_wb_to_target(
         let sc = unsafe { mir_cap_at(fctx.scratch as *const MirCap, i) };
         let vk = ((unsafe { (*sc).view_kind }) & CAP_VK_KIND_MASK) | CAP_VK_RETURNED;
         if report && !reported && (unsafe { cap_store_outlives(target_l, view((*sc).place)) }) {
-            emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(loc));
+            cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(loc), target_l, unsafe { (*sc).place.local.v });
             reported = true;
         }
         if ts != CAP_SLOT_NONE {
@@ -2274,6 +2298,7 @@ fn cap_fast_wb_follow_and_apply(
     bits: *mut u64,
     caps: *mut MirCap,
     fctx: mut_view<FastCapCtx>,
+    body: view<MirBody>,
     c: view<MirCap>,
     n_wb: usize,
     loc: view<Span>,
@@ -2294,7 +2319,7 @@ fn cap_fast_wb_follow_and_apply(
                         if ((unsafe { (*inner).view_kind }) & CAP_VK_KIND_MASK) == MIR_VIEW_MUT {
                             found_mut = true;
                             unsafe {
-                                cap_fast_wb_follow_and_apply(bits, caps, mut_view(*fctx), view(*inner), n_wb, loc, mut_view(*sink), report, depth + 1);
+                                cap_fast_wb_follow_and_apply(bits, caps, mut_view(*fctx), body, view(*inner), n_wb, loc, mut_view(*sink), report, depth + 1);
                             }
                         }
                     }
@@ -2306,7 +2331,7 @@ fn cap_fast_wb_follow_and_apply(
             }
         }
     }
-    cap_fast_wb_to_target(bits, caps, fctx, c.place.local.v, n_wb, loc, sink, report);
+    cap_fast_wb_to_target(bits, caps, fctx, body, c.place.local.v, n_wb, loc, sink, report);
 }
 
 // T514n (SPEC-11 AXS-CAP-010, ADR-0059 A4 (i) write-back): for every argument (or closure callee) annotated with
@@ -2316,6 +2341,7 @@ fn cap_fast_apply_writeback(
     bits: *mut u64,
     caps: *mut MirCap,
     fctx: mut_view<FastCapCtx>,
+    body: view<MirBody>,
     t: view<MirTerminator>,
     loc: view<Span>,
     sink: mut_view<DiagSink>,
@@ -2402,7 +2428,7 @@ fn cap_fast_apply_writeback(
                             let cvk = unsafe { (*c).view_kind };
                             if (cvk & CAP_VK_KIND_MASK) == MIR_VIEW_MUT && (!has_direct_mut || (cvk & CAP_VK_RETURNED) == 0u8) {
                                 unsafe {
-                                    cap_fast_wb_follow_and_apply(bits, caps, mut_view(*fctx), view(*c), n_wb, loc, mut_view(*sink), report, 0);
+                                    cap_fast_wb_follow_and_apply(bits, caps, mut_view(*fctx), body, view(*c), n_wb, loc, mut_view(*sink), report, 0);
                                 }
                             }
                         }
@@ -2411,7 +2437,7 @@ fn cap_fast_apply_writeback(
                 } else {
                     // `dst_l` is a `mut_view<C>` parameter (no local `Ref` in this body): write back to `dst_l`
                     // itself so storing a local's view into a parameter container triggers `AX_CAP_OUTLIVES_OWNER`.
-                    cap_fast_wb_to_target(bits, caps, mut_view(*fctx), dst_l, n_wb, loc, mut_view(*sink), report);
+                    cap_fast_wb_to_target(bits, caps, mut_view(*fctx), body, dst_l, n_wb, loc, mut_view(*sink), report);
                 }
             }
         }
@@ -2448,6 +2474,15 @@ fn cap_store_outlives(dest_v: u32, owner: view<MirPlace>) -> bool {
         return false;
     }
     !(dest_v == 0u32 && cap_place_has_deref(owner))
+}
+
+// The view of `owner` is bound in the older local `holder` (AXS-CAP-004).
+fn cap_emit_bind(sink: mut_view<DiagSink>, fctx: view<FastCapCtx>, body: view<MirBody>, loc: Span, holder: u32, owner: u32) {
+    if (cap_guard_find(fctx.guards, holder) as usize) != 0 {
+        cap_guard_emit(sink, fctx.guards, body, AX_CAP_OUTLIVES_OWNER, loc, holder, owner);
+    } else {
+        emit_cap_diag(sink, AX_CAP_OUTLIVES_OWNER, loc);
+    }
 }
 
 fn cap_fast_visit_bb(
@@ -2496,7 +2531,7 @@ fn cap_fast_visit_bb(
         // T514n (SPEC-11 AXS-CAP-010, ADR-0059 A4): write-back into `mut_view<C>` arguments before argument moves
         // clear them and before returned-view root collection.
         if cap_term_has_wb(view(bb.terminator)) {
-            cap_fast_apply_writeback(bits, caps, mut_view(*fctx), view(bb.terminator), view(loc), mut_view(*sink), report);
+            cap_fast_apply_writeback(bits, caps, mut_view(*fctx), body, view(bb.terminator), view(loc), mut_view(*sink), report);
         }
         // T514d / T514f (AXS-CAP-010 call-site root set): the result of such a call is a reborrow of each of its
         // root arguments; take the roots' capabilities before the argument moves clear them. A root that is itself
@@ -2555,7 +2590,7 @@ fn cap_fast_visit_bb(
                             }
                             cap_bit_set(bits, dk);
                             if report && !reported && (unsafe { cap_store_outlives(dl as u32, view((*dst_cap).place)) }) {
-                                emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                                cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), dl as u32, unsafe { (*dst_cap).place.local.v });
                                 reported = true;
                             }
                         } else {
@@ -2570,7 +2605,7 @@ fn cap_fast_visit_bb(
                         let sc = unsafe { mir_cap_at(fctx.scratch as *const MirCap, k) };
                         let vk = ((unsafe { (*sc).view_kind }) & CAP_VK_KIND_MASK) | CAP_VK_RETURNED;
                         if report && !reported && (unsafe { cap_store_outlives(dl as u32, view((*sc).place)) }) {
-                            emit_cap_diag(mut_view(*sink), AX_CAP_OUTLIVES_OWNER, cap_span_copy(view(loc)));
+                            cap_emit_bind(mut_view(*sink), view(*fctx), body, cap_span_copy(view(loc)), dl as u32, unsafe { (*sc).place.local.v });
                             reported = true;
                         }
                         let _ = unsafe { cap_fast_weak_add(bits, caps, mut_view(*fctx), ds, view((*sc).place), vk) };
@@ -2947,7 +2982,7 @@ fn capa_new(body: view<MirBody>, thir: *const Thir, str_in: *const StrInterner, 
 
 // Records a diagnostic of strength `rank` (CAP_ACC_*) at `loc`; one overlapping the span of a recorded one is merged
 // into it (the stronger code and its span win).
-fn capa_pend(acc: *mut CapAccess, rank: u8, loc: view<Span>) {
+fn capa_pend(acc: *mut CapAccess, rank: u8, loc: view<Span>, guard: u32, owner: u32) {
     let n = unsafe { (*acc).pend_count };
     let mut i: usize = 0;
     while i < n {
@@ -2963,6 +2998,8 @@ fn capa_pend(acc: *mut CapAccess, rank: u8, loc: view<Span>) {
             if rank > (unsafe { (*p).rank }) {
                 unsafe {
                     (*p).rank = rank;
+                    (*p).guard = guard;
+                    (*p).owner = owner;
                     (*p).start = loc.start;
                     (*p).end = loc.end;
                 }
@@ -2992,11 +3029,14 @@ fn capa_pend(acc: *mut CapAccess, rank: u8, loc: view<Span>) {
         (*p).start = loc.start;
         (*p).end = loc.end;
         (*p).rank = rank;
+        (*p).guard = guard;
+        (*p).owner = owner;
         (*acc).pend_count = n + 1;
     }
 }
 
-fn capa_finish(acc: *mut CapAccess, sink: mut_view<DiagSink>, local_count: usize) {
+fn capa_finish(acc: *mut CapAccess, sink: mut_view<DiagSink>, body: view<MirBody>, guards: *mut CapGuards) {
+    let local_count = body.local_count;
     let n = unsafe { (*acc).pend_count };
     let mut i: usize = 0;
     while i < n {
@@ -3010,7 +3050,12 @@ fn capa_finish(acc: *mut CapAccess, sink: mut_view<DiagSink>, local_count: usize
             AX_CAP_CONFLICT_READ
         };
         let loc = Span { file: FileId { v: unsafe { (*p).file } }, start: unsafe { (*p).start }, end: unsafe { (*p).end } };
-        emit_cap_diag(mut_view(*sink), code_v, loc);
+        let guard = unsafe { (*p).guard };
+        if guard != CAP_SLOT_NONE {
+            cap_guard_emit(mut_view(*sink), guards, body, code_v, loc, guard, unsafe { (*p).owner });
+        } else {
+            emit_cap_diag(mut_view(*sink), code_v, loc);
+        }
         i = i + 1;
     }
     unsafe {
@@ -3166,13 +3211,14 @@ fn capa_live_after(facts: view<OwnCapFacts>, body: view<MirBody>, bb_idx: usize,
 // Checks one access of kind `kind` to `place` against the active capabilities of the owner-access run. `after`: the
 // access is the write of an assignment / call destination, made once the right-hand side (operands, call) has been
 // evaluated, so a capability whose last use is that right-hand side does not conflict with it.
-fn capa_check(
+fn capa_check_with(
     bits: *const u64,
     caps: *const MirCap,
     fctx: view<FastCapCtx>,
     place: view<MirPlace>,
     kind: u8,
     after: bool,
+    guard_only: bool,
     loc: view<Span>,
     body: view<MirBody>,
     bb_idx: usize,
@@ -3203,13 +3249,19 @@ fn capa_check(
                             let thir: *const Thir = unsafe { (*acc).thir };
                             if rel != MIR_REGION_DISJOINT && !(unsafe { capa_behind_deref(body, view(*thir), view((*ci).place), place, kind) }) {
                                 let facts: *mut OwnCapFacts = unsafe { (*acc).facts };
-                                let live = if after {
+                                let live = if guard_only {
+                                    false
+                                } else if after {
                                     unsafe { capa_live_after(view(*facts), body, bb_idx, stmt_idx, holder_v) }
                                 } else {
                                     unsafe { own_cap_live_at(view(*facts), body, bb_idx, stmt_idx, holder_v) }
                                 };
                                 if live {
-                                    capa_pend(acc, kind, loc);
+                                    capa_pend(acc, kind, loc, CAP_SLOT_NONE, target_l);
+                                    return;
+                                }
+                                if cap_guard_live(fctx.guards, body, bb_idx, stmt_idx, holder_v, after) {
+                                    capa_pend(acc, kind, loc, holder_v, target_l);
                                     return;
                                 }
                             }
@@ -3220,6 +3272,39 @@ fn capa_check(
             mask = mask & (mask - 1u64);
         }
         w = w + 1;
+    }
+}
+
+fn capa_check(
+    bits: *const u64,
+    caps: *const MirCap,
+    fctx: view<FastCapCtx>,
+    place: view<MirPlace>,
+    kind: u8,
+    after: bool,
+    loc: view<Span>,
+    body: view<MirBody>,
+    bb_idx: usize,
+    stmt_idx: usize
+) {
+    capa_check_with(bits, caps, fctx, place, kind, after, false, loc, body, bb_idx, stmt_idx);
+}
+
+// T558q: a new view of `place` (`kind` READ, or WRITE for a `mut_view`) or its drop (MOVE). `own_cap_check` has checked
+// them against the capabilities with a later use; what is left are the guards whose drop reads the place.
+fn capa_check_guards(
+    bits: *const u64,
+    caps: *const MirCap,
+    fctx: view<FastCapCtx>,
+    place: view<MirPlace>,
+    kind: u8,
+    loc: view<Span>,
+    body: view<MirBody>,
+    bb_idx: usize,
+    stmt_idx: usize
+) {
+    if (fctx.guards as usize) != 0 {
+        capa_check_with(bits, caps, fctx, place, kind, false, true, loc, body, bb_idx, stmt_idx);
     }
 }
 
@@ -3294,10 +3379,14 @@ fn capa_operand(bits: *const u64, caps: *const MirCap, fctx: view<FastCapCtx>, o
 }
 
 fn capa_visit_stmt(bits: *const u64, caps: *const MirCap, fctx: mut_view<FastCapCtx>, stmt: view<MirStmt>, body: view<MirBody>, bb_idx: usize, stmt_idx: usize) {
+    let loc = cap_span_copy(view(stmt.location));
+    if stmt.kind == MIR_STMT_DROP {
+        capa_check_guards(bits, caps, view(*fctx), view(stmt.place), CAP_ACC_MOVE, view(loc), body, bb_idx, stmt_idx);
+        return;
+    }
     if stmt.kind != MIR_STMT_ASSIGN {
         return;
     }
-    let loc = cap_span_copy(view(stmt.location));
     let rv = view(stmt.rvalue);
     let k = rv.kind;
     if k == MIR_RVALUE_USE || k == MIR_RVALUE_REPEAT || k == MIR_RVALUE_CAST || k == MIR_RVALUE_UNARY_OP {
@@ -3317,6 +3406,8 @@ fn capa_visit_stmt(bits: *const u64, caps: *const MirCap, fctx: mut_view<FastCap
     } else if k == MIR_RVALUE_REF {
         // The borrow itself is checked by `own_cap_check` (AXS-CAP-003); only its index locals are read here.
         capa_index_reads(bits, caps, view(*fctx), view(rv.place), view(loc), body, bb_idx, stmt_idx);
+        let bk = if rv.borrow_kind == MIR_BORROW_MUT { CAP_ACC_WRITE } else { CAP_ACC_READ };
+        capa_check_guards(bits, caps, view(*fctx), view(rv.place), bk, view(loc), body, bb_idx, stmt_idx);
     }
     capa_place(bits, caps, view(*fctx), view(stmt.place), CAP_ACC_WRITE, false, true, view(loc), body, bb_idx, stmt_idx);
 }
@@ -3337,20 +3428,28 @@ fn capa_visit_term(bits: *const u64, caps: *const MirCap, fctx: mut_view<FastCap
         capa_operand(bits, caps, view(*fctx), view(t.discr), view(loc), body, bb_idx, stmt_idx);
     } else if tk == MIR_TERM_ASSERT {
         capa_operand(bits, caps, view(*fctx), view(t.cond), view(loc), body, bb_idx, stmt_idx);
+    } else if tk == MIR_TERM_DROP {
+        capa_check_guards(bits, caps, view(*fctx), view(t.drop_place), CAP_ACC_MOVE, view(loc), body, bb_idx, stmt_idx);
     }
 }
 
 pub fn own_cap_check(body: view<MirBody>, sink: mut_view<DiagSink>) {
-    own_cap_check_impl(body, sink, 0 as *const Thir, 0 as *const StrInterner);
+    own_cap_check_impl(body, sink, 0 as *const Thir, 0 as *const StrInterner, 0 as *mut CapGuards);
+}
+
+/// `own_cap_check` with the guards of the body (T558q): a view bound in a guard that is declared before the owner names
+/// both locals.
+pub fn own_cap_check_guarded(body: view<MirBody>, guards: *mut CapGuards, sink: mut_view<DiagSink>) {
+    own_cap_check_impl(body, sink, 0 as *const Thir, 0 as *const StrInterner, guards);
 }
 
 /// T514h (SPEC-11 AXS-CAP-011, ADR-0059 D3): owner reads, writes and moves while an overlapping capability is live
 /// (see `CapAccess`). Run by `compiler.own.init.own_check_init_only`, after `own_cap_check` reported nothing.
-pub fn own_cap_check_access(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, sink: mut_view<DiagSink>) {
-    own_cap_check_impl(body, sink, unsafe { address_of(*thir) }, unsafe { address_of(*str_in) });
+pub fn own_cap_check_access(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, guards: *mut CapGuards, sink: mut_view<DiagSink>) {
+    own_cap_check_impl(body, sink, unsafe { address_of(*thir) }, unsafe { address_of(*str_in) }, guards);
 }
 
-fn own_cap_check_impl(body: view<MirBody>, sink: mut_view<DiagSink>, thir: *const Thir, str_in: *const StrInterner) {
+fn own_cap_check_impl(body: view<MirBody>, sink: mut_view<DiagSink>, thir: *const Thir, str_in: *const StrInterner, guards: *mut CapGuards) {
     if body.bb_count == 0 || body.local_count == 0 {
         return;
     }
@@ -3635,11 +3734,11 @@ fn own_cap_check_impl(body: view<MirBody>, sink: mut_view<DiagSink>, thir: *cons
         cap_build_has_use(body, has_use);
     }
     let mut w = width;
-    while cap_fast_run(body, mut_view(*sink), can_cap, q_tail, w, w >= max_width2, acc, facts, has_use) {
+    while cap_fast_run(body, mut_view(*sink), can_cap, q_tail, w, w >= max_width2, acc, facts, has_use, guards) {
         w = if w * 2 < max_width2 { w * 2 } else { max_width2 };
     }
     if (acc as usize) != 0 {
-        capa_finish(acc, mut_view(*sink), local_count);
+        capa_finish(acc, mut_view(*sink), body, guards);
     }
     if (has_use as usize) != 0 {
         unsafe { heap_free(has_use, local_count, 1); }
@@ -3760,6 +3859,693 @@ fn cap_build_has_use(body: view<MirBody>, has_use: *mut u8) {
     }
 }
 
+// =================================================================================================
+// T558q (SPEC-11 AXS-CAP-009, ADR-0070 D4): a `Drop` that reads a view uses the viewed owner.
+//
+// `CAP_PLACE_DROP_CONTAINER` says that no drop of a type with a view is a use. That is wrong for a *guard*: a local
+// whose drop runs a `Drop` impl that can read a view. `compiler.own.init.own_guards_build` lists the guards of a body
+// (it needs types); this section answers `cap_guard_live`: does a drop of the guard after this point still read the
+// view? Two facts together: some part of the guard is still owned here (a value that was moved away is not dropped; the
+// drop at the end of the scope stays in the MIR as a possible drop), and a drop of the guard can be reached.
+// The parts are *leaves*: the field / variant paths down to the values whose own `Drop` runs, so `let (a, b) = pair;`
+// and `match o { Option.Some(g) => .. }` empty the guard. Only the typed run (`own_cap_check_access`) asks; the flag
+// itself, the MIR verifier and the oracle are unchanged.
+// =================================================================================================
+
+pub const CAP_GUARD_MAX_LEAVES: usize = 64;
+pub const CAP_GUARD_MAX_DEPTH: usize = 8;
+
+pub struct CapGuardLeaf {
+    pub depth: usize,
+    // MIR_PROJ_FIELD or MIR_PROJ_DOWNCAST, with the field or variant index.
+    pub kinds: [8]u8,
+    pub idxs: [8]u32,
+    // A container of one unbounded `T` (`Box<T>`): `*b` moved out leaves nothing that reads a view.
+    pub deref_empties: bool,
+}
+
+pub struct CapGuard {
+    pub local: u32,
+    pub ty: u32,
+    pub leaf_count: usize,
+    pub leaves: *mut CapGuardLeaf,
+}
+
+pub struct CapGuards {
+    pub arena: Arena,
+    pub count: usize,
+    pub guards: *mut CapGuard,
+    pub local_count: usize,
+    pub bb_count: usize,
+    // local -> index in `guards`, or CAP_SLOT_NONE.
+    pub guard_of: *mut u32,
+    // Under `--panic unwind` a panic drops every owned local. The MIR has no unwind edges yet at this point.
+    pub unwinds: bool,
+    pub str_in: *const StrInterner,
+    // bb_count * count words: the leaves that may be owned at the start of each block. Built at the first question.
+    alive_in: *mut u64,
+}
+
+pub unsafe fn cap_guard_at(base: *mut CapGuard, idx: usize) -> *mut CapGuard {
+    ((base as usize) + mul_usize(idx, size_of<CapGuard>())) as *mut CapGuard
+}
+
+pub unsafe fn cap_guard_leaf_at(base: *mut CapGuardLeaf, idx: usize) -> *mut CapGuardLeaf {
+    ((base as usize) + mul_usize(idx, size_of<CapGuardLeaf>())) as *mut CapGuardLeaf
+}
+
+// An empty table for `body`; `own_guards_build` adds the guards with `cap_guards_add`.
+pub fn cap_guards_new(body: view<MirBody>, str_in: view<StrInterner>, unwinds: bool) -> *mut CapGuards {
+    let gs = unsafe { heap_alloc(size_of<CapGuards>(), align_of<CapGuards>()) } as *mut CapGuards;
+    let lc = body.local_count;
+    unsafe { (*gs).arena = arena_new(); }
+    let guard_of = unsafe { arena_alloc_raw(mut_view((*gs).arena), (lc + 1) << 2usize, 4) } as *mut u32;
+    let mut i: usize = 0;
+    while i < lc {
+        unsafe { *cap_u32_at_mut(guard_of, i) = CAP_SLOT_NONE; }
+        i = i + 1;
+    }
+    let guards = unsafe {
+        arena_alloc_raw(mut_view((*gs).arena), mul_usize(lc + 1, size_of<CapGuard>()), align_of<CapGuard>())
+    } as *mut CapGuard;
+    unsafe {
+        (*gs).count = 0;
+        (*gs).guards = guards;
+        (*gs).local_count = lc;
+        (*gs).bb_count = body.bb_count;
+        (*gs).guard_of = guard_of;
+        (*gs).unwinds = unwinds;
+        (*gs).str_in = address_of(*str_in);
+        (*gs).alive_in = 0 as *mut u64;
+    }
+    gs
+}
+
+pub fn cap_guards_free(gs: *mut CapGuards) {
+    if (gs as usize) == 0 {
+        return;
+    }
+    unsafe {
+        arena_destroy(mut_view((*gs).arena));
+        heap_free(gs as *mut u8, size_of<CapGuards>(), align_of<CapGuards>());
+    }
+}
+
+// The guard of local `l`, or null.
+pub fn cap_guard_find(gs: *mut CapGuards, l: u32) -> *mut CapGuard {
+    if (gs as usize) == 0 || (l as usize) >= (unsafe { (*gs).local_count }) {
+        return 0 as *mut CapGuard;
+    }
+    let gi = unsafe { *cap_u32_at((*gs).guard_of as *const u32, l as usize) };
+    if gi == CAP_SLOT_NONE {
+        return 0 as *mut CapGuard;
+    }
+    unsafe { cap_guard_at((*gs).guards, gi as usize) }
+}
+
+// Adds local `l` of type `ty_v` with the leaves `leaves[0..leaf_count]` (copied).
+pub fn cap_guards_add(gs: *mut CapGuards, l: u32, ty_v: u32, leaves: *const CapGuardLeaf, leaf_count: usize) {
+    let bytes = mul_usize(leaf_count + 1, size_of<CapGuardLeaf>());
+    let own = unsafe { arena_alloc_raw(mut_view((*gs).arena), bytes, align_of<CapGuardLeaf>()) };
+    unsafe {
+        ptr_copy_nonoverlapping<u8>(leaves as *const u8, own, mul_usize(leaf_count, size_of<CapGuardLeaf>()));
+        let g = cap_guard_at((*gs).guards, (*gs).count);
+        (*g).local = l;
+        (*g).ty = ty_v;
+        (*g).leaf_count = leaf_count;
+        (*g).leaves = own as *mut CapGuardLeaf;
+        *cap_u32_at_mut((*gs).guard_of, l as usize) = (*gs).count as u32;
+        (*gs).count = (*gs).count + 1;
+    }
+}
+
+// Projection `i` of `place` is step `i` of the leaf.
+fn capg_step_eq(lf: *const CapGuardLeaf, place: view<MirPlace>, i: usize) -> bool {
+    let pr = unsafe { mir_proj_at(place.projs, i) };
+    let k = unsafe { (*pr).kind };
+    if k != (unsafe { (*lf).kinds[i] }) {
+        return false;
+    }
+    let idx = if k == MIR_PROJ_DOWNCAST { unsafe { (*pr).variant_idx } } else { unsafe { (*pr).field_idx } };
+    idx == (unsafe { (*lf).idxs[i] })
+}
+
+// `place` holds the whole leaf. `is_move`: also a move out of the only content of the leaf (`*b`); otherwise also an
+// assignment into the leaf.
+fn capg_covers(lf: *const CapGuardLeaf, place: view<MirPlace>, is_move: bool) -> bool {
+    let depth = unsafe { (*lf).depth };
+    let n = if depth < place.proj_count { depth } else { place.proj_count };
+    let mut i: usize = 0;
+    while i < n {
+        if !capg_step_eq(lf, place, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if place.proj_count <= depth || !is_move {
+        return true;
+    }
+    if place.proj_count != depth + 1 || !(unsafe { (*lf).deref_empties }) {
+        return false;
+    }
+    let pr = unsafe { mir_proj_at(place.projs, depth) };
+    (unsafe { (*pr).kind }) == MIR_PROJ_DEREF
+}
+
+fn capg_all(g: *const CapGuard) -> u64 {
+    let n = unsafe { (*g).leaf_count };
+    if n >= 64 {
+        return 0xFFFFFFFFFFFFFFFFu64;
+    }
+    (1u64 << (n as u64)) - 1u64
+}
+
+// The leaves of `g` inside `place`, as a mask.
+fn capg_mask(g: *const CapGuard, place: view<MirPlace>, is_move: bool) -> u64 {
+    if place.proj_count == 0 {
+        return capg_all(g);
+    }
+    let mut m: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < (unsafe { (*g).leaf_count }) {
+        let lf = unsafe { cap_guard_leaf_at((*g).leaves, i) } as *const CapGuardLeaf;
+        if capg_covers(lf, place, is_move) {
+            m = m | (1u64 << (i as u64));
+        }
+        i = i + 1;
+    }
+    m
+}
+
+// The leaves of `g` in variant `variant` of the enum at `place`; `same` false: in every other variant.
+fn capg_variant_mask(g: *const CapGuard, place: view<MirPlace>, variant: u64, same: bool) -> u64 {
+    let mut m: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < (unsafe { (*g).leaf_count }) {
+        let lf = unsafe { cap_guard_leaf_at((*g).leaves, i) } as *const CapGuardLeaf;
+        let pc = place.proj_count;
+        if pc < (unsafe { (*lf).depth }) && capg_covers(lf, place, true) && (unsafe { (*lf).kinds[pc] }) == MIR_PROJ_DOWNCAST {
+            let is_v = ((unsafe { (*lf).idxs[pc] }) as u64) == variant;
+            if is_v == same {
+                m = m | (1u64 << (i as u64));
+            }
+        }
+        i = i + 1;
+    }
+    m
+}
+
+fn capg_index(gs: *mut CapGuards, l: u32) -> u32 {
+    if (l as usize) >= (unsafe { (*gs).local_count }) {
+        return CAP_SLOT_NONE;
+    }
+    unsafe { *cap_u32_at((*gs).guard_of as *const u32, l as usize) }
+}
+
+// `place` is moved away or dropped. The builder emits `copy` for moves of structs too; a place with a leaf in it is
+// never `Copy`.
+fn capg_take(gs: *mut CapGuards, st: *mut u64, place: view<MirPlace>) {
+    let gi = capg_index(gs, place.local.v);
+    if gi == CAP_SLOT_NONE {
+        return;
+    }
+    let g = unsafe { cap_guard_at((*gs).guards, gi as usize) } as *const CapGuard;
+    let m = capg_mask(g, place, true);
+    let p = unsafe { cap_u64_at_mut(st, gi as usize) };
+    unsafe { *p = (*p) & (~m); }
+}
+
+fn capg_take_operand(gs: *mut CapGuards, st: *mut u64, op: view<MirOperand>) {
+    if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
+        capg_take(gs, st, view(op.place));
+    }
+}
+
+fn capg_put(gs: *mut CapGuards, st: *mut u64, place: view<MirPlace>) {
+    let gi = capg_index(gs, place.local.v);
+    if gi == CAP_SLOT_NONE {
+        return;
+    }
+    let g = unsafe { cap_guard_at((*gs).guards, gi as usize) } as *const CapGuard;
+    let m = capg_mask(g, place, false);
+    let p = unsafe { cap_u64_at_mut(st, gi as usize) };
+    unsafe { *p = (*p) | m; }
+}
+
+fn capg_clear_local(gs: *mut CapGuards, st: *mut u64, l: u32) {
+    let gi = capg_index(gs, l);
+    if gi != CAP_SLOT_NONE {
+        unsafe { *cap_u64_at_mut(st, gi as usize) = 0u64; }
+    }
+}
+
+// Forward transfer of one statement over `st` (one word of owned leaves per guard).
+fn capg_stmt(gs: *mut CapGuards, st: *mut u64, s: view<MirStmt>) {
+    if s.kind == MIR_STMT_STORAGE_LIVE || s.kind == MIR_STMT_STORAGE_DEAD {
+        capg_clear_local(gs, st, s.storage_local.v);
+        return;
+    }
+    if s.kind == MIR_STMT_DROP {
+        capg_take(gs, st, view(s.place));
+        return;
+    }
+    if s.kind != MIR_STMT_ASSIGN {
+        return;
+    }
+    let k = s.rvalue.kind;
+    let di = capg_index(gs, s.place.local.v);
+    // `let b = a;` with two guards of one type: the parts that `a` still owns.
+    let mut from_same = false;
+    let mut src_bits: u64 = 0u64;
+    if di != CAP_SLOT_NONE && k == MIR_RVALUE_USE && s.place.proj_count == 0 && s.rvalue.use_op.place.proj_count == 0 &&
+       (s.rvalue.use_op.kind == MIR_OP_COPY || s.rvalue.use_op.kind == MIR_OP_MOVE) {
+        let si = capg_index(gs, s.rvalue.use_op.place.local.v);
+        if si != CAP_SLOT_NONE {
+            let a_ty = unsafe { (*cap_guard_at((*gs).guards, si as usize)).ty };
+            let b_ty = unsafe { (*cap_guard_at((*gs).guards, di as usize)).ty };
+            from_same = a_ty == b_ty;
+            src_bits = unsafe { *cap_u64_at(st as *const u64, si as usize) };
+        }
+    }
+    if k == MIR_RVALUE_USE || k == MIR_RVALUE_CAST || k == MIR_RVALUE_UNARY_OP || k == MIR_RVALUE_REPEAT {
+        capg_take_operand(gs, st, view(s.rvalue.use_op));
+    } else if k == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(k) {
+        let mut i: usize = 0;
+        while i < s.rvalue.operand_count {
+            let op = unsafe { mir_op_at(s.rvalue.operands, i) };
+            unsafe { capg_take_operand(gs, st, view(*op)); }
+            i = i + 1;
+        }
+    }
+    if di == CAP_SLOT_NONE {
+        return;
+    }
+    if from_same {
+        unsafe { *cap_u64_at_mut(st, di as usize) = src_bits; }
+        return;
+    }
+    capg_put(gs, st, view(s.place));
+    if k == MIR_RVALUE_AGGREGATE {
+        // `Option.None` owns nothing.
+        let g = unsafe { cap_guard_at((*gs).guards, di as usize) } as *const CapGuard;
+        let m = capg_variant_mask(g, view(s.place), s.rvalue.variant_idx as u64, false);
+        let p = unsafe { cap_u64_at_mut(st, di as usize) };
+        unsafe { *p = (*p) & (~m); }
+    }
+}
+
+fn capg_term(gs: *mut CapGuards, st: *mut u64, t: view<MirTerminator>) {
+    if t.kind == MIR_TERM_DROP {
+        capg_take(gs, st, view(t.drop_place));
+    } else if t.kind == MIR_TERM_CALL {
+        let mut a: usize = 0;
+        while a < t.arg_count {
+            let op = unsafe { mir_op_at(t.args, a) };
+            unsafe { capg_take_operand(gs, st, view(*op)); }
+            a = a + 1;
+        }
+        capg_take_operand(gs, st, view(t.func));
+        capg_put(gs, st, view(t.destination));
+    } else if t.kind == MIR_TERM_SUSPEND {
+        capg_put(gs, st, view(t.destination));
+    }
+}
+
+// The enum place whose discriminant the switch at the end of `bb` tests, or null.
+fn capg_switch_place(bb: *const MirBb) -> *const MirPlace {
+    let dk = unsafe { (*bb).terminator.discr.kind };
+    if (dk != MIR_OP_COPY && dk != MIR_OP_MOVE) || (unsafe { (*bb).terminator.discr.place.proj_count }) != 0 {
+        return 0 as *const MirPlace;
+    }
+    let l = unsafe { (*bb).terminator.discr.place.local.v };
+    let n = unsafe { (*bb).stmt_count };
+    if n == 0 {
+        return 0 as *const MirPlace;
+    }
+    let s = unsafe { mir_stmt_at((*bb).stmts, n - 1) };
+    let hit = unsafe {
+        (*s).kind == MIR_STMT_ASSIGN && (*s).rvalue.kind == MIR_RVALUE_DISCRIMINANT &&
+        (*s).place.proj_count == 0 && (*s).place.local.v == l
+    };
+    if !hit {
+        return 0 as *const MirPlace;
+    }
+    unsafe { address_of((*s).rvalue.place) }
+}
+
+// Joins `st` into the start of block `to`; true when that changed something.
+fn capg_join(gs: *mut CapGuards, reached: *mut u8, st: *const u64, to: usize) -> bool {
+    let n = unsafe { (*gs).count };
+    if to >= (unsafe { (*gs).bb_count }) {
+        return false;
+    }
+    let mut changed = (unsafe { *(reached + to) }) == 0u8;
+    unsafe { *(reached + to) = 1u8; }
+    let mut i: usize = 0;
+    while i < n {
+        let p = unsafe { cap_u64_at_mut((*gs).alive_in, mul_usize(to, n) + i) };
+        let nv = (unsafe { *p }) | (unsafe { *cap_u64_at(st, i) });
+        if nv != (unsafe { *p }) {
+            unsafe { *p = nv; }
+            changed = true;
+        }
+        i = i + 1;
+    }
+    changed
+}
+
+fn capg_build_alive(gs: *mut CapGuards, body: view<MirBody>) {
+    let n = unsafe { (*gs).count };
+    let bbn = body.bb_count;
+    let total = mul_usize(bbn, n);
+    let alive = unsafe { arena_alloc_raw(mut_view((*gs).arena), (total + 1) << 3usize, 8) } as *mut u64;
+    unsafe { (*gs).alive_in = alive; }
+    let mut i: usize = 0;
+    while i < total {
+        unsafe { *cap_u64_at_mut(alive, i) = 0u64; }
+        i = i + 1;
+    }
+    let reached = unsafe { heap_alloc(bbn, 1) };
+    i = 0;
+    while i < bbn {
+        unsafe { *(reached + i) = 0u8; }
+        i = i + 1;
+    }
+    let st = unsafe { heap_alloc((n + 1) << 3usize, 8) } as *mut u64;
+    let edge = unsafe { heap_alloc((n + 1) << 3usize, 8) } as *mut u64;
+    // A parameter is owned on entry.
+    i = 0;
+    while i < n {
+        let g = unsafe { cap_guard_at((*gs).guards, i) } as *const CapGuard;
+        let l = (unsafe { (*g).local }) as usize;
+        if l >= 1 && l <= body.arg_count {
+            unsafe { *cap_u64_at_mut(alive, i) = capg_all(g); }
+        }
+        i = i + 1;
+    }
+    unsafe { *reached = 1u8; }
+    let mut succ: [16]u32 = [0u32; 16];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut b: usize = 0;
+        while b < bbn {
+            if (unsafe { *(reached + b) }) != 0u8 {
+                let bb = unsafe { mir_bb_at(body.bbs, b) } as *const MirBb;
+                unsafe { ptr_copy_nonoverlapping<u64>(cap_u64_at(alive as *const u64, mul_usize(b, n)), st, n); }
+                let mut s: usize = 0;
+                while s < (unsafe { (*bb).stmt_count }) {
+                    let sp = unsafe { mir_stmt_at((*bb).stmts, s) };
+                    unsafe { capg_stmt(gs, st, view(*sp)); }
+                    s = s + 1;
+                }
+                if unsafe { (*bb).has_terminator } {
+                    unsafe { capg_term(gs, st, view((*bb).terminator)); }
+                    let tk = unsafe { (*bb).terminator.kind };
+                    if tk == MIR_TERM_SWITCH_INT {
+                        // On the edge of variant `v` the leaves of the other variants own nothing.
+                        let ep = capg_switch_place(bb);
+                        let gi = if (ep as usize) != 0 { unsafe { capg_index(gs, (*ep).local.v) } } else { CAP_SLOT_NONE };
+                        let cnt = unsafe { (*bb).terminator.switch_count };
+                        let mut j: usize = 0;
+                        while j <= cnt {
+                            unsafe { ptr_copy_nonoverlapping<u64>(st as *const u64, edge, n); }
+                            if gi != CAP_SLOT_NONE {
+                                let g = unsafe { cap_guard_at((*gs).guards, gi as usize) } as *const CapGuard;
+                                let mut dead: u64 = 0u64;
+                                if j < cnt {
+                                    let v = unsafe { *cap_u64_at((*bb).terminator.values as *const u64, j) };
+                                    dead = unsafe { capg_variant_mask(g, view(*ep), v, false) };
+                                } else {
+                                    let mut q: usize = 0;
+                                    while q < cnt {
+                                        let v = unsafe { *cap_u64_at((*bb).terminator.values as *const u64, q) };
+                                        dead = dead | (unsafe { capg_variant_mask(g, view(*ep), v, true) });
+                                        q = q + 1;
+                                    }
+                                }
+                                let p = unsafe { cap_u64_at_mut(edge, gi as usize) };
+                                unsafe { *p = (*p) & (~dead); }
+                            }
+                            let to = if j < cnt {
+                                unsafe { (*mir_bb_id_at((*bb).terminator.targets, j)).v }
+                            } else {
+                                unsafe { (*bb).terminator.otherwise.v }
+                            };
+                            if capg_join(gs, reached, edge as *const u64, to as usize) {
+                                changed = true;
+                            }
+                            j = j + 1;
+                        }
+                    } else {
+                        let sc = unsafe { cap_term_successors(view((*bb).terminator), mut_view(succ)) };
+                        let mut j: usize = 0;
+                        while j < sc {
+                            // The second successor of a suspend is its cancel edge; 0 means it has none.
+                            if j == 0 || succ[j] != 0u32 {
+                                if capg_join(gs, reached, st as *const u64, succ[j] as usize) {
+                                    changed = true;
+                                }
+                            }
+                            j = j + 1;
+                        }
+                    }
+                }
+            }
+            b = b + 1;
+        }
+    }
+    unsafe {
+        heap_free(reached, bbn, 1);
+        heap_free(st as *mut u8, (n + 1) << 3usize, 8);
+        heap_free(edge as *mut u8, (n + 1) << 3usize, 8);
+    }
+}
+
+// Some leaf of the guard `l` may be owned before statement `stmt_idx` of block `bb_idx` (`stmt_count`: before the
+// terminator, `stmt_count + 1`: after it).
+fn capg_owned_at(gs: *mut CapGuards, body: view<MirBody>, bb_idx: usize, stmt_idx: usize, l: u32) -> bool {
+    if (unsafe { (*gs).alive_in as usize }) == 0 {
+        capg_build_alive(gs, body);
+    }
+    let n = unsafe { (*gs).count };
+    let gi = capg_index(gs, l) as usize;
+    let st = unsafe { heap_alloc((n + 1) << 3usize, 8) } as *mut u64;
+    let bb = unsafe { mir_bb_at(body.bbs, bb_idx) } as *const MirBb;
+    let sc = unsafe { (*bb).stmt_count };
+    unsafe { ptr_copy_nonoverlapping<u64>(cap_u64_at((*gs).alive_in as *const u64, mul_usize(bb_idx, n)), st, n); }
+    let mut s: usize = 0;
+    while s < sc && s < stmt_idx {
+        let sp = unsafe { mir_stmt_at((*bb).stmts, s) };
+        unsafe { capg_stmt(gs, st, view(*sp)); }
+        s = s + 1;
+    }
+    if stmt_idx > sc && (unsafe { (*bb).has_terminator }) {
+        unsafe { capg_term(gs, st, view((*bb).terminator)); }
+    }
+    let owned = (unsafe { *cap_u64_at(st as *const u64, gi) }) != 0u64;
+    unsafe { heap_free(st as *mut u8, (n + 1) << 3usize, 8); }
+    owned
+}
+
+// What a walk along the CFG meets first: 0 nothing, 1 the drop of `l`, 2 `l` gets a new value or its storage ends.
+fn capg_stmt_meets(s: view<MirStmt>, l: u32) -> u8 {
+    if s.kind == MIR_STMT_DROP && s.place.local.v == l {
+        return 1u8;
+    }
+    if s.kind == MIR_STMT_ASSIGN && s.place.proj_count == 0 && s.place.local.v == l {
+        return 2u8;
+    }
+    if (s.kind == MIR_STMT_STORAGE_LIVE || s.kind == MIR_STMT_STORAGE_DEAD) && s.storage_local.v == l {
+        return 2u8;
+    }
+    0u8
+}
+
+fn capg_term_meets(t: view<MirTerminator>, l: u32, unwinds: bool) -> u8 {
+    let k = t.kind;
+    if k == MIR_TERM_DROP && t.drop_place.local.v == l {
+        return 1u8;
+    }
+    // A coroutine can be dropped where it is suspended. A panic drops every owned local.
+    if k == MIR_TERM_SUSPEND || (unwinds && (k == MIR_TERM_CALL || k == MIR_TERM_ASSERT || k == MIR_TERM_DROP)) {
+        return 1u8;
+    }
+    if k == MIR_TERM_CALL && t.destination.proj_count == 0 && t.destination.local.v == l {
+        return 2u8;
+    }
+    0u8
+}
+
+fn capg_drop_reachable(gs: *mut CapGuards, body: view<MirBody>, bb_idx: usize, stmt_idx: usize, l: u32) -> bool {
+    let n = body.bb_count;
+    let unwinds = unsafe { (*gs).unwinds };
+    let queued = unsafe { heap_alloc(n, 1) };
+    let mut i: usize = 0;
+    while i < n {
+        unsafe { *(queued + i) = 0u8; }
+        i = i + 1;
+    }
+    let work_bytes = (n + 1) << 2usize;
+    let work = unsafe { heap_alloc(work_bytes, 4) } as *mut u32;
+    let mut work_len: usize = 0;
+    let mut cur = bb_idx;
+    let mut from = stmt_idx;
+    let mut found = false;
+    let mut going = true;
+    while going {
+        let bb = unsafe { mir_bb_at(body.bbs, cur) } as *const MirBb;
+        let sc = unsafe { (*bb).stmt_count };
+        let mut met: u8 = 0u8;
+        let mut s = from;
+        while s < sc && met == 0u8 {
+            let sp = unsafe { mir_stmt_at((*bb).stmts, s) };
+            met = unsafe { capg_stmt_meets(view(*sp), l) };
+            s = s + 1;
+        }
+        let has_term = unsafe { (*bb).has_terminator };
+        if met == 0u8 && has_term && from <= sc {
+            met = unsafe { capg_term_meets(view((*bb).terminator), l, unwinds) };
+        }
+        if met == 1u8 {
+            found = true;
+        } else if met == 0u8 && has_term {
+            let is_switch = (unsafe { (*bb).terminator.kind }) == MIR_TERM_SWITCH_INT;
+            let mut succ: [16]u32 = [0u32; 16];
+            let cnt = if is_switch {
+                (unsafe { (*bb).terminator.switch_count }) + 1
+            } else {
+                unsafe { cap_term_successors(view((*bb).terminator), mut_view(succ)) }
+            };
+            let mut j: usize = 0;
+            while j < cnt {
+                let to = if !is_switch {
+                    succ[j]
+                } else if j + 1 < cnt {
+                    unsafe { (*mir_bb_id_at((*bb).terminator.targets, j)).v }
+                } else {
+                    unsafe { (*bb).terminator.otherwise.v }
+                };
+                if (to as usize) < n && (unsafe { *(queued + (to as usize)) }) == 0u8 {
+                    unsafe {
+                        *(queued + (to as usize)) = 1u8;
+                        *cap_u32_at_mut(work, work_len) = to;
+                    }
+                    work_len = work_len + 1;
+                }
+                j = j + 1;
+            }
+        }
+        if found || work_len == 0 {
+            going = false;
+        } else {
+            work_len = work_len - 1;
+            cur = (unsafe { *cap_u32_at(work as *const u32, work_len) }) as usize;
+            from = 0;
+        }
+    }
+    unsafe {
+        heap_free(queued, n, 1);
+        heap_free(work as *mut u8, work_bytes, 4);
+    }
+    found
+}
+
+// `l` is a guard and a drop after this point still reads the views in it. Positions as in `own_cap_live_at`; `after`:
+// strictly after the statement or terminator.
+fn cap_guard_live(gs: *mut CapGuards, body: view<MirBody>, bb_idx: usize, stmt_idx: usize, l: u32, after: bool) -> bool {
+    if (cap_guard_find(gs, l) as usize) == 0 {
+        return false;
+    }
+    let at = if after { stmt_idx + 1 } else { stmt_idx };
+    capg_owned_at(gs, body, bb_idx, at, l) && capg_drop_reachable(gs, body, bb_idx, at, l)
+}
+
+// "`name`", or nothing for a compiler temporary.
+fn capg_push_name(b: mut_view<RflBuf>, gs: *mut CapGuards, body: view<MirBody>, l: u32) -> bool {
+    if (l as usize) >= body.local_count {
+        return false;
+    }
+    let nv = unsafe { (*mir_local_at(body.locals, l as usize)).name.v };
+    if nv == 0u32 {
+        return false;
+    }
+    let str_in: *const StrInterner = unsafe { (*gs).str_in };
+    let sv = unsafe { interner_get(view(*str_in), StrId { v: nv }) };
+    if sv.len == 0 {
+        return false;
+    }
+    rfl_buf_push_lit(mut_view(*b), "`");
+    rfl_buf_push_sv(mut_view(*b), view(sv));
+    rfl_buf_push_lit(mut_view(*b), "`");
+    true
+}
+
+fn capg_text(sink: mut_view<DiagSink>, b: view<RflBuf>) -> StrView {
+    let buf = arena_alloc_raw(mut_view(sink.arena), b.len + 1, 1);
+    let mut i: usize = 0;
+    while i < b.len {
+        unsafe { *(buf + i) = b.data[i]; }
+        i = i + 1;
+    }
+    unsafe { *(buf + b.len) = 0u8; }
+    StrView { ptr: buf as *const u8, len: b.len }
+}
+
+// The diagnostic `code_v` at `loc` because the drop of the guard `holder` reads `owner`: a label at the guard and what
+// to write instead.
+fn cap_guard_emit(sink: mut_view<DiagSink>, gs: *mut CapGuards, body: view<MirBody>, code_v: u32, loc: Span, holder: u32, owner: u32) {
+    let mut lb = rfl_buf_new();
+    let has_holder = capg_push_name(mut_view(lb), gs, body, holder);
+    if !has_holder {
+        rfl_buf_push_lit(mut_view(lb), "this value");
+    }
+    rfl_buf_push_lit(mut_view(lb), " reads ");
+    let has_owner = capg_push_name(mut_view(lb), gs, body, owner);
+    if !has_owner {
+        rfl_buf_push_lit(mut_view(lb), "it");
+    }
+    rfl_buf_push_lit(mut_view(lb), " when it is dropped");
+    let lraw = arena_alloc_raw(mut_view(sink.arena), size_of<DiagLabel>(), align_of<DiagLabel>()) as *mut DiagLabel;
+    let ltext = capg_text(mut_view(*sink), view(lb));
+    let mut label_count: usize = 0;
+    let decl = unsafe { mir_local_at(body.locals, holder as usize) };
+    unsafe {
+        (*lraw).span.file.v = (*decl).span.file.v;
+        (*lraw).span.start = (*decl).span.start;
+        (*lraw).span.end = (*decl).span.end;
+        (*lraw).message.ptr = ltext.ptr;
+        (*lraw).message.len = ltext.len;
+        if (*decl).span.file.v != 0u32 {
+            label_count = 1;
+        }
+    }
+    let mut hb = rfl_buf_new();
+    if has_holder && has_owner && holder < owner {
+        rfl_buf_push_lit(mut_view(hb), "declare ");
+        let _ = capg_push_name(mut_view(hb), gs, body, owner);
+        rfl_buf_push_lit(mut_view(hb), " before ");
+        let _ = capg_push_name(mut_view(hb), gs, body, holder);
+    } else if has_holder {
+        let str_in: *const StrInterner = unsafe { (*gs).str_in };
+        let hsv = unsafe { interner_get(view(*str_in), StrId { v: (*decl).name.v }) };
+        rfl_buf_push_lit(mut_view(hb), "drop `");
+        rfl_buf_push_sv(mut_view(hb), view(hsv));
+        rfl_buf_push_lit(mut_view(hb), "` first: write `drop(");
+        rfl_buf_push_sv(mut_view(hb), view(hsv));
+        rfl_buf_push_lit(mut_view(hb), ");` before this line");
+    } else {
+        rfl_buf_push_lit(mut_view(hb), "give the value that reads it a name with `let` and drop that first");
+    }
+    let hraw = arena_alloc_raw(mut_view(sink.arena), size_of<StrView>(), align_of<StrView>()) as *mut StrView;
+    let htext = capg_text(mut_view(*sink), view(hb));
+    unsafe {
+        (*hraw).ptr = htext.ptr;
+        (*hraw).len = htext.len;
+    }
+    emit_cap_diag_with(mut_view(*sink), code_v, loc, lraw, label_count, hraw, 1);
+}
+
 fn cap_fast_filter_back_edge(
     dst_bits: *mut u64,
     src_bits: *const u64,
@@ -3778,7 +4564,8 @@ fn cap_fast_filter_back_edge(
             let bit = cap_ctz_u64(mask);
             let s = base + bit;
             let holder_v = unsafe { *cap_u32_at(fctx.slot_to_local as *const u32, s) };
-            if !cap_holder_is_live_strict(src_bits, src_caps, fctx, body, tgt_v, 0, holder_v, 0) {
+            if !cap_holder_is_live_strict(src_bits, src_caps, fctx, body, tgt_v, 0, holder_v, 0) &&
+               !((fctx.acc as usize) != 0 && cap_guard_live(fctx.guards, body, tgt_v, 0, holder_v, false)) {
                 keep = keep & (~(1u64 << (bit as u64)));
             }
             mask = mask & (mask - 1u64);
@@ -3800,7 +4587,8 @@ fn cap_fast_run(
     last: bool,
     acc: *mut CapAccess,
     facts: *mut OwnCapFacts,
-    has_use: *mut u8
+    has_use: *mut u8,
+    guards: *mut CapGuards
 ) -> bool {
     let local_count = body.local_count;
     let bb_count = body.bb_count;
@@ -3846,6 +4634,7 @@ fn cap_fast_run(
         acc: acc,
         facts: facts,
         has_use: has_use,
+        guards: guards,
     };
 
     // Single flat allocations for all blocks + temp scratch slot (row `bb_count`) + back-edge scratch (`bb_count + 1`).

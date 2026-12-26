@@ -24,10 +24,19 @@ use compiler.diag.emitter.DiagSink
 use compiler.diag.emitter.Diagnostic
 use compiler.diag.emitter.diag_sink_report
 use compiler.hir.hir.HIR_ITEM_FN
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_TYPE_PATH
+use compiler.hir.hir.HirFile
+use compiler.hir.hir.HirGenericArg
+use compiler.hir.hir.HirGenericParam
 use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirType
+use compiler.hir.hir.HirWhereClause
+use compiler.hir.hir.HirWherePred
 use compiler.hir.hir.HirParam
 use compiler.hir.hir.HirGenericParams
 use compiler.types.types.CAP_MOVE
+use compiler.types.types.TY_PANIC_UNWIND
 use compiler.types.types.CAP_COPY
 use compiler.types.types.CAP_MUT_VIEW
 use compiler.types.types.CAP_VIEW
@@ -63,6 +72,8 @@ use compiler.traits.solver.copy_param_count
 use compiler.types.types.typeid_at
 use compiler.types.types.typeid_ptr_at
 use compiler.types.types.usize_at
+use compiler.mir.drop.drop_find_impl_fn_with_thir
+use compiler.source.manager.SourceDatabase
 use compiler.mir.mir.MIR_BORROW_MUT
 use compiler.mir.mir.MIR_LOCAL_ARG
 use compiler.mir.mir.MIR_LOCAL_CONST
@@ -116,13 +127,22 @@ use compiler.mir.mir.mir_op_at
 use compiler.mir.mir.mir_place_local
 use compiler.mir.mir.mir_proj_at
 use compiler.mir.mir.mir_stmt_at
+use compiler.own.cap.CAP_GUARD_MAX_DEPTH
+use compiler.own.cap.CAP_GUARD_MAX_LEAVES
 use compiler.own.cap.CAP_PLACE_DROP_CONTAINER
+use compiler.own.cap.CapGuardLeaf
+use compiler.own.cap.CapGuards
+use compiler.own.cap.cap_guard_find
+use compiler.own.cap.cap_guard_leaf_at
+use compiler.own.cap.cap_guards_add
+use compiler.own.cap.cap_guards_free
+use compiler.own.cap.cap_guards_new
 use compiler.own.cap.CAP_PLACE_VK_MASK
 use compiler.own.cap.CAP_PLACE_WB_DST
 use compiler.own.cap.CAP_PLACE_WB_SRC
 use compiler.own.cap.MirCapTracker
 use compiler.own.cap.mir_cap_tracker_add
-use compiler.own.cap.own_cap_check
+use compiler.own.cap.own_cap_check_guarded
 use compiler.own.cap.own_cap_check_access
 use compiler.own.move.OWN_MOVED
 use compiler.own.move.OWN_NODE_NONE
@@ -1637,7 +1657,9 @@ fn own_check_init_in_scope(
     // T514h (SPEC-11 AXS-CAP-011, ADR-0059 D3): owner reads, writes and moves while an overlapping capability is live.
     // It needs types (Copy decides read vs move, raw-pointer dereferences are not owner accesses), which
     // `own_cap_check` does not have.
-    own_cap_check_access(view(*body), thir, str_in, mut_view(*sink));
+    let guards = own_guards_build(view(*body), thir, str_in);
+    own_cap_check_access(view(*body), thir, str_in, guards, mut_view(*sink));
+    cap_guards_free(guards);
     if sink.errors > 0 {
         return;
     }
@@ -1868,7 +1890,9 @@ pub fn own_check(
     sink: mut_view<DiagSink>,
     str_in: view<StrInterner>
 ) {
-    own_cap_check(view(*body), mut_view(*sink));
+    let guards = own_guards_build(view(*body), thir, str_in);
+    own_cap_check_guarded(view(*body), guards, mut_view(*sink));
+    cap_guards_free(guards);
     own_check_init_only(it, body, thir, sink, str_in);
 }
 
@@ -2585,7 +2609,7 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
                 }
             } else if (unsafe { (*st).kind }) == MIR_STMT_DROP {
                 // T514n (AXS-CAP-009, ADR-0059 A4): dropping a container whose element type contains a view is
-                // not a use of the viewed owners.
+                // not a use of the viewed owners, unless a `Drop` that reads a view runs (T558q, `own_guards_build`).
                 let pty = unsafe { own_place_type(view(*body), thir, view((*st).place)) };
                 if pty.v != 0u32 && rv_type_has_view_ext(thir, pty.v, false, true, 0) {
                     unsafe { (*st).place.view_kind = (*st).place.view_kind | CAP_PLACE_DROP_CONTAINER; }
@@ -2718,6 +2742,475 @@ pub fn own_mark_returned_view_calls(body: mut_view<MirBody>, thir: view<Thir>) {
         }
         b = b + 1;
     }
+}
+
+// =================================================================================================
+// T558q (SPEC-11 AXS-CAP-009, ADR-0070 D4): which drops read a view (see the section of `CapGuards` in cap.ax).
+// =================================================================================================
+
+// Types already asked in one question. A second visit adds nothing: the answer is "one of the parts says yes".
+struct OwnSeenTypes {
+    ids: [256]u32,
+    len: usize,
+}
+
+// The type behind a path type without generic arguments names the generic parameter `gp`.
+fn own_path_is_param(t: *const HirType, gp: *const HirGenericParam) -> bool {
+    if (unsafe { (*t).kind }) != HIR_TYPE_PATH || (unsafe { (*t).path.generic_args as usize }) != 0 {
+        return false;
+    }
+    let ts = unsafe { (*t).path.symbol.v };
+    let gs = unsafe { (*gp).symbol.v };
+    if ts != 0u32 && gs != 0u32 {
+        return ts == gs;
+    }
+    let tn = unsafe { (*t).path.name.v };
+    tn != 0u32 && tn == (unsafe { (*gp).name.v })
+}
+
+// A bound in the list lets a body call a method on the value. The standard `Copy`, `Send` and `Share` have none.
+fn own_bounds_have_methods(bounds: *const HirType, str_in: view<StrInterner>) -> bool {
+    let mut b = bounds;
+    while (b as usize) != 0 {
+        let mut marker = false;
+        if (unsafe { (*b).kind }) == HIR_TYPE_PATH && (unsafe { (*b).path.name.v }) != 0u32 && (unsafe { (*b).path.def_dom }) != 1u8 {
+            let sv = interner_get(str_in, StrId { v: unsafe { (*b).path.name.v } });
+            marker = simd_sv_is(view(sv), "Copy") || simd_sv_is(view(sv), "Send") || simd_sv_is(view(sv), "Share");
+        }
+        if !marker {
+            return true;
+        }
+        b = unsafe { (*b).next as *const HirType };
+    }
+    false
+}
+
+// Parameter `gp` of `gps` has a bound with methods, inline or in `wc`. A `where` line about a type that is built from
+// parameters counts for all of them.
+fn own_param_has_methods(gps: *const HirGenericParams, gp: *const HirGenericParam, wc: *const HirWhereClause, str_in: view<StrInterner>) -> bool {
+    if own_bounds_have_methods(unsafe { (*gp).bounds as *const HirType }, str_in) {
+        return true;
+    }
+    if (wc as usize) == 0 {
+        return false;
+    }
+    let mut wp: *mut HirWherePred = unsafe { (*wc).preds };
+    while (wp as usize) != 0 {
+        if own_bounds_have_methods(unsafe { (*wp).bounds as *const HirType }, str_in) {
+            let wt = unsafe { (*wp).ty as *const HirType };
+            let mut other = false;
+            if (wt as usize) != 0 && !own_path_is_param(wt, gp) {
+                let mut q: *mut HirGenericParam = unsafe { (*gps).params };
+                while (q as usize) != 0 {
+                    if own_path_is_param(wt, q as *const HirGenericParam) {
+                        other = true;
+                    }
+                    q = unsafe { (*q).next };
+                }
+            }
+            if !other {
+                return true;
+            }
+        }
+        wp = unsafe { (*wp).next };
+    }
+    false
+}
+
+// Parameter `idx` of the list, or null.
+fn own_nth_param(gps: *const HirGenericParams, idx: usize) -> *const HirGenericParam {
+    if (gps as usize) == 0 {
+        return 0 as *const HirGenericParam;
+    }
+    let mut p: *mut HirGenericParam = unsafe { (*gps).params };
+    let mut i: usize = 0;
+    while (p as usize) != 0 && i < idx {
+        p = unsafe { (*p).next };
+        i = i + 1;
+    }
+    p as *const HirGenericParam
+}
+
+// The impl with member `member` in the item list from `from` on, or null.
+fn own_impl_in_list(from: *const HirItem, member: *const HirItem) -> *const HirItem {
+    let mut it = from;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (m as usize) == (member as usize) {
+                    return it;
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next as *const HirItem };
+    }
+    0 as *const HirItem
+}
+
+// The `impl Drop` that holds `member`, the `Drop` impl function of the type defined by `def`. All items are in one
+// list; the impl is nearly always after the type, else after another type of the program.
+fn own_drop_impl_item(thir: view<Thir>, def: *const HirItem, member: *const HirItem) -> *const HirItem {
+    let near = own_impl_in_list(def, member);
+    if (near as usize) != 0 {
+        return near;
+    }
+    let mut i: u32 = 1u32;
+    while (i as usize) <= thir.interner.len {
+        let t = type_get(view(thir.interner), TypeId { v: i });
+        if (t as usize) != 0 && ((unsafe { (*t).kind }) == TY_STRUCT || (unsafe { (*t).kind }) == TY_ENUM) {
+            let d: *const HirItem = unsafe { (*t).def };
+            if (d as usize) != 0 && (d as usize) != (def as usize) {
+                let found = own_impl_in_list(d, member);
+                if (found as usize) != 0 {
+                    return found;
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+    0 as *const HirItem
+}
+
+// The `Drop` impl of the struct `t` can call a method on the value that type argument `idx` stands for.
+fn own_drop_arg_has_methods(t: *const AxType, idx: usize, impl_it: *const HirItem, str_in: view<StrInterner>) -> bool {
+    let def: *const HirItem = unsafe { (*t).def };
+    let d_gps = unsafe { (*def).generic_params as *const HirGenericParams };
+    // A type written with `const` parameters keeps them out of its type arguments.
+    let mut pos = idx;
+    if (copy_param_count(d_gps) as usize) != (unsafe { (*t).arg_count }) {
+        let mut seen: usize = 0;
+        let mut i: usize = 0;
+        let mut p = own_nth_param(d_gps, 0);
+        while (p as usize) != 0 {
+            if !(unsafe { (*p).is_const }) {
+                if seen == idx {
+                    pos = i;
+                }
+                seen = seen + 1;
+            }
+            i = i + 1;
+            p = unsafe { (*p).next as *const HirGenericParam };
+        }
+    }
+    let dp = own_nth_param(d_gps, pos);
+    if (dp as usize) != 0 && own_param_has_methods(d_gps, dp, unsafe { (*def).where_clause as *const HirWhereClause }, str_in) {
+        return true;
+    }
+    if (impl_it as usize) == 0 {
+        return true;
+    }
+    let i_gps = unsafe { (*impl_it).generic_params as *const HirGenericParams };
+    let i_wc = unsafe { (*impl_it).where_clause as *const HirWhereClause };
+    let st: *mut HirType = unsafe { (*impl_it).self_type };
+    let mut a: *mut HirGenericArg = 0 as *mut HirGenericArg;
+    if (st as usize) != 0 && (unsafe { (*st).kind }) == HIR_TYPE_PATH && (unsafe { (*st).path.generic_args as usize }) != 0 {
+        a = unsafe { (*(*st).path.generic_args).args };
+    }
+    let mut n: usize = 0;
+    while (a as usize) != 0 && n < pos {
+        a = unsafe { (*a).next };
+        n = n + 1;
+    }
+    let at = if (a as usize) != 0 { unsafe { (*a).ty as *const HirType } } else { 0 as *const HirType };
+    let mut p = own_nth_param(i_gps, 0);
+    while (p as usize) != 0 {
+        // An argument that is not a plain parameter (`impl<T: Show> Drop for G<Option<T>>`): any of them.
+        let here = (at as usize) == 0 || own_path_is_param(at, p);
+        if here {
+            return own_param_has_methods(i_gps, p, i_wc, str_in);
+        }
+        p = unsafe { (*p).next as *const HirGenericParam };
+    }
+    p = own_nth_param(i_gps, 0);
+    while (p as usize) != 0 {
+        if own_param_has_methods(i_gps, p, i_wc, str_in) {
+            return true;
+        }
+        p = unsafe { (*p).next as *const HirGenericParam };
+    }
+    false
+}
+
+// The function of the user `Drop` impl of the struct `t`, or null.
+fn own_struct_drop_fn(thir: view<Thir>, t: *const AxType, ty_v: u32, str_in: view<StrInterner>) -> *const HirItem {
+    let none = HirFile { items: 0 as *mut HirItem };
+    drop_find_impl_fn_with_thir(TypeId { v: ty_v }, thir, view(none), unsafe { (*t).def }, 0 as *const SourceDatabase, str_in)
+}
+
+// The body of the struct's own `Drop` impl can read a view: one in a field as declared, or one behind a type parameter
+// with methods. A value of an unbounded `T` can only be moved or dropped there.
+fn own_drop_body_reads_view(thir: view<Thir>, t: *const AxType, str_in: view<StrInterner>) -> bool {
+    let def: *const HirItem = unsafe { (*t).def };
+    if (def as usize) == 0 {
+        return true;
+    }
+    let mut decl = t;
+    let gp = thir_get_item_type(thir, def);
+    if (gp as usize) != 0 {
+        let gt = type_get(view(thir.interner), TypeId { v: unsafe { (*gp).v } });
+        if (gt as usize) != 0 && (unsafe { (*gt).kind }) == TY_STRUCT {
+            decl = gt as *const AxType;
+        }
+    }
+    let mut i: usize = 0;
+    while i < (unsafe { (*decl).field_count }) {
+        if rv_type_has_view_ext(thir, unsafe { (*typeid_at((*decl).fields, i)).v }, false, true, 0) {
+            return true;
+        }
+        i = i + 1;
+    }
+    let mut impl_it = 0 as *const HirItem;
+    i = 0;
+    while i < (unsafe { (*t).arg_count }) {
+        if rv_type_has_view_ext(thir, unsafe { (*typeid_at((*t).args, i)).v }, false, true, 0) {
+            if (impl_it as usize) == 0 {
+                let dp = ptr_itemmap_get(view(thir.expr_methods), (def as usize) | 1usize);
+                if (dp as usize) != 0 {
+                    impl_it = own_drop_impl_item(thir, def, unsafe { *dp });
+                }
+            }
+            if own_drop_arg_has_methods(t, i, impl_it, str_in) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn own_drop_reads_view_in(thir: view<Thir>, str_in: view<StrInterner>, ty_v: u32, seen: mut_view<OwnSeenTypes>) -> bool {
+    let t = type_get(view(thir.interner), TypeId { v: ty_v }) as *const AxType;
+    if ty_v == 0u32 || (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k != TY_ARRAY && k != TY_TUPLE && k != TY_STRUCT && k != TY_ENUM && k != TY_CLOSURE && k != TY_COROUTINE {
+        return false;
+    }
+    if k == TY_COROUTINE {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < seen.len {
+        if seen.ids[i] == ty_v {
+            return false;
+        }
+        i = i + 1;
+    }
+    if seen.len >= 256 {
+        return true;
+    }
+    seen.ids[seen.len] = ty_v;
+    seen.len = seen.len + 1;
+    if k == TY_ARRAY {
+        return own_drop_reads_view_in(thir, str_in, unsafe { (*t).elem.v }, seen);
+    }
+    if k == TY_CLOSURE {
+        i = 0;
+        while i < (unsafe { (*t).capture_count }) {
+            let cp = unsafe { closure_cap_at((*t).captures as *const ClosureCapture, i) };
+            if (unsafe { (*cp).mode }) == CAP_MOVE && own_drop_reads_view_in(thir, str_in, unsafe { (*cp).ty.v }, mut_view(*seen)) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if k == TY_ENUM {
+        let mut v: usize = 0;
+        while v < (unsafe { (*t).variant_count }) {
+            let fc = unsafe { *usize_at((*t).variant_field_counts, v) };
+            let vf = unsafe { *typeid_ptr_at((*t).variant_fields, v) };
+            i = 0;
+            while i < fc {
+                if own_drop_reads_view_in(thir, str_in, unsafe { (*typeid_at(vf, i)).v }, mut_view(*seen)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            v = v + 1;
+        }
+        return false;
+    }
+    if k == TY_STRUCT {
+        if (own_struct_drop_fn(thir, t, ty_v, str_in) as usize) != 0 {
+            if own_drop_body_reads_view(thir, t, str_in) {
+                return true;
+            }
+            // The impl drops the values it holds, also those behind a raw pointer (`Vec<Guard>`).
+            i = 0;
+            while i < (unsafe { (*t).arg_count }) {
+                if own_drop_reads_view_in(thir, str_in, unsafe { (*typeid_at((*t).args, i)).v }, mut_view(*seen)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+        } else if unsafe { (*t).is_union } {
+            return false;
+        }
+    }
+    i = 0;
+    while i < (unsafe { (*t).field_count }) {
+        if own_drop_reads_view_in(thir, str_in, unsafe { (*typeid_at((*t).fields, i)).v }, mut_view(*seen)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Dropping a value of type `ty_v` runs a `Drop` impl that can read a view in the value (SPEC-11 AXS-CAP-009). A bare
+/// type parameter says no: the instance gives the answer.
+pub fn own_drop_reads_view(thir: view<Thir>, str_in: view<StrInterner>, ty_v: u32) -> bool {
+    let mut seen = OwnSeenTypes { ids: [0u32; 256], len: 0 };
+    own_drop_reads_view_in(thir, str_in, ty_v, mut_view(seen))
+}
+
+struct OwnLeafList {
+    leaves: *mut CapGuardLeaf,
+    len: usize,
+    overflowed: bool,
+    // The path to the value in work.
+    path: CapGuardLeaf,
+}
+
+fn own_leaf_part(thir: view<Thir>, str_in: view<StrInterner>, ty_v: u32, kind: u8, idx: usize, out: mut_view<OwnLeafList>) {
+    let d = out.path.depth;
+    out.path.kinds[d] = kind;
+    out.path.idxs[d] = idx as u32;
+    out.path.depth = d + 1;
+    own_guard_leaves(thir, str_in, ty_v, mut_view(*out));
+    out.path.depth = d;
+}
+
+// Appends the parts of a value of type `ty_v` whose drop reads a view.
+fn own_guard_leaves(thir: view<Thir>, str_in: view<StrInterner>, ty_v: u32, out: mut_view<OwnLeafList>) {
+    if out.overflowed || !own_drop_reads_view(thir, str_in, ty_v) {
+        return;
+    }
+    let t = type_get(view(thir.interner), TypeId { v: ty_v }) as *const AxType;
+    let k = unsafe { (*t).kind };
+    let own_drop = k == TY_STRUCT && (own_struct_drop_fn(thir, t, ty_v, str_in) as usize) != 0;
+    if out.path.depth + 2 <= CAP_GUARD_MAX_DEPTH && !own_drop {
+        let mut i: usize = 0;
+        if k == TY_STRUCT || k == TY_TUPLE {
+            while i < (unsafe { (*t).field_count }) {
+                own_leaf_part(thir, str_in, unsafe { (*typeid_at((*t).fields, i)).v }, MIR_PROJ_FIELD, i, mut_view(*out));
+                i = i + 1;
+            }
+            return;
+        }
+        if k == TY_ENUM {
+            while i < (unsafe { (*t).variant_count }) {
+                let fc = unsafe { *usize_at((*t).variant_field_counts, i) };
+                let vf = unsafe { *typeid_ptr_at((*t).variant_fields, i) };
+                let d = out.path.depth;
+                out.path.kinds[d] = MIR_PROJ_DOWNCAST;
+                out.path.idxs[d] = i as u32;
+                out.path.depth = d + 1;
+                let mut j: usize = 0;
+                while j < fc {
+                    own_leaf_part(thir, str_in, unsafe { (*typeid_at(vf, j)).v }, MIR_PROJ_FIELD, j, mut_view(*out));
+                    j = j + 1;
+                }
+                out.path.depth = d;
+                i = i + 1;
+            }
+            return;
+        }
+    }
+    if out.len >= CAP_GUARD_MAX_LEAVES {
+        out.overflowed = true;
+        return;
+    }
+    let lf = unsafe { cap_guard_leaf_at(out.leaves, out.len) };
+    unsafe {
+        (*lf).depth = out.path.depth;
+        (*lf).deref_empties = own_drop && (*t).arg_count == 1 && !own_drop_body_reads_view(thir, t, str_in);
+        let mut i: usize = 0;
+        while i < CAP_GUARD_MAX_DEPTH {
+            (*lf).kinds[i] = out.path.kinds[i];
+            (*lf).idxs[i] = out.path.idxs[i];
+            i = i + 1;
+        }
+    }
+    out.len = out.len + 1;
+}
+
+fn own_guard_add(gs: *mut CapGuards, thir: view<Thir>, str_in: view<StrInterner>, l: u32, ty_v: u32) {
+    let bytes = mul_usize(CAP_GUARD_MAX_LEAVES, size_of<CapGuardLeaf>());
+    let mut out = OwnLeafList {
+        leaves: unsafe { heap_alloc(bytes, align_of<CapGuardLeaf>()) } as *mut CapGuardLeaf,
+        len: 0,
+        overflowed: false,
+        path: CapGuardLeaf { depth: 0, kinds: [0u8; 8], idxs: [0u32; 8], deref_empties: false },
+    };
+    own_guard_leaves(thir, str_in, ty_v, mut_view(out));
+    if out.overflowed || out.len == 0 {
+        // Too many parts: the value as a whole.
+        unsafe {
+            (*out.leaves).depth = 0;
+            (*out.leaves).deref_empties = false;
+        }
+        out.len = 1;
+    }
+    cap_guards_add(gs, l, ty_v, out.leaves as *const CapGuardLeaf, out.len);
+    unsafe { heap_free(out.leaves as *mut u8, bytes, align_of<CapGuardLeaf>()); }
+}
+
+/// The guards of `body`: the locals with a drop that reads a view. Null when there is none (nearly every body). Needs
+/// the marks of `own_mark_returned_view_calls`; the caller frees the table with `cap_guards_free`.
+pub fn own_guards_build(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>) -> *mut CapGuards {
+    let mut gs = 0 as *mut CapGuards;
+    // Locals with a marked drop that are no guards repeat (one drop per exit): remember the last types that said no.
+    let mut no_types: [16]u32 = [0u32; 16];
+    let mut no_len: usize = 0;
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s <= sc {
+            let mut hit = false;
+            let mut l: u32 = 0u32;
+            if s < sc {
+                let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+                hit = unsafe { (*st).kind == MIR_STMT_DROP && ((*st).place.view_kind & CAP_PLACE_DROP_CONTAINER) != 0u8 };
+                l = unsafe { (*st).place.local.v };
+            } else if unsafe { (*bb).has_terminator } {
+                hit = unsafe { (*bb).terminator.kind == MIR_TERM_DROP && ((*bb).terminator.drop_place.view_kind & CAP_PLACE_DROP_CONTAINER) != 0u8 };
+                l = unsafe { (*bb).terminator.drop_place.local.v };
+            }
+            if hit && (l as usize) < body.local_count && (cap_guard_find(gs, l) as usize) == 0 {
+                let ty_v = unsafe { (*mir_local_at(body.locals, l as usize)).ty.v };
+                let mut known_no = false;
+                let mut i: usize = 0;
+                while i < no_len {
+                    if no_types[i] == ty_v {
+                        known_no = true;
+                    }
+                    i = i + 1;
+                }
+                if !known_no {
+                    if own_drop_reads_view(thir, str_in, ty_v) {
+                        if (gs as usize) == 0 {
+                            let unwinds = thir.interner.panic_strategy == TY_PANIC_UNWIND && !body.is_no_panic;
+                            gs = cap_guards_new(body, str_in, unwinds);
+                        }
+                        own_guard_add(gs, thir, str_in, l, ty_v);
+                    } else if no_len < 16 {
+                        no_types[no_len] = ty_v;
+                        no_len = no_len + 1;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        b = b + 1;
+    }
+    gs
 }
 
 // The provenance a call result takes in the callee rule: the union of its root arguments' provenance.
