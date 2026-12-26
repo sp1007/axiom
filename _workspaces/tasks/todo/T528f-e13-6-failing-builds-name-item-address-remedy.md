@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T528a, T528e, T558a]
-priority: 170
+priority: 12
 status: todo
 attempts: 0
 paths: [compiler/diag/json.ax, compiler/link/linker.ax, compiler/driver/pipeline.ax, compiler/types/check/items.ax, tests/link/at_diagnostics, tests/driver/output_unwritable, tests/ui/fixed_addr_diag]
@@ -45,3 +45,4 @@ REQ-OWNER-014: a diagnostic says exactly what to write instead. Three gaps, meas
 
 ## Log
 - 2026-12-23 created by architect (unblock-T528a, T528a-qa round 2)
+- 2026-12-26 orchestrator: priority -> 12 (owner request: close near-complete P13 phase early)

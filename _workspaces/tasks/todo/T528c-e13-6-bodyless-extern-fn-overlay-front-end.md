@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T528a, T528b, T558b]
-priority: 176
+priority: 12
 status: todo
 attempts: 0
 paths: [compiler/syntax/parse.ax, compiler/hir, compiler/types/check, compiler/mir/builder.ax, compiler/interp, compiler/lir/builder.ax, compiler/fmt, tests/parse/extern_overlay, tests/ui/extern_overlay, tests/run/extern_overlay, tests/link/fixed_addr_image]
@@ -50,3 +50,4 @@ constant address, without a test. T531 (`image("mod") + offset` functions) needs
 
 ## Log
 - 2026-12-23 created by architect (T528a report, spec deviation)
+- 2026-12-26 orchestrator: priority -> 12 (owner request: close near-complete P13 phase early)

@@ -7,7 +7,7 @@ reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
 depends: [T526, T527, T528, T528a, T528b, T528c, T528d]
-priority: 178
+priority: 14
 status: todo
 attempts: 0
 paths: [tests/conformance/p13/e13_6_fixed_addr]
@@ -39,3 +39,4 @@ Certify the E13.6 exit criterion ("a freestanding test image with an `@at` vecto
 - 2026-11-03 02:05:00 created by T213 (P13 phase planning)
 - 2026-12-22 depends += T528a (architect, unblock-T528; ADR-0065)
 - 2026-12-23 architect (arch-followups-1223): depends += T528b, T528c, T528d; the suite covers function overlays, which T528c makes writable
+- 2026-12-26 orchestrator: priority -> 14 (owner request: close near-complete P13 phase early)

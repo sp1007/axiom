@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T514c, T558a]
-priority: 175
+priority: 12
 status: todo
 attempts: 0
 paths: [compiler/lir, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/target/x64/isel.ax, tests/link/freestanding_panic_info_glue]
@@ -78,3 +78,4 @@ Today they pass the message only, with an empty file and zero line/col (T514c re
 - 2026-12-14 05:07:11 block: SourceDatabase is not reachable in compiler/lir or compiler/mir/async_lower.ax; needs compiler/types/types.ax and compiler/driver/pipeline.ax (or session plumbing) in paths/locks
 - 2026-12-14 05:09:35 unblocked (cycle 1) 
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558a (memory-safety fix that owns `compiler/types/types.ax`)
+- 2026-12-26 orchestrator: priority -> 12 (owner request: close near-complete P13 phase early)

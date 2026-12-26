@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T528, T531, T751]
-priority: 181
+priority: 15
 status: todo
 attempts: 0
 paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/module_rel_dll]
@@ -39,3 +39,4 @@ Lower `image("mod") + offset` and `image_self() + offset` module-relative bindin
 
 ## Log
 - 2026-11-03 02:06:00 created by T213 (P13 phase planning)
+- 2026-12-26 orchestrator: priority -> 15 (owner request: close near-complete P13 phase early)

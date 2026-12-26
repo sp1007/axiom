@@ -7,7 +7,7 @@ reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
 depends: [T531, T532]
-priority: 182
+priority: 16
 status: todo
 attempts: 0
 paths: [tests/conformance/p13/e13_7_module_relative]
@@ -40,3 +40,4 @@ Certify the E13.7 exit criterion ("a test DLL loaded into a test host EXE calls 
 
 ## Log
 - 2026-11-03 02:06:00 created by T213 (P13 phase planning)
+- 2026-12-26 orchestrator: priority -> 16 (owner request: close near-complete P13 phase early)
