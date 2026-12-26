@@ -141,20 +141,20 @@ def main(argv):
         for need in ("relocation out of range", "far_sym", "'.text'", "offset 3", str(want_val), "signed 32-bit"):
             expect(need in msg, "case 1: message lacks %r: %s" % (need, msg))
 
-        # ---- 2a. target 2 GiB - 64 KiB away: links, bytes verified (not runnable at this size, see the docstring)
-        near = 0x7FFF0000
+        # ---- 2a. target just under 0x77000000 (loader limit, ADR-0065 D9): links, bytes verified
+        near = 0x76FE0000
         obj2 = make_obj("near.obj", "--bss-size", near + 16, "--target-offset", near)
         exe2 = tmp / "near.exe"
         rc, out, err = link_json(compiler, std_args, exe2, [obj2])
         expect(rc == 0 and exe2.exists(), "case 2a: link failed although every relocation fits:\n%s" % err[:1500])
         pe = Pe(exe2.read_bytes())
-        expect(pe.size_of_image <= 0x80000000, "case 2a: SizeOfImage 0x%X is above 2 GiB" % pe.size_of_image)
+        expect(pe.size_of_image <= 0x77000000, "case 2a: SizeOfImage 0x%X is above 0x77000000" % pe.size_of_image)
         t_rva = pe.sections[".text"][0]
         b_rva = pe.sections[".bss"][0]
         r_rva = pe.sections[".rdata"][0]
         far_rva = b_rva + near
         want = far_rva - (t_rva + 3) - 4
-        expect(0x7FF00000 < want <= 0x7FFFFFFF, "case 2a: displacement 0x%X is not near 2 GiB" % want)
+        expect(0x76F00000 < want <= 0x77000000, "case 2a: displacement 0x%X is not near 0x77000000" % want)
         got = pe.i32(".text", 3)
         expect(got == want, "case 2a: REL32 field 0x%X, expected 0x%X" % (got & 0xFFFFFFFF, want))
         got_nb = pe.u32(".rdata", 0)
@@ -182,8 +182,8 @@ def main(argv):
         d = first_diag(err, "AX_LINK_IMAGE_TOO_LARGE")
         size = d["data"].get("size_of_image")
         expect(isinstance(size, int) and 3 * GIB <= size < 3 * GIB + 16 * MIB, "case 3: size_of_image %r" % size)
-        expect(d["data"].get("limit") == 0x80000000, "case 3: limit %r" % d["data"].get("limit"))
-        expect("image too large" in d["message"] and str(size) in d["message"] and "2147483648" in d["message"],
+        expect(d["data"].get("limit") == 0x77000000, "case 3: limit %r" % d["data"].get("limit"))
+        expect("image too large" in d["message"] and str(size) in d["message"] and "1996488704" in d["message"],
                "case 3: message %r" % d["message"])
 
         obj5 = make_obj("huge.obj", "--mode", "noref", "--bss-name", ".zbss", "--bss-size", 0xFFFFFFF0)

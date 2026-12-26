@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528a]
 priority: 13
-status: doing
+status: done
 attempts: 1
 paths: [compiler/link/linker.ax, compiler/link/pe.ax, tests/link/pe_loader_limits, tests/link/reloc_range]
 spec: [spec/decisions/ADR-0065-fixed-address-image-emission.md, spec/SPEC-27-separate-compilation-linker-v2.md, spec/diagnostics.md]
 covers: []
 started: 2026-12-26 10:55:31
-agent: T528e-impl
+finished: 2026-12-26 11:28:37
 ---
 # T528e — E13.6 — PE images without pins obey the loader limits
 
@@ -52,3 +52,4 @@ diagnostic and do not load (ERROR_BAD_EXE_FORMAT, 193; T528a-qa round 2):
 ## Log
 - 2026-12-23 created by architect (unblock-T528a, T528a-qa round 2)
 - 2026-12-26 10:55:31 started (attempt 1) T528e-impl
+- 2026-12-26 11:28:37 accepted by QA -> done

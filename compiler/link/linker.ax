@@ -22,6 +22,7 @@ use compiler.diag.code.AX_LINK_DUPLICATE_SYMBOL
 use compiler.diag.code.AX_LINK_BAD_OBJECT
 use compiler.diag.code.AX_LINK_RELOC_OUT_OF_RANGE
 use compiler.diag.code.AX_LINK_IMAGE_TOO_LARGE
+use compiler.diag.code.AX_ICE_INTERNAL
 use compiler.diag.emitter.DiagLabel
 use compiler.diag.emitter.DiagFix
 use compiler.diag.emitter.DiagDataValue
@@ -1565,7 +1566,11 @@ pub fn linker_assign_rvas(ctx: mut_view<LinkerContext>, file_align: u32, sec_ali
     // `linker_apply_relocations*` then reports `AX_LINK_IMAGE_TOO_LARGE` before it patches anything.
     let sa: u64 = if sec_align <= 1u32 { 1u64 } else { sec_align as u64 };
     let fa: u64 = if file_align <= 1u32 { 1u64 } else { file_align as u64 };
-    let mut current_rva: u64 = sa;
+    let mut current_rva: u64 = if file_align == PE_DEFAULT_FILE_ALIGN && sec_align == PE_DEFAULT_SECTION_ALIGN {
+        lnk_first_section_rva(ctx.num_sections)
+    } else {
+        lnk_align_up_u64(pe_compute_headers_size(ctx.num_sections, file_align) as u64, sa)
+    };
     let mut current_raw: u64 = pe_compute_headers_size(ctx.num_sections, file_align) as u64;
 
     // T528a (ADR-0065 D2): `linker_layout_pinned_for_pe` already gave every section its RVA.
@@ -1782,7 +1787,7 @@ fn lnk_remove_section(ctx: mut_view<LinkerContext>, sec: *mut MergedSection) {
 //   (1) 1 <= NumberOfSections <= 65535, and SizeOfHeaders is file aligned and covers the whole section table;
 //   (2) the first section starts exactly at SizeOfHeaders rounded up to a page;
 //   (3) every section has a non-zero VirtualSize and starts exactly where the previous one ends (page aligned);
-//   (4) SizeOfImage is the end of the last section and is at most `LNK_PE_LOADER_IMAGE_LIMIT`.
+//   (4) SizeOfImage is the end of the last section and is at most `LNK_IMAGE_SIZE_LIMIT`.
 // `linker_layout_pinned_for_pe` decides the section set, every RVA and SizeOfHeaders (`lnk_pinned_headers_size`) together;
 // the writer covers the hole after a section with its VirtualSize; `lnk_loader_accepts` checks (1)-(4) on the finished
 // header bytes before anything is written.
@@ -1808,8 +1813,8 @@ pub fn linker_layout_pinned_for_pe(ctx: mut_view<LinkerContext>, image_base: u64
         if unsafe { (*sec).has_pinned_vma } {
             let a: u64 = unsafe { (*sec).pinned_vma };
             let sz: u64 = (unsafe { (*sec).size }) as u64;
-            if a < image_base || a - image_base < 0x1000u64 || a - image_base > LNK_PE_LOADER_IMAGE_LIMIT ||
-               a - image_base + (if sz == 0u64 { 1u64 } else { sz }) > LNK_PE_LOADER_IMAGE_LIMIT {
+            if a < image_base || a - image_base < 0x1000u64 || a - image_base > LNK_IMAGE_SIZE_LIMIT ||
+               a - image_base + (if sz == 0u64 { 1u64 } else { sz }) > LNK_IMAGE_SIZE_LIMIT {
                 lnk_report_pin(diag, sec, image_base);
                 ok = false;
                 break;
@@ -1883,9 +1888,6 @@ pub fn linker_layout_pinned_for_pe(ctx: mut_view<LinkerContext>, image_base: u64
 // `NumberOfSections` is a 16-bit field. (The documented loader limit of 96 is that of Windows XP; the images written here
 // require subsystem version 6.0, whose loader takes the full range.)
 const LNK_PE_MAX_SECTIONS: usize = 65535;
-
-// Largest `SizeOfImage` the Windows loader maps (0x77000000 loads, one page more is STATUS_INVALID_IMAGE_FORMAT).
-const LNK_PE_LOADER_IMAGE_LIMIT: u64 = 0x77000000u64;
 
 fn lnk_report_pin(diag: *mut DiagSink, sec: *mut MergedSection, image_base: u64) {
     let nm: *const u8 = if (unsafe { (*sec).long_name as usize }) != 0 {
@@ -1982,7 +1984,7 @@ fn lnk_place_unpinned(ctx: mut_view<LinkerContext>, image_base: u64, diag: *mut 
                     j = j + 1;
                 }
             }
-            if at + span > LNK_PE_LOADER_IMAGE_LIMIT {
+            if at + span > LNK_IMAGE_SIZE_LIMIT {
                 lnk_report_pin(diag, high_pin, image_base);
                 return false;
             }
@@ -2027,7 +2029,32 @@ fn lnk_loader_accepts(hdr: *const u8, hdr_len: usize) -> bool {
         next = rva + lnk_align_up_u64(vsize, page);
         i = i + 1;
     }
-    image == next && image <= LNK_PE_LOADER_IMAGE_LIMIT
+    image == next && image <= LNK_IMAGE_SIZE_LIMIT
+}
+
+fn lnk_report_loader_ice(diag: *mut DiagSink) {
+    if (diag as usize) == 0 {
+        return;
+    }
+    let msg: str = "internal linker error: generated PE headers violate Windows loader limits";
+    let msg_sv: StrView = unsafe { *(address_of(msg) as *const StrView) };
+    let d = Diagnostic {
+        code: diag_code(AX_ICE_INTERNAL),
+        severity: DiagSeverity.Error,
+        message: msg_sv,
+        primary: span_none(),
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(unsafe { mut_view(*diag) }, view(d));
 }
 
 // The first pin that is not at its address, or any pin when the loader would refuse the headers; null when all is well.
@@ -2104,8 +2131,8 @@ pub fn linker_check_obj_names_wide_abs(overlays: view<ObjModel>, obj_ptr: *const
 
 // --- T785 (ADR-0064 D7, SPEC-27 section 5 item 2): range-checked relocation patching ---
 
-// `SizeOfImage` limit for RIP-relative x64 code (REL32 reach is +/- 2 GiB).
-pub const LNK_IMAGE_SIZE_LIMIT: u64 = 0x80000000u64;
+// Largest `SizeOfImage` the Windows loader maps (0x77000000 loads, one page more is STATUS_INVALID_IMAGE_FORMAT; ADR-0065 D9).
+pub const LNK_IMAGE_SIZE_LIMIT: u64 = 0x77000000u64;
 
 fn lnk_put_dec_u64(b: mut_view<CoffBuf>, v: u64) {
     if v == 0u64 {
@@ -2272,13 +2299,16 @@ pub fn linker_report_image_too_large(diag: *mut DiagSink, extent: u64) {
         return;
     }
     let q1: [29]u8 = [105u8, 109u8, 97u8, 103u8, 101u8, 32u8, 116u8, 111u8, 111u8, 32u8, 108u8, 97u8, 114u8, 103u8, 101u8, 58u8, 32u8, 83u8, 105u8, 122u8, 101u8, 79u8, 102u8, 73u8, 109u8, 97u8, 103u8, 101u8, 32u8]; // "image too large: SizeOfImage "
-    let q2: [44]u8 = [32u8, 98u8, 121u8, 116u8, 101u8, 115u8, 32u8, 101u8, 120u8, 99u8, 101u8, 101u8, 100u8, 115u8, 32u8, 116u8, 104u8, 101u8, 32u8, 108u8, 105u8, 109u8, 105u8, 116u8, 32u8, 111u8, 102u8, 32u8, 50u8, 49u8, 52u8, 55u8, 52u8, 56u8, 51u8, 54u8, 52u8, 56u8, 32u8, 98u8, 121u8, 116u8, 101u8, 115u8]; // " bytes exceeds the limit of 2147483648 bytes"
+    let q2: [28]u8 = [32u8, 98u8, 121u8, 116u8, 101u8, 115u8, 32u8, 101u8, 120u8, 99u8, 101u8, 101u8, 100u8, 115u8, 32u8, 116u8, 104u8, 101u8, 32u8, 108u8, 105u8, 109u8, 105u8, 116u8, 32u8, 111u8, 102u8, 32u8]; // " bytes exceeds the limit of "
+    let q3: [6]u8 = [32u8, 98u8, 121u8, 116u8, 101u8, 115u8]; // " bytes"
     let k_size: [13]u8 = [115u8, 105u8, 122u8, 101u8, 95u8, 111u8, 102u8, 95u8, 105u8, 109u8, 97u8, 103u8, 101u8]; // "size_of_image"
     let k_lim: [5]u8 = [108u8, 105u8, 109u8, 105u8, 116u8]; // "limit"
     let mut buf = coff_buf_with_capacity(96);
     coff_buf_put_bytes(mut_view(buf), unsafe { address_of(q1[0]) }, 29);
     lnk_put_dec_u64(mut_view(buf), extent);
-    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(q2[0]) }, 44);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(q2[0]) }, 28);
+    lnk_put_dec_u64(mut_view(buf), LNK_IMAGE_SIZE_LIMIT);
+    coff_buf_put_bytes(mut_view(buf), unsafe { address_of(q3[0]) }, 6);
     let msg_len = buf.len;
     coff_buf_put_u8(mut_view(buf), 0u8);
     let mut entries: [2]DiagDataEntry = [
@@ -2309,7 +2339,44 @@ pub fn linker_report_image_too_large(diag: *mut DiagSink, extent: u64) {
 // only images whose RVAs cannot be represented in 32 bits; `false` (after every relocation passed its range check)
 // applies the 2 GiB limit. A relocation that overflows is reported first (it names the symbol and offset); the size
 // diagnostic is the fallback for an image that is too large while every relocation still fits.
+fn linker_report_too_many_sections(diag: *mut DiagSink, num_sections: usize) {
+    if (diag as usize) == 0 {
+        return;
+    }
+    let msg: str = "image too large: section count exceeds the PE limit of 65535 sections";
+    let k_secs: str = "num_sections";
+    let k_lim: str = "limit";
+    let msg_sv: StrView = unsafe { *(address_of(msg) as *const StrView) };
+    let secs_key: StrView = unsafe { *(address_of(k_secs) as *const StrView) };
+    let lim_key: StrView = unsafe { *(address_of(k_lim) as *const StrView) };
+    let mut entries: [2]DiagDataEntry = [
+        lnk_make_int_data_entry(secs_key.ptr, secs_key.len, num_sections as i64),
+        lnk_make_int_data_entry(lim_key.ptr, lim_key.len, LNK_PE_MAX_SECTIONS as i64),
+    ];
+    let d = Diagnostic {
+        code: diag_code(AX_LINK_IMAGE_TOO_LARGE),
+        severity: DiagSeverity.Error,
+        message: msg_sv,
+        primary: span_none(),
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: unsafe { address_of(entries[0]) as *mut DiagDataEntry },
+        data_count: 2,
+    };
+    diag_sink_report(unsafe { mut_view(*diag) }, view(d));
+}
+
 pub fn linker_check_image_size(ctx: view<LinkerContext>, diag: *mut DiagSink, unrepresentable_only: bool) -> bool {
+    if ctx.num_sections > LNK_PE_MAX_SECTIONS {
+        linker_report_too_many_sections(diag, ctx.num_sections);
+        return false;
+    }
     let ext = linker_image_extent(ctx);
     let limit: u64 = if unrepresentable_only { 0x100000000u64 } else { LNK_IMAGE_SIZE_LIMIT + 1u64 };
     if ext >= limit {
@@ -3196,7 +3263,7 @@ fn linker_emit_pe_image_stream(
         i = i + 1;
     }
 
-    // T528a: an image with pins that the loader would refuse, or whose pin is elsewhere, is never written.
+    // T528a/T528e (ADR-0065 D2, D9): every PE image must obey the Windows loader limits before the first byte is written.
     let mut ok = true;
     if has_pins {
         let bad = lnk_misplaced_pin(ctx, ohdr.image_base, hdr_buf.ptr as *const u8, hdr_buf.len);
@@ -3204,6 +3271,9 @@ fn linker_emit_pe_image_stream(
             lnk_report_pin(diag, bad, ohdr.image_base);
             ok = false;
         }
+    } else if !lnk_loader_accepts(hdr_buf.ptr as *const u8, hdr_buf.len) {
+        lnk_report_loader_ice(diag);
+        ok = false;
     }
     if ok {
         ok = pe_sink_write_bytes(mut_view(*sink), hdr_buf.ptr as *const u8, hdr_buf.len);
@@ -5420,7 +5490,7 @@ pub fn linker_emit_dll_pe_image(
         dir_rva: 0u32,
         dir_size: 0u32,
     };
-    linker_emit_dll_pe_image_hardened(ctx, imports, edata_sec, reloc_sec, dllmain_offset, size_of_image, stack_reserve, view(no_lc), out)
+    linker_emit_dll_pe_image_hardened(ctx, imports, edata_sec, reloc_sec, dllmain_offset, size_of_image, stack_reserve, view(no_lc), out, 0 as *mut DiagSink)
 }
 
 fn linker_emit_dll_pe_image_hardened(
@@ -5432,7 +5502,8 @@ fn linker_emit_dll_pe_image_hardened(
     size_of_image: u32,
     stack_reserve: u32,
     lc_info: view<LinkerLoadConfigInfo>,
-    out: mut_view<CoffBuf>
+    out: mut_view<CoffBuf>,
+    diag: *mut DiagSink
 ) -> bool {
     let file_align: u32 = PE_DEFAULT_FILE_ALIGN;
     let sec_align: u32 = PE_DEFAULT_SECTION_ALIGN;
@@ -5594,6 +5665,13 @@ fn linker_emit_dll_pe_image_hardened(
         };
         pe_emit_section_header(mut_view(*out), view(shdr));
         i = i + 1;
+    }
+
+    // T528e (ADR-0065 D9): validate finished DLL headers against Windows loader limits before writing image bytes.
+    if !lnk_loader_accepts(out.ptr as *const u8, out.len) {
+        coff_buf_clear(mut_view(*out));
+        lnk_report_loader_ice(diag);
+        return false;
     }
 
     i = 0;
@@ -5787,6 +5865,10 @@ fn linker_finalize_dll_with_archives_to_buf(
     }
 
     let size_of_image = pe_populate_reloc_section(mut_view(*ctx), reloc_sec);
+    if !linker_check_image_size(view(*ctx), diag, false) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
 
     if !linker_emit_dll_pe_image_hardened(
         view(*ctx),
@@ -5797,7 +5879,8 @@ fn linker_finalize_dll_with_archives_to_buf(
         size_of_image,
         stack_reserve,
         view(lc_info),
-        out_dll
+        out_dll,
+        diag
     ) {
         import_table_free(mut_view(imports));
         return false;
@@ -7872,10 +7955,10 @@ fn linker_finalize_dll_v2_with_archives_to_buf(
     let mut lc_info = LinkerLoadConfigInfo { has_load_config: false, rdata_sec: 0 as *mut MergedSection, load_config_off: 0u32, dir_rva: 0u32, dir_size: 0u32 };
     linker_build_load_config_pre_rva(mut_view(*ctx), guard_cf, mut_view(lc_info));
 
+    linker_sort_sections_canonical(mut_view(*ctx));
+    // T528e: create `.reloc` after canonical sorting so it stays strictly after custom `@section` entries (rank 50).
     let reloc_chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE;
     let reloc_sec = linker_get_or_create_section_str(mut_view(*ctx), { ".reloc" }, reloc_chars);
-
-    linker_sort_sections_canonical(mut_view(*ctx));
     if !lnk_reject_wide_abs(mut_view(*ctx), diag) {
         import_table_free(mut_view(imports));
         return false;
@@ -7896,6 +7979,10 @@ fn linker_finalize_dll_v2_with_archives_to_buf(
     }
 
     let size_of_image = pe_populate_reloc_section(mut_view(*ctx), reloc_sec);
+    if !linker_check_image_size(view(*ctx), diag, false) {
+        import_table_free(mut_view(imports));
+        return false;
+    }
 
     if !linker_emit_dll_pe_image_hardened(
         view(*ctx),
@@ -7906,7 +7993,8 @@ fn linker_finalize_dll_v2_with_archives_to_buf(
         size_of_image,
         stack_reserve,
         view(lc_info),
-        out_dll
+        out_dll,
+        diag
     ) {
         import_table_free(mut_view(imports));
         return false;
