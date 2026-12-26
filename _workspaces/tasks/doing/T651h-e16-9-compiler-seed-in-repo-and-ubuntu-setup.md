@@ -3,16 +3,18 @@ id: T651h
 title: E16.9 — First compiler on a clean Ubuntu machine: verified seed in the repository and setup steps
 phase: P16-targets-platforms
 owner: axiom-qa
-reviewer: axiom-qa
+reviewer: axiom-architect
 model: sonnet
 gate_model: opus
 depends: [T651g]
 priority: 13
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [bootstrap/seed, tools/build_axiomc.py, tools/tests/build_axiomc, README.md, .gitattributes]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015, REQ-OWNER-014]
+started: 2026-12-26 05:47:11
+agent: T651h-impl
 ---
 # T651h — E16.9 — First compiler on a clean Ubuntu machine: verified seed in the repository and setup steps
 
@@ -41,3 +43,4 @@ covers: [REQ-OWNER-015, REQ-OWNER-014]
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-26 05:47:11 started (attempt 1) T651h-impl

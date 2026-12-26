@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T799p, T651g]
 priority: 10
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/driver/target_linux.ax, tests/perf/typeck_scaling]
 spec: [spec/SPEC-76-performance-contract.md, spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-012, REQ-OWNER-015]
+started: 2026-12-26 05:47:11
+finished: 2026-12-26 07:31:37
 ---
 # T799q — E18.8 — The check of the object for Linux walks all symbols and items for every reference
 
@@ -38,3 +40,5 @@ formats the name of every `static` into the arena on each walk). `linux_prepare_
 
 ## Log
 - 2026-12-26 created by the orchestrator (finding of T799p)
+- 2026-12-26 05:47:11 started (attempt 1) T799q-impl
+- 2026-12-26 07:31:37 accepted by QA -> done

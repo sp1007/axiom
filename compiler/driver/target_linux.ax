@@ -63,6 +63,7 @@ use compiler.obj.coff.SYM_EXTERNAL
 use compiler.obj.coff.objmodel_get_section_mut
 use compiler.obj.coff.objmodel_get_section
 use compiler.obj.coff.objmodel_get_symbol
+use compiler.obj.coff.objsym_hash
 use compiler.obj.coff.IMAGE_SCN_CNT_CODE
 use compiler.obj.coff.IMAGE_SCN_MEM_EXECUTE
 use compiler.obj.coff.IMAGE_SCN_MEM_READ
@@ -878,52 +879,178 @@ fn lx_copy_name(arena: mut_view<Arena>, s: str) -> StrView {
 }
 
 // --- What is still undefined in the object ---
+//
+// T799q: both passes over the object look names up in indexes built once. A search of all symbols (or items) for every
+// relocation is quadratic in the size of the program.
 
-fn lx_is_defined(obj: view<ObjModel>, name: view<StrView>) -> bool {
-    let mut j: usize = 0;
-    while j < obj.symbols_len {
-        let def = unsafe { lx_sym_at(obj.symbols, j) };
-        if (unsafe { (*def).section_id.v }) != 0u32 {
-            let dn = StrView { ptr: unsafe { (*def).name }, len: unsafe { (*def).name_len } };
-            if lx_sv_eq(view(dn), name) {
-                return true;
-            }
-        }
-        j = j + 1;
-    }
-    false
+// Name -> the FIRST defined symbol (lowest index) with that name. Open addressing; a slot holds the index + 1.
+struct LxNames {
+    slots: *mut u32,
+    cap: usize,
 }
 
-// The program's item (function or static) whose symbol is `sym_name`, or null.
+// The slot of `name`: the one holding a symbol of that name, or the empty one where it goes.
+fn lx_names_slot(obj: view<ObjModel>, ix: view<LxNames>, name: view<StrView>) -> *mut u32 {
+    let mask = ix.cap - 1;
+    let mut k = (objsym_hash(name.ptr, name.len) as usize) & mask;
+    while true {
+        let slot = ((ix.slots as usize) + k * 4) as *mut u32;
+        let v = unsafe { *slot };
+        if v == 0u32 {
+            return slot;
+        }
+        let def = unsafe { lx_sym_at(obj.symbols, (v - 1u32) as usize) };
+        let dn = StrView { ptr: unsafe { (*def).name }, len: unsafe { (*def).name_len } };
+        if lx_sv_eq(view(dn), name) {
+            return slot;
+        }
+        k = (k + 1) & mask;
+    }
+    0 as *mut u32
+}
+
+// Records that symbol `i` is defined.
+fn lx_names_add(obj: view<ObjModel>, ix: view<LxNames>, i: usize) {
+    let def = unsafe { lx_sym_at(obj.symbols, i) };
+    let dn = StrView { ptr: unsafe { (*def).name }, len: unsafe { (*def).name_len } };
+    let slot = lx_names_slot(obj, ix, view(dn));
+    let v = unsafe { *slot };
+    if v == 0u32 || (v as usize) > i + 1 {
+        unsafe { *slot = (i + 1) as u32; }
+    }
+}
+
+// The index of the symbols that are defined now. Each symbol is added at most once, so the table stays half empty.
+fn lx_names_new(obj: view<ObjModel>, arena: mut_view<Arena>) -> LxNames {
+    let mut cap: usize = 64;
+    while cap < 2 * (obj.symbols_len + 1) {
+        cap = cap + cap;
+    }
+    let slots = arena_alloc_raw(mut_view(*arena), opts_mul_usize(cap, 4), 4) as *mut u32;
+    let mut z: usize = 0;
+    while z < cap {
+        unsafe { *(((slots as usize) + z * 4) as *mut u32) = 0u32; }
+        z = z + 1;
+    }
+    let ix = LxNames { slots: slots, cap: cap };
+    let mut i: usize = 0;
+    while i < obj.symbols_len {
+        let def = unsafe { lx_sym_at(obj.symbols, i) };
+        if (unsafe { (*def).section_id.v }) != 0u32 {
+            lx_names_add(obj, view(ix), i);
+        }
+        i = i + 1;
+    }
+    ix
+}
+
+// The index + 1 of the defined symbol called `name`, or 0.
+fn lx_defined(obj: view<ObjModel>, ix: view<LxNames>, name: view<StrView>) -> u32 {
+    unsafe { *lx_names_slot(obj, ix, name) }
+}
+
+// Symbol name -> the program's item (function or static), in the order of a walk that takes an item before its members.
+// Open addressing; a slot with a null item is empty. `cap` 0 is "not built yet".
+struct LxItemSlot {
+    name: StrView,
+    item: *mut HirItem,
+}
+
+struct LxItems {
+    slots: *mut LxItemSlot,
+    cap: usize,
+}
+
+fn lx_item_slot(ix: view<LxItems>, name: view<StrView>) -> *mut LxItemSlot {
+    let mask = ix.cap - 1;
+    let mut k = (objsym_hash(name.ptr, name.len) as usize) & mask;
+    while true {
+        let slot = ((ix.slots as usize) + opts_mul_usize(k, size_of<LxItemSlot>())) as *mut LxItemSlot;
+        if (unsafe { (*slot).item as usize }) == 0 {
+            return slot;
+        }
+        let held = unsafe { (*slot).name };
+        if lx_sv_eq(view(held), name) {
+            return slot;
+        }
+        k = (k + 1) & mask;
+    }
+    0 as *mut LxItemSlot
+}
+
+fn lx_item_count(head: *mut HirItem) -> usize {
+    let mut n: usize = 0;
+    let mut it = head;
+    while (it as usize) != 0 {
+        let members: *mut HirItem = unsafe { (*it).members };
+        n = n + 1 + lx_item_count(members);
+        it = unsafe { (*it).next };
+    }
+    n
+}
+
+fn lx_items_fill(
+    arena: mut_view<Arena>,
+    interner: view<StrInterner>,
+    hir: *const HirFile,
+    str_in: *const StrInterner,
+    head: *mut HirItem,
+    ix: view<LxItems>
+) {
+    let mut it = head;
+    while (it as usize) != 0 {
+        let kind = unsafe { (*it).kind };
+        if kind == HIR_ITEM_FN || kind == HIR_ITEM_STATIC {
+            let name = if kind == HIR_ITEM_FN {
+                interner_get(interner, unsafe { (*it).name })
+            } else {
+                backend_format_static_sym_name(mut_view(*arena), hir, str_in, unsafe { (*it).symbol.v })
+            };
+            let slot = lx_item_slot(ix, view(name));
+            if (unsafe { (*slot).item as usize }) == 0 {
+                unsafe {
+                    (*slot).name = name;
+                    (*slot).item = it;
+                }
+            }
+        }
+        let members: *mut HirItem = unsafe { (*it).members };
+        lx_items_fill(mut_view(*arena), interner, hir, str_in, members, ix);
+        it = unsafe { (*it).next };
+    }
+}
+
+// The program's item (function or static) whose symbol is `sym_name`, or null. The first call builds the index.
 fn lx_item_of_symbol(
     arena: mut_view<Arena>,
     interner: view<StrInterner>,
     hir: *const HirFile,
     str_in: *const StrInterner,
     head: *mut HirItem,
+    ix: mut_view<LxItems>,
     sym_name: view<StrView>
 ) -> *mut HirItem {
-    let mut it = head;
-    while (it as usize) != 0 {
-        let kind = unsafe { (*it).kind };
-        if kind == HIR_ITEM_FN {
-            let name = interner_get(interner, unsafe { (*it).name });
-            if lx_sv_eq(view(name), sym_name) {
-                return it;
-            }
-        } else if kind == HIR_ITEM_STATIC {
-            let name = backend_format_static_sym_name(mut_view(*arena), hir, str_in, unsafe { (*it).symbol.v });
-            if lx_sv_eq(view(name), sym_name) {
-                return it;
-            }
+    if ix.cap == 0 {
+        let count = lx_item_count(head);
+        let mut cap: usize = 64;
+        while cap < 2 * (count + 1) {
+            cap = cap + cap;
         }
-        let inner = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, unsafe { (*it).members }, sym_name);
-        if (inner as usize) != 0 {
-            return inner;
+        let slots = arena_alloc_raw(mut_view(*arena), opts_mul_usize(cap, size_of<LxItemSlot>()), 8) as *mut LxItemSlot;
+        let mut z: usize = 0;
+        while z < cap {
+            unsafe {
+                let slot = ((slots as usize) + opts_mul_usize(z, size_of<LxItemSlot>())) as *mut LxItemSlot;
+                (*slot).item = 0 as *mut HirItem;
+            }
+            z = z + 1;
         }
-        it = unsafe { (*it).next };
+        ix.slots = slots;
+        ix.cap = cap;
+        lx_items_fill(mut_view(*arena), interner, hir, str_in, head, view(*ix));
     }
-    0 as *mut HirItem
+    let found = lx_item_slot(view(*ix), sym_name);
+    unsafe { (*found).item }
 }
 
 // The feature a std function belongs to, by the module file that declares it; 0 for any other.
@@ -968,6 +1095,15 @@ pub fn linux_check_object(
     files: *const ProjectFile,
     file_count: usize
 ) -> bool {
+    let defined = lx_names_new(obj, mut_view(*arena));
+    let mut items = LxItems { slots: 0 as *mut LxItemSlot, cap: 0 };
+    // One byte per symbol: an undefined symbol that is harmless is judged at its first reference only.
+    let judged = arena_alloc_raw(mut_view(*arena), obj.symbols_len + 1, 1);
+    let mut z: usize = 0;
+    while z < obj.symbols_len {
+        unsafe { *(judged + z) = 0u8; }
+        z = z + 1;
+    }
     let mut s: usize = 0;
     while s < obj.sections_len {
         let sec = objmodel_get_section(obj, SectionId { v: (s + 1) as u32 });
@@ -980,6 +1116,12 @@ pub fn linux_check_object(
             if (sym as usize) == 0 || (unsafe { (*sym).section_id.v }) != 0u32 {
                 continue;
             }
+            let number = (rel.symbol_id.v - 1u32) as usize;
+            if (unsafe { *(judged + number) }) != 0u8 {
+                continue;
+            }
+            // Every way on from here either leaves the symbol alone or reports it and returns.
+            unsafe { *(judged + number) = 1u8; }
             let name = StrView { ptr: unsafe { (*sym).name }, len: unsafe { (*sym).name_len } };
             let mut bare = name;
             let mut what: u32 = 0u32;
@@ -992,11 +1134,11 @@ pub fn linux_check_object(
             } else {
                 what = lx_intrinsic_feature(view(name));
             }
-            if lx_is_defined(obj, view(name)) || lx_is_defined(obj, view(bare)) {
+            if lx_defined(obj, view(defined), view(name)) != 0u32 || lx_defined(obj, view(defined), view(bare)) != 0u32 {
                 continue;
             }
             if what == 0u32 {
-                let target = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, view(bare));
+                let target = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, mut_view(items), view(bare));
                 if (target as usize) != 0 {
                     if (unsafe { (*target).abi.v }) != 0u32 && (unsafe { (*target).body as usize }) == 0 {
                         what = LX_FOREIGN;
@@ -1028,7 +1170,7 @@ pub fn linux_check_object(
             if lx_sv_is(view(holder), "ax_main") {
                 holder = StrView { ptr: unsafe { holder.ptr + 3 }, len: 4 };
             }
-            let item = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, view(holder));
+            let item = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, mut_view(items), view(holder));
             let sp = if (item as usize) != 0 { unsafe { (*item).span } } else { lx_no_span() };
             let mut label = diag_buf_new();
             lx_push(mut_view(label), view(bare));
@@ -1056,19 +1198,21 @@ pub fn linux_prepare_object(obj: mut_view<ObjModel>, arena: mut_view<Arena>, tex
     let count = obj.symbols_len;
     let mut renamed = false;
     let panic_name = lx_lit("axiom_panic");
-    let has_panic: bool = unhosted && lx_is_defined(view(*obj), view(panic_name));
+    let defined = lx_names_new(view(*obj), mut_view(*arena));
+    let has_panic: bool = unhosted && lx_defined(view(*obj), view(defined), view(panic_name)) != 0u32;
     let mut i: usize = 0;
     while i < count {
         let sym = unsafe { lx_sym_at(obj.symbols, i) };
         if (unsafe { (*sym).linkage }) == SYM_EXTERNAL && (unsafe { (*sym).section_id.v }) == 0u32 {
             let name = StrView { ptr: unsafe { (*sym).name }, len: unsafe { (*sym).name_len } };
-            if lx_sv_is(view(name), "ExitProcess") && !lx_is_defined(view(*obj), view(name)) {
+            if lx_sv_is(view(name), "ExitProcess") && lx_defined(view(*obj), view(defined), view(name)) == 0u32 {
                 let fresh = lx_copy_name(mut_view(*arena), "__ax_linux_exit$rt");
                 unsafe {
                     (*sym).name = fresh.ptr;
                     (*sym).name_len = fresh.len;
                 }
                 lx_define_code(mut_view(*obj), text_id, sym, unsafe { address_of(exit_code[0]) }, 11);
+                lx_names_add(view(*obj), view(defined), i);
                 renamed = true;
             } else if lx_sv_starts(view(name), "KERNEL32.dll$") {
                 let bare = StrView { ptr: unsafe { name.ptr + 13 }, len: name.len - 13 };
@@ -1076,25 +1220,22 @@ pub fn linux_prepare_object(obj: mut_view<ObjModel>, arena: mut_view<Arena>, tex
                     (*sym).name = bare.ptr;
                     (*sym).name_len = bare.len;
                 }
-                let mut j: usize = 0;
-                while j < count {
-                    let def = unsafe { lx_sym_at(obj.symbols, j) };
-                    let dn = StrView { ptr: unsafe { (*def).name }, len: unsafe { (*def).name_len } };
-                    if (unsafe { (*def).section_id.v }) != 0u32 && lx_sv_eq(view(dn), view(bare)) {
-                        unsafe {
-                            (*sym).section_id = (*def).section_id;
-                            (*sym).value = (*def).value;
-                            (*sym).size = (*def).size;
-                            (*sym).linkage = SYM_LOCAL;
-                        }
-                        break;
+                let found = lx_defined(view(*obj), view(defined), view(bare));
+                if found != 0u32 {
+                    let def = unsafe { lx_sym_at(obj.symbols, (found - 1u32) as usize) };
+                    unsafe {
+                        (*sym).section_id = (*def).section_id;
+                        (*sym).value = (*def).value;
+                        (*sym).size = (*def).size;
+                        (*sym).linkage = SYM_LOCAL;
                     }
-                    j = j + 1;
+                    lx_names_add(view(*obj), view(defined), i);
                 }
                 renamed = true;
             } else if unhosted && lx_sv_is(view(name), "axiom_panic") && !has_panic {
                 // `has_panic`: the program's `@panic_handler` defines the symbol and every reference goes to it.
                 lx_define_code(mut_view(*obj), text_id, sym, unsafe { address_of(trap_code[0]) }, 2);
+                lx_names_add(view(*obj), view(defined), i);
             }
         }
         i = i + 1;
