@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T651b]
 priority: 60
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/sys/linux/thread.ax, std/sys/linux/heap.ax, compiler/elf/image.ax, compiler/elf/start.ax, compiler/target/x64/encode.ax, compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, tests/run/linux_threads]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/SPEC-32-threads-sync.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-26 21:49:30
+agent: T651j-impl
 ---
 # T651j — E16.9 — Linux threads, futex and `thread_local`
 
@@ -41,3 +43,6 @@ timeout_min: 300
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-26 20:27:28 started (attempt 1) T651j-impl
+- 2026-12-26 20:58:15 requeue:  (not charged: attempt refunded)
+- 2026-12-26 21:49:30 started (attempt 1) T651j-impl

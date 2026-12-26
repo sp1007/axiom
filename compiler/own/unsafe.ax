@@ -30,6 +30,7 @@ use compiler.traits.solver.sv_is_copy_trait
 use compiler.traits.solver.trait_has_assoc_type
 use compiler.types.types.ptr_itemmap_insert
 use compiler.diag.code.AX_CONC_ATOMIC_MUT_VIEW
+use compiler.diag.code.AX_CONC_ESCAPING_VIEW
 use compiler.diag.code.AX_CONC_GUARD_ESCAPE
 use compiler.diag.code.AX_CONC_SHARED_MUT
 use compiler.diag.code.AX_CONC_UNSYNC_STATIC
@@ -370,6 +371,21 @@ pub struct UnsafeChecker {
     pub once_cache: PtrU32Map,
     // Closure definitions (`def as usize`) whose capture mode was raised to `CAP_MOVE` by `capture_walk`.
     pub once_raised: PtrU32Map,
+    // T558m: memoized escape parameter masks (unscoped, scoped, Drop impls) and active `scope` inner locals.
+    pub esc_cache: PtrU32Map,
+    pub esc_scoped_cache: PtrU32Map,
+    pub esc_drop_cache: PtrU32Map,
+    pub esc_scope_locals: PtrU32Map,
+    pub esc_scope_tainted: PtrU32Map,
+    pub esc_parents: PtrItemMap,
+    pub esc_drop_impls: PtrItemMap,
+    pub esc_no_view_ty: PtrU32Map,
+    pub esc_no_param_ty: PtrU32Map,
+    pub esc_in_scope: bool,
+    pub esc_any_drop_escape: bool,
+    pub esc_drop_prepass: bool,
+    pub esc_cycle_hit: bool,
+    pub esc_fn_depth: usize,
 }
 
 // Name keys of `UnsafeChecker.statics` and `UnsafeChecker.unsafe_fns` live above every symbol key.
@@ -3275,6 +3291,10 @@ pub fn unsafe_check_stmt(c: mut_view<UnsafeChecker>, stmt: *const HirStmt) {
             unsafe_check_expr(mut_view(*c), ex);
         }
         conc_register_let_binding(mut_view(*c), stmt);
+        if c.esc_in_scope {
+            esc_register_scope_pat(mut_view(*c), unsafe { (*stmt).pat as *const HirPat });
+        }
+        esc_check_drop_let(mut_view(*c), stmt);
         let eb = unsafe { (*stmt).else_block as *const HirBlock };
         if (eb as usize) != 0 {
             unsafe_check_block(mut_view(*c), eb);
@@ -3324,6 +3344,10 @@ pub fn unsafe_check_stmt(c: mut_view<UnsafeChecker>, stmt: *const HirStmt) {
                 }
             }
         }
+        if c.esc_in_scope {
+            esc_record_scope_assign(mut_view(*c), lex, rex);
+        }
+        esc_check_drop_assign(mut_view(*c), stmt);
     } else if sk == HIR_STMT_EXPR {
         let ex = unsafe { (*stmt).expr as *const HirExpr };
         unsafe_check_expr(mut_view(*c), ex);
@@ -4769,6 +4793,7 @@ fn copy_req_check_use(c: mut_view<UnsafeChecker>, key: *const HirExpr, call: *co
     if c.once_any {
         once_check_use(mut_view(*c), key, call, f);
     }
+    esc_check_use(mut_view(*c), key, call, f);
     if (unsafe { ptr_u32map_get(view((*c.thir).copy_scopes), (sym_v as usize) | COPY_REQ_KEY) as usize }) == 0 {
         return;
     }
@@ -4979,8 +5004,20 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
     } else if ek == HIR_EXPR_CLOSURE {
         let saved = c.unsafe_depth;
         c.unsafe_depth = 0;
+        let prev_scope = c.esc_in_scope;
+        if !prev_scope && esc_clos_has_scope_param(view(*c), expr) {
+            c.esc_in_scope = true;
+            esc_register_clos_params(mut_view(*c), expr);
+        }
         let bdy = unsafe { (*expr).body as *const HirExpr };
         unsafe_check_expr(mut_view(*c), bdy);
+        if !prev_scope && c.esc_in_scope {
+            c.esc_in_scope = false;
+            ptr_u32map_free(mut_view(c.esc_scope_locals));
+            ptr_u32map_init(mut_view(c.esc_scope_locals));
+            ptr_u32map_free(mut_view(c.esc_scope_tainted));
+            ptr_u32map_init(mut_view(c.esc_scope_tainted));
+        }
         c.unsafe_depth = saved;
     } else if ek == HIR_EXPR_UNARY {
         let op = unsafe { (*expr).op };
@@ -5076,7 +5113,9 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
             }
             arg = unsafe { (*arg).next as *const HirExpr };
         }
-        conc_check_call_concurrency(c, expr, sp);
+        conc_check_call_concurrency(mut_view(*c), expr, conc_copy_span(view(sp)));
+        esc_check_direct_sink(mut_view(*c), expr, conc_copy_span(view(sp)));
+        esc_check_drop_expr(c, expr, sp);
     } else if ek == HIR_EXPR_METHOD_CALL {
         if (c.thir as usize) != 0 {
             let mp = unsafe { thir_get_expr_method(view(*c.thir), expr) };
@@ -5099,12 +5138,17 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
             unsafe_check_expr(mut_view(*c), arg);
             arg = unsafe { (*arg).next as *const HirExpr };
         }
-        conc_check_call_concurrency(c, expr, sp);
+        conc_check_call_concurrency(mut_view(*c), expr, conc_copy_span(view(sp)));
+        esc_check_direct_sink(mut_view(*c), expr, conc_copy_span(view(sp)));
+        esc_check_drop_expr(c, expr, sp);
     } else if ek == HIR_EXPR_IF {
         let cond = unsafe { (*expr).cond as *const HirExpr };
         let blk = unsafe { (*expr).block as *const HirBlock };
         let else_br = unsafe { (*expr).else_branch as *const HirExpr };
         unsafe_check_expr(mut_view(*c), cond);
+        if c.esc_in_scope {
+            esc_register_scope_pat(mut_view(*c), unsafe { (*expr).let_pat as *const HirPat });
+        }
         unsafe_check_block(mut_view(*c), blk);
         if (else_br as usize) != 0 {
             unsafe_check_expr(c, else_br);
@@ -5145,6 +5189,9 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
                     report_unsafe_required(mut_view(*c), psp);
                 }
             }
+            if c.esc_in_scope {
+                esc_register_scope_pat(mut_view(*c), unsafe { (*arm).pat as *const HirPat });
+            }
             let grd = unsafe { (*arm).guard as *const HirExpr };
             let bdy = unsafe { (*arm).body as *const HirExpr };
             if (grd as usize) != 0 {
@@ -5160,11 +5207,17 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
         let cond = unsafe { (*expr).cond as *const HirExpr };
         let blk = unsafe { (*expr).block as *const HirBlock };
         unsafe_check_expr(mut_view(*c), cond);
+        if c.esc_in_scope {
+            esc_register_scope_pat(mut_view(*c), unsafe { (*expr).let_pat as *const HirPat });
+        }
         unsafe_check_block(c, blk);
     } else if ek == HIR_EXPR_FOR {
         let iter = unsafe { (*expr).iter as *const HirExpr };
         let blk = unsafe { (*expr).block as *const HirBlock };
         unsafe_check_expr(mut_view(*c), iter);
+        if c.esc_in_scope {
+            esc_register_scope_pat(mut_view(*c), unsafe { (*expr).pat as *const HirPat });
+        }
         unsafe_check_block(c, blk);
     } else if ek == HIR_EXPR_TUPLE || ek == HIR_EXPR_ARRAY {
         let mut e = unsafe { (*expr).elems as *const HirExpr };
@@ -5174,8 +5227,9 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
         }
         let ce = unsafe { (*expr).count_expr as *const HirExpr };
         if (ce as usize) != 0 {
-            unsafe_check_expr(c, ce);
+            unsafe_check_expr(mut_view(*c), ce);
         }
+        esc_check_drop_expr(c, expr, sp);
     } else if ek == HIR_EXPR_STRUCT {
         let mut f = unsafe { (*expr).fields as *const HirFieldInit };
         while ((f as usize) != 0) {
@@ -5183,6 +5237,7 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
             unsafe_check_expr(mut_view(*c), fe);
             f = unsafe { (*f).next as *const HirFieldInit };
         }
+        esc_check_drop_expr(c, expr, sp);
     } else if ek == HIR_EXPR_VIEW {
         let inner = unsafe { (*expr).inner as *const HirExpr };
         if (unsafe { (*expr).is_mut }) && (inner as usize) != 0 && (unsafe { (*inner).kind }) == HIR_EXPR_FIELD {
@@ -5252,7 +5307,19 @@ pub fn unsafe_check_item(c: mut_view<UnsafeChecker>, it: *const HirItem) {
             c.bind_count = 0;
             c.block_depth = 0;
             c.unsafe_depth = if unsafe { (*it).is_unsafe } { 1 } else { 0 };
-            unsafe_check_block(c, bdy);
+            let enter_scope = esc_fn_has_scope_param(view(*c), it);
+            c.esc_in_scope = enter_scope;
+            if enter_scope {
+                esc_register_fn_params(mut_view(*c), it);
+            }
+            unsafe_check_block(mut_view(*c), bdy);
+            if enter_scope {
+                c.esc_in_scope = false;
+                ptr_u32map_free(mut_view(c.esc_scope_locals));
+                ptr_u32map_init(mut_view(c.esc_scope_locals));
+                ptr_u32map_free(mut_view(c.esc_scope_tainted));
+                ptr_u32map_init(mut_view(c.esc_scope_tainted));
+            }
         }
     } else if ik == HIR_ITEM_IMPL {
         unsafe_check_impl_marker(mut_view(*c), it);
@@ -5266,7 +5333,19 @@ pub fn unsafe_check_item(c: mut_view<UnsafeChecker>, it: *const HirItem) {
                     c.bind_count = 0;
                     c.block_depth = 0;
                     c.unsafe_depth = if unsafe { (*m).is_unsafe } { 1 } else { 0 };
+                    let enter_scope = esc_fn_has_scope_param(view(*c), m);
+                    c.esc_in_scope = enter_scope;
+                    if enter_scope {
+                        esc_register_fn_params(mut_view(*c), m);
+                    }
                     unsafe_check_block(mut_view(*c), mbdy);
+                    if enter_scope {
+                        c.esc_in_scope = false;
+                        ptr_u32map_free(mut_view(c.esc_scope_locals));
+                        ptr_u32map_init(mut_view(c.esc_scope_locals));
+                        ptr_u32map_free(mut_view(c.esc_scope_tainted));
+                        ptr_u32map_init(mut_view(c.esc_scope_tainted));
+                    }
                 }
             }
             m = unsafe { (*m).next as *const HirItem };
@@ -5372,6 +5451,74 @@ pub fn unsafe_check(
             len: 0,
             cap: 0,
         },
+        esc_cache: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_scoped_cache: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_drop_cache: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_scope_locals: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_scope_tainted: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_parents: PtrItemMap {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut *const HirItem,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_drop_impls: PtrItemMap {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut *const HirItem,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_no_view_ty: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_no_param_ty: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
+        esc_in_scope: false,
+        esc_any_drop_escape: false,
+        esc_drop_prepass: false,
+        esc_cycle_hit: false,
+        esc_fn_depth: 0,
     };
     ptr_itemmap_init(mut_view(c.statics));
     ptr_u32map_init(mut_view(c.unsafe_fns));
@@ -5380,6 +5527,15 @@ pub fn unsafe_check(
     ptr_u32map_init(mut_view(c.once_cache));
     ptr_u32map_init(mut_view(c.once_clean));
     ptr_u32map_init(mut_view(c.once_raised));
+    ptr_u32map_init(mut_view(c.esc_cache));
+    ptr_u32map_init(mut_view(c.esc_scoped_cache));
+    ptr_u32map_init(mut_view(c.esc_drop_cache));
+    ptr_u32map_init(mut_view(c.esc_scope_locals));
+    ptr_u32map_init(mut_view(c.esc_scope_tainted));
+    ptr_itemmap_init(mut_view(c.esc_parents));
+    ptr_itemmap_init(mut_view(c.esc_drop_impls));
+    ptr_u32map_init(mut_view(c.esc_no_view_ty));
+    ptr_u32map_init(mut_view(c.esc_no_param_ty));
     // T485: one pass builds the item index (an impl's members are walked with `it_scan` too).
     it_scan = hir.items as *const HirItem;
     while ((it_scan as usize) != 0) {
@@ -5407,6 +5563,7 @@ pub fn unsafe_check(
         if sink.errors == 0 {
             let env = once_env(view(c));
             c.once_any = own_decide_captures(view(env), mut_view(*sink), mut_view(c.once_raised));
+            esc_init_index(mut_view(c));
         }
     }
 
@@ -5421,6 +5578,15 @@ pub fn unsafe_check(
     ptr_u32map_free(mut_view(c.once_cache));
     ptr_u32map_free(mut_view(c.once_clean));
     ptr_u32map_free(mut_view(c.once_raised));
+    ptr_u32map_free(mut_view(c.esc_cache));
+    ptr_u32map_free(mut_view(c.esc_scoped_cache));
+    ptr_u32map_free(mut_view(c.esc_drop_cache));
+    ptr_u32map_free(mut_view(c.esc_scope_locals));
+    ptr_u32map_free(mut_view(c.esc_scope_tainted));
+    ptr_itemmap_free(mut_view(c.esc_parents));
+    ptr_itemmap_free(mut_view(c.esc_drop_impls));
+    ptr_u32map_free(mut_view(c.esc_no_view_ty));
+    ptr_u32map_free(mut_view(c.esc_no_param_ty));
     gen_check_file(hir, thir, mut_view(*sink), interner);
 }
 
@@ -7080,4 +7246,1696 @@ fn once_calls_ok(env: view<CaptureEnv>, sink: mut_view<DiagSink>, cache: mut_vie
         }
     }
     true
+}
+
+// =============================================================================
+// T558m (SPEC-30 AXS-CONC-023, REQ-OWNER-014): Escaping view check across
+// generic functions, trait methods, Drop impls, tasks, channels, and `scope`.
+// Runs after `own_decide_captures` so all closure capture modes are final.
+// =============================================================================
+
+const ESC_SELF_BIT: u32 = 0x20000000u32;
+const ESC_IN_PROGRESS_BIT: u32 = 0x40000000u32;
+const ESC_DONE_BIT: u32 = 0x80000000u32;
+const ESC_MASK_BITS: u32 = 0x3FFFFFFFu32;
+
+fn esc_type_is_scope_view(c: view<UnsafeChecker>, ty_v: u32) -> bool {
+    if ty_v == 0u32 || (c.thir as usize) == 0 {
+        return false;
+    }
+    let rname = conc_type_def_name(c, TypeId { v: ty_v });
+    conc_sv_is_scope_type(view(rname))
+}
+
+fn esc_fn_has_scope_param(c: view<UnsafeChecker>, f: *const HirItem) -> bool {
+    if (f as usize) == 0 || (c.thir as usize) == 0 {
+        return false;
+    }
+    let mut p = unsafe { (*f).params as *const HirParam };
+    while (p as usize) != 0 {
+        let pt = unsafe { thir_get_param_type(view(*c.thir), p) };
+        if (pt as usize) != 0 && esc_type_is_scope_view(c, unsafe { (*pt).v }) {
+            return true;
+        }
+        p = unsafe { (*p).next as *const HirParam };
+    }
+    false
+}
+
+fn esc_clos_has_scope_param(c: view<UnsafeChecker>, expr: *const HirExpr) -> bool {
+    if (expr as usize) == 0 || (c.thir as usize) == 0 {
+        return false;
+    }
+    let cty = unsafe_get_expr_ty(c, expr);
+    if cty.v == 0u32 {
+        return false;
+    }
+    let t = unsafe { type_get(view((*c.thir).interner), cty) };
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_CLOSURE {
+        return false;
+    }
+    let ft_v = unsafe { (*t).fn_type.v };
+    if ft_v == 0u32 {
+        return false;
+    }
+    let ft = unsafe { type_get(view((*c.thir).interner), TypeId { v: ft_v }) };
+    if (ft as usize) == 0 || (unsafe { (*ft).kind }) != TY_FN {
+        return false;
+    }
+    let mut i: usize = unsafe { (*t).capture_count };
+    let pc = unsafe { (*ft).param_count };
+    while i < pc {
+        let pv = unsafe { (*typeid_at((*ft).param_types, i)).v };
+        if esc_type_is_scope_view(c, pv) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn esc_register_scope_sym(c: mut_view<UnsafeChecker>, sym_v: u32, name_v: u32) {
+    if sym_v == 0u32 {
+        return;
+    }
+    let v = if name_v != 0u32 { name_v } else { 1u32 };
+    ptr_u32map_insert(mut_view(c.esc_scope_locals), sym_v as usize, v);
+}
+
+fn esc_register_scope_pat(c: mut_view<UnsafeChecker>, pat: *const HirPat) {
+    if (pat as usize) == 0 {
+        return;
+    }
+    let pk = unsafe { (*pat).kind };
+    if pk == HIR_PAT_BINDING {
+        esc_register_scope_sym(c, unsafe { (*pat).symbol.v }, unsafe { (*pat).path.name.v });
+    } else if pk == HIR_PAT_TUPLE || pk == HIR_PAT_OR || pk == HIR_PAT_PATH {
+        let mut sub = unsafe { (*pat).elems as *const HirPat };
+        while (sub as usize) != 0 {
+            esc_register_scope_pat(mut_view(*c), sub);
+            sub = unsafe { (*sub).next as *const HirPat };
+        }
+    } else if pk == HIR_PAT_STRUCT {
+        let mut f = unsafe { (*pat).fields as *const HirPatField };
+        while (f as usize) != 0 {
+            esc_register_scope_pat(mut_view(*c), unsafe { (*f).pat as *const HirPat });
+            f = unsafe { (*f).next as *const HirPatField };
+        }
+    }
+}
+
+fn esc_register_fn_params(c: mut_view<UnsafeChecker>, f: *const HirItem) {
+    if (f as usize) == 0 || (c.thir as usize) == 0 {
+        return;
+    }
+    let sym_v = unsafe { (*f).symbol.v };
+    // Lifted closure items receive outer captures as leading parameters; those outlive the closure.
+    if sym_v >= 0x40000000u32 && sym_v < 0x50000000u32 {
+        return;
+    }
+    let mut p = unsafe { (*f).params as *const HirParam };
+    while (p as usize) != 0 {
+        let pt = unsafe { thir_get_param_type(view(*c.thir), p) };
+        let tv = if (pt as usize) != 0 { unsafe { (*pt).v } } else { 0u32 };
+        let t = if tv != 0u32 { unsafe { type_get(view((*c.thir).interner), TypeId { v: tv }) } } else { 0 as *mut AxType };
+        let is_view = (t as usize) != 0 && ((unsafe { (*t).kind }) == TY_VIEW || (unsafe { (*t).kind }) == TY_MUT_VIEW);
+        if !is_view {
+            esc_register_scope_sym(mut_view(*c), unsafe { (*p).symbol.v }, unsafe { (*p).name.v });
+        }
+        p = unsafe { (*p).next as *const HirParam };
+    }
+}
+
+fn esc_register_clos_params(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
+    if (expr as usize) == 0 || (c.thir as usize) == 0 {
+        return;
+    }
+    let mut p = unsafe { (*expr).params as *const HirParam };
+    while (p as usize) != 0 {
+        let pt = unsafe { thir_get_param_type(view(*c.thir), p) };
+        let tv = if (pt as usize) != 0 { unsafe { (*pt).v } } else { 0u32 };
+        let t = if tv != 0u32 { unsafe { type_get(view((*c.thir).interner), TypeId { v: tv }) } } else { 0 as *mut AxType };
+        let is_view = (t as usize) != 0 && ((unsafe { (*t).kind }) == TY_VIEW || (unsafe { (*t).kind }) == TY_MUT_VIEW);
+        if !is_view {
+            esc_register_scope_sym(mut_view(*c), unsafe { (*p).symbol.v }, unsafe { (*p).name.v });
+        }
+        p = unsafe { (*p).next as *const HirParam };
+    }
+}
+
+fn esc_sym_is_scope_local(c: view<UnsafeChecker>, sym_v: u32) -> bool {
+    sym_v != 0u32 && (ptr_u32map_get(view(c.esc_scope_locals), sym_v as usize) as usize) != 0
+}
+
+fn esc_sym_tainted_name(c: view<UnsafeChecker>, sym_v: u32) -> u32 {
+    if sym_v == 0u32 {
+        return 0u32;
+    }
+    let p = ptr_u32map_get(view(c.esc_scope_tainted), sym_v as usize);
+    if (p as usize) != 0 { unsafe { *p } } else { 0u32 }
+}
+
+fn esc_assign_root_sym(lex: *const HirExpr) -> u32 {
+    let mut cur = lex;
+    let mut hops: usize = 0;
+    while (cur as usize) != 0 && hops < 16 {
+        let ek = unsafe { (*cur).kind };
+        if ek == HIR_EXPR_PATH {
+            return unsafe { (*cur).path.symbol.v };
+        }
+        if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX || ek == HIR_EXPR_INDEX {
+            cur = unsafe { (*cur).base as *const HirExpr };
+        } else {
+            return 0u32;
+        }
+        hops = hops + 1;
+    }
+    0u32
+}
+
+fn esc_record_scope_assign(c: mut_view<UnsafeChecker>, lex: *const HirExpr, rex: *const HirExpr) {
+    if (lex as usize) == 0 || (rex as usize) == 0 {
+        return;
+    }
+    let lsym = esc_assign_root_sym(lex);
+    if lsym == 0u32 {
+        return;
+    }
+    let reg = conc_extract_region(mut_view(*c), rex);
+    let mut bad = false;
+    let mut bname: u32 = 1u32;
+    if reg.is_valid && reg.root_sym != 0u32 {
+        if esc_sym_is_scope_local(view(*c), reg.root_sym) {
+            bad = true;
+            if reg.root_name != 0u32 {
+                bname = reg.root_name;
+            }
+        } else {
+            let tn = esc_sym_tainted_name(view(*c), reg.root_sym);
+            if tn != 0u32 {
+                bad = true;
+                bname = tn;
+            }
+        }
+    } else {
+        // Unknown provenance on a view-bearing RHS assigned inside `scope`: conservatively taint.
+        let rty = unsafe_get_expr_ty(view(*c), rex);
+        let mut dummy: u32 = 0u32;
+        if rty.v != 0u32 && esc_type_find_view(mut_view(*c), rty.v, false, mut_view(dummy)) {
+            bad = true;
+            if dummy != 0u32 {
+                bname = dummy;
+            }
+        }
+    }
+    if bad {
+        ptr_u32map_insert(mut_view(c.esc_scope_tainted), lsym as usize, bname);
+    }
+}
+
+fn esc_closure_cap_name(t: *const AxType, idx: usize) -> u32 {
+    if (t as usize) == 0 || (unsafe { (*t).def as usize }) == 0 {
+        return 0u32;
+    }
+    let mut p = unsafe { (*(*t).def).params as *const HirParam };
+    let mut i: usize = 0;
+    while (p as usize) != 0 && i < idx {
+        p = unsafe { (*p).next as *const HirParam };
+        i = i + 1;
+    }
+    if (p as usize) != 0 { unsafe { (*p).name.v } } else { 0u32 }
+}
+
+// Classifies direct boundary calls that transfer a value across an execution boundary.
+// Returns 1u8 for unscoped boundaries (thread, executor, task group, fiber scheduler, channel send),
+// 4u8 for scoped boundaries (`Scope.spawn`), or 0u8 otherwise.
+fn esc_classify_sink_call(c: view<UnsafeChecker>, expr: *const HirExpr) -> u8 {
+    if (expr as usize) == 0 {
+        return 0u8;
+    }
+    let sk = conc_classify_spawn_call(c, expr);
+    if sk == 1u8 || sk == 2u8 {
+        return 1u8;
+    }
+    if sk == 4u8 {
+        return 4u8;
+    }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_METHOD_CALL {
+        let recv = unsafe { (*expr).receiver as *const HirExpr };
+        let rty = unsafe_get_expr_ty(c, recv);
+        let rdef = conc_type_def_item(c, TypeId { v: rty.v });
+        let rname = conc_type_def_name(c, TypeId { v: rty.v });
+        let mname = conc_get_name_sv(c, unsafe { (*expr).method_name.v });
+        if simd_sv_is(view(mname), "spawn") {
+            if simd_sv_is(view(rname), "Builder") && conc_item_is_std_module(c, rdef) {
+                return 1u8;
+            }
+            if simd_sv_is(view(rname), "TaskGroup") || simd_sv_is(view(rname), "FiberScheduler") {
+                return 1u8;
+            }
+        }
+        if simd_sv_is(view(mname), "send") {
+            if (simd_sv_is(view(rname), "Sender") || simd_sv_is(view(rname), "UnboundedSender") ||
+                simd_sv_is(view(rname), "AsyncSender")) && conc_item_is_std_module(c, rdef) {
+                return 1u8;
+            }
+        }
+    } else if ek == HIR_EXPR_CALL {
+        let callee = unsafe { (*expr).callee as *const HirExpr };
+        let def = conc_resolve_call_def(c, callee);
+        if (def as usize) != 0 {
+            let dn = conc_get_name_sv(c, unsafe { (*def).name.v });
+            if simd_sv_is(view(dn), "spawn") {
+                let par = esc_parent_of(c, unsafe { (*def).symbol.v });
+                if (par as usize) != 0 && (unsafe { (*par).kind }) == HIR_ITEM_IMPL {
+                    let st = unsafe_get_item_ty(c, par);
+                    let rname = conc_type_def_name(c, st);
+                    if simd_sv_is(view(rname), "Fiber") {
+                        return 1u8;
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}
+
+fn esc_call_first_param(c: view<UnsafeChecker>, expr: *const HirExpr) -> *const HirParam {
+    let ek = unsafe { (*expr).kind };
+    let mut def = 0 as *const HirItem;
+    if ek == HIR_EXPR_METHOD_CALL {
+        if (c.thir as usize) != 0 {
+            let mp = unsafe { thir_get_expr_method(view(*c.thir), expr) };
+            if (mp as usize) != 0 {
+                def = unsafe { *mp };
+            }
+        }
+        if (def as usize) != 0 {
+            let mut p = unsafe { (*def).params as *const HirParam };
+            if (p as usize) != 0 {
+                let pn = conc_get_name_sv(c, unsafe { (*p).name.v });
+                if simd_sv_is(view(pn), "self") {
+                    p = unsafe { (*p).next as *const HirParam };
+                }
+            }
+            return p;
+        }
+    } else if ek == HIR_EXPR_CALL {
+        def = conc_resolve_call_def(c, unsafe { (*expr).callee as *const HirExpr });
+        if (def as usize) != 0 {
+            return unsafe { (*def).params as *const HirParam };
+        }
+    }
+    0 as *const HirParam
+}
+
+fn esc_parent_of(c: view<UnsafeChecker>, sym_v: u32) -> *const HirItem {
+    if sym_v == 0u32 {
+        return 0 as *const HirItem;
+    }
+    let p = ptr_itemmap_get(view(c.esc_parents), sym_v as usize);
+    if (p as usize) != 0 { unsafe { *p } } else { 0 as *const HirItem }
+}
+
+fn esc_init_index(c: mut_view<UnsafeChecker>) {
+    if (c.hir as usize) == 0 || (c.interner as usize) == 0 {
+        return;
+    }
+    let mut has_any_drop = false;
+    let mut it = unsafe { (*c.hir).items as *const HirItem };
+    while (it as usize) != 0 {
+        let k = unsafe { (*it).kind };
+        if k == HIR_ITEM_IMPL || k == HIR_ITEM_TRAIT {
+            let mut m = unsafe { (*it).members as *const HirItem };
+            while (m as usize) != 0 {
+                let ms = unsafe { (*m).symbol.v };
+                if ms != 0u32 {
+                    ptr_itemmap_insert(mut_view(c.esc_parents), ms as usize, it);
+                }
+                m = unsafe { (*m).next as *const HirItem };
+            }
+            if k == HIR_ITEM_IMPL && (unsafe { copy_impl_is_drop(it, view(*c.interner)) }) {
+                let st = unsafe { (*it).self_type as *const HirType };
+                if (st as usize) != 0 && (unsafe { (*st).kind }) == HIR_TYPE_PATH {
+                    let s_sym = unsafe { (*st).path.symbol.v };
+                    let s_name = unsafe { (*st).path.name.v };
+                    if s_sym != 0u32 {
+                        ptr_itemmap_insert(mut_view(c.esc_drop_impls), s_sym as usize, it);
+                    }
+                    if s_name != 0u32 {
+                        ptr_itemmap_insert(mut_view(c.esc_drop_impls), (s_name as usize) | UNSAFE_NAME_KEY, it);
+                    }
+                    has_any_drop = true;
+                }
+            }
+        }
+        it = unsafe { (*it).next as *const HirItem };
+    }
+    if has_any_drop {
+        c.esc_drop_prepass = true;
+        it = unsafe { (*c.hir).items as *const HirItem };
+        while (it as usize) != 0 {
+            if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (unsafe { copy_impl_is_drop(it, view(*c.interner)) }) {
+                let df = esc_drop_impl_fn(it);
+                if (df as usize) != 0 {
+                    let dm = esc_fn_mask(mut_view(*c), df, false);
+                    if dm != 0u32 {
+                        c.esc_any_drop_escape = true;
+                    }
+                }
+            }
+            it = unsafe { (*it).next as *const HirItem };
+        }
+        c.esc_drop_prepass = false;
+    }
+}
+
+fn esc_vis_enter(vis: mut_view<[64]u32>, vlen: mut_view<usize>, ty_v: u32) -> bool {
+    let mut i: usize = 0;
+    let n = *vlen;
+    while i < n {
+        if (*vis)[i] == ty_v {
+            return false;
+        }
+        i = i + 1;
+    }
+    if n >= 64 {
+        return false;
+    }
+    (*vis)[n] = ty_v;
+    *vlen = n + 1;
+    true
+}
+
+// Collects all `TY_PARAM` bits reachable inside `ty_v` (cycle-safe).
+fn esc_ty_params_rec(
+    c: view<UnsafeChecker>,
+    ty_v: u32,
+    vis: mut_view<[64]u32>,
+    vlen: mut_view<usize>
+) -> u32 {
+    if ty_v == 0u32 || (c.thir as usize) == 0 {
+        return 0u32;
+    }
+    if (ptr_u32map_get(view(c.esc_no_param_ty), ty_v as usize) as usize) != 0 {
+        return 0u32;
+    }
+    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        return 0u32;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_PARAM {
+        let idx = unsafe { (*t).param_index };
+        if idx == MONO_SELF_PARAM_INDEX {
+            return ESC_SELF_BIT;
+        }
+        if idx < 29u32 {
+            return 1u32 << idx;
+        }
+        return 0u32;
+    }
+    if k != TY_VIEW && k != TY_MUT_VIEW && k != TY_PTR && k != TY_ARRAY && k != TY_SLICE &&
+       k != TY_CLOSURE && k != TY_TUPLE && k != TY_STRUCT && k != TY_ENUM && k != TY_COROUTINE {
+        return 0u32;
+    }
+    if !esc_vis_enter(mut_view(*vis), mut_view(*vlen), ty_v) {
+        return 0u32;
+    }
+    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
+        return esc_ty_params_rec(c, unsafe { (*t).pointee.v }, vis, vlen);
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        return esc_ty_params_rec(c, unsafe { (*t).elem.v }, vis, vlen);
+    }
+    let mut mask: u32 = 0u32;
+    if k == TY_CLOSURE {
+        let mut i: usize = 0;
+        let cc = unsafe { (*t).capture_count };
+        while i < cc {
+            let cap = unsafe { capture_at((*t).captures, i) };
+            mask = mask | esc_ty_params_rec(c, unsafe { (*cap).ty.v }, mut_view(*vis), mut_view(*vlen));
+            i = i + 1;
+        }
+        return mask;
+    }
+    let ac = unsafe { (*t).arg_count };
+    let args = unsafe { (*t).args };
+    let mut i: usize = 0;
+    while (args as usize) != 0 && i < ac {
+        mask = mask | esc_ty_params_rec(c, unsafe { (*typeid_at(args, i)).v }, mut_view(*vis), mut_view(*vlen));
+        i = i + 1;
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fc = unsafe { (*t).field_count };
+        let flds = unsafe { (*t).fields };
+        i = 0;
+        while (flds as usize) != 0 && i < fc {
+            mask = mask | esc_ty_params_rec(c, unsafe { (*typeid_at(flds, i)).v }, mut_view(*vis), mut_view(*vlen));
+            i = i + 1;
+        }
+    } else if k == TY_ENUM && (unsafe { (*t).variant_fields as usize }) != 0 && (unsafe { (*t).variant_field_counts as usize }) != 0 {
+        let vc = unsafe { (*t).variant_count };
+        let mut v: usize = 0;
+        while v < vc {
+            let fc = unsafe { *usize_at((*t).variant_field_counts, v) };
+            let vf = unsafe { *typeid_ptr_at((*t).variant_fields, v) };
+            let mut f: usize = 0;
+            while (vf as usize) != 0 && f < fc {
+                mask = mask | esc_ty_params_rec(c, unsafe { (*typeid_at(vf, f)).v }, mut_view(*vis), mut_view(*vlen));
+                f = f + 1;
+            }
+            v = v + 1;
+        }
+    } else if k == TY_COROUTINE && (unsafe { (*t).def as usize }) != 0 {
+        let mut p = unsafe { (*(*t).def).params as *const HirParam };
+        while (p as usize) != 0 {
+            let pt = unsafe { thir_get_param_type(view(*c.thir), p) };
+            if (pt as usize) != 0 {
+                mask = mask | esc_ty_params_rec(c, unsafe { (*pt).v }, mut_view(*vis), mut_view(*vlen));
+            }
+            p = unsafe { (*p).next as *const HirParam };
+        }
+    }
+    mask
+}
+
+fn esc_ty_params(c: mut_view<UnsafeChecker>, ty_v: u32) -> u32 {
+    if ty_v == 0u32 || (ptr_u32map_get(view(c.esc_no_param_ty), ty_v as usize) as usize) != 0 {
+        return 0u32;
+    }
+    let mut vis: [64]u32 = [0u32; 64];
+    let mut vlen: usize = 0;
+    let m = esc_ty_params_rec(view(*c), ty_v, mut_view(vis), mut_view(vlen));
+    if m == 0u32 && vlen < 64 {
+        let mut i: usize = 0;
+        while i < vlen {
+            ptr_u32map_insert(mut_view(c.esc_no_param_ty), vis[i] as usize, 1u32);
+            i = i + 1;
+        }
+    }
+    m
+}
+
+// Checks whether a concrete type contains a view (when `scoped == false`) or a view of a local
+// declared inside the active `scope` closure/function (when `scoped == true`).
+fn esc_type_find_view_rec(
+    c: view<UnsafeChecker>,
+    ty_v: u32,
+    scoped: bool,
+    out_name_v: mut_view<u32>,
+    vis: mut_view<[64]u32>,
+    vlen: mut_view<usize>
+) -> bool {
+    if ty_v == 0u32 || (c.thir as usize) == 0 {
+        return false;
+    }
+    if !scoped && (ptr_u32map_get(view(c.esc_no_view_ty), ty_v as usize) as usize) != 0 {
+        return false;
+    }
+    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_VIEW || k == TY_MUT_VIEW {
+        return true;
+    }
+    if k != TY_PTR && k != TY_ARRAY && k != TY_SLICE && k != TY_CLOSURE &&
+       k != TY_TUPLE && k != TY_STRUCT && k != TY_ENUM && k != TY_COROUTINE {
+        return false;
+    }
+    if !esc_vis_enter(mut_view(*vis), mut_view(*vlen), ty_v) {
+        return false;
+    }
+    if k == TY_PTR {
+        return esc_type_find_view_rec(c, unsafe { (*t).pointee.v }, scoped, out_name_v, vis, vlen);
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        return esc_type_find_view_rec(c, unsafe { (*t).elem.v }, scoped, out_name_v, vis, vlen);
+    }
+    if k == TY_CLOSURE {
+        let cc = unsafe { (*t).capture_count };
+        let mut i: usize = 0;
+        while i < cc {
+            let cap = unsafe { capture_at((*t).captures, i) };
+            let mode = unsafe { (*cap).mode };
+            let sym_v = unsafe { (*cap).sym.v };
+            let cty_v = unsafe { (*cap).ty.v };
+            let cname = esc_closure_cap_name(t, i);
+            if !scoped {
+                if mode == CAP_VIEW || mode == CAP_MUT_VIEW {
+                    if *out_name_v == 0u32 {
+                        *out_name_v = cname;
+                    }
+                    return true;
+                }
+                if esc_type_find_view_rec(c, cty_v, false, mut_view(*out_name_v), mut_view(*vis), mut_view(*vlen)) {
+                    if *out_name_v == 0u32 {
+                        *out_name_v = cname;
+                    }
+                    return true;
+                }
+            } else {
+                let tainted = esc_sym_tainted_name(c, sym_v);
+                if mode == CAP_VIEW || mode == CAP_MUT_VIEW {
+                    if esc_sym_is_scope_local(c, sym_v) {
+                        if *out_name_v == 0u32 {
+                            *out_name_v = cname;
+                        }
+                        return true;
+                    }
+                    if tainted != 0u32 {
+                        if *out_name_v == 0u32 {
+                            *out_name_v = if tainted > 1u32 { tainted } else { cname };
+                        }
+                        return true;
+                    }
+                    let ct = unsafe { type_get(view((*c.thir).interner), TypeId { v: cty_v }) };
+                    let base_v = if (ct as usize) != 0 && ((unsafe { (*ct).kind }) == TY_VIEW || (unsafe { (*ct).kind }) == TY_MUT_VIEW) {
+                        unsafe { (*ct).pointee.v }
+                    } else {
+                        cty_v
+                    };
+                    let bt = if base_v != 0u32 { unsafe { type_get(view((*c.thir).interner), TypeId { v: base_v }) } } else { 0 as *mut AxType };
+                    if (bt as usize) != 0 && (unsafe { (*bt).kind }) == TY_CLOSURE &&
+                       esc_type_find_view_rec(c, base_v, true, mut_view(*out_name_v), mut_view(*vis), mut_view(*vlen)) {
+                        return true;
+                    }
+                } else {
+                    let ct = unsafe { type_get(view((*c.thir).interner), TypeId { v: cty_v }) };
+                    let is_v = (ct as usize) != 0 && ((unsafe { (*ct).kind }) == TY_VIEW || (unsafe { (*ct).kind }) == TY_MUT_VIEW);
+                    if is_v {
+                        if tainted != 0u32 {
+                            if *out_name_v == 0u32 {
+                                *out_name_v = if tainted > 1u32 { tainted } else { cname };
+                            }
+                            return true;
+                        }
+                        let b = conc_lookup_bind(c, sym_v, cname);
+                        if (b as usize) != 0 && (unsafe { (*b).region.is_valid }) && (unsafe { (*b).region.root_sym }) != 0u32 {
+                            let rsym = unsafe { (*b).region.root_sym };
+                            let rtaint = esc_sym_tainted_name(c, rsym);
+                            if esc_sym_is_scope_local(c, rsym) || rtaint != 0u32 {
+                                if *out_name_v == 0u32 {
+                                    let rn = unsafe { (*b).region.root_name };
+                                    *out_name_v = if rtaint > 1u32 { rtaint } else if rn != 0u32 { rn } else { cname };
+                                }
+                                return true;
+                            }
+                        } else if esc_sym_is_scope_local(c, sym_v) {
+                            if *out_name_v == 0u32 {
+                                *out_name_v = cname;
+                            }
+                            return true;
+                        }
+                    } else if esc_sym_is_scope_local(c, sym_v) || tainted != 0u32 ||
+                              ((ct as usize) != 0 && (unsafe { (*ct).kind }) == TY_CLOSURE) {
+                        if esc_type_find_view_rec(c, cty_v, true, mut_view(*out_name_v), mut_view(*vis), mut_view(*vlen)) {
+                            if *out_name_v == 0u32 {
+                                *out_name_v = if tainted > 1u32 { tainted } else { cname };
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    let ac = unsafe { (*t).arg_count };
+    let args = unsafe { (*t).args };
+    let mut i: usize = 0;
+    while (args as usize) != 0 && i < ac {
+        if esc_type_find_view_rec(c, unsafe { (*typeid_at(args, i)).v }, scoped, mut_view(*out_name_v), mut_view(*vis), mut_view(*vlen)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fc = unsafe { (*t).field_count };
+        let flds = unsafe { (*t).fields };
+        i = 0;
+        while (flds as usize) != 0 && i < fc {
+            if esc_type_find_view_rec(c, unsafe { (*typeid_at(flds, i)).v }, scoped, mut_view(*out_name_v), mut_view(*vis), mut_view(*vlen)) {
+                return true;
+            }
+            i = i + 1;
+        }
+    } else if k == TY_ENUM && (unsafe { (*t).variant_fields as usize }) != 0 && (unsafe { (*t).variant_field_counts as usize }) != 0 {
+        let vc = unsafe { (*t).variant_count };
+        let mut v: usize = 0;
+        while v < vc {
+            let fc = unsafe { *usize_at((*t).variant_field_counts, v) };
+            let vf = unsafe { *typeid_ptr_at((*t).variant_fields, v) };
+            let mut f: usize = 0;
+            while (vf as usize) != 0 && f < fc {
+                if esc_type_find_view_rec(c, unsafe { (*typeid_at(vf, f)).v }, scoped, mut_view(*out_name_v), mut_view(*vis), mut_view(*vlen)) {
+                    return true;
+                }
+                f = f + 1;
+            }
+            v = v + 1;
+        }
+    } else if k == TY_COROUTINE && !scoped && (unsafe { (*t).def as usize }) != 0 {
+        let mut p = unsafe { (*(*t).def).params as *const HirParam };
+        while (p as usize) != 0 {
+            let pt = unsafe { thir_get_param_type(view(*c.thir), p) };
+            if (pt as usize) != 0 && esc_type_find_view_rec(c, unsafe { (*pt).v }, false, mut_view(*out_name_v), mut_view(*vis), mut_view(*vlen)) {
+                if *out_name_v == 0u32 {
+                    *out_name_v = unsafe { (*p).name.v };
+                }
+                return true;
+            }
+            p = unsafe { (*p).next as *const HirParam };
+        }
+    }
+    false
+}
+
+fn esc_type_find_view(
+    c: mut_view<UnsafeChecker>,
+    ty_v: u32,
+    scoped: bool,
+    out_name_v: mut_view<u32>
+) -> bool {
+    if ty_v == 0u32 {
+        return false;
+    }
+    if !scoped && (ptr_u32map_get(view(c.esc_no_view_ty), ty_v as usize) as usize) != 0 {
+        return false;
+    }
+    let mut vis: [64]u32 = [0u32; 64];
+    let mut vlen: usize = 0;
+    let hit = esc_type_find_view_rec(view(*c), ty_v, scoped, out_name_v, mut_view(vis), mut_view(vlen));
+    if !hit && !scoped && vlen < 64 {
+        let mut i: usize = 0;
+        while i < vlen {
+            ptr_u32map_insert(mut_view(c.esc_no_view_ty), vis[i] as usize, 1u32);
+            i = i + 1;
+        }
+    }
+    hit
+}
+
+fn esc_find_drop_impl(c: view<UnsafeChecker>, adt_def: *const HirItem) -> *const HirItem {
+    if (adt_def as usize) == 0 {
+        return 0 as *const HirItem;
+    }
+    let def_sym = unsafe { (*adt_def).symbol.v };
+    if def_sym != 0u32 {
+        let p = ptr_itemmap_get(view(c.esc_drop_impls), def_sym as usize);
+        if (p as usize) != 0 {
+            return unsafe { *p };
+        }
+    }
+    let def_name = unsafe { (*adt_def).name.v };
+    if def_name != 0u32 {
+        let p = ptr_itemmap_get(view(c.esc_drop_impls), (def_name as usize) | UNSAFE_NAME_KEY);
+        if (p as usize) != 0 {
+            return unsafe { *p };
+        }
+    }
+    0 as *const HirItem
+}
+
+fn esc_drop_impl_fn(imp: *const HirItem) -> *const HirItem {
+    if (imp as usize) == 0 {
+        return 0 as *const HirItem;
+    }
+    let mut m = unsafe { (*imp).members as *const HirItem };
+    while (m as usize) != 0 {
+        if (unsafe { (*m).kind }) == HIR_ITEM_FN {
+            return m;
+        }
+        m = unsafe { (*m).next as *const HirItem };
+    }
+    0 as *const HirItem
+}
+
+fn esc_drop_mask(c: mut_view<UnsafeChecker>, adt_def: *const HirItem) -> u32 {
+    if (adt_def as usize) == 0 {
+        return 0u32;
+    }
+    let key = unsafe { (*adt_def).symbol.v as usize };
+    if key != 0 {
+        let hit = ptr_u32map_get(view(c.esc_drop_cache), key);
+        if (hit as usize) != 0 {
+            let v = unsafe { *hit };
+            if (v & ESC_IN_PROGRESS_BIT) != 0u32 {
+                return 0u32;
+            }
+            return v & ESC_MASK_BITS;
+        }
+        ptr_u32map_insert(mut_view(c.esc_drop_cache), key, ESC_IN_PROGRESS_BIT);
+    }
+    let imp = esc_find_drop_impl(view(*c), adt_def);
+    let mut mask: u32 = 0u32;
+    if (imp as usize) != 0 {
+        let df = esc_drop_impl_fn(imp);
+        if (df as usize) != 0 {
+            mask = esc_fn_mask(mut_view(*c), df, false);
+        }
+    }
+    if key != 0 {
+        ptr_u32map_insert(mut_view(c.esc_drop_cache), key, (mask & ESC_MASK_BITS) | ESC_DONE_BIT);
+    }
+    mask
+}
+
+// Collects `TY_PARAM` bits of a generic function that flow into a `Drop` impl that escapes them.
+fn esc_type_drop_params_rec(
+    c: mut_view<UnsafeChecker>,
+    ty_v: u32,
+    vis: mut_view<[64]u32>,
+    vlen: mut_view<usize>
+) -> u32 {
+    if ty_v == 0u32 || (c.thir as usize) == 0 {
+        return 0u32;
+    }
+    if !c.esc_any_drop_escape && !c.esc_drop_prepass {
+        return 0u32;
+    }
+    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        return 0u32;
+    }
+    let k = unsafe { (*t).kind };
+    if k != TY_ARRAY && k != TY_SLICE && k != TY_PTR && k != TY_TUPLE && k != TY_STRUCT && k != TY_ENUM {
+        return 0u32;
+    }
+    if !esc_vis_enter(mut_view(*vis), mut_view(*vlen), ty_v) {
+        return 0u32;
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        return esc_type_drop_params_rec(c, unsafe { (*t).elem.v }, vis, vlen);
+    }
+    if k == TY_PTR {
+        return esc_type_drop_params_rec(c, unsafe { (*t).pointee.v }, vis, vlen);
+    }
+    let mut mask: u32 = 0u32;
+    if k == TY_STRUCT || k == TY_ENUM {
+        let def = unsafe { (*t).def };
+        if (def as usize) != 0 {
+            let dmask = esc_drop_mask(mut_view(*c), def);
+            if dmask != 0u32 {
+                let imp = esc_find_drop_impl(view(*c), def);
+                if (imp as usize) != 0 {
+                    let self_ty = unsafe_get_item_ty(view(*c), imp);
+                    let mut binds: [32]u32 = [0u32; 32];
+                    if self_ty.v != 0u32 && copy_req_unify(view(*c), self_ty.v, ty_v, mut_view(binds), true, 0) {
+                        let mut j: u32 = 0u32;
+                        while j < 29u32 {
+                            if (dmask & (1u32 << j)) != 0u32 && binds[j as usize] != 0u32 {
+                                mask = mask | esc_ty_params(mut_view(*c), binds[j as usize]);
+                            }
+                            j = j + 1u32;
+                        }
+                    }
+                }
+            }
+        }
+        let ac = unsafe { (*t).arg_count };
+        let args = unsafe { (*t).args };
+        let mut i: usize = 0;
+        while (args as usize) != 0 && i < ac {
+            mask = mask | esc_type_drop_params_rec(mut_view(*c), unsafe { (*typeid_at(args, i)).v }, mut_view(*vis), mut_view(*vlen));
+            i = i + 1;
+        }
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fc = unsafe { (*t).field_count };
+        let flds = unsafe { (*t).fields };
+        let mut i: usize = 0;
+        while (flds as usize) != 0 && i < fc {
+            mask = mask | esc_type_drop_params_rec(mut_view(*c), unsafe { (*typeid_at(flds, i)).v }, mut_view(*vis), mut_view(*vlen));
+            i = i + 1;
+        }
+    } else if k == TY_ENUM && (unsafe { (*t).variant_fields as usize }) != 0 && (unsafe { (*t).variant_field_counts as usize }) != 0 {
+        let vc = unsafe { (*t).variant_count };
+        let mut v: usize = 0;
+        while v < vc {
+            let fc = unsafe { *usize_at((*t).variant_field_counts, v) };
+            let vf = unsafe { *typeid_ptr_at((*t).variant_fields, v) };
+            let mut f: usize = 0;
+            while (vf as usize) != 0 && f < fc {
+                mask = mask | esc_type_drop_params_rec(mut_view(*c), unsafe { (*typeid_at(vf, f)).v }, mut_view(*vis), mut_view(*vlen));
+                f = f + 1;
+            }
+            v = v + 1;
+        }
+    }
+    mask
+}
+
+fn esc_type_drop_params(c: mut_view<UnsafeChecker>, ty_v: u32) -> u32 {
+    if ty_v == 0u32 || (!c.esc_any_drop_escape && !c.esc_drop_prepass) {
+        return 0u32;
+    }
+    let mut vis: [64]u32 = [0u32; 64];
+    let mut vlen: usize = 0;
+    esc_type_drop_params_rec(c, ty_v, mut_view(vis), mut_view(vlen))
+}
+
+fn esc_scan_call_target(
+    c: mut_view<UnsafeChecker>,
+    key: *const HirExpr,
+    call: *const HirExpr,
+    g: *const HirItem,
+    is_scoped: bool,
+    mask: mut_view<u32>
+) {
+    if (g as usize) == 0 || (unsafe { (*g).kind }) != HIR_ITEM_FN {
+        return;
+    }
+    let gm = esc_fn_mask(mut_view(*c), g, is_scoped);
+    if gm == 0u32 {
+        return;
+    }
+    let g_parent = esc_parent_of(view(*c), unsafe { (*g).symbol.v });
+    let mut recv_v: u32 = 0u32;
+    let ps = copy_req_use_preds(view(*c), key, call, g, g_parent, mut_view(recv_v));
+    if (gm & ESC_SELF_BIT) != 0u32 && recv_v != 0u32 {
+        *mask = *mask | esc_ty_params(mut_view(*c), recv_v);
+    }
+    let mut j: u32 = 0u32;
+    while j < 29u32 {
+        if (gm & (1u32 << j)) != 0u32 && ps.vals[j as usize] != 0u32 {
+            *mask = *mask | esc_ty_params(mut_view(*c), ps.vals[j as usize]);
+        }
+        j = j + 1u32;
+    }
+}
+
+fn esc_scan_sink_args(c: mut_view<UnsafeChecker>, expr: *const HirExpr, mask: mut_view<u32>) {
+    let mut cur_param = esc_call_first_param(view(*c), expr);
+    let mut arg = unsafe { (*expr).args as *const HirExpr };
+    while (arg as usize) != 0 {
+        let mut is_decl_view = false;
+        if (cur_param as usize) != 0 {
+            let pty = unsafe { (*cur_param).ty as *const HirType };
+            if (pty as usize) != 0 && (unsafe { (*pty).kind }) == HIR_TYPE_VIEW {
+                is_decl_view = true;
+            }
+            cur_param = unsafe { (*cur_param).next as *const HirParam };
+        }
+        if !is_decl_view {
+            let aty = unsafe_get_expr_ty(view(*c), arg);
+            if aty.v != 0u32 {
+                *mask = *mask | esc_ty_params(mut_view(*c), aty.v);
+            }
+        }
+        arg = unsafe { (*arg).next as *const HirExpr };
+    }
+}
+
+fn esc_scan_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr, is_scoped: bool, mask: mut_view<u32>) {
+    if (expr as usize) == 0 {
+        return;
+    }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_PATH {
+        if (c.thir as usize) != 0 && (unsafe { ptr_substmap_get(view((*c.thir).expr_substs), expr as usize) as usize }) != 0 {
+            let f_it = conc_resolve_call_def(view(*c), expr);
+            esc_scan_call_target(mut_view(*c), expr, 0 as *const HirExpr, f_it, is_scoped, mask);
+        }
+        return;
+    }
+    if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME || ek == HIR_EXPR_LOOP {
+        esc_scan_block(c, unsafe { (*expr).block as *const HirBlock }, is_scoped, mask);
+    } else if ek == HIR_EXPR_CLOSURE {
+        esc_scan_expr(c, unsafe { (*expr).body as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_IF {
+        esc_scan_expr(mut_view(*c), unsafe { (*expr).cond as *const HirExpr }, is_scoped, mut_view(*mask));
+        esc_scan_block(mut_view(*c), unsafe { (*expr).block as *const HirBlock }, is_scoped, mut_view(*mask));
+        esc_scan_expr(c, unsafe { (*expr).else_branch as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_WHILE {
+        esc_scan_expr(mut_view(*c), unsafe { (*expr).cond as *const HirExpr }, is_scoped, mut_view(*mask));
+        esc_scan_block(c, unsafe { (*expr).block as *const HirBlock }, is_scoped, mask);
+    } else if ek == HIR_EXPR_FOR {
+        esc_scan_expr(mut_view(*c), unsafe { (*expr).iter as *const HirExpr }, is_scoped, mut_view(*mask));
+        esc_scan_block(c, unsafe { (*expr).block as *const HirBlock }, is_scoped, mask);
+    } else if ek == HIR_EXPR_MATCH {
+        let cond = unsafe { (*expr).cond as *const HirExpr };
+        let inner = unsafe { (*expr).inner as *const HirExpr };
+        if (cond as usize) != 0 {
+            esc_scan_expr(mut_view(*c), cond, is_scoped, mut_view(*mask));
+        } else if (inner as usize) != 0 {
+            esc_scan_expr(mut_view(*c), inner, is_scoped, mut_view(*mask));
+        }
+        let mut arm = unsafe { (*expr).arms as *const HirMatchArm };
+        while (arm as usize) != 0 {
+            esc_scan_expr(mut_view(*c), unsafe { (*arm).guard as *const HirExpr }, is_scoped, mut_view(*mask));
+            esc_scan_expr(mut_view(*c), unsafe { (*arm).body as *const HirExpr }, is_scoped, mut_view(*mask));
+            arm = unsafe { (*arm).next as *const HirMatchArm };
+        }
+    } else if ek == HIR_EXPR_CALL {
+        let sk = esc_classify_sink_call(view(*c), expr);
+        if (!is_scoped && sk == 1u8) || (is_scoped && sk == 4u8) {
+            esc_scan_sink_args(mut_view(*c), expr, mut_view(*mask));
+        }
+        if !is_scoped && (c.esc_any_drop_escape || c.esc_drop_prepass) {
+            let cty = unsafe_get_expr_ty(view(*c), expr);
+            if cty.v != 0u32 {
+                *mask = *mask | esc_type_drop_params(mut_view(*c), cty.v);
+            }
+        }
+        let callee = unsafe { (*expr).callee as *const HirExpr };
+        let mut cf = 0 as *const HirItem;
+        if (callee as usize) != 0 {
+            if (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+                cf = conc_resolve_call_def(view(*c), callee);
+            } else if (c.thir as usize) != 0 {
+                let cm = unsafe { thir_get_expr_method(view(*c.thir), callee) };
+                if (cm as usize) != 0 {
+                    cf = unsafe { *cm };
+                }
+            }
+            esc_scan_call_target(mut_view(*c), callee, expr, cf, is_scoped, mut_view(*mask));
+            if (unsafe { (*callee).kind }) != HIR_EXPR_PATH {
+                esc_scan_expr(mut_view(*c), callee, is_scoped, mut_view(*mask));
+            }
+        }
+        let mut arg = unsafe { (*expr).args as *const HirExpr };
+        while (arg as usize) != 0 {
+            esc_scan_expr(mut_view(*c), arg, is_scoped, mut_view(*mask));
+            arg = unsafe { (*arg).next as *const HirExpr };
+        }
+    } else if ek == HIR_EXPR_METHOD_CALL {
+        let sk = esc_classify_sink_call(view(*c), expr);
+        if (!is_scoped && sk == 1u8) || (is_scoped && sk == 4u8) {
+            esc_scan_sink_args(mut_view(*c), expr, mut_view(*mask));
+        }
+        if !is_scoped && (c.esc_any_drop_escape || c.esc_drop_prepass) {
+            let mty = unsafe_get_expr_ty(view(*c), expr);
+            if mty.v != 0u32 {
+                *mask = *mask | esc_type_drop_params(mut_view(*c), mty.v);
+            }
+        }
+        if (c.thir as usize) != 0 {
+            let mp = unsafe { thir_get_expr_method(view(*c.thir), expr) };
+            if (mp as usize) != 0 && (unsafe { *mp as usize }) != 0 {
+                esc_scan_call_target(mut_view(*c), expr, expr, unsafe { *mp }, is_scoped, mut_view(*mask));
+            }
+        }
+        esc_scan_expr(mut_view(*c), unsafe { (*expr).receiver as *const HirExpr }, is_scoped, mut_view(*mask));
+        let mut arg = unsafe { (*expr).args as *const HirExpr };
+        while (arg as usize) != 0 {
+            esc_scan_expr(mut_view(*c), arg, is_scoped, mut_view(*mask));
+            arg = unsafe { (*arg).next as *const HirExpr };
+        }
+    } else if ek == HIR_EXPR_BINARY {
+        if (c.thir as usize) != 0 {
+            let om = unsafe { thir_get_expr_method(view(*c.thir), expr) };
+            if (om as usize) != 0 && (unsafe { *om as usize }) != 0 {
+                esc_scan_call_target(mut_view(*c), expr, expr, unsafe { *om }, is_scoped, mut_view(*mask));
+            }
+        }
+        esc_scan_expr(mut_view(*c), unsafe { (*expr).left as *const HirExpr }, is_scoped, mut_view(*mask));
+        esc_scan_expr(c, unsafe { (*expr).right as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_UNARY {
+        if (c.thir as usize) != 0 {
+            let om = unsafe { thir_get_expr_method(view(*c.thir), expr) };
+            if (om as usize) != 0 && (unsafe { *om as usize }) != 0 {
+                esc_scan_call_target(mut_view(*c), expr, expr, unsafe { *om }, is_scoped, mut_view(*mask));
+            }
+        }
+        esc_scan_expr(c, unsafe { (*expr).inner as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_INDEX {
+        if (c.thir as usize) != 0 {
+            let om = unsafe { thir_get_expr_method(view(*c.thir), expr) };
+            if (om as usize) != 0 && (unsafe { *om as usize }) != 0 {
+                esc_scan_call_target(mut_view(*c), expr, expr, unsafe { *om }, is_scoped, mut_view(*mask));
+            }
+        }
+        esc_scan_expr(mut_view(*c), unsafe { (*expr).base as *const HirExpr }, is_scoped, mut_view(*mask));
+        esc_scan_expr(c, unsafe { (*expr).index_arg as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+        esc_scan_expr(c, unsafe { (*expr).base as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_VIEW || ek == HIR_EXPR_CAST || ek == HIR_EXPR_TRY ||
+              ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_YIELD || ek == HIR_EXPR_JUMP {
+        esc_scan_expr(c, unsafe { (*expr).inner as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_TUPLE || ek == HIR_EXPR_ARRAY {
+        if !is_scoped && (c.esc_any_drop_escape || c.esc_drop_prepass) {
+            let tty = unsafe_get_expr_ty(view(*c), expr);
+            if tty.v != 0u32 {
+                *mask = *mask | esc_type_drop_params(mut_view(*c), tty.v);
+            }
+        }
+        let mut e = unsafe { (*expr).elems as *const HirExpr };
+        while (e as usize) != 0 {
+            esc_scan_expr(mut_view(*c), e, is_scoped, mut_view(*mask));
+            e = unsafe { (*e).next as *const HirExpr };
+        }
+        esc_scan_expr(c, unsafe { (*expr).count_expr as *const HirExpr }, is_scoped, mask);
+    } else if ek == HIR_EXPR_STRUCT {
+        if !is_scoped && (c.esc_any_drop_escape || c.esc_drop_prepass) {
+            let sty = unsafe_get_expr_ty(view(*c), expr);
+            if sty.v != 0u32 {
+                *mask = *mask | esc_type_drop_params(mut_view(*c), sty.v);
+            }
+        }
+        let mut f = unsafe { (*expr).fields as *const HirFieldInit };
+        while (f as usize) != 0 {
+            esc_scan_expr(mut_view(*c), unsafe { (*f).expr as *const HirExpr }, is_scoped, mut_view(*mask));
+            f = unsafe { (*f).next as *const HirFieldInit };
+        }
+    } else if ek == HIR_EXPR_RANGE {
+        esc_scan_expr(mut_view(*c), unsafe { (*expr).start_expr as *const HirExpr }, is_scoped, mut_view(*mask));
+        esc_scan_expr(c, unsafe { (*expr).end_expr as *const HirExpr }, is_scoped, mask);
+    }
+}
+
+fn esc_scan_block(c: mut_view<UnsafeChecker>, blk: *const HirBlock, is_scoped: bool, mask: mut_view<u32>) {
+    if (blk as usize) == 0 {
+        return;
+    }
+    let mut s = unsafe { (*blk).stmts as *const HirStmt };
+    while (s as usize) != 0 {
+        let sk = unsafe { (*s).kind };
+        if sk == HIR_STMT_LET {
+            let ex = unsafe { (*s).expr as *const HirExpr };
+            esc_scan_expr(mut_view(*c), ex, is_scoped, mut_view(*mask));
+            if !is_scoped && (c.esc_any_drop_escape || c.esc_drop_prepass) {
+                let pat = unsafe { (*s).pat as *const HirPat };
+                let mut ty_v = if (pat as usize) != 0 { unsafe_get_sym_ty(view(*c), unsafe { (*pat).symbol.v }).v } else { 0u32 };
+                if ty_v == 0u32 && (ex as usize) != 0 {
+                    ty_v = unsafe_get_expr_ty(view(*c), ex).v;
+                }
+                if ty_v != 0u32 {
+                    *mask = *mask | esc_type_drop_params(mut_view(*c), ty_v);
+                }
+            }
+            esc_scan_block(mut_view(*c), unsafe { (*s).else_block as *const HirBlock }, is_scoped, mut_view(*mask));
+        } else if sk == HIR_STMT_ASSIGN {
+            esc_scan_expr(mut_view(*c), unsafe { (*s).right as *const HirExpr }, is_scoped, mut_view(*mask));
+            esc_scan_expr(mut_view(*c), unsafe { (*s).left as *const HirExpr }, is_scoped, mut_view(*mask));
+        } else if sk == HIR_STMT_EXPR {
+            esc_scan_expr(mut_view(*c), unsafe { (*s).expr as *const HirExpr }, is_scoped, mut_view(*mask));
+        }
+        s = unsafe { (*s).next as *const HirStmt };
+    }
+}
+
+fn esc_impl_matches_trait(c: view<UnsafeChecker>, imp: *const HirItem, tr: *const HirItem) -> bool {
+    let tp = unsafe { (*imp).trait_path as *const HirType };
+    if (tp as usize) == 0 || (unsafe { (*imp).is_negative }) || (unsafe { (*tp).kind }) != HIR_TYPE_PATH {
+        return false;
+    }
+    let t_sym = unsafe { (*tr).symbol.v };
+    let t_name = unsafe { (*tr).name.v };
+    let p_sym = unsafe { (*tp).path.symbol.v };
+    let p_name = unsafe { (*tp).path.name.v };
+    (t_sym != 0u32 && p_sym == t_sym) || (t_name != 0u32 && p_name == t_name)
+}
+
+fn esc_def_sink_kind(c: view<UnsafeChecker>, f: *const HirItem, parent: *const HirItem) -> u8 {
+    if (f as usize) == 0 || (unsafe { (*f).kind }) != HIR_ITEM_FN {
+        return 0u8;
+    }
+    let ak = conc_item_spawn_attr_kind(c, f);
+    if ak == 1u8 || ak == 2u8 {
+        return 1u8;
+    }
+    if ak == 4u8 {
+        return 4u8;
+    }
+    if (parent as usize) == 0 {
+        let fk = conc_def_is_free_spawn_fn(c, f);
+        if fk == 1u8 || fk == 2u8 {
+            return 1u8;
+        }
+        if fk == 4u8 {
+            return 4u8;
+        }
+        return 0u8;
+    }
+    if (unsafe { (*parent).kind }) != HIR_ITEM_IMPL {
+        return 0u8;
+    }
+    let mname = conc_get_name_sv(c, unsafe { (*f).name.v });
+    let self_ty = unsafe_get_item_ty(c, parent);
+    let rdef = conc_type_def_item(c, TypeId { v: self_ty.v });
+    let rname = conc_type_def_name(c, TypeId { v: self_ty.v });
+    if conc_sv_is_scope_type(view(rname)) && (simd_sv_is(view(mname), "spawn") || simd_sv_is(view(mname), "spawn_scoped")) {
+        return 4u8;
+    }
+    if simd_sv_is(view(mname), "spawn") {
+        if (simd_sv_is(view(rname), "Builder") || simd_sv_is(view(rname), "Executor")) && conc_item_is_std_module(c, rdef) {
+            return 1u8;
+        }
+        if simd_sv_is(view(rname), "TaskGroup") || simd_sv_is(view(rname), "FiberScheduler") || simd_sv_is(view(rname), "Fiber") {
+            return 1u8;
+        }
+    }
+    if simd_sv_is(view(mname), "spawn_local") && simd_sv_is(view(rname), "LocalExecutor") && conc_item_is_std_module(c, rdef) {
+        return 1u8;
+    }
+    if simd_sv_is(view(mname), "spawn_blocking") && simd_sv_is(view(rname), "Executor") && conc_item_is_std_module(c, rdef) {
+        return 1u8;
+    }
+    if simd_sv_is(view(mname), "send") {
+        if (simd_sv_is(view(rname), "Sender") || simd_sv_is(view(rname), "UnboundedSender") ||
+            simd_sv_is(view(rname), "AsyncSender")) && conc_item_is_std_module(c, rdef) {
+            return 1u8;
+        }
+    }
+    0u8
+}
+
+fn esc_fn_direct_sink_mask(c: mut_view<UnsafeChecker>, f: *const HirItem) -> u32 {
+    if (f as usize) == 0 || (c.thir as usize) == 0 {
+        return 0u32;
+    }
+    let mut mask: u32 = 0u32;
+    let mut p = unsafe { (*f).params as *const HirParam };
+    let mut first = true;
+    while (p as usize) != 0 {
+        let pn = conc_get_name_sv(view(*c), unsafe { (*p).name.v });
+        let is_self = first && simd_sv_is(view(pn), "self");
+        first = false;
+        let pty = unsafe { (*p).ty as *const HirType };
+        let is_decl_view = (pty as usize) != 0 && (unsafe { (*pty).kind }) == HIR_TYPE_VIEW;
+        if !is_self && !is_decl_view {
+            let pt = unsafe { thir_get_param_type(view(*c.thir), p) };
+            if (pt as usize) != 0 && (unsafe { (*pt).v }) != 0u32 {
+                mask = mask | esc_ty_params(mut_view(*c), unsafe { (*pt).v });
+            }
+        }
+        p = unsafe { (*p).next as *const HirParam };
+    }
+    mask
+}
+
+// Collects impl-level generic parameter bits (`0..imp_p_n`) referenced inside a `HirType`.
+fn esc_hir_type_params(ht: *const HirType, gps: *const HirGenericParams, depth: usize) -> u32 {
+    if (ht as usize) == 0 || (gps as usize) == 0 || depth >= 12 {
+        return 0u32;
+    }
+    let k = unsafe { (*ht).kind };
+    if k == HIR_TYPE_PATH {
+        let mut mask: u32 = 0u32;
+        let sym_v = unsafe { (*ht).path.symbol.v };
+        let name_v = unsafe { (*ht).path.name.v };
+        let hga: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+        if (hga as usize) == 0 {
+            let mut gp = unsafe { (*gps).params as *const HirGenericParam };
+            let mut idx: u32 = 0u32;
+            while (gp as usize) != 0 && idx < 29u32 {
+                let gsym = unsafe { (*gp).symbol.v };
+                let gname = unsafe { (*gp).name.v };
+                if (sym_v != 0u32 && gsym == sym_v) || (name_v != 0u32 && gname == name_v) {
+                    mask = mask | (1u32 << idx);
+                    break;
+                }
+                idx = idx + 1u32;
+                gp = unsafe { (*gp).next as *const HirGenericParam };
+            }
+        } else {
+            let mut ga: *mut HirGenericArg = unsafe { (*hga).args };
+            while (ga as usize) != 0 {
+                mask = mask | esc_hir_type_params(unsafe { (*ga).ty as *const HirType }, gps, depth + 1);
+                ga = unsafe { (*ga).next };
+            }
+        }
+        return mask;
+    }
+    if k == HIR_TYPE_VIEW || k == HIR_TYPE_PTR || k == HIR_TYPE_SLICE {
+        return esc_hir_type_params(unsafe { (*ht).elem as *const HirType }, gps, depth + 1);
+    }
+    if k == HIR_TYPE_TUPLE {
+        let mut mask: u32 = 0u32;
+        let mut el = unsafe { (*ht).elem_types as *const HirType };
+        while (el as usize) != 0 {
+            mask = mask | esc_hir_type_params(el, gps, depth + 1);
+            el = unsafe { (*el).next as *const HirType };
+        }
+        return mask;
+    }
+    0u32
+}
+
+// Computes which type parameters (and `ESC_SELF_BIT` for trait `Self`) of `f` may reach an
+// unscoped boundary (`is_scoped == false`) or a scoped spawn (`is_scoped == true`).
+fn esc_fn_mask(c: mut_view<UnsafeChecker>, f: *const HirItem, is_scoped: bool) -> u32 {
+    if (f as usize) == 0 || (unsafe { (*f).kind }) != HIR_ITEM_FN {
+        return 0u32;
+    }
+    let key = unsafe { (*f).symbol.v as usize };
+    let parent = esc_parent_of(view(*c), unsafe { (*f).symbol.v });
+    let has_own_gp = copy_param_count(unsafe { (*f).generic_params as *const HirGenericParams }) > 0u32;
+    let has_par_gp = (parent as usize) != 0 &&
+        ((unsafe { (*parent).kind }) == HIR_ITEM_TRAIT ||
+         copy_param_count(unsafe { (*parent).generic_params as *const HirGenericParams }) > 0u32);
+    if !has_own_gp && !has_par_gp {
+        return 0u32;
+    }
+    if key != 0 {
+        let hit = if is_scoped {
+            ptr_u32map_get(view(c.esc_scoped_cache), key)
+        } else {
+            ptr_u32map_get(view(c.esc_cache), key)
+        };
+        if (hit as usize) != 0 {
+            let v = unsafe { *hit };
+            if (v & ESC_DONE_BIT) != 0u32 {
+                return v & ESC_MASK_BITS;
+            }
+            if (v & ESC_IN_PROGRESS_BIT) != 0u32 {
+                c.esc_cycle_hit = true;
+                return v & ESC_MASK_BITS;
+            }
+        }
+    }
+    let sink_k = esc_def_sink_kind(view(*c), f, parent);
+    let mut base_mask: u32 = 0u32;
+    if (!is_scoped && sink_k == 1u8) || (is_scoped && sink_k == 4u8) {
+        base_mask = esc_fn_direct_sink_mask(mut_view(*c), f);
+        if key != 0 {
+            if is_scoped {
+                ptr_u32map_insert(mut_view(c.esc_scoped_cache), key, (base_mask & ESC_MASK_BITS) | ESC_DONE_BIT);
+            } else {
+                ptr_u32map_insert(mut_view(c.esc_cache), key, (base_mask & ESC_MASK_BITS) | ESC_DONE_BIT);
+            }
+        }
+        return base_mask;
+    }
+    let is_root = c.esc_fn_depth == 0;
+    let prev_cycle = c.esc_cycle_hit;
+    c.esc_cycle_hit = false;
+    c.esc_fn_depth = c.esc_fn_depth + 1;
+    let mut mask: u32 = base_mask;
+    let mut iter: usize = 0;
+    let max_iters: usize = if is_root { 4 } else { 1 };
+    let mut had_cycle = false;
+    while iter < max_iters {
+        if key != 0 {
+            if is_scoped {
+                ptr_u32map_insert(mut_view(c.esc_scoped_cache), key, (mask & ESC_MASK_BITS) | ESC_IN_PROGRESS_BIT);
+            } else {
+                ptr_u32map_insert(mut_view(c.esc_cache), key, (mask & ESC_MASK_BITS) | ESC_IN_PROGRESS_BIT);
+            }
+        }
+        let mut cur_mask: u32 = base_mask;
+        c.esc_cycle_hit = false;
+        let bdy = unsafe { (*f).body as *const HirBlock };
+        if (bdy as usize) != 0 {
+            esc_scan_block(mut_view(*c), bdy, is_scoped, mut_view(cur_mask));
+        }
+        if (parent as usize) != 0 && (unsafe { (*parent).kind }) == HIR_ITEM_TRAIT && (c.hir as usize) != 0 {
+            let tr_p_n = copy_param_count(unsafe { (*parent).generic_params as *const HirGenericParams });
+            let fname_v = unsafe { (*f).name.v };
+            let mut it = unsafe { (*c.hir).items as *const HirItem };
+            while (it as usize) != 0 {
+                if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && esc_impl_matches_trait(view(*c), it, parent) {
+                    let mut m = unsafe { (*it).members as *const HirItem };
+                    while (m as usize) != 0 {
+                        if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).name.v }) == fname_v {
+                            let im = esc_fn_mask(mut_view(*c), m, is_scoped);
+                            if im != 0u32 {
+                                let imp_gps = unsafe { (*it).generic_params as *const HirGenericParams };
+                                let imp_p_n = copy_param_count(imp_gps);
+                                let self_ty = unsafe_get_item_ty(view(*c), it);
+                                let self_params = esc_ty_params(mut_view(*c), self_ty.v);
+                                if (im & self_params) != 0u32 {
+                                    cur_mask = cur_mask | ESC_SELF_BIT;
+                                }
+                                let tp = unsafe { (*it).trait_path as *const HirType };
+                                if (tp as usize) != 0 && (unsafe { (*tp).kind }) == HIR_TYPE_PATH {
+                                    let hga: *mut HirGenericArgs = unsafe { (*tp).path.generic_args };
+                                    if (hga as usize) != 0 {
+                                        let mut ga: *mut HirGenericArg = unsafe { (*hga).args };
+                                        let mut ti: u32 = 0u32;
+                                        while (ga as usize) != 0 && ti < tr_p_n && ti < 29u32 {
+                                            if (unsafe { (*ga).name.v }) == 0u32 {
+                                                let ap = esc_hir_type_params(unsafe { (*ga).ty as *const HirType }, imp_gps, 0);
+                                                if (im & ap) != 0u32 {
+                                                    cur_mask = cur_mask | (1u32 << ti);
+                                                }
+                                                ti = ti + 1u32;
+                                            }
+                                            ga = unsafe { (*ga).next };
+                                        }
+                                    }
+                                }
+                                let mut b: u32 = imp_p_n;
+                                while b < 29u32 {
+                                    if (im & (1u32 << b)) != 0u32 {
+                                        let mapped = tr_p_n + (b - imp_p_n);
+                                        if mapped < 29u32 {
+                                            cur_mask = cur_mask | (1u32 << mapped);
+                                        }
+                                    }
+                                    b = b + 1u32;
+                                }
+                            }
+                        }
+                        m = unsafe { (*m).next as *const HirItem };
+                    }
+                }
+                it = unsafe { (*it).next as *const HirItem };
+            }
+        }
+        if c.esc_cycle_hit {
+            had_cycle = true;
+        }
+        let changed = (cur_mask | mask) != mask;
+        mask = mask | cur_mask;
+        if !had_cycle || !changed {
+            break;
+        }
+        iter = iter + 1;
+    }
+    c.esc_fn_depth = c.esc_fn_depth - 1;
+    if key != 0 {
+        if !had_cycle || is_root {
+            if is_scoped {
+                ptr_u32map_insert(mut_view(c.esc_scoped_cache), key, (mask & ESC_MASK_BITS) | ESC_DONE_BIT);
+            } else {
+                ptr_u32map_insert(mut_view(c.esc_cache), key, (mask & ESC_MASK_BITS) | ESC_DONE_BIT);
+            }
+        } else {
+            // Dependent on an active ancestor in a cycle: do not commit `ESC_DONE_BIT` yet.
+            if is_scoped {
+                ptr_u32map_insert(mut_view(c.esc_scoped_cache), key, 0u32);
+            } else {
+                ptr_u32map_insert(mut_view(c.esc_cache), key, 0u32);
+            }
+        }
+    }
+    c.esc_cycle_hit = prev_cycle || had_cycle;
+    mask
+}
+
+fn esc_report(c: mut_view<UnsafeChecker>, sp: Span, name_v: u32, is_scoped: bool) {
+    if (c.sink as usize) == 0 || c.suppress_branch_diags || c.in_conc_collect {
+        return;
+    }
+    let mut di: usize = 0;
+    while di < (unsafe { (*c.sink).len }) {
+        let dp = unsafe { (((*c.sink).diags as usize) + mul_usize(di, size_of<Diagnostic>())) as *const Diagnostic };
+        if (unsafe { (*dp).code.v }) == AX_CONC_ESCAPING_VIEW && (unsafe { (*dp).primary.file.v }) == sp.file.v {
+            let ds = unsafe { (*dp).primary.start };
+            let de = unsafe { (*dp).primary.end };
+            if ds == sp.start || (ds >= sp.start && de <= sp.end) || (sp.start >= ds && sp.end <= de) {
+                return;
+            }
+        }
+        di = di + 1;
+    }
+    let name_sv = if name_v != 0u32 { conc_get_name_sv(view(*c), name_v) } else { StrView { ptr: 0 as *const u8, len: 0 } };
+    let mut mb = rfl_buf_new();
+    if is_scoped {
+        if name_sv.len > 0 {
+            rfl_buf_push_lit(mut_view(mb), "view of local `");
+            rfl_buf_push_sv(mut_view(mb), view(name_sv));
+            rfl_buf_push_lit(mut_view(mb), "` declared inside `scope` cannot escape into a scoped thread");
+        } else {
+            rfl_buf_push_lit(mut_view(mb), "view of local declared inside `scope` cannot escape into a scoped thread");
+        }
+    } else {
+        if name_sv.len > 0 {
+            rfl_buf_push_lit(mut_view(mb), "view of captured local `");
+            rfl_buf_push_sv(mut_view(mb), view(name_sv));
+            rfl_buf_push_lit(mut_view(mb), "` cannot escape into an unscoped thread or task");
+        } else {
+            rfl_buf_push_lit(mut_view(mb), "view of a local cannot escape into an unscoped thread or task");
+        }
+    }
+    let mut hb = rfl_buf_new();
+    if is_scoped {
+        if name_sv.len > 0 {
+            rfl_buf_push_lit(mut_view(hb), "move or clone `");
+            rfl_buf_push_sv(mut_view(hb), view(name_sv));
+            rfl_buf_push_lit(mut_view(hb), "` into the closure, or declare `");
+            rfl_buf_push_sv(mut_view(hb), view(name_sv));
+            rfl_buf_push_lit(mut_view(hb), "` before `scope`");
+        } else {
+            rfl_buf_push_lit(mut_view(hb), "move or clone the value into the closure, or declare it before `scope`");
+        }
+    } else {
+        if name_sv.len > 0 {
+            rfl_buf_push_lit(mut_view(hb), "move or clone `");
+            rfl_buf_push_sv(mut_view(hb), view(name_sv));
+            rfl_buf_push_lit(mut_view(hb), "` into the closure, or declare it before `scope`");
+        } else {
+            rfl_buf_push_lit(mut_view(hb), "move or clone the value into the closure, or declare it before `scope`");
+        }
+    }
+    unsafe {
+        let msg = own_buf_sv(mut_view(*c.sink), view(mb));
+        let help = own_buf_sv(mut_view(*c.sink), view(hb));
+        let none = StrView { ptr: 0 as *const u8, len: 0 };
+        let zero = conc_copy_span(view(sp));
+        own_emit_once(mut_view(*c.sink), AX_CONC_ESCAPING_VIEW, msg, sp, none, zero, help);
+    }
+}
+
+fn esc_check_use_mode(
+    c: mut_view<UnsafeChecker>,
+    key: *const HirExpr,
+    call: *const HirExpr,
+    f: *const HirItem,
+    is_scoped: bool
+) {
+    let m = esc_fn_mask(mut_view(*c), f, is_scoped);
+    if m == 0u32 {
+        return;
+    }
+    let parent = esc_parent_of(view(*c), unsafe { (*f).symbol.v });
+    let mut recv_v: u32 = 0u32;
+    let ps = copy_req_use_preds(view(*c), key, call, f, parent, mut_view(recv_v));
+    let diag_expr = if (call as usize) != 0 { call } else { key };
+    let sp = unsafe { conc_copy_span(view((*diag_expr).span)) };
+    if (m & ESC_SELF_BIT) != 0u32 && recv_v != 0u32 {
+        let mut name_v: u32 = 0u32;
+        if esc_type_find_view(mut_view(*c), recv_v, is_scoped, mut_view(name_v)) {
+            esc_report(mut_view(*c), sp, name_v, is_scoped);
+            return;
+        }
+    }
+    let mut j: u32 = 0u32;
+    while j < 29u32 {
+        if (m & (1u32 << j)) != 0u32 && ps.vals[j as usize] != 0u32 {
+            let mut name_v: u32 = 0u32;
+            if esc_type_find_view(mut_view(*c), ps.vals[j as usize], is_scoped, mut_view(name_v)) {
+                esc_report(mut_view(*c), sp, name_v, is_scoped);
+                return;
+            }
+        }
+        j = j + 1u32;
+    }
+}
+
+fn esc_check_use(c: mut_view<UnsafeChecker>, key: *const HirExpr, call: *const HirExpr, f: *const HirItem) {
+    if (f as usize) == 0 || (c.thir as usize) == 0 || c.suppress_branch_diags || c.in_conc_collect {
+        return;
+    }
+    esc_check_use_mode(mut_view(*c), key, call, f, false);
+    if c.esc_in_scope {
+        esc_check_use_mode(mut_view(*c), key, call, f, true);
+    }
+}
+
+fn esc_check_direct_sink(c: mut_view<UnsafeChecker>, expr: *const HirExpr, sp: Span) {
+    if (expr as usize) == 0 || (c.thir as usize) == 0 || c.suppress_branch_diags || c.in_conc_collect {
+        return;
+    }
+    if unsafe { thir_is_mono_prepared(view(*c.thir)) } {
+        return;
+    }
+    let sk = esc_classify_sink_call(view(*c), expr);
+    if sk != 1u8 && !(sk == 4u8 && c.esc_in_scope) {
+        return;
+    }
+    let is_scoped = sk == 4u8;
+    let mut cur_param = esc_call_first_param(view(*c), expr);
+    let mut arg = unsafe { (*expr).args as *const HirExpr };
+    while (arg as usize) != 0 {
+        let mut is_decl_view = false;
+        if (cur_param as usize) != 0 {
+            let pty = unsafe { (*cur_param).ty as *const HirType };
+            if (pty as usize) != 0 && (unsafe { (*pty).kind }) == HIR_TYPE_VIEW {
+                is_decl_view = true;
+            }
+            cur_param = unsafe { (*cur_param).next as *const HirParam };
+        }
+        if !is_decl_view {
+            let aty = unsafe_get_expr_ty(view(*c), arg);
+            if aty.v != 0u32 {
+                let mut name_v: u32 = 0u32;
+                if esc_type_find_view(mut_view(*c), aty.v, is_scoped, mut_view(name_v)) {
+                    if name_v == 0u32 && (unsafe { (*arg).kind }) == HIR_EXPR_PATH {
+                        name_v = unsafe { (*arg).path.name.v };
+                    }
+                    esc_report(mut_view(*c), conc_copy_span(view(sp)), name_v, is_scoped);
+                    return;
+                }
+                if is_scoped {
+                    let reg = conc_extract_region(mut_view(*c), arg);
+                    if reg.is_valid && esc_sym_is_scope_local(view(*c), reg.root_sym) {
+                        let at = unsafe { type_get(view((*c.thir).interner), aty) };
+                        if (at as usize) != 0 && ((unsafe { (*at).kind }) == TY_VIEW || (unsafe { (*at).kind }) == TY_MUT_VIEW) {
+                            esc_report(mut_view(*c), conc_copy_span(view(sp)), reg.root_name, true);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        arg = unsafe { (*arg).next as *const HirExpr };
+    }
+}
+
+fn esc_check_drop_type_rec(
+    c: mut_view<UnsafeChecker>,
+    ty_v: u32,
+    sp: Span,
+    vis: mut_view<[64]u32>,
+    vlen: mut_view<usize>
+) -> bool {
+    if ty_v == 0u32 || (c.thir as usize) == 0 || !c.esc_any_drop_escape {
+        return false;
+    }
+    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k != TY_ARRAY && k != TY_SLICE && k != TY_PTR && k != TY_TUPLE && k != TY_STRUCT && k != TY_ENUM {
+        return false;
+    }
+    if !esc_vis_enter(mut_view(*vis), mut_view(*vlen), ty_v) {
+        return false;
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        return esc_check_drop_type_rec(c, unsafe { (*t).elem.v }, sp, vis, vlen);
+    }
+    if k == TY_PTR {
+        return esc_check_drop_type_rec(c, unsafe { (*t).pointee.v }, sp, vis, vlen);
+    }
+    if k == TY_STRUCT || k == TY_ENUM {
+        let def = unsafe { (*t).def };
+        if (def as usize) != 0 {
+            let dmask = esc_drop_mask(mut_view(*c), def);
+            if dmask != 0u32 {
+                let imp = esc_find_drop_impl(view(*c), def);
+                if (imp as usize) != 0 {
+                    let self_ty = unsafe_get_item_ty(view(*c), imp);
+                    let mut binds: [32]u32 = [0u32; 32];
+                    if self_ty.v != 0u32 && copy_req_unify(view(*c), self_ty.v, ty_v, mut_view(binds), true, 0) {
+                        let mut j: u32 = 0u32;
+                        while j < 29u32 {
+                            if (dmask & (1u32 << j)) != 0u32 && binds[j as usize] != 0u32 {
+                                let mut name_v: u32 = 0u32;
+                                if esc_type_find_view(mut_view(*c), binds[j as usize], false, mut_view(name_v)) {
+                                    esc_report(mut_view(*c), sp, name_v, false);
+                                    return true;
+                                }
+                            }
+                            j = j + 1u32;
+                        }
+                    }
+                }
+            }
+        }
+        let ac = unsafe { (*t).arg_count };
+        let args = unsafe { (*t).args };
+        let mut i: usize = 0;
+        while (args as usize) != 0 && i < ac {
+            if esc_check_drop_type_rec(mut_view(*c), unsafe { (*typeid_at(args, i)).v }, conc_copy_span(view(sp)), mut_view(*vis), mut_view(*vlen)) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fc = unsafe { (*t).field_count };
+        let flds = unsafe { (*t).fields };
+        let mut i: usize = 0;
+        while (flds as usize) != 0 && i < fc {
+            if esc_check_drop_type_rec(mut_view(*c), unsafe { (*typeid_at(flds, i)).v }, conc_copy_span(view(sp)), mut_view(*vis), mut_view(*vlen)) {
+                return true;
+            }
+            i = i + 1;
+        }
+    } else if k == TY_ENUM && (unsafe { (*t).variant_fields as usize }) != 0 && (unsafe { (*t).variant_field_counts as usize }) != 0 {
+        let vc = unsafe { (*t).variant_count };
+        let mut v: usize = 0;
+        while v < vc {
+            let fc = unsafe { *usize_at((*t).variant_field_counts, v) };
+            let vf = unsafe { *typeid_ptr_at((*t).variant_fields, v) };
+            let mut f: usize = 0;
+            while (vf as usize) != 0 && f < fc {
+                if esc_check_drop_type_rec(mut_view(*c), unsafe { (*typeid_at(vf, f)).v }, conc_copy_span(view(sp)), mut_view(*vis), mut_view(*vlen)) {
+                    return true;
+                }
+                f = f + 1;
+            }
+            v = v + 1;
+        }
+    }
+    false
+}
+
+fn esc_check_drop_type(c: mut_view<UnsafeChecker>, ty_v: u32, sp: Span) -> bool {
+    if ty_v == 0u32 || !c.esc_any_drop_escape || (c.thir as usize) == 0 || c.suppress_branch_diags || c.in_conc_collect {
+        return false;
+    }
+    if unsafe { thir_is_mono_prepared(view(*c.thir)) } {
+        return false;
+    }
+    let mut vis: [64]u32 = [0u32; 64];
+    let mut vlen: usize = 0;
+    esc_check_drop_type_rec(c, ty_v, sp, mut_view(vis), mut_view(vlen))
+}
+
+fn esc_check_drop_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr, sp: Span) {
+    if !c.esc_any_drop_escape || (expr as usize) == 0 || (c.thir as usize) == 0 {
+        return;
+    }
+    let ty = unsafe_get_expr_ty(view(*c), expr);
+    if ty.v != 0u32 {
+        let _ = esc_check_drop_type(c, ty.v, sp);
+    }
+}
+
+fn esc_check_drop_let(c: mut_view<UnsafeChecker>, stmt: *const HirStmt) {
+    if !c.esc_any_drop_escape || (stmt as usize) == 0 || (c.thir as usize) == 0 {
+        return;
+    }
+    let ex = unsafe { (*stmt).expr as *const HirExpr };
+    // A direct struct literal already checked its own type at its span.
+    if (ex as usize) != 0 && (unsafe { (*ex).kind }) == HIR_EXPR_STRUCT {
+        return;
+    }
+    let pat = unsafe { (*stmt).pat as *const HirPat };
+    let mut ty_v = if (pat as usize) != 0 { unsafe_get_sym_ty(view(*c), unsafe { (*pat).symbol.v }).v } else { 0u32 };
+    if ty_v == 0u32 && (ex as usize) != 0 {
+        ty_v = unsafe_get_expr_ty(view(*c), ex).v;
+    }
+    if ty_v != 0u32 {
+        let sp = if (ex as usize) != 0 {
+            unsafe { conc_copy_span(view((*ex).span)) }
+        } else {
+            unsafe { conc_copy_span(view((*stmt).span)) }
+        };
+        let _ = esc_check_drop_type(c, ty_v, sp);
+    }
+}
+
+fn esc_check_drop_assign(c: mut_view<UnsafeChecker>, stmt: *const HirStmt) {
+    if !c.esc_any_drop_escape || (stmt as usize) == 0 || (c.thir as usize) == 0 {
+        return;
+    }
+    let rex = unsafe { (*stmt).right as *const HirExpr };
+    if (rex as usize) != 0 && (unsafe { (*rex).kind }) != HIR_EXPR_STRUCT {
+        let rty = unsafe_get_expr_ty(view(*c), rex);
+        if rty.v != 0u32 {
+            let sp = unsafe { conc_copy_span(view((*rex).span)) };
+            let _ = esc_check_drop_type(c, rty.v, sp);
+        }
+    }
 }
