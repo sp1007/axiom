@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528a, T558b]
 priority: 14
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/lir/builder.ax, tests/run/enum_payload_len, tests/run/derive_bodies/guard_places.ax]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-12-drop.md]
 covers: []
+started: 2026-12-26 17:42:30
+finished: 2026-12-26 18:17:08
 ---
 # T558g — E14.2 — Native `len(x)` of an array payload of an enum
 
@@ -40,3 +42,5 @@ The `MIR_RVALUE_LEN` branch in `compiler/lir/builder.ax` (about line 4514) does 
 
 ## Log
 - 2026-12-23 created by the orchestrator from T558b-report.md round 1
+- 2026-12-26 17:42:30 started (attempt 1) T558g-impl
+- 2026-12-26 18:17:08 accepted by QA -> done
