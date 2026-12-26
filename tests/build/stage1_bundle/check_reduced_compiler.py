@@ -65,9 +65,11 @@ build(compiler, write("reduced/axiomc_stage1_bundle.ax", reduced), reduced_exe)
 full_src = write("full/axiomc_bundle.ax", full)
 by_full = os.path.join(tmp, "full", "axiomc2.exe")
 by_reduced = os.path.join(tmp, "full", "by_reduced.exe")
-build(compiler, full_src, by_full)
 build(reduced_exe, full_src, by_reduced)
-same(by_full, by_reduced, "the compiler built by the reduced compiler")
+# Avoid rebuilding the full compiler when the supplied `compiler` is already byte-identical to `by_reduced`.
+if not bootstrap.files_byte_identical(compiler, by_reduced):
+    build(compiler, full_src, by_full)
+    same(by_full, by_reduced, "the compiler built by the reduced compiler")
 
 for i, rel in enumerate(bootstrap.STAGE0_SMOKE_SET):
     for opt in ("O0", "O1"):

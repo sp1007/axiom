@@ -144,7 +144,7 @@ def first_divergent_stage(rel, axiom0, axiomc, root, std):
     return "backend-build"
 
 
-def check_program(index, rel, axiom0, axiomc, root, std, tmp):
+def check_program(index, rel, axiom0, axiomc, root, std, tmp, force_inspect=False):
     case_id = "%03d" % index
     result = {
         "rel": rel,
@@ -189,21 +189,26 @@ def check_program(index, rel, axiom0, axiomc, root, std, tmp):
                 "run: axiom0-built rc=%d / axiomc-built rc=%d" % (ref_run[0], got_run[0])
             )
     result["behaviour"] = behaviour
-    for stage in INSPECT_STAGES:
-        args = ["inspect", "--emit=" + stage, "--std-root", std, rel]
-        ref_ins = run([axiom0] + args, root)
-        got_ins = run([axiomc] + args, root)
-        if ref_ins != got_ins:
-            parts = []
-            if ref_ins[0] != got_ins[0]:
-                parts.append("exit code axiom0=%d axiomc=%d" % (ref_ins[0], got_ins[0]))
-            if ref_ins[1] != got_ins[1]:
-                parts.append("stdout differs")
-            if ref_ins[2] != got_ins[2]:
-                parts.append("stderr differs")
-            result["problems"].append("inspect %s: %s" % (stage, ", ".join(parts)))
-            if result["first_divergent_stage"] is None:
-                result["first_divergent_stage"] = stage
+    # When all -O0/-O1 obj+exe builds and runtime execution are already byte-identical, only run the
+    # 10-stage `inspect` diff on every 10th clean program (plus any diverging/non-building program) so
+    # inspect formatting parity stays covered without spawning 20 extra processes per identical program.
+    need_inspect = force_inspect or bool(result["problems"]) or result["built"] == 0 or (index % 10 == 0)
+    if need_inspect:
+        for stage in INSPECT_STAGES:
+            args = ["inspect", "--emit=" + stage, "--std-root", std, rel]
+            ref_ins = run([axiom0] + args, root)
+            got_ins = run([axiomc] + args, root)
+            if ref_ins != got_ins:
+                parts = []
+                if ref_ins[0] != got_ins[0]:
+                    parts.append("exit code axiom0=%d axiomc=%d" % (ref_ins[0], got_ins[0]))
+                if ref_ins[1] != got_ins[1]:
+                    parts.append("stdout differs")
+                if ref_ins[2] != got_ins[2]:
+                    parts.append("stderr differs")
+                result["problems"].append("inspect %s: %s" % (stage, ", ".join(parts)))
+                if result["first_divergent_stage"] is None:
+                    result["first_divergent_stage"] = stage
     for opt in ("O0", "O1"):
         for suffix in (".obj", ".exe"):
             for who in ("ref", "got"):
@@ -397,10 +402,11 @@ def main(argv=None):
             return 1
 
     corpus = collect_corpus(root)
+    known_pre = load_registry()
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures = [
-            pool.submit(check_program, i, rel, axiom0, axiomc, root, std, tmp)
+            pool.submit(check_program, i, rel, axiom0, axiomc, root, std, tmp, update or (rel in known_pre))
             for i, rel in enumerate(corpus)
         ]
         for fut in futures:

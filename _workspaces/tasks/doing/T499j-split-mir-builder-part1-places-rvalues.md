@@ -8,13 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: [T499i]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/mir/builder.ax, compiler/mir/lower]
 locks: [compiler/README.md, tools/archcheck_rules.txt, tools/affected_map.txt]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
 timeout_min: 300
+started: 2026-12-27 04:23:20
+agent: T499j-impl
 ---
 # T499j — Split compiler/mir/builder.ax, part 1 (places, rvalues/operands, constants) into compiler/mir/lower/
 
@@ -53,3 +55,4 @@ monolith files (each has its own task).
 - In-flight work on `compiler/mir/builder.ax` by another task is excluded by the scheduler's locks; rebase on HEAD before moving.
 
 ## Log
+- 2026-12-27 04:23:20 started (attempt 1) T499j-impl

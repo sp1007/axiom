@@ -2170,16 +2170,26 @@ def main():
 
     outputs = [
         (light_out, bc.assemble_merged_group(prelude, light_mods, light_members, timeout=1200)),
-        (full_interp_out, bc.assemble_merged_group(prelude, full_mods, full_interp_members, timeout=1800)),
+        (
+            full_interp_out,
+            bc.assemble_merged_group(
+                prelude,
+                full_mods,
+                full_interp_members,
+                modes="interp",
+                timeout=1800,
+                reason="interp twin only; native (-O0/-O1) runs all of these members in qa_driver_full_native.ax",
+            ),
+        ),
         (
             full_native_out,
             bc.assemble_merged_group(
                 prelude,
                 full_mods,
-                full_native_members,
+                full_interp_members + full_native_members,
                 modes="native",
                 timeout=1800,
-                reason="heavy selfhost driver inspect/commands batch; interp twin is qa_driver_full_interp.ax",
+                reason="heavy selfhost driver inspect/commands batch (incl. interp twin members); interp twin is qa_driver_full_interp.ax",
             ),
         ),
     ]

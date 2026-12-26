@@ -336,7 +336,9 @@ def build_bundles():
         PRELUDE,
         modules_text,
         members,
+        modes="native",
         timeout=1800,
+        reason="all 11 drop fixtures run natively (-O0/-O1); interp twin drop_a runs in selfhost/own_mir_verify/qa_own_mir_diff_interp.ax",
         extra_headers=extra,
     )
     out = os.path.join(HERE, "qa_drop_all.ax")

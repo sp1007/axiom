@@ -440,17 +440,25 @@ def main():
     outs = [
         (
             interp_out,
-            bc.assemble_merged_group(PRELUDE, modules_text, interp_members, timeout=1800, extra_headers=gen_note),
+            bc.assemble_merged_group(
+                PRELUDE,
+                modules_text,
+                interp_members,
+                modes="interp",
+                timeout=1800,
+                reason="interp twin only; native (-O0/-O1) runs all of these members in qa_own_mir_diff_native.ax",
+                extra_headers=gen_note,
+            ),
         ),
         (
             native_out,
             bc.assemble_merged_group(
                 PRELUDE,
                 modules_text,
-                native_members,
+                interp_members + native_members,
                 modes="native",
                 timeout=1200,
-                reason="heavy selfhost MIR/drop/UI corpus batch; small interp twin is qa_own_mir_diff_interp.ax.",
+                reason="heavy selfhost MIR/drop/UI corpus batch (incl. interp twin members); small interp twin is qa_own_mir_diff_interp.ax.",
                 extra_headers=gen_note,
             ),
         ),

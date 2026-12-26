@@ -8,14 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T798, T799c]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [tests/opt/optir_verify_bounds, tests/run/opt_alias, tests/run/opt_loops, tests/run/opt_bce, tests/build/stage1_bundle, tests/std/float_fmt, tests/selfhost/obj_link_driver, tests/selfhost/driver, tests/selfhost/stage1, tests/selfhost/drop, tests/selfhost/backend, tests/selfhost/opt, tests/selfhost/interp_opt, tests/selfhost/own_mir_verify]
 locks: [tests/ci-hosted.list, tests/ci-hosted-linux.list]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-012]
 started: 2026-12-26 14:06:59
-agent: T799d-impl
+finished: 2026-12-27 05:11:22
 ---
 # T799d — E18.8 — The slowest tests prove the same in much less time (22 tests take half of the suite)
 
@@ -43,3 +43,4 @@ planned 5 h 34 min at `-j 2`. Recorded seconds (`durations.json`, all modes): `o
 ## Log
 - 2026-12-24 created by orchestrator (gate plan of T651e; `durations.json`)
 - 2026-12-26 14:06:59 started (attempt 1) T799d-impl
+- 2026-12-27 05:11:22 accepted by QA -> done

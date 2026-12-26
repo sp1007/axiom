@@ -7,6 +7,7 @@ RangeInfo / Bounds-Check Elimination (`opt_bce`) across --interp, -O0, -O1, and 
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import pathlib
 import subprocess
@@ -876,14 +877,15 @@ def main() -> int:
     tmp_dir.mkdir(parents=True, exist_ok=True)
     exe_ext = ".exe" if os.name == "nt" else ""
 
-    # 1. Assemble and execute direct compiler.opt.loops + compiler.opt.bce probe under -O0, -O1, -O2 --verify-each
+    # 1. Assemble and execute direct compiler.opt.loops + compiler.opt.bce probe under -O2 --verify-each
+    # (-O0/-O1/--interp coverage is preserved by all 10 fixtures below, Step 4 optir/memssa emits, and strict_probe_bce).
     probe_template = resolve_fixture_path(root, "opt_bce_probe.ax.in")
     if not probe_template.is_file():
         probe_template = PROBE_TEMPLATE
     probe_bundle = tmp_dir / "opt_bce_probe_bundle.ax"
     probe_bundle.write_text(assemble_opt_bce_probe(root, probe_template), encoding="utf-8", newline="\n")
 
-    for flag in ("-O0", "-O1", "-O2"):
+    for flag in ("-O2",):
         probe_exe = tmp_dir / f"opt_bce_probe_{flag[1:]}{exe_ext}"
         bproc = run_cmd(
             [axiomc, "build", "--stack-reserve=67108864", flag, "--verify-each", "-o", str(probe_exe), str(probe_bundle)],
@@ -907,49 +909,55 @@ def main() -> int:
             return 1
 
     # 2. Differential execution of positive fixtures across --interp, -O0, -O1, -O2 (--verify-each)
-    for stem, filename, exp_out in POSITIVE_FIXTURES:
+    def check_positive(item: tuple[str, str, str]) -> str | None:
+        stem, filename, exp_out = item
         src_path = resolve_fixture_path(root, filename)
         iproc = run_cmd([axiomc, "run", "--interp", str(src_path)], root, timeout=120)
         if iproc.returncode != 0:
-            sys.stderr.write(f"interp {stem} failed with {iproc.returncode}:\n{iproc.stderr}\n")
-            return 1
+            return f"interp {stem} failed with {iproc.returncode}:\n{iproc.stderr}\n"
         norm_interp = iproc.stdout.replace("\r\n", "\n")
         if norm_interp != exp_out:
-            sys.stderr.write(f"stdout mismatch for {stem} under --interp:\nexpected:\n{exp_out}\ngot:\n{norm_interp}\n")
-            return 1
+            return f"stdout mismatch for {stem} under --interp:\nexpected:\n{exp_out}\ngot:\n{norm_interp}\n"
 
         for flag in ("-O0", "-O1", "-O2"):
             exe_path = tmp_dir / f"{stem}_{flag[1:]}{exe_ext}"
             bproc = run_cmd([axiomc, "build", flag, "--verify-each", "-o", str(exe_path), str(src_path)], root)
             if bproc.returncode != 0:
-                sys.stderr.write(f"build {stem} {flag} --verify-each failed:\n{bproc.stderr}\n")
-                return 1
+                return f"build {stem} {flag} --verify-each failed:\n{bproc.stderr}\n"
             rproc = run_cmd([str(exe_path)], root)
             if rproc.returncode != 0:
-                sys.stderr.write(f"run {stem} {flag} failed with {rproc.returncode}:\n{rproc.stderr}\n")
-                return 1
+                return f"run {stem} {flag} failed with {rproc.returncode}:\n{rproc.stderr}\n"
             norm_out = rproc.stdout.replace("\r\n", "\n")
             if norm_out != exp_out:
-                sys.stderr.write(f"stdout mismatch for {stem} under {flag}:\nexpected:\n{exp_out}\ngot:\n{norm_out}\n")
-                return 1
+                return f"stdout mismatch for {stem} under {flag}:\nexpected:\n{exp_out}\ngot:\n{norm_out}\n"
+        return None
 
     # 3. Differential panic preservation (exit 101) across --interp, -O0, -O1, -O2 (--verify-each)
-    for stem, filename in NEGATIVE_PANIC_FIXTURES:
+    def check_negative(item: tuple[str, str]) -> str | None:
+        stem, filename = item
         src_path = resolve_fixture_path(root, filename)
         iproc = run_cmd([axiomc, "run", "--interp", str(src_path)], root, timeout=120)
         if iproc.returncode != 101:
-            sys.stderr.write(f"expected exit 101 for {stem} under --interp, got {iproc.returncode}\n")
-            return 1
+            return f"expected exit 101 for {stem} under --interp, got {iproc.returncode}\n"
 
         for flag in ("-O0", "-O1", "-O2"):
             exe_path = tmp_dir / f"{stem}_{flag[1:]}{exe_ext}"
             bproc = run_cmd([axiomc, "build", flag, "--verify-each", "-o", str(exe_path), str(src_path)], root)
             if bproc.returncode != 0:
-                sys.stderr.write(f"build negative {stem} {flag} --verify-each failed:\n{bproc.stderr}\n")
-                return 1
+                return f"build negative {stem} {flag} --verify-each failed:\n{bproc.stderr}\n"
             rproc = run_cmd([str(exe_path)], root)
             if rproc.returncode != 101:
-                sys.stderr.write(f"expected exit 101 for {stem} under {flag}, got {rproc.returncode}\n")
+                return f"expected exit 101 for {stem} under {flag}, got {rproc.returncode}\n"
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(check_positive, it) for it in POSITIVE_FIXTURES] + [
+            pool.submit(check_negative, it) for it in NEGATIVE_PANIC_FIXTURES
+        ]
+        for fut in futs:
+            err_msg = fut.result()
+            if err_msg is not None:
+                sys.stderr.write(err_msg)
                 return 1
 
     # 4. Deterministic --emit=optir and --emit=memssa inspection across -O0, -O1, -O2

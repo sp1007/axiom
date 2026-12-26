@@ -614,7 +614,16 @@ def gen_diff_bundle(filename, modes, corpus, prelude, full_mods, axiom0, lite=Fa
         "noinput_rc": rc_b,
         "tag": os.path.splitext(filename)[0],
     }
-    header = "// test: run\n// timeout: 1800\n// modes: %s\n// stdout: OK %s\\n\n\n" % (modes, os.path.splitext(filename)[0])
+    extra_reason = (
+        "// Reason: interp twin only; native (-O0/-O1) runs the strict superset DIFF_CORPUS_FULL in qa_obj_link_driver_diff.ax\n"
+        if modes == "interp"
+        else ""
+    )
+    header = "// test: run\n// timeout: 1800\n// modes: %s\n%s// stdout: OK %s\\n\n\n" % (
+        modes,
+        extra_reason,
+        os.path.splitext(filename)[0],
+    )
     text = header + prelude + "\n" + full_mods + "\n" + main_src
     return out_path, text.encode("utf-8")
 
@@ -635,7 +644,7 @@ def main():
     full_mods = drv.assemble_modules(drv.FULL_MODULES + T085_MODULES[:1])
     outputs = [
         gen_diff_bundle("qa_obj_link_driver_diff.ax", "native", DIFF_CORPUS_FULL, prelude, full_mods, axiom0),
-        gen_diff_bundle("qa_obj_link_driver_smoke.ax", "interp native", DIFF_CORPUS_SMOKE, prelude, full_mods, axiom0, lite=True),
+        gen_diff_bundle("qa_obj_link_driver_smoke.ax", "interp", DIFF_CORPUS_SMOKE, prelude, full_mods, axiom0, lite=True),
     ]
     drv.bc.write_or_check_bundles(outputs, check_mode, root=ROOT)
 

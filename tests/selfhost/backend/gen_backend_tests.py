@@ -563,27 +563,36 @@ def main():
     interp_members = [
         gen_unit_member(axiom0, interp_out),
         gen_edge_member(),
+    ]
+    native_only_from_interp = [
         gen_lir_diff_member(axiom0, "a", "A", AX_CORPUS_SMALL_LIR, ["tests/lir/add.mir"], False, interp_out),
         gen_mimc_diff_member(axiom0, "a", "A", AX_CORPUS_SMALL_MIMC, ["tests/lir/add.mir"], False, interp_out),
     ]
-    native_members = [
+    native_members = native_only_from_interp + [
         gen_lir_diff_member(axiom0, "b", "B", AX_CORPUS_HEAVY, all_lir_mir, True, native_out),
         gen_mimc_diff_member(axiom0, "b", "B", AX_CORPUS_HEAVY, mimc_mir, True, native_out),
     ]
     outputs = [
         (
             interp_out,
-            bc.assemble_merged_group(PRELUDE, modules_text, interp_members, timeout=1800),
+            bc.assemble_merged_group(
+                PRELUDE,
+                modules_text,
+                interp_members,
+                modes="interp",
+                timeout=1800,
+                reason="interp twin only; native (-O0/-O1) runs all of these members in qa_backend_native.ax",
+            ),
         ),
         (
             native_out,
             bc.assemble_merged_group(
                 PRELUDE,
                 modules_text,
-                native_members,
+                interp_members + native_members,
                 modes="native",
                 timeout=1200,
-                reason="heavy LIR/MI/MC/ObjModel differential corpus; small interp twin is qa_backend_interp.ax",
+                reason="heavy LIR/MI/MC/ObjModel differential corpus (incl. interp twin members); small interp twin is qa_backend_interp.ax",
             ),
         ),
     ]

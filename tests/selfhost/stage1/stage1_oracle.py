@@ -27,6 +27,7 @@ Any failure prints the failing step identifier and a detailed diff/diagnostic to
 `stdout` before exiting non-zero.
 """
 
+import concurrent.futures
 import difflib
 import glob
 import json
@@ -452,6 +453,7 @@ def main():
     set_step("step2")
     axtest = load_axtest(root)
     skip_reason = {}
+    stage0_json_cache = {}
 
     def in_frozen_subset(rel):
         result = run_cmd([stage0, "check", "--json", "--std-root", std, rel], root)
@@ -463,7 +465,9 @@ def main():
         reason = frozen_subset_skip_line(rel, result, source, axtest)
         if reason is not None:
             skip_reason[rel] = reason
-        return reason is None
+            return False
+        stage0_json_cache[rel] = result
+        return True
 
     skipped_post_freeze = []
     starved_patterns = []
@@ -486,15 +490,18 @@ def main():
         )
     run_files = collect_sample(root, RUN_PARITY_PATTERNS, per_pattern=3)
     all_json_files = diag_files + run_files
-    for rel in all_json_files:
+
+    def check_json_one(rel):
         args = ["check", "--json", "--std-root", std, rel]
-        r0 = run_cmd([stage0] + args, root)
+        r0 = stage0_json_cache.get(rel)
+        if r0 is None:
+            r0 = run_cmd([stage0] + args, root)
         r1 = run_cmd([checker] + args, root)
         try:
             c0 = canonical_json_diag(r0)
             c1 = canonical_json_diag(r1)
         except Exception as exc:
-            return fail_step(
+            return (
                 "step2:check-json",
                 "invalid JSON diagnostic output on %s: %s" % (rel, exc),
                 "stage0 stderr:\n%s\n%s stderr:\n%s"
@@ -507,11 +514,17 @@ def main():
                 checker_label + ":" + rel,
                 format_canonical_diag(c1) + "\n",
             )
-            return fail_step(
+            return (
                 "step2:check-json",
                 "check --json mismatch on %s (rc0=%d rc1=%d)" % (rel, r0[0], r1[0]),
                 diff_txt,
             )
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for err_tuple in pool.map(check_json_one, all_json_files):
+            if err_tuple is not None:
+                return fail_step(*err_tuple)
 
     # 3. Verify `--emit=obj` and `.exe` build + execution parity on run sample (-O0 and -O1)
     set_step("step3")
@@ -522,7 +535,13 @@ def main():
         import bootstrap  # noqa: E402
 
         smoke = list(bootstrap.STAGE0_SMOKE_SET)
-    for idx, rel in enumerate(run_files + [r for r in smoke if r not in run_files]):
+    step3_items = list(enumerate(run_files + [r for r in smoke if r not in run_files]))
+
+    def check_run_one(item):
+        idx, rel = item
+        local_builds = 0
+        local_compared = 0
+        local_beyond = []
         for opt in ("O0", "O1"):
             opt_flags = ["-O1"] if opt == "O1" else []
             for kind, emit, ext in (("obj", ["--emit=obj"], "obj"), ("exe", [], "exe")):
@@ -531,57 +550,86 @@ def main():
                 r0 = run_cmd([stage0] + head + [out0, rel], root)
                 r2 = run_cmd([stage2] + head + [out2, rel], root)
                 r1 = run_cmd([axiomc1] + head + [out1, rel], root)
-                builds += 1
+                local_builds += 1
                 stubbed = not full and reached_stub(r1)
                 if stubbed and kind == "exe" and rel in smoke:
-                    return fail_step(
-                        "step3:reduced-coverage",
-                        "the reduced axiomc1 reaches a stub on the stage-0 smoke program %s (-%s): the stub list is "
-                        "stale" % (rel, opt),
-                        r1[2].decode("utf-8", "replace"),
+                    return (
+                        local_builds,
+                        local_compared,
+                        local_beyond,
+                        (
+                            "step3:reduced-coverage",
+                            "the reduced axiomc1 reaches a stub on the stage-0 smoke program %s (-%s): the stub list is "
+                            "stale" % (rel, opt),
+                            r1[2].decode("utf-8", "replace"),
+                        ),
                     )
                 if stubbed:
-                    beyond.append("%s -%s %s" % (rel, opt, kind))
+                    local_beyond.append("%s -%s %s" % (rel, opt, kind))
                 if r0 != r2 or (not stubbed and r1 != r2):
-                    return fail_step(
-                        "step3:build-%s" % kind,
-                        "build %s (%s) status/output mismatch on %s (rc0=%d rc1=%d rc2=%d)"
-                        % (kind, opt, rel, r0[0], r1[0], r2[0]),
-                        "stage0 err: %s\naxiomc1 err: %s\nstage2 err: %s"
-                        % (
-                            r0[2].decode("utf-8", "replace"),
-                            r1[2].decode("utf-8", "replace"),
-                            r2[2].decode("utf-8", "replace"),
+                    return (
+                        local_builds,
+                        local_compared,
+                        local_beyond,
+                        (
+                            "step3:build-%s" % kind,
+                            "build %s (%s) status/output mismatch on %s (rc0=%d rc1=%d rc2=%d)"
+                            % (kind, opt, rel, r0[0], r1[0], r2[0]),
+                            "stage0 err: %s\naxiomc1 err: %s\nstage2 err: %s"
+                            % (
+                                r0[2].decode("utf-8", "replace"),
+                                r1[2].decode("utf-8", "replace"),
+                                r2[2].decode("utf-8", "replace"),
+                            ),
                         ),
                     )
                 if not stubbed:
-                    compared += 1
+                    local_compared += 1
                 if r2[0] != 0:
                     continue
                 if not stubbed:
                     with open(out1, "rb") as f1, open(out2, "rb") as f2:
                         b1, b2 = f1.read(), f2.read()
                     if b1 != b2:
-                        return fail_step(
-                            "step3:%s-bytes" % kind,
-                            ".%s bytes (%s) differ between axiomc1 and stage2 on %s" % (kind, opt, rel),
-                            format_bytes_diff("axiomc1." + ext, b1, "stage2." + ext, b2),
+                        return (
+                            local_builds,
+                            local_compared,
+                            local_beyond,
+                            (
+                                "step3:%s-bytes" % kind,
+                                ".%s bytes (%s) differ between axiomc1 and stage2 on %s" % (kind, opt, rel),
+                                format_bytes_diff("axiomc1." + ext, b1, "stage2." + ext, b2),
+                            ),
                         )
                 if kind == "exe":
                     run0 = run_cmd([out0], root)
                     run2 = run_cmd([out2], root)
                     if run0 != run2:
-                        return fail_step(
-                            "step3:runtime-parity",
-                            "runtime behaviour (%s) differs between stage0 and stage2 on %s (rc0=%d rc2=%d)"
-                            % (opt, rel, run0[0], run2[0]),
-                            format_text_diff(
-                                "stage0.stdout",
-                                run0[1].decode("utf-8", "replace"),
-                                "stage2.stdout",
-                                run2[1].decode("utf-8", "replace"),
+                        return (
+                            local_builds,
+                            local_compared,
+                            local_beyond,
+                            (
+                                "step3:runtime-parity",
+                                "runtime behaviour (%s) differs between stage0 and stage2 on %s (rc0=%d rc2=%d)"
+                                % (opt, rel, run0[0], run2[0]),
+                                format_text_diff(
+                                    "stage0.stdout",
+                                    run0[1].decode("utf-8", "replace"),
+                                    "stage2.stdout",
+                                    run2[1].decode("utf-8", "replace"),
+                                ),
                             ),
                         )
+        return (local_builds, local_compared, local_beyond, None)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for lb, lc, lbey, err_tuple in pool.map(check_run_one, step3_items):
+            builds += lb
+            compared += lc
+            beyond.extend(lbey)
+            if err_tuple is not None:
+                return fail_step(*err_tuple)
     for item in beyond:
         print("STAGE1-PARITY beyond-reduced-bundle: %s" % item, flush=True)
     print("STAGE1-PARITY axiomc1 byte comparison: %d of %d builds" % (compared, builds), flush=True)
@@ -595,12 +643,17 @@ def main():
             checker,
             ["run/drop/001.ax", "run/drop/002.ax", "run/drop/003.ax", "ui/parse", "parse/golden"],
         ),
-        (
-            "stage2",
-            stage2,
-            ["conformance/programs", "run/mangle", "ui/parse", "parse/golden", "diff/"],
-        ),
     ]
+    # In --full mode, selfhost/stage1/stage1_bootstrap.test already runs the stage2 slice; only run it here
+    # when stage2 == axiomc1 (no separate stage2 binary) or in default (reduced) mode.
+    if not full or stage2 == axiomc1:
+        slices.append(
+            (
+                "stage2",
+                stage2,
+                ["conformance/programs", "run/mangle", "ui/parse", "parse/golden", "diff/"],
+            )
+        )
     for label, comp_bin, slice_filters in slices:
         rc, out, err = run_cmd(
             [
