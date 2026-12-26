@@ -31,12 +31,11 @@ For any person or AI tool that takes over from git alone. Rules: `CLAUDE.md` (al
 - Prototype patches for ready tasks: `_workspaces/parked/T799/fix2.patch` (T799f), `_workspaces/parked/T799j/slot_to_vreg.patch` (T799l).
 
 ## Unfinished tasks (files in `wip/handover`)
-State of 2026-12-26 06:40 (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 8118be2c.
+State of 2026-12-26 07:35 (T799q accepted, fbeac78f) (weekly quota nearly used up: each report says how to go on). The report of each task (`_workspaces/reports/<ID>-report.md`) is more exact. CI is green at 8118be2c.
 
 | Task | What | State | Next step |
 |---|---|---|---|
 | T651h | first compiler on a clean Ubuntu machine: seed in the repository, README steps | complete; fresh clone in WSL works, gate run of the author green | check (architect, opus) -> accept -> T651i |
-| T799q | the object check for Linux is quadratic | started 05:48 | check (sonnet) -> accept |
 | T651p | Windows std: file tables not in the environment | complete, gate run green (2 unrelated failures explained in the report) | check (opus) -> accept (T799p is in) |
 
 Not in work: T558i is back in todo after its third failed check, smaller scope (ADR-0070, `reports/unblock-T558i.md`), reusable patch in `parked/T558i-round2`; after T799p. T558q (a Drop that reads a view after its owner is gone, also on main) is urgent.
@@ -47,6 +46,7 @@ Then: T558q, T558i, T799f, T799i.
 
 ## Open findings without a task (for the architect)
 
+- From T799q (2026-12-26): a `@panic_handler -> never` whose body is `while true {}` is refused with `AX_VERIFY_UNINIT_USE` on a hosted x86_64-linux build (old and new compiler).
 - From T651h (2026-12-26): ADR-0068 D6 says `axiomc build x.ax` writes `x`, but the compiler requires `-o`; `axiomc2 version` and messages still say `axiom0`.
 
 - From the check of T799l (2026-12-26): compile time grows faster than linearly with the size of one function, also on HEAD and at -O0 (0.50, 1.39, 8.23 s for 60, 120, 240 statement groups); three planted faults of the slot promotion are caught by no test (address count, escape flag, load type; no way to trigger them is known); `@naked` and `extern "interrupt"` functions with variables at -O1 are untested.
