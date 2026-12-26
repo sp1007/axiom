@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: opus
 depends: [T558i, T651f, T799l]
-priority: 11
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/backend/session.ax, compiler/types/check/unsafe_check.ax, compiler/types/check/profiles.ax, compiler/types/check/thir_emit.ax, compiler/types/typeck.ax, compiler/driver/pipeline.ax, compiler/interp_opt/session.ax, compiler/own_mir_verify/session.ax, compiler/own/unsafe.ax, compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/target/x64/isel.ax, compiler/interp/interp.ax, compiler/typeck_traits/session.ax, compiler/lir/lir.ax, compiler/lir/builder.ax, compiler/hir/lower.ax, std/sync/mutex.ax, std/sync/rwlock.ax, tools/archcheck.py, tools/archcheck_rules.txt, tools/tests/archcheck]

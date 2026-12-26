@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T528, T531, T751]
-priority: 15
+priority: 11
 status: todo
 attempts: 0
 paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/module_rel_dll]

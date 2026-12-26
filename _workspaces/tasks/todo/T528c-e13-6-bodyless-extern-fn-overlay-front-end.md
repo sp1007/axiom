@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T528a, T528b, T558b]
-priority: 12
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/syntax/parse.ax, compiler/hir, compiler/types/check, compiler/mir/builder.ax, compiler/interp, compiler/lir/builder.ax, compiler/fmt, tests/parse/extern_overlay, tests/ui/extern_overlay, tests/run/extern_overlay, tests/link/fixed_addr_image]

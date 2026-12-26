@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T499l, T558a]
-priority: 188
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/driver/pipeline.ax, compiler/driver/stages]

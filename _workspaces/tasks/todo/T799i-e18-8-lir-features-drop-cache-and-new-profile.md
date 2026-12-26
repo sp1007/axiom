@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T799f, T799h, T558a, T651b, T651e]
-priority: 11
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/lir/builder.ax, compiler/backend/session.ax, compiler/mir/drop.ax, compiler/own/unsafe.ax]

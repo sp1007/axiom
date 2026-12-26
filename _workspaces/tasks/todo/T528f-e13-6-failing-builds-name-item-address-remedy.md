@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T528a, T528e, T558a]
-priority: 12
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/diag/json.ax, compiler/link/linker.ax, compiler/driver/pipeline.ax, compiler/types/check/items.ax, tests/link/at_diagnostics, tests/driver/output_unwritable, tests/ui/fixed_addr_diag]

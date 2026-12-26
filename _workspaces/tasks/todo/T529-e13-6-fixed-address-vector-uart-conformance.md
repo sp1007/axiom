@@ -7,7 +7,7 @@ reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
 depends: [T526, T527, T528, T528a, T528b, T528c, T528d]
-priority: 14
+priority: 11
 status: todo
 attempts: 0
 paths: [tests/conformance/p13/e13_6_fixed_addr]

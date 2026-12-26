@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T526, T527, T530, T558, T558a, T528c]
-priority: 14
+priority: 11
 status: todo
 attempts: 0
 paths: [compiler/hir, compiler/types, compiler/mir, compiler/interp, tests/ui/module_rel, tests/run/module_rel_oracle]

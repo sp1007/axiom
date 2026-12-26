@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T499j]
-priority: 186
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/mir/builder.ax, compiler/mir/lower]

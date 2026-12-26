@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: opus
 gate_model: sonnet
 depends: [T558a]
-priority: 13
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/driver/pipeline.ax, compiler/resolve, compiler/types/check, compiler/mir/builder.ax, tests/perf/memory, spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md]

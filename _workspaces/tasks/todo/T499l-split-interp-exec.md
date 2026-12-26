@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
 depends: [T499k]
-priority: 187
+priority: 10
 status: todo
 attempts: 0
 paths: [compiler/interp/interp.ax, compiler/interp/exec]

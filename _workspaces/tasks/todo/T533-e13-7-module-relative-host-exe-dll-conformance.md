@@ -7,7 +7,7 @@ reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
 depends: [T531, T532]
-priority: 16
+priority: 11
 status: todo
 attempts: 0
 paths: [tests/conformance/p13/e13_7_module_relative]
