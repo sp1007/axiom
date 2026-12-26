@@ -81,6 +81,9 @@ Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archchec
 | `compiler/lir/` | Target-independent Low-level IR & MIR-to-LIR lowering | `lir_lower_opt`, `lir_lower_ext_opt` | `lir` | Core |
 | `compiler/lsp/` | Language Server Protocol handlers, JSON-RPC types & VFS | `lsp_engine_new`, `gen_id_new` | `driver` (tooling) | Core |
 | `compiler/mir/` | Mid-level IR, HIR/THIR-to-MIR builder, drop & async lowering | `mb_resolve_ty`, `async_local_used_from` | `mir` | Core |
+| `compiler/mir/lower/consts.ax` | MIR builder split seam: constant eval, zero-init, TLS/static/const-agg materialisation & fixed/overlay places | `mb_eval_const_int_expr`, `mb_build_static_local`, `mb_emit_zero_init_temp` | `mir` | Core |
+| `compiler/mir/lower/places.ax` | MIR builder split seam: place projections, bounds/range checks, overlap/snapshot analysis & lvalue lowering | `mir_build_lvalue`, `mb_emit_index_bounds_check`, `mb_places_may_overlap` | `mir` | Core |
+| `compiler/mir/lower/rvalues.ax` | MIR builder split seam: operand, rvalue, binary-expression & special-index lowering | `mb_build_operand`, `mb_build_binary_expr`, `mb_build_index_special_expr` | `mir` | Core |
 | `compiler/obj/` | COFF object model & relocatable `.obj` writer | `coff_buf_new` | `obj` | Core |
 | `compiler/obj_link_driver/` | Integration facade & `axiomc_main` CLI entry point | `axiomc_main` | `driver` (session) | Session |
 | `compiler/opt/` | MIR passes & Optimizer 2.0 (`OptIR`, `MemorySSA`, SROA, loops, BCE, LTO/PGO) | `opt_cfg_compute_reachable`, `opt_cfg_fold_const_switches` | `opt` | Core |
