@@ -773,6 +773,8 @@ def run_stage_build(
     stage_key = stage_label if (not opt_level or stage_label.endswith(opt_level)) else "%s-%s" % (stage_label, opt_level)
     if low_memory:
         stage_key = stage_key + "-lowmem"
+    if stage_label == "stage1_axiom0_to_axiomc1" and os.path.basename(bundle_path) == "axiomc_stage1_bundle.ax":
+        stage_key = stage_key + "-reduced"  # T794-qa N2: keep complete stage-1 peak separate for fallback check
     with heavy_stage(stage_key):
         job_h = _create_win32_job() if low_memory else None
         popen = subprocess.Popen if os.name == "nt" else hostenv.Popen
@@ -2589,10 +2591,10 @@ def main(argv=None):
                 stage1_stubbed_count = len(stubbed)
                 s1_bytes = s1_text.encode("utf-8")
                 s1_bundle_sha = sha256_bytes(s1_bytes)
-                s1_bundle_path = os.path.join(os.path.dirname(bundle_path), "axiomc_stage1_bundle.ax")
-                with open(s1_bundle_path, "wb") as f:
-                    f.write(s1_bytes)
                 if stubbed:  # a reduced axiomc1 is never reused where the complete one is expected (and vice versa)
+                    s1_bundle_path = os.path.join(os.path.dirname(bundle_path), "axiomc_stage1_bundle.ax")
+                    with open(s1_bundle_path, "wb") as f:
+                        f.write(s1_bytes)
                     s1_flags["stage1_bundle"] = "reduced"
                 print("STAGE1-BUNDLE: reduced (%d functions stubbed, %d -> %d bytes)"
                       % (len(stubbed), len(bundle_bytes), len(s1_bytes)))

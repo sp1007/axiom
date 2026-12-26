@@ -8,14 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T794, T528a, T558a, T558b]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [tests/perf/memory, tools/build_axiomc.py, tools/bootstrap.py]
 spec: [spec/decisions/ADR-0064-compiler-memory-budget-streaming-pipeline.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-OWNER-012]
 timeout_min: 300
 started: 2026-12-26 10:50:04
-agent: T796-impl
+finished: 2026-12-26 14:05:46
 ---
 # T796 — E18.8 — Record the stage-1 stub list again after the P14/P13 compiler changes
 
@@ -46,3 +46,4 @@ ones, so the list must be recorded again. `stage1_bootstrap` itself (no complete
 - 2026-12-23 orchestrator: priority 11. The list is stale on HEAD: `reduced_compiler.test` stops at `mb_emit_storage_dead` (rc 97), and a full chain falls back to the complete bundle (about 4.3 GB). Remove the baseline line of that test.
 - 2026-12-24 architect (unblock-T558a cycle 2): depends unchanged; run it after T558a, on the HEAD of that moment. T558k and T558a both change which functions run. T558i, T599 and T588-T591 follow later; do not wait for them
 - 2026-12-26 10:50:04 started (attempt 1) T796-impl
+- 2026-12-26 14:05:46 accepted by QA -> done
