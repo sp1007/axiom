@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Hosted-CI test subset (T499f, ADR-0054 D1): select, check and run `tests/ci-hosted.list`.
+"""Hosted-CI test subset (T499f, T066a, ADR-0054 D1, ADR-0068): select, check and run hosted CI lists.
 
 Python 3 standard library only (plus the sibling tools `axtest`, `axtest_affected`, `axtest_cache`).
 
-    python tools/ci_hosted.py --check                          validate the list and exit
+    python tools/ci_hosted.py --check                          validate tests/ci-hosted.list and exit
+    python tools/ci_hosted.py --check --list-file tests/ci-hosted-linux.list
+                                                               validate the Linux hosted list and exit
     python tools/ci_hosted.py --dry-run                        print the selected test ids and exit
     python tools/ci_hosted.py --compiler build-ci/build/axiomc.exe
                                                                run the subset (axtest) and tools/archcheck.py
 
-The list `tests/ci-hosted.list` has the line format of `tests/smoke.list` plus group lines:
+The lists `tests/ci-hosted.list` (Windows) and `tests/ci-hosted-linux.list` (Linux) have the line format of
+`tests/smoke.list` plus group lines:
 
     always: <id>        an id that must run (every `always:` id of tests/smoke.list must appear here)
     id: <id>            one more id (e.g. a light selfhost id of the smoke pool)
@@ -27,8 +30,11 @@ error of the list, reported by --check):
                                      duration exceeds --heavy-s seconds and is not listed, when durations.json exists)
     host tools                       `skip-unless: tool <x>` tests, and `cmd:` tests whose script mentions GNU ld/gcc/
                                      clang/objdump/WSL/QEMU (tools a hosted runner does not give the test)
-    non-Windows target               a `target:` directive naming linux/elf/aarch64/riscv/wasm
+    non-host target                  a `target:` directive naming another OS/arch (on Windows: linux/elf/...;
+                                     on Linux: windows/win64/pe/coff/...)
     axiom0-internal                  `requires: axiom0-internal` (they test the C axiom0, not the compiler under test)
+
+On Linux, `axtest.py` also skips tests listed in `tests/windows-only.list` as `SKIP (windows-only: ...)`.
 
 `--check` also verifies the postconditions (no perf id, no baseline id in the selection), that every group matches
 at least one id, and that the predicted wall time at `-j N` from the recorded durations (the axtest cache directory's
@@ -48,6 +54,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 
 LIST_REL = "tests/ci-hosted.list"
+LINUX_LIST_REL = "tests/ci-hosted-linux.list"
 BASELINE_REL = "_workspaces/baseline-failures.txt"
 
 DEFAULT_JOBS = 2
@@ -62,7 +69,15 @@ HOST_TOOL_RE = re.compile(
 # `ld` is also an ordinary word/substring: count it only as a command name (quoted, `which`-ed, or first on a line).
 LD_COMMAND_RE = re.compile(r"""(?:["']|which\(|^\s*)(?:ld|ld\.exe)["'\s)]""", re.M)
 NON_WINDOWS_TARGET_RE = re.compile(r"linux|elf|aarch64|arm64|riscv|wasm|darwin|macos|qemu", re.I)
+NON_LINUX_TARGET_RE = re.compile(r"\b(?:windows|win64|pe|coff|aarch64|arm64|riscv|wasm|darwin|macos|qemu)\b", re.I)
 SCRIPT_TOKEN_RE = re.compile(r"[\w{}./-]+\.(?:py|sh|ps1)\b")
+
+
+def infer_platform(list_path, explicit=None):
+    """Return 'windows' or 'linux' for a CI list file."""
+    if explicit in ("windows", "linux"):
+        return explicit
+    return "linux" if "linux" in Path(list_path).name.lower() else "windows"
 
 
 class ListError(Exception):
@@ -158,7 +173,7 @@ def mentions_host_tool(texts):
     return False
 
 
-def exclusion(test, baseline, smoke_ids, listed_excludes=()):
+def exclusion(test, baseline, smoke_ids, listed_excludes=(), platform="windows"):
     """Reason why the id may not run on the hosted runner, or None."""
     tid = test.id
     if tid.startswith("perf/"):
@@ -171,8 +186,11 @@ def exclusion(test, baseline, smoke_ids, listed_excludes=()):
         return "listed-exclude"
     if "axiom0-internal" in test.requires:
         return "requires axiom0-internal"
-    if test.target and NON_WINDOWS_TARGET_RE.search(test.target):
-        return "non-windows target"
+    if test.target:
+        if platform == "linux" and NON_LINUX_TARGET_RE.search(test.target):
+            return "non-linux target"
+        if platform != "linux" and NON_WINDOWS_TARGET_RE.search(test.target):
+            return "non-windows target"
     for what, name in test.skip_unless:
         if what == "tool":
             return "host tool %s" % name
@@ -211,7 +229,8 @@ def load_context(root, cache_dir=None):
     return axtest, axtest_affected, tests, durations
 
 
-def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, axtest_affected):
+def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, axtest_affected,
+               platform="windows", list_label=LIST_REL):
     """Expand the list into a Selection (problems = errors of the list, notes = informational)."""
     sel = Selection()
     by_id = {t.id: t for t in tests}
@@ -225,20 +244,20 @@ def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, a
     listed_excludes = {tid for _ln, tid in cl.excludes}
     for ln, tid in cl.excludes:
         if tid not in by_id:
-            sel.problems.append("%s: line %d: exclude of unknown test id %s" % (LIST_REL, ln, tid))
+            sel.problems.append("%s: line %d: exclude of unknown test id %s" % (list_label, ln, tid))
 
     def excl(tid):
-        return exclusion(by_id[tid], baseline, smoke_ids, listed_excludes)
+        return exclusion(by_id[tid], baseline, smoke_ids, listed_excludes, platform=platform)
 
     # explicit ids: must exist and must not be excluded (a list error, not a silent drop)
     for kind, entries in (("always", cl.always), ("id", cl.ids)):
         for ln, tid in entries:
             if tid not in by_id:
-                sel.problems.append("%s: line %d: unknown test id %s" % (LIST_REL, ln, tid))
+                sel.problems.append("%s: line %d: unknown test id %s" % (list_label, ln, tid))
                 continue
             why = excl(tid)
             if why:
-                sel.problems.append("%s: line %d: %s %s is excluded by rule `%s`" % (LIST_REL, ln, kind, tid, why))
+                sel.problems.append("%s: line %d: %s %s is excluded by rule `%s`" % (list_label, ln, kind, tid, why))
                 continue
             chosen.setdefault(tid, "%s:%d" % (kind, ln))
 
@@ -246,13 +265,13 @@ def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, a
     listed = {tid for _ln, tid in cl.always}
     for a in smoke.always:
         if a not in listed:
-            sel.problems.append("%s: missing `always: %s` (an always: id of tests/smoke.list)" % (LIST_REL, a))
+            sel.problems.append("%s: missing `always: %s` (an always: id of tests/smoke.list)" % (list_label, a))
 
     # groups
     for ln, g in cl.groups:
         members = [t.id for t in tests if t.id == g or t.id.startswith(g + "/")]
         if not members:
-            sel.problems.append("%s: line %d: group %s matches no test" % (LIST_REL, ln, g))
+            sel.problems.append("%s: line %d: group %s matches no test" % (list_label, ln, g))
             continue
         kept = 0
         for tid in members:
@@ -266,7 +285,7 @@ def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, a
         sel.group_counts[g] = (kept, len(members),
                                sum(durations_ms(durations, t) or 0 for t in members if t in chosen and chosen[t] == "group:%s" % g) / 1000.0)
         if kept == 0:
-            sel.problems.append("%s: line %d: every id of group %s is excluded" % (LIST_REL, ln, g))
+            sel.problems.append("%s: line %d: every id of group %s is excluded" % (list_label, ln, g))
 
     # the fixed-seed smoke draw
     if cl.smoke_seed is not None:
@@ -274,7 +293,7 @@ def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, a
         try:
             sm = axtest_affected.smoke_select(root, tests, seed)
         except axtest_affected.AffectedError as e:
-            sel.problems.append("%s: line %d: smoke draw failed: %s" % (LIST_REL, ln, e))
+            sel.problems.append("%s: line %d: smoke draw failed: %s" % (list_label, ln, e))
             sm = None
         if sm is not None:
             for tid in sm.ids:
@@ -293,7 +312,7 @@ def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, a
         ms = durations_ms(durations, tid)
         if ms is not None and ms > heavy_s * 1000:
             sel.problems.append("id %s was recorded at %.0f s (> %.0f s): add `exclude: %s` to %s"
-                                % (tid, ms / 1000.0, heavy_s, tid, LIST_REL))
+                                % (tid, ms / 1000.0, heavy_s, tid, list_label))
 
     # postconditions (ADR-0054 D1): independent of how the rules above are written
     for tid in sel.ids:
@@ -328,6 +347,8 @@ def build_parser():
     ap = argparse.ArgumentParser(description="Hosted-CI test subset (tests/ci-hosted.list).")
     ap.add_argument("--root", default=str(ROOT), help="repository root (default: parent of tools/)")
     ap.add_argument("--list-file", default=None, help="list file (default tests/ci-hosted.list under --root)")
+    ap.add_argument("--platform", choices=("auto", "windows", "linux"), default="auto",
+                    help="target host platform for target-exclusion rules (default: infer from list name)")
     ap.add_argument("--baseline", default=None, help="baseline file (default _workspaces/baseline-failures.txt)")
     ap.add_argument("--cache-dir", default=None, help="axtest cache directory holding durations.json")
     ap.add_argument("--check", action="store_true", help="validate the list and exit")
@@ -377,18 +398,25 @@ def main(argv=None):
         print("ci_hosted: %s does not exist" % list_path, file=sys.stderr)
         return 2
     try:
+        list_label = list_path.resolve().relative_to(root).as_posix()
+    except ValueError:
+        list_label = str(list_path)
+    platform = infer_platform(list_path, None if opts.platform == "auto" else opts.platform)
+    try:
         cl = parse_list(list_path.read_bytes().decode("utf-8"))
     except ListError as e:
-        print("ci_hosted: %s: %s" % (LIST_REL, e), file=sys.stderr)
+        print("ci_hosted: %s: %s" % (list_label, e), file=sys.stderr)
         return 1
     baseline = read_ids_file(opts.baseline if opts.baseline else root / BASELINE_REL)
 
     _axtest, axtest_affected, tests, durations = load_context(root, opts.cache_dir)
-    sel = select_ids(root, tests, durations, cl, baseline, opts.heavy_s, opts.jobs, opts.bound_min, axtest_affected)
+    sel = select_ids(root, tests, durations, cl, baseline, opts.heavy_s, opts.jobs, opts.bound_min, axtest_affected,
+                     platform=platform, list_label=list_label)
 
     say("CI-HOSTED %d ids (always %d, id %d, groups %d, smoke-seed %s); baseline ids known %d"
         % (len(sel.ids), len(cl.always), len(cl.ids), len(cl.groups),
            cl.smoke_seed[1] if cl.smoke_seed else "-", len(baseline)))
+    say("CI-HOSTED list %s (platform %s)" % (list_label, platform))
     for g, (kept, total, secs) in sorted(sel.group_counts.items()):
         say("CI-HOSTED group %-34s %5d of %5d  %6.0f s recorded" % (g, kept, total, secs))
     for reason, n in sorted(sel.excluded.items()):

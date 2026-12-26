@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T651i, T499f]
 priority: 60
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/ci-hosted-linux.list, .github/workflows/ci.yml, .github/workflows/release.yml, tools/ci_hosted.py]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/decisions/ADR-0054-external-review-remediation.md]
 covers: [REQ-OWNER-015]
+started: 2026-12-26 19:56:28
+finished: 2026-12-26 20:27:04
 ---
 # T066a — E16.9 — Public CI on ubuntu-latest builds axiomc from the seed; Linux release archive
 
@@ -35,3 +37,5 @@ The public CI proves on a real Linux machine that a clone builds and passes its 
 
 ## Log
 - 2026-12-23 rescoped (native build from the seed instead of cross-built programs; T066 dependency replaced by T651i) by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-26 19:56:28 started (attempt 1) T066a-impl
+- 2026-12-26 20:27:04 accepted by QA -> done
