@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T799l, T799j]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/opts.ax, compiler/driver/pipeline.ax, compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/opt, tests/run/opt_o2_pipeline, tests/mc/isel_peephole/isel_peephole_mi.mi]
 spec: [spec/SPEC-76-perf-tuning-contract.md, _workspaces/reports/T799j-codegen.md]
 covers: [REQ-OPT-292, REQ-OPT-293, REQ-OPT-294]
 timeout_min: 300
 started: 2026-12-27 04:15:44
-agent: T799r-impl
+finished: 2026-12-27 08:51:20
 ---
 # T799r — Real `-O2` optimization tier (distinct from `-O1`)
 
@@ -63,3 +63,4 @@ Make `-O2` a real, distinct, higher-performance optimization tier while preservi
 ## Log
 - 2026-12-26 created by orchestrator per owner directive ("-O2 hiện cho ra binary giống hệt -O1 => cần fix", from T799j-codegen.md)
 - 2026-12-27 04:15:44 started (attempt 1) T799r-impl
+- 2026-12-27 08:51:20 accepted by QA -> done
