@@ -8,13 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: [T499k]
 priority: 10
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/interp/interp.ax, compiler/interp/exec]
 locks: [compiler/README.md, tools/archcheck_rules.txt, tools/affected_map.txt]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
 timeout_min: 300
+started: 2026-12-27 07:14:22
+finished: 2026-12-27 08:13:57
 ---
 # T499l — Split compiler/interp/interp.ax (statement/terminator execution, intrinsics, host calls) into compiler/interp/exec/
 
@@ -53,3 +55,5 @@ monolith files (each has its own task).
 - In-flight work on `compiler/interp/interp.ax` by another task is excluded by the scheduler's locks; rebase on HEAD before moving.
 
 ## Log
+- 2026-12-27 07:14:22 started (attempt 1) T499l-impl
+- 2026-12-27 08:13:57 accepted by QA -> done

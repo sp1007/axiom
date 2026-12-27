@@ -1,0 +1,990 @@
+// Axiom Compiler — MIR Interpreter Core/Arch/Panic Intrinsics (compiler/interp/exec/intrinsics.ax)
+// Split verbatim from compiler/interp/interp.ax (ADR-0054 D3, T499l).
+// Covers core intrinsic evaluation, deterministic CPUID/XGETBV simulation, and catch_unwind/panic intrinsics.
+module compiler.interp.exec.intrinsics
+
+use compiler.interp.oracle.HOST_INTR_NONE
+use compiler.hir.hir.HirAttr
+use compiler.hir.hir.HirItem
+use compiler.interp.value.INTERP_MSG_PANIC_ASSERT
+use compiler.interp.value.INTERP_MSG_PANIC_PANIC
+use compiler.interp.value.INTERP_MSG_PANIC_UNREACHABLE
+use compiler.interp.value.INTERP_MSG_PANIC_UNRESOLVED_CALL
+use compiler.interp.value.InterpCtx
+use compiler.interp.value.InterpValue
+use compiler.kernel.id.StrId
+use compiler.kernel.interner.StrView
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_I128
+use compiler.types.types.TY_I16
+use compiler.types.types.TY_I32
+use compiler.types.types.TY_I64
+use compiler.types.types.TY_I8
+use compiler.types.types.TY_ISIZE
+use compiler.types.types.TY_PANIC_UNWIND
+use compiler.types.types.TY_U128
+use compiler.types.types.TY_U16
+use compiler.types.types.TY_U32
+use compiler.types.types.TY_U8
+use compiler.kernel.id.TypeId
+use compiler.kernel.arena.arena_alloc_raw
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+use compiler.kernel.interner.interner_get
+use compiler.interp.value.interp_comptime_user_panic
+use compiler.interp.value.interp_copy_bytes
+use compiler.interp.oracle.interp_host_aio_intrinsic_kind
+use compiler.interp.oracle.interp_host_thread_intrinsic_kind
+use compiler.interp.value.interp_panic
+use compiler.interp.value.interp_panic_sv
+use compiler.interp.value.interp_register_alloc
+use compiler.interp.value.interp_resolve_synth_ptr
+use compiler.interp.value.interp_val_at
+use compiler.interp.value.interp_zero_bytes
+use compiler.types.types.thir_get_item_type
+use compiler.types.layout.type_enum_field_offset
+use compiler.types.types.type_get
+use compiler.types.layout.type_size
+use compiler.types.types.typeid_at
+use compiler.types.types.typeid_ptr_at
+use compiler.types.types.usize_at
+
+use compiler.interp.interp.bit_mask_u64
+use compiler.interp.interp.eval_call_into
+use compiler.interp.interp.find_func_by_symbol
+use compiler.interp.interp.sign_extend_u64
+use compiler.interp.interp.u128_add_raw
+use compiler.interp.interp.u128_count_ones_raw
+use compiler.interp.interp.u128_leading_zeros_raw
+use compiler.interp.interp.u128_mul_raw
+use compiler.interp.interp.u128_neg_raw
+use compiler.interp.interp.u128_reverse_bits_raw
+use compiler.interp.interp.u128_rotate_left_raw
+use compiler.interp.interp.u128_rotate_right_raw
+use compiler.interp.interp.u128_sub_raw
+use compiler.interp.interp.u128_swap_bytes_raw
+use compiler.interp.interp.u128_trailing_zeros_raw
+use compiler.interp.interp.u64_reverse_bits
+use compiler.interp.interp.u64_swap_bytes
+use compiler.interp.interp.w_add_u64
+use compiler.interp.interp.w_add_u64_ovf
+use compiler.interp.interp.w_mul_u64
+use compiler.interp.interp.w_mul_u64_ovf
+use compiler.interp.interp.w_neg_u64
+use compiler.interp.interp.w_sub_u64
+use compiler.interp.interp.w_sub_u64_ovf
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// =================================================================================================
+// Core Intrinsic Name Table
+// =================================================================================================
+
+// Concatenated core intrinsic names:
+//   0..6:   "assert"
+//   6..17:  "unreachable"
+//  17..22:  "panic"
+//  22..34:  "wrapping_add"
+//  34..46:  "wrapping_sub"
+//  46..58:  "wrapping_mul"
+//  58..70:  "wrapping_neg"
+//  70..81:  "rotate_left"
+//  81..93:  "rotate_right"
+//  93..106: "leading_zeros"
+// 106..120: "trailing_zeros"
+// 120..130: "count_ones"
+// 130..139: "intrinsic"
+// 139..153: "saturating_add"
+// 153..167: "saturating_sub"
+// 167..181: "saturating_mul"
+// 181..191: "swap_bytes"
+// 191..203: "reverse_bits"
+const CORE_INTRINSIC_BYTES: [203]u8 = [
+    // "assert" (0..6)
+    97u8, 115u8, 115u8, 101u8, 114u8, 116u8,
+    // "unreachable" (6..17)
+    117u8, 110u8, 114u8, 101u8, 97u8, 99u8, 104u8, 97u8, 98u8, 108u8, 101u8,
+    // "panic" (17..22)
+    112u8, 97u8, 110u8, 105u8, 99u8,
+    // "wrapping_add" (22..34)
+    119u8, 114u8, 97u8, 112u8, 112u8, 105u8, 110u8, 103u8, 95u8, 97u8, 100u8, 100u8,
+    // "wrapping_sub" (34..46)
+    119u8, 114u8, 97u8, 112u8, 112u8, 105u8, 110u8, 103u8, 95u8, 115u8, 117u8, 98u8,
+    // "wrapping_mul" (46..58)
+    119u8, 114u8, 97u8, 112u8, 112u8, 105u8, 110u8, 103u8, 95u8, 109u8, 117u8, 108u8,
+    // "wrapping_neg" (58..70)
+    119u8, 114u8, 97u8, 112u8, 112u8, 105u8, 110u8, 103u8, 95u8, 110u8, 101u8, 103u8,
+    // "rotate_left" (70..81)
+    114u8, 111u8, 116u8, 97u8, 116u8, 101u8, 95u8, 108u8, 101u8, 102u8, 116u8,
+    // "rotate_right" (81..93)
+    114u8, 111u8, 116u8, 97u8, 116u8, 101u8, 95u8, 114u8, 105u8, 103u8, 104u8, 116u8,
+    // "leading_zeros" (93..106)
+    108u8, 101u8, 97u8, 100u8, 105u8, 110u8, 103u8, 95u8, 122u8, 101u8, 114u8, 111u8, 115u8,
+    // "trailing_zeros" (106..120)
+    116u8, 114u8, 97u8, 105u8, 108u8, 105u8, 110u8, 103u8, 95u8, 122u8, 101u8, 114u8, 111u8, 115u8,
+    // "count_ones" (120..130)
+    99u8, 111u8, 117u8, 110u8, 116u8, 95u8, 111u8, 110u8, 101u8, 115u8,
+    // "intrinsic" (130..139)
+    105u8, 110u8, 116u8, 114u8, 105u8, 110u8, 115u8, 105u8, 99u8,
+    // "saturating_add" (139..153)
+    115u8, 97u8, 116u8, 117u8, 114u8, 97u8, 116u8, 105u8, 110u8, 103u8, 95u8, 97u8, 100u8, 100u8,
+    // "saturating_sub" (153..167)
+    115u8, 97u8, 116u8, 117u8, 114u8, 97u8, 116u8, 105u8, 110u8, 103u8, 95u8, 115u8, 117u8, 98u8,
+    // "saturating_mul" (167..181)
+    115u8, 97u8, 116u8, 117u8, 114u8, 97u8, 116u8, 105u8, 110u8, 103u8, 95u8, 109u8, 117u8, 108u8,
+    // "swap_bytes" (181..191)
+    115u8, 119u8, 97u8, 112u8, 95u8, 98u8, 121u8, 116u8, 101u8, 115u8,
+    // "reverse_bits" (191..203)
+    114u8, 101u8, 118u8, 101u8, 114u8, 115u8, 101u8, 95u8, 98u8, 105u8, 116u8, 115u8,
+];
+
+fn core_name_eq(sv: view<StrView>, off: usize, n: usize) -> bool {
+    if sv.len != n || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let b = unsafe { *(sv.ptr + i) };
+        if b != CORE_INTRINSIC_BYTES[off + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Matches `op` or `op_<suffix>` (port of IS_OP macro in interp.c).
+fn core_name_is_op(sv: view<StrView>, off: usize, n: usize) -> bool {
+    if (sv.len) < n || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        let b = unsafe { *(sv.ptr + i) };
+        if b != CORE_INTRINSIC_BYTES[off + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    if sv.len == n {
+        return true;
+    }
+    let next_ch = unsafe { *(sv.ptr + n) };
+    next_ch == 95u8
+}
+
+// =================================================================================================
+// Core Intrinsic & Function Call Evaluation
+// =================================================================================================
+
+pub fn func_has_intrinsic_attr(ctx: view<InterpCtx>, func: *const HirItem) -> bool {
+    if (func as usize) == 0 || (ctx.interner as usize) == 0 {
+        return false;
+    }
+    let mut attr: *mut HirAttr = unsafe { (*func).attrs };
+    while (attr as usize) != 0 {
+        let aname = unsafe { interner_get(view(*ctx.interner), StrId { v: (*attr).name.v }) };
+        if core_name_eq(view(aname), 130, 9) {
+            return true;
+        }
+        if aname.len == 4 && (aname.ptr as usize) != 0 {
+            let b0 = unsafe { *aname.ptr };
+            let b1 = unsafe { *(aname.ptr + 1) };
+            let b2 = unsafe { *(aname.ptr + 2) };
+            let b3 = unsafe { *(aname.ptr + 3) };
+            if b0 == 108u8 && b1 == 97u8 && b2 == 110u8 && b3 == 103u8 {
+                let fid = unsafe { (*func).name.v };
+                if fid != 0u32 {
+                    let fname = unsafe { interner_get(view(*ctx.interner), StrId { v: fid }) };
+                    if interp_host_thread_intrinsic_kind(view(fname)) != HOST_INTR_NONE ||
+                       interp_host_aio_intrinsic_kind(view(fname)) != 0u8 {
+                        return true;
+                    }
+                }
+            }
+        }
+        attr = unsafe { (*attr).next };
+    }
+    false
+}
+
+pub fn eval_core_intrinsic(
+    ctx: mut_view<InterpCtx>,
+    func: *mut HirItem,
+    name: StrView,
+    args: *const u64,
+    args_vals: *mut InterpValue,
+    arg_count: usize,
+    out_ret: mut_view<InterpValue>
+) -> bool {
+    let a0_lo: u64 = if arg_count > 0 && (args as usize) != 0 { unsafe { *args } } else { 0u64 };
+    let a0_hi: u64 = if arg_count > 0 && (args_vals as usize) != 0 { unsafe { (*interp_val_at(args_vals, 0)).vals[1] } } else { 0u64 };
+    let a1_lo: u64 = if arg_count > 1 && (args as usize) != 0 { unsafe { *(args + 1) } } else { 0u64 };
+    let a1_hi: u64 = if arg_count > 1 && (args_vals as usize) != 0 { unsafe { (*interp_val_at(args_vals, 1)).vals[1] } } else { 0u64 };
+
+    if core_name_eq(view(name), 0, 6) {
+        if arg_count > 0 && a0_lo == 0u64 {
+            interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_ASSERT);
+            interp_comptime_user_panic(mut_view(*ctx));
+        }
+        out_ret.vals[0] = 0u64;
+        return true;
+    }
+    if core_name_eq(view(name), 6, 11) {
+        interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNREACHABLE);
+        interp_comptime_user_panic(mut_view(*ctx));
+        return true;
+    }
+    if core_name_eq(view(name), 17, 5) {
+        if arg_count > 0 && a0_hi > 0u64 && a0_lo != 0u64 {
+            let resolved = interp_resolve_synth_ptr(mut_view(*ctx), a0_lo);
+            let mptr = if (resolved as usize) != 0 { resolved as *const u8 } else { a0_lo as *const u8 };
+            interp_panic_sv(mut_view(*ctx), StrView { ptr: mptr, len: a0_hi as usize });
+        } else if arg_count > 0 && a0_hi == 0u64 && (args_vals as usize) != 0 {
+            // T576: `panic("")` reports and records the empty text, not `explicit panic`.
+            interp_panic_sv(mut_view(*ctx), StrView { ptr: 0 as *const u8, len: 0 });
+        } else {
+            interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_PANIC);
+        }
+        interp_comptime_user_panic(mut_view(*ctx));
+        return true;
+    }
+
+    let mut bits: i32 = 64;
+    let mut is_signed = false;
+    if (ctx.thir as usize) != 0 {
+        let fn_ty_ptr = unsafe { thir_get_item_type(view(*ctx.thir), func as *const HirItem) };
+        if (fn_ty_ptr as usize) != 0 {
+            let fn_ty_id = TypeId { v: unsafe { (*fn_ty_ptr).v } };
+            let fn_ty = unsafe { type_get(view((*ctx.thir).interner), fn_ty_id) };
+            if (fn_ty as usize) != 0 && (unsafe { (*fn_ty).kind }) == TY_FN && (unsafe { (*fn_ty).ret_type.v }) != 0u32 && (unsafe { (*fn_ty).param_count }) > 0 {
+                let p0_id = TypeId { v: unsafe { (*typeid_at((*fn_ty).param_types, 0)).v } };
+                let op_ty = unsafe { type_get(view((*ctx.thir).interner), p0_id) };
+                if (op_ty as usize) != 0 {
+                    let ok = unsafe { (*op_ty).kind };
+                    if ok == TY_I8 || ok == TY_U8 {
+                        bits = 8;
+                    } else if ok == TY_I16 || ok == TY_U16 {
+                        bits = 16;
+                    } else if ok == TY_I32 || ok == TY_U32 {
+                        bits = 32;
+                    } else if ok == TY_I128 || ok == TY_U128 {
+                        bits = 128;
+                    } else {
+                        bits = 64;
+                    }
+                    is_signed = (ok == TY_I8 || ok == TY_I16 || ok == TY_I32 || ok == TY_I64 || ok == TY_I128 || ok == TY_ISIZE);
+                }
+            }
+        }
+    }
+    let mask = bit_mask_u64(bits);
+    let u_bits = bits as u64;
+
+    if core_name_is_op(view(name), 22, 12) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let r_lo = u128_add_raw(a0_lo, a0_hi, a1_lo, a1_hi, false, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else {
+                let r = w_add_u64(a0_lo, a1_lo);
+                out_ret.vals[0] = r & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 34, 12) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let r_lo = u128_sub_raw(a0_lo, a0_hi, a1_lo, a1_hi, false, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else {
+                let r = w_sub_u64(a0_lo, a1_lo);
+                out_ret.vals[0] = r & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 46, 12) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let r_lo = u128_mul_raw(a0_lo, a0_hi, a1_lo, a1_hi, false, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else {
+                let r = w_mul_u64(a0_lo, a1_lo);
+                out_ret.vals[0] = r & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 58, 12) {
+        if arg_count == 1 {
+            if bits == 128 {
+                let r_lo = u128_neg_raw(a0_lo, a0_hi, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else {
+                let r = w_neg_u64(a0_lo);
+                out_ret.vals[0] = r & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 70, 11) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let r_lo = u128_rotate_left_raw(a0_lo, a0_hi, a1_lo, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else {
+                let v = a0_lo & mask;
+                let n = (a1_lo & 0xFFFFFFFFu64) % u_bits;
+                if n == 0u64 {
+                    out_ret.vals[0] = v;
+                } else {
+                    out_ret.vals[0] = ((v << n) | (v >> (u_bits - n))) & mask;
+                }
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 81, 12) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let r_lo = u128_rotate_right_raw(a0_lo, a0_hi, a1_lo, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else {
+                let v = a0_lo & mask;
+                let n = (a1_lo & 0xFFFFFFFFu64) % u_bits;
+                if n == 0u64 {
+                    out_ret.vals[0] = v;
+                } else {
+                    out_ret.vals[0] = ((v >> n) | (v << (u_bits - n))) & mask;
+                }
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 93, 13) {
+        if arg_count == 1 {
+            if bits == 128 {
+                out_ret.vals[0] = u128_leading_zeros_raw(a0_lo, a0_hi) as u64;
+            } else {
+                let val = a0_lo & mask;
+                if val == 0u64 {
+                    out_ret.vals[0] = u_bits;
+                } else {
+                    let mut lz: u64 = 0u64;
+                    let mut i: i32 = bits - 1;
+                    while i >= 0 {
+                        if ((val >> (i as u64)) & 1u64) != 0u64 {
+                            break;
+                        }
+                        lz = lz + 1u64;
+                        i = i - 1;
+                    }
+                    out_ret.vals[0] = lz;
+                }
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 106, 14) {
+        if arg_count == 1 {
+            if bits == 128 {
+                out_ret.vals[0] = u128_trailing_zeros_raw(a0_lo, a0_hi) as u64;
+            } else {
+                let val = a0_lo & mask;
+                if val == 0u64 {
+                    out_ret.vals[0] = u_bits;
+                } else {
+                    let mut tz: u64 = 0u64;
+                    let mut i: i32 = 0;
+                    while i < bits {
+                        if ((val >> (i as u64)) & 1u64) != 0u64 {
+                            break;
+                        }
+                        tz = tz + 1u64;
+                        i = i + 1;
+                    }
+                    out_ret.vals[0] = tz;
+                }
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 120, 10) {
+        if arg_count == 1 {
+            if bits == 128 {
+                out_ret.vals[0] = u128_count_ones_raw(a0_lo, a0_hi) as u64;
+            } else {
+                let val = a0_lo & mask;
+                let mut ones: u64 = 0u64;
+                let mut i: i32 = 0;
+                while i < bits {
+                    if ((val >> (i as u64)) & 1u64) != 0u64 {
+                        ones = ones + 1u64;
+                    }
+                    i = i + 1;
+                }
+                out_ret.vals[0] = ones;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 130, 14) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let mut r_lo = u128_add_raw(a0_lo, a0_hi, a1_lo, a1_hi, is_signed, mut_view(*ctx));
+                let mut r_hi = ctx.val_hi;
+                let overflow = ctx.val_ovf;
+                if overflow {
+                    if is_signed {
+                        let sign_a = (a0_hi >> 63u64) & 1u64;
+                        if sign_a == 0u64 {
+                            r_lo = 0xFFFFFFFFFFFFFFFFu64;
+                            r_hi = 0x7FFFFFFFFFFFFFFFu64;
+                        } else {
+                            r_lo = 0u64;
+                            r_hi = 0x8000000000000000u64;
+                        }
+                    } else {
+                        r_lo = 0xFFFFFFFFFFFFFFFFu64;
+                        r_hi = 0xFFFFFFFFFFFFFFFFu64;
+                    }
+                }
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = r_hi;
+            } else if is_signed {
+                let ua = sign_extend_u64(a0_lo, bits);
+                let ub = sign_extend_u64(a1_lo, bits);
+                let sign_a = (ua >> 63u64) & 1u64;
+                let sign_b = (ub >> 63u64) & 1u64;
+                let mut ur = w_add_u64(ua, ub);
+                let sign_r = (ur >> 63u64) & 1u64;
+                let mut overflow = (sign_a == sign_b) && (sign_r != sign_a);
+                if bits < 64 && !overflow {
+                    if sign_extend_u64(ur, bits) != ur {
+                        overflow = true;
+                    }
+                }
+                if overflow {
+                    if sign_a == 0u64 {
+                        ur = (1u64 << ((bits - 1) as u64)) - 1u64;
+                    } else {
+                        ur = sign_extend_u64(1u64 << ((bits - 1) as u64), bits);
+                    }
+                }
+                out_ret.vals[0] = ur & mask;
+            } else {
+                let ua = a0_lo & mask;
+                let ub = a1_lo & mask;
+                let mut overflow = false;
+                let mut ur = w_add_u64_ovf(ua, ub, mut_view(overflow));
+                if bits < 64 && ur > mask {
+                    overflow = true;
+                }
+                if overflow {
+                    ur = mask;
+                }
+                out_ret.vals[0] = ur & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 144, 14) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let mut r_lo = u128_sub_raw(a0_lo, a0_hi, a1_lo, a1_hi, is_signed, mut_view(*ctx));
+                let mut r_hi = ctx.val_hi;
+                let overflow = ctx.val_ovf;
+                if overflow {
+                    if is_signed {
+                        let sign_a = (a0_hi >> 63u64) & 1u64;
+                        if sign_a == 0u64 {
+                            r_lo = 0xFFFFFFFFFFFFFFFFu64;
+                            r_hi = 0x7FFFFFFFFFFFFFFFu64;
+                        } else {
+                            r_lo = 0u64;
+                            r_hi = 0x8000000000000000u64;
+                        }
+                    } else {
+                        r_lo = 0u64;
+                        r_hi = 0u64;
+                    }
+                }
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = r_hi;
+            } else if is_signed {
+                let ua = sign_extend_u64(a0_lo, bits);
+                let ub = sign_extend_u64(a1_lo, bits);
+                let sign_a = (ua >> 63u64) & 1u64;
+                let sign_b = (ub >> 63u64) & 1u64;
+                let mut ur = w_sub_u64(ua, ub);
+                let sign_r = (ur >> 63u64) & 1u64;
+                let mut overflow = (sign_a != sign_b) && (sign_r != sign_a);
+                if bits < 64 && !overflow {
+                    if sign_extend_u64(ur, bits) != ur {
+                        overflow = true;
+                    }
+                }
+                if overflow {
+                    if sign_a == 0u64 {
+                        ur = (1u64 << ((bits - 1) as u64)) - 1u64;
+                    } else {
+                        ur = sign_extend_u64(1u64 << ((bits - 1) as u64), bits);
+                    }
+                }
+                out_ret.vals[0] = ur & mask;
+            } else {
+                let ua = a0_lo & mask;
+                let ub = a1_lo & mask;
+                let mut overflow = false;
+                let mut ur = w_sub_u64_ovf(ua, ub, mut_view(overflow));
+                if overflow {
+                    ur = 0u64;
+                }
+                out_ret.vals[0] = ur & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 158, 14) {
+        if arg_count == 2 {
+            if bits == 128 {
+                let mut r_lo = u128_mul_raw(a0_lo, a0_hi, a1_lo, a1_hi, is_signed, mut_view(*ctx));
+                let mut r_hi = ctx.val_hi;
+                let overflow = ctx.val_ovf;
+                if overflow {
+                    if is_signed {
+                        let sign_a = (a0_hi >> 63u64) & 1u64;
+                        let sign_b = (a1_hi >> 63u64) & 1u64;
+                        if sign_a == sign_b {
+                            r_lo = 0xFFFFFFFFFFFFFFFFu64;
+                            r_hi = 0x7FFFFFFFFFFFFFFFu64;
+                        } else {
+                            r_lo = 0u64;
+                            r_hi = 0x8000000000000000u64;
+                        }
+                    } else {
+                        r_lo = 0xFFFFFFFFFFFFFFFFu64;
+                        r_hi = 0xFFFFFFFFFFFFFFFFu64;
+                    }
+                }
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = r_hi;
+            } else if is_signed {
+                let ua = sign_extend_u64(a0_lo, bits);
+                let ub = sign_extend_u64(a1_lo, bits);
+                let sign_a = (ua >> 63u64) & 1u64;
+                let sign_b = (ub >> 63u64) & 1u64;
+                let abs_a: u64 = if sign_a != 0u64 { w_neg_u64(ua) } else { ua };
+                let abs_b: u64 = if sign_b != 0u64 { w_neg_u64(ub) } else { ub };
+                let mut abs_ovf = false;
+                let abs_prod = w_mul_u64_ovf(abs_a, abs_b, mut_view(abs_ovf));
+                let mut ur = w_mul_u64(ua, ub);
+                let mut overflow = false;
+                if ua != 0u64 && ub != 0u64 {
+                    if abs_ovf {
+                        overflow = true;
+                    } else if sign_a == sign_b {
+                        overflow = abs_prod > 0x7FFFFFFFFFFFFFFFu64;
+                    } else {
+                        overflow = abs_prod > 0x8000000000000000u64;
+                    }
+                }
+                if bits < 64 && !overflow {
+                    if sign_extend_u64(ur, bits) != ur {
+                        overflow = true;
+                    }
+                }
+                if overflow {
+                    if sign_a == sign_b {
+                        ur = (1u64 << ((bits - 1) as u64)) - 1u64;
+                    } else {
+                        ur = sign_extend_u64(1u64 << ((bits - 1) as u64), bits);
+                    }
+                }
+                out_ret.vals[0] = ur & mask;
+            } else {
+                let ua = a0_lo & mask;
+                let ub = a1_lo & mask;
+                let mut overflow = false;
+                let mut ur = w_mul_u64_ovf(ua, ub, mut_view(overflow));
+                if bits < 64 && ur > mask {
+                    overflow = true;
+                }
+                if overflow {
+                    ur = mask;
+                }
+                out_ret.vals[0] = ur & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 172, 10) {
+        if arg_count == 1 {
+            if bits == 128 {
+                let r_lo = u128_swap_bytes_raw(a0_lo, a0_hi, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else if bits == 64 {
+                out_ret.vals[0] = u64_swap_bytes(a0_lo);
+            } else if bits == 32 {
+                let v = a0_lo & mask;
+                let b0 = (v & 0xFFu64) << 24u64;
+                let b1 = ((v >> 8u64) & 0xFFu64) << 16u64;
+                let b2 = ((v >> 16u64) & 0xFFu64) << 8u64;
+                let b3 = (v >> 24u64) & 0xFFu64;
+                out_ret.vals[0] = b0 | b1 | b2 | b3;
+            } else if bits == 16 {
+                let v = a0_lo & mask;
+                let b0 = (v & 0xFFu64) << 8u64;
+                let b1 = (v >> 8u64) & 0xFFu64;
+                out_ret.vals[0] = b0 | b1;
+            } else {
+                out_ret.vals[0] = a0_lo & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 182, 12) {
+        if arg_count == 1 {
+            if bits == 128 {
+                let r_lo = u128_reverse_bits_raw(a0_lo, a0_hi, mut_view(*ctx));
+                out_ret.vals[0] = r_lo;
+                out_ret.vals[1] = ctx.val_hi;
+            } else {
+                let rev64 = u64_reverse_bits(a0_lo & mask);
+                out_ret.vals[0] = (rev64 >> ((64 - bits) as u64)) & mask;
+            }
+        }
+        return true;
+    }
+    if core_name_is_op(view(name), 194, 9) {
+        interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_PANIC);
+        interp_comptime_user_panic(mut_view(*ctx));
+        return true;
+    }
+    false
+}
+
+// T477 (SPEC-44 AXS-CPU-023): deterministic CPUID / XGETBV simulation and target-feature trap.
+// "cpuid_count" (0..11), "xgetbv" (11..17), "unsupported target feature in --interp-cpu-features" (17..68).
+pub const INTERP_ARCH_STR_BYTES: [68]u8 = [
+    99u8, 112u8, 117u8, 105u8, 100u8, 95u8, 99u8, 111u8, 117u8, 110u8, 116u8,
+    120u8, 103u8, 101u8, 116u8, 98u8, 118u8,
+    117u8, 110u8, 115u8, 117u8, 112u8, 112u8, 111u8, 114u8, 116u8, 101u8, 100u8, 32u8,
+    116u8, 97u8, 114u8, 103u8, 101u8, 116u8, 32u8,
+    102u8, 101u8, 97u8, 116u8, 117u8, 114u8, 101u8, 32u8,
+    105u8, 110u8, 32u8,
+    45u8, 45u8, 105u8, 110u8, 116u8, 101u8, 114u8, 112u8, 45u8,
+    99u8, 112u8, 117u8, 45u8,
+    102u8, 101u8, 97u8, 116u8, 117u8, 114u8, 101u8, 115u8,
+];
+
+fn interp_arch_sv_eq(sv: view<StrView>, off: usize, n: usize) -> bool {
+    if sv.len != n || (sv.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *(sv.ptr + i) }) != INTERP_ARCH_STR_BYTES[off + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn interp_sim_cpuid_count(feats: u64, leaf: u32, subleaf: u32, out_ret_ptr: *mut u8) {
+    let mut eax: u32 = 0u32;
+    let mut ebx: u32 = 0u32;
+    let mut ecx: u32 = 0u32;
+    let mut edx: u32 = 0u32;
+
+    if leaf == 0u32 {
+        eax = 7u32;
+        ebx = 0x6F697841u32; // "Axio"
+        edx = 0x61724F6Du32; // "mOra"
+        ecx = 0x20656C63u32; // "cle "
+    } else if leaf == 1u32 {
+        if (feats & (1u64 << 0u64)) != 0u64 { edx = edx | (1u32 << 25u32); } // sse
+        if (feats & (1u64 << 1u64)) != 0u64 { edx = edx | (1u32 << 26u32); } // sse2
+        if (feats & (1u64 << 2u64)) != 0u64 { ecx = ecx | (1u32 << 0u32); }  // sse3
+        if (feats & (1u64 << 3u64)) != 0u64 { ecx = ecx | (1u32 << 9u32); }  // ssse3
+        if (feats & (1u64 << 12u64)) != 0u64 { ecx = ecx | (1u32 << 12u32); } // fma
+        if (feats & (1u64 << 4u64)) != 0u64 { ecx = ecx | (1u32 << 19u32); } // sse4.1
+        if (feats & (1u64 << 5u64)) != 0u64 { ecx = ecx | (1u32 << 20u32); } // sse4.2
+        if (feats & (1u64 << 6u64)) != 0u64 { ecx = ecx | (1u32 << 23u32); } // popcnt
+        // XSAVE (26) + OSXSAVE (27) always reported so XGETBV(0) XCR0 gate is exercised deterministically.
+        ecx = ecx | (1u32 << 26u32) | (1u32 << 27u32);
+        if (feats & (1u64 << 10u64)) != 0u64 { ecx = ecx | (1u32 << 28u32); } // avx
+    } else if leaf == 7u32 && subleaf == 0u32 {
+        if (feats & (1u64 << 8u64)) != 0u64 { ebx = ebx | (1u32 << 3u32); }   // bmi1
+        if (feats & (1u64 << 11u64)) != 0u64 { ebx = ebx | (1u32 << 5u32); }  // avx2
+        if (feats & (1u64 << 9u64)) != 0u64 { ebx = ebx | (1u32 << 8u32); }   // bmi2
+        if (feats & (1u64 << 13u64)) != 0u64 { ebx = ebx | (1u32 << 16u32); } // avx512f
+    } else if leaf == 0x8000_0000u32 {
+        eax = 0x8000_0001u32;
+    } else if leaf == 0x8000_0001u32 {
+        if (feats & (1u64 << 7u64)) != 0u64 { ecx = ecx | (1u32 << 5u32); }   // lzcnt
+    }
+
+    if (out_ret_ptr as usize) != 0 {
+        unsafe {
+            *(out_ret_ptr as *mut u32) = eax;
+            *((out_ret_ptr + 4) as *mut u32) = ebx;
+            *((out_ret_ptr + 8) as *mut u32) = ecx;
+            *((out_ret_ptr + 12) as *mut u32) = edx;
+        }
+    }
+}
+
+fn interp_sim_xgetbv(feats: u64, xcr: u32) -> u64 {
+    if xcr != 0u32 {
+        return 0u64;
+    }
+    if (feats & (1u64 << 13u64)) != 0u64 {
+        return 0xE7u64; // x87 + XMM + YMM + opmask + ZMM_Hi256 + Hi16_ZMM
+    }
+    if (feats & (1u64 << 10u64)) != 0u64 {
+        return 0x07u64; // x87 + XMM + YMM
+    }
+    0x03u64 // x87 + XMM only
+}
+
+pub fn interp_try_eval_arch_cpuid_xgetbv(
+    ctx: mut_view<InterpCtx>,
+    func: *mut HirItem,
+    args_raw: *mut InterpValue,
+    arg_count: usize,
+    out_ret_ptr: *mut u8,
+    out_ret_size: usize
+) -> bool {
+    if (ctx.interner as usize) == 0 || (func as usize) == 0 {
+        return false;
+    }
+    let name_id = unsafe { (*func).name.v };
+    if name_id == 0u32 {
+        return false;
+    }
+    let name = unsafe { interner_get(view(*ctx.interner), StrId { v: name_id }) };
+    if arg_count == 2 && out_ret_size >= 16 && interp_arch_sv_eq(view(name), 0, 11) {
+        let mut leaf: u32 = 0u32;
+        let mut subleaf: u32 = 0u32;
+        if (args_raw as usize) != 0 {
+            leaf = unsafe { (*interp_val_at(args_raw, 0)).vals[0] as u32 };
+            subleaf = unsafe { (*interp_val_at(args_raw, 1)).vals[0] as u32 };
+        }
+        interp_sim_cpuid_count(ctx.cpu_features, leaf, subleaf, out_ret_ptr);
+        return true;
+    }
+    if arg_count == 1 && out_ret_size >= 8 && interp_arch_sv_eq(view(name), 11, 6) {
+        let mut xcr: u32 = 0u32;
+        if (args_raw as usize) != 0 {
+            xcr = unsafe { (*interp_val_at(args_raw, 0)).vals[0] as u32 };
+        }
+        let val = interp_sim_xgetbv(ctx.cpu_features, xcr);
+        if (out_ret_ptr as usize) != 0 {
+            unsafe { *(out_ret_ptr as *mut u64) = val; }
+        }
+        return true;
+    }
+    false
+}
+
+// T522 (SPEC-54 AXS-PAN-004): `std.panic.catch_unwind` and `std.panic.resume_unwind` oracle intrinsics.
+pub fn interp_sv_is_str(sv: view<StrView>, s: str) -> bool {
+    let raw: StrView = unsafe { *(address_of(s) as *const StrView) };
+    if sv.len != raw.len || (sv.ptr as usize) == 0 || (raw.ptr as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < raw.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(raw.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// T577: offsets of `Ok(v)` / `Err(e)` and the size of `v` in the concrete `Result<T, PanicError>` of a `catch_unwind`
+// call (shared by the direct oracle path and the cooperative scheduler).
+pub fn interp_catch_result_layout(
+    ctx: view<InterpCtx>,
+    dest_ty: TypeId,
+    ok_off: mut_view<usize>,
+    err_off: mut_view<usize>,
+    ok_sz: mut_view<usize>
+) {
+    if dest_ty.v != 0u32 && (ctx.thir as usize) != 0 {
+        let dt = unsafe { type_get(view((*ctx.thir).interner), TypeId { v: dest_ty.v }) };
+        if (dt as usize) != 0 && (unsafe { (*dt).kind }) == TY_ENUM {
+            *ok_off = unsafe { type_enum_field_offset(TypeId { v: dest_ty.v }, 0u32, 0, view((*ctx.thir).interner)) } as usize;
+            *err_off = unsafe { type_enum_field_offset(TypeId { v: dest_ty.v }, 1u32, 0, view((*ctx.thir).interner)) } as usize;
+            let vcounts = unsafe { (*dt).variant_field_counts };
+            let vfields = unsafe { (*dt).variant_fields };
+            if (vcounts as usize) != 0 && (vfields as usize) != 0 && (unsafe { *usize_at(vcounts, 0) }) > 0 {
+                let vf0 = unsafe { *typeid_ptr_at(vfields, 0) };
+                let ok_ty = TypeId { v: unsafe { (*typeid_at(vf0, 0)).v } };
+                *ok_sz = unsafe { type_size(ok_ty, view((*ctx.thir).interner)) } as usize;
+            }
+        }
+    }
+}
+
+// T577: writes `Result.Err(PanicError { message, file, line, col })` (discriminant 1 at offset 0, the error at `err_off`)
+// carrying a copy of the panic message `mptr[0..mlen]`.
+pub fn interp_catch_write_err(
+    ctx: mut_view<InterpCtx>,
+    dest_ptr: *mut u8,
+    dest_sz: usize,
+    err_off: usize,
+    mptr: *const u8,
+    mlen: usize
+) {
+    let mut msg_synth: u64 = 0u64;
+    if mlen > 0 && (mptr as usize) != 0 {
+        let msg_copy = arena_alloc_raw(mut_view(ctx.arena), mlen + 1, 1);
+        unsafe {
+            interp_copy_bytes(msg_copy, mptr, mlen);
+            *(msg_copy + mlen) = 0u8;
+        }
+        let reg_a = interp_register_alloc(mut_view(*ctx), msg_copy, (mlen + 1) as u64, 1u32, 0);
+        if (reg_a as usize) != 0 {
+            msg_synth = unsafe { (*reg_a).base_addr };
+        }
+    }
+    if (dest_ptr as usize) != 0 && dest_sz >= 4 {
+        unsafe {
+            *(dest_ptr as *mut u32) = 1u32;
+            if err_off + 40 <= dest_sz {
+                let ep = dest_ptr + err_off;
+                interp_zero_bytes(ep, 40);
+                *(ep as *mut u64) = msg_synth;
+                *((ep + 8) as *mut u64) = mlen as u64;
+            }
+        }
+    }
+}
+
+pub fn interp_try_eval_panic_intrinsic(
+    ctx: mut_view<InterpCtx>,
+    callee: *mut HirItem,
+    call_args: *mut InterpValue,
+    total_args: usize,
+    dest_ty: TypeId,
+    dest_ptr: *mut u8,
+    dest_sz: usize
+) -> bool {
+    if (callee as usize) == 0 || (ctx.interner as usize) == 0 {
+        return false;
+    }
+    if !func_has_intrinsic_attr(view(*ctx), callee as *const HirItem) {
+        return false;
+    }
+    let name = unsafe { interner_get(view(*ctx.interner), StrId { v: (*callee).name.v }) };
+    if interp_sv_is_str(view(name), "resume_unwind") {
+        if total_args > 0 && (call_args as usize) != 0 {
+            let av = unsafe { interp_val_at(call_args, 0) };
+            let mptr_raw = unsafe { (*av).vals[0] };
+            let mlen = unsafe { (*av).vals[1] } as usize;
+            if mlen > 0 && mptr_raw != 0u64 {
+                let res = interp_resolve_synth_ptr(mut_view(*ctx), mptr_raw);
+                let mptr = if (res as usize) != 0 { res as *const u8 } else { mptr_raw as *const u8 };
+                interp_panic_sv(mut_view(*ctx), StrView { ptr: mptr, len: mlen });
+            } else {
+                interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_PANIC);
+            }
+        } else {
+            interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_PANIC);
+        }
+        return true;
+    }
+    if !interp_sv_is_str(view(name), "catch_unwind") {
+        return false;
+    }
+    if total_args == 0 || (call_args as usize) == 0 {
+        interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
+        return true;
+    }
+    let f_sym = unsafe { (*interp_val_at(call_args, 0)).vals[0] };
+    let f_item = find_func_by_symbol(view(*ctx), f_sym);
+    if (f_item as usize) == 0 {
+        interp_panic(mut_view(*ctx), INTERP_MSG_PANIC_UNRESOLVED_CALL);
+        return true;
+    }
+
+    // Determine Result<T, PanicError> variant layout from concrete dest_ty.
+    let mut ok_off: usize = 8;
+    let mut err_off: usize = 8;
+    let mut ok_sz: usize = 8;
+    interp_catch_result_layout(view(*ctx), dest_ty, mut_view(ok_off), mut_view(err_off), mut_view(ok_sz));
+
+    let prev_failed = ctx.failed;
+    let prev_panicked = ctx.has_panicked;
+    let prev_unwinding = ctx.unwinding;
+    let prev_unwinding_count = ctx.unwinding_count;
+    let prev_exit_code = ctx.exit_code;
+    let prev_panic_ptr = ctx.panic_msg_ptr;
+    let prev_panic_len = ctx.panic_msg_len;
+
+    ctx.failed = false;
+    ctx.has_panicked = false;
+    ctx.unwinding = false;
+    ctx.unwinding_count = 0u32;
+
+    let ok_alloc_sz: usize = if ok_sz > size_of<InterpValue>() { ok_sz } else { size_of<InterpValue>() };
+    let ok_buf = unsafe { heap_alloc(ok_alloc_sz, 16) };
+    unsafe {
+        interp_zero_bytes(ok_buf, ok_alloc_sz);
+    }
+
+    eval_call_into(mut_view(*ctx), f_item, 0 as *mut InterpValue, 0, ok_buf, ok_alloc_sz);
+
+    let is_unwind_mode = !ctx.is_comptime && (ctx.thir as usize) != 0 &&
+        (unsafe { (*ctx.thir).interner.panic_strategy }) == TY_PANIC_UNWIND;
+
+    if !ctx.failed && !ctx.has_panicked {
+        // Result.Ok(v): discriminant 0 at offset 0, v at ok_off.
+        if (dest_ptr as usize) != 0 && dest_sz >= 4 {
+            unsafe {
+                *(dest_ptr as *mut u32) = 0u32;
+                if ok_sz > 0 && ok_off + ok_sz <= dest_sz {
+                    interp_copy_bytes(dest_ptr + ok_off, ok_buf as *const u8, ok_sz);
+                }
+            }
+        }
+        ctx.failed = prev_failed;
+        ctx.has_panicked = prev_panicked;
+        ctx.unwinding = prev_unwinding;
+        ctx.unwinding_count = prev_unwinding_count;
+        ctx.exit_code = prev_exit_code;
+        ctx.panic_msg_ptr = prev_panic_ptr;
+        ctx.panic_msg_len = prev_panic_len;
+    } else if ctx.has_panicked && !ctx.fatal_abort && is_unwind_mode {
+        // Result.Err(PanicError { message, file, line, col }): discriminant 1 at offset 0, PanicError at err_off.
+        interp_catch_write_err(mut_view(*ctx), dest_ptr, dest_sz, err_off, ctx.panic_msg_ptr, ctx.panic_msg_len);
+        ctx.failed = prev_failed;
+        ctx.has_panicked = prev_panicked;
+        ctx.unwinding = prev_unwinding;
+        ctx.unwinding_count = prev_unwinding_count;
+        ctx.exit_code = prev_exit_code;
+        ctx.panic_msg_ptr = prev_panic_ptr;
+        ctx.panic_msg_len = prev_panic_len;
+    }
+
+    unsafe {
+        heap_free(ok_buf, ok_alloc_sz, 16);
+    }
+    true
+}
+

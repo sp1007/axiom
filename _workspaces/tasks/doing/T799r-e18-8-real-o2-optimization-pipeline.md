@@ -10,7 +10,7 @@ depends: [T799l, T799j]
 priority: 11
 status: doing
 attempts: 1
-paths: [compiler/driver/opts.ax, compiler/driver/pipeline.ax, compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/opt, tests/run/opt_o2_pipeline]
+paths: [compiler/driver/opts.ax, compiler/driver/pipeline.ax, compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/opt, tests/run/opt_o2_pipeline, tests/mc/isel_peephole/isel_peephole_mi.mi]
 spec: [spec/SPEC-76-perf-tuning-contract.md, _workspaces/reports/T799j-codegen.md]
 covers: [REQ-OPT-292, REQ-OPT-293, REQ-OPT-294]
 timeout_min: 300

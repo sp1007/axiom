@@ -72,6 +72,11 @@ Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archchec
 | `compiler/hir/` | High-level IR definitions and AST-to-HIR lowering | `lower_ast`, `hir_postprocess_items` | `hir` | Core |
 | `compiler/incremental/` | Four-tier 128-bit fingerprinting & incremental action cache | `fp_stream_new`, `inc_cache_compute_action_digest` | `driver` (query/cache) | Core |
 | `compiler/interp/` | Deterministic MIR interpreter & host-intrinsic oracle | `interp_tls_cleanup`, `mir_body_map_init` | `interp` | Core |
+| `compiler/interp/exec/intrinsics.ax` | MIR interpreter split seam: core intrinsic evaluation, CPUID/XGETBV simulation & `catch_unwind`/panic intrinsics | `eval_core_intrinsic`, `interp_try_eval_arch_cpuid_xgetbv`, `interp_try_eval_panic_intrinsic` | `interp` | Core |
+| `compiler/interp/exec/reflect.ax` | MIR interpreter compile-time reflection intrinsics (`@reflect_intrinsic`, SPEC-61) | `interp_reflect_call`, `interp_reflect_is_intrinsic` | `interp` | Core |
+| `compiler/interp/exec/sched.ax` | MIR interpreter split seam: cooperative thread/task/fiber scheduler, concurrent pairs, futexes, AIO waiters & unwind routing | `interp_classify_thread_fn`, `exec_task_terminator`, `sched_run_main` | `interp` | Core |
+| `compiler/interp/exec/simd.ax` | MIR interpreter split seam: lane-by-lane `Vector<T, N>` / `Mask<N>` SIMD evaluator (SPEC-42) | `exec_assign_simd` | `interp` | Core |
+| `compiler/interp/exec/stmt.ax` | MIR interpreter split seam: assign/rvalue/atomic/builtin statement execution & dynamic capability locks | `exec_single_mir_stmt`, `exec_assign_binop`, `exec_atomic_stmt`, `exec_builtin_call` | `interp` | Core |
 | `compiler/interp_opt/` | Session wiring for comptime eval, MIR opt, and MIR interpreter | `session_run_interp`, `session_opt_body` | `interp\|opt` (session) | Session |
 | `compiler/kernel/` | Arenas, dynamic arrays, hashing, IDs, string interner | `arena_new`, `raw_dynarray_new`, `ax_hasher_new` | `kernel` | Core |
 | `compiler/kernel_source_diag/` | `CompilerSession` definition & source/diagnostic session API | `session_new`, `session_init` | `kernel`/`source`/`diag` (session) | Session |
