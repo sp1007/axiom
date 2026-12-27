@@ -1,0 +1,419 @@
+module std.sys.linux.fiber
+
+// Native backing of host.fiber_create / fiber_resume / fiber_yield / fiber_destroy on x86_64-linux
+// (SPEC-80 AXS-ELFS-048, SPEC-34 AXS-EXEC-055, ADR-0068 D2, T651k).
+//
+// Stacks are allocated with SYS_mmap (9) plus a PROT_NONE guard page via SYS_mprotect (10).
+// Context switching saves and restores ALL registers preserved by the Axiom calling convention
+// (ADR-0068 D2, matching Win64): rbx, rbp, rsi, rdi, r12..r15, rsp, rip, and xmm6..xmm15
+// (240 bytes total) — NOT the shorter SysV callee-saved list.
+//
+// Panic containment mirrors std/sys/windows/fiber.ax: on the first resume the fiber layer
+// ensures the thread runtime is initialized, then chains its panic hook ahead of the previous
+// hook (__ax_panic_hook_set). A panic on a user fiber marks the slot Panicked and switches back
+// to the resumer, whose fiber_resume returns 2. A panic outside a user fiber delegates to the
+// previously installed hook (std.sys.linux.thread's containment hook).
+
+use std.sys.linux.syscall.syscall1
+use std.sys.linux.syscall.syscall2
+use std.sys.linux.syscall.syscall3
+use std.sys.linux.syscall.syscall6
+use std.sys.linux.syscall.sys_is_error
+use std.sys.linux.thread.__ax_host_thread_current_id
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
+
+extern "C" {
+    fn __ax_panic_hook_set(hook: usize) -> usize;
+}
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+
+const SYS_MMAP: i64 = 9i64;
+const SYS_MPROTECT: i64 = 10i64;
+const SYS_MUNMAP: i64 = 11i64;
+const SYS_GETTID: i64 = 186i64;
+
+const PROT_NONE: i64 = 0i64;
+const PROT_READ_WRITE: i64 = 3i64;
+const MAP_PRIVATE_ANON: i64 = 0x22i64;
+const MAP_STACK_FLAGS: i64 = 0x24022i64; // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK
+
+const PAGE_SIZE: usize = 4096;
+const DEFAULT_STACK_RESERVE: usize = 262144;
+const MIN_STACK_SIZE: usize = 65536;
+
+const FIBER_ST_SUSPENDED: u32 = 0u32;
+const FIBER_ST_RUNNING: u32 = 1u32;
+const FIBER_ST_COMPLETED: u32 = 2u32;
+const FIBER_ST_PANICKED: u32 = 3u32;
+
+// 240-byte register save area matching the Axiom calling convention (ADR-0068 D2):
+//   0x00: rbx  0x08: rbp  0x10: rsi  0x18: rdi
+//   0x20: r12  0x28: r13  0x30: r14  0x38: r15
+//   0x40: rsp  0x48: rip
+//   0x50..0xEF: xmm6..xmm15 (10 x 16 bytes)
+@repr(C)
+struct LinuxFiberCtx {
+    rbx: u64,
+    rbp: u64,
+    rsi: u64,
+    rdi: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rsp: u64,
+    rip: u64,
+    xmm: [20]u64,
+}
+
+@repr(C)
+struct LinuxFiberSlot {
+    in_use: u32,
+    status: u32,
+    generation: u32,
+    owner_tid: u32,
+    entry: fn(*mut u8) -> i64,
+    ctx: *mut u8,
+    stack_base: usize,
+    stack_total: usize,
+    caller_ctx: *mut LinuxFiberCtx,
+    prev_cur: *mut LinuxFiberSlot,
+    yield_or_ret: i64,
+    resume_arg: i64,
+    ctx_buf: LinuxFiberCtx,
+}
+
+// Per-thread fiber state.
+@thread_local
+static mut FIBER_TABLE: *mut *mut LinuxFiberSlot = 0 as *mut *mut LinuxFiberSlot;
+@thread_local
+static mut FIBER_TABLE_CAP: usize = 0;
+@thread_local
+static mut FIBER_CUR: *mut LinuxFiberSlot = 0 as *mut LinuxFiberSlot;
+@thread_local
+static mut FIBER_ROOT_CTX: *mut LinuxFiberCtx = 0 as *mut LinuxFiberCtx;
+
+// Process-wide panic hook registration: 0 = unset, 1 = installing, 2 = installed.
+static mut FIBER_PANIC_HOOK_STATE: Atomic<u32> = Atomic { v: 0u32 };
+static mut FIBER_PREV_PANIC_HOOK: usize = 0;
+
+// Context switch (Axiom convention: rcx = from_ctx, rdx = to_ctx).
+// Assembled and verified with GNU `as` + `objdump -d -M intel`.
+@naked
+unsafe fn linux_fiber_switch(from: *mut LinuxFiberCtx, to: *const LinuxFiberCtx) {
+    unsafe asm(
+        ".byte 0x48,0x89,0x19,0x48,0x89,0x69,0x08,0x48,0x89,0x71,0x10,0x48,0x89,0x79,0x18,0x4C,0x89,0x61,0x20,0x4C,0x89,0x69,0x28,0x4C,0x89,0x71,0x30,0x4C,0x89,0x79,0x38,0x48,0x8D,0x44,0x24,0x08,0x48,0x89,0x41,0x40,0x48,0x8B,0x04,0x24,0x48,0x89,0x41,0x48,0x0F,0x11,0x71,0x50,0x0F,0x11,0x79,0x60,0x44,0x0F,0x11,0x41,0x70,0x44,0x0F,0x11,0x89,0x80,0x00,0x00,0x00,0x44,0x0F,0x11,0x91,0x90,0x00,0x00,0x00,0x44,0x0F,0x11,0x99,0xA0,0x00,0x00,0x00,0x44,0x0F,0x11,0xA1,0xB0,0x00,0x00,0x00,0x44,0x0F,0x11,0xA9,0xC0,0x00,0x00,0x00,0x44,0x0F,0x11,0xB1,0xD0,0x00,0x00,0x00,0x44,0x0F,0x11,0xB9,0xE0,0x00,0x00,0x00,0x48,0x8B,0x1A,0x48,0x8B,0x6A,0x08,0x48,0x8B,0x72,0x10,0x48,0x8B,0x7A,0x18,0x4C,0x8B,0x62,0x20,0x4C,0x8B,0x6A,0x28,0x4C,0x8B,0x72,0x30,0x4C,0x8B,0x7A,0x38,0x0F,0x10,0x72,0x50,0x0F,0x10,0x7A,0x60,0x44,0x0F,0x10,0x42,0x70,0x44,0x0F,0x10,0x8A,0x80,0x00,0x00,0x00,0x44,0x0F,0x10,0x92,0x90,0x00,0x00,0x00,0x44,0x0F,0x10,0x9A,0xA0,0x00,0x00,0x00,0x44,0x0F,0x10,0xA2,0xB0,0x00,0x00,0x00,0x44,0x0F,0x10,0xAA,0xC0,0x00,0x00,0x00,0x44,0x0F,0x10,0xB2,0xD0,0x00,0x00,0x00,0x44,0x0F,0x10,0xBA,0xE0,0x00,0x00,0x00,0x48,0x8B,0x62,0x40,0xFF,0x62,0x48"
+    );
+}
+
+// Entry trampoline stub: mov rcx, r12; jmp r13 (tail-jumps preserving RSP % 16 == 8 and 32-byte home area).
+@naked
+unsafe fn linux_fiber_entry_stub() {
+    unsafe asm(".byte 0x4C,0x89,0xE1,0x41,0xFF,0xE5");
+}
+
+fn align_up(v: usize, a: usize) -> usize {
+    if a <= 1 {
+        v
+    } else {
+        (v + a - 1) / a * a
+    }
+}
+
+unsafe fn mmap_anon(length: usize, flags: i64) -> usize {
+    let r = syscall6(SYS_MMAP, 0i64, length as i64, PROT_READ_WRITE, flags, -1i64, 0i64);
+    if sys_is_error(r) {
+        return 0;
+    }
+    r as usize
+}
+
+unsafe fn munmap_mem(addr: usize, length: usize) {
+    if addr != 0 && length != 0 {
+        syscall2(SYS_MUNMAP, addr as i64, length as i64);
+    }
+}
+
+unsafe fn current_tid() -> u32 {
+    syscall1(SYS_GETTID, 0i64) as u32
+}
+
+unsafe fn fn_entry_to_addr(f: fn(*mut u8) -> i64) -> usize {
+    let tmp: [1]fn(*mut u8) -> i64 = [f];
+    *(address_of(tmp[0]) as *const usize)
+}
+
+unsafe fn fn_tramp_to_addr(f: fn(*mut LinuxFiberSlot)) -> usize {
+    let tmp: [1]fn(*mut LinuxFiberSlot) = [f];
+    *(address_of(tmp[0]) as *const usize)
+}
+
+unsafe fn fn_stub_to_addr(f: unsafe fn()) -> usize {
+    let tmp: [1]unsafe fn() = [f];
+    *(address_of(tmp[0]) as *const usize)
+}
+
+unsafe fn fn_panic_hook_to_addr(f: fn(*const u8, usize) -> u32) -> usize {
+    let tmp: [1]fn(*const u8, usize) -> u32 = [f];
+    *(address_of(tmp[0]) as *const usize)
+}
+
+unsafe fn addr_to_panic_hook(a: usize) -> fn(*const u8, usize) -> u32 {
+    let tmp: [1]usize = [a];
+    *(address_of(tmp[0]) as *const fn(*const u8, usize) -> u32)
+}
+
+unsafe fn table_at(arr: *mut *mut LinuxFiberSlot, idx: usize) -> *mut *mut LinuxFiberSlot {
+    ((arr as usize) + idx * size_of<*mut LinuxFiberSlot>()) as *mut *mut LinuxFiberSlot
+}
+
+unsafe fn lookup_slot(h: i64) -> *mut LinuxFiberSlot {
+    if h <= 0i64 {
+        return 0 as *mut LinuxFiberSlot;
+    }
+    let tid = current_tid();
+    let idx1 = ((h as u64) & 0xFFFFu64) as usize;
+    let gen = (((h as u64) >> 16u64) & 0x7FFFu64) as u32;
+    let htid = ((h as u64) >> 31u64) as u32;
+    if htid != tid {
+        return 0 as *mut LinuxFiberSlot;
+    }
+    if idx1 == 0 || idx1 > FIBER_TABLE_CAP {
+        return 0 as *mut LinuxFiberSlot;
+    }
+    let s = *table_at(FIBER_TABLE, idx1 - 1);
+    if (s as usize) == 0 || (*s).in_use == 0u32 || (*s).generation != gen || (*s).owner_tid != tid {
+        return 0 as *mut LinuxFiberSlot;
+    }
+    s
+}
+
+fn linux_fiber_panic_hook(msg: *const u8, msg_len: usize) -> u32 {
+    unsafe {
+        let s = FIBER_CUR;
+        if (s as usize) != 0 && (*s).status == FIBER_ST_RUNNING {
+            (*s).yield_or_ret = 0i64;
+            (*s).status = FIBER_ST_PANICKED;
+            linux_fiber_switch(address_of_mut((*s).ctx_buf), (*s).caller_ctx);
+        }
+        let prev = FIBER_PREV_PANIC_HOOK;
+        if prev != 0 {
+            let f = addr_to_panic_hook(prev);
+            return f(msg, msg_len);
+        }
+    }
+    0u32
+}
+
+unsafe fn linux_fiber_register_panic_hook() {
+    if FIBER_PANIC_HOOK_STATE.load(Ordering.Acquire) == 2u32 {
+        return;
+    }
+    if FIBER_PANIC_HOOK_STATE.compare_exchange(0u32, 1u32, Ordering.AcqRel, Ordering.Acquire).ok {
+        // Initialize the thread runtime first so its panic hook is installed before we chain in front of it.
+        let _ = __ax_host_thread_current_id();
+        let my_hook = fn_panic_hook_to_addr(linux_fiber_panic_hook);
+        let prev = __ax_panic_hook_set(my_hook);
+        if prev != 0 && prev != my_hook {
+            FIBER_PREV_PANIC_HOOK = prev;
+        }
+        FIBER_PANIC_HOOK_STATE.store(2u32, Ordering.Release);
+    } else {
+        while FIBER_PANIC_HOOK_STATE.load(Ordering.Acquire) != 2u32 {
+        }
+    }
+}
+
+unsafe fn alloc_slot_index() -> usize {
+    let mut i: usize = 0;
+    while i < FIBER_TABLE_CAP {
+        let pp = table_at(FIBER_TABLE, i);
+        let s = *pp;
+        if (s as usize) == 0 {
+            let mem = mmap_anon(PAGE_SIZE, MAP_PRIVATE_ANON);
+            if mem == 0 {
+                return 0xFFFFFFFFusize;
+            }
+            *pp = mem as *mut LinuxFiberSlot;
+            return i;
+        }
+        if (*s).in_use == 0u32 {
+            return i;
+        }
+        i = i + 1;
+    }
+    let old_cap = FIBER_TABLE_CAP;
+    let new_cap: usize = if old_cap == 0 { 16 } else { old_cap * 2 };
+    let new_bytes = align_up(new_cap * size_of<*mut LinuxFiberSlot>(), PAGE_SIZE);
+    let new_mem = mmap_anon(new_bytes, MAP_PRIVATE_ANON);
+    if new_mem == 0 {
+        return 0xFFFFFFFFusize;
+    }
+    let new_tbl = new_mem as *mut *mut LinuxFiberSlot;
+    let mut k: usize = 0;
+    while k < old_cap {
+        *table_at(new_tbl, k) = *table_at(FIBER_TABLE, k);
+        k = k + 1;
+    }
+    if old_cap > 0 {
+        let old_bytes = align_up(old_cap * size_of<*mut LinuxFiberSlot>(), PAGE_SIZE);
+        munmap_mem(FIBER_TABLE as usize, old_bytes);
+    }
+    FIBER_TABLE = new_tbl;
+    FIBER_TABLE_CAP = new_cap;
+    let slot_mem = mmap_anon(PAGE_SIZE, MAP_PRIVATE_ANON);
+    if slot_mem == 0 {
+        return 0xFFFFFFFFusize;
+    }
+    *table_at(FIBER_TABLE, old_cap) = slot_mem as *mut LinuxFiberSlot;
+    old_cap
+}
+
+fn linux_fiber_trampoline(slot: *mut LinuxFiberSlot) {
+    unsafe {
+        let entry = (*slot).entry;
+        let ctx = (*slot).ctx;
+        let rv = entry(ctx);
+        (*slot).yield_or_ret = rv;
+        (*slot).status = FIBER_ST_COMPLETED;
+        linux_fiber_switch(address_of_mut((*slot).ctx_buf), (*slot).caller_ctx);
+        // Unreachable: a completed fiber is never switched back to.
+        unsafe asm(".byte 0x0F,0x0B");
+    }
+}
+
+pub unsafe fn __ax_host_fiber_create(
+    entry: fn(*mut u8) -> i64,
+    ctx: *mut u8,
+    stack_commit: usize,
+    stack_reserve: usize
+) -> i64 {
+    if fn_entry_to_addr(entry) == 0usize {
+        return -4i64;
+    }
+    let idx = alloc_slot_index();
+    if idx == 0xFFFFFFFFusize || idx >= 0xFFFFusize {
+        return -9i64;
+    }
+    let s = *table_at(FIBER_TABLE, idx);
+    let mut gen = (*s).generation + 1u32;
+    if gen == 0u32 || gen > 0x7FFFu32 {
+        gen = 1u32;
+    }
+    let mut reserve: usize = if stack_reserve == 0 { DEFAULT_STACK_RESERVE } else { stack_reserve };
+    if stack_commit > reserve {
+        reserve = stack_commit;
+    }
+    if reserve < MIN_STACK_SIZE {
+        reserve = MIN_STACK_SIZE;
+    }
+    reserve = align_up(reserve, PAGE_SIZE);
+    let total_stack = PAGE_SIZE + reserve;
+    let stack_base = mmap_anon(total_stack, MAP_STACK_FLAGS);
+    if stack_base == 0 {
+        return -9i64;
+    }
+    let mp = syscall3(SYS_MPROTECT, stack_base as i64, PAGE_SIZE as i64, PROT_NONE);
+    if sys_is_error(mp) {
+        munmap_mem(stack_base, total_stack);
+        return -9i64;
+    }
+    let tid = current_tid();
+    (*s).in_use = 1u32;
+    (*s).status = FIBER_ST_SUSPENDED;
+    (*s).generation = gen;
+    (*s).owner_tid = tid;
+    (*s).entry = entry;
+    (*s).ctx = ctx;
+    (*s).stack_base = stack_base;
+    (*s).stack_total = total_stack;
+    (*s).caller_ctx = 0 as *mut LinuxFiberCtx;
+    (*s).prev_cur = 0 as *mut LinuxFiberSlot;
+    (*s).yield_or_ret = 0i64;
+    (*s).resume_arg = 0i64;
+    (*s).ctx_buf.rbx = 0u64;
+    (*s).ctx_buf.rbp = 0u64;
+    (*s).ctx_buf.rsi = 0u64;
+    (*s).ctx_buf.rdi = 0u64;
+    (*s).ctx_buf.r12 = (s as usize) as u64;
+    (*s).ctx_buf.r13 = fn_tramp_to_addr(linux_fiber_trampoline) as u64;
+    (*s).ctx_buf.r14 = 0u64;
+    (*s).ctx_buf.r15 = 0u64;
+    // top is 4096-aligned (hence 16-aligned); top - 40 has RSP % 16 == 8 with 32 bytes of home area above it.
+    let top = stack_base + total_stack;
+    (*s).ctx_buf.rsp = (top - 40) as u64;
+    (*s).ctx_buf.rip = fn_stub_to_addr(linux_fiber_entry_stub) as u64;
+    let mut xi: usize = 0;
+    while xi < 20 {
+        (*s).ctx_buf.xmm[xi] = 0u64;
+        xi = xi + 1;
+    }
+    (((tid as u64) << 31u64) | ((gen as u64) << 16u64) | ((idx + 1) as u64)) as i64
+}
+
+pub unsafe fn __ax_host_fiber_resume(h: i64, arg: i64, out_val: *mut i64) -> i64 {
+    let s = lookup_slot(h);
+    if (s as usize) == 0 || (*s).status != FIBER_ST_SUSPENDED {
+        return -4i64;
+    }
+    linux_fiber_register_panic_hook();
+    let mut caller_ctx: *mut LinuxFiberCtx = 0 as *mut LinuxFiberCtx;
+    if (FIBER_CUR as usize) != 0 {
+        caller_ctx = address_of_mut((*FIBER_CUR).ctx_buf);
+    } else {
+        if (FIBER_ROOT_CTX as usize) == 0 {
+            let mem = mmap_anon(PAGE_SIZE, MAP_PRIVATE_ANON);
+            if mem == 0 {
+                return -9i64;
+            }
+            FIBER_ROOT_CTX = mem as *mut LinuxFiberCtx;
+        }
+        caller_ctx = FIBER_ROOT_CTX;
+    }
+    (*s).caller_ctx = caller_ctx;
+    (*s).prev_cur = FIBER_CUR;
+    (*s).resume_arg = arg;
+    (*s).status = FIBER_ST_RUNNING;
+    FIBER_CUR = s;
+    linux_fiber_switch(caller_ctx, address_of((*s).ctx_buf));
+    FIBER_CUR = (*s).prev_cur;
+    if (out_val as usize) != 0 {
+        *out_val = (*s).yield_or_ret;
+    }
+    if (*s).status == FIBER_ST_COMPLETED {
+        return 1i64;
+    }
+    if (*s).status == FIBER_ST_PANICKED {
+        return 2i64;
+    }
+    0i64
+}
+
+pub unsafe fn __ax_host_fiber_yield(val: i64) -> i64 {
+    let s = FIBER_CUR;
+    if (s as usize) == 0 {
+        return -4i64;
+    }
+    (*s).yield_or_ret = val;
+    (*s).status = FIBER_ST_SUSPENDED;
+    linux_fiber_switch(address_of_mut((*s).ctx_buf), (*s).caller_ctx);
+    (*s).resume_arg
+}
+
+pub unsafe fn __ax_host_fiber_destroy(h: i64) -> i64 {
+    let s = lookup_slot(h);
+    if (s as usize) == 0 || (*s).status == FIBER_ST_RUNNING {
+        return -4i64;
+    }
+    let base = (*s).stack_base;
+    let total = (*s).stack_total;
+    (*s).stack_base = 0;
+    (*s).stack_total = 0;
+    (*s).in_use = 0u32;
+    munmap_mem(base, total);
+    0i64
+}

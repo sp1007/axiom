@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T651j]
 priority: 90
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [std/sys/linux/fiber.ax, compiler/lir/builder.ax, compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, tests/run/linux_fiber, tests/link/fixed_addr_linux]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, spec/SPEC-34-executors-fibers.md, spec/SPEC-55-fixed-address-declarations.md]
 covers: [REQ-OWNER-015]
+started: 2026-12-27 21:33:24
+finished: 2026-12-28 00:28:43
 ---
 # T651k — E16.9 — Linux fibers and `@at` mapping in hosted programs
 
@@ -39,3 +41,5 @@ The remaining hosted features of Windows programs, except asynchronous I/O and u
 
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-27 21:33:24 started (attempt 1) T651k-impl
+- 2026-12-28 00:28:43 accepted by QA -> done
