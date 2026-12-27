@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T558a, T558b]
 priority: 176
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/source/span.ax, compiler/kernel/id.ax, compiler/mir/mir.ax, compiler/types/derive_check.ax, tests/selfhost/bundle_common.py]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md]
 covers: []
+started: 2026-12-27 09:10:26
+finished: 2026-12-27 09:59:21
 ---
 # T558c — E14.2 — Compiler POD ids derive `Copy`; retire `dc_is_bootstrap_copy_pod`
 
@@ -36,3 +38,5 @@ Remove the `BOOTSTRAP-SHORTCUT` that T558 needed in `compiler/types/derive_check
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558 cycle 2)
+- 2026-12-27 09:10:26 started (attempt 1) T558c-impl
+- 2026-12-27 09:59:21 accepted by QA -> done
