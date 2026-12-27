@@ -288,6 +288,8 @@ use compiler.target.x64.encode.X64_MI_SFENCE
 use compiler.target.x64.encode.X64_MI_LFENCE
 use compiler.target.x64.encode.X64_MI_ENDBR64
 use compiler.target.x64.encode.X64_MI_KCFI_CHECK
+use compiler.target.x64.encode.X64_MI_MOVZX
+use compiler.target.x64.encode.X64_MI_MOVSX
 use compiler.target.x64.encode.x64_sfence
 use compiler.target.x64.encode.x64_lfence
 use compiler.target.x64.encode.x64_endbr64
@@ -389,6 +391,7 @@ use compiler.target.x64.encode.x64_lea_sym
 use compiler.target.x64.encode.x64_lea_extern
 use compiler.target.x64.encode.x64_emit_tls_addr_obj
 use compiler.target.x64.encode.x64_emit_panic_sequence
+use compiler.target.x64.encode.x64_emit_panic_sequence_opt
 use compiler.target.x64.encode.x64_emit8
 use compiler.target.x64.encode.x64_emit32
 use compiler.target.x64.encode.x64_emit_rex_rr
@@ -479,9 +482,13 @@ use compiler.target.x64.encode.x64_simd_emit_rr
 use compiler.target.x64.encode.x64_simd_emit_rri
 use compiler.target.x64.encode.x64_simd_emit_rm
 use compiler.target.x64.encode.x64_simd_emit_rmi
+use compiler.target.x64.encode.x64_mov_ri_sx32
+use compiler.target.x64.encode.x64_movzx_rr
 use compiler.target.x64.encode.x64_movzx_rm
 use compiler.target.x64.encode.x64_movsx_rr
 use compiler.target.x64.encode.x64_movsx_rm
+use compiler.target.x64.encode.x64_movsxd_rr
+use compiler.target.x64.encode.x64_movsxd_rm
 use compiler.target.x64.encode.x64_mem_base
 use compiler.target.x64.encode.x64_mem_base_disp
 use compiler.target.x64.encode.x64_addss_rr
@@ -2360,7 +2367,8 @@ fn mi_inst_phys_def_mask(inst: view<X64MI>) -> u32 {
         }
         return tm;
     }
-    if opc == X64_MI_MOV || opc == X64_MI_ADD || opc == X64_MI_SUB ||
+    if opc == X64_MI_MOV || opc == X64_MI_MOVZX || opc == X64_MI_MOVSX ||
+       opc == X64_MI_ADD || opc == X64_MI_SUB ||
        opc == X64_MI_IMUL || opc == X64_MI_AND || opc == X64_MI_OR ||
        opc == X64_MI_XOR || opc == X64_MI_SHL || opc == X64_MI_SAR ||
        opc == X64_MI_SHR || opc == X64_MI_LEA || opc == X64_MI_POP {
@@ -2531,7 +2539,7 @@ fn mi_partial_write_mask(inst: view<X64MI>) -> u32 {
 fn mi_inst_phys_read_mask(inst: view<X64MI>) -> u32 {
     let opc = inst.opcode;
     let oc = inst.op_count;
-    if opc == X64_MI_MOV || opc == X64_MI_LEA {
+    if opc == X64_MI_MOV || opc == X64_MI_LEA || opc == X64_MI_MOVZX || opc == X64_MI_MOVSX {
         let mut mask: u32 = mi_partial_write_mask(inst);
         if oc >= 1u8 && inst.ops[0usize].kind == X64_OP_MEM {
             mask = mask | mi_op_phys_read_mask_v(view(inst.ops[0usize]));
@@ -2636,29 +2644,40 @@ fn mi_is_partial_reg_write(inst: *mut X64MI) -> bool {
         (unsafe { (*inst).ops[0usize].kind }) == X64_OP_REG
 }
 
-// Check if `REG_RAX` is dead immediately after `inst`. The instruction selector keeps nothing in RAX from one block to
-// the next, but the allocator may give RAX to a virtual register that is live out of the block (`rax_live_out`).
-fn mi_rax_dead_after(inst: *mut X64MI, rax_live_out: bool) -> bool {
+// Check if GPR `reg` (0..15) is dead immediately after `inst`. The instruction selector keeps nothing in scratch
+// registers from one block to the next, while `live_out_mask` carries the exact set of GPRs live out of the block.
+fn mi_gpr_dead_after(inst: *mut X64MI, reg: i32, live_out_mask: u32) -> bool {
+    if reg < 0 || reg >= 16 {
+        return false;
+    }
+    let rbit: u32 = 1u32 << (reg as u32);
+    let is_live_out = (live_out_mask & rbit) != 0u32;
     let mut curr: *mut X64MI = unsafe { (*inst).next };
     while (curr as usize) != 0 {
+        let opc: u32 = unsafe { (*curr).opcode };
+        if opc == X64_MI_RET {
+            return reg != REG_RAX;
+        }
         let u_mask: u32 = unsafe { mi_inst_phys_use_mask(view(*curr)) };
-        if (u_mask & 1u32) != 0u32 {
+        if (u_mask & rbit) != 0u32 {
+            return false;
+        }
+        if opc == X64_MI_CALL && (rbit & 0x00000306u32) != 0u32 {
             return false;
         }
         let d_mask: u32 = unsafe { mi_inst_phys_def_mask(view(*curr)) };
-        let opc: u32 = unsafe { (*curr).opcode };
-        if (d_mask & 1u32) != 0u32 && opc != X64_MI_SETCC && !mi_is_partial_reg_write(curr) {
+        if (d_mask & rbit) != 0u32 && opc != X64_MI_SETCC && opc != X64_MI_CMOVCC && !mi_is_partial_reg_write(curr) {
             return true;
         }
-        if opc == X64_MI_JCC && rax_live_out {
+        if (opc == X64_MI_JCC || opc == X64_MI_ASSERT) && is_live_out {
             return false;
         }
         if opc == X64_MI_JMP {
-            return !rax_live_out;
+            return !is_live_out;
         }
         curr = unsafe { (*curr).next };
     }
-    !rax_live_out
+    !is_live_out
 }
 
 // Preferred allocation order:
@@ -2842,164 +2861,234 @@ fn rewrite_allocated_and_remat_ops(
     }
 }
 
-// Local peephole pass after register allocation to fold redundant scratch `RAX` moves (`SPEC-77 §3.3`).
-// `rax_live_out` is null when no virtual register that is live out of a block was given RAX.
-fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>, rax_live_out: *mut u8) {
+// Local peephole pass after register allocation to fold redundant scratch GPR moves (`SPEC-77 §3.3`, T799s).
+// `gpr_live_out` holds one u32 bitmask per block of GPRs (0..15) allocated to live-out vregs.
+fn peephole_fold_allocated_moves(body: mut_view<X64MIBody>, gpr_live_out: *mut u32) {
+    let is_opt = body.is_opt;
+    let max_passes: u32 = if is_opt { 4u32 } else { 1u32 };
     let mut b: usize = 0;
     while b < body.bb_count {
         let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
-        let rax_out: bool = (rax_live_out as usize) != 0 && (unsafe { *(((rax_live_out as usize) + b) as *mut u8) }) != 0u8;
-        let mut m0: *mut X64MI = unsafe { (*mbb).first_inst };
-        while (m0 as usize) != 0 {
-            let m1: *mut X64MI = unsafe { (*m0).next };
-            if (m1 as usize) != 0 {
+        let live_out: u32 = if (gpr_live_out as usize) != 0 {
+            unsafe { *(((gpr_live_out as usize) + (b << 2)) as *mut u32) }
+        } else {
+            0u32
+        };
+        let mut pass: u32 = 0u32;
+        while pass < max_passes {
+            let mut changed = false;
+            let mut prev: *mut X64MI = 0 as *mut X64MI;
+            let mut m0: *mut X64MI = unsafe { (*mbb).first_inst };
+            while (m0 as usize) != 0 {
                 let opc0: u32 = unsafe { (*m0).opcode };
-                if (opc0 == X64_MI_MOV || opc0 == X64_MI_LEA || opc0 == X64_MI_XOR) &&
+                let sz0: u8 = unsafe { (*m0).size };
+                if is_opt && opc0 == X64_MI_MOV && (sz0 == 8u8 || sz0 == 0u8) &&
                    (unsafe { (*m0).ops[0usize].kind }) == X64_OP_REG &&
-                   (unsafe { (*m0).ops[0usize].reg }) == REG_RAX {
-                    let sz0: u8 = unsafe { (*m0).size };
-                    if sz0 == 8u8 || sz0 == 0u8 {
-                        let opc1: u32 = unsafe { (*m1).opcode };
-                        let sz1: u8 = unsafe { (*m1).size };
-                        let mut folded = false;
+                   (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
+                   (unsafe { (*m0).ops[0usize].reg }) == (unsafe { (*m0).ops[1usize].reg }) {
+                    let nxt = unsafe { (*m0).next };
+                    unsafe {
+                        if (prev as usize) != 0 { (*prev).next = nxt; } else { (*mbb).first_inst = nxt; }
+                        if ((*mbb).last_inst as usize) == (m0 as usize) { (*mbb).last_inst = prev; }
+                    }
+                    changed = true;
+                    m0 = nxt;
+                    continue;
+                }
+                let m1: *mut X64MI = unsafe { (*m0).next };
+                if (m1 as usize) != 0 &&
+                   (opc0 == X64_MI_MOV || opc0 == X64_MI_LEA || opc0 == X64_MI_XOR ||
+                    opc0 == X64_MI_MOVZX || opc0 == X64_MI_MOVSX) &&
+                   (unsafe { (*m0).ops[0usize].kind }) == X64_OP_REG &&
+                   (if is_opt { x64_reg_is_gpr(unsafe { (*m0).ops[0usize].reg }) } else { (unsafe { (*m0).ops[0usize].reg }) == REG_RAX }) &&
+                   (sz0 == 8u8 || sz0 == 0u8 || opc0 == X64_MI_MOVZX || opc0 == X64_MI_MOVSX) {
+                    let r_tmp = unsafe { (*m0).ops[0usize].reg };
+                    let r_tmp_bit: u32 = 1u32 << (r_tmp as u32);
+                    let opc1: u32 = unsafe { (*m1).opcode };
+                    let sz1: u8 = unsafe { (*m1).size };
+                    let mut folded = false;
 
-                        if sz1 == 8u8 || sz1 == 0u8 {
-                            // Pattern A: `mov/lea rax, src; mov r_dst, rax` -> `mov/lea r_dst, src` (when RAX is dead after m1).
-                            if (opc0 == X64_MI_MOV || opc0 == X64_MI_LEA) && opc1 == X64_MI_MOV &&
-                               (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
-                               x64_reg_is_gpr(unsafe { (*m1).ops[0usize].reg }) &&
-                               (unsafe { (*m1).ops[1usize].kind }) == X64_OP_REG &&
-                               (unsafe { (*m1).ops[1usize].reg }) == REG_RAX &&
-                               mi_rax_dead_after(m1, rax_out) {
-                                let dst_r = unsafe { (*m1).ops[0usize].reg };
-                                let next_after_m1 = unsafe { (*m1).next };
-                                unsafe {
-                                    (*m0).ops[0usize].kind = X64_OP_REG;
-                                    (*m0).ops[0usize].reg = dst_r;
-                                    (*m0).next = next_after_m1;
-                                    if ((*mbb).last_inst as usize) == (m1 as usize) {
-                                        (*mbb).last_inst = m0;
-                                    }
+                    if sz1 == 8u8 || sz1 == 0u8 {
+                        // Pattern A: `mov/lea/movzx/movsx r_tmp, src; mov r_dst, r_tmp` -> `mov/lea/movzx/movsx r_dst, src`.
+                        if (opc0 == X64_MI_MOV || opc0 == X64_MI_LEA || opc0 == X64_MI_MOVZX || opc0 == X64_MI_MOVSX) &&
+                           opc1 == X64_MI_MOV &&
+                           (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
+                           x64_reg_is_gpr(unsafe { (*m1).ops[0usize].reg }) &&
+                           (unsafe { (*m1).ops[1usize].kind }) == X64_OP_REG &&
+                           (unsafe { (*m1).ops[1usize].reg }) == r_tmp &&
+                           mi_gpr_dead_after(m1, r_tmp, live_out) {
+                            let dst_r = unsafe { (*m1).ops[0usize].reg };
+                            let next_after_m1 = unsafe { (*m1).next };
+                            unsafe {
+                                (*m0).ops[0usize].kind = X64_OP_REG;
+                                (*m0).ops[0usize].reg = dst_r;
+                                (*m0).next = next_after_m1;
+                                if ((*mbb).last_inst as usize) == (m1 as usize) {
+                                    (*mbb).last_inst = m0;
                                 }
-                                folded = true;
                             }
+                            folded = true;
+                            changed = true;
+                        }
 
-                            // Pattern A2: `xor rax, rax; mov r_dst, rax` -> `xor r_dst, r_dst` (when RAX is dead after m1).
-                            if !folded && opc0 == X64_MI_XOR && opc1 == X64_MI_MOV &&
-                               (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
-                               (unsafe { (*m0).ops[1usize].reg }) == REG_RAX &&
-                               (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
-                               x64_reg_is_gpr(unsafe { (*m1).ops[0usize].reg }) &&
-                               (unsafe { (*m1).ops[1usize].kind }) == X64_OP_REG &&
-                               (unsafe { (*m1).ops[1usize].reg }) == REG_RAX &&
-                               mi_rax_dead_after(m1, rax_out) {
-                                let dst_r = unsafe { (*m1).ops[0usize].reg };
-                                let next_after_m1 = unsafe { (*m1).next };
-                                unsafe {
-                                    (*m0).ops[0usize].kind = X64_OP_REG;
-                                    (*m0).ops[0usize].reg = dst_r;
-                                    (*m0).ops[1usize].kind = X64_OP_REG;
-                                    (*m0).ops[1usize].reg = dst_r;
-                                    (*m0).next = next_after_m1;
-                                    if ((*mbb).last_inst as usize) == (m1 as usize) {
-                                        (*mbb).last_inst = m0;
-                                    }
+                        // Pattern A2: `xor r_tmp, r_tmp; mov r_dst, r_tmp` -> `xor r_dst, r_dst`.
+                        if !folded && opc0 == X64_MI_XOR && opc1 == X64_MI_MOV &&
+                           (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
+                           (unsafe { (*m0).ops[1usize].reg }) == r_tmp &&
+                           (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
+                           x64_reg_is_gpr(unsafe { (*m1).ops[0usize].reg }) &&
+                           (unsafe { (*m1).ops[1usize].kind }) == X64_OP_REG &&
+                           (unsafe { (*m1).ops[1usize].reg }) == r_tmp &&
+                           mi_gpr_dead_after(m1, r_tmp, live_out) {
+                            let dst_r = unsafe { (*m1).ops[0usize].reg };
+                            let next_after_m1 = unsafe { (*m1).next };
+                            unsafe {
+                                (*m0).ops[0usize].kind = X64_OP_REG;
+                                (*m0).ops[0usize].reg = dst_r;
+                                (*m0).ops[1usize].kind = X64_OP_REG;
+                                (*m0).ops[1usize].reg = dst_r;
+                                (*m0).next = next_after_m1;
+                                if ((*mbb).last_inst as usize) == (m1 as usize) {
+                                    (*mbb).last_inst = m0;
                                 }
-                                folded = true;
                             }
+                            folded = true;
+                            changed = true;
+                        }
 
-                            // Pattern B: `mov rax, r_lhs; cmp rax, op2` -> `cmp r_lhs, op2` (when RAX is dead after m1).
-                            if !folded && opc0 == X64_MI_MOV && opc1 == X64_MI_CMP &&
-                               (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
-                               x64_reg_is_gpr(unsafe { (*m0).ops[1usize].reg }) &&
-                               (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
-                               (unsafe { (*m1).ops[0usize].reg }) == REG_RAX &&
-                               (mi_op_phys_read_mask_v(unsafe { view((*m1).ops[1usize]) }) & 1u32) == 0u32 &&
-                               mi_rax_dead_after(m1, rax_out) {
-                                let lhs_r = unsafe { (*m0).ops[1usize].reg };
-                                let next_after_m1 = unsafe { (*m1).next };
-                                unsafe {
-                                    (*m0).opcode = X64_MI_CMP;
-                                    (*m0).ops[0usize].kind = X64_OP_REG;
-                                    (*m0).ops[0usize].reg = lhs_r;
-                                    (*m0).ops[1usize] = (*m1).ops[1usize];
-                                    (*m0).next = next_after_m1;
-                                    if ((*mbb).last_inst as usize) == (m1 as usize) {
-                                        (*mbb).last_inst = m0;
-                                    }
+                        // Pattern B: `mov r_tmp, r_lhs; cmp r_tmp, op2` -> `cmp r_lhs, op2`.
+                        if !folded && opc0 == X64_MI_MOV && opc1 == X64_MI_CMP &&
+                           (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
+                           x64_reg_is_gpr(unsafe { (*m0).ops[1usize].reg }) &&
+                           (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
+                           (unsafe { (*m1).ops[0usize].reg }) == r_tmp &&
+                           (mi_op_phys_read_mask_v(unsafe { view((*m1).ops[1usize]) }) & r_tmp_bit) == 0u32 &&
+                           mi_gpr_dead_after(m1, r_tmp, live_out) {
+                            let lhs_r = unsafe { (*m0).ops[1usize].reg };
+                            let next_after_m1 = unsafe { (*m1).next };
+                            unsafe {
+                                (*m0).opcode = X64_MI_CMP;
+                                (*m0).ops[0usize].kind = X64_OP_REG;
+                                (*m0).ops[0usize].reg = lhs_r;
+                                (*m0).ops[1usize] = (*m1).ops[1usize];
+                                (*m0).next = next_after_m1;
+                                if ((*mbb).last_inst as usize) == (m1 as usize) {
+                                    (*mbb).last_inst = m0;
                                 }
-                                folded = true;
                             }
+                            folded = true;
+                            changed = true;
+                        }
 
-                            // Pattern C: `mov rax, r_lhs; <alu> rax, op2; mov r_dst, rax` (when RAX is dead after m2).
-                            if !folded && opc0 == X64_MI_MOV &&
-                               (opc1 == X64_MI_ADD || opc1 == X64_MI_SUB || opc1 == X64_MI_AND ||
-                                opc1 == X64_MI_OR || opc1 == X64_MI_XOR || opc1 == X64_MI_IMUL) &&
-                               (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
-                               x64_reg_is_gpr(unsafe { (*m0).ops[1usize].reg }) &&
-                               (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
-                               (unsafe { (*m1).ops[0usize].reg }) == REG_RAX {
-                                let m2: *mut X64MI = unsafe { (*m1).next };
-                                if (m2 as usize) != 0 &&
-                                   (unsafe { (*m2).opcode }) == X64_MI_MOV &&
-                                   (mi_op_phys_read_mask_v(unsafe { view((*m1).ops[1usize]) }) & 1u32) == 0u32 {
-                                    let sz2: u8 = unsafe { (*m2).size };
-                                    if (sz2 == 8u8 || sz2 == 0u8) &&
-                                       (unsafe { (*m2).ops[0usize].kind }) == X64_OP_REG &&
-                                       (unsafe { (*m2).ops[0usize].reg }) == (unsafe { (*m0).ops[1usize].reg }) &&
-                                       (unsafe { (*m2).ops[1usize].kind }) == X64_OP_REG &&
-                                       (unsafe { (*m2).ops[1usize].reg }) == REG_RAX &&
-                                       mi_rax_dead_after(m2, rax_out) {
-                                        let r_dst = unsafe { (*m2).ops[0usize].reg };
-                                        let next_after_m2 = unsafe { (*m2).next };
-                                        unsafe {
-                                            (*m0).opcode = opc1;
-                                            (*m0).ops[0usize].kind = X64_OP_REG;
-                                            (*m0).ops[0usize].reg = r_dst;
-                                            (*m0).ops[1usize] = (*m1).ops[1usize];
-                                            (*m0).next = next_after_m2;
-                                            if ((*mbb).last_inst as usize) == (m2 as usize) {
-                                                (*mbb).last_inst = m0;
-                                            }
+                        // Pattern B2: `mov r_tmp, r_src; <alu/cmp> r_lhs, r_tmp` -> `<alu/cmp> r_lhs, r_src`.
+                        if is_opt && !folded && opc0 == X64_MI_MOV &&
+                           (opc1 == X64_MI_CMP || opc1 == X64_MI_ADD || opc1 == X64_MI_SUB ||
+                            opc1 == X64_MI_AND || opc1 == X64_MI_OR || opc1 == X64_MI_XOR || opc1 == X64_MI_IMUL) &&
+                           (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
+                           x64_reg_is_gpr(unsafe { (*m0).ops[1usize].reg }) &&
+                           (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
+                           x64_reg_is_gpr(unsafe { (*m1).ops[0usize].reg }) &&
+                           (unsafe { (*m1).ops[0usize].reg }) != r_tmp &&
+                           (unsafe { (*m1).ops[1usize].kind }) == X64_OP_REG &&
+                           (unsafe { (*m1).ops[1usize].reg }) == r_tmp &&
+                           mi_gpr_dead_after(m1, r_tmp, live_out) {
+                            let src_r = unsafe { (*m0).ops[1usize].reg };
+                            let lhs_r = unsafe { (*m1).ops[0usize].reg };
+                            let next_after_m1 = unsafe { (*m1).next };
+                            unsafe {
+                                (*m0).opcode = opc1;
+                                (*m0).ops[0usize].kind = X64_OP_REG;
+                                (*m0).ops[0usize].reg = lhs_r;
+                                (*m0).ops[1usize].kind = X64_OP_REG;
+                                (*m0).ops[1usize].reg = src_r;
+                                (*m0).next = next_after_m1;
+                                if ((*mbb).last_inst as usize) == (m1 as usize) {
+                                    (*mbb).last_inst = m0;
+                                }
+                            }
+                            folded = true;
+                            changed = true;
+                        }
+
+                        // Pattern C: `mov r_tmp, r_lhs; <alu> r_tmp, op2; mov r_dst, r_tmp` -> `<alu> r_dst, op2`.
+                        if !folded && opc0 == X64_MI_MOV &&
+                           (opc1 == X64_MI_ADD || opc1 == X64_MI_SUB || opc1 == X64_MI_AND ||
+                            opc1 == X64_MI_OR || opc1 == X64_MI_XOR || opc1 == X64_MI_IMUL) &&
+                           (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
+                           x64_reg_is_gpr(unsafe { (*m0).ops[1usize].reg }) &&
+                           (unsafe { (*m1).ops[0usize].kind }) == X64_OP_REG &&
+                           (unsafe { (*m1).ops[0usize].reg }) == r_tmp {
+                            let m2: *mut X64MI = unsafe { (*m1).next };
+                            if (m2 as usize) != 0 &&
+                               (unsafe { (*m2).opcode }) == X64_MI_MOV &&
+                               (mi_op_phys_read_mask_v(unsafe { view((*m1).ops[1usize]) }) & r_tmp_bit) == 0u32 {
+                                let sz2: u8 = unsafe { (*m2).size };
+                                if (sz2 == 8u8 || sz2 == 0u8) &&
+                                   (unsafe { (*m2).ops[0usize].kind }) == X64_OP_REG &&
+                                   (unsafe { (*m2).ops[0usize].reg }) == (unsafe { (*m0).ops[1usize].reg }) &&
+                                   (unsafe { (*m2).ops[1usize].kind }) == X64_OP_REG &&
+                                   (unsafe { (*m2).ops[1usize].reg }) == r_tmp &&
+                                   mi_gpr_dead_after(m2, r_tmp, live_out) {
+                                    let r_dst = unsafe { (*m2).ops[0usize].reg };
+                                    let next_after_m2 = unsafe { (*m2).next };
+                                    unsafe {
+                                        (*m0).opcode = opc1;
+                                        (*m0).ops[0usize].kind = X64_OP_REG;
+                                        (*m0).ops[0usize].reg = r_dst;
+                                        (*m0).ops[1usize] = (*m1).ops[1usize];
+                                        (*m0).next = next_after_m2;
+                                        if ((*mbb).last_inst as usize) == (m2 as usize) {
+                                            (*mbb).last_inst = m0;
                                         }
                                     }
+                                    changed = true;
                                 }
                             }
                         }
                     }
                 }
+                prev = m0;
+                m0 = unsafe { (*m0).next };
             }
-            m0 = unsafe { (*m0).next };
+            if !changed {
+                break;
+            }
+            pass = pass + 1u32;
         }
         b = b + 1;
     }
 }
 
-// One byte per block, set when a virtual register allocated to RAX is live out of it; null when there is none.
-fn frame_rax_live_out(
+// One u32 bitmask per block of GPRs (0..15) allocated to live-out vregs.
+fn frame_gpr_live_out(
     arena: mut_view<Arena>,
     liveness: view<X64LivenessInfo>,
     intervals: *mut X64LiveInterval,
     vreg_count: usize,
     bb_count: usize
-) -> *mut u8 {
-    let mut out: *mut u8 = 0 as *mut u8;
+) -> *mut u32 {
+    if bb_count == 0 {
+        return 0 as *mut u32;
+    }
+    let out = arena_alloc_raw(mut_view(*arena), bb_count << 2, 4) as *mut u32;
+    let mut z: usize = 0;
+    while z < bb_count {
+        unsafe { *(((out as usize) + (z << 2)) as *mut u32) = 0u32; }
+        z = z + 1;
+    }
     let mut v: usize = 0;
     while v < vreg_count {
         let iv = ((intervals as usize) + (v * size_of<X64LiveInterval>())) as *mut X64LiveInterval;
-        if (unsafe { (*iv).use_count }) > 0u32 && (unsafe { (*iv).assigned_reg }) == REG_RAX {
+        let r = unsafe { (*iv).assigned_reg };
+        if (unsafe { (*iv).use_count }) > 0u32 && r >= 0 && r < 16 {
+            let rbit: u32 = 1u32 << (r as u32);
             let mut b: usize = 0;
             while b < bb_count {
                 if x64_liveness_is_live_out(liveness, b, v as u32) {
-                    if (out as usize) == 0 {
-                        out = arena_alloc_raw(mut_view(*arena), bb_count, 1) as *mut u8;
-                        let mut z: usize = 0;
-                        while z < bb_count {
-                            unsafe { *(((out as usize) + z) as *mut u8) = 0u8; }
-                            z = z + 1;
-                        }
+                    unsafe {
+                        let p = ((out as usize) + (b << 2)) as *mut u32;
+                        *p = (*p) | rbit;
                     }
-                    unsafe { *(((out as usize) + b) as *mut u8) = 1u8; }
                 }
                 b = b + 1;
             }
@@ -4025,8 +4114,8 @@ pub fn x64_regalloc_with_pgo_in_arena(
     }
 
     rewrite_allocated_and_remat_ops(mut_view(*body), intervals, vreg_count, slot_offset, remat_in_place);
-    let rax_live_out = frame_rax_live_out(mut_view(*arena), view(liveness_val), intervals, vreg_count, body.bb_count);
-    peephole_fold_allocated_moves(mut_view(*body), rax_live_out);
+    let gpr_live_out = frame_gpr_live_out(mut_view(*arena), view(liveness_val), intervals, vreg_count, body.bb_count);
+    peephole_fold_allocated_moves(mut_view(*body), gpr_live_out);
 
     X64RegAllocResult {
         intervals: intervals,
@@ -4535,7 +4624,7 @@ pub fn x64_mi_flags_effect(inst: view<X64MI>) -> u8 {
 
 fn mi_flags_effect(inst: view<X64MI>) -> u8 {
     let opc = inst.opcode;
-    if opc == X64_MI_MOV || opc == X64_MI_LEA || opc == X64_MI_PUSH ||
+    if opc == X64_MI_MOV || opc == X64_MI_LEA || opc == X64_MI_MOVZX || opc == X64_MI_MOVSX || opc == X64_MI_PUSH ||
        opc == X64_MI_POP || opc == X64_MI_JMP || opc == X64_MI_XCHG ||
        opc == X64_MI_MFENCE || opc == X64_MI_SFENCE || opc == X64_MI_LFENCE || opc == X64_MI_PAUSE ||
        opc == X64_MI_COMPILER_BARRIER || opc == X64_MI_TLS_ADDR || opc == X64_MI_ENDBR64 {
@@ -4693,8 +4782,12 @@ fn peep_cmp_zero_can_use_test(inst: *mut X64MI) -> bool {
     let mut curr: *mut X64MI = unsafe { (*inst).next };
     while (curr as usize) != 0 {
         let opc: u32 = unsafe { (*curr).opcode };
-        if opc == X64_MI_JCC || opc == X64_MI_SETCC || opc == X64_MI_CMOVCC {
-            let cc = unsafe { (*curr).ops[0usize].imm as u8 };
+        if opc == X64_MI_JCC || opc == X64_MI_SETCC || opc == X64_MI_CMOVCC || opc == X64_MI_ASSERT {
+            let cc = if opc == X64_MI_ASSERT {
+                if (unsafe { (*curr).op_count }) >= 2u8 { unsafe { (*curr).ops[1usize].imm as u8 } } else { CC_E }
+            } else {
+                unsafe { (*curr).ops[0usize].imm as u8 }
+            };
             let ok_cc = cc == CC_E || cc == CC_NE || cc == CC_S || cc == CC_NS ||
                         cc == CC_L || cc == CC_GE || cc == CC_LE || cc == CC_G ||
                         cc == CC_B || cc == CC_AE || cc == CC_BE || cc == CC_A;
@@ -4722,7 +4815,8 @@ fn peep_cmp_zero_can_use_test(inst: *mut X64MI) -> bool {
 // atomics and fences, ENDBR64, KCFI_CHECK, inline asm, FPREM (scratch at [RSP]), the vector stores (through a
 // pointer operand) and any unknown opcode.
 fn peep_stack_scan_passes(opc: u32) -> bool {
-    if opc == X64_MI_MOV || opc == X64_MI_ADD || opc == X64_MI_SUB || opc == X64_MI_IMUL || opc == X64_MI_AND ||
+    if opc == X64_MI_MOV || opc == X64_MI_MOVZX || opc == X64_MI_MOVSX ||
+       opc == X64_MI_ADD || opc == X64_MI_SUB || opc == X64_MI_IMUL || opc == X64_MI_AND ||
        opc == X64_MI_OR || opc == X64_MI_XOR || opc == X64_MI_SHL || opc == X64_MI_SAR || opc == X64_MI_SHR ||
        opc == X64_MI_LEA || opc == X64_MI_CMP || opc == X64_MI_TEST || opc == X64_MI_SETCC ||
        opc == X64_MI_CMOVCC || opc == X64_MI_TLS_ADDR {
@@ -4987,7 +5081,9 @@ fn peep_opt_bb_inst(mbb: mut_view<X64MIBb>) -> u32 {
             }
         }
 
-        if !unlink_m0 && (m1 as usize) != 0 && (opc0 == X64_MI_MOV || opc0 == X64_MI_LEA) && k0_0 == X64_OP_REG {
+        if !unlink_m0 && (m1 as usize) != 0 &&
+           (opc0 == X64_MI_MOV || opc0 == X64_MI_LEA || opc0 == X64_MI_MOVZX || opc0 == X64_MI_MOVSX) &&
+           k0_0 == X64_OP_REG {
             let opc1: u32 = unsafe { (*m1).opcode };
             if opc1 == X64_MI_MOV || opc1 == X64_MI_LEA {
                 let raw_sz1: u8 = unsafe { (*m1).size };
@@ -5015,7 +5111,7 @@ fn peep_opt_bb_inst(mbb: mut_view<X64MIBb>) -> u32 {
                         (k1_1 == X64_OP_MEM && (unsafe { (*m1).ops[1usize].mem.base }) != r0_0 && (unsafe { (*m1).ops[1usize].mem.index }) != r0_0)
                     ) {
                         unlink_m0 = true;
-                    } else if sz0 == 8u8 && r0_0 >= 0 && r0_0 < 16 &&
+                    } else if (sz0 == 8u8 || opc0 == X64_MI_MOVZX || opc0 == X64_MI_MOVSX) && r0_0 >= 0 && r0_0 < 16 &&
                               opc1 == X64_MI_MOV && r1_0 >= 0 && r1_0 < 16 &&
                               k1_1 == X64_OP_REG && (unsafe { (*m1).ops[1usize].reg }) == r0_0 &&
                               (k0_1 == X64_OP_REG || k0_1 == X64_OP_IMM || k0_1 == X64_OP_MEM || k0_1 == X64_OP_FRAME) &&
@@ -5039,18 +5135,42 @@ fn peep_opt_bb_inst(mbb: mut_view<X64MIBb>) -> u32 {
             let cur_opc: u32 = unsafe { (*m0).opcode };
             if cur_opc == X64_MI_MOV {
                 if (unsafe { (*m0).ops[0usize].kind }) == X64_OP_REG &&
-                   (unsafe { (*m0).ops[1usize].kind }) == X64_OP_IMM &&
-                   (unsafe { (*m0).ops[1usize].imm }) == 0i64 {
+                   (unsafe { (*m0).ops[1usize].kind }) == X64_OP_IMM {
                     let r0 = unsafe { (*m0).ops[0usize].reg };
-                    if r0 >= 0 && r0 < 16 && x64_flags_are_dead_after(m0) {
-                        unsafe {
-                            (*m0).opcode = X64_MI_XOR;
-                            (*m0).size = 8u8;
-                            (*m0).ops[1usize].kind = X64_OP_REG;
-                            (*m0).ops[1usize].reg = r0;
+                    let imm_v = unsafe { (*m0).ops[1usize].imm };
+                    let cur_sz = unsafe { (*m0).size };
+                    if r0 >= 0 && r0 < 16 && (cur_sz == 8u8 || cur_sz == 0u8) {
+                        if imm_v == 0i64 && x64_flags_are_dead_after(m0) {
+                            unsafe {
+                                (*m0).opcode = X64_MI_XOR;
+                                (*m0).size = 4u8;
+                                (*m0).ops[1usize].kind = X64_OP_REG;
+                                (*m0).ops[1usize].reg = r0;
+                            }
+                            changes = changes + 1u32;
+                        } else if (imm_v as u64) <= 0xFFFFFFFFu64 {
+                            unsafe {
+                                (*m0).size = 4u8;
+                            }
+                            changes = changes + 1u32;
+                        } else if imm_v >= -2147483648i64 && imm_v < 0i64 && (unsafe { (*m0).msg_len }) == 0 {
+                            unsafe {
+                                (*m0).size = 8u8;
+                                (*m0).msg_len = 1;
+                            }
+                            changes = changes + 1u32;
                         }
-                        changes = changes + 1u32;
                     }
+                }
+            } else if cur_opc == X64_MI_XOR {
+                let cur_sz = unsafe { (*m0).size };
+                if (cur_sz == 8u8 || cur_sz == 0u8) &&
+                   (unsafe { (*m0).ops[0usize].kind }) == X64_OP_REG &&
+                   (unsafe { (*m0).ops[1usize].kind }) == X64_OP_REG &&
+                   (unsafe { (*m0).ops[0usize].reg }) == (unsafe { (*m0).ops[1usize].reg }) &&
+                   x64_reg_is_gpr(unsafe { (*m0).ops[0usize].reg }) {
+                    unsafe { (*m0).size = 4u8; }
+                    changes = changes + 1u32;
                 }
             } else if cur_opc == X64_MI_CMP {
                 let raw_csz: u8 = unsafe { (*m0).size };
@@ -6087,6 +6207,10 @@ pub fn x64_verify_checked(body: view<X64MIBody>, layout: view<X64FrameLayout>) -
                     if !(k0 == X64_OP_REG && (k1 == X64_OP_MEM || k1 == X64_OP_SYM)) {
                         return X64_VERIFY_ERR_LEA_FORM;
                     }
+                } else if opc == X64_MI_MOVZX || opc == X64_MI_MOVSX {
+                    if !(k0 == X64_OP_REG && (k1 == X64_OP_REG || k1 == X64_OP_MEM)) {
+                        return X64_VERIFY_ERR_OPERAND_FORM;
+                    }
                 } else if opc == X64_MI_IMUL {
                     if !(k0 == X64_OP_REG && (k1 == X64_OP_REG || k1 == X64_OP_MEM)) {
                         return X64_VERIFY_ERR_IMUL_FORM;
@@ -6241,9 +6365,42 @@ pub fn x64_encode_mi_inst(
                 x64_mov_mr(mut_view(*sec), sz, inst.ops[0usize].mem, r1);
             }
         } else if k0 == X64_OP_REG && k1 == X64_OP_IMM {
-            x64_mov_ri(mut_view(*sec), sz, inst.ops[0usize].reg, inst.ops[1usize].imm);
+            let imm_v = inst.ops[1usize].imm;
+            if sz == 8u8 && inst.msg_len != 0 && imm_v >= -2147483648i64 && imm_v < 0i64 {
+                x64_mov_ri_sx32(mut_view(*sec), inst.ops[0usize].reg, imm_v as i32);
+            } else {
+                x64_mov_ri(mut_view(*sec), sz, inst.ops[0usize].reg, imm_v);
+            }
         } else if k0 == X64_OP_MEM && k1 == X64_OP_IMM {
             x64_mov_mi(mut_view(*sec), sz, inst.ops[0usize].mem, inst.ops[1usize].imm as i32);
+        }
+    } else if opc == X64_MI_MOVZX {
+        if sz == 1u8 || sz == 2u8 {
+            if k0 == X64_OP_REG && k1 == X64_OP_REG {
+                x64_movzx_rr(mut_view(*sec), 4u8, sz, inst.ops[0usize].reg, inst.ops[1usize].reg);
+            } else if k0 == X64_OP_REG && k1 == X64_OP_MEM {
+                x64_movzx_rm(mut_view(*sec), 4u8, sz, inst.ops[0usize].reg, inst.ops[1usize].mem);
+            }
+        } else if sz == 4u8 {
+            if k0 == X64_OP_REG && k1 == X64_OP_REG {
+                x64_mov_rr(mut_view(*sec), 4u8, inst.ops[0usize].reg, inst.ops[1usize].reg);
+            } else if k0 == X64_OP_REG && k1 == X64_OP_MEM {
+                x64_mov_rm(mut_view(*sec), 4u8, inst.ops[0usize].reg, inst.ops[1usize].mem);
+            }
+        }
+    } else if opc == X64_MI_MOVSX {
+        if sz == 1u8 || sz == 2u8 {
+            if k0 == X64_OP_REG && k1 == X64_OP_REG {
+                x64_movsx_rr(mut_view(*sec), 8u8, sz, inst.ops[0usize].reg, inst.ops[1usize].reg);
+            } else if k0 == X64_OP_REG && k1 == X64_OP_MEM {
+                x64_movsx_rm(mut_view(*sec), 8u8, sz, inst.ops[0usize].reg, inst.ops[1usize].mem);
+            }
+        } else if sz == 4u8 {
+            if k0 == X64_OP_REG && k1 == X64_OP_REG {
+                x64_movsxd_rr(mut_view(*sec), inst.ops[0usize].reg, inst.ops[1usize].reg);
+            } else if k0 == X64_OP_REG && k1 == X64_OP_MEM {
+                x64_movsxd_rm(mut_view(*sec), inst.ops[0usize].reg, inst.ops[1usize].mem);
+            }
         }
     } else if opc == X64_MI_ADD {
         if k0 == X64_OP_REG && k1 == X64_OP_REG {
@@ -6289,7 +6446,9 @@ pub fn x64_encode_mi_inst(
         }
     } else if opc == X64_MI_XOR {
         if k0 == X64_OP_REG && k1 == X64_OP_REG {
-            x64_xor_rr(mut_view(*sec), 8u8, inst.ops[0usize].reg, inst.ops[1usize].reg);
+            let r0 = inst.ops[0usize].reg;
+            let r1 = inst.ops[1usize].reg;
+            x64_xor_rr(mut_view(*sec), if sz == 4u8 { 4u8 } else { 8u8 }, r0, r1);
         } else if k0 == X64_OP_REG && k1 == X64_OP_MEM {
             x64_xor_rm(mut_view(*sec), 8u8, inst.ops[0usize].reg, inst.ops[1usize].mem);
         } else if k0 == X64_OP_MEM && k1 == X64_OP_REG {
@@ -7240,14 +7399,18 @@ pub fn x64_emit_mi_body_mc(
         };
 
         let mut fixup_cap: usize = 16;
+        let mut panic_cap: usize = 8;
         let mut b0: usize = 0;
         while b0 < body.bb_count {
             let mbb0 = unsafe { x64_mi_bb_at(body.bbs, b0) };
             let mut inst0 = unsafe { (*mbb0).first_inst };
             while (inst0 as usize) != 0 {
                 let opc0 = unsafe { (*inst0).opcode };
-                if opc0 == X64_MI_JMP || opc0 == X64_MI_JCC || opc0 == X64_MI_ASSERT {
+                if opc0 == X64_MI_JMP || opc0 == X64_MI_JCC {
                     fixup_cap = fixup_cap + 1;
+                } else if opc0 == X64_MI_ASSERT {
+                    fixup_cap = fixup_cap + 1;
+                    panic_cap = panic_cap + 1;
                 }
                 inst0 = unsafe { (*inst0).next };
             }
@@ -7257,7 +7420,11 @@ pub fn x64_emit_mi_body_mc(
         let fixups = unsafe {
             arena_alloc_raw(mut_view(*body.arena), fixup_cap << 3, 4) as *mut BranchFixupEntry
         };
+        let panic_fixups = unsafe {
+            arena_alloc_raw(mut_view(*body.arena), panic_cap << 3, 4) as *mut BranchFixupEntry
+        };
         let mut num_fixups: usize = 0;
+        let mut num_panics: usize = 0;
 
         let mut b: usize = 0;
         while b < body.bb_count {
@@ -7295,28 +7462,61 @@ pub fn x64_emit_mi_body_mc(
                     }
                 } else if opc == X64_MI_ASSERT {
                     let tgt = unsafe { (*inst).ops[0usize].imm as u32 };
-                    let fx_off = (sec.bytes_len + 2) as u32;
-                    x64_jcc(mut_view(*sec), CC_E, 0);
-                    if num_fixups < fixup_cap {
-                        let fp = ((fixups as usize) + (num_fixups << 3)) as *mut BranchFixupEntry;
-                        unsafe {
-                            (*fp).fixup = fx_off;
-                            (*fp).target = tgt;
-                        }
-                        num_fixups = num_fixups + 1;
-                    }
                     let raw_msg = unsafe { (*inst).msg };
                     let mut raw_msg_len = unsafe { (*inst).msg_len };
                     if (raw_msg as usize) == 0 || raw_msg_len == 0 {
                         raw_msg_len = 16;
                     }
                     let fmt_len = (7 + raw_msg_len + 1) as u32;
-                    x64_emit_panic_sequence(
-                        mut_view(*sec),
-                        SymbolId { v: 0u32 },
-                        fmt_len,
-                        SymbolId { v: 0u32 }
-                    );
+                    if !body.is_opt {
+                        let fx_off = (sec.bytes_len + 2) as u32;
+                        x64_jcc(mut_view(*sec), CC_E, 0);
+                        if num_fixups < fixup_cap {
+                            let fp = ((fixups as usize) + (num_fixups << 3)) as *mut BranchFixupEntry;
+                            unsafe {
+                                (*fp).fixup = fx_off;
+                                (*fp).target = tgt;
+                            }
+                            num_fixups = num_fixups + 1;
+                        }
+                        x64_emit_panic_sequence(
+                            mut_view(*sec),
+                            SymbolId { v: 0u32 },
+                            fmt_len,
+                            SymbolId { v: 0u32 }
+                        );
+                    } else {
+                        let cc_ok: u8 = if (unsafe { (*inst).op_count }) >= 2u8 {
+                            unsafe { (*inst).ops[1usize].imm as u8 }
+                        } else {
+                            CC_E
+                        };
+                        let cc_fail: u8 = x64_cc_invert(cc_ok);
+                        let fx_fail = (sec.bytes_len + 2) as u32;
+                        x64_jcc(mut_view(*sec), cc_fail, 0);
+                        if num_panics < panic_cap {
+                            let pp = ((panic_fixups as usize) + (num_panics << 3)) as *mut BranchFixupEntry;
+                            unsafe {
+                                (*pp).fixup = fx_fail;
+                                (*pp).target = fmt_len;
+                            }
+                            num_panics = num_panics + 1;
+                        }
+                        let is_ft = (unsafe { (*inst).next as usize }) == 0 &&
+                                    peep_is_fallthrough_target(body, b, tgt as usize);
+                        if !is_ft {
+                            let fx_ok = (sec.bytes_len + 1) as u32;
+                            x64_jmp(mut_view(*sec), 0);
+                            if num_fixups < fixup_cap {
+                                let fp = ((fixups as usize) + (num_fixups << 3)) as *mut BranchFixupEntry;
+                                unsafe {
+                                    (*fp).fixup = fx_ok;
+                                    (*fp).target = tgt;
+                                }
+                                num_fixups = num_fixups + 1;
+                            }
+                        }
+                    }
                 } else {
                     unsafe {
                         x64_encode_mi_inst(mut_view(*sec), view(*inst), layout);
@@ -7337,6 +7537,22 @@ pub fn x64_emit_mi_body_mc(
                 x64_patch_rel32(mut_view(*sec), fx_off, tgt_byte_off);
             }
             f = f + 1;
+        }
+
+        let mut p: usize = 0;
+        while p < num_panics {
+            let pp = ((panic_fixups as usize) + (p << 3)) as *const BranchFixupEntry;
+            let fx_fail = unsafe { (*pp).fixup };
+            let fmt_len = unsafe { (*pp).target };
+            let panic_off = sec.bytes_len as u32;
+            x64_patch_rel32(mut_view(*sec), fx_fail, panic_off);
+            x64_emit_panic_sequence_opt(
+                mut_view(*sec),
+                SymbolId { v: 0u32 },
+                fmt_len,
+                SymbolId { v: 0u32 }
+            );
+            p = p + 1;
         }
     }
 }

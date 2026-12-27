@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T552, T553, T558, T558a]
 priority: 176
-status: todo
-attempts: 0
-paths: [compiler/interp_opt/session.ax, compiler/driver/ctm_cache.ax, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/run/comptime_cache, tests/driver/comptime_cache]
-locks: [compiler/driver/pipeline.ax, compiler/driver/opts.ax]
+status: doing
+attempts: 1
+paths: [compiler/interp_opt/session.ax, compiler/driver/ctm_cache.ax, compiler/driver/pipeline.ax, compiler/driver/opts.ax, compiler/driver/stages/frontend.ax, compiler/driver/stages/inspect.ax, compiler/driver/stages/build.ax, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/run/comptime_cache, tests/driver/comptime_cache]
+locks: []
 spec: [spec/SPEC-60-comptime-2-0.md, spec/decisions/ADR-0062-if-comptime-surface.md, tasks/0346, tasks/0509]
 covers: [REQ-CTM-041]
+started: 2026-12-27 13:09:01
+agent: T578-impl
 ---
 # T578 — E14.1 — Comptime result cache wired into the const evaluator (REQ-CTM-041 in production)
 
@@ -76,3 +78,4 @@ fresh evaluation. A cache hit must be byte-identical (value and diagnostics) to 
 - 2026-12-17 created by architect (T553 follow-up, ADR-0062)
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks
 - 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T558a (T558a's finished edits are uncommitted in files this task also owns or locks)
+- 2026-12-27 13:09:01 started (attempt 1) T578-impl

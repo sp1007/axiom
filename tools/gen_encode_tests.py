@@ -478,6 +478,7 @@ def build_vectors() -> list[Vector]:
                 f"x64_movzx_rr(mut_view(*sec), {dst_sz}u8, {src_sz}u8, {ax_reg(dst)}, {ax_reg(src)});",
                 xfail_task=xfail_task,
                 xfail_enc=xfail_enc,
+                ax_fixed=(xfail_task is not None),
             ))
         for dst in [0, 8, 15]:
             for m in MEM_CORE[:5]:
@@ -504,6 +505,7 @@ def build_vectors() -> list[Vector]:
                 f"x64_movsx_rr(mut_view(*sec), {dst_sz}u8, {src_sz}u8, {ax_reg(dst)}, {ax_reg(src)});",
                 xfail_task=xfail_task,
                 xfail_enc=xfail_enc,
+                ax_fixed=(xfail_task is not None),
             ))
         for dst in [0, 8, 15]:
             for m in MEM_CORE[:5]:
