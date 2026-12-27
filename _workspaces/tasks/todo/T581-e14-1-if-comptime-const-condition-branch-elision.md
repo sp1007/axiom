@@ -10,11 +10,12 @@ depends: [T551, T553, T580, T558]
 priority: 178
 status: todo
 attempts: 0
-paths: [compiler/types/typeck.ax, compiler/mir/builder.ax, tests/ui/comptime/if_comptime, tests/mir/if_comptime, tests/run/if_comptime]
+paths: [compiler/types/typeck.ax, compiler/types/check/exprs.ax, compiler/types/check/unsafe_check.ax, compiler/mir/builder.ax, compiler/mir/lower/control.ax, tests/ui/comptime/if_comptime, tests/mir/if_comptime, tests/run/if_comptime]
 locks: [compiler/diag/code.ax]
 spec: [spec/SPEC-02-grammar.md, spec/SPEC-60-comptime-2-0.md, spec/decisions/ADR-0062-if-comptime-surface.md, tasks/0346, tasks/0509]
 covers: []
 timeout_min: 240
+started: 2026-12-27 09:59:41
 ---
 # T581 — E14.1 — `if comptime` enforces a compile-time condition and elides the untaken branch from MIR
 
@@ -60,3 +61,5 @@ compile time (programmer-visible guarantee), and only the taken branch reaches M
 ## Log
 - 2026-12-17 created by architect (T553 follow-up, ADR-0062)
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks
+- 2026-12-27 09:59:41 started (attempt 1) T581-impl
+- 2026-12-27 10:00:37 requeue: needs compiler/types/check/exprs.ax currently held by T558r (not charged: attempt refunded)

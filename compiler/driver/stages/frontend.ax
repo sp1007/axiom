@@ -1,0 +1,3727 @@
+// Axiom Compiler — Driver Pipeline Frontend Stages (compiler/driver/stages/frontend.ax)
+// Split seam of compiler/driver/pipeline.ax (ADR-0054 D3, T499m).
+// Port origin: bootstrap/axiom0/src/driver/pipeline.c (stage steps + std on-demand loading).
+// Contains per-stage driver steps (source..interp), std on-demand loading, forbidden-import
+// checks, static masking, inline-asm checks, spawn Send checks, and async lowering.
+module compiler.driver.stages.frontend
+
+use std.core.host.arg
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+use std.core.host.monotonic_ns
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_new
+use compiler.kernel.arena.arena_with_chunk_size
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.arena.arena_bytes_requested
+use compiler.kernel.id.FileId
+use compiler.kernel.id.StrId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.kernel.interner.interner_intern_bytes
+use compiler.kernel.interner.interner_new
+use compiler.kernel.interner.interner_free
+use compiler.source.span.Span
+use compiler.source.manager.SourceDatabase
+use compiler.source.manager.source_db_span_text
+use compiler.source.manager.source_db_text
+use compiler.diag.code.AX_IO_FILE_NOT_FOUND
+use compiler.diag.code.AX_NAME_UNRESOLVED_IMPORT
+use compiler.diag.code.AX_NAME_FREESTANDING_FORBIDDEN_IMPORT
+use compiler.diag.code.AX_SEC_CAPABILITY_FORGERY
+use compiler.diag.code.DiagCode
+use compiler.diag.code.DiagSeverity
+use compiler.diag.code.diag_code_default_message
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.diag_sink_report
+use compiler.diag.emitter.diag_sink_new
+use compiler.diag.emitter.diag_sink_free
+use compiler.diag.format.DiagBuffer
+use compiler.kernel_source_diag.session.session_add_virtual_file
+use compiler.kernel_source_diag.session.session_file_text
+use compiler.kernel_source_diag.session.session_has_errors
+use compiler.lex.token.Token
+use compiler.lex.token.Comment
+use compiler.lex.token.LexResult
+use compiler.lex.token.lex_token_ptr
+use compiler.lex.scanner.ax_lex_result_free
+use compiler.lex.scanner.ax_lex_into
+use compiler.lex.token.TOK_IDENT
+use compiler.lex.token.TOK_UNDERSCORE
+use compiler.lex.token.TOK_LABEL
+use compiler.lex.token.TOK_EOF
+use compiler.lex.token.TOK_KW_AS
+use compiler.lex.token.TOK_KW_YIELD
+use compiler.lex.token.TOK_KW_MODULE
+use compiler.lex.token.TOK_KW_USE
+use compiler.lex.token.TOK_KW_FN
+use compiler.lex.token.TOK_DOT
+use compiler.lex.token.TOK_LPAREN
+use compiler.lex.token.TOK_RPAREN
+use compiler.lex.token.TOK_LBRACKET
+use compiler.lex.token.TOK_RBRACKET
+use compiler.lex.token.TOK_LBRACE
+use compiler.lex.token.TOK_RBRACE
+use compiler.lex.token.TOK_SEMI
+use compiler.lex.token.TOK_STAR
+use compiler.lexer.session.session_lex_file
+use compiler.syntax.ast.Ast
+use compiler.syntax.ast.AstItem
+use compiler.syntax.ast.AstUseTree
+use compiler.syntax.ast.ITEM_USE
+use compiler.parser.session.session_parse_tokens
+use compiler.hir.hir.X64_FEATURE_BASELINE
+use compiler.hir.hir.x64_parse_cli_target_features
+use compiler.diag.code.AX_TARGET_UNKNOWN_FEATURE
+use compiler.diag.code.AX_TARGET_UNSUPPORTED_OP
+use compiler.hir.hir.HIR_EXPR_CALL
+use compiler.hir.hir.HIR_EXPR_METHOD_CALL
+use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_EXPR_BLOCK
+use compiler.hir.hir.HIR_EXPR_IF
+use compiler.hir.hir.HIR_EXPR_WHILE
+use compiler.hir.hir.HIR_EXPR_FOR
+use compiler.hir.hir.HIR_EXPR_MATCH
+use compiler.hir.hir.HIR_EXPR_BINARY
+use compiler.hir.hir.HIR_EXPR_UNARY
+use compiler.hir.hir.HIR_EXPR_CAST
+use compiler.hir.hir.HIR_EXPR_VIEW
+use compiler.hir.hir.HIR_EXPR_TRY
+use compiler.hir.hir.HIR_EXPR_AWAIT
+use compiler.hir.hir.HIR_EXPR_FIELD
+use compiler.hir.hir.HIR_EXPR_TUPLE_INDEX
+use compiler.hir.hir.HIR_EXPR_INDEX
+use compiler.hir.hir.HIR_EXPR_TUPLE
+use compiler.hir.hir.HIR_EXPR_ARRAY
+use compiler.hir.hir.HIR_EXPR_STRUCT
+use compiler.hir.hir.HIR_EXPR_JUMP
+use compiler.hir.hir.HIR_EXPR_CLOSURE
+use compiler.hir.hir.HIR_EXPR_COMPTIME
+use compiler.hir.hir.HIR_EXPR_UNSAFE
+use compiler.hir.hir.HIR_PAT_BINDING
+use compiler.hir.hir.HIR_STMT_LET
+use compiler.hir.hir.HIR_STMT_ASSIGN
+use compiler.hir.hir.HIR_STMT_EXPR
+use compiler.hir.hir.HirFieldInit
+use compiler.hir.hir.HirAsmOperand
+use compiler.hir.hir.HirMatchArm
+use compiler.hir.hir.HirStmt
+use compiler.hir.hir.HirPat
+use compiler.hir.hir.HirPatField
+use compiler.types.types.GenericArgsSlice
+use compiler.types.types.TY_COROUTINE
+use compiler.types.types.thir_get_expr_method
+use compiler.types.types.usize_at
+use compiler.types.typeck.thir_get_expr_type
+use compiler.traits.solver.check_item_bounds
+use compiler.traits.solver.type_satisfies_auto_trait
+use compiler.traits.solver.emit_conc_bound_diag
+use compiler.hir.hir.HIR_ITEM_FN
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_ITEM_STATIC
+use compiler.hir.hir.HIR_ITEM_TRAIT
+use compiler.hir.hir.HirAttr
+use compiler.hir.hir.HirBlock
+use compiler.hir.hir.HirExpr
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirFile
+use compiler.resolve_hir.session.session_ensure_module_header
+use compiler.resolve_hir.session.append_ast_items
+use compiler.resolve_hir.session.session_resolve_ast_into
+use compiler.resolve_hir.session.session_lower_hir
+use compiler.types.types.Thir
+use compiler.types.types.type_get
+use compiler.types.types.typeid_at
+use compiler.types.typeck.fre_is_forbidden_std_layer3_seg
+use compiler.types.typeck.typeck_check_profile
+use compiler.types.typeck.typeck_check_safety_profile
+use compiler.types.typeck.typeck_dedup_unsafe_diags_under_forbid
+use compiler.types.typeck.typeck_check_target_features
+use compiler.typeck_traits.session.session_typeck_and_seed_mono
+use compiler.mir.mir.MirBody
+use compiler.mir.mir.mir_local_at
+use compiler.mir.builder.mir_build_fn
+use compiler.mir.async_lower.mir_prebuilt_get
+use compiler.mir.mir.MIR_LOCAL_USER
+use compiler.own.cap.cap_guards_free
+use compiler.own.cap.own_cap_check_guarded
+use compiler.own.init.own_guards_build
+use compiler.own.init.own_check_init_only
+use compiler.verify.verifier.verify_mir
+use compiler.verify.verifier.verify_mir_own
+use compiler.verify.verifier.verify_mir_cap
+use compiler.verify.verifier.verify_mir_drop_flags
+use compiler.own_mir_verify.session.session_unsafe_check
+use compiler.own_mir_verify.session.session_lower_all_async
+use compiler.own_mir_verify.session.session_mark_body_copy_locals
+use compiler.own_mir_verify.session.session_drop_elaborate_body
+use compiler.own_mir_verify.session.session_own_mir_verify_fn
+use compiler.own_mir_verify.session.session_verify_mir_text
+use compiler.interp_opt.session.session_comptime_check_and_eval
+use compiler.interp_opt.session.session_run_interp_with_args
+use compiler.interp_opt.session.session_interp_mir_text
+use compiler.backend.session.backend_fn_arena_reset
+use compiler.obj.coff.Section
+use compiler.obj.coff.objmodel_new
+use compiler.obj.coff.objmodel_free
+use compiler.obj.coff.objmodel_add_section_bytes
+use compiler.obj.coff.objmodel_get_section_mut
+use compiler.target.x64.encode.X64_ASM_ERR_UNKNOWN_MN
+use compiler.target.x64.encode.X64_ASM_ERR_BAD_OPERAND
+use compiler.target.x64.encode.X64_ASM_ERR_OPERAND_COUNT
+use compiler.target.x64.encode.X64_ASM_ERR_BYTE_RANGE
+use compiler.target.x64.encode.X64_ASM_ERR_BAD_NUM
+use compiler.target.x64.encode.X64AsmErr
+use compiler.target.x64.encode.x64_asm_err_none
+use compiler.target.x64.encode.x64_encode_inline_asm_checked
+use compiler.driver.opts.AX_EXIT_DIAG
+use compiler.driver.opts.CMD_CHECK
+use compiler.driver.opts.CMD_BUILD
+use compiler.driver.opts.CMD_RUN
+use compiler.driver.opts.EMIT_OBJ
+use compiler.driver.opts.STAGE_SOURCE
+use compiler.driver.opts.STAGE_LEX
+use compiler.driver.opts.STAGE_PARSE
+use compiler.driver.opts.STAGE_RESOLVE
+use compiler.driver.opts.STAGE_HIR
+use compiler.driver.opts.STAGE_TYPECK
+use compiler.driver.opts.STAGE_OWN
+use compiler.driver.opts.STAGE_INTERP
+use compiler.driver.opts.STAGE_MONO
+use compiler.driver.opts.ARTIFACT_EXE
+use compiler.driver.opts.ARTIFACT_OBJ
+use compiler.driver.opts.ARTIFACT_LIB
+use compiler.driver.opts.ARTIFACT_DLL
+use compiler.driver.opts.PROFILE_HOSTED
+use compiler.driver.opts.PROFILE_FREESTANDING
+use compiler.driver.opts.PROFILE_KERNEL
+use compiler.driver.opts.SAFETY_PROFILE_SYSTEM
+use compiler.driver.opts.PANIC_STRATEGY_ABORT
+use compiler.driver.opts.driver_hardening_flags
+use compiler.driver.opts.AX_DRIVER_INVALID_ARTIFACT_KIND
+use compiler.driver.opts.AX_DRIVER_INVALID_PROFILE
+use compiler.driver.opts.AX_DRIVER_INVALID_SAFETY_PROFILE
+use compiler.driver.opts.AX_DRIVER_INVALID_PANIC_STRATEGY
+use compiler.driver.opts.DriverOptions
+use compiler.driver.opts.Project
+use compiler.driver.opts.ProjectFile
+use compiler.driver.opts.opts_mul_usize
+use compiler.driver.opts.sv_empty
+use compiler.driver.opts.sv_eq
+use compiler.driver.opts.sv_copy_to
+use compiler.driver.opts.sv_ends_with_ax
+use compiler.driver.opts.sv_ends_with_mir
+use compiler.driver.opts.sv_slot_get
+use compiler.driver.opts.sv_slot_set
+use compiler.driver.opts.driver_parse_artifact_kind
+use compiler.driver.opts.driver_parse_profile
+use compiler.driver.opts.driver_parse_safety_profile
+use compiler.driver.opts.driver_parse_panic_strategy
+use compiler.driver.opts.DriverTarget
+use compiler.driver.opts.TARGET_OS_LINUX
+use compiler.driver.opts.emit_driver_diag
+use compiler.driver.opts.host_read_file_in_arena
+use compiler.driver.opts.project_file_at
+use compiler.driver.opts.project_file_const_at
+use compiler.driver.opts.pf_get_disk_path
+use compiler.driver.opts.pf_get_display_path
+use compiler.driver.opts.pf_get_module_path
+use compiler.driver.opts.pf_get_text
+use compiler.driver.opts.pf_set_text
+use compiler.driver.opts.pf_get_fid_v
+use compiler.driver.opts.pf_set_fid_v
+use compiler.driver.opts.pf_is_main
+use compiler.driver.opts.pf_is_std
+use compiler.driver.opts.project_discover
+use compiler.driver.opts.project_add_extra_ax_file
+use compiler.driver.opts.project_append_std_host_if_needed
+use compiler.driver.opts.arena_join_path
+use compiler.driver.opts.host_file_exists
+use compiler.driver.opts.project_add_file
+use compiler.driver.opts.project_record_probe
+use compiler.driver.opts.project_write_dep_file
+use compiler.driver.opts.PROBE_FILE
+use compiler.driver.opts.StdIndex
+use compiler.driver.opts.std_index_new
+use compiler.driver.opts.std_index_entry_at
+use compiler.driver.opts.project_std_index_scan
+use compiler.driver.opts.emit_driver_diag_text
+use compiler.diag.code.AX_DRIVER_DUPLICATE_STD_MODULE
+
+use compiler.driver.pipeline.LOW_MEM_ARENA_CHUNK
+use compiler.driver.pipeline.OT_ASYNC
+use compiler.driver.pipeline.OT_MIR_BUILD
+use compiler.driver.pipeline.OT_MIR_DROP
+use compiler.driver.pipeline.OT_OWN_CAP
+use compiler.driver.pipeline.OT_OWN_INIT
+use compiler.driver.pipeline.OT_UNSAFE
+use compiler.driver.pipeline.OT_VERIFY_MIR
+use compiler.driver.pipeline.OT_VERIFY_OWN
+use compiler.driver.pipeline.PipelineCtx
+use compiler.driver.pipeline.clone_lex_strings_to_arena
+use compiler.driver.pipeline.format_own_sub_times
+use compiler.driver.pipeline.format_pass_time
+use compiler.driver.pipeline.md_arena_chunks_cap
+use compiler.driver.pipeline.ot_add
+use compiler.driver.pipeline.pipe_check_mem_limit
+use compiler.driver.pipeline.pipe_mem_enable
+use compiler.driver.pipeline.pipe_mem_sample_slot
+use compiler.driver.pipeline.pipe_mem_wanted
+use compiler.driver.pipeline.pipe_poison_and_destroy_arena
+use compiler.driver.pipeline.pipe_poison_arena_chunks
+use compiler.driver.pipeline.pipe_release_lex_result
+use compiler.driver.pipeline.pipe_release_parse_and_resolve_maps
+use compiler.driver.pipeline.pipeline_ctx_apply_opts
+use compiler.driver.pipeline.ptr_from_mut
+use compiler.driver.stages.objemit.pipe_validate_exports
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+const PIPE_FUT_REL_DATA: [13]u8 = [
+    102u8, 117u8, 116u8, 117u8, 114u8, 101u8, 47u8, 109u8, 111u8, 100u8, 46u8, 97u8, 120u8
+];
+const PIPE_FUT_DISP_DATA: [19]u8 = [
+    60u8, 115u8, 116u8, 100u8, 62u8, 47u8, 102u8, 117u8, 116u8, 117u8, 114u8, 101u8, 47u8, 109u8, 111u8, 100u8, 46u8, 97u8, 120u8
+];
+const PIPE_FUT_MOD_DATA: [10]u8 = [
+    115u8, 116u8, 100u8, 46u8, 102u8, 117u8, 116u8, 117u8, 114u8, 101u8
+];
+
+const PIPE_BO_REL_DATA: [18]u8 = [
+    102u8, 117u8, 116u8, 117u8, 114u8, 101u8, 47u8, 98u8, 108u8, 111u8, 99u8, 107u8, 95u8, 111u8, 110u8, 46u8, 97u8, 120u8
+];
+const PIPE_BO_DISP_DATA: [24]u8 = [
+    60u8, 115u8, 116u8, 100u8, 62u8, 47u8, 102u8, 117u8, 116u8, 117u8, 114u8, 101u8, 47u8, 98u8, 108u8, 111u8, 99u8, 107u8, 95u8, 111u8, 110u8, 46u8, 97u8, 120u8
+];
+const PIPE_BO_MOD_DATA: [19]u8 = [
+    115u8, 116u8, 100u8, 46u8, 102u8, 117u8, 116u8, 117u8, 114u8, 101u8, 46u8, 98u8, 108u8, 111u8, 99u8, 107u8, 95u8, 111u8, 110u8
+];
+const PIPE_PREL_MOD_DATA: [16]u8 = [
+    115u8, 116u8, 100u8, 46u8, 99u8, 111u8, 114u8, 101u8, 46u8, 112u8, 114u8, 101u8, 108u8, 117u8, 100u8, 101u8
+];
+const PIPE_POLL_IDENT_DATA: [4]u8 = [
+    80u8, 111u8, 108u8, 108u8
+];
+
+const PIPE_CMP_REL_DATA: [11]u8 = [
+    99u8, 111u8, 114u8, 101u8, 47u8, 99u8, 109u8, 112u8, 46u8, 97u8, 120u8
+];
+const PIPE_CMP_DISP_DATA: [17]u8 = [
+    60u8, 115u8, 116u8, 100u8, 62u8, 47u8, 99u8, 111u8, 114u8, 101u8, 47u8, 99u8, 109u8, 112u8, 46u8, 97u8, 120u8
+];
+// "std.core.host"
+const PIPE_HOST_MOD_DATA: [13]u8 = [
+    115u8, 116u8, 100u8, 46u8, 99u8, 111u8, 114u8, 101u8, 46u8, 104u8, 111u8, 115u8, 116u8
+];
+const PIPE_CMP_MOD_DATA: [12]u8 = [
+    115u8, 116u8, 100u8, 46u8, 99u8, 111u8, 114u8, 101u8, 46u8, 99u8, 109u8, 112u8
+];
+
+const PIPE_ATOM_REL_DATA: [14]u8 = [
+    115u8, 121u8, 110u8, 99u8, 47u8, 97u8, 116u8, 111u8, 109u8, 105u8, 99u8, 46u8, 97u8, 120u8
+];
+const PIPE_ATOM_DISP_DATA: [20]u8 = [
+    60u8, 115u8, 116u8, 100u8, 62u8, 47u8, 115u8, 121u8, 110u8, 99u8, 47u8, 97u8, 116u8, 111u8, 109u8, 105u8, 99u8, 46u8, 97u8, 120u8
+];
+const PIPE_ATOM_MOD_DATA: [15]u8 = [
+    115u8, 116u8, 100u8, 46u8, 115u8, 121u8, 110u8, 99u8, 46u8, 97u8, 116u8, 111u8, 109u8, 105u8, 99u8
+];
+fn pipe_sv_contains_bytes(text: view<StrView>, pat: *const u8, pat_len: usize) -> bool {
+    let tlen: usize = text.len;
+    if pat_len == 0 || tlen < pat_len || (text.ptr as usize) == 0 || (pat as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i + pat_len <= tlen {
+        let mut ok: bool = true;
+        let mut k: usize = 0;
+        while k < pat_len {
+            if (unsafe { *(text.ptr + i + k) }) != (unsafe { *(pat + k) }) {
+                ok = false;
+                break;
+            }
+            k = k + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn pipe_append_std_extra_mod_if_needed(
+    proj: mut_view<Project>,
+    rel_sv: view<StrView>,
+    disp_sv: view<StrView>,
+    mod_sv: view<StrView>
+) {
+    if proj.std_root.len == 0 {
+        return;
+    }
+    let disk = arena_join_path(mut_view(proj.arena), view(proj.std_root), rel_sv);
+    project_record_probe(mut_view(*proj), view(disk), PROBE_FILE);
+    if !host_file_exists(view(disk)) {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < proj.file_count {
+        let pf = unsafe { project_file_const_at(proj.files as *const ProjectFile, i) };
+        let pf_disk = pf_get_disk_path(pf);
+        let pf_mod = pf_get_module_path(pf);
+        if sv_eq(view(pf_disk), view(disk)) || sv_eq(view(pf_mod), mod_sv) {
+            return;
+        }
+        i = i + 1;
+    }
+    let disp_val = StrView { ptr: disp_sv.ptr, len: disp_sv.len };
+    let mod_val = StrView { ptr: mod_sv.ptr, len: mod_sv.len };
+    project_add_file(mut_view(*proj), disk, disp_val, mod_val, sv_empty(), false, true);
+}
+
+fn pipe_append_std_future_files_if_needed(proj: mut_view<Project>, load_files: bool) {
+    if proj.std_root.len == 0 {
+        return;
+    }
+    let fut_rel = StrView { ptr: unsafe { address_of(PIPE_FUT_REL_DATA[0]) }, len: 13 };
+    let fut_disk = arena_join_path(mut_view(proj.arena), view(proj.std_root), view(fut_rel));
+    project_record_probe(mut_view(*proj), view(fut_disk), PROBE_FILE);
+    if load_files && host_file_exists(view(fut_disk)) {
+        let mut already_has_fut = false;
+        let mut i: usize = 0;
+        while i < proj.file_count {
+            let pf = unsafe { project_file_const_at(proj.files as *const ProjectFile, i) };
+            let pf_disk = pf_get_disk_path(pf);
+            if sv_eq(view(pf_disk), view(fut_disk)) {
+                already_has_fut = true;
+                break;
+            }
+            i = i + 1;
+        }
+        if !already_has_fut {
+            let fut_disp = StrView { ptr: unsafe { address_of(PIPE_FUT_DISP_DATA[0]) }, len: 19 };
+            let fut_mod = StrView { ptr: unsafe { address_of(PIPE_FUT_MOD_DATA[0]) }, len: 10 };
+            project_add_file(mut_view(*proj), fut_disk, fut_disp, fut_mod, sv_empty(), false, true);
+        }
+    }
+
+    let bo_rel = StrView { ptr: unsafe { address_of(PIPE_BO_REL_DATA[0]) }, len: 18 };
+    let bo_disk = arena_join_path(mut_view(proj.arena), view(proj.std_root), view(bo_rel));
+    project_record_probe(mut_view(*proj), view(bo_disk), PROBE_FILE);
+    if load_files && host_file_exists(view(bo_disk)) {
+        let mut already_has_bo = false;
+        let mut j: usize = 0;
+        while j < proj.file_count {
+            let pf = unsafe { project_file_const_at(proj.files as *const ProjectFile, j) };
+            let pf_disk = pf_get_disk_path(pf);
+            if sv_eq(view(pf_disk), view(bo_disk)) {
+                already_has_bo = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if !already_has_bo {
+            let bo_disp = StrView { ptr: unsafe { address_of(PIPE_BO_DISP_DATA[0]) }, len: 24 };
+            let bo_mod = StrView { ptr: unsafe { address_of(PIPE_BO_MOD_DATA[0]) }, len: 19 };
+            project_add_file(mut_view(*proj), bo_disk, bo_disp, bo_mod, sv_empty(), false, true);
+        }
+    }
+}
+
+// =============================================================================
+// On-demand std modules and host provider modules (ADR-0048, T423h)
+// =============================================================================
+//
+// After the user files are read, every `use std.<path>` item of every loaded file (user files, std files, and the
+// std files loaded here, transitively) is resolved against the modules the program already has ("provided": the
+// `module_path` of each project file plus every `module <path>` declaration in its code, so a bundle that declares
+// `module std.x` inline wins) and, only when that does not answer it, against the std index (`opts.ax` 9b): the
+// longest module path that is a prefix of the use path at a `.` boundary is loaded, unless a provided module is at
+// least as long. A use path matching nothing loads nothing (the resolver reports `AX_NAME_UNRESOLVED_IMPORT`).
+// For a linked native image (`build` of an exe/dll for Windows), every host intrinsic `X` named as `host.X` in a
+// non-provider file whose `__ax_host_X` the program does not define adds the `std.sys.windows.*` module of the index
+// that defines `fn __ax_host_X` (ADR-0002 §3), unless the program already defines one of that module's
+// `__ax_host_*` functions itself (legacy in-file definitions keep linking). The interpreter never loads providers.
+// All of these are read from code tokens (`PipeTokCache`, T514j): a `use`, `module`, `host.X` or `fn __ax_host_X`
+// inside a comment or a string literal loads nothing.
+
+struct PipeSvList {
+    items: *mut StrView,
+    count: usize,
+    cap: usize,
+}
+
+fn pipe_svl_new() -> PipeSvList {
+    PipeSvList { items: 0 as *mut StrView, count: 0, cap: 0 }
+}
+
+fn pipe_svl_get(l: view<PipeSvList>, idx: usize) -> StrView {
+    sv_slot_get(l.items as *const StrView, idx)
+}
+
+fn pipe_svl_has(l: view<PipeSvList>, sv: view<StrView>) -> bool {
+    let mut i: usize = 0;
+    while i < l.count {
+        let it = pipe_svl_get(l, i);
+        if sv_eq(view(it), sv) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn pipe_svl_push(arena: mut_view<Arena>, l: mut_view<PipeSvList>, sv: view<StrView>) {
+    if l.count >= l.cap {
+        let new_cap: usize = if l.cap == 0 { 64 } else { opts_mul_usize(l.cap, 2) };
+        let new_arr = arena_alloc_raw(
+            mut_view(*arena),
+            opts_mul_usize(new_cap, size_of<StrView>()),
+            align_of<StrView>()
+        ) as *mut StrView;
+        let mut i: usize = 0;
+        while i < l.count {
+            let it = sv_slot_get(l.items as *const StrView, i);
+            sv_slot_set(new_arr, i, view(it));
+            i = i + 1;
+        }
+        l.items = new_arr;
+        l.cap = new_cap;
+    }
+    sv_slot_set(l.items, l.count, sv);
+    l.count = l.count + 1;
+}
+
+fn pipe_svl_add_unique(arena: mut_view<Arena>, l: mut_view<PipeSvList>, sv: view<StrView>) {
+    if sv.len > 0 && !pipe_svl_has(view(*l), sv) {
+        pipe_svl_push(mut_view(*arena), mut_view(*l), sv);
+    }
+}
+
+// A `str` literal copied into `arena` (the bytes are read through the slice view, as `diag/format.ax` does).
+pub fn pipe_lit(arena: mut_view<Arena>, s: str) -> StrView {
+    let raw: StrView = unsafe { *(address_of(s) as *const StrView) };
+    let bytes: view<[u8]> = unsafe { *(address_of(s) as *const view<[u8]>) };
+    let n: usize = raw.len;
+    let buf = arena_alloc_raw(mut_view(*arena), n + 1, 1);
+    let mut i: usize = 0;
+    while i < n {
+        unsafe { *(buf + i) = bytes[i]; }
+        i = i + 1;
+    }
+    unsafe { *(buf + n) = 0u8; }
+    StrView { ptr: buf as *const u8, len: n }
+}
+
+fn pipe_sv_at_is(text: view<StrView>, pos: usize, lit: view<StrView>) -> bool {
+    if pos + lit.len > text.len {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < lit.len {
+        if (unsafe { *(text.ptr + pos + k) }) != (unsafe { *(lit.ptr + k) }) {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn pipe_sv_starts_with(sv: view<StrView>, lit: view<StrView>) -> bool {
+    pipe_sv_at_is(sv, 0, lit)
+}
+
+// `prefix` names `path` itself or a module that contains it (`std.a` is a prefix of `std.a.b`, not of `std.ab`).
+fn pipe_is_path_prefix(prefix: view<StrView>, path: view<StrView>) -> bool {
+    if prefix.len == 0 || prefix.len > path.len || !pipe_sv_at_is(path, 0, prefix) {
+        return false;
+    }
+    prefix.len == path.len || (unsafe { *(path.ptr + prefix.len) }) == 46u8
+}
+
+struct PipeStdLits {
+    kw_module: StrView,
+    kw_use: StrView,
+    kw_pub: StrView,
+    kw_as: StrView,
+    kw_fn: StrView,
+    kw_struct: StrView,
+    kw_enum: StrView,
+    kw_trait: StrView,
+    kw_type: StrView,
+    kw_const: StrView,
+    kw_static: StrView,
+    kw_mut: StrView,
+    kw_extern: StrView,
+    std_word: StrView,
+    std_disp: StrView,
+    host_mod: StrView,
+    sys_prefix: StrView,
+    // The host providers of the target system (AXS-ELFS-057).
+    provider_prefix: StrView,
+    host_fn_prefix: StrView,
+    host_word: StrView,
+}
+
+fn pipe_std_lits(arena: mut_view<Arena>, target: DriverTarget) -> PipeStdLits {
+    let providers: str = if target.os == TARGET_OS_LINUX { "std.sys.linux." } else { "std.sys.windows." };
+    PipeStdLits {
+        kw_module: pipe_lit(mut_view(*arena), "module"),
+        kw_use: pipe_lit(mut_view(*arena), "use"),
+        kw_pub: pipe_lit(mut_view(*arena), "pub"),
+        kw_as: pipe_lit(mut_view(*arena), "as"),
+        kw_fn: pipe_lit(mut_view(*arena), "fn"),
+        kw_struct: pipe_lit(mut_view(*arena), "struct"),
+        kw_enum: pipe_lit(mut_view(*arena), "enum"),
+        kw_trait: pipe_lit(mut_view(*arena), "trait"),
+        kw_type: pipe_lit(mut_view(*arena), "type"),
+        kw_const: pipe_lit(mut_view(*arena), "const"),
+        kw_static: pipe_lit(mut_view(*arena), "static"),
+        kw_mut: pipe_lit(mut_view(*arena), "mut"),
+        kw_extern: pipe_lit(mut_view(*arena), "extern"),
+        std_word: pipe_lit(mut_view(*arena), "std"),
+        std_disp: pipe_lit(mut_view(*arena), "<std>/"),
+        host_mod: pipe_lit(mut_view(*arena), "std.core.host"),
+        sys_prefix: pipe_lit(mut_view(*arena), "std.sys."),
+        provider_prefix: pipe_lit(mut_view(*arena), providers),
+        host_fn_prefix: pipe_lit(mut_view(*arena), "__ax_host_"),
+        host_word: pipe_lit(mut_view(*arena), "host"),
+    }
+}
+
+// =============================================================================
+// Code tokens of the loader (T514j: REQ-LNK-679, REQ-DRV-012; SPEC-01 trivia)
+// =============================================================================
+//
+// Every decision of the on-demand loader (which std and host-provider modules are added, and therefore the
+// SymbolId/TypeId numbering and the `--emit obj` bytes) is taken from the code tokens that the real lexer
+// (`compiler.lex.scanner.ax_lex_into`) produces: identifier and keyword tokens and the dotted paths they form.
+// Comments are trivia and a string, raw-string or char literal is one literal token, so a word inside them never
+// loads a module or shifts the numbering. There is no second comment/string skipper here: nested block comments, raw
+// strings and escapes are exactly the lexer's. Each source text is lexed once per source stage (`PipeTokCache`, keyed
+// by the text buffer, which a project file and the std index entry of the same file share) into a scratch interner
+// and a scratch diagnostics sink; lexical errors are reported by the lex stage, not here.
+
+struct PipeCodeTok {
+    kind: u8,
+    start: u32,
+    end: u32,
+}
+
+struct PipeCodeToks {
+    text: StrView,
+    toks: *mut PipeCodeTok,
+    count: usize,
+    // The path of every `module <path>` declaration of the text (code tokens only).
+    mods: PipeSvList,
+}
+
+struct PipeTokCache {
+    arena: Arena,
+    entries: *mut *mut PipeCodeToks,
+    count: usize,
+    cap: usize,
+}
+
+fn pipe_tc_new() -> PipeTokCache {
+    PipeTokCache { arena: arena_new(), entries: 0 as *mut *mut PipeCodeToks, count: 0, cap: 0 }
+}
+
+fn pipe_tc_free(tc: mut_view<PipeTokCache>, poison: bool) {
+    pipe_poison_and_destroy_arena(mut_view(tc.arena), poison);
+    tc.entries = 0 as *mut *mut PipeCodeToks;
+    tc.count = 0;
+    tc.cap = 0;
+}
+
+unsafe fn pipe_tce_at(base: *mut *mut PipeCodeToks, idx: usize) -> *mut *mut PipeCodeToks {
+    ((base as usize) + opts_mul_usize(idx, size_of<*mut PipeCodeToks>())) as *mut *mut PipeCodeToks
+}
+
+unsafe fn pipe_ct_ptr(base: *mut PipeCodeTok, idx: usize) -> *mut PipeCodeTok {
+    ((base as usize) + opts_mul_usize(idx, size_of<PipeCodeTok>())) as *mut PipeCodeTok
+}
+
+// An identifier, `_` or keyword token: a word of a path or of an item header.
+fn pipe_tok_is_word(k: u8) -> bool {
+    k == TOK_IDENT || k == TOK_UNDERSCORE || (k >= TOK_KW_AS && k <= TOK_KW_YIELD)
+}
+
+fn pipe_ct_count(t: *const PipeCodeToks) -> usize {
+    unsafe { (*t).count }
+}
+
+fn pipe_ct_kind(t: *const PipeCodeToks, i: usize) -> u8 {
+    if i >= pipe_ct_count(t) {
+        return TOK_EOF;
+    }
+    unsafe { (*pipe_ct_ptr((*t).toks, i)).kind }
+}
+
+fn pipe_ct_start(t: *const PipeCodeToks, i: usize) -> u32 {
+    unsafe { (*pipe_ct_ptr((*t).toks, i)).start }
+}
+
+fn pipe_ct_end(t: *const PipeCodeToks, i: usize) -> u32 {
+    unsafe { (*pipe_ct_ptr((*t).toks, i)).end }
+}
+
+fn pipe_ct_is_word(t: *const PipeCodeToks, i: usize) -> bool {
+    pipe_tok_is_word(pipe_ct_kind(t, i))
+}
+
+// The source bytes of token `i` (a slice of the file text).
+fn pipe_ct_text(t: *const PipeCodeToks, i: usize) -> StrView {
+    let s = pipe_ct_start(t, i) as usize;
+    let e = pipe_ct_end(t, i) as usize;
+    StrView { ptr: unsafe { (*t).text.ptr + s }, len: e - s }
+}
+
+fn pipe_ct_word_is(t: *const PipeCodeToks, i: usize, lit: view<StrView>) -> bool {
+    if !pipe_ct_is_word(t, i) {
+        return false;
+    }
+    let w = pipe_ct_text(t, i);
+    sv_eq(view(w), lit)
+}
+
+// The dotted path `w (. w)*` that starts at word token `i`; `*end_out` = the index after its last word. A path
+// written without blanks is a slice of the text, otherwise it is joined (`.`-separated) in `arena`.
+fn pipe_ct_path(arena: mut_view<Arena>, t: *const PipeCodeToks, i: usize, end_out: mut_view<usize>) -> StrView {
+    let mut last: usize = i;
+    let mut contiguous: bool = true;
+    let mut total: usize = pipe_ct_text(t, i).len;
+    while pipe_ct_kind(t, last + 1) == TOK_DOT && pipe_ct_is_word(t, last + 2) {
+        if pipe_ct_start(t, last + 1) != pipe_ct_end(t, last) || pipe_ct_start(t, last + 2) != pipe_ct_end(t, last + 1) {
+            contiguous = false;
+        }
+        total = total + 1 + pipe_ct_text(t, last + 2).len;
+        last = last + 2;
+    }
+    *end_out = last + 1;
+    if contiguous {
+        let s = pipe_ct_start(t, i) as usize;
+        let e = pipe_ct_end(t, last) as usize;
+        return StrView { ptr: unsafe { (*t).text.ptr + s }, len: e - s };
+    }
+    let buf = arena_alloc_raw(mut_view(*arena), total + 1, 1);
+    let mut at: usize = 0;
+    let mut w: usize = i;
+    while w <= last {
+        if w > i {
+            unsafe { *(buf + at) = 46u8; }
+            at = at + 1;
+        }
+        let seg = pipe_ct_text(t, w);
+        at = pipe_push_sv_bytes(buf, at, view(seg));
+        w = w + 2;
+    }
+    unsafe { *(buf + at) = 0u8; }
+    StrView { ptr: buf as *const u8, len: at }
+}
+
+// The code tokens of `text` (lexed on first use).
+fn pipe_tc_get(tc: mut_view<PipeTokCache>, text: view<StrView>) -> *const PipeCodeToks {
+    let mut i: usize = 0;
+    while i < tc.count {
+        let e = unsafe { *pipe_tce_at(tc.entries, i) };
+        if ((unsafe { (*e).text.ptr }) as usize) == (text.ptr as usize) && (unsafe { (*e).text.len }) == text.len {
+            return e as *const PipeCodeToks;
+        }
+        i = i + 1;
+    }
+    if tc.count >= tc.cap {
+        let new_cap: usize = if tc.cap == 0 { 64 } else { opts_mul_usize(tc.cap, 2) };
+        let new_arr = arena_alloc_raw(
+            mut_view(tc.arena),
+            opts_mul_usize(new_cap, size_of<*mut PipeCodeToks>()),
+            align_of<*mut PipeCodeToks>()
+        ) as *mut *mut PipeCodeToks;
+        let mut c: usize = 0;
+        while c < tc.count {
+            unsafe { *pipe_tce_at(new_arr, c) = *pipe_tce_at(tc.entries, c); }
+            c = c + 1;
+        }
+        tc.entries = new_arr;
+        tc.cap = new_cap;
+    }
+    let e = arena_alloc_raw(mut_view(tc.arena), size_of<PipeCodeToks>(), align_of<PipeCodeToks>()) as *mut PipeCodeToks;
+    unsafe {
+        (*e).text.ptr = text.ptr;
+        (*e).text.len = text.len;
+        (*e).toks = 0 as *mut PipeCodeTok;
+        (*e).count = 0;
+        (*e).mods.items = 0 as *mut StrView;
+        (*e).mods.count = 0;
+        (*e).mods.cap = 0;
+        *pipe_tce_at(tc.entries, tc.count) = e;
+    }
+    tc.count = tc.count + 1;
+    if text.len == 0 || (text.ptr as usize) == 0 {
+        return e as *const PipeCodeToks;
+    }
+    let mut lx_in = interner_new();
+    let mut lx_sink = diag_sink_new();
+    let mut lx = LexResult {
+        arena: arena_new(),
+        tokens: 0 as *mut Token,
+        token_count: 0,
+        token_cap: 0,
+        comments: 0 as *mut Comment,
+        comment_count: 0,
+        comment_cap: 0,
+    };
+    ax_lex_into(
+        FileId { v: 0u32 },
+        StrView { ptr: text.ptr, len: text.len },
+        mut_view(lx_sink),
+        mut_view(lx_in),
+        mut_view(lx)
+    );
+    let n: usize = lx.token_count;
+    let toks = arena_alloc_raw(
+        mut_view(tc.arena),
+        opts_mul_usize(n + 1, size_of<PipeCodeTok>()),
+        align_of<PipeCodeTok>()
+    ) as *mut PipeCodeTok;
+    let mut m: usize = 0;
+    let mut k: usize = 0;
+    while k < n {
+        let tp = unsafe { lex_token_ptr(lx.tokens, k) };
+        let kd = unsafe { (*tp).kind };
+        if kd != TOK_EOF {
+            unsafe {
+                let dst = pipe_ct_ptr(toks, m);
+                (*dst).kind = kd;
+                (*dst).start = (*tp).span.start;
+                (*dst).end = (*tp).span.end;
+            }
+            m = m + 1;
+        }
+        k = k + 1;
+    }
+    ax_lex_result_free(mut_view(lx));
+    diag_sink_free(mut_view(lx_sink));
+    interner_free(mut_view(lx_in));
+    unsafe {
+        (*e).toks = toks;
+        (*e).count = m;
+    }
+    let ct = e as *const PipeCodeToks;
+    let mut j: usize = 0;
+    while j < m {
+        if pipe_ct_kind(ct, j) == TOK_KW_MODULE && pipe_ct_is_word(ct, j + 1) {
+            let mut pend: usize = j + 1;
+            let p = pipe_ct_path(mut_view(tc.arena), ct, j + 1, mut_view(pend));
+            pipe_svl_add_unique(mut_view(tc.arena), unsafe { mut_view((*e).mods) }, view(p));
+            j = pend;
+        } else {
+            j = j + 1;
+        }
+    }
+    ct
+}
+
+// A word token equal to `lit`.
+fn pipe_ct_has_word(t: *const PipeCodeToks, lit: view<StrView>) -> bool {
+    let n = pipe_ct_count(t);
+    let mut i: usize = 0;
+    while i < n {
+        if pipe_ct_word_is(t, i, lit) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// A dotted path of the code whose bytes contain `pat` (every maximal path is read once, from its first word).
+fn pipe_ct_path_contains(arena: mut_view<Arena>, t: *const PipeCodeToks, pat: view<StrView>) -> bool {
+    let n = pipe_ct_count(t);
+    let mut i: usize = 0;
+    while i < n {
+        if pipe_ct_is_word(t, i) {
+            let mut pend: usize = i + 1;
+            let p = pipe_ct_path(mut_view(*arena), t, i, mut_view(pend));
+            if pipe_sv_contains_bytes(view(p), pat.ptr, pat.len) {
+                return true;
+            }
+            i = pend;
+        } else {
+            i = i + 1;
+        }
+    }
+    false
+}
+
+// A `module <path>` declaration whose path starts with `prefix`.
+fn pipe_ct_declares_module_prefix(t: *const PipeCodeToks, prefix: view<StrView>) -> bool {
+    let mods = unsafe { (*t).mods.items };
+    let mc = unsafe { (*t).mods.count };
+    let mut i: usize = 0;
+    while i < mc {
+        let it = sv_slot_get(mods as *const StrView, i);
+        if pipe_sv_starts_with(view(it), prefix) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// The program names `std.core.host` intrinsics: a word of the code contains `host` (`host.X`, `std.core.host`, the
+// `__ax_host_X` providers of a legacy program). Comments and literals do not count.
+fn pipe_ct_mentions_host(t: *const PipeCodeToks) -> bool {
+    let pat: [4]u8 = [104u8, 111u8, 115u8, 116u8];
+    let n = pipe_ct_count(t);
+    let mut i: usize = 0;
+    while i < n {
+        let k = pipe_ct_kind(t, i);
+        if pipe_tok_is_word(k) || k == TOK_LABEL {
+            let w = pipe_ct_text(t, i);
+            if pipe_sv_contains_bytes(view(w), unsafe { address_of(pat[0]) }, 4) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// The code uses `std.sync.atomic`: the module path, a word starting with `Atomic`, one of `CasResult`,
+// `compiler_fence`, `spin_loop_hint`, `is_lock_free`, or a call `fence(` (no blank before the parenthesis).
+fn pipe_ct_uses_atomic(arena: mut_view<Arena>, t: *const PipeCodeToks) -> bool {
+    let mod_sv = StrView { ptr: unsafe { address_of(PIPE_ATOM_MOD_DATA[0]) }, len: 15 };
+    if pipe_ct_path_contains(mut_view(*arena), t, view(mod_sv)) {
+        return true;
+    }
+    let w_atomic = pipe_lit(mut_view(*arena), "Atomic");
+    let w_cas = pipe_lit(mut_view(*arena), "CasResult");
+    let w_cfence = pipe_lit(mut_view(*arena), "compiler_fence");
+    let w_spin = pipe_lit(mut_view(*arena), "spin_loop_hint");
+    let w_lockfree = pipe_lit(mut_view(*arena), "is_lock_free");
+    let w_fence = pipe_lit(mut_view(*arena), "fence");
+    let n = pipe_ct_count(t);
+    let mut i: usize = 0;
+    while i < n {
+        if pipe_ct_is_word(t, i) {
+            let w = pipe_ct_text(t, i);
+            if pipe_sv_starts_with(view(w), view(w_atomic)) ||
+               sv_eq(view(w), view(w_cas)) ||
+               sv_eq(view(w), view(w_cfence)) ||
+               sv_eq(view(w), view(w_spin)) ||
+               sv_eq(view(w), view(w_lockfree)) {
+                return true;
+            }
+            if sv_eq(view(w), view(w_fence)) && pipe_ct_kind(t, i + 1) == TOK_LPAREN &&
+               pipe_ct_start(t, i + 1) == pipe_ct_end(t, i) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Adds the path of every `module <path>` declaration of `t` to `out`.
+fn pipe_collect_module_headers(
+    arena: mut_view<Arena>,
+    out: mut_view<PipeSvList>,
+    t: *const PipeCodeToks
+) {
+    let mods = unsafe { (*t).mods.items };
+    let mc = unsafe { (*t).mods.count };
+    let mut i: usize = 0;
+    while i < mc {
+        let it = sv_slot_get(mods as *const StrView, i);
+        pipe_svl_add_unique(mut_view(*arena), mut_view(*out), view(it));
+        i = i + 1;
+    }
+}
+
+// The path of the next `use std.<path>` item at or after token `*pos` (a `pub`/`pub(...)` visibility before `use` is
+// not part of it); empty at the end.
+fn pipe_next_std_use(
+    arena: mut_view<Arena>,
+    lits: view<PipeStdLits>,
+    t: *const PipeCodeToks,
+    pos: mut_view<usize>
+) -> StrView {
+    let n = pipe_ct_count(t);
+    while *pos < n {
+        let i: usize = *pos;
+        *pos = i + 1;
+        if pipe_ct_kind(t, i) == TOK_KW_USE && pipe_ct_word_is(t, i + 1, view(lits.std_word)) &&
+           pipe_ct_kind(t, i + 2) == TOK_DOT && pipe_ct_is_word(t, i + 3) {
+            let mut pend: usize = i + 2;
+            let p = pipe_ct_path(mut_view(*arena), t, i + 1, mut_view(pend));
+            *pos = pend;
+            return p;
+        }
+    }
+    sv_empty()
+}
+
+// Adds every `<name>` of a `fn __ax_host_<name>` definition in `t` to `out`.
+fn pipe_collect_host_defs(
+    arena: mut_view<Arena>,
+    lits: view<PipeStdLits>,
+    out: mut_view<PipeSvList>,
+    t: *const PipeCodeToks
+) {
+    let n = pipe_ct_count(t);
+    let plen: usize = lits.host_fn_prefix.len;
+    let mut i: usize = 0;
+    while i + 1 < n {
+        if pipe_ct_kind(t, i) == TOK_KW_FN && pipe_ct_kind(t, i + 1) == TOK_IDENT {
+            let w = pipe_ct_text(t, i + 1);
+            if w.len > plen && pipe_sv_starts_with(view(w), view(lits.host_fn_prefix)) {
+                let name = StrView { ptr: unsafe { w.ptr + plen }, len: w.len - plen };
+                pipe_svl_add_unique(mut_view(*arena), mut_view(*out), view(name));
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// Adds every `<name>` of a `host.<name>` reference in `t` (`use std.core.host.<name>`, `host.<name>(...)`).
+fn pipe_collect_host_uses(
+    arena: mut_view<Arena>,
+    lits: view<PipeStdLits>,
+    out: mut_view<PipeSvList>,
+    t: *const PipeCodeToks
+) {
+    let n = pipe_ct_count(t);
+    let mut i: usize = 0;
+    while i + 2 < n {
+        if pipe_ct_word_is(t, i, view(lits.host_word)) && pipe_ct_kind(t, i + 1) == TOK_DOT && pipe_ct_is_word(t, i + 2) {
+            let name = pipe_ct_text(t, i + 2);
+            pipe_svl_add_unique(mut_view(*arena), mut_view(*out), view(name));
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+fn pipe_std_file_text(proj: mut_view<Project>, idx: usize) -> StrView {
+    let pf = unsafe { project_file_at(proj.files, idx) };
+    let txt = pf_get_text(pf as *const ProjectFile);
+    if (txt.ptr as usize) != 0 {
+        return txt;
+    }
+    let mut ok: bool = false;
+    let ok_ptr = unsafe { ptr_from_mut(mut_view(ok)) };
+    let disk = pf_get_disk_path(pf as *const ProjectFile);
+    let rtxt = host_read_file_in_arena(view(disk), mut_view(proj.arena), ok_ptr);
+    if !ok {
+        // The loading loop of the source stage reports the unreadable file.
+        return sv_empty();
+    }
+    let pf2 = unsafe { project_file_at(proj.files, idx) };
+    pf_set_text(pf2, view(rtxt));
+    rtxt
+}
+
+// Appends the std file of index entry `ei` to the project (its text is the one the index read).
+fn pipe_std_load_entry(
+    proj: mut_view<Project>,
+    lits: view<PipeStdLits>,
+    tc: mut_view<PipeTokCache>,
+    provided: mut_view<PipeSvList>,
+    index: view<StdIndex>,
+    ei: usize
+) {
+    let e = unsafe { std_index_entry_at(index.entries, ei) };
+    let mpath = StrView { ptr: unsafe { (*e).module_path.ptr }, len: unsafe { (*e).module_path.len } };
+    let disk = StrView { ptr: unsafe { (*e).disk_path.ptr }, len: unsafe { (*e).disk_path.len } };
+    let rel = StrView { ptr: unsafe { (*e).rel_path.ptr }, len: unsafe { (*e).rel_path.len } };
+    let text = StrView { ptr: unsafe { (*e).text.ptr }, len: unsafe { (*e).text.len } };
+    pipe_svl_add_unique(mut_view(proj.arena), mut_view(*provided), view(mpath));
+    let etoks = pipe_tc_get(mut_view(*tc), view(text));
+    pipe_collect_module_headers(mut_view(proj.arena), mut_view(*provided), etoks);
+    let mut i: usize = 0;
+    while i < proj.file_count {
+        let pf = unsafe { project_file_const_at(proj.files as *const ProjectFile, i) };
+        let pdisk = pf_get_disk_path(pf);
+        if sv_eq(view(pdisk), view(disk)) {
+            return;
+        }
+        i = i + 1;
+    }
+    let dn: usize = lits.std_disp.len + rel.len;
+    let dbuf = arena_alloc_raw(mut_view(proj.arena), dn + 1, 1);
+    let mut k: usize = 0;
+    while k < lits.std_disp.len {
+        unsafe { *(dbuf + k) = *(lits.std_disp.ptr + k); }
+        k = k + 1;
+    }
+    let mut r: usize = 0;
+    while r < rel.len {
+        unsafe { *(dbuf + lits.std_disp.len + r) = *(rel.ptr + r); }
+        r = r + 1;
+    }
+    unsafe { *(dbuf + dn) = 0u8; }
+    let disp = StrView { ptr: dbuf as *const u8, len: dn };
+    project_add_file(mut_view(*proj), disk, disp, mpath, text, false, true);
+}
+
+fn pipe_push_sv_bytes(dst: *mut u8, at: usize, sv: view<StrView>) -> usize {
+    let mut i: usize = 0;
+    while i < sv.len {
+        unsafe { *(dst + at + i) = *(sv.ptr + i); }
+        i = i + 1;
+    }
+    at + sv.len
+}
+
+// `AX_DRIVER_DUPLICATE_STD_MODULE`: "std module `<path>` is declared by both `<a>` and `<b>`".
+fn pipe_report_duplicate_std(ctx: mut_view<PipelineCtx>, mpath: view<StrView>, a: view<StrView>, b: view<StrView>) {
+    let p1 = pipe_lit(mut_view(ctx.proj.arena), "std module `");
+    let p2 = pipe_lit(mut_view(ctx.proj.arena), "` is declared by both `");
+    let p3 = pipe_lit(mut_view(ctx.proj.arena), "` and `");
+    let p4 = pipe_lit(mut_view(ctx.proj.arena), "`");
+    let n: usize = p1.len + mpath.len + p2.len + a.len + p3.len + b.len + p4.len;
+    let buf = arena_alloc_raw(mut_view(ctx.proj.arena), n + 1, 1);
+    let mut at: usize = 0;
+    at = pipe_push_sv_bytes(buf, at, view(p1));
+    at = pipe_push_sv_bytes(buf, at, mpath);
+    at = pipe_push_sv_bytes(buf, at, view(p2));
+    at = pipe_push_sv_bytes(buf, at, a);
+    at = pipe_push_sv_bytes(buf, at, view(p3));
+    at = pipe_push_sv_bytes(buf, at, b);
+    at = pipe_push_sv_bytes(buf, at, view(p4));
+    let msg = StrView { ptr: buf as *const u8, len: at };
+    emit_driver_diag_text(mut_view(ctx.sess.diag_sink), AX_DRIVER_DUPLICATE_STD_MODULE, view(msg));
+}
+
+const PIPE_TOK_EOF: u8 = 0u8;
+const PIPE_TOK_IDENT: u8 = 1u8;
+const PIPE_TOK_DOT: u8 = 2u8;
+const PIPE_TOK_OPEN: u8 = 3u8;
+const PIPE_TOK_CLOSE: u8 = 4u8;
+const PIPE_TOK_LBRACE: u8 = 5u8;
+const PIPE_TOK_RBRACE: u8 = 6u8;
+const PIPE_TOK_SEMI: u8 = 7u8;
+const PIPE_TOK_STAR: u8 = 8u8;
+const PIPE_TOK_OTHER: u8 = 9u8;
+
+// The next code token at `*pos` for `pipe_text_mod_declares_item`, classified (a word is `PIPE_TOK_IDENT` with its
+// text; brackets, braces, `.`, `;` and `*` are their own kinds; every other token is `PIPE_TOK_OTHER`). The tokens are
+// the real lexer's (T514j), so comments and literals are never read as code.
+fn pipe_ct_next(t: *const PipeCodeToks, pos: mut_view<usize>, kind_out: mut_view<u8>) -> StrView {
+    let i: usize = *pos;
+    if i >= pipe_ct_count(t) {
+        *kind_out = PIPE_TOK_EOF;
+        return sv_empty();
+    }
+    *pos = i + 1;
+    let k = pipe_ct_kind(t, i);
+    if pipe_tok_is_word(k) {
+        *kind_out = PIPE_TOK_IDENT;
+        return pipe_ct_text(t, i);
+    }
+    if k == TOK_DOT {
+        *kind_out = PIPE_TOK_DOT;
+    } else if k == TOK_LBRACE {
+        *kind_out = PIPE_TOK_LBRACE;
+    } else if k == TOK_RBRACE {
+        *kind_out = PIPE_TOK_RBRACE;
+    } else if k == TOK_LPAREN || k == TOK_LBRACKET {
+        *kind_out = PIPE_TOK_OPEN;
+    } else if k == TOK_RPAREN || k == TOK_RBRACKET {
+        *kind_out = PIPE_TOK_CLOSE;
+    } else if k == TOK_SEMI {
+        *kind_out = PIPE_TOK_SEMI;
+    } else if k == TOK_STAR {
+        *kind_out = PIPE_TOK_STAR;
+    } else {
+        *kind_out = PIPE_TOK_OTHER;
+    }
+    sv_empty()
+}
+
+fn pipe_svl_has_join(l: view<PipeSvList>, a: view<StrView>, b: view<StrView>) -> bool {
+    let want_len: usize = a.len + 1 + b.len;
+    let mut i: usize = 0;
+    while i < l.count {
+        let it = pipe_svl_get(l, i);
+        if it.len == want_len &&
+           pipe_sv_at_is(view(it), 0, a) &&
+           (unsafe { *(it.ptr + a.len) }) == 46u8 &&
+           pipe_sv_at_is(view(it), a.len + 1, b) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// True when `text` (whose default module path is `fmod`) declares top-level item `item` inside `module <mod_path>`.
+// When `enum_only` is true, only `enum <item>` counts (for `use std.x.Enum.Variant`).
+fn pipe_text_mod_declares_item(
+    t: *const PipeCodeToks,
+    fmod: view<StrView>,
+    lits: view<PipeStdLits>,
+    provided: view<PipeSvList>,
+    mod_path: view<StrView>,
+    item: view<StrView>,
+    enum_only: bool
+) -> bool {
+    if !pipe_ct_has_word(t, item) {
+        return false;
+    }
+    let mut in_mod: bool = sv_eq(fmod, mod_path);
+    let mut brace_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut extern_brace: bool = false;
+    let mut pending_extern: bool = false;
+    let mut prev_star: bool = false;
+    let mut pos: usize = 0;
+    loop {
+        let mut tk: u8 = 0u8;
+        let tv = pipe_ct_next(t, mut_view(pos), mut_view(tk));
+        let was_star: bool = prev_star;
+        prev_star = tk == PIPE_TOK_STAR;
+        if tk == PIPE_TOK_EOF {
+            break;
+        }
+        if tk == PIPE_TOK_OPEN {
+            paren_depth = paren_depth + 1;
+            continue;
+        }
+        if tk == PIPE_TOK_CLOSE {
+            if paren_depth > 0 {
+                paren_depth = paren_depth - 1;
+            }
+            continue;
+        }
+        if tk == PIPE_TOK_LBRACE {
+            if brace_depth == 0 && paren_depth == 0 && pending_extern {
+                extern_brace = true;
+            }
+            pending_extern = false;
+            brace_depth = brace_depth + 1;
+            continue;
+        }
+        if tk == PIPE_TOK_RBRACE {
+            if brace_depth > 0 {
+                brace_depth = brace_depth - 1;
+            }
+            if brace_depth == 0 {
+                extern_brace = false;
+            }
+            pending_extern = false;
+            continue;
+        }
+        if tk == PIPE_TOK_SEMI {
+            pending_extern = false;
+            continue;
+        }
+        if tk != PIPE_TOK_IDENT {
+            continue;
+        }
+        let at_root: bool = brace_depth == 0 && paren_depth == 0;
+        let at_item: bool = paren_depth == 0 && (brace_depth == 0 || (brace_depth == 1 && extern_brace));
+        if at_root && sv_eq(view(tv), view(lits.kw_module)) {
+            pending_extern = false;
+            let mut sub_tk: u8 = 0u8;
+            let s0 = pipe_ct_next(t, mut_view(pos), mut_view(sub_tk));
+            if sub_tk != PIPE_TOK_IDENT {
+                in_mod = false;
+                continue;
+            }
+            let mut matched: bool = s0.len <= mod_path.len && pipe_sv_at_is(mod_path, 0, view(s0));
+            let mut off: usize = s0.len;
+            loop {
+                let save_dot = pos;
+                let mut dtk: u8 = 0u8;
+                let _ = pipe_ct_next(t, mut_view(pos), mut_view(dtk));
+                if dtk != PIPE_TOK_DOT {
+                    pos = save_dot;
+                    break;
+                }
+                let mut stk: u8 = 0u8;
+                let sk = pipe_ct_next(t, mut_view(pos), mut_view(stk));
+                if stk != PIPE_TOK_IDENT {
+                    pos = save_dot;
+                    break;
+                }
+                if matched {
+                    if off < mod_path.len &&
+                       (unsafe { *(mod_path.ptr + off) }) == 46u8 &&
+                       off + 1 + sk.len <= mod_path.len &&
+                       pipe_sv_at_is(mod_path, off + 1, view(sk)) {
+                        off = off + 1 + sk.len;
+                    } else {
+                        matched = false;
+                    }
+                }
+            }
+            in_mod = matched && off == mod_path.len;
+            continue;
+        }
+        if !in_mod || !at_item {
+            continue;
+        }
+        if at_root && sv_eq(view(tv), view(lits.kw_extern)) {
+            pending_extern = true;
+            continue;
+        }
+        if sv_eq(view(tv), view(lits.kw_enum)) {
+            pending_extern = false;
+            let save_n = pos;
+            let mut ntk: u8 = 0u8;
+            let nm = pipe_ct_next(t, mut_view(pos), mut_view(ntk));
+            if ntk == PIPE_TOK_IDENT {
+                if sv_eq(view(nm), item) {
+                    return true;
+                }
+            } else {
+                pos = save_n;
+            }
+            continue;
+        }
+        if enum_only {
+            continue;
+        }
+        if sv_eq(view(tv), view(lits.kw_fn)) ||
+           sv_eq(view(tv), view(lits.kw_struct)) ||
+           sv_eq(view(tv), view(lits.kw_trait)) ||
+           sv_eq(view(tv), view(lits.kw_type)) ||
+           (!was_star && sv_eq(view(tv), view(lits.kw_const))) {
+            pending_extern = false;
+            let save_n = pos;
+            let mut ntk: u8 = 0u8;
+            let nm = pipe_ct_next(t, mut_view(pos), mut_view(ntk));
+            if ntk == PIPE_TOK_IDENT {
+                if sv_eq(view(nm), item) {
+                    return true;
+                }
+            } else {
+                pos = save_n;
+            }
+            continue;
+        }
+        if sv_eq(view(tv), view(lits.kw_static)) {
+            pending_extern = false;
+            let save_n = pos;
+            let mut ntk: u8 = 0u8;
+            let mut nm = pipe_ct_next(t, mut_view(pos), mut_view(ntk));
+            if ntk == PIPE_TOK_IDENT && sv_eq(view(nm), view(lits.kw_mut)) {
+                nm = pipe_ct_next(t, mut_view(pos), mut_view(ntk));
+            }
+            if ntk == PIPE_TOK_IDENT {
+                if sv_eq(view(nm), item) {
+                    return true;
+                }
+            } else {
+                pos = save_n;
+            }
+            continue;
+        }
+        if at_root && sv_eq(view(tv), view(lits.kw_pub)) {
+            let save_after_pub = pos;
+            let mut ptk: u8 = 0u8;
+            let mut ptv = pipe_ct_next(t, mut_view(pos), mut_view(ptk));
+            if ptk == PIPE_TOK_OPEN {
+                let mut pd: usize = 1;
+                while pd > 0 {
+                    let _ = pipe_ct_next(t, mut_view(pos), mut_view(ptk));
+                    if ptk == PIPE_TOK_EOF {
+                        break;
+                    }
+                    if ptk == PIPE_TOK_OPEN {
+                        pd = pd + 1;
+                    } else if ptk == PIPE_TOK_CLOSE {
+                        pd = pd - 1;
+                    }
+                }
+                ptv = pipe_ct_next(t, mut_view(pos), mut_view(ptk));
+            }
+            if ptk != PIPE_TOK_IDENT || !sv_eq(view(ptv), view(lits.kw_use)) {
+                pos = save_after_pub;
+                continue;
+            }
+            let mut utk: u8 = 0u8;
+            let u0 = pipe_ct_next(t, mut_view(pos), mut_view(utk));
+            if utk != PIPE_TOK_IDENT {
+                continue;
+            }
+            let mut last_seg = u0;
+            let mut cstate: u8 = 0u8;
+            let mut moff: usize = 0;
+            if u0.len <= mod_path.len && pipe_sv_at_is(mod_path, 0, view(u0)) {
+                moff = u0.len;
+                if moff == mod_path.len {
+                    cstate = 1u8;
+                }
+            } else {
+                cstate = 3u8;
+            }
+            let mut has_child_prefix: bool = false;
+            loop {
+                let save_udot = pos;
+                let mut dtk: u8 = 0u8;
+                let _ = pipe_ct_next(t, mut_view(pos), mut_view(dtk));
+                if dtk != PIPE_TOK_DOT {
+                    pos = save_udot;
+                    break;
+                }
+                let mut stk: u8 = 0u8;
+                let sk = pipe_ct_next(t, mut_view(pos), mut_view(stk));
+                if stk != PIPE_TOK_IDENT {
+                    pos = save_udot;
+                    break;
+                }
+                last_seg = sk;
+                if cstate == 0u8 {
+                    if moff < mod_path.len &&
+                       (unsafe { *(mod_path.ptr + moff) }) == 46u8 &&
+                       moff + 1 + sk.len <= mod_path.len &&
+                       pipe_sv_at_is(mod_path, moff + 1, view(sk)) {
+                        moff = moff + 1 + sk.len;
+                        if moff == mod_path.len {
+                            cstate = 1u8;
+                        }
+                    } else {
+                        cstate = 3u8;
+                    }
+                } else if cstate == 1u8 {
+                    if sv_eq(view(sk), item) {
+                        cstate = 2u8;
+                    } else {
+                        cstate = 3u8;
+                    }
+                } else if cstate == 2u8 {
+                    has_child_prefix = true;
+                    cstate = 3u8;
+                }
+            }
+            let mut bound_name = last_seg;
+            let save_as = pos;
+            let mut atk: u8 = 0u8;
+            let atv = pipe_ct_next(t, mut_view(pos), mut_view(atk));
+            if atk == PIPE_TOK_IDENT && sv_eq(view(atv), view(lits.kw_as)) {
+                let mut altk: u8 = 0u8;
+                let altv = pipe_ct_next(t, mut_view(pos), mut_view(altk));
+                if altk == PIPE_TOK_IDENT {
+                    bound_name = altv;
+                }
+            } else {
+                pos = save_as;
+            }
+            if sv_eq(view(bound_name), item) {
+                if !has_child_prefix || pipe_svl_has_join(provided, mod_path, item) {
+                    return true;
+                }
+            }
+            continue;
+        }
+    }
+    false
+}
+
+fn pipe_proj_mod_declares_item(
+    proj: mut_view<Project>,
+    lits: view<PipeStdLits>,
+    tc: mut_view<PipeTokCache>,
+    provided: view<PipeSvList>,
+    mod_path: view<StrView>,
+    item: view<StrView>,
+    enum_only: bool
+) -> bool {
+    let mut fi: usize = 0;
+    while fi < proj.file_count {
+        let pf = unsafe { project_file_const_at(proj.files as *const ProjectFile, fi) };
+        let fmod = pf_get_module_path(pf);
+        let is_std = pf_is_std(pf);
+        let fmod_eq = sv_eq(view(fmod), mod_path);
+        if is_std {
+            if fmod_eq {
+                let stxt = pipe_std_file_text(mut_view(*proj), fi);
+                let stoks = pipe_tc_get(mut_view(*tc), view(stxt));
+                if pipe_text_mod_declares_item(stoks, view(fmod), lits, provided, mod_path, item, enum_only) {
+                    return true;
+                }
+            }
+        } else {
+            let utxt = pf_get_text(pf);
+            let utoks = pipe_tc_get(mut_view(*tc), view(utxt));
+            // Only a file of that module or one that declares `module <mod_path>` in code can declare the item.
+            if fmod_eq || pipe_svl_has(unsafe { view((*utoks).mods) }, mod_path) {
+                if pipe_text_mod_declares_item(utoks, view(fmod), lits, provided, mod_path, item, enum_only) {
+                    return true;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    false
+}
+
+// Resolves one `use std.<path>`; false after a duplicate-header error.
+fn pipe_std_resolve_use(
+    ctx: mut_view<PipelineCtx>,
+    lits: view<PipeStdLits>,
+    tc: mut_view<PipeTokCache>,
+    provided: mut_view<PipeSvList>,
+    index: mut_view<StdIndex>,
+    path: view<StrView>
+) -> bool {
+    // Exact module match: already provided, no index scan needed.
+    if pipe_svl_has(view(*provided), path) {
+        return true;
+    }
+    let mut prov_mod = sv_empty();
+    let mut prov_len: usize = 0;
+    let mut pi: usize = 0;
+    while pi < provided.count {
+        let it = pipe_svl_get(view(*provided), pi);
+        if it.len > prov_len && pipe_is_path_prefix(view(it), path) {
+            prov_mod = it;
+            prov_len = it.len;
+        }
+        pi = pi + 1;
+    }
+    // Before scanning `<std-root>` (which walks std directories and records `dir` probes in `--dep-file`), check
+    // whether the longest provided module prefix `prov_mod` already declares the imported item (or enum variant).
+    // When `prov_mod` does not declare that name (e.g. `use std.sync.once` under an inline `module std.sync` that
+    // only defines `marker`, T423h QA F1), fall through to the std index so child std modules are loaded (ADR-0048 §2).
+    if !index.scanned && prov_len > 0 && prov_len + 1 < path.len {
+        let rest_pos: usize = prov_len + 1;
+        let mut seg_end: usize = rest_pos;
+        while seg_end < path.len && (unsafe { *(path.ptr + seg_end) }) != 46u8 {
+            seg_end = seg_end + 1;
+        }
+        let seg = StrView { ptr: unsafe { path.ptr + rest_pos }, len: seg_end - rest_pos };
+        if seg.len > 0 {
+            if seg_end == path.len {
+                if pipe_proj_mod_declares_item(
+                    mut_view(ctx.proj),
+                    lits,
+                    mut_view(*tc),
+                    view(*provided),
+                    view(prov_mod),
+                    view(seg),
+                    false
+                ) {
+                    return true;
+                }
+            } else if seg_end + 1 < path.len {
+                let mut tail_dot: bool = false;
+                let mut ti: usize = seg_end + 1;
+                while ti < path.len {
+                    if (unsafe { *(path.ptr + ti) }) == 46u8 {
+                        tail_dot = true;
+                        break;
+                    }
+                    ti = ti + 1;
+                }
+                if !tail_dot && pipe_proj_mod_declares_item(
+                    mut_view(ctx.proj),
+                    lits,
+                    mut_view(*tc),
+                    view(*provided),
+                    view(prov_mod),
+                    view(seg),
+                    true
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    project_std_index_scan(mut_view(ctx.proj), mut_view(*index));
+    let mut best: usize = 0;
+    let mut best_len: usize = 0;
+    let mut ei: usize = 0;
+    while ei < index.count {
+        let e = unsafe { std_index_entry_at(index.entries, ei) };
+        let mp = StrView { ptr: unsafe { (*e).module_path.ptr }, len: unsafe { (*e).module_path.len } };
+        if mp.len > best_len && pipe_is_path_prefix(view(mp), path) {
+            best = ei + 1;
+            best_len = mp.len;
+        }
+        ei = ei + 1;
+    }
+    if best == 0 || best_len <= prov_len {
+        return true;
+    }
+    let be = unsafe { std_index_entry_at(index.entries, best - 1) };
+    let bmp = StrView { ptr: unsafe { (*be).module_path.ptr }, len: unsafe { (*be).module_path.len } };
+    let bdisk = StrView { ptr: unsafe { (*be).disk_path.ptr }, len: unsafe { (*be).disk_path.len } };
+    let mut di: usize = 0;
+    while di < index.count {
+        if di + 1 != best {
+            let e2 = unsafe { std_index_entry_at(index.entries, di) };
+            let mp2 = StrView { ptr: unsafe { (*e2).module_path.ptr }, len: unsafe { (*e2).module_path.len } };
+            if sv_eq(view(mp2), view(bmp)) {
+                let d2 = StrView { ptr: unsafe { (*e2).disk_path.ptr }, len: unsafe { (*e2).disk_path.len } };
+                // Name the two files in index (path) order.
+                if di + 1 < best {
+                    pipe_report_duplicate_std(mut_view(*ctx), view(bmp), view(d2), view(bdisk));
+                } else {
+                    pipe_report_duplicate_std(mut_view(*ctx), view(bmp), view(bdisk), view(d2));
+                }
+                return false;
+            }
+        }
+        di = di + 1;
+    }
+    pipe_std_load_entry(mut_view(ctx.proj), lits, mut_view(*tc), mut_view(*provided), view(*index), best - 1);
+    true
+}
+
+// A native artifact is being built (`build` of an exe, dll, lib or obj): host intrinsics need their provider modules.
+fn pipe_wants_host_providers(ctx: view<PipelineCtx>, dopts: view<DriverOptions>) -> bool {
+    if ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL {
+        return false;
+    }
+    if dopts.cmd != CMD_BUILD {
+        return false;
+    }
+    let mut kind: u32 = dopts.artifact_kind;
+    if !dopts.has_explicit_kind && ctx.proj.has_manifest && ctx.proj.manifest.kind.len > 0 {
+        let mut mk: u32 = ARTIFACT_EXE;
+        if driver_parse_artifact_kind(view(ctx.proj.manifest.kind), mut_view(mk)) {
+            kind = mk;
+        }
+    }
+    if kind != ARTIFACT_EXE && kind != ARTIFACT_DLL && kind != ARTIFACT_LIB && kind != ARTIFACT_OBJ {
+        return false;
+    }
+    true
+}
+
+// One round of provider inclusion; returns the number of modules added, or -1 after an error.
+fn pipe_add_host_providers(
+    ctx: mut_view<PipelineCtx>,
+    lits: view<PipeStdLits>,
+    tc: mut_view<PipeTokCache>,
+    provided: mut_view<PipeSvList>,
+    index: mut_view<StdIndex>,
+    handled: mut_view<PipeSvList>
+) -> i32 {
+    let mut defined = pipe_svl_new();
+    let mut used = pipe_svl_new();
+    let n0: usize = ctx.proj.file_count;
+    let mut fi: usize = 0;
+    while fi < n0 {
+        let txt = pipe_std_file_text(mut_view(ctx.proj), fi);
+        let ftoks = pipe_tc_get(mut_view(*tc), view(txt));
+        pipe_collect_host_defs(mut_view(ctx.proj.arena), lits, mut_view(defined), ftoks);
+        let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, fi) };
+        let mp = pf_get_module_path(pf);
+        if !sv_eq(view(mp), view(lits.host_mod)) && !pipe_sv_starts_with(view(mp), view(lits.sys_prefix)) {
+            pipe_collect_host_uses(mut_view(ctx.proj.arena), lits, mut_view(used), ftoks);
+        }
+        fi = fi + 1;
+    }
+    let mut added: i32 = 0;
+    let mut ui: usize = 0;
+    while ui < used.count {
+        let name = pipe_svl_get(view(used), ui);
+        ui = ui + 1;
+        if pipe_svl_has(view(*handled), view(name)) {
+            continue;
+        }
+        pipe_svl_push(mut_view(ctx.proj.arena), mut_view(*handled), view(name));
+        if pipe_svl_has(view(defined), view(name)) {
+            continue;
+        }
+        project_std_index_scan(mut_view(ctx.proj), mut_view(*index));
+        let mut ei: usize = 0;
+        while ei < index.count {
+            let e = unsafe { std_index_entry_at(index.entries, ei) };
+            let mp = StrView { ptr: unsafe { (*e).module_path.ptr }, len: unsafe { (*e).module_path.len } };
+            if pipe_sv_starts_with(view(mp), view(lits.provider_prefix)) {
+                let etext = StrView { ptr: unsafe { (*e).text.ptr }, len: unsafe { (*e).text.len } };
+                let mut edefs = pipe_svl_new();
+                let etoks = pipe_tc_get(mut_view(*tc), view(etext));
+                pipe_collect_host_defs(mut_view(ctx.proj.arena), lits, mut_view(edefs), etoks);
+                if pipe_svl_has(view(edefs), view(name)) {
+                    // The provider of `name`: skip it when the program provides the module or any of its symbols.
+                    let mut clash: bool = pipe_svl_has(view(*provided), view(mp));
+                    let mut k: usize = 0;
+                    while !clash && k < edefs.count {
+                        let dn = pipe_svl_get(view(edefs), k);
+                        if pipe_svl_has(view(defined), view(dn)) {
+                            clash = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !clash {
+                        if !pipe_std_resolve_use(mut_view(*ctx), lits, mut_view(*tc), mut_view(*provided), mut_view(*index), view(mp)) {
+                            return -1;
+                        }
+                        let mut k2: usize = 0;
+                        while k2 < edefs.count {
+                            let dn2 = pipe_svl_get(view(edefs), k2);
+                            pipe_svl_add_unique(mut_view(ctx.proj.arena), mut_view(defined), view(dn2));
+                            k2 = k2 + 1;
+                        }
+                        added = added + 1;
+                    }
+                    break;
+                }
+            }
+            ei = ei + 1;
+        }
+    }
+    added
+}
+
+fn pipe_up_is_forbidden_layer3(up: view<StrView>) -> bool {
+    if up.len <= 4 || (up.ptr as usize) == 0 {
+        return false;
+    }
+    let ok_std = unsafe {
+        *(up.ptr + 0) == 115u8 && *(up.ptr + 1) == 116u8 &&
+        *(up.ptr + 2) == 100u8 && *(up.ptr + 3) == 46u8
+    };
+    if !ok_std {
+        return false;
+    }
+    let mut end: usize = 4;
+    while end < up.len {
+        let ch = unsafe { *(up.ptr + end) };
+        if ch == 46u8 {
+            break;
+        }
+        end = end + 1;
+    }
+    let seg = StrView { ptr: unsafe { up.ptr + 4 }, len: end - 4 };
+    fre_is_forbidden_std_layer3_seg(view(seg))
+}
+
+// ADR-0048: loads the std modules named by `use std.…` items (transitively) and, for a linked Windows image, the
+// host provider modules. False after an error diagnostic. Every scan reads code tokens (`tc`, T514j).
+fn pipe_std_on_demand(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>, tc: mut_view<PipeTokCache>) -> bool {
+    if ctx.proj.std_root.len == 0 {
+        return true;
+    }
+    let lits = pipe_std_lits(mut_view(ctx.proj.arena), ctx.target);
+    let mut provided = pipe_svl_new();
+    let mut index = std_index_new();
+    let mut handled = pipe_svl_new();
+    let mut pi: usize = 0;
+    while pi < ctx.proj.file_count {
+        let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, pi) };
+        let mp = pf_get_module_path(pf);
+        pipe_svl_add_unique(mut_view(ctx.proj.arena), mut_view(provided), view(mp));
+        let txt = pf_get_text(pf);
+        let ptoks = pipe_tc_get(mut_view(*tc), view(txt));
+        pipe_collect_module_headers(mut_view(ctx.proj.arena), mut_view(provided), ptoks);
+        pi = pi + 1;
+    }
+    let native = pipe_wants_host_providers(view(*ctx), dopts);
+    let is_free_or_kern = ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL;
+    let mut fi: usize = 0;
+    loop {
+        while fi < ctx.proj.file_count {
+            let pf_cur = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, fi) };
+            let cur_is_std = pf_is_std(pf_cur);
+            let txt = pipe_std_file_text(mut_view(ctx.proj), fi);
+            let ftoks = pipe_tc_get(mut_view(*tc), view(txt));
+            let mut pos: usize = 0;
+            loop {
+                let up = pipe_next_std_use(mut_view(ctx.proj.arena), view(lits), ftoks, mut_view(pos));
+                if up.len == 0 {
+                    break;
+                }
+                if is_free_or_kern && !cur_is_std && pipe_up_is_forbidden_layer3(view(up)) {
+                    continue;
+                }
+                if !pipe_std_resolve_use(mut_view(*ctx), view(lits), mut_view(*tc), mut_view(provided), mut_view(index), view(up)) {
+                    return false;
+                }
+            }
+            fi = fi + 1;
+        }
+        if !native {
+            break;
+        }
+        let added = pipe_add_host_providers(mut_view(*ctx), view(lits), mut_view(*tc), mut_view(provided), mut_view(index), mut_view(handled));
+        if added < 0 {
+            return false;
+        }
+        if added == 0 {
+            break;
+        }
+    }
+    true
+}
+
+// `--dep-file=<path>` (T437b, ADR-0041 §4 S2): the project's loaded files and probes
+// (`project_write_dep_file`) plus the further files the command reads: a `.mir` input, the object/archive
+// inputs of `build` (positional arguments that are not `.ax` files) and `--rt-obj`.
+pub fn pipe_write_dep_file(ctx: view<PipelineCtx>, dopts: view<DriverOptions>) {
+    if dopts.dep_file.len == 0 || (dopts.dep_file.ptr as usize) == 0 {
+        return;
+    }
+    let cap: usize = dopts.pos_argc + 2;
+    let bytes = opts_mul_usize(cap, size_of<StrView>());
+    let extras = unsafe { heap_alloc(bytes, align_of<StrView>()) as *mut StrView };
+    let mut n: usize = 0;
+    if ctx.is_mir_input {
+        sv_slot_set(extras, n, view(dopts.input_file));
+        n = n + 1;
+    }
+    if dopts.cmd == CMD_BUILD {
+        let mut pi: usize = 1;
+        while pi < dopts.pos_argc {
+            let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, pi);
+            if arg_sv.len > 0 && !sv_ends_with_ax(view(arg_sv)) {
+                sv_slot_set(extras, n, view(arg_sv));
+                n = n + 1;
+            }
+            pi = pi + 1;
+        }
+    }
+    if dopts.rt_obj.len > 0 {
+        sv_slot_set(extras, n, view(dopts.rt_obj));
+        n = n + 1;
+    }
+    let _ = project_write_dep_file(view(ctx.proj), view(dopts.dep_file), extras as *const StrView, n);
+    unsafe {
+        heap_free(extras as *mut u8, bytes, align_of<StrView>());
+    }
+}
+
+// T476 (SPEC-44 AXS-CPU-003): `--target-feature(s)=<list>` evaluated left to right from the baseline. An unknown
+// token, an empty token or `-sse`/`-sse2` is a usage error (exit 2) reported as AX_TARGET_UNKNOWN_FEATURE with the
+// message `unknown target feature '<tok>'`.
+fn pipe_apply_target_features(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>) -> bool {
+    let mut mask: u64 = X64_FEATURE_BASELINE;
+    let mut bad_tok = StrView { ptr: 0 as *const u8, len: 0 };
+    if x64_parse_cli_target_features(view(dopts.target_features_str), X64_FEATURE_BASELINE, mut_view(mask), mut_view(bad_tok)) {
+        ctx.eff_target_features = mask;
+        return true;
+    }
+    ctx.invalid_profile = true;
+    let pfx = pipe_lit(mut_view(ctx.sess.diag_sink.arena), "unknown target feature '");
+    let tok_len: usize = if (bad_tok.ptr as usize) == 0 { 0 } else { bad_tok.len };
+    let total: usize = pfx.len + tok_len + 1;
+    let buf = arena_alloc_raw(mut_view(ctx.sess.diag_sink.arena), total + 1, 1);
+    let mut i: usize = 0;
+    while i < pfx.len {
+        unsafe { *(buf + i) = *(pfx.ptr + i); }
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < tok_len {
+        unsafe { *(buf + pfx.len + j) = *(bad_tok.ptr + j); }
+        j = j + 1;
+    }
+    unsafe {
+        *(buf + pfx.len + tok_len) = 39u8;
+        *(buf + total) = 0u8;
+    }
+    let msg = StrView { ptr: buf as *const u8, len: total };
+    emit_driver_diag_text(mut_view(ctx.sess.diag_sink), AX_TARGET_UNKNOWN_FEATURE, view(msg));
+    false
+}
+
+pub fn pipeline_stage_source(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>) -> bool {
+    ctx.eff_profile = dopts.profile;
+    ctx.invalid_profile = false;
+    ctx.eff_safety_profile = dopts.safety_profile;
+    ctx.eff_panic_strategy = dopts.panic_strategy;
+    ctx.pkg_forbid_unsafe = false;
+    ctx.eff_target_features = X64_FEATURE_BASELINE;
+    ctx.hardening_flags = driver_hardening_flags(dopts);
+    if dopts.has_explicit_target_features && !pipe_apply_target_features(mut_view(*ctx), dopts) {
+        return false;
+    }
+    if dopts.input_file.len == 0 {
+        emit_driver_diag(mut_view(ctx.sess.diag_sink), AX_IO_FILE_NOT_FOUND, 0, 25);
+        return false;
+    }
+
+    if sv_ends_with_mir(view(dopts.input_file)) {
+        ctx.is_mir_input = true;
+        let mut ok: bool = false;
+        let ok_ptr = unsafe { ptr_from_mut(mut_view(ok)) };
+        let text = host_read_file_in_arena(view(dopts.input_file), mut_view(ctx.proj.arena), ok_ptr);
+        if !ok {
+            emit_driver_diag(mut_view(ctx.sess.diag_sink), AX_IO_FILE_NOT_FOUND, 0, 25);
+            return false;
+        }
+        let in_file = StrView { ptr: dopts.input_file.ptr, len: dopts.input_file.len };
+        let fid = session_add_virtual_file(mut_view(ctx.sess), in_file, text);
+        let fid_v = fid.v;
+        ctx.main_fid.v = fid_v;
+        let mtxt = session_file_text(view(ctx.sess), FileId { v: fid_v });
+        sv_copy_to(mut_view(ctx.main_text), view(mtxt));
+        return true;
+    }
+
+    if !project_discover(
+        view(dopts.input_file),
+        view(dopts.std_root),
+        mut_view(ctx.proj),
+        mut_view(ctx.sess.diag_sink)
+    ) {
+        return false;
+    }
+
+    if !dopts.has_explicit_profile && ctx.proj.has_manifest && ctx.proj.manifest.profile.len > 0 {
+        let mut mp: u32 = PROFILE_HOSTED;
+        if !driver_parse_profile(view(ctx.proj.manifest.profile), mut_view(mp)) {
+            ctx.invalid_profile = true;
+            // "invalid profile in axiom.toml" (29 bytes)
+            let pmsg_b: [30]u8 = [
+                105u8, 110u8, 118u8, 97u8, 108u8, 105u8, 100u8, 32u8,
+                112u8, 114u8, 111u8, 102u8, 105u8, 108u8, 101u8, 32u8,
+                105u8, 110u8, 32u8, 97u8, 120u8, 105u8, 111u8, 109u8,
+                46u8, 116u8, 111u8, 109u8, 108u8, 0u8,
+            ];
+            let pmsg_sv = StrView { ptr: unsafe { address_of(pmsg_b[0]) }, len: 29 };
+            emit_driver_diag_text(mut_view(ctx.sess.diag_sink), AX_DRIVER_INVALID_PROFILE, view(pmsg_sv));
+            return false;
+        }
+        ctx.eff_profile = mp;
+    }
+
+    if ctx.proj.has_manifest && ctx.proj.manifest.has_forbid_unsafe {
+        ctx.pkg_forbid_unsafe = ctx.proj.manifest.forbid_unsafe;
+    }
+    if !dopts.has_explicit_safety_profile && ctx.proj.has_manifest && ctx.proj.manifest.safety_profile.len > 0 {
+        let mut msp: u32 = SAFETY_PROFILE_SYSTEM;
+        if !driver_parse_safety_profile(view(ctx.proj.manifest.safety_profile), mut_view(msp)) {
+            ctx.invalid_profile = true;
+            let spmsg_sv = pipe_lit(mut_view(ctx.proj.arena), "invalid safety_profile in axiom.toml");
+            emit_driver_diag_text(mut_view(ctx.sess.diag_sink), AX_DRIVER_INVALID_SAFETY_PROFILE, view(spmsg_sv));
+            return false;
+        }
+        ctx.eff_safety_profile = msp;
+    }
+
+    if !dopts.has_explicit_panic_strategy && ctx.proj.has_manifest && ctx.proj.manifest.panic_strategy.len > 0 {
+        let mut mps: u32 = PANIC_STRATEGY_ABORT;
+        if !driver_parse_panic_strategy(view(ctx.proj.manifest.panic_strategy), mut_view(mps)) {
+            ctx.invalid_profile = true;
+            let psmsg_sv = pipe_lit(mut_view(ctx.proj.arena), "invalid panic strategy in axiom.toml");
+            emit_driver_diag_text(mut_view(ctx.sess.diag_sink), AX_DRIVER_INVALID_PANIC_STRATEGY, view(psmsg_sv));
+            return false;
+        }
+        ctx.eff_panic_strategy = mps;
+    }
+
+    if dopts.cmd == CMD_BUILD {
+        let mut pi: usize = 1;
+        while pi < dopts.pos_argc {
+            let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, pi);
+            if sv_ends_with_ax(view(arg_sv)) && !sv_eq(view(arg_sv), view(dopts.input_file)) {
+                if !project_add_extra_ax_file(mut_view(ctx.proj), view(arg_sv), mut_view(ctx.sess.diag_sink)) {
+                    return false;
+                }
+            }
+            pi = pi + 1;
+        }
+    }
+
+    if ctx.proj.file_count == 0 {
+        emit_driver_diag(mut_view(ctx.sess.diag_sink), AX_IO_FILE_NOT_FOUND, 0, 25);
+        return false;
+    }
+
+    // Read all non-std user files.
+    let mut i: usize = 0;
+    while i < ctx.proj.file_count {
+        let pf = unsafe { project_file_at(ctx.proj.files, i) };
+        let is_std = pf_is_std(pf as *const ProjectFile);
+        if !is_std {
+            let mut ok: bool = false;
+            let ok_ptr = unsafe { ptr_from_mut(mut_view(ok)) };
+            let disk = pf_get_disk_path(pf as *const ProjectFile);
+            let txt = host_read_file_in_arena(view(disk), mut_view(ctx.proj.arena), ok_ptr);
+            if !ok {
+                emit_driver_diag(mut_view(ctx.sess.diag_sink), AX_IO_FILE_NOT_FOUND, 0, 25);
+                return false;
+            }
+            pf_set_text(pf, view(txt));
+        }
+        i = i + 1;
+    }
+
+    // T514j (REQ-LNK-679, REQ-DRV-012): which std modules are added below depends only on the code tokens of the
+    // files (identifiers, keywords and their dotted paths), never on comments or string/char literals.
+    let mut tc = pipe_tc_new();
+    // Does any user file's code name `host`, `std.core.cmp` or `std.sync.atomic`?
+    let mut uses_host: bool = false;
+    let mut uses_cmp: bool = false;
+    let mut has_cmp_mod_decl: bool = false;
+    let mut uses_atomic: bool = false;
+    let mut has_atomic_mod_decl: bool = false;
+    let cmp_mod_ptr = unsafe { address_of(PIPE_CMP_MOD_DATA[0]) };
+    let cmp_mod_sv = StrView { ptr: cmp_mod_ptr, len: 12 };
+    let atom_mod_sv = StrView { ptr: unsafe { address_of(PIPE_ATOM_MOD_DATA[0]) }, len: 15 };
+    let mut si: usize = 0;
+    while si < ctx.proj.file_count {
+        let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, si) };
+        if !pf_is_std(pf) {
+            let txt = pf_get_text(pf);
+            let toks = pipe_tc_get(mut_view(tc), view(txt));
+            if !uses_host && pipe_ct_mentions_host(toks) {
+                uses_host = true;
+            }
+            if !has_cmp_mod_decl && pipe_ct_declares_module_prefix(toks, view(cmp_mod_sv)) {
+                has_cmp_mod_decl = true;
+            }
+            if !uses_cmp && pipe_ct_path_contains(mut_view(ctx.proj.arena), toks, view(cmp_mod_sv)) {
+                uses_cmp = true;
+            }
+            if !has_atomic_mod_decl && pipe_ct_declares_module_prefix(toks, view(atom_mod_sv)) {
+                has_atomic_mod_decl = true;
+            }
+            if !uses_atomic && pipe_ct_uses_atomic(mut_view(ctx.proj.arena), toks) {
+                uses_atomic = true;
+            }
+        }
+        si = si + 1;
+    }
+
+    ctx.uses_host = uses_host;
+    if uses_host {
+        project_append_std_host_if_needed(mut_view(ctx.proj), true);
+    }
+    let mut prelude_has_poll: bool = true;
+    let prel_mod_sv = StrView { ptr: unsafe { address_of(PIPE_PREL_MOD_DATA[0]) }, len: 16 };
+    let poll_sv = StrView { ptr: unsafe { address_of(PIPE_POLL_IDENT_DATA[0]) }, len: 4 };
+    let mut pi_prel: usize = 0;
+    while pi_prel < ctx.proj.file_count {
+        let pf_prel = unsafe { project_file_at(ctx.proj.files, pi_prel) };
+        if pf_is_std(pf_prel as *const ProjectFile) {
+            let pmod = pf_get_module_path(pf_prel as *const ProjectFile);
+            if sv_eq(view(pmod), view(prel_mod_sv)) {
+                let mut ptxt = pf_get_text(pf_prel as *const ProjectFile);
+                if (ptxt.ptr as usize) == 0 {
+                    let mut pok: bool = false;
+                    let pok_ptr = unsafe { ptr_from_mut(mut_view(pok)) };
+                    let pdisk = pf_get_disk_path(pf_prel as *const ProjectFile);
+                    let rtxt = host_read_file_in_arena(view(pdisk), mut_view(ctx.proj.arena), pok_ptr);
+                    if pok {
+                        pf_set_text(pf_prel, view(rtxt));
+                        ptxt = rtxt;
+                    }
+                }
+                if (ptxt.ptr as usize) != 0 {
+                    let prel_toks = pipe_tc_get(mut_view(tc), view(ptxt));
+                    prelude_has_poll = pipe_ct_has_word(prel_toks, view(poll_sv));
+                }
+                break;
+            }
+        }
+        pi_prel = pi_prel + 1;
+    }
+    pipe_append_std_future_files_if_needed(mut_view(ctx.proj), prelude_has_poll);
+    if uses_cmp && !has_cmp_mod_decl {
+        let cmp_rel = StrView { ptr: unsafe { address_of(PIPE_CMP_REL_DATA[0]) }, len: 11 };
+        let cmp_disp = StrView { ptr: unsafe { address_of(PIPE_CMP_DISP_DATA[0]) }, len: 17 };
+        let cmp_mod = StrView { ptr: cmp_mod_ptr, len: 12 };
+        pipe_append_std_extra_mod_if_needed(mut_view(ctx.proj), view(cmp_rel), view(cmp_disp), view(cmp_mod));
+    }
+    if uses_atomic && !has_atomic_mod_decl {
+        let atom_rel = StrView { ptr: unsafe { address_of(PIPE_ATOM_REL_DATA[0]) }, len: 14 };
+        let atom_disp = StrView { ptr: unsafe { address_of(PIPE_ATOM_DISP_DATA[0]) }, len: 20 };
+        let atom_mod = StrView { ptr: unsafe { address_of(PIPE_ATOM_MOD_DATA[0]) }, len: 15 };
+        pipe_append_std_extra_mod_if_needed(mut_view(ctx.proj), view(atom_rel), view(atom_disp), view(atom_mod));
+    }
+
+    // ADR-0048 (T423h): std modules named by `use std.…` (transitively) and, for a linked native image, the host
+    // provider modules.
+    let on_demand_ok = pipe_std_on_demand(mut_view(*ctx), dopts, mut_view(tc));
+    pipe_tc_free(mut_view(tc), ctx.debug_poison_arenas);
+    if !on_demand_ok {
+        return false;
+    }
+    // `std.core.host` may also arrive through a loaded std module (`std.process` imports it): the intrinsic bodies
+    // of that file are dropped for native code wherever it came from.
+    let host_mod_sv = StrView { ptr: unsafe { address_of(PIPE_HOST_MOD_DATA[0]) }, len: 13 };
+    let mut host_idx: usize = ctx.proj.file_count;
+    let mut hi: usize = 0;
+    while hi < ctx.proj.file_count {
+        let pfh = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, hi) };
+        let pfh_mod = pf_get_module_path(pfh);
+        if pf_is_std(pfh) && sv_eq(view(pfh_mod), view(host_mod_sv)) {
+            host_idx = hi;
+            break;
+        }
+        hi = hi + 1;
+    }
+    if host_idx < ctx.proj.file_count {
+        ctx.uses_host = true;
+    }
+
+    // Load all files (user + std) into `ctx.sess.source_db` in project order
+    let mut j: usize = 0;
+    while j < ctx.proj.file_count {
+        let pf = unsafe { project_file_at(ctx.proj.files, j) };
+        let init_txt = pf_get_text(pf as *const ProjectFile);
+        if (init_txt.ptr as usize) == 0 {
+            let mut ok: bool = false;
+            let ok_ptr = unsafe { ptr_from_mut(mut_view(ok)) };
+            let disk = pf_get_disk_path(pf as *const ProjectFile);
+            let read_txt = host_read_file_in_arena(view(disk), mut_view(ctx.proj.arena), ok_ptr);
+            if !ok {
+                emit_driver_diag(mut_view(ctx.sess.diag_sink), AX_IO_FILE_NOT_FOUND, 0, 25);
+                return false;
+            }
+            pf_set_text(pf, view(read_txt));
+        }
+        let txt = pf_get_text(pf as *const ProjectFile);
+        let disp = pf_get_display_path(pf as *const ProjectFile);
+        let fid = session_add_virtual_file(mut_view(ctx.sess), disp, txt);
+        let fid_v = fid.v;
+        if session_has_errors(view(ctx.sess)) {
+            return false;
+        }
+        if j == host_idx {
+            ctx.host_fid.v = fid_v;
+        }
+        pf_set_fid_v(pf, fid_v);
+        if pf_is_main(pf as *const ProjectFile) {
+            ctx.main_fid.v = fid_v;
+            let mtxt = session_file_text(view(ctx.sess), FileId { v: fid_v });
+            sv_copy_to(mut_view(ctx.main_text), view(mtxt));
+        }
+        j = j + 1;
+    }
+
+    if ctx.main_fid.v == 0u32 {
+        let mut k: usize = 0;
+        while k < ctx.proj.file_count {
+            let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, k) };
+            if !pf_is_std(pf) {
+                let fid_v = pf_get_fid_v(pf);
+                ctx.main_fid.v = fid_v;
+                let mtxt = session_file_text(view(ctx.sess), FileId { v: fid_v });
+                sv_copy_to(mut_view(ctx.main_text), view(mtxt));
+                break;
+            }
+            k = k + 1;
+        }
+        if ctx.main_fid.v == 0u32 && ctx.proj.file_count > 0 {
+            let pf0 = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, 0) };
+            let fid0_v = pf_get_fid_v(pf0);
+            ctx.main_fid.v = fid0_v;
+            let mtxt = session_file_text(view(ctx.sess), FileId { v: fid0_v });
+            sv_copy_to(mut_view(ctx.main_text), view(mtxt));
+        }
+    }
+
+    !session_has_errors(view(ctx.sess))
+}
+
+pub fn pipeline_stage_lex(ctx: mut_view<PipelineCtx>) {
+    if ctx.is_mir_input {
+        return;
+    }
+    if ctx.main_fid.v != 0u32 {
+        session_lex_file(mut_view(ctx.sess), FileId { v: ctx.main_fid.v }, mut_view(ctx.lex_res));
+    }
+}
+
+pub fn pipeline_stage_parse(ctx: mut_view<PipelineCtx>) {
+    if ctx.is_mir_input {
+        return;
+    }
+    if ctx.proj.file_count == 0 {
+        clone_lex_strings_to_arena(mut_view(ctx.lex_res), mut_view(ctx.parse_arena));
+        let pres = session_parse_tokens(
+            mut_view(ctx.sess),
+            mut_view(ctx.parse_arena),
+            ctx.lex_res.tokens,
+            ctx.lex_res.token_count
+        );
+        ctx.ast.items = pres.ast.items;
+        return;
+    }
+
+    let mut head_items: *mut AstItem = 0 as *mut AstItem;
+    let mut i: usize = 0;
+    while i < ctx.proj.file_count {
+        let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, i) };
+        let fid_v = pf_get_fid_v(pf);
+        let fid = FileId { v: fid_v };
+        let mod_path = pf_get_module_path(pf);
+
+        let mut file_items: *mut AstItem = 0 as *mut AstItem;
+        if fid_v == ctx.main_fid.v && ctx.lex_res_active && (ctx.lex_res.tokens as usize) != 0 {
+            clone_lex_strings_to_arena(mut_view(ctx.lex_res), mut_view(ctx.parse_arena));
+            let pres = session_parse_tokens(
+                mut_view(ctx.sess),
+                mut_view(ctx.parse_arena),
+                ctx.lex_res.tokens,
+                ctx.lex_res.token_count
+            );
+            file_items = pres.ast.items;
+        } else {
+            let mut f_lex = LexResult {
+                arena: arena_new(),
+                tokens: 0 as *mut Token,
+                token_count: 0,
+                token_cap: 0,
+                comments: 0 as *mut Comment,
+                comment_count: 0,
+                comment_cap: 0,
+            };
+            session_lex_file(mut_view(ctx.sess), fid, mut_view(f_lex));
+            clone_lex_strings_to_arena(mut_view(f_lex), mut_view(ctx.parse_arena));
+            let pres = session_parse_tokens(
+                mut_view(ctx.sess),
+                mut_view(ctx.parse_arena),
+                f_lex.tokens,
+                f_lex.token_count
+            );
+            if ctx.debug_poison_arenas {
+                pipe_poison_arena_chunks(mut_view(f_lex.arena));
+            }
+            ax_lex_result_free(mut_view(f_lex));
+            file_items = pres.ast.items;
+        }
+
+        let mut pres_ast = Ast { items: file_items };
+        if ctx.proj.is_package && mod_path.len > 0 {
+            session_ensure_module_header(
+                mut_view(ctx.sess),
+                mut_view(ctx.parse_arena),
+                mut_view(pres_ast),
+                mod_path
+            );
+        }
+
+        head_items = append_ast_items(head_items, pres_ast.items);
+        i = i + 1;
+    }
+
+    ctx.ast.items = head_items;
+}
+
+fn pipe_fid_is_std_file(ctx: view<PipelineCtx>, fid_v: u32) -> bool {
+    if fid_v == 0u32 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < ctx.proj.file_count {
+        let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, i) };
+        if pf_get_fid_v(pf) == fid_v {
+            return pf_is_std(pf);
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn pipe_remove_unresolved_import_in_range(sink: mut_view<DiagSink>, fid_v: u32, r_start: u32, r_end: u32) {
+    if sink.len == 0 || (sink.diags as usize) == 0 {
+        return;
+    }
+    let dsz = size_of<Diagnostic>();
+    let mut i: usize = 0;
+    while i < sink.len {
+        let dp = ((sink.diags as usize) + opts_mul_usize(i, dsz)) as *mut Diagnostic;
+        let cv = unsafe { (*dp).code.v };
+        let pf = unsafe { (*dp).primary.file.v };
+        let ps = unsafe { (*dp).primary.start };
+        let pe = unsafe { (*dp).primary.end };
+        if cv == AX_NAME_UNRESOLVED_IMPORT && pf == fid_v && ps >= r_start && pe <= r_end {
+            let mut j: usize = i;
+            while j + 1 < sink.len {
+                let dst = ((sink.diags as usize) + opts_mul_usize(j, dsz)) as *mut Diagnostic;
+                let src = ((sink.diags as usize) + opts_mul_usize(j + 1, dsz)) as *mut Diagnostic;
+                unsafe { *dst = *src; }
+                j = j + 1;
+            }
+            sink.len = sink.len - 1;
+            if sink.errors > 0 {
+                sink.errors = sink.errors - 1;
+            }
+            continue;
+        }
+        i = i + 1;
+    }
+}
+
+fn pipe_emit_forbidden_import_at(sink: mut_view<DiagSink>, sp: Span) {
+    let code = DiagCode { v: AX_NAME_FREESTANDING_FORBIDDEN_IMPORT };
+    let s: str = diag_code_default_message(code);
+    let raw: StrView = unsafe { *(address_of(s) as *const StrView) };
+    let bytes: view<[u8]> = unsafe { *(address_of(s) as *const view<[u8]>) };
+    let buf = arena_alloc_raw(mut_view(sink.arena), raw.len + 1, 1);
+    let mut i: usize = 0;
+    while i < raw.len {
+        unsafe { *(buf + i) = bytes[i]; }
+        i = i + 1;
+    }
+    unsafe { *(buf + raw.len) = 0u8; }
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: StrView { ptr: buf as *const u8, len: raw.len },
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(*sink), view(d));
+}
+
+fn pipe_walk_ast_forbidden_use_tree(
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>,
+    item_sp: Span,
+    tree: *const AstUseTree,
+    has_std_prefix: bool,
+    emit_now: bool
+) {
+    let item_fid_v = item_sp.file.v;
+    let item_start = item_sp.start;
+    let item_end = item_sp.end;
+    let mut cur = tree;
+    while (cur as usize) != 0 {
+        let p_cnt = unsafe { (*cur).path.count };
+        let p_segs = unsafe { (*cur).path.segments };
+        let mut now_std = has_std_prefix;
+        let mut is_bad = false;
+        if !has_std_prefix {
+            if p_cnt >= 1 && (p_segs as usize) != 0 {
+                let s0_ptr = p_segs as *const StrId;
+                let s0 = interner_get(interner, StrId { v: unsafe { (*s0_ptr).v } });
+                let is_std = s0.len == 3 && (s0.ptr as usize) != 0 && unsafe {
+                    *(s0.ptr + 0) == 115u8 && *(s0.ptr + 1) == 116u8 && *(s0.ptr + 2) == 100u8
+                };
+                if is_std {
+                    now_std = true;
+                    if p_cnt >= 2 {
+                        let s1_ptr = ((p_segs as usize) + size_of<StrId>()) as *const StrId;
+                        let s1 = interner_get(interner, StrId { v: unsafe { (*s1_ptr).v } });
+                        if fre_is_forbidden_std_layer3_seg(view(s1)) {
+                            is_bad = true;
+                        }
+                    }
+                }
+            }
+        } else if p_cnt >= 1 && (p_segs as usize) != 0 {
+            let s0b_ptr = p_segs as *const StrId;
+            let s0b = interner_get(interner, StrId { v: unsafe { (*s0b_ptr).v } });
+            if fre_is_forbidden_std_layer3_seg(view(s0b)) {
+                is_bad = true;
+            }
+        }
+        if is_bad {
+            let csp = unsafe { (*cur).span };
+            if emit_now {
+                pipe_emit_forbidden_import_at(mut_view(*sink), csp);
+            } else {
+                let r_end = if csp.end > item_end { csp.end } else { item_end };
+                pipe_remove_unresolved_import_in_range(mut_view(*sink), csp.file.v, item_start, r_end);
+            }
+        } else {
+            let sub = unsafe { (*cur).subtrees as *const AstUseTree };
+            if (sub as usize) != 0 {
+                let next_sp = Span { file: FileId { v: item_fid_v }, start: item_start, end: item_end };
+                pipe_walk_ast_forbidden_use_tree(interner, mut_view(*sink), next_sp, sub, now_std, emit_now);
+            }
+        }
+        cur = unsafe { (*cur).next as *const AstUseTree };
+    }
+}
+
+fn pipe_process_ast_forbidden_imports(ctx: mut_view<PipelineCtx>, emit_now: bool) {
+    let mut it: *mut AstItem = ctx.ast.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == ITEM_USE {
+            let fid_v = unsafe { (*it).span.file.v };
+            if !pipe_fid_is_std_file(view(*ctx), fid_v) {
+                pipe_walk_ast_forbidden_use_tree(
+                    view(ctx.sess.interner),
+                    mut_view(ctx.sess.diag_sink),
+                    unsafe { (*it).span },
+                    unsafe { (*it).use_tree as *const AstUseTree },
+                    false,
+                    emit_now
+                );
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+}
+
+pub fn pipeline_stage_resolve(ctx: mut_view<PipelineCtx>) {
+    if ctx.is_mir_input {
+        return;
+    }
+    session_resolve_ast_into(
+        mut_view(ctx.sess),
+        mut_view(ctx.resolve_arena),
+        view(ctx.ast),
+        mut_view(ctx.rmap)
+    );
+    if ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL {
+        pipe_process_ast_forbidden_imports(mut_view(*ctx), false);
+        if session_has_errors(view(ctx.sess)) {
+            pipe_process_ast_forbidden_imports(mut_view(*ctx), true);
+        }
+    }
+}
+
+pub fn pipeline_stage_hir(ctx: mut_view<PipelineCtx>) {
+    if ctx.is_mir_input {
+        return;
+    }
+    let hf = session_lower_hir(
+        mut_view(ctx.sess),
+        mut_view(ctx.hir_arena),
+        view(ctx.ast),
+        view(ctx.rmap)
+    );
+    ctx.hir.items = hf.items;
+    let mut any_tls = false;
+    let mut it_scan = hf.items;
+    while (it_scan as usize) != 0 {
+        if (unsafe { (*it_scan).kind }) == HIR_ITEM_STATIC && (unsafe { (*it_scan).is_tls }) {
+            any_tls = true;
+            break;
+        }
+        it_scan = unsafe { (*it_scan).next };
+    }
+    ctx.has_tls = any_tls;
+}
+
+fn pipe_static_has_freestanding_attr(interner: view<StrInterner>, it: *const HirItem) -> bool {
+    if (it as usize) == 0 {
+        return false;
+    }
+    if (unsafe { (*it).is_tls }) || (unsafe { (*it).is_global_allocator }) ||
+       (unsafe { (*it).is_used }) || (unsafe { (*it).is_no_mangle }) {
+        return true;
+    }
+    let mut cur: *mut HirAttr = unsafe { (*it).attrs };
+    while (cur as usize) != 0 {
+        let sv = interner_get(interner, StrId { v: unsafe { (*cur).name.v } });
+        if sv.len == 7 && (sv.ptr as usize) != 0 && unsafe {
+            *(sv.ptr + 0) == 115u8 && *(sv.ptr + 1) == 101u8 && *(sv.ptr + 2) == 99u8 &&
+            *(sv.ptr + 3) == 116u8 && *(sv.ptr + 4) == 105u8 && *(sv.ptr + 5) == 111u8 &&
+            *(sv.ptr + 6) == 110u8
+        } {
+            return true;
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn pipeline_mask_allowed_statics(interner: view<StrInterner>, items: *mut HirItem, eff_profile: u32) -> bool {
+    let _ = interner;
+    let _ = eff_profile;
+    let mut masked = false;
+    let mut it = items;
+    while (it as usize) != 0 {
+        unsafe {
+            if (*it).kind == HIR_ITEM_STATIC && ((*it).is_tls || ((*it).expr as usize) == 0) {
+                (*it).kind = 255u8;
+                masked = true;
+            }
+            it = (*it).next;
+        }
+    }
+    masked
+}
+
+fn pipeline_unmask_tls_statics(items: *mut HirItem) {
+    let mut it = items;
+    while (it as usize) != 0 {
+        unsafe {
+            if (*it).kind == 255u8 {
+                (*it).kind = HIR_ITEM_STATIC;
+            }
+            it = (*it).next;
+        }
+    }
+}
+
+// T504: freestanding/kernel profiles get plain direct `@addr` accesses (no hosted VirtualAlloc backing, see the
+// LIR builder). `thir_init` (run again by typeck) resets the flag, so it is re-derived from the profile here.
+pub fn pipe_sync_fixed_unhosted(ctx: mut_view<PipelineCtx>) {
+    ctx.thir.interner.fixed_unhosted = ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL;
+    ctx.thir.interner.source_db = unsafe { ptr_from_mut(mut_view(ctx.sess.source_db)) as *const u8 };
+    ctx.thir.interner.panic_strategy = ctx.eff_panic_strategy;
+}
+
+pub fn pipeline_stage_typeck(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>) {
+    if ctx.is_mir_input || session_has_errors(view(ctx.sess)) {
+        return;
+    }
+    let _ = session_typeck_and_seed_mono(
+        mut_view(ctx.sess),
+        view(ctx.hir),
+        mut_view(ctx.thir),
+        mut_view(ctx.hir_arena),
+        mut_view(ctx.mono)
+    );
+    pipe_sync_fixed_unhosted(mut_view(*ctx));
+    pipe_validate_exports(mut_view(*ctx));
+    let mut eff_kind: u32 = dopts.artifact_kind;
+    if dopts.emit_kind == EMIT_OBJ {
+        eff_kind = ARTIFACT_OBJ;
+    } else if !dopts.has_explicit_kind && ctx.proj.has_manifest && ctx.proj.manifest.kind.len > 0 {
+        let mut mk: u32 = ARTIFACT_EXE;
+        if driver_parse_artifact_kind(view(ctx.proj.manifest.kind), mut_view(mk)) {
+            eff_kind = mk;
+        }
+    }
+    let require_entry: bool = (dopts.cmd == CMD_CHECK || dopts.cmd == CMD_BUILD || dopts.cmd == CMD_RUN) && eff_kind == ARTIFACT_EXE;
+    let is_dll: bool = eff_kind == ARTIFACT_DLL && ctx.eff_profile != PROFILE_FREESTANDING && ctx.eff_profile != PROFILE_KERNEL;
+    typeck_check_profile(
+        view(ctx.hir),
+        view(ctx.thir),
+        mut_view(ctx.sess.diag_sink),
+        view(ctx.sess.interner),
+        ctx.eff_profile,
+        require_entry,
+        is_dll,
+        ctx.main_fid.v
+    );
+
+    let mut user_fid_count: usize = 0;
+    let mut user_fids: *const u32 = 0 as *const u32;
+    if ctx.proj.file_count > 0 {
+        let mut uf_cap: usize = 0;
+        let mut ufi: usize = 0;
+        while ufi < ctx.proj.file_count {
+            let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, ufi) };
+            if !pf_is_std(pf) && pf_get_fid_v(pf) != 0u32 {
+                uf_cap = uf_cap + 1;
+            }
+            ufi = ufi + 1;
+        }
+        if uf_cap > 0 {
+            let uf_bytes = opts_mul_usize(uf_cap, size_of<u32>());
+            let uf_raw = arena_alloc_raw(mut_view(ctx.hir_arena), uf_bytes, align_of<u32>()) as *mut u32;
+            let mut ufj: usize = 0;
+            let mut ufk: usize = 0;
+            while ufj < ctx.proj.file_count {
+                let pf = unsafe { project_file_const_at(ctx.proj.files as *const ProjectFile, ufj) };
+                let f_v = pf_get_fid_v(pf);
+                if !pf_is_std(pf) && f_v != 0u32 && ufk < uf_cap {
+                    unsafe { *(uf_raw + ufk) = f_v; }
+                    ufk = ufk + 1;
+                }
+                ufj = ufj + 1;
+            }
+            user_fids = uf_raw as *const u32;
+            user_fid_count = ufk;
+        }
+    } else if ctx.main_fid.v != 0u32 {
+        let uf_raw = arena_alloc_raw(mut_view(ctx.hir_arena), size_of<u32>(), align_of<u32>()) as *mut u32;
+        unsafe { *uf_raw = ctx.main_fid.v; }
+        user_fids = uf_raw as *const u32;
+        user_fid_count = 1;
+    }
+
+    let mut had_non_sec_errors: bool = false;
+    if ctx.sess.diag_sink.errors > 0 && (ctx.sess.diag_sink.diags as usize) != 0 {
+        let dsz = size_of<Diagnostic>();
+        let mut di: usize = 0;
+        while di < ctx.sess.diag_sink.len {
+            let dp = ((ctx.sess.diag_sink.diags as usize) + opts_mul_usize(di, dsz)) as *const Diagnostic;
+            let is_err = match unsafe { (*dp).severity } {
+                DiagSeverity.Error => true,
+                _ => false,
+            };
+            if is_err && (unsafe { (*dp).code.v }) != AX_SEC_CAPABILITY_FORGERY {
+                had_non_sec_errors = true;
+                break;
+            }
+            di = di + 1;
+        }
+    }
+    if had_non_sec_errors {
+        return;
+    }
+
+    let pre_unsafe_diag_idx: usize = ctx.sess.diag_sink.len;
+    if !session_has_errors(view(ctx.sess)) {
+        let _ = session_unsafe_check(
+            mut_view(ctx.sess),
+            view(ctx.hir),
+            view(ctx.thir)
+        );
+        typeck_check_target_features(
+            view(ctx.hir),
+            mut_view(ctx.thir),
+            mut_view(ctx.sess.diag_sink),
+            view(ctx.sess.interner),
+            ctx.eff_target_features
+        );
+    }
+    typeck_check_safety_profile(
+        view(ctx.hir),
+        view(ctx.thir),
+        mut_view(ctx.sess.diag_sink),
+        view(ctx.sess.interner),
+        ctx.eff_safety_profile,
+        ctx.pkg_forbid_unsafe,
+        user_fids,
+        user_fid_count
+    );
+    typeck_dedup_unsafe_diags_under_forbid(
+        view(ctx.hir),
+        mut_view(ctx.sess.diag_sink),
+        view(ctx.sess.interner),
+        pre_unsafe_diag_idx,
+        ctx.eff_safety_profile,
+        ctx.pkg_forbid_unsafe,
+        user_fids,
+        user_fid_count
+    );
+    if session_has_errors(view(ctx.sess)) {
+        return;
+    }
+    let masked_statics = pipeline_mask_allowed_statics(view(ctx.sess.interner), ctx.hir.items, ctx.eff_profile);
+    let _ = session_comptime_check_and_eval(
+        mut_view(ctx.sess),
+        view(ctx.ast),
+        view(ctx.rmap),
+        view(ctx.hir),
+        mut_view(ctx.thir)
+    );
+    if masked_statics {
+        pipeline_unmask_tls_statics(ctx.hir.items);
+    }
+}
+
+fn pipe_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+fn pipe_is_ident_cont(b: u8) -> bool {
+    pipe_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn pipe_recover_ident_from_span(src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>, sp: view<Span>) -> u32 {
+    if sp.file.v == 0u32 {
+        return 0u32;
+    }
+    let text = source_db_text(src_db, FileId { v: sp.file.v });
+    let mut pos = sp.start as usize;
+    let mut end = sp.end as usize;
+    if pos >= end || end > text.len {
+        return 0u32;
+    }
+    if end - pos >= 3 &&
+       (unsafe { *(text.ptr + pos) }) == 109u8 &&
+       (unsafe { *(text.ptr + pos + 1) }) == 117u8 &&
+       (unsafe { *(text.ptr + pos + 2) }) == 116u8 &&
+       (end - pos == 3 || (unsafe { *(text.ptr + pos + 3) }) == 32u8 || (unsafe { *(text.ptr + pos + 3) }) == 9u8) {
+        pos = pos + 3;
+        while pos < text.len {
+            let c = unsafe { *(text.ptr + pos) };
+            if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        end = pos;
+        if end < text.len && pipe_is_ident_start(unsafe { *(text.ptr + end) }) {
+            end = end + 1;
+            while end < text.len && pipe_is_ident_cont(unsafe { *(text.ptr + end) }) {
+                end = end + 1;
+            }
+        }
+    }
+    let n = end - pos;
+    if n == 0 || (n == 1 && (unsafe { *(text.ptr + pos) }) == 95u8) {
+        return 0u32;
+    }
+    if !pipe_is_ident_start(unsafe { *(text.ptr + pos) }) {
+        return 0u32;
+    }
+    let mut k: usize = 1;
+    while k < n {
+        if !pipe_is_ident_cont(unsafe { *(text.ptr + pos + k) }) {
+            return 0u32;
+        }
+        k = k + 1;
+    }
+    let id = interner_intern_bytes(mut_view(*str_in), (text.ptr as usize + pos) as *const u8, n);
+    id.v
+}
+
+// T558q: `HIR_PAT_BINDING` carries no `StrId` name, so `MIR_LOCAL_USER` declarations leave `name.v == 0`.
+// Recover the identifier from the declaration span (skipping a leading `mut ` when present) for guard diagnostics.
+pub fn pipe_fill_mir_local_names(body: mut_view<MirBody>, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let lc = body.local_count;
+    let mut i: usize = 0;
+    while i < lc {
+        let decl = unsafe { mir_local_at(body.locals, i) };
+        let kind = unsafe { (*decl).kind };
+        let nv = unsafe { (*decl).name.v };
+        if kind == MIR_LOCAL_USER && nv == 0u32 {
+            let id_v = pipe_recover_ident_from_span(src_db, mut_view(*str_in), unsafe { view((*decl).span) });
+            if id_v != 0u32 {
+                unsafe { (*decl).name.v = id_v; }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn pipe_fill_hir_pat_names(p0: *mut HirPat, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let mut p = p0;
+    while (p as usize) != 0 {
+        if (unsafe { (*p).kind }) == HIR_PAT_BINDING && (unsafe { (*p).path.name.v }) == 0u32 {
+            let id_v = pipe_recover_ident_from_span(src_db, mut_view(*str_in), unsafe { view((*p).span) });
+            if id_v != 0u32 {
+                unsafe { (*p).path.name.v = id_v; }
+            }
+        }
+        pipe_fill_hir_pat_names(unsafe { (*p).payload }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*p).elems }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*p).pats }, src_db, mut_view(*str_in));
+        let mut f: *mut HirPatField = unsafe { (*p).fields };
+        while (f as usize) != 0 {
+            pipe_fill_hir_pat_names(unsafe { (*f).pat }, src_db, mut_view(*str_in));
+            f = unsafe { (*f).next };
+        }
+        p = unsafe { (*p).next };
+    }
+}
+
+fn pipe_fill_hir_expr_names(e0: *mut HirExpr, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let mut e = e0;
+    while (e as usize) != 0 {
+        pipe_fill_hir_block_names(unsafe { (*e).block }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*e).let_pat }, src_db, mut_view(*str_in));
+        pipe_fill_hir_pat_names(unsafe { (*e).pat }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).cond }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).else_branch }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).elems }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).inner }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).body }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*e).iter }, src_db, mut_view(*str_in));
+        let mut arm: *mut HirMatchArm = unsafe { (*e).arms };
+        while (arm as usize) != 0 {
+            pipe_fill_hir_pat_names(unsafe { (*arm).pat }, src_db, mut_view(*str_in));
+            pipe_fill_hir_expr_names(unsafe { (*arm).guard }, src_db, mut_view(*str_in));
+            pipe_fill_hir_expr_names(unsafe { (*arm).body }, src_db, mut_view(*str_in));
+            arm = unsafe { (*arm).next };
+        }
+        e = unsafe { (*e).next };
+    }
+}
+
+fn pipe_fill_hir_block_names(b: *mut HirBlock, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    if (b as usize) == 0 {
+        return;
+    }
+    let mut s: *mut HirStmt = unsafe { (*b).stmts };
+    while (s as usize) != 0 {
+        pipe_fill_hir_pat_names(unsafe { (*s).pat }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*s).expr }, src_db, mut_view(*str_in));
+        pipe_fill_hir_block_names(unsafe { (*s).else_block }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*s).left }, src_db, mut_view(*str_in));
+        pipe_fill_hir_expr_names(unsafe { (*s).right }, src_db, mut_view(*str_in));
+        s = unsafe { (*s).next };
+    }
+}
+
+// Fill `HIR_PAT_BINDING.path.name` on `async fn` bodies before `session_lower_all_async` builds their MIR and runs
+// `own_check`, so guard diagnostics inside `async fn` also print local names.
+fn pipe_fill_async_hir_pat_names(hir: view<HirFile>, src_db: view<SourceDatabase>, str_in: mut_view<StrInterner>) {
+    let mut it: *mut HirItem = hir.items;
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN {
+            if unsafe { (*it).is_async } {
+                pipe_fill_hir_block_names(unsafe { (*it).body }, src_db, mut_view(*str_in));
+            }
+        } else if ik == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).is_async }) {
+                    pipe_fill_hir_block_names(unsafe { (*m).body }, src_db, mut_view(*str_in));
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+}
+
+fn pipe_asm_copy_bytes(dst: *mut u8, pos: mut_view<usize>, src: *const u8, len: usize) {
+    let mut i: usize = 0;
+    while i < len {
+        unsafe { *(dst + *pos + i) = *(src + i); }
+        i = i + 1;
+    }
+    *pos = *pos + len;
+}
+
+fn pipe_asm_copy_sv(dst: *mut u8, pos: mut_view<usize>, sv: StrView) {
+    if (sv.ptr as usize) != 0 && sv.len > 0 {
+        pipe_asm_copy_bytes(dst, mut_view(*pos), sv.ptr, sv.len);
+    }
+}
+
+fn pipe_asm_byte_eq_ci(ptr: *const u8, len: usize, lit: str) -> bool {
+    let raw: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if len != raw.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        let mut a = unsafe { *(ptr + i) };
+        if a >= 65u8 && a <= 90u8 { a = a + 32u8; }
+        let b = unsafe { *(raw.ptr + i) };
+        if a != b {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn pipe_asm_byte_hint(arena: mut_view<Arena>, tok_ptr: *const u8, tok_len: usize) -> StrView {
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "hlt") { return pipe_lit(mut_view(*arena), ".byte 0xF4"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "cli") { return pipe_lit(mut_view(*arena), ".byte 0xFA"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "sti") { return pipe_lit(mut_view(*arena), ".byte 0xFB"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "iretq") { return pipe_lit(mut_view(*arena), ".byte 0x48, 0xCF"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "cld") { return pipe_lit(mut_view(*arena), ".byte 0xFC"); }
+    if pipe_asm_byte_eq_ci(tok_ptr, tok_len, "std") { return pipe_lit(mut_view(*arena), ".byte 0xFD"); }
+    pipe_lit(mut_view(*arena), ".byte ...")
+}
+
+fn pipe_report_inline_asm_err(
+    sink: mut_view<DiagSink>,
+    sp: Span,
+    tpl: StrView,
+    err: view<X64AsmErr>
+) {
+    let tok_ptr = unsafe { tpl.ptr + err.tok_start };
+    let tok_len = err.tok_end - err.tok_start;
+    let line_ptr = unsafe { tpl.ptr + err.line_start };
+    let line_len = err.line_end - err.line_start;
+    let k = err.kind;
+
+    let mut p0 = pipe_lit(mut_view(sink.arena), "`");
+    let mut p1 = pipe_lit(mut_view(sink.arena), "`");
+    let mut p2 = pipe_lit(mut_view(sink.arena), "");
+    let mut p3 = pipe_lit(mut_view(sink.arena), "");
+    if k == X64_ASM_ERR_UNKNOWN_MN {
+        p1 = pipe_lit(mut_view(sink.arena), "` is not supported in `unsafe asm`; write its bytes, e.g. `");
+        p2 = pipe_asm_byte_hint(mut_view(sink.arena), tok_ptr, tok_len);
+        p3 = pipe_lit(mut_view(sink.arena), "` (line `");
+    } else if k == X64_ASM_ERR_BAD_OPERAND {
+        p0 = pipe_lit(mut_view(sink.arena), "invalid operand `");
+        p1 = pipe_lit(mut_view(sink.arena), "` in `unsafe asm` line `");
+    } else if k == X64_ASM_ERR_OPERAND_COUNT {
+        p0 = pipe_lit(mut_view(sink.arena), "wrong operand count for `");
+        p1 = pipe_lit(mut_view(sink.arena), "` in `unsafe asm` line `");
+    } else if k == X64_ASM_ERR_BYTE_RANGE {
+        p0 = pipe_lit(mut_view(sink.arena), "`.byte` value `");
+        p1 = pipe_lit(mut_view(sink.arena), "` is out of range (0..255) in `unsafe asm` line `");
+    } else if k == X64_ASM_ERR_BAD_NUM {
+        p0 = pipe_lit(mut_view(sink.arena), "invalid number `");
+        p1 = pipe_lit(mut_view(sink.arena), "` in `.byte` in `unsafe asm` line `");
+    }
+    let mut tail = pipe_lit(mut_view(sink.arena), "`");
+    if k == X64_ASM_ERR_UNKNOWN_MN {
+        tail = pipe_lit(mut_view(sink.arena), "`)");
+    }
+    let total = p0.len + tok_len + p1.len + p2.len + p3.len + line_len + tail.len;
+    let buf = arena_alloc_raw(mut_view(sink.arena), total + 1, 1);
+    let mut pos: usize = 0;
+    pipe_asm_copy_sv(buf, mut_view(pos), p0);
+    pipe_asm_copy_bytes(buf, mut_view(pos), tok_ptr, tok_len);
+    pipe_asm_copy_sv(buf, mut_view(pos), p1);
+    pipe_asm_copy_sv(buf, mut_view(pos), p2);
+    pipe_asm_copy_sv(buf, mut_view(pos), p3);
+    pipe_asm_copy_bytes(buf, mut_view(pos), line_ptr, line_len);
+    pipe_asm_copy_sv(buf, mut_view(pos), tail);
+    unsafe { *(buf + pos) = 0u8; }
+
+    let d = Diagnostic {
+        code: DiagCode { v: AX_TARGET_UNSUPPORTED_OP },
+        severity: DiagSeverity.Error,
+        message: StrView { ptr: buf as *const u8, len: pos },
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(*sink), view(d));
+}
+
+fn pipe_check_inline_asm_tpl(tpl: *const u8, tpl_len: usize, err: mut_view<X64AsmErr>) -> bool {
+    let mut obj = objmodel_new();
+    let sid = objmodel_add_section_bytes(mut_view(obj), 0 as *const u8, 0, 0u32, 0u32, 1u32);
+    let sec: *mut Section = objmodel_get_section_mut(mut_view(obj), sid);
+    let ok = x64_encode_inline_asm_checked(unsafe { mut_view(*sec) }, tpl, tpl_len, mut_view(*err));
+    objmodel_free(mut_view(obj));
+    ok
+}
+
+fn pipe_check_asm_expr(
+    e: *mut HirExpr,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) {
+    if (e as usize) == 0 {
+        return;
+    }
+    unsafe {
+        if (*e).kind == HIR_EXPR_UNSAFE && (*e).is_inline_asm {
+            let tpl_v = (*e).asm_template.v;
+            if tpl_v != 0u32 {
+                let tpl = interner_get(interner, StrId { v: tpl_v });
+                let mut err = x64_asm_err_none();
+                if !pipe_check_inline_asm_tpl(tpl.ptr, tpl.len, mut_view(err)) {
+                    let sp = Span {
+                        file: FileId { v: (*e).span.file.v },
+                        start: (*e).span.start,
+                        end: (*e).span.end,
+                    };
+                    pipe_report_inline_asm_err(mut_view(*sink), sp, tpl, view(err));
+                }
+            }
+            let mut aop: *mut HirAsmOperand = (*e).asm_operands;
+            while (aop as usize) != 0 {
+                pipe_check_asm_expr((*aop).expr, interner, mut_view(*sink));
+                aop = (*aop).next;
+            }
+            return;
+        }
+        let mut el: *mut HirExpr = (*e).elems;
+        while (el as usize) != 0 {
+            pipe_check_asm_expr(el, interner, mut_view(*sink));
+            el = (*el).next;
+        }
+        pipe_check_asm_expr((*e).count_expr, interner, mut_view(*sink));
+        let mut fi: *mut HirFieldInit = (*e).fields;
+        while (fi as usize) != 0 {
+            pipe_check_asm_expr((*fi).expr, interner, mut_view(*sink));
+            fi = (*fi).next;
+        }
+        pipe_check_asm_block((*e).block, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).cond, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).else_branch, interner, mut_view(*sink));
+        let mut arm: *mut HirMatchArm = (*e).arms;
+        while (arm as usize) != 0 {
+            pipe_check_asm_expr((*arm).guard, interner, mut_view(*sink));
+            pipe_check_asm_expr((*arm).body, interner, mut_view(*sink));
+            arm = (*arm).next;
+        }
+        pipe_check_asm_expr((*e).iter, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).inner, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).body, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).start_expr, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).end_expr, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).left, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).right, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).base, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).callee, interner, mut_view(*sink));
+        let mut arg: *mut HirExpr = (*e).args;
+        while (arg as usize) != 0 {
+            pipe_check_asm_expr(arg, interner, mut_view(*sink));
+            arg = (*arg).next;
+        }
+        pipe_check_asm_expr((*e).receiver, interner, mut_view(*sink));
+        pipe_check_asm_expr((*e).index_arg, interner, mut_view(*sink));
+    }
+}
+
+fn pipe_check_asm_block(
+    blk: *mut HirBlock,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) {
+    if (blk as usize) == 0 {
+        return;
+    }
+    unsafe {
+        let mut s: *mut HirStmt = (*blk).stmts;
+        while (s as usize) != 0 {
+            pipe_check_asm_expr((*s).expr, interner, mut_view(*sink));
+            pipe_check_asm_expr((*s).left, interner, mut_view(*sink));
+            pipe_check_asm_expr((*s).right, interner, mut_view(*sink));
+            pipe_check_asm_block((*s).else_block, interner, mut_view(*sink));
+            s = (*s).next;
+        }
+    }
+}
+
+fn pipe_check_asm_item(
+    it: *mut HirItem,
+    interner: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) {
+    if (it as usize) == 0 {
+        return;
+    }
+    unsafe {
+        let k = (*it).kind;
+        if k == HIR_ITEM_FN {
+            pipe_check_asm_block((*it).body, interner, mut_view(*sink));
+        } else if k == HIR_ITEM_TRAIT {
+            let mut m: *mut HirItem = (*it).members;
+            while (m as usize) != 0 {
+                pipe_check_asm_item(m, interner, mut_view(*sink));
+                m = (*m).next;
+            }
+        }
+        pipe_check_asm_expr((*it).expr, interner, mut_view(*sink));
+    }
+}
+
+fn pipe_check_inline_asm_hir(ctx: mut_view<PipelineCtx>) {
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        pipe_check_asm_item(it, view(ctx.sess.interner), mut_view(ctx.sess.diag_sink));
+        it = unsafe { (*it).next };
+    }
+}
+
+pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
+    let mut oi: usize = 0;
+    while oi < 8 {
+        ctx.own_ns[oi] = 0u64;
+        oi = oi + 1;
+    }
+    if session_has_errors(view(ctx.sess)) {
+        return;
+    }
+    if ctx.is_mir_input {
+        let _ = session_verify_mir_text(
+            mut_view(ctx.sess),
+            mut_view(ctx.mir_arena),
+            FileId { v: ctx.main_fid.v },
+            StrView { ptr: ctx.main_text.ptr, len: ctx.main_text.len }
+        );
+        return;
+    }
+    let mono_ptr = unsafe { ptr_from_mut(mut_view(ctx.mono)) };
+    let filter_fid_v: u32 = if ctx.proj.is_package { 0u32 } else { ctx.main_fid.v };
+    let filter_fid = FileId { v: filter_fid_v };
+
+    let mut t = monotonic_ns();
+    let ok_unsafe = session_unsafe_check(mut_view(ctx.sess), view(ctx.hir), view(ctx.thir));
+    t = ot_add(mut_view(*ctx), OT_UNSAFE, t);
+    if !ok_unsafe {
+        return;
+    }
+
+    pipe_check_inline_asm_hir(mut_view(*ctx));
+
+    pipe_fill_async_hir_pat_names(view(ctx.hir), view(ctx.sess.source_db), mut_view(ctx.sess.interner));
+    session_lower_all_async(
+        mut_view(ctx.sess),
+        mut_view(ctx.mir_arena),
+        view(ctx.hir),
+        mut_view(ctx.thir),
+        mono_ptr
+    );
+    t = ot_add(mut_view(*ctx), OT_ASYNC, t);
+
+    // T784 (ADR-0064 D3): `pipeline_stage_own` builds and verifies MIR bodies one function at a time and
+    // discards each non-prebuilt body immediately after checking it. Use a per-function scratch arena when
+    // no async prebuilt bodies exist (so `mb_drain_mono_worklist` cannot rewrite a prebuilt body into the
+    // scratch arena), preventing a full duplicate copy of all MIR bodies from staying pinned in `ctx.mir_arena`.
+    let has_async_prebuilt = arena_bytes_requested(view(ctx.mir_arena)) > 0;
+    let mut own_mir_arena = arena_with_chunk_size(if ctx.low_memory { LOW_MEM_ARENA_CHUNK } else { 65536 });
+    let poison_own = ctx.debug_poison_arenas;
+
+    let thir_ptr = unsafe { ptr_from_mut(mut_view(ctx.thir)) };
+    let hir_ptr = unsafe { address_of(ctx.hir.items) as *const HirFile };
+    let str_in_ptr = unsafe { ptr_from_mut(mut_view(ctx.sess.interner)) };
+    let db_ptr = unsafe { ptr_from_mut(mut_view(ctx.sess.source_db)) as *const SourceDatabase };
+
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        let it_file = unsafe { (*it).span.file.v };
+        let is_fn = (unsafe { (*it).kind }) == HIR_ITEM_FN;
+        let own_in_scope: bool = if ctx.lm_active_fid_lo != 0u32 {
+            it_file == 0u32 || (it_file >= ctx.lm_active_fid_lo && it_file <= ctx.lm_active_fid_hi)
+        } else {
+            filter_fid.v == 0u32 || it_file == 0u32 || it_file == filter_fid.v
+        };
+        if is_fn && own_in_scope {
+            if unsafe { (*it).is_async } {
+                let _ = session_own_mir_verify_fn(
+                    mut_view(ctx.sess),
+                    mut_view(ctx.mir_arena),
+                    it,
+                    view(ctx.hir),
+                    mut_view(ctx.thir),
+                    mono_ptr,
+                    true,
+                    0 as *mut DiagBuffer,
+                    0 as *mut DiagBuffer
+                );
+            } else {
+                let pre = mir_prebuilt_get(it as *const HirItem);
+                let use_own_scratch = (pre as usize) == 0 && !has_async_prebuilt;
+                let mut body = pre;
+                if (body as usize) == 0 {
+                    t = monotonic_ns();
+                    if use_own_scratch {
+                        body = mir_build_fn(
+                            mut_view(own_mir_arena),
+                            it,
+                            thir_ptr,
+                            hir_ptr,
+                            str_in_ptr,
+                            db_ptr,
+                            mono_ptr
+                        );
+                    } else {
+                        body = mir_build_fn(
+                            mut_view(ctx.mir_arena),
+                            it,
+                            thir_ptr,
+                            hir_ptr,
+                            str_in_ptr,
+                            db_ptr,
+                            mono_ptr
+                        );
+                    }
+                    t = ot_add(mut_view(*ctx), OT_MIR_BUILD, t);
+                }
+                if (body as usize) != 0 {
+                    t = monotonic_ns();
+                    verify_mir(
+                        unsafe { view(*body) },
+                        thir_ptr as *const Thir,
+                        mut_view(ctx.sess.diag_sink),
+                        it as *const HirItem
+                    );
+                    t = ot_add(mut_view(*ctx), OT_VERIFY_MIR, t);
+
+                    if (pre as usize) == 0 && !(unsafe { (*body).async_lowered }) {
+                        session_mark_body_copy_locals(view(ctx.sess), unsafe { mut_view(*body) }, view(ctx.thir));
+                        t = monotonic_ns();
+                        let guards = own_guards_build(unsafe { view(*body) }, view(ctx.thir), view(ctx.sess.interner));
+                        if (guards as usize) != 0 {
+                            pipe_fill_mir_local_names(unsafe { mut_view(*body) }, view(ctx.sess.source_db), mut_view(ctx.sess.interner));
+                        }
+                        own_cap_check_guarded(unsafe { view(*body) }, guards, view(ctx.sess.interner), mut_view(ctx.sess.diag_sink));
+                        cap_guards_free(guards);
+                        t = ot_add(mut_view(*ctx), OT_OWN_CAP, t);
+
+                        own_check_init_only(
+                            it as *const HirItem,
+                            unsafe { mut_view(*body) },
+                            view(ctx.thir),
+                            mut_view(ctx.sess.diag_sink),
+                            view(ctx.sess.interner)
+                        );
+                        t = ot_add(mut_view(*ctx), OT_OWN_INIT, t);
+
+                        if !session_has_errors(view(ctx.sess)) {
+                            verify_mir_own(
+                                unsafe { view(*body) },
+                                thir_ptr as *const Thir,
+                                mut_view(ctx.sess.diag_sink),
+                                it as *const HirItem
+                            );
+                            verify_mir_cap(
+                                unsafe { view(*body) },
+                                thir_ptr as *const Thir,
+                                mut_view(ctx.sess.diag_sink)
+                            );
+                            t = ot_add(mut_view(*ctx), OT_VERIFY_OWN, t);
+                        }
+                    }
+
+                    if (pre as usize) == 0 && !session_has_errors(view(ctx.sess)) {
+                        t = monotonic_ns();
+                        if use_own_scratch {
+                            session_drop_elaborate_body(
+                                mut_view(ctx.sess),
+                                mut_view(own_mir_arena),
+                                unsafe { mut_view(*body) },
+                                mut_view(ctx.thir),
+                                view(ctx.hir)
+                            );
+                        } else {
+                            session_drop_elaborate_body(
+                                mut_view(ctx.sess),
+                                mut_view(ctx.mir_arena),
+                                unsafe { mut_view(*body) },
+                                mut_view(ctx.thir),
+                                view(ctx.hir)
+                            );
+                        }
+                        if !session_has_errors(view(ctx.sess)) {
+                            verify_mir_drop_flags(
+                                unsafe { view(*body) },
+                                thir_ptr as *const Thir,
+                                mut_view(ctx.sess.diag_sink),
+                                it as *const HirItem
+                            );
+                        }
+                        t = ot_add(mut_view(*ctx), OT_MIR_DROP, t);
+                    }
+                }
+                if use_own_scratch {
+                    if ctx.mem_detail {
+                        let cap_now = md_arena_chunks_cap(view(own_mir_arena));
+                        if cap_now > ctx.own_max_arena_cap {
+                            ctx.own_max_arena_cap = cap_now;
+                        }
+                    }
+                    backend_fn_arena_reset(mut_view(own_mir_arena), poison_own);
+                    if ctx.mem_detail {
+                        let cap_after = md_arena_chunks_cap(view(own_mir_arena));
+                        if cap_after > ctx.own_after_reset_cap {
+                            ctx.own_after_reset_cap = cap_after;
+                        }
+                    }
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    pipe_poison_and_destroy_arena(mut_view(own_mir_arena), poison_own);
+    if !session_has_errors(view(ctx.sess)) {
+        pipe_check_spawn_send(ctx);
+    }
+}
+
+fn pipe_expr_is_spawn(ctx: view<PipelineCtx>, expr: *const HirExpr) -> bool {
+    if (expr as usize) == 0 { return false; }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_CALL {
+        let callee: *mut HirExpr = unsafe { (*expr).callee };
+        if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+            let sp = Span {
+                file: FileId { v: unsafe { (*callee).path.span.file.v } },
+                start: unsafe { (*callee).path.span.start },
+                end: unsafe { (*callee).path.span.end },
+            };
+            if sp.file.v != 0u32 {
+                let sv = source_db_span_text(view(ctx.sess.source_db), sp);
+                if sv.len == 5 && unsafe { *(sv.ptr) == 115u8 && *(sv.ptr+1) == 112u8 && *(sv.ptr+2) == 97u8 && *(sv.ptr+3) == 119u8 && *(sv.ptr+4) == 110u8 } {
+                    return true;
+                }
+            }
+            let pn_v = unsafe { (*callee).path.name.v };
+            if pn_v != 0u32 {
+                let sv = interner_get(view(ctx.sess.interner), StrId { v: pn_v });
+                if sv.len == 5 && unsafe { *(sv.ptr) == 115u8 && *(sv.ptr+1) == 112u8 && *(sv.ptr+2) == 97u8 && *(sv.ptr+3) == 119u8 && *(sv.ptr+4) == 110u8 } {
+                    return true;
+                }
+            }
+        }
+    } else if ek == HIR_EXPR_METHOD_CALL {
+        let mn_v = unsafe { (*expr).method_name.v };
+        if mn_v != 0u32 {
+            let sv = interner_get(view(ctx.sess.interner), StrId { v: mn_v });
+            if sv.len == 5 && unsafe { *(sv.ptr) == 115u8 && *(sv.ptr+1) == 112u8 && *(sv.ptr+2) == 97u8 && *(sv.ptr+3) == 119u8 && *(sv.ptr+4) == 110u8 } {
+                return true;
+            }
+        }
+    } else if ek == HIR_EXPR_PATH {
+        let pn_v = unsafe { (*expr).path.name.v };
+        if pn_v != 0u32 {
+            let sv = interner_get(view(ctx.sess.interner), StrId { v: pn_v });
+            if sv.len == 5 && unsafe { *(sv.ptr) == 115u8 && *(sv.ptr+1) == 112u8 && *(sv.ptr+2) == 97u8 && *(sv.ptr+3) == 119u8 && *(sv.ptr+4) == 110u8 } {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const PIPE_SEND_NAME: [4]u8 = [83u8, 101u8, 110u8, 100u8];
+
+fn pipe_scan_spawn_expr(ctx: mut_view<PipelineCtx>, expr: *const HirExpr) {
+    if (expr as usize) == 0 { return; }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_CALL || ek == HIR_EXPR_METHOD_CALL {
+        if ek == HIR_EXPR_CALL {
+            let callee: *mut HirExpr = unsafe { (*expr).callee };
+            if (callee as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), callee); }
+        } else {
+            let recv: *mut HirExpr = unsafe { (*expr).receiver };
+            if (recv as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), recv); }
+        }
+        let mut a: *mut HirExpr = unsafe { (*expr).args };
+        while (a as usize) != 0 {
+            pipe_scan_spawn_expr(mut_view(*ctx), a);
+            a = unsafe { (*a).next };
+        }
+        if pipe_expr_is_spawn(view(*ctx), expr) {
+            let mut arg: *mut HirExpr = unsafe { (*expr).args };
+            while (arg as usize) != 0 {
+                let at_v = unsafe { thir_get_expr_type(view(ctx.thir), arg).v };
+                if at_v != 0u32 {
+                    let at = type_get(view(ctx.thir.interner), TypeId { v: at_v });
+                    if (at as usize) != 0 && (unsafe { (*at).kind }) == TY_COROUTINE {
+                        let send_sv = StrView { ptr: unsafe { address_of(PIPE_SEND_NAME[0]) }, len: 4 };
+                        let ok_send = type_satisfies_auto_trait(
+                            view(ctx.hir),
+                            view(ctx.thir),
+                            TypeId { v: at_v },
+                            1u8,
+                            10007u32,
+                            view(send_sv),
+                            view(ctx.sess.interner),
+                            view(ctx.sess.source_db),
+                            0
+                        );
+                        if !ok_send {
+                            let arg_sp = Span {
+                                file: FileId { v: unsafe { (*arg).span.file.v } },
+                                start: unsafe { (*arg).span.start },
+                                end: unsafe { (*arg).span.end },
+                            };
+                            emit_conc_bound_diag(
+                                view(ctx.hir),
+                                view(ctx.thir),
+                                TypeId { v: at_v },
+                                1u8,
+                                10007u32,
+                                view(send_sv),
+                                view(ctx.sess.interner),
+                                view(ctx.sess.source_db),
+                                mut_view(ctx.sess.diag_sink),
+                                arg_sp
+                            );
+                        }
+                    }
+                }
+                arg = unsafe { (*arg).next };
+            }
+        }
+    } else if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME {
+        let blk: *mut HirBlock = unsafe { (*expr).block };
+        if (blk as usize) != 0 { pipe_scan_spawn_block(mut_view(*ctx), blk); }
+    } else if ek == HIR_EXPR_IF {
+        let cond_e: *mut HirExpr = unsafe { (*expr).cond };
+        let blk: *mut HirBlock = unsafe { (*expr).block };
+        let else_e: *mut HirExpr = unsafe { (*expr).else_branch };
+        if (cond_e as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), cond_e); }
+        if (blk as usize) != 0 { pipe_scan_spawn_block(mut_view(*ctx), blk); }
+        if (else_e as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), else_e); }
+    } else if ek == HIR_EXPR_WHILE {
+        let cond_e: *mut HirExpr = unsafe { (*expr).cond };
+        let blk: *mut HirBlock = unsafe { (*expr).block };
+        if (cond_e as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), cond_e); }
+        if (blk as usize) != 0 { pipe_scan_spawn_block(mut_view(*ctx), blk); }
+    } else if ek == HIR_EXPR_FOR {
+        let iter_e: *mut HirExpr = unsafe { (*expr).iter };
+        let blk: *mut HirBlock = unsafe { (*expr).block };
+        if (iter_e as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), iter_e); }
+        if (blk as usize) != 0 { pipe_scan_spawn_block(mut_view(*ctx), blk); }
+    } else if ek == HIR_EXPR_MATCH {
+        let m_e: *mut HirExpr = unsafe { (*expr).cond };
+        if (m_e as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), m_e); }
+        let mut arm: *mut HirMatchArm = unsafe { (*expr).arms };
+        while (arm as usize) != 0 {
+            let ag: *mut HirExpr = unsafe { (*arm).guard };
+            let ab: *mut HirExpr = unsafe { (*arm).body };
+            if (ag as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), ag); }
+            if (ab as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), ab); }
+            arm = unsafe { (*arm).next };
+        }
+    } else if ek == HIR_EXPR_BINARY {
+        let l: *mut HirExpr = unsafe { (*expr).left };
+        let r: *mut HirExpr = unsafe { (*expr).right };
+        if (l as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), l); }
+        if (r as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), r); }
+    } else if ek == HIR_EXPR_UNARY || ek == HIR_EXPR_CAST || ek == HIR_EXPR_VIEW || ek == HIR_EXPR_TRY || ek == HIR_EXPR_AWAIT || ek == HIR_EXPR_JUMP {
+        let ie: *mut HirExpr = unsafe { (*expr).inner };
+        if (ie as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), ie); }
+    } else if ek == HIR_EXPR_FIELD || ek == HIR_EXPR_TUPLE_INDEX {
+        let b: *mut HirExpr = unsafe { (*expr).base };
+        if (b as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), b); }
+    } else if ek == HIR_EXPR_INDEX {
+        let b: *mut HirExpr = unsafe { (*expr).base };
+        let ia: *mut HirExpr = unsafe { (*expr).index_arg };
+        if (b as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), b); }
+        if (ia as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), ia); }
+    } else if ek == HIR_EXPR_TUPLE || ek == HIR_EXPR_ARRAY {
+        let mut e: *mut HirExpr = unsafe { (*expr).elems };
+        while (e as usize) != 0 {
+            pipe_scan_spawn_expr(mut_view(*ctx), e);
+            e = unsafe { (*e).next };
+        }
+        let ce: *mut HirExpr = unsafe { (*expr).count_expr };
+        if (ce as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), ce); }
+    } else if ek == HIR_EXPR_STRUCT {
+        let mut f: *mut HirFieldInit = unsafe { (*expr).fields };
+        while (f as usize) != 0 {
+            let fe: *mut HirExpr = unsafe { (*f).expr };
+            if (fe as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), fe); }
+            f = unsafe { (*f).next };
+        }
+    } else if ek == HIR_EXPR_CLOSURE {
+        let cb: *mut HirExpr = unsafe { (*expr).body };
+        if (cb as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), cb); }
+    }
+}
+
+fn pipe_scan_spawn_block(ctx: mut_view<PipelineCtx>, blk: *const HirBlock) {
+    if (blk as usize) == 0 { return; }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        let sk = unsafe { (*s).kind };
+        if sk == HIR_STMT_LET {
+            let e: *mut HirExpr = unsafe { (*s).expr };
+            let eb: *mut HirBlock = unsafe { (*s).else_block };
+            if (e as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), e); }
+            if (eb as usize) != 0 { pipe_scan_spawn_block(mut_view(*ctx), eb); }
+        } else if sk == HIR_STMT_ASSIGN {
+            let l: *mut HirExpr = unsafe { (*s).left };
+            let r: *mut HirExpr = unsafe { (*s).right };
+            if (l as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), l); }
+            if (r as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), r); }
+        } else if sk == HIR_STMT_EXPR {
+            let e: *mut HirExpr = unsafe { (*s).expr };
+            if (e as usize) != 0 { pipe_scan_spawn_expr(mut_view(*ctx), e); }
+        }
+        s = unsafe { (*s).next };
+    }
+}
+
+fn pipe_is_impl_fn_clone(hir: view<HirFile>, it: *const HirItem) -> bool {
+    if (it as usize) == 0 { return false; }
+    let bptr = unsafe { (*it).body as usize };
+    if bptr == 0 { return false; }
+    let mut cur: *mut HirItem = hir.items;
+    while (cur as usize) != 0 {
+        if (unsafe { (*cur).kind }) == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*cur).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN && (m as usize) != (it as usize) &&
+                   (unsafe { (*m).body as usize }) == bptr {
+                    return true;
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+unsafe fn pipe_subst_at(base: *mut GenericArgsSlice, idx: usize) -> *mut GenericArgsSlice {
+    ((base as usize) + opts_mul_usize(idx, size_of<GenericArgsSlice>())) as *mut GenericArgsSlice
+}
+
+fn pipe_find_item_by_symbol(hir: view<HirFile>, sym_v: u32) -> *const HirItem {
+    if sym_v == 0u32 { return 0 as *const HirItem; }
+    let mut it: *mut HirItem = hir.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).symbol.v }) == sym_v {
+            return it as *const HirItem;
+        }
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).symbol.v }) == sym_v {
+                    return m as *const HirItem;
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *const HirItem
+}
+
+fn pipe_subst_has_coroutine(thir: view<Thir>, args_ptr: *const GenericArgsSlice) -> bool {
+    if (args_ptr as usize) == 0 { return false; }
+    let cnt = unsafe { (*args_ptr).count };
+    let aptr = unsafe { (*args_ptr).args };
+    if (aptr as usize) == 0 { return false; }
+    let mut i: usize = 0;
+    while i < cnt {
+        let tv = unsafe { (*typeid_at(aptr, i)).v };
+        if tv != 0u32 {
+            let t = type_get(view(thir.interner), TypeId { v: tv });
+            if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_COROUTINE {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Re-verify Send/Share obligations on lowered `TY_COROUTINE` futures (whose live-across-await fields
+// are populated only after `session_lower_all_async`). Shared by `check`, `build`, and `run --interp`.
+fn pipe_check_spawn_send(ctx: mut_view<PipelineCtx>) {
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN {
+            if !pipe_is_impl_fn_clone(view(ctx.hir), it as *const HirItem) {
+                let blk: *mut HirBlock = unsafe { (*it).body };
+                if (blk as usize) != 0 {
+                    pipe_scan_spawn_block(mut_view(*ctx), blk);
+                }
+            }
+        } else if ik == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN {
+                    let blk: *mut HirBlock = unsafe { (*m).body };
+                    if (blk as usize) != 0 {
+                        pipe_scan_spawn_block(mut_view(*ctx), blk);
+                    }
+                }
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+
+    // Also re-check generic call/method instantiations whose type args contain a lowered TY_COROUTINE
+    // (e.g. `fn spawn_all<F: Future<Output = i64> + Send>(..)` called with a non-Send async fn).
+    let ecap = ctx.thir.expr_substs.cap;
+    let estates = ctx.thir.expr_substs.states;
+    let ekeys = ctx.thir.expr_substs.keys;
+    let evals = ctx.thir.expr_substs.vals;
+    let mut i: usize = 0;
+    while i < ecap {
+        if (unsafe { *(estates + i) }) == 1u8 {
+            let ex_addr = unsafe { *usize_at(ekeys, i) };
+            let ex = ex_addr as *const HirExpr;
+            let args_ptr = unsafe { pipe_subst_at(evals, i) };
+            if (ex as usize) != 0 && pipe_subst_has_coroutine(view(ctx.thir), args_ptr as *const GenericArgsSlice) {
+                if !pipe_expr_is_spawn(view(*ctx), ex) {
+                    let mut def: *const HirItem = 0 as *const HirItem;
+                    let ek = unsafe { (*ex).kind };
+                    if ek == HIR_EXPR_METHOD_CALL {
+                        let mp = thir_get_expr_method(view(ctx.thir), ex);
+                        if (mp as usize) != 0 {
+                            def = unsafe { *mp };
+                        }
+                    } else if ek == HIR_EXPR_CALL {
+                        let callee: *mut HirExpr = unsafe { (*ex).callee };
+                        if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+                            let csym_v = unsafe { (*callee).path.symbol.v };
+                            def = pipe_find_item_by_symbol(view(ctx.hir), csym_v);
+                        }
+                    } else if ek == HIR_EXPR_PATH {
+                        let esym_v = unsafe { (*ex).path.symbol.v };
+                        def = pipe_find_item_by_symbol(view(ctx.hir), esym_v);
+                    }
+                    if (def as usize) != 0 {
+                        let sp = Span {
+                            file: FileId { v: unsafe { (*ex).span.file.v } },
+                            start: unsafe { (*ex).span.start },
+                            end: unsafe { (*ex).span.end },
+                        };
+                        let args_copy = GenericArgsSlice {
+                            args: unsafe { (*args_ptr).args },
+                            count: unsafe { (*args_ptr).count },
+                        };
+                        let _ = check_item_bounds(
+                            view(ctx.hir),
+                            view(ctx.thir),
+                            def,
+                            view(args_copy),
+                            sp,
+                            view(ctx.sess.interner),
+                            view(ctx.sess.source_db),
+                            mut_view(ctx.sess.diag_sink)
+                        );
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// Lowers every `async fn` into its state machine before any other body is built (T088).
+pub fn pipe_lower_all_async_functions(ctx: mut_view<PipelineCtx>) {
+    let mono_ptr = unsafe { ptr_from_mut(mut_view(ctx.mono)) };
+    pipe_fill_async_hir_pat_names(view(ctx.hir), view(ctx.sess.source_db), mut_view(ctx.sess.interner));
+    session_lower_all_async(
+        mut_view(ctx.sess),
+        mut_view(ctx.mir_arena),
+        view(ctx.hir),
+        mut_view(ctx.thir),
+        mono_ptr
+    );
+}
+
+pub fn pipeline_stage_interp(
+    ctx: mut_view<PipelineCtx>,
+    dopts: view<DriverOptions>,
+    out_buf: mut_view<DiagBuffer>
+) {
+    if session_has_errors(view(ctx.sess)) {
+        ctx.interp_rc = AX_EXIT_DIAG;
+        return;
+    }
+    pipe_lower_all_async_functions(mut_view(*ctx));
+    if !session_has_errors(view(ctx.sess)) {
+        pipe_check_spawn_send(mut_view(*ctx));
+    }
+    if session_has_errors(view(ctx.sess)) {
+        ctx.interp_rc = AX_EXIT_DIAG;
+        return;
+    }
+    let out_ptr = unsafe { ptr_from_mut(mut_view(*out_buf)) };
+    let panic_ptr = unsafe { ptr_from_mut(mut_view(ctx.panic_msg)) };
+    if ctx.is_mir_input {
+        let rc = session_interp_mir_text(
+            mut_view(ctx.sess),
+            mut_view(ctx.mir_arena),
+            StrView { ptr: ctx.main_text.ptr, len: ctx.main_text.len },
+            dopts.opt_O1,
+            dopts.verify_each,
+            dopts.step_limit,
+            dopts.max_call_depth,
+            out_ptr,
+            true,
+            panic_ptr
+        );
+        ctx.interp_rc = rc;
+        return;
+    }
+    let mono_ptr = unsafe { ptr_from_mut(mut_view(ctx.mono)) };
+    let filter_fid_v: u32 = if ctx.proj.is_package { 0u32 } else { ctx.main_fid.v };
+    let filter_fid = FileId { v: filter_fid_v };
+    let rc = session_run_interp_with_args(
+        mut_view(ctx.sess),
+        mut_view(ctx.mir_arena),
+        view(ctx.ast),
+        view(ctx.rmap),
+        view(ctx.hir),
+        mut_view(ctx.thir),
+        filter_fid,
+        mono_ptr,
+        dopts.opt_O1,
+        dopts.verify_each,
+        dopts.step_limit,
+        dopts.max_call_depth,
+        out_ptr,
+        true,
+        panic_ptr,
+        StrView { ptr: dopts.input_file.ptr, len: dopts.input_file.len },
+        dopts.run_args as *const StrView,
+        dopts.run_argc
+    );
+    ctx.interp_rc = rc;
+}
+
+pub fn pipeline_run_stages(
+    ctx: mut_view<PipelineCtx>,
+    dopts: view<DriverOptions>,
+    upto: u32,
+    out_buf: mut_view<DiagBuffer>
+) -> bool {
+    pipeline_ctx_apply_opts(mut_view(*ctx), dopts);
+    if pipe_mem_wanted(dopts) {
+        pipe_mem_enable(mut_view(*ctx));
+    }
+    let mut s: u32 = STAGE_SOURCE;
+    while s <= upto {
+        if s == STAGE_INTERP && upto != STAGE_INTERP {
+            s = s + 1u32;
+            continue;
+        }
+        let t0 = monotonic_ns();
+        if s == STAGE_SOURCE {
+            let _ = pipeline_stage_source(mut_view(*ctx), dopts);
+            // Every source file is loaded now: write the list before anything can end the process.
+            pipe_write_dep_file(view(*ctx), dopts);
+            if dopts.cmd == CMD_RUN && !dopts.has_explicit_kind && ctx.proj.has_manifest && ctx.proj.manifest.kind.len > 0 {
+                let mut mk: u32 = ARTIFACT_EXE;
+                if !driver_parse_artifact_kind(view(ctx.proj.manifest.kind), mut_view(mk)) {
+                    emit_driver_diag(mut_view(ctx.sess.diag_sink), AX_DRIVER_INVALID_ARTIFACT_KIND, 42, 48);
+                    return false;
+                }
+                if mk != ARTIFACT_EXE {
+                    return false;
+                }
+            }
+        } else if s == STAGE_LEX {
+            pipeline_stage_lex(mut_view(*ctx));
+        } else if s == STAGE_PARSE {
+            pipeline_stage_parse(mut_view(*ctx));
+            if !ctx.keep_frontend_arenas {
+                pipe_release_lex_result(mut_view(*ctx));
+            }
+        } else if s == STAGE_RESOLVE {
+            pipeline_stage_resolve(mut_view(*ctx));
+            if !ctx.keep_frontend_arenas {
+                pipe_poison_and_destroy_arena(mut_view(ctx.resolve_arena), ctx.debug_poison_arenas);
+            }
+        } else if s == STAGE_HIR {
+            pipeline_stage_hir(mut_view(*ctx));
+            if !ctx.keep_frontend_arenas {
+                pipe_release_parse_and_resolve_maps(mut_view(*ctx));
+            }
+        } else if s == STAGE_TYPECK {
+            pipeline_stage_typeck(mut_view(*ctx), dopts);
+        } else if s == STAGE_OWN {
+            if upto != STAGE_INTERP || ctx.is_mir_input {
+                pipeline_stage_own(mut_view(*ctx));
+            }
+        } else if s == STAGE_INTERP {
+            pipeline_stage_interp(mut_view(*ctx), dopts, mut_view(*out_buf));
+        } else if s == STAGE_MONO {
+            // Monomorphization seeding is integrated into stage_typeck; record stage for timing parity.
+        }
+        // T504: after the profile is known (SOURCE) and after typeck's `thir_init` reset (TYPECK) every later
+        // LIR producer (obj/exe, --emit=lir|mi|mc, .mir text) sees the profile's `@addr` lowering.
+        if s == STAGE_SOURCE || s == STAGE_TYPECK {
+            pipe_sync_fixed_unhosted(mut_view(*ctx));
+        }
+        let t1 = monotonic_ns();
+        let elapsed: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 };
+        ctx.time_ns[s as usize] = elapsed;
+        if ctx.mem_on {
+            pipe_mem_sample_slot(mut_view(*ctx), s as usize);
+        }
+        if !pipe_check_mem_limit(mut_view(*ctx), s) {
+            return false;
+        }
+        if dopts.time_passes && !dopts.json {
+            format_pass_time(mut_view(*out_buf), s, elapsed);
+            if s == STAGE_OWN {
+                format_own_sub_times(mut_view(*out_buf), view(*ctx), elapsed);
+            }
+        }
+        if session_has_errors(view(ctx.sess)) {
+            return false;
+        }
+        s = s + 1u32;
+    }
+    !session_has_errors(view(ctx.sess))
+}
+

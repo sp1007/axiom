@@ -67,6 +67,10 @@ Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archchec
 | `compiler/diag/` | Diagnostic codes, `DiagSink`, `DiagBuffer`, human/JSON formatters | `diag_new`, `diag_sink_new`, `diag_buf_new` | `diag` | Core |
 | `compiler/docgen/` | Documentation extraction & contract model | `doc_param_contract_empty` | `driver` (tooling) | Core |
 | `compiler/driver/` | CLI option parsing, stage orchestration, subcommand dispatch | `driver_execute_inspect`, `opts_mul_usize` | `driver` | Core |
+| `compiler/driver/stages/build.ax` | Driver pipeline split seam: object-model emission, attribute libs, low-memory per-module build & native link orchestration | `driver_emit_objmodel`, `driver_build_low_memory_per_module`, `driver_execute_build_into_ctx` | `driver` | Core |
+| `compiler/driver/stages/frontend.ax` | Driver pipeline split seam: per-stage steps (`source`..`interp`), std on-demand loading, forbidden imports, inline-asm & spawn `Send` checks | `pipeline_stage_source`, `pipeline_run_stages`, `pipe_std_on_demand` | `driver` | Core |
+| `compiler/driver/stages/inspect.ax` | Driver pipeline split seam: diagnostic flushing, WLIB diag patching, `--emit`/`inspect` output & OptIR file dump | `driver_flush_diagnostics`, `driver_execute_inspect_ctx`, `driver_emit_optir_file` | `driver` | Core |
+| `compiler/driver/stages/objemit.ax` | Driver pipeline split seam: PE specialization, exports/DLL-import lowering, TLS statics, fixed overlays, `.axmeta` & std-ref visitor | `pipe_emit_axmeta_section`, `pipe_emit_statics`, `pipe_build_item_body` | `driver` | Core |
 | `compiler/elf/` | Static Linux x86-64 ELF executables: image writer, `_start` and runtime stubs over the `compiler/link` link model (SPEC-80) | `elf_link_to_buf`, `elf_write_image` | `link` | Core |
 | `compiler/fmt/` | CST trivia, Wadler-Lindig printer & formatter verification | `doc_engine_init`, `fmt_verify_stats_empty` | `driver` (tooling) | Core |
 | `compiler/hir/` | High-level IR definitions and AST-to-HIR lowering | `lower_ast`, `hir_postprocess_items` | `hir` | Core |
