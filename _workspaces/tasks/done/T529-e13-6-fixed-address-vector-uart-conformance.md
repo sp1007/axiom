@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T526, T527, T528, T528a, T528b, T528c, T528d]
 priority: 11
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p13/e13_6_fixed_addr]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0001-fixed-address-declarations.md]
 covers: [REQ-OWNER-008, REQ-OWNER-003]
+started: 2026-12-28 06:08:14
+finished: 2026-12-28 06:27:45
 ---
 # T529 — E13.6 — Fixed-address (@at / @addr) vector table, UART MMIO & REQ-OWNER-003/008 round-trip conformance suite
 
@@ -40,3 +42,5 @@ Certify the E13.6 exit criterion ("a freestanding test image with an `@at` vecto
 - 2026-12-22 depends += T528a (architect, unblock-T528; ADR-0065)
 - 2026-12-23 architect (arch-followups-1223): depends += T528b, T528c, T528d; the suite covers function overlays, which T528c makes writable
 - 2026-12-26 orchestrator: priority -> 14 (owner request: close near-complete P13 phase early)
+- 2026-12-28 06:08:14 started (attempt 1) T529-impl
+- 2026-12-28 06:27:45 accepted by QA -> done
