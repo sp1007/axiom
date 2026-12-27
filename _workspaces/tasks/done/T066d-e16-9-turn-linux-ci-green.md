@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T066a, T651j]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [tests/windows-only.list, tests/conformance/p12/e12_1_integers, tests/run/derive_bodies/check_derive_rebuild.py, tests/run/fmt_cli/fmt_cli_oracle.py, tests/driver/output_unwritable, tests/ui/instance_move_check, tests/modules/std_fs_import, tests/run/mem_report, tests/opt/optir_verify_bounds]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-OWNER-015]
 started: 2026-12-27 13:15:25
-agent: T066d-impl
+finished: 2026-12-27 17:38:12
 ---
 # T066d — Turn `linux-x86_64` public CI job green
 
@@ -51,3 +51,4 @@ Bring `linux-x86_64` (`tools/ci_hosted.py --list-file tests/ci-hosted-linux.list
 ## Log
 - 2026-12-27 created by orchestrator from Linux CI run 52060393554 (56 failures -> 53 after async_valid_moves.ax fix)
 - 2026-12-27 13:15:25 started (attempt 1) T066d-impl
+- 2026-12-27 17:38:12 accepted by QA -> done

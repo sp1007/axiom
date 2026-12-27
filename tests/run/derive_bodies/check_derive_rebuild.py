@@ -9,6 +9,7 @@
 usage: check_derive_rebuild.py <compiler> <std_root> <tmp dir>
 """
 
+import os
 import pathlib
 import re
 import subprocess
@@ -64,8 +65,11 @@ def write(text: str) -> pathlib.Path:
     return path
 
 
+EXE_EXT = ".exe" if os.name == "nt" else ""
+
+
 def build(text: str, jobs: int) -> bytes:
-    out = TMP / "derive_rebuild.exe"
+    out = TMP / ("derive_rebuild" + EXE_EXT)
     if out.exists():
         out.unlink()
     run([COMPILER, "build", "-O1", "--jobs", jobs, "--std-root", STD_ROOT, write(text), "-o", out])
@@ -73,8 +77,10 @@ def build(text: str, jobs: int) -> bytes:
 
 
 def exit_code(exe: bytes) -> int:
-    path = TMP / "derive_rebuild_run.exe"
+    path = TMP / ("derive_rebuild_run" + EXE_EXT)
     path.write_bytes(exe)
+    if os.name != "nt":
+        path.chmod(0o755)
     return subprocess.run([str(path)]).returncode
 
 
