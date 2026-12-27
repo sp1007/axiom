@@ -16,19 +16,6 @@ PLAIN = """fn main() -> i32 {
 }
 """
 
-AT_LET = """@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
-
-fn main() -> i32 {
-    let mut backing: [4]u32 = [10u32, 20u32, 30u32, 40u32]
-    let base: usize = unsafe { address_of_mut(backing[0]) } as usize
-    unsafe {
-        @at(base + 4) let mut header: u32 = 55u32
-        header = header + 1u32
-    }
-    backing[1] as i32
-}
-"""
-
 ENTRY = """@entry
 pub fn _start() -> i32 {
     loop {}
@@ -36,10 +23,10 @@ pub fn _start() -> i32 {
 """
 
 # name, source, extra arguments, needle
+# Note: hosted @at bindings are supported on x86_64-linux as of T651k.
 CASES = (
     ("elf_object", PLAIN, ["extra.o"], b"extra.o"),
     ("elf_shared", PLAIN, ["extra.so"], b"extra.so"),
-    ("at_let", AT_LET, [], b"at_let.ax:7:"),
 )
 
 

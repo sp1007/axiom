@@ -21,14 +21,8 @@ PLAIN = """fn main() -> i32 {
 """
 
 # name -> (source, extra arguments, text the diagnostics must contain, 1-based line of the reported place or 0)
+# Note: threads/TLS supported as of T651j; fiber_* and hosted @at supported as of T651k.
 REFUSED = {
-    "fiber_intrinsic": ("""use std.core.host.fiber_destroy
-
-fn main() -> i32 {
-    let _r = fiber_destroy(0i64)
-    0
-}
-""", [], "fiber", 4),
     "aio_intrinsic": ("""use std.core.host.aio_create
 
 fn main() -> i32 {
@@ -55,22 +49,6 @@ fn main() -> i32 {
     0
 }
 """, [], "foreign functions", 7),
-    "hosted_at": ("""@at(0x4000_1000)
-unsafe static REG: u32
-
-fn main() -> i32 {
-    let v = unsafe { REG }
-    v as i32
-}
-""", [], "@at", 1),
-    "at_binding": ("""fn main() -> i32 {
-    unsafe {
-        @at(0x20000000) let mut header: u32 = 55u32
-        header = header + 1u32
-    }
-    0
-}
-""", [], "@at", 3),
     "foreign_in_static_table": ("""extern "C" {
     fn puts(s: *const u8) -> i32
 }
