@@ -10,7 +10,7 @@ depends: [T528a, T528b, T558b]
 priority: 10
 status: doing
 attempts: 1
-paths: [compiler/syntax/parse.ax, compiler/hir, compiler/types/check, compiler/mir/builder.ax, compiler/interp, compiler/lir/builder.ax, compiler/fmt, tests/parse, tests/selfhost/parse/gen_parse_tests.py, tests/ui/extern_overlay, tests/run/extern_overlay, tests/link/fixed_addr_image]
+paths: [compiler/syntax/parse.ax, compiler/hir, compiler/types/check, compiler/mir/builder.ax, compiler/interp, compiler/lir/builder.ax, compiler/fmt, tests/parse, tests/selfhost/parse, tests/ui/extern_overlay, tests/run/extern_overlay, tests/link/fixed_addr_image]
 spec: [spec/SPEC-02-grammar.md, spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0001-fixed-address-declarations.md]
 covers: [REQ-OWNER-003]
 started: 2026-12-28 04:14:20

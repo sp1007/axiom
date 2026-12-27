@@ -406,6 +406,10 @@ pub struct UnsafeChecker {
     pub esc_drop_prepass: bool,
     pub esc_cycle_hit: bool,
     pub esc_fn_depth: usize,
+    // T591: tracks HirBlock pointers already checked in `unsafe_check_item` so impl members
+    // (which are visited both as `HIR_ITEM_IMPL` members and as shallow-cloned top-level `HIR_ITEM_FN`s)
+    // report each error once.
+    pub checked_bodies: PtrU32Map,
 }
 
 // Name keys of `UnsafeChecker.statics` and `UnsafeChecker.unsafe_fns` live above every symbol key.
@@ -5607,8 +5611,15 @@ pub fn unsafe_check_item(c: mut_view<UnsafeChecker>, it: *const HirItem) {
         unsafe_report_t501(mut_view(*c), AX_UNSAFE_REQUIRED, isp, 2u8);
     }
     if ik == HIR_ITEM_FN {
+        let sym_v = unsafe { (*it).symbol.v };
+        // Lifted closures (`[0x40000000, 0x50000000)`) are already checked via `HIR_EXPR_CLOSURE`
+        // inside their enclosing item (fn, impl member, trait default method, const, or static).
+        if sym_v >= 0x40000000u32 && sym_v < 0x50000000u32 {
+            return;
+        }
         let bdy = unsafe { (*it).body as *const HirBlock };
-        if (bdy as usize) != 0 {
+        if (bdy as usize) != 0 && (ptr_u32map_get(view(c.checked_bodies), bdy as usize) as usize) == 0 {
+            ptr_u32map_insert(mut_view(c.checked_bodies), bdy as usize, 1u32);
             c.current_fn = it;
             c.bind_count = 0;
             c.block_depth = 0;
@@ -5634,7 +5645,8 @@ pub fn unsafe_check_item(c: mut_view<UnsafeChecker>, it: *const HirItem) {
             let mk = unsafe { (*m).kind };
             if mk == HIR_ITEM_FN {
                 let mbdy = unsafe { (*m).body as *const HirBlock };
-                if (mbdy as usize) != 0 {
+                if (mbdy as usize) != 0 && (ptr_u32map_get(view(c.checked_bodies), mbdy as usize) as usize) == 0 {
+                    ptr_u32map_insert(mut_view(c.checked_bodies), mbdy as usize, 1u32);
                     c.current_fn = m;
                     c.bind_count = 0;
                     c.block_depth = 0;
@@ -5652,6 +5664,43 @@ pub fn unsafe_check_item(c: mut_view<UnsafeChecker>, it: *const HirItem) {
                         ptr_u32map_free(mut_view(c.esc_scope_tainted));
                         ptr_u32map_init(mut_view(c.esc_scope_tainted));
                     }
+                }
+            }
+            m = unsafe { (*m).next as *const HirItem };
+        }
+    } else if ik == HIR_ITEM_TRAIT {
+        // T591 (ADR-0067 D5): check trait default method bodies and associated const initialisers.
+        let mut m = unsafe { (*it).members as *const HirItem };
+        while ((m as usize) != 0) {
+            let mk = unsafe { (*m).kind };
+            if mk == HIR_ITEM_FN {
+                let mbdy = unsafe { (*m).body as *const HirBlock };
+                if (mbdy as usize) != 0 && (ptr_u32map_get(view(c.checked_bodies), mbdy as usize) as usize) == 0 {
+                    ptr_u32map_insert(mut_view(c.checked_bodies), mbdy as usize, 1u32);
+                    c.current_fn = m;
+                    c.bind_count = 0;
+                    c.block_depth = 0;
+                    c.unsafe_depth = if unsafe { (*m).is_unsafe } { 1 } else { 0 };
+                    let enter_scope = esc_fn_has_scope_param(view(*c), m);
+                    c.esc_in_scope = enter_scope;
+                    if enter_scope {
+                        esc_register_fn_params(mut_view(*c), m);
+                    }
+                    unsafe_check_block(mut_view(*c), mbdy);
+                    if enter_scope {
+                        c.esc_in_scope = false;
+                        ptr_u32map_free(mut_view(c.esc_scope_locals));
+                        ptr_u32map_init(mut_view(c.esc_scope_locals));
+                        ptr_u32map_free(mut_view(c.esc_scope_tainted));
+                        ptr_u32map_init(mut_view(c.esc_scope_tainted));
+                    }
+                }
+            } else if mk == HIR_ITEM_CONST {
+                let mex = unsafe { (*m).expr as *const HirExpr };
+                if (mex as usize) != 0 {
+                    c.current_fn = 0 as *const HirItem;
+                    c.unsafe_depth = 0;
+                    unsafe_check_expr(mut_view(*c), mex);
                 }
             }
             m = unsafe { (*m).next as *const HirItem };
@@ -5825,6 +5874,13 @@ pub fn unsafe_check(
         esc_drop_prepass: false,
         esc_cycle_hit: false,
         esc_fn_depth: 0,
+        checked_bodies: PtrU32Map {
+            keys: 0 as *mut usize,
+            vals: 0 as *mut u32,
+            states: 0 as *mut u8,
+            len: 0,
+            cap: 0,
+        },
     };
     ptr_itemmap_init(mut_view(c.statics));
     ptr_u32map_init(mut_view(c.unsafe_fns));
@@ -5842,11 +5898,12 @@ pub fn unsafe_check(
     ptr_itemmap_init(mut_view(c.esc_drop_impls));
     ptr_u32map_init(mut_view(c.esc_no_view_ty));
     ptr_u32map_init(mut_view(c.esc_no_param_ty));
+    ptr_u32map_init(mut_view(c.checked_bodies));
     // T485: one pass builds the item index (an impl's members are walked with `it_scan` too).
     it_scan = hir.items as *const HirItem;
     while ((it_scan as usize) != 0) {
         let ik = unsafe { (*it_scan).kind };
-        if ik == HIR_ITEM_FN || ik == HIR_ITEM_IMPL {
+        if ik == HIR_ITEM_FN || ik == HIR_ITEM_IMPL || ik == HIR_ITEM_TRAIT {
             let mut m = if ik == HIR_ITEM_FN { it_scan } else { unsafe { (*it_scan).members as *const HirItem } };
             while ((m as usize) != 0) {
                 if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).is_unsafe }) {
@@ -5883,22 +5940,32 @@ pub fn unsafe_check(
     // errors across multiple `async fn`s in the same file are all reported (before `session_lower_all_async`
     // short-circuits on the first error). Only runs on non-mono-prepared files with `sink.errors == 0`.
     if (c.thir as usize) != 0 && !(unsafe { thir_is_mono_prepared(view(*c.thir)) }) && sink.errors == 0 {
+        ptr_u32map_free(mut_view(c.checked_bodies));
+        ptr_u32map_init(mut_view(c.checked_bodies));
         let env_a = once_env(view(c));
         let mut ait = hir.items as *const HirItem;
         while (ait as usize) != 0 {
             let ak = unsafe { (*ait).kind };
             if ak == HIR_ITEM_FN {
-                if (unsafe { (*ait).is_async }) && async_block_has_await(unsafe { (*ait).body as *const HirBlock }) {
+                let abdy = unsafe { (*ait).body as *const HirBlock };
+                if (unsafe { (*ait).is_async }) && (abdy as usize) != 0 &&
+                   (ptr_u32map_get(view(c.checked_bodies), abdy as usize) as usize) == 0 &&
+                   async_block_has_await(abdy) {
+                    ptr_u32map_insert(mut_view(c.checked_bodies), abdy as usize, 1u32);
                     let prev_e = sink.errors;
                     sink.errors = 0;
                     refill_check_body(view(env_a), mut_view(*sink), ait);
                     sink.errors = prev_e + sink.errors;
                 }
-            } else if ak == HIR_ITEM_IMPL {
+            } else if ak == HIR_ITEM_IMPL || ak == HIR_ITEM_TRAIT {
                 let mut am = unsafe { (*ait).members as *const HirItem };
                 while (am as usize) != 0 {
+                    let ambdy = unsafe { (*am).body as *const HirBlock };
                     if (unsafe { (*am).kind }) == HIR_ITEM_FN && (unsafe { (*am).is_async }) &&
-                       async_block_has_await(unsafe { (*am).body as *const HirBlock }) {
+                       (ambdy as usize) != 0 &&
+                       (ptr_u32map_get(view(c.checked_bodies), ambdy as usize) as usize) == 0 &&
+                       async_block_has_await(ambdy) {
+                        ptr_u32map_insert(mut_view(c.checked_bodies), ambdy as usize, 1u32);
                         let prev_e = sink.errors;
                         sink.errors = 0;
                         refill_check_body(view(env_a), mut_view(*sink), am);
@@ -5925,6 +5992,7 @@ pub fn unsafe_check(
     ptr_itemmap_free(mut_view(c.esc_drop_impls));
     ptr_u32map_free(mut_view(c.esc_no_view_ty));
     ptr_u32map_free(mut_view(c.esc_no_param_ty));
+    ptr_u32map_free(mut_view(c.checked_bodies));
     gen_check_file(hir, thir, mut_view(*sink), interner);
 }
 
@@ -9580,6 +9648,8 @@ fn refill_reset_caches(c: mut_view<UnsafeChecker>) {
     ptr_u32map_init(mut_view(c.once_clean));
     ptr_u32map_free(mut_view(c.esc_no_view_ty));
     ptr_u32map_init(mut_view(c.esc_no_view_ty));
+    ptr_u32map_free(mut_view(c.checked_bodies));
+    ptr_u32map_init(mut_view(c.checked_bodies));
 }
 
 fn capture_sync_dups(env: view<CaptureEnv>, sink: mut_view<DiagSink>, src: *const AxType) {

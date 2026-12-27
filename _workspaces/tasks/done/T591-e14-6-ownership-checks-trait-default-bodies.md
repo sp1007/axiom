@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558a, T558k]
 priority: 11
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/driver/stages/frontend.ax, compiler/own, compiler/own_mir_verify, tests/run/trait_default_own, tests/ui/trait_default_own]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-11-capability.md, spec/SPEC-04-core-extensibility.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: []
 timeout_min: 300
 started: 2026-12-28 04:14:21
-agent: T591-impl
+finished: 2026-12-28 06:02:16
 ---
 # T591 — E14.6 — `check` and `build` run the ownership and capability checks on default bodies of trait methods
 
@@ -58,3 +58,4 @@ Reproduced at HEAD `ca4bba63` with `trait Tr { fn n(self: view<Self>) -> i32; fn
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-24 architect (unblock-T558a cycle 2): third and fourth row: `build` rejects them since T558k (check of the instance); `check` and the capability rows stay open here
 - 2026-12-28 04:14:21 started (attempt 1) T591-impl
+- 2026-12-28 06:02:16 accepted by QA -> done

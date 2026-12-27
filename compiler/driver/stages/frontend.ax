@@ -149,6 +149,9 @@ use compiler.typeck_traits.session.session_typeck_and_seed_mono
 use compiler.mir.mir.MirBody
 use compiler.mir.mir.mir_local_at
 use compiler.mir.builder.mir_build_fn
+use compiler.mir.builder.mir_build_fn_subst
+use compiler.mir.builder.mir_build_async_pre_body
+use compiler.traits.mono.MonoEngine
 use compiler.mir.async_lower.mir_prebuilt_get
 use compiler.mir.mir.MIR_LOCAL_USER
 use compiler.own.cap.cap_guards_free
@@ -2830,7 +2833,7 @@ fn pipe_fill_async_hir_pat_names(hir: view<HirFile>, src_db: view<SourceDatabase
             if unsafe { (*it).is_async } {
                 pipe_fill_hir_block_names(unsafe { (*it).body }, src_db, mut_view(*str_in));
             }
-        } else if ik == HIR_ITEM_IMPL {
+        } else if ik == HIR_ITEM_IMPL || ik == HIR_ITEM_TRAIT {
             let mut m: *mut HirItem = unsafe { (*it).members };
             while (m as usize) != 0 {
                 if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).is_async }) {
@@ -3280,6 +3283,118 @@ pub fn pipeline_stage_own(ctx: mut_view<PipelineCtx>) {
                     }
                 }
             }
+        } else if (unsafe { (*it).kind }) == HIR_ITEM_TRAIT && own_in_scope {
+            // T591 (ADR-0067 D5): check every trait method default body once with `Self` as a
+            // type parameter bounded by the trait and its supertraits, using the per-function scratch arena.
+            let empty_subst = GenericArgsSlice { args: 0 as *mut TypeId, count: 0 };
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).body as usize }) != 0 {
+                    let m_async = unsafe { (*m).is_async };
+                    t = monotonic_ns();
+                    let body = if m_async {
+                        mir_build_async_pre_body(
+                            mut_view(own_mir_arena),
+                            m,
+                            thir_ptr,
+                            hir_ptr,
+                            str_in_ptr,
+                            db_ptr,
+                            0 as *mut MonoEngine
+                        )
+                    } else {
+                        mir_build_fn_subst(
+                            mut_view(own_mir_arena),
+                            m,
+                            thir_ptr,
+                            hir_ptr,
+                            str_in_ptr,
+                            db_ptr,
+                            0 as *mut MonoEngine,
+                            view(empty_subst)
+                        )
+                    };
+                    t = ot_add(mut_view(*ctx), OT_MIR_BUILD, t);
+                    if (body as usize) != 0 {
+                        t = monotonic_ns();
+                        verify_mir(
+                            unsafe { view(*body) },
+                            thir_ptr as *const Thir,
+                            mut_view(ctx.sess.diag_sink),
+                            m as *const HirItem
+                        );
+                        t = ot_add(mut_view(*ctx), OT_VERIFY_MIR, t);
+
+                        session_mark_body_copy_locals(view(ctx.sess), unsafe { mut_view(*body) }, view(ctx.thir));
+                        t = monotonic_ns();
+                        let guards = own_guards_build(unsafe { view(*body) }, view(ctx.thir), view(ctx.sess.interner));
+                        if (guards as usize) != 0 {
+                            pipe_fill_mir_local_names(unsafe { mut_view(*body) }, view(ctx.sess.source_db), mut_view(ctx.sess.interner));
+                        }
+                        own_cap_check_guarded(unsafe { view(*body) }, guards, view(ctx.sess.interner), mut_view(ctx.sess.diag_sink));
+                        cap_guards_free(guards);
+                        t = ot_add(mut_view(*ctx), OT_OWN_CAP, t);
+
+                        own_check_init_only(
+                            m as *const HirItem,
+                            unsafe { mut_view(*body) },
+                            view(ctx.thir),
+                            mut_view(ctx.sess.diag_sink),
+                            view(ctx.sess.interner)
+                        );
+                        t = ot_add(mut_view(*ctx), OT_OWN_INIT, t);
+
+                        if !session_has_errors(view(ctx.sess)) {
+                            verify_mir_own(
+                                unsafe { view(*body) },
+                                thir_ptr as *const Thir,
+                                mut_view(ctx.sess.diag_sink),
+                                m as *const HirItem
+                            );
+                            verify_mir_cap(
+                                unsafe { view(*body) },
+                                thir_ptr as *const Thir,
+                                mut_view(ctx.sess.diag_sink)
+                            );
+                            t = ot_add(mut_view(*ctx), OT_VERIFY_OWN, t);
+                        }
+
+                        if !m_async && !session_has_errors(view(ctx.sess)) {
+                            t = monotonic_ns();
+                            session_drop_elaborate_body(
+                                mut_view(ctx.sess),
+                                mut_view(own_mir_arena),
+                                unsafe { mut_view(*body) },
+                                mut_view(ctx.thir),
+                                view(ctx.hir)
+                            );
+                            if !session_has_errors(view(ctx.sess)) {
+                                verify_mir_drop_flags(
+                                    unsafe { view(*body) },
+                                    thir_ptr as *const Thir,
+                                    mut_view(ctx.sess.diag_sink),
+                                    m as *const HirItem
+                                );
+                            }
+                            t = ot_add(mut_view(*ctx), OT_MIR_DROP, t);
+                        }
+                    }
+                    if ctx.mem_detail {
+                        let cap_now = md_arena_chunks_cap(view(own_mir_arena));
+                        if cap_now > ctx.own_max_arena_cap {
+                            ctx.own_max_arena_cap = cap_now;
+                        }
+                    }
+                    backend_fn_arena_reset(mut_view(own_mir_arena), poison_own);
+                    if ctx.mem_detail {
+                        let cap_after = md_arena_chunks_cap(view(own_mir_arena));
+                        if cap_after > ctx.own_after_reset_cap {
+                            ctx.own_after_reset_cap = cap_after;
+                        }
+                    }
+                }
+                m = unsafe { (*m).next };
+            }
         }
         it = unsafe { (*it).next };
     }
@@ -3564,7 +3679,7 @@ fn pipe_check_spawn_send(ctx: mut_view<PipelineCtx>) {
                     pipe_scan_spawn_block(mut_view(*ctx), blk);
                 }
             }
-        } else if ik == HIR_ITEM_IMPL {
+        } else if ik == HIR_ITEM_IMPL || ik == HIR_ITEM_TRAIT {
             let mut m: *mut HirItem = unsafe { (*it).members };
             while (m as usize) != 0 {
                 if (unsafe { (*m).kind }) == HIR_ITEM_FN {
