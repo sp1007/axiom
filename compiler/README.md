@@ -81,7 +81,12 @@ Layers in the table below follow [`tools/archcheck_rules.txt`](../tools/archchec
 | `compiler/lir/` | Target-independent Low-level IR & MIR-to-LIR lowering | `lir_lower_opt`, `lir_lower_ext_opt` | `lir` | Core |
 | `compiler/lsp/` | Language Server Protocol handlers, JSON-RPC types & VFS | `lsp_engine_new`, `gen_id_new` | `driver` (tooling) | Core |
 | `compiler/mir/` | Mid-level IR, HIR/THIR-to-MIR builder, drop & async lowering | `mb_resolve_ty`, `async_local_used_from` | `mir` | Core |
+| `compiler/mir/lower/calls.ax` | MIR builder split seam: intrinsic, SIMD, atomic, volatile, CT-barrier, arch, inline asm, `drop_in_place` & global allocator call lowering | `mb_try_build_intrinsic_call`, `mb_try_build_simd_call`, `mb_try_build_global_alloc_call` | `mir` | Core |
 | `compiler/mir/lower/consts.ax` | MIR builder split seam: constant eval, zero-init, TLS/static/const-agg materialisation & fixed/overlay places | `mb_eval_const_int_expr`, `mb_build_static_local`, `mb_emit_zero_init_temp` | `mir` | Core |
+| `compiler/mir/lower/control.ax` | MIR builder split seam: control flow (`if`/`while`/`loop`/`match`/`jump`/`try`), statements, blocks & closures | `mb_build_control_or_call_expr`, `mir_build_stmt`, `mir_build_block`, `mir_build_closure` | `mir` | Core |
+| `compiler/mir/lower/drops.ax` | MIR builder split seam: scope cleanup, defers, drops, panic handlers & assert helpers | `mb_emit_scope_cleanup`, `mb_pop_scope`, `mb_emit_assert` | `mir` | Core |
+| `compiler/mir/lower/mono.ax` | MIR builder split seam: monomorphization, trait default instantiation, multiversion & comptime call resolution | `mir_drain_mono_worklist`, `mir_comptime_resolve_call`, `mb_build_mv_dispatcher_body` | `mir` | Core |
+| `compiler/mir/lower/patterns.ax` | MIR builder split seam: match lowering, pattern local declaration, guard places & or-patterns | `mb_build_pat_match`, `mb_pat_test_in_place`, `mb_pat_bind_in_place` | `mir` | Core |
 | `compiler/mir/lower/places.ax` | MIR builder split seam: place projections, bounds/range checks, overlap/snapshot analysis & lvalue lowering | `mir_build_lvalue`, `mb_emit_index_bounds_check`, `mb_places_may_overlap` | `mir` | Core |
 | `compiler/mir/lower/rvalues.ax` | MIR builder split seam: operand, rvalue, binary-expression & special-index lowering | `mb_build_operand`, `mb_build_binary_expr`, `mb_build_index_special_expr` | `mir` | Core |
 | `compiler/obj/` | COFF object model & relocatable `.obj` writer | `coff_buf_new` | `obj` | Core |
