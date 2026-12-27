@@ -8,14 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558i, T558m, T558n, T558q]
 priority: 14
-status: doing
+status: done
 attempts: 1
 paths: [compiler/own, compiler/traits/solver.ax, compiler/types/check/exprs.ax, compiler/types/types.ax, tests/run/closure_capture, tests/ui/closure_capture]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-11-capability.md, spec/decisions/ADR-0070-closure-captures-keep-the-mode-of-typeck.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
 started: 2026-12-27 06:26:37
-agent: T558r-impl
+finished: 2026-12-27 12:04:03
 ---
 # T558r — E14.2 — `w = step(w)` in a closure can be called often and passed as `FnMut`
 
@@ -55,3 +55,4 @@ Every change of a mode clears the caches (T558i, `drop_needs_cache_reset`). This
 ## Log
 - 2026-12-26 created by architect (unblock-T558i, ADR-0070): the convenience part of T558i
 - 2026-12-27 06:26:37 started (attempt 1) T558r-impl
+- 2026-12-27 12:04:03 accepted by QA -> done
