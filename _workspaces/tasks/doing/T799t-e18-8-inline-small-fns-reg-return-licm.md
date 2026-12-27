@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T799s]
 priority: 13
-status: todo
-attempts: 0
-paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/opt, compiler/driver/pipeline.ax, tests/run/opt_inline_loops]
+status: doing
+attempts: 1
+paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/opt, compiler/driver/stages/objemit.ax, tests/run/opt_inline_loops]
 spec: [spec/SPEC-76-perf-tuning-contract.md, _workspaces/reports/T799j-codegen.md]
 covers: [REQ-OPT-292, REQ-OPT-293, REQ-OPT-294]
 timeout_min: 300
+started: 2026-12-27 17:39:31
+agent: T799t-impl
 ---
 # T799t — Small-function inlining, `<= 8B` register return & `-O2` loop/LICM optimization
 
@@ -54,3 +56,4 @@ kernels (`_workspaces/reports/T799j-codegen.md` Draft 5 + wiring `compiler/opt/l
 
 ## Log
 - 2026-12-26 created by orchestrator per owner directive (T799j-codegen.md Draft 5 + -O2 loop/LICM)
+- 2026-12-27 17:39:31 started (attempt 1) T799t-impl

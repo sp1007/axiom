@@ -46,6 +46,32 @@ use compiler.diag.code.AX_CONST_OVERFLOW
 use compiler.diag.code.AX_VERIFY_MIR_SYNTAX
 use compiler.diag.code.AX_TARGET_UNKNOWN_FEATURE
 use compiler.diag.format.DiagBuffer
+use compiler.diag.format.diag_buf_new
+use compiler.diag.format.diag_buf_free
+use compiler.driver.ctm_cache.CtmCache
+use compiler.driver.ctm_cache.CtmEntry
+use compiler.driver.ctm_cache.CtmDigest
+use compiler.driver.ctm_cache.CtmDigestSet
+use compiler.driver.ctm_cache.CtmKeyParts
+use compiler.driver.ctm_cache.ctm_digest_zero
+use compiler.driver.ctm_cache.ctm_digest_of_bytes
+use compiler.driver.ctm_cache.ctm_hasher_new
+use compiler.driver.ctm_cache.ctm_h_u64
+use compiler.driver.ctm_cache.ctm_h_u32
+use compiler.driver.ctm_cache.ctm_h_bytes
+use compiler.driver.ctm_cache.ctm_h_finish
+use compiler.driver.ctm_cache.ctm_hash_mir_body
+use compiler.driver.ctm_cache.ctm_type_universe_digest
+use compiler.driver.ctm_cache.ctm_set_new
+use compiler.driver.ctm_cache.ctm_set_add
+use compiler.driver.ctm_cache.ctm_set_digest
+use compiler.driver.ctm_cache.ctm_key_compute
+use compiler.driver.ctm_cache.ctm_encode_const_value
+use compiler.driver.ctm_cache.ctm_decode_const_value
+use compiler.driver.ctm_cache.ctm_cache_new
+use compiler.driver.ctm_cache.ctm_cache_free
+use compiler.driver.ctm_cache.ctm_cache_lookup
+use compiler.driver.ctm_cache.ctm_cache_store
 use compiler.diag.emitter.Diagnostic
 use compiler.diag.emitter.DiagLabel
 use compiler.diag.emitter.DiagFix
@@ -949,6 +975,248 @@ fn sess_check_lifted_views(
     true
 }
 
+// T578 (REQ-CTM-041, SPEC-60 AXS-CTM-022): per-session configuration & stats for the comptime result cache.
+pub struct CtmEvalCacheCfg {
+    pub cache: *mut CtmCache,
+    pub cache_arena: *mut Arena,
+    pub target_triple: StrView,
+    pub target_features: u64,
+    pub safety_profile: u32,
+    pub cap_policy: u64,
+    pub external_inputs: CtmDigest,
+    pub hits: u32,
+    pub misses: u32,
+    pub stores: u32,
+    pub uncacheable: u32,
+    pub rejected: u32,
+    pub corrupt: u32,
+    pub type_universe: CtmDigest,
+    pub has_type_universe: bool,
+}
+
+pub fn ctm_eval_cache_cfg_empty() -> CtmEvalCacheCfg {
+    CtmEvalCacheCfg {
+        cache: 0 as *mut CtmCache,
+        cache_arena: 0 as *mut Arena,
+        target_triple: StrView { ptr: 0 as *const u8, len: 0 },
+        target_features: 0u64,
+        safety_profile: 0u32,
+        cap_policy: 0u64,
+        external_inputs: ctm_digest_zero(),
+        hits: 0u32,
+        misses: 0u32,
+        stores: 0u32,
+        uncacheable: 0u32,
+        rejected: 0u32,
+        corrupt: 0u32,
+        type_universe: ctm_digest_zero(),
+        has_type_universe: false,
+    }
+}
+
+fn sess_hash_const_val(cv: view<ConstValue>) -> CtmDigest {
+    let mut h = ctm_hasher_new();
+    ctm_h_u32(mut_view(h), cv.kind as u32);
+    ctm_h_u32(mut_view(h), cv.ty.v);
+    ctm_h_u64(mut_view(h), cv.int_val);
+    ctm_h_bytes(mut_view(h), cv.str_bytes, cv.str_len);
+    ctm_h_bytes(mut_view(h), cv.agg_data as *const u8, cv.agg_size);
+    ctm_h_finish(view(h))
+}
+
+fn sess_ctm_add_sym_dep(
+    thir: view<Thir>,
+    deps: mut_view<CtmDigestSet>,
+    sym_v: u32
+) {
+    if sym_v == 0u32 {
+        return;
+    }
+    let cval = sym_constmap_get(view(thir.symbol_consts), SymbolId { v: sym_v });
+    if (cval as usize) == 0 {
+        return;
+    }
+    let vd = sess_hash_const_val(unsafe { view(*cval) });
+    let mut nb: [5]u8 = [67u8, 0u8, 0u8, 0u8, 0u8];
+    nb[1] = (sym_v & 255u32) as u8;
+    nb[2] = ((sym_v >> 8u32) & 255u32) as u8;
+    nb[3] = ((sym_v >> 16u32) & 255u32) as u8;
+    nb[4] = ((sym_v >> 24u32) & 255u32) as u8;
+    let name = StrView { ptr: unsafe { address_of_mut(nb[0]) as *const u8 }, len: 5 };
+    let _ = ctm_set_add(mut_view(*deps), name, vd);
+}
+
+fn sess_ctm_add_op_dep(
+    thir: view<Thir>,
+    deps: mut_view<CtmDigestSet>,
+    op: *const MirOperand
+) {
+    if (op as usize) == 0 || (unsafe { (*op).kind }) != MIR_OP_CONST {
+        return;
+    }
+    let sym_v = unsafe { (*op).constant.sym.v };
+    if sym_v != 0u32 {
+        sess_ctm_add_sym_dep(thir, mut_view(*deps), sym_v);
+    }
+}
+
+fn sess_ctm_collect_deps(
+    ictx: view<InterpCtx>,
+    thir: mut_view<Thir>,
+    scratch: mut_view<Arena>,
+    body: *mut MirBody,
+    deps: mut_view<CtmDigestSet>,
+    visited: mut_view<SmallUsizeList>
+) {
+    if (body as usize) == 0 {
+        return;
+    }
+    let lcnt = unsafe { (*body).local_count };
+    let mut li: usize = 0;
+    while li < lcnt {
+        let ldecl = unsafe { mir_local_at((*body).locals, li) };
+        let lk = unsafe { (*ldecl).kind };
+        if lk == MIR_LOCAL_CONST || (lk == MIR_LOCAL_STATIC && !(unsafe { (*ldecl).mut_flag })) {
+            let ssym = unsafe { (*ldecl).const_sym.v };
+            if ssym != 0u32 {
+                sess_ctm_add_sym_dep(view(*thir), mut_view(*deps), ssym);
+            }
+        }
+        li = li + 1;
+    }
+    let mut b: usize = 0;
+    while b < (unsafe { (*body).bb_count }) {
+        let bb = unsafe { mir_bb_at((*body).bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let stmts = unsafe { (*bb).stmts };
+        let mut s: usize = 0;
+        while s < sc {
+            let st = unsafe { mir_stmt_at(stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { address_of((*st).rvalue.use_op) as *const MirOperand });
+                sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { address_of((*st).rvalue.lhs) as *const MirOperand });
+                sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { address_of((*st).rvalue.rhs) as *const MirOperand });
+                sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { (*st).rvalue.repeat_count_op as *const MirOperand });
+                let oc = unsafe { (*st).rvalue.operand_count };
+                let ops = unsafe { (*st).rvalue.operands };
+                let mut oi: usize = 0;
+                while oi < oc && (ops as usize) != 0 {
+                    sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { mir_op_at(ops, oi) as *const MirOperand });
+                    oi = oi + 1;
+                }
+            }
+            s = s + 1;
+        }
+        if unsafe { (*bb).has_terminator } {
+            sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { address_of((*bb).terminator.discr) as *const MirOperand });
+            sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { address_of((*bb).terminator.cond) as *const MirOperand });
+            let ac = unsafe { (*bb).terminator.arg_count };
+            let args = unsafe { (*bb).terminator.args };
+            let mut ai: usize = 0;
+            while ai < ac && (args as usize) != 0 {
+                sess_ctm_add_op_dep(view(*thir), mut_view(*deps), unsafe { mir_op_at(args, ai) as *const MirOperand });
+                ai = ai + 1;
+            }
+            if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL && (unsafe { (*bb).terminator.func.kind }) == MIR_OP_CONST {
+                let callee_sym = unsafe { (*bb).terminator.func.constant.val };
+                let callee = find_func_by_symbol(ictx, callee_sym);
+                if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_ITEM_FN && (unsafe { (*callee).body as usize }) != 0 && small_usize_enter(mut_view(*visited), callee as usize) {
+                    let gp: *mut HirGenericParams = unsafe { (*callee).generic_params };
+                    let generic = (gp as usize) != 0 && (unsafe { (*gp).params } as usize) != 0;
+                    if !generic && (unsafe { (*callee).abi.v }) == 0u32 {
+                        let mut cb = mir_prebuilt_get(callee as *const HirItem);
+                        if (cb as usize) == 0 {
+                            cb = mir_build_fn(
+                                mut_view(*scratch),
+                                callee,
+                                thir_mut_ptr(mut_view(*thir)),
+                                ictx.hir,
+                                ictx.interner,
+                                ictx.db,
+                                0 as *mut MonoEngine
+                            );
+                        }
+                        if (cb as usize) != 0 {
+                            let bd = ctm_hash_mir_body(unsafe { view(*cb) });
+                            let csym_v = unsafe { (*callee).symbol.v };
+                            let mut fb: [5]u8 = [70u8, 0u8, 0u8, 0u8, 0u8];
+                            fb[1] = (csym_v & 255u32) as u8;
+                            fb[2] = ((csym_v >> 8u32) & 255u32) as u8;
+                            fb[3] = ((csym_v >> 16u32) & 255u32) as u8;
+                            fb[4] = ((csym_v >> 24u32) & 255u32) as u8;
+                            let fname = StrView { ptr: unsafe { address_of_mut(fb[0]) as *const u8 }, len: 5 };
+                            let _ = ctm_set_add(mut_view(*deps), fname, bd);
+                            sess_ctm_collect_deps(ictx, mut_view(*thir), mut_view(*scratch), cb, mut_view(*deps), mut_view(*visited));
+                        }
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+}
+
+fn sess_type_has_ptr_inner(thir: view<Thir>, ty_id: TypeId, nested: bool) -> bool {
+    if ty_id.v == 0u32 {
+        return true;
+    }
+    let ty = type_get(view(thir.interner), ty_id);
+    if (ty as usize) == 0 {
+        return true;
+    }
+    let k = unsafe { (*ty).kind };
+    if k == TY_PTR || k == TY_VIEW || k == TY_MUT_VIEW || k == TY_FN {
+        return true;
+    }
+    if nested && k == TY_STR {
+        return true;
+    }
+    if !nested && (k == TY_I128 || k == TY_U128) {
+        return true;
+    }
+    if k == TY_ARRAY {
+        let el_v = unsafe { (*ty).elem.v };
+        return sess_type_has_ptr_inner(thir, TypeId { v: el_v }, true);
+    }
+    if k == TY_TUPLE || k == TY_STRUCT {
+        let fcnt = unsafe { (*ty).field_count };
+        let flds = unsafe { (*ty).fields };
+        let mut i: usize = 0;
+        while i < fcnt {
+            let fv = unsafe { (*typeid_at(flds, i)).v };
+            let f_ty = TypeId { v: fv };
+            if sess_type_has_ptr_inner(thir, f_ty, true) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if k == TY_ENUM {
+        let vcnt = unsafe { (*ty).variant_count };
+        let vfcnts = unsafe { (*ty).variant_field_counts };
+        let mut i: usize = 0;
+        while i < vcnt {
+            let fc = unsafe { *usize_at(vfcnts, i) };
+            if fc > 0 {
+                let vfields = unsafe { *typeid_ptr_at((*ty).variant_fields, i) };
+                let mut fi: usize = 0;
+                while fi < fc {
+                    let fv = unsafe { (*typeid_at(vfields, fi)).v };
+                    let f_ty = TypeId { v: fv };
+                    if sess_type_has_ptr_inner(thir, f_ty, true) {
+                        return true;
+                    }
+                    fi = fi + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    false
+}
+
 fn session_eval_const_expr_into(
     eval_arena: mut_view<Arena>,
     cctx: view<InterpConstEvalCtx>,
@@ -958,6 +1226,7 @@ fn session_eval_const_expr_into(
     limits: ConstLimits,
     pend: view<SessPendingConsts>,
     self_sym: u32,
+    cache_cfg: *mut CtmEvalCacheCfg,
     out_deferred: mut_view<bool>,
     out_blocker: mut_view<u32>,
     out_res: mut_view<ConstEvalResult>
@@ -1063,6 +1332,58 @@ fn session_eval_const_expr_into(
                 mir_body_map_free(mut_view(cmap));
                 return;
             }
+        }
+    }
+
+    // T578 (REQ-CTM-041, SPEC-60 AXS-CTM-022): consult the comptime result cache before evaluating.
+    let mut use_ctm_cache = false;
+    let mut ctm_key = ctm_digest_zero();
+    if (cache_cfg as usize) != 0 && (unsafe { (*cache_cfg).cache as usize }) != 0 {
+        let mut scratch = arena_new();
+        let mut deps = ctm_set_new(mut_view(scratch), 256);
+        let mut visited_deps = small_usize_init();
+        sess_ctm_collect_deps(
+            unsafe { view(*ictx_ptr) },
+            mut_view(*thir),
+            mut_view(scratch),
+            body,
+            mut_view(deps),
+            mut_view(visited_deps)
+        );
+        small_usize_free(mut_view(visited_deps));
+        let deps_dig = ctm_set_digest(view(deps));
+        let callee_dig = ctm_hash_mir_body(unsafe { view(*body) });
+        let tt_dig = unsafe { ctm_digest_of_bytes((*cache_cfg).target_triple.ptr, (*cache_cfg).target_triple.len) };
+        let tu_dig = unsafe { (*cache_cfg).type_universe };
+        let parts = CtmKeyParts {
+            compiler_semver: 0x0001_0000_0000_0001u64,
+            target_triple: tt_dig,
+            target_features: unsafe { (*cache_cfg).target_features },
+            safety_profile: unsafe { (*cache_cfg).safety_profile },
+            callee_mir: callee_dig,
+            type_universe: tu_dig,
+            transitive_deps: deps_dig,
+            canonical_args: ctm_digest_zero(),
+            cap_policy: unsafe { (*cache_cfg).cap_policy },
+            external_inputs: unsafe { (*cache_cfg).external_inputs },
+        };
+        ctm_key = ctm_key_compute(view(parts));
+        use_ctm_cache = true;
+        arena_destroy(mut_view(scratch));
+
+        let mut hit_ptr: *mut u8 = 0 as *mut u8;
+        let mut hit_len: usize = 0;
+        let cptr = unsafe { (*cache_cfg).cache };
+        if ctm_cache_lookup(unsafe { mut_view(*cptr) }, ctm_key, mut_view(hit_ptr), mut_view(hit_len)) {
+            if ctm_decode_const_value(hit_ptr as *const u8, hit_len, mut_view(thir.interner.arena), mut_view(out_res.val)) {
+                out_res.ok = true;
+                interp_ctx_free_allocs(unsafe { mut_view(*ictx_ptr) });
+                interp_host_cleanup(unsafe { mut_view(*ictx_ptr) });
+                interp_ctx_dealloc(ictx_ptr);
+                mir_body_map_free(mut_view(cmap));
+                return;
+            }
+            unsafe { (*cache_cfg).corrupt = (*cache_cfg).corrupt + 1u32; }
         }
     }
 
@@ -1254,6 +1575,23 @@ fn session_eval_const_expr_into(
                 raw_v = unsafe { *(ret_buf as *const u64) };
             }
             out_res.val.int_val = raw_v;
+        }
+        // T578: store self-contained lifted values in the comptime result cache.
+        if use_ctm_cache {
+            let can_cache = !sess_type_has_ptr_inner(view(*thir), TypeId { v: expected_ty_v }, false);
+            if can_cache {
+                let mut enc = diag_buf_new();
+                if ctm_encode_const_value(view(out_res.val), mut_view(enc)) {
+                    let cptr = unsafe { (*cache_cfg).cache };
+                    let captr = unsafe { (*cache_cfg).cache_arena };
+                    let _ = ctm_cache_store(unsafe { mut_view(*cptr) }, unsafe { mut_view(*captr) }, ctm_key, enc.ptr as *const u8, enc.len);
+                } else {
+                    unsafe { (*cache_cfg).uncacheable = (*cache_cfg).uncacheable + 1u32; }
+                }
+                diag_buf_free(mut_view(enc));
+            } else {
+                unsafe { (*cache_cfg).uncacheable = (*cache_cfg).uncacheable + 1u32; }
+            }
         }
     }
 
@@ -1497,6 +1835,7 @@ fn sess_eval_const_item(
     thir: mut_view<Thir>,
     it: *mut HirItem,
     pend: view<SessPendingConsts>,
+    cache_cfg: *mut CtmEvalCacheCfg,
     res_ptr: *mut ConstEvalResult,
     out_blocker: mut_view<u32>
 ) -> bool {
@@ -1523,6 +1862,7 @@ fn sess_eval_const_item(
         ConstLimits { max_steps: 10000000, max_call_depth: 1024 },
         pend,
         sym_v,
+        cache_cfg,
         mut_view(deferred),
         out_blocker,
         unsafe { mut_view(*res_ptr) }
@@ -1562,6 +1902,18 @@ pub fn session_comptime_check_and_eval(
     rmap: view<ResolveMap>,
     hir: view<HirFile>,
     thir: mut_view<Thir>
+) -> bool {
+    let mut cfg = ctm_eval_cache_cfg_empty();
+    session_comptime_check_and_eval_cached(mut_view(*sess), ast, rmap, hir, mut_view(*thir), mut_view(cfg))
+}
+
+pub fn session_comptime_check_and_eval_cached(
+    sess: mut_view<CompilerSession>,
+    ast: view<Ast>,
+    rmap: view<ResolveMap>,
+    hir: view<HirFile>,
+    thir: mut_view<Thir>,
+    cache_cfg: mut_view<CtmEvalCacheCfg>
 ) -> bool {
     let mut it: *mut HirItem = hir.items;
     while (it as usize) != 0 {
@@ -1653,6 +2005,43 @@ pub fn session_comptime_check_and_eval(
         }
         it = unsafe { (*it).next };
     }
+    if n_items == 0 {
+        if (cache_cfg.cache as usize) != 0 {
+            let cptr = cache_cfg.cache;
+            cache_cfg.hits = unsafe { (*cptr).hits };
+            cache_cfg.misses = unsafe { (*cptr).misses };
+            cache_cfg.stores = unsafe { (*cptr).stores };
+            cache_cfg.corrupt = cache_cfg.corrupt + (unsafe { (*cptr).corrupt });
+        }
+        arena_destroy(mut_view(eval_arena));
+        return !session_has_errors(view(*sess));
+    }
+    let mut own_cache = false;
+    let mut local_cache = CtmCache {
+        entries: 0 as *mut CtmEntry,
+        count: 0,
+        cap: 0,
+        max_bytes: 0,
+        bytes_used: 0,
+        access_clock: 0u64,
+        evictions: 0u32,
+        hits: 0u32,
+        misses: 0u32,
+        stores: 0u32,
+        corrupt: 0u32,
+    };
+    if (cache_cfg.cache as usize) == 0 {
+        let init_cap = if n_items < 64 { 64 } else { n_items * 2 };
+        local_cache = ctm_cache_new(mut_view(eval_arena), init_cap);
+        cache_cfg.cache = unsafe { address_of_mut(local_cache.entries) as *mut CtmCache };
+        cache_cfg.cache_arena = unsafe { address_of_mut(eval_arena.head) as *mut Arena };
+        own_cache = true;
+    }
+    if (cache_cfg.cache as usize) != 0 && !cache_cfg.has_type_universe {
+        cache_cfg.type_universe = ctm_type_universe_digest(view(*thir), view(sess.interner));
+        cache_cfg.has_type_universe = true;
+    }
+    let cfg_ptr = unsafe { address_of_mut(*cache_cfg) };
     let cap = if n_items == 0 { 1 } else { n_items };
     let items = arena_alloc_raw(mut_view(eval_arena), cap * 8, 8) as *mut usize;
     let mut pend_v = SessPendingConsts {
@@ -1700,7 +2089,7 @@ pub fn session_comptime_check_and_eval(
                 let cur = (unsafe { *(((items as usize) + i * 8) as *const usize) }) as *mut HirItem;
                 let mut blk: u32 = 0u32;
                 let deferred = sess_eval_const_item(
-                    mut_view(*sess), mut_view(eval_arena), view(cctx), mut_view(*thir), cur, view(pend_v), res_ptr, mut_view(blk)
+                    mut_view(*sess), mut_view(eval_arena), view(cctx), mut_view(*thir), cur, view(pend_v), cfg_ptr, res_ptr, mut_view(blk)
                 );
                 unsafe { *(blockers + i) = blk; }
                 if !deferred {
@@ -1760,6 +2149,18 @@ pub fn session_comptime_check_and_eval(
         }
     }
 
+    if (cache_cfg.cache as usize) != 0 {
+        let cptr = cache_cfg.cache;
+        cache_cfg.hits = unsafe { (*cptr).hits };
+        cache_cfg.misses = unsafe { (*cptr).misses };
+        cache_cfg.stores = unsafe { (*cptr).stores };
+        cache_cfg.corrupt = cache_cfg.corrupt + (unsafe { (*cptr).corrupt });
+    }
+    if own_cache {
+        ctm_cache_free(mut_view(local_cache));
+        cache_cfg.cache = 0 as *mut CtmCache;
+        cache_cfg.cache_arena = 0 as *mut Arena;
+    }
     arena_destroy(mut_view(eval_arena));
     !session_has_errors(view(*sess))
 }

@@ -14,6 +14,7 @@ use compiler.kernel.arena.arena_new
 use compiler.kernel.arena.arena_with_chunk_size
 use compiler.kernel.arena.arena_alloc_raw
 use compiler.kernel.arena.arena_bytes_requested
+use compiler.kernel.arena.arena_destroy
 use compiler.kernel.id.FileId
 use compiler.kernel.id.StrId
 use compiler.kernel.id.TypeId
@@ -164,7 +165,18 @@ use compiler.own_mir_verify.session.session_mark_body_copy_locals
 use compiler.own_mir_verify.session.session_drop_elaborate_body
 use compiler.own_mir_verify.session.session_own_mir_verify_fn
 use compiler.own_mir_verify.session.session_verify_mir_text
-use compiler.interp_opt.session.session_comptime_check_and_eval
+use compiler.interp_opt.session.session_comptime_check_and_eval_cached
+use compiler.interp_opt.session.ctm_eval_cache_cfg_empty
+use compiler.driver.ctm_cache.CtmCache
+use compiler.driver.ctm_cache.ctm_cache_new
+use compiler.driver.ctm_cache.ctm_cache_free
+use compiler.driver.ctm_cache.ctm_cache_bytes_used
+use compiler.driver.ctm_cache.ctm_cache_serialize
+use compiler.driver.ctm_cache.ctm_cache_load_image
+use compiler.driver.ctm_cache.ctm_digest_of_bytes
+use compiler.diag.format.diag_buf_new
+use compiler.diag.format.diag_buf_free
+use compiler.driver.opts.host_write_bytes_to_path
 use compiler.interp_opt.session.session_run_interp_with_args
 use compiler.interp_opt.session.session_interp_mir_text
 use compiler.backend.session.backend_fn_arena_reset
@@ -285,6 +297,7 @@ use compiler.driver.stages.objemit.pipe_validate_exports
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
 @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 
 const PIPE_FUT_REL_DATA: [13]u8 = [
     102u8, 117u8, 116u8, 117u8, 114u8, 101u8, 47u8, 109u8, 111u8, 100u8, 46u8, 97u8, 120u8
@@ -2598,13 +2611,74 @@ pub fn pipeline_stage_typeck(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptio
         return;
     }
     let masked_statics = pipeline_mask_allowed_statics(view(ctx.sess.interner), ctx.hir.items, ctx.eff_profile);
-    let _ = session_comptime_check_and_eval(
+    // T578 (REQ-CTM-041): wire the dependency-tracked comptime cache into const evaluation.
+    // Lazy allocation: skip allocating `ctm_arena` / `ctm_cache` unless `--comptime-cache` is configured
+    // (programs with no cache dir allocate a right-sized in-memory cache only when const items exist).
+    let use_disk_cache = ctx.ctm_cache_dir.len > 0;
+    let mut ctm_arena = arena_new();
+    let mut ctm_cache = CtmCache {
+        entries: 0 as *mut compiler.driver.ctm_cache.CtmEntry,
+        count: 0,
+        cap: 0,
+        max_bytes: 0,
+        bytes_used: 0,
+        access_clock: 0u64,
+        evictions: 0u32,
+        hits: 0u32,
+        misses: 0u32,
+        stores: 0u32,
+        corrupt: 0u32,
+    };
+    let mut ctm_cfg = ctm_eval_cache_cfg_empty();
+    let mut ctm_img_path = sv_empty();
+    if use_disk_cache {
+        ctm_cache = ctm_cache_new(mut_view(ctm_arena), 4096);
+        let img_name = pipe_lit(mut_view(ctm_arena), "comptime.cache");
+        ctm_img_path = arena_join_path(mut_view(ctm_arena), view(ctx.ctm_cache_dir), view(img_name));
+        if host_file_exists(view(ctm_img_path)) {
+            let img_bytes = host_read_file_in_arena(view(ctm_img_path), mut_view(ctm_arena), 0 as *mut bool);
+            if !ctm_cache_load_image(mut_view(ctm_cache), mut_view(ctm_arena), img_bytes.ptr, img_bytes.len) {
+                ctm_cfg.rejected = 1u32;
+            }
+        }
+        ctm_cfg.cache = unsafe { address_of_mut(ctm_cache.entries) as *mut CtmCache };
+        ctm_cfg.cache_arena = unsafe { address_of_mut(ctm_arena.head) as *mut Arena };
+    }
+    let tt_str: str = if ctx.target.os == TARGET_OS_LINUX { "x86_64-unknown-linux-gnu" } else { "x86_64-pc-windows-msvc" };
+    ctm_cfg.target_triple = unsafe { *(address_of(tt_str) as *const StrView) };
+    ctm_cfg.target_features = ctx.eff_target_features;
+    ctm_cfg.safety_profile = ctx.eff_safety_profile;
+    if ctx.ctm_cap_policy_str.len > 0 {
+        ctm_cfg.cap_policy = ctm_digest_of_bytes(ctx.ctm_cap_policy_str.ptr, ctx.ctm_cap_policy_str.len).a;
+    }
+    if ctx.ctm_env_str.len > 0 {
+        ctm_cfg.external_inputs = ctm_digest_of_bytes(ctx.ctm_env_str.ptr, ctx.ctm_env_str.len);
+    }
+    let _ = session_comptime_check_and_eval_cached(
         mut_view(ctx.sess),
         view(ctx.ast),
         view(ctx.rmap),
         view(ctx.hir),
-        mut_view(ctx.thir)
+        mut_view(ctx.thir),
+        mut_view(ctm_cfg)
     );
+    ctx.ctm_stats_hits = ctm_cfg.hits;
+    ctx.ctm_stats_misses = ctm_cfg.misses;
+    ctx.ctm_stats_stores = ctm_cfg.stores;
+    ctx.ctm_stats_uncacheable = ctm_cfg.uncacheable;
+    ctx.ctm_stats_rejected = ctm_cfg.rejected;
+    ctx.ctm_stats_corrupt = ctm_cfg.corrupt;
+    if use_disk_cache {
+        ctx.ctm_cache_bytes = ctm_cache_bytes_used(view(ctm_cache)) as u64;
+        if ctm_img_path.len > 0 {
+            let mut ser = diag_buf_new();
+            ctm_cache_serialize(view(ctm_cache), mut_view(ser));
+            let _ = host_write_bytes_to_path(view(ctm_img_path), ser.ptr as *const u8, ser.len);
+            diag_buf_free(mut_view(ser));
+        }
+        ctm_cache_free(mut_view(ctm_cache));
+        arena_destroy(mut_view(ctm_arena));
+    }
     if masked_statics {
         pipeline_unmask_tls_statics(ctx.hir.items);
     }

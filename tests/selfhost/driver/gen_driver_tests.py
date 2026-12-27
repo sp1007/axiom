@@ -127,6 +127,7 @@ FULL_MODULES = [
     ("compiler.interp.frame", "compiler"),
     ("compiler.interp.interp", "compiler"),
     ("compiler.interp", "compiler"),
+    ("compiler.driver.ctm_cache", "compiler"),
     ("compiler.interp_opt.session", "compiler"),
     ("compiler.interp_opt", "compiler"),
     ("compiler.lir.lir", "compiler"),
