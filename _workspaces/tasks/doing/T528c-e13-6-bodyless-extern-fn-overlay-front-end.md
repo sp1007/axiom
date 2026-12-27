@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528a, T528b, T558b]
 priority: 10
-status: todo
-attempts: 0
-paths: [compiler/syntax/parse.ax, compiler/hir, compiler/types/check, compiler/mir/builder.ax, compiler/interp, compiler/lir/builder.ax, compiler/fmt, tests/parse/extern_overlay, tests/ui/extern_overlay, tests/run/extern_overlay, tests/link/fixed_addr_image]
+status: doing
+attempts: 1
+paths: [compiler/syntax/parse.ax, compiler/hir, compiler/types/check, compiler/mir/builder.ax, compiler/interp, compiler/lir/builder.ax, compiler/fmt, tests/parse, tests/selfhost/parse/gen_parse_tests.py, tests/ui/extern_overlay, tests/run/extern_overlay, tests/link/fixed_addr_image]
 spec: [spec/SPEC-02-grammar.md, spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0001-fixed-address-declarations.md]
 covers: [REQ-OWNER-003]
+started: 2026-12-28 04:14:20
+agent: T528c-impl
 ---
 # T528c — E13.6 — Bodyless `extern "abi" fn` items: `@at` / `@addr` function overlays and single foreign functions
 
@@ -51,3 +53,4 @@ constant address, without a test. T531 (`image("mod") + offset` functions) needs
 ## Log
 - 2026-12-23 created by architect (T528a report, spec deviation)
 - 2026-12-26 orchestrator: priority -> 12 (owner request: close near-complete P13 phase early)
+- 2026-12-28 04:14:20 started (attempt 1) T528c-impl

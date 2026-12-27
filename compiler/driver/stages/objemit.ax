@@ -34,6 +34,7 @@ use compiler.kernel_source_diag.session.CompilerSession
 use compiler.kernel_source_diag.session.session_has_errors
 use compiler.resolve.symtab.resolve_symbol_canonical_name
 use compiler.hir.hir.HIR_EXPR_LITERAL
+use compiler.hir.hir.HIR_EXPR_PATH
 use compiler.hir.hir.HIR_ITEM_CONST
 use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HIR_ITEM_IMPL
@@ -149,6 +150,7 @@ use compiler.opt.opt_pe_inline_call
 use compiler.opt.opt_pe_const_propagate
 use compiler.opt.opt_run_with_merge
 use compiler.opt.opt_run_o2_in_arena
+use compiler.opt.opt_o2_devirt_closure_calls
 use compiler.opt.PE_MAX_STMTS
 use compiler.opt.PE_MAX_BBS
 use compiler.mir.drop.mir_type_needs_drop_in
@@ -992,6 +994,327 @@ fn pipe_pe_specialize(
     done
 }
 
+// =============================================================================
+// T799t: `-O2` bounded small-function inlining, closure devirtualization, and
+// loop simplification / LICM (`loop_xform_optimize_o2_mir_body`).
+// =============================================================================
+
+const O2_INLINE_ATTR_NONE: u8 = 0u8;
+const O2_INLINE_ATTR_HINT: u8 = 1u8;
+const O2_INLINE_ATTR_ALWAYS: u8 = 2u8;
+const O2_INLINE_ATTR_NEVER: u8 = 3u8;
+const O2_INLINE_MAX_ROUNDS: u32 = 4u32;
+const O2_INLINE_MAX_STMTS: usize = 128;
+const O2_INLINE_MAX_BBS: usize = 48;
+const O2_INLINE_ALWAYS_MAX_STMTS: usize = 256;
+const O2_INLINE_ALWAYS_MAX_BBS: usize = 48;
+const O2_INLINE_GROWTH_STMTS: usize = 512;
+
+fn pipe_item_inline_attr(it: *const HirItem, interner: view<StrInterner>) -> u8 {
+    let mut res: u8 = O2_INLINE_ATTR_NONE;
+    let mut attr: *mut HirAttr = unsafe { (*it).attrs };
+    while (attr as usize) != 0 {
+        let an = interner_get(interner, unsafe { (*attr).name });
+        if pipe_sv_eq_lit(view(an), "inline") {
+            let args: *mut HirAttrArg = unsafe { (*attr).args };
+            if (args as usize) == 0 {
+                if res == O2_INLINE_ATTR_NONE {
+                    res = O2_INLINE_ATTR_HINT;
+                }
+            } else {
+                let mut arg_sv = sv_empty();
+                let arg_name_v = unsafe { (*args).name.v };
+                if arg_name_v != 0u32 {
+                    arg_sv = interner_get(interner, StrId { v: arg_name_v });
+                } else {
+                    let expr: *mut HirExpr = unsafe { (*args).expr };
+                    if (expr as usize) != 0 {
+                        let ek = unsafe { (*expr).kind };
+                        if ek == HIR_EXPR_PATH && (unsafe { (*expr).path.name.v }) != 0u32 {
+                            arg_sv = interner_get(interner, unsafe { (*expr).path.name });
+                        } else if ek == HIR_EXPR_LITERAL && (unsafe { (*expr).literal.str_len }) > 0 &&
+                                  (unsafe { (*expr).literal.str_ptr as usize }) != 0 {
+                            arg_sv = StrView {
+                                ptr: unsafe { (*expr).literal.str_ptr },
+                                len: unsafe { (*expr).literal.str_len },
+                            };
+                        }
+                    }
+                }
+                if pipe_sv_eq_lit(view(arg_sv), "never") {
+                    return O2_INLINE_ATTR_NEVER;
+                } else if pipe_sv_eq_lit(view(arg_sv), "always") {
+                    res = O2_INLINE_ATTR_ALWAYS;
+                } else if res == O2_INLINE_ATTR_NONE {
+                    res = O2_INLINE_ATTR_HINT;
+                }
+            }
+        }
+        attr = unsafe { (*attr).next };
+    }
+    res
+}
+
+fn pipe_find_inline_callee(ctx: view<PipelineCtx>, sym_v: u32) -> *mut HirItem {
+    if sym_v == 0u32 {
+        return 0 as *mut HirItem;
+    }
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN && (unsafe { (*it).symbol.v }) == sym_v {
+            let gp: *mut HirGenericParams = unsafe { (*it).generic_params };
+            let has_gp = (gp as usize) != 0 && (unsafe { (*gp).params as usize }) != 0;
+            if !has_gp || pipe_is_mono_clone(ctx.mono.instances_head, it as *const HirItem) {
+                return it;
+            }
+        } else if ik == HIR_ITEM_IMPL {
+            let igp: *mut HirGenericParams = unsafe { (*it).generic_params };
+            let impl_gen = (igp as usize) != 0 && (unsafe { (*igp).params as usize }) != 0;
+            if !impl_gen {
+                let mut m: *mut HirItem = unsafe { (*it).members };
+                while (m as usize) != 0 {
+                    if (unsafe { (*m).kind }) == HIR_ITEM_FN && (unsafe { (*m).symbol.v }) == sym_v {
+                        let mgp: *mut HirGenericParams = unsafe { (*m).generic_params };
+                        if (mgp as usize) == 0 || (unsafe { (*mgp).params as usize }) == 0 {
+                            return m;
+                        }
+                    }
+                    m = unsafe { (*m).next };
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    let mut inst: *mut MonoInstance = ctx.mono.instances_head;
+    while (inst as usize) != 0 {
+        let ni: *mut HirItem = unsafe { (*inst).new_item };
+        if (ni as usize) != 0 && (unsafe { (*ni).kind }) == HIR_ITEM_FN && (unsafe { (*ni).symbol.v }) == sym_v {
+            return ni;
+        }
+        inst = unsafe { (*inst).next };
+    }
+    0 as *mut HirItem
+}
+
+fn pipe_callee_backedge_count(body: view<MirBody>) -> u32 {
+    let mut cnt: u32 = 0u32;
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        if (unsafe { (*bb).has_terminator }) {
+            let tk = unsafe { (*bb).terminator.kind };
+            if tk == MIR_TERM_GOTO {
+                if ((unsafe { (*bb).terminator.goto_target.v }) as usize) <= b {
+                    cnt = cnt + 1u32;
+                }
+            } else if tk == MIR_TERM_SWITCH_INT {
+                if ((unsafe { (*bb).terminator.otherwise.v }) as usize) <= b {
+                    cnt = cnt + 1u32;
+                }
+            }
+        }
+        b = b + 1;
+    }
+    cnt
+}
+
+fn pipe_callee_calls_sym(body: view<MirBody>, sym_v: u32) -> bool {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+           (unsafe { (*bb).terminator.func.kind }) == MIR_OP_CONST &&
+           (unsafe { (*bb).terminator.func.constant.kind }) == MIR_CONST_FN &&
+           ((unsafe { (*bb).terminator.func.constant.val }) as u32) == sym_v {
+            return true;
+        }
+        b = b + 1;
+    }
+    false
+}
+
+fn pipe_o2_try_inline_call(
+    ctx: mut_view<PipelineCtx>,
+    body: *mut MirBody,
+    body_arena: mut_view<Arena>,
+    bb_idx: usize,
+    caller_it: *const HirItem,
+    thir_ptr: *mut Thir,
+    hir_ptr: *const HirFile,
+    str_in_ptr: *mut StrInterner,
+    db_ptr: *mut SourceDatabase,
+    grown: mut_view<usize>
+) -> bool {
+    let bbp = unsafe { mir_bb_at((*body).bbs, bb_idx) };
+    if !(unsafe { (*bbp).has_terminator }) || (unsafe { (*bbp).terminator.kind }) != MIR_TERM_CALL {
+        return false;
+    }
+    if (unsafe { (*bbp).terminator.func.kind }) != MIR_OP_CONST ||
+       (unsafe { (*bbp).terminator.func.constant.kind }) != MIR_CONST_FN ||
+       !(unsafe { (*bbp).terminator.has_destination }) {
+        return false;
+    }
+    let sym_v = (unsafe { (*bbp).terminator.func.constant.val }) as u32;
+    let caller_sym_v = unsafe { (*caller_it).symbol.v };
+    let argc = unsafe { (*bbp).terminator.arg_count };
+    if sym_v == 0u32 || sym_v == caller_sym_v || argc > 32 {
+        return false;
+    }
+    let callee_it = pipe_find_inline_callee(view(*ctx), sym_v);
+    if (callee_it as usize) == 0 || (callee_it as usize) == (caller_it as usize) {
+        return false;
+    }
+    if (unsafe { (*callee_it).kind }) != HIR_ITEM_FN || (unsafe { (*callee_it).body as usize }) == 0 ||
+       (unsafe { (*callee_it).abi.v }) != 0u32 || (unsafe { (*callee_it).is_async }) ||
+       (unsafe { (*callee_it).is_gen }) || (unsafe { (*callee_it).is_comptime }) ||
+       (unsafe { (*callee_it).is_naked }) || (unsafe { (*callee_it).is_multiversion }) ||
+       (unsafe { (*callee_it).has_target_feature_attr }) || (unsafe { (*callee_it).is_panic_handler }) {
+        return false;
+    }
+    if (mir_prebuilt_get(callee_it as *const HirItem) as usize) != 0 {
+        return false;
+    }
+    let inl_attr = pipe_item_inline_attr(callee_it as *const HirItem, view(ctx.sess.interner));
+    if inl_attr == O2_INLINE_ATTR_NEVER {
+        return false;
+    }
+    let max_stmts = if inl_attr == O2_INLINE_ATTR_ALWAYS { O2_INLINE_ALWAYS_MAX_STMTS } else { O2_INLINE_MAX_STMTS };
+    let max_bbs = if inl_attr == O2_INLINE_ATTR_ALWAYS { O2_INLINE_ALWAYS_MAX_BBS } else { O2_INLINE_MAX_BBS };
+
+    let mut inl_tmp_arena = arena_with_chunk_size(4096);
+    let poison_inl = ctx.debug_poison_arenas;
+    let callee = mir_build_fn(mut_view(inl_tmp_arena), callee_it, thir_ptr, hir_ptr, str_in_ptr, db_ptr, 0 as *mut MonoEngine);
+    if (callee as usize) == 0 {
+        pipe_poison_and_destroy_arena(mut_view(inl_tmp_arena), poison_inl);
+        return false;
+    }
+    backend_promote_const_aggregates(unsafe { mut_view(*callee) }, view(ctx.thir));
+    opt_run_in_arena(
+        unsafe { mut_view(*callee) },
+        thir_ptr as *const Thir,
+        mut_view(inl_tmp_arena),
+        mut_view(ctx.sess.diag_sink),
+        false,
+        callee_it as *const HirItem
+    );
+    if pipe_callee_calls_sym(unsafe { view(*callee) }, sym_v) ||
+       pipe_callee_calls_sym(unsafe { view(*callee) }, caller_sym_v) {
+        pipe_poison_and_destroy_arena(mut_view(inl_tmp_arena), poison_inl);
+        return false;
+    }
+    if inl_attr != O2_INLINE_ATTR_ALWAYS && pipe_callee_backedge_count(unsafe { view(*callee) }) >= 2u32 {
+        pipe_poison_and_destroy_arena(mut_view(inl_tmp_arena), poison_inl);
+        return false;
+    }
+    let mut l: usize = 0;
+    while l < (unsafe { (*callee).local_count }) {
+        let lt = unsafe { (*mir_local_at((*callee).locals, l)).ty };
+        if mir_type_needs_drop_in(lt, view(ctx.thir), view(ctx.hir), db_ptr as *const SourceDatabase, view(ctx.sess.interner)) {
+            pipe_poison_and_destroy_arena(mut_view(inl_tmp_arena), poison_inl);
+            return false;
+        }
+        l = l + 1;
+    }
+    if opt_pe_check_callee(unsafe { view(*body) }, unsafe { view(*callee) }, argc, max_stmts, max_bbs) != 0u8 {
+        pipe_poison_and_destroy_arena(mut_view(inl_tmp_arena), poison_inl);
+        return false;
+    }
+    let mut stmts: usize = 0;
+    let mut cb: usize = 0;
+    while cb < (unsafe { (*callee).bb_count }) {
+        stmts = stmts + (unsafe { (*mir_bb_at((*callee).bbs, cb)).stmt_count });
+        cb = cb + 1;
+    }
+    if inl_attr != O2_INLINE_ATTR_ALWAYS && (*grown) + stmts > O2_INLINE_GROWTH_STMTS {
+        pipe_poison_and_destroy_arena(mut_view(inl_tmp_arena), poison_inl);
+        return false;
+    }
+    let first = opt_pe_inline_call(
+        unsafe { mut_view(*body) },
+        bb_idx,
+        unsafe { view(*callee) },
+        0 as *const MirOperand,
+        0u64,
+        thir_ptr as *const Thir,
+        mut_view(*body_arena)
+    );
+    pipe_poison_and_destroy_arena(mut_view(inl_tmp_arena), poison_inl);
+    if first == 0xFFFFFFFFu32 {
+        return false;
+    }
+    *grown = *grown + stmts;
+    true
+}
+
+fn pipe_o2_inline_calls(
+    ctx: mut_view<PipelineCtx>,
+    body: *mut MirBody,
+    body_arena: mut_view<Arena>,
+    opt_scratch: mut_view<Arena>,
+    caller_it: *const HirItem,
+    thir_ptr: *mut Thir,
+    hir_ptr: *const HirFile,
+    str_in_ptr: *mut StrInterner,
+    db_ptr: *mut SourceDatabase
+) -> u32 {
+    let mut total_done: u32 = 0u32;
+    let mut grown: usize = 0;
+    let mut round: u32 = 0u32;
+    while round < O2_INLINE_MAX_ROUNDS {
+        let devirt = opt_o2_devirt_closure_calls(
+            unsafe { mut_view(*body) },
+            thir_ptr as *const Thir,
+            mut_view(*body_arena),
+            mut_view(*opt_scratch)
+        );
+        let mut round_done: u32 = 0u32;
+        let hi = unsafe { (*body).bb_count };
+        let mut b: usize = 0;
+        while b < hi {
+            if pipe_o2_try_inline_call(
+                mut_view(*ctx),
+                body,
+                mut_view(*body_arena),
+                b,
+                caller_it,
+                thir_ptr,
+                hir_ptr,
+                str_in_ptr,
+                db_ptr,
+                mut_view(grown)
+            ) {
+                round_done = round_done + 1u32;
+            }
+            b = b + 1;
+        }
+        if round_done == 0u32 && devirt == 0u32 {
+            break;
+        }
+        total_done = total_done + round_done + devirt;
+        opt_run_with_merge(
+            unsafe { mut_view(*body) },
+            thir_ptr as *const Thir,
+            mut_view(*body_arena),
+            mut_view(ctx.sess.diag_sink),
+            false,
+            caller_it
+        );
+        let _ = opt_pe_const_propagate(unsafe { mut_view(*body) }, mut_view(*body_arena));
+        opt_run_o2_in_arena(
+            unsafe { mut_view(*body) },
+            thir_ptr as *const Thir,
+            mut_view(*body_arena),
+            mut_view(*opt_scratch),
+            mut_view(ctx.sess.diag_sink),
+            false,
+            caller_it
+        );
+        round = round + 1u32;
+    }
+    total_done
+}
+
 // Builds the MIR of one function item for the object writer: MIR build, constant promotion, drop elaboration
 // plus ownership re-verification, optional -O1 and call-type resolution. Null when the item has no body.
 // T784 (ADR-0064 D3): non-prebuilt bodies are built into their own per-body `body_arena` (and optimizer scratch
@@ -1152,6 +1475,17 @@ pub fn pipe_build_item_body(
             );
         }
         if ctx.opt_o2 {
+            let _ = pipe_o2_inline_calls(
+                mut_view(*ctx),
+                body,
+                mut_view(*body_arena),
+                mut_view(*opt_scratch),
+                it as *const HirItem,
+                thir_ptr,
+                hir_ptr,
+                str_in_ptr,
+                db_ptr
+            );
             opt_run_o2_in_arena(
                 unsafe { mut_view(*body) },
                 thir_ptr as *const Thir,

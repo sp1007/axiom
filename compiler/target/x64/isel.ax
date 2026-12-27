@@ -5819,6 +5819,8 @@ struct IselOptCtx {
     vreg_const_val: *mut i64,
     vreg_precomputed: *mut u8,
     bb_skip_store: *mut u32,
+    // T799t: per-bb written byte mask for promoted slot 0 (<= 8B return assembly in register).
+    slot0_bb_mask: *mut u8,
 }
 
 unsafe fn isel_u8_at(base: *mut u8, idx: usize) -> *mut u8 {
@@ -6040,8 +6042,11 @@ fn isel_const_inst_val(
     let raw_u = unsafe { (*inst).const_val };
     let inst_ty_v = unsafe { (*inst).ty.v };
     let dst_ty_v = isel_vreg_ty(lir, dest_v).v;
-    if inst_ty_v != dst_ty_v && dst_ty_v != 0u32 {
+    if dst_ty_v != 0u32 {
         return isel_norm_const_to_ty(TypeId { v: dst_ty_v }, interner, raw_u);
+    }
+    if inst_ty_v != 0u32 {
+        return isel_norm_const_to_ty(TypeId { v: inst_ty_v }, interner, raw_u);
     }
     raw_u as i64
 }
@@ -6093,16 +6098,20 @@ fn isel_vreg_const(
     }
     if k == LIR_INST_SDIV_OVERFLOW || k == LIR_INST_SREM_OVERFLOW {
         let rhs_v = unsafe { (*inst).rhs.v };
+        let bw = unsafe { (*inst).bit_width };
         let mut rc: i64 = 0i64;
-        if isel_vreg_const(ctx, lir, interner, rhs_v, mut_view(rc)) && rc != -1i64 {
-            *out_val = 0i64;
-            if use_cache {
-                unsafe {
-                    *(((ctx.vreg_const_val as usize) + (vu << 3)) as *mut i64) = 0i64;
-                    *(((ctx.vreg_const_state as usize) + vu) as *mut u8) = 2u8;
+        if isel_vreg_const(ctx, lir, interner, rhs_v, mut_view(rc)) {
+            let mask: u64 = if bw >= 64u32 || bw == 0u32 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << (bw as u64)) - 1u64 };
+            if ((rc as u64) & mask) != mask {
+                *out_val = 0i64;
+                if use_cache {
+                    unsafe {
+                        *(((ctx.vreg_const_val as usize) + (vu << 3)) as *mut i64) = 0i64;
+                        *(((ctx.vreg_const_state as usize) + vu) as *mut u8) = 2u8;
+                    }
                 }
+                return true;
             }
-            return true;
         }
         if use_cache { unsafe { *(((ctx.vreg_const_state as usize) + vu) as *mut u8) = 1u8; } }
         return false;
@@ -7071,6 +7080,49 @@ fn isel_opt_lower_load_store_inst(
                 isel_emit_odd_store_mem(mut_view(*mi), mut_view(*mbb), size, REG_RAX, act_idx, act_sc, addr.disp);
             }
         } else if size <= 8u32 {
+            let pv0 = isel_slot_vreg(ctx, 0u32);
+            let mut s0_off: u32 = 0u32;
+            if pv0 != LIR_VREG_NONE && !is_vol && isel_vreg_is_slot0_field_addr(ctx, lir, ptr_v, mut_view(s0_off)) {
+                isel_emit_load_vreg(ctx, lir, interner, mut_view(*mi), mut_view(*mbb), REG_RCX, val_v);
+                if size == 1u32 || size == 2u32 || size == 4u32 {
+                    let zm = isel_mi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_MOVZX, REG_RCX, REG_RCX);
+                    unsafe { (*zm).size = size as u8; }
+                }
+                if s0_off > 0u32 {
+                    isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_SHL, REG_RCX, (s0_off << 3) as i64);
+                }
+                let fmask: u8 = if size == 8u32 {
+                    0xFFu8
+                } else if size == 4u32 {
+                    (0x0Fu32 << s0_off) as u8
+                } else if size == 2u32 {
+                    (0x03u32 << s0_off) as u8
+                } else {
+                    (1u32 << s0_off) as u8
+                };
+                let cur_m_ptr = unsafe { isel_u8_at(ctx.slot0_bb_mask, cur_bb as usize) };
+                let cur_m = unsafe { *cur_m_ptr };
+                if cur_m == 0u8 || size == 8u32 {
+                    isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + pv0, 0, REG_RCX);
+                    unsafe { *cur_m_ptr = fmask; }
+                } else if (cur_m & fmask) == 0u8 {
+                    isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, slot_offset + pv0, 0);
+                    isel_mi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_OR, REG_RAX, REG_RCX);
+                    isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + pv0, 0, REG_RAX);
+                    unsafe { *cur_m_ptr = cur_m | fmask; }
+                } else {
+                    let mut lane_mask: u64 = if size == 4u32 { 0xFFFFFFFFu64 } else if size == 2u32 { 0xFFFFu64 } else { 0xFFu64 };
+                    lane_mask = lane_mask << ((s0_off << 3) as u64);
+                    let inv_mask: i64 = (lane_mask ^ 0xFFFFFFFFFFFFFFFFu64) as i64;
+                    isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, slot_offset + pv0, 0);
+                    isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_R10, inv_mask);
+                    isel_mi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_AND, REG_RAX, REG_R10);
+                    isel_mi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_OR, REG_RAX, REG_RCX);
+                    isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + pv0, 0, REG_RAX);
+                    unsafe { *cur_m_ptr = cur_m | fmask; }
+                }
+                return LIR_VREG_NONE;
+            }
             if is_slot_st {
                 isel_emit_load_vreg(ctx, lir, interner, mut_view(*mi), mut_view(*mbb), REG_RCX, val_v);
                 isel_emit_scalar_slot_store(ctx, mut_view(*mi), mut_view(*mbb), size as u8, direct_slot, REG_RCX);
@@ -7212,8 +7264,42 @@ fn isel_opt_lower_inst(
     } else if kind == LIR_INST_SADD_OVERFLOW || kind == LIR_INST_SSUB_OVERFLOW || kind == LIR_INST_SMUL_OVERFLOW {
         let bw = unsafe { (*inst).bit_width };
         tag_vreg = dest_v;
-        unsafe {
-            isel_emit_soverflow(mut_view(*mi), mut_view(*mbb), kind, bw, slot_offset, dest_v, lhs_v, rhs_v);
+        // Literal `-INT_MIN` (`-128i8`, `-32768i16`, `-2147483648i32`) is lowered by MIR builder as
+        // `0 - 2^(bw-1)` with `const_val == 2^(bw-1)`; after `isel_const_inst_val` sign-extends
+        // narrow signed constants, detect this exact form so it evaluates as non-overflowing.
+        let mut is_neg_min_lit = false;
+        if kind == LIR_INST_SSUB_OVERFLOW && (bw == 8u32 || bw == 16u32 || bw == 32u32) {
+            let min_mag: u64 = 1u64 << ((bw - 1u32) as u64);
+            let mut lc: i64 = 0i64;
+            if isel_vreg_const(ctx, lir, interner, lhs_v, mut_view(lc)) && lc == 0i64 {
+                let rv_res = isel_resolve_vreg(ctx, rhs_v);
+                if (rv_res as usize) < ctx.vreg_count {
+                    let rdi = unsafe { *(((ctx.def_inst as usize) + ((rv_res as usize) << 3)) as *mut *mut LirInst) };
+                    if (rdi as usize) != 0 && (unsafe { (*rdi).kind }) == LIR_INST_CONST &&
+                       (unsafe { (*rdi).const_val }) == min_mag {
+                        is_neg_min_lit = true;
+                    }
+                }
+            }
+            if !is_neg_min_lit && inst_idx >= 2 && (cur_bb as usize) < ctx.bb_count {
+                let lbb_c = unsafe { lir_bb_at(lir.bbs, cur_bb as usize) };
+                let p0 = unsafe { lir_inst_at((*lbb_c).insts, inst_idx - 2) };
+                let p1 = unsafe { lir_inst_at((*lbb_c).insts, inst_idx - 1) };
+                if (unsafe { (*p0).kind }) == LIR_INST_CONST && (unsafe { (*p0).dest.v }) == lhs_v &&
+                   (unsafe { (*p0).const_val }) == 0u64 &&
+                   (unsafe { (*p1).kind }) == LIR_INST_CONST && (unsafe { (*p1).dest.v }) == rhs_v &&
+                   (unsafe { (*p1).const_val }) == min_mag {
+                    is_neg_min_lit = true;
+                }
+            }
+        }
+        if is_neg_min_lit {
+            isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, 0i64);
+            isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
+        } else {
+            unsafe {
+                isel_emit_soverflow(mut_view(*mi), mut_view(*mbb), kind, bw, slot_offset, dest_v, lhs_v, rhs_v);
+            }
         }
     } else if kind == LIR_INST_UDIV_OVERFLOW || kind == LIR_INST_UREM_OVERFLOW {
         tag_vreg = dest_v;
@@ -7221,12 +7307,13 @@ fn isel_opt_lower_inst(
         isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
     } else if kind == LIR_INST_SDIV_OVERFLOW || kind == LIR_INST_SREM_OVERFLOW {
         tag_vreg = dest_v;
+        let bw = unsafe { (*inst).bit_width };
         let mut rc: i64 = 0i64;
-        if isel_vreg_const(ctx, lir, interner, rhs_v, mut_view(rc)) && rc != -1i64 {
+        let mask: u64 = if bw >= 64u32 || bw == 0u32 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << (bw as u64)) - 1u64 };
+        if isel_vreg_const(ctx, lir, interner, rhs_v, mut_view(rc)) && ((rc as u64) & mask) != mask {
             isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, 0i64);
             isel_mi_fr(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, slot_offset + dest_v, 0, REG_RAX);
         } else {
-            let bw = unsafe { (*inst).bit_width };
             let mut int_min: i64 = (0x8000000000000000u64) as i64;
             if bw == 8u32 {
                 int_min = -128i64;
@@ -7237,6 +7324,13 @@ fn isel_opt_lower_inst(
             }
             isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, slot_offset + lhs_v, 0);
             isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RDX, slot_offset + rhs_v, 0);
+            if bw == 8u32 || bw == 16u32 || bw == 32u32 {
+                let sx_sz = (bw >> 3) as u8;
+                let ma = isel_mi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_MOVSX, REG_RAX, REG_RAX);
+                unsafe { (*ma).size = sx_sz; }
+                let md = isel_mi_rr(mut_view(*mi), mut_view(*mbb), X64_MI_MOVSX, REG_RDX, REG_RDX);
+                unsafe { (*md).size = sx_sz; }
+            }
             isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_CMP, REG_RDX, -1i64);
             isel_mi_ir(mut_view(*mi), mut_view(*mbb), X64_MI_SETCC, CC_E as i64, REG_RCX);
             isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_AND, REG_RCX, 1i64);
@@ -8544,14 +8638,205 @@ fn isel_emit_scalar_slot_store(
 // passes (liveness, allocation, frame layout) size their tables by `lir.vreg_count`. They follow the lowering of the
 // same body directly, so the body itself is extended; no LIR instruction names the new vregs.
 // Returns whether any slot was promoted.
+// T799t: True when `ptr_v` is `STACK_ADDR(0)` plus 0..4 constant `OFFSET`/`ADD` hops totaling `< 8` bytes,
+// with every intermediate address having single intra-block use.
+fn isel_vreg_is_slot0_field_addr(
+    ctx: view<IselOptCtx>,
+    lir: view<LirBody>,
+    ptr_v: u32,
+    out_off: mut_view<u32>
+) -> bool {
+    let mut cur = ptr_v;
+    let mut acc: u32 = 0u32;
+    let mut steps: u32 = 0u32;
+    while steps < 5u32 {
+        let cu = cur as usize;
+        if cu >= ctx.vreg_count {
+            return false;
+        }
+        let di = unsafe { *(((ctx.def_inst as usize) + (cu << 3)) as *mut *mut LirInst) };
+        if (di as usize) == 0 {
+            return false;
+        }
+        let k = unsafe { (*di).kind };
+        if k == LIR_INST_STACK_ADDR {
+            if (unsafe { (*di).slot.v }) != 0u32 {
+                return false;
+            }
+            if (unsafe { *(((ctx.use_cnt as usize) + (cu << 2)) as *mut u32) }) == 0u32 ||
+               (unsafe { *(((ctx.cross_bb as usize) + cu) as *mut u8) }) != 0u8 {
+                return false;
+            }
+            *out_off = acc;
+            return true;
+        }
+        if k != LIR_INST_OFFSET && k != LIR_INST_ADD {
+            return false;
+        }
+        if (unsafe { *(((ctx.use_cnt as usize) + (cu << 2)) as *mut u32) }) != 1u32 ||
+           (unsafe { *(((ctx.cross_bb as usize) + cu) as *mut u8) }) != 0u8 {
+            return false;
+        }
+        let lv = unsafe { (*di).lhs.v };
+        let rv = unsafe { (*di).rhs.v };
+        let mut r_is_c = false;
+        let mut r_cval: i64 = 0i64;
+        if (rv as usize) < ctx.vreg_count {
+            let rdi = unsafe { *(((ctx.def_inst as usize) + ((rv as usize) << 3)) as *mut *mut LirInst) };
+            if (rdi as usize) != 0 && (unsafe { (*rdi).kind }) == LIR_INST_CONST {
+                r_is_c = true;
+                r_cval = (unsafe { (*rdi).const_val }) as i64;
+            }
+        }
+        let mut l_is_c = false;
+        let mut l_cval: i64 = 0i64;
+        if !r_is_c && (lv as usize) < ctx.vreg_count {
+            let ldi = unsafe { *(((ctx.def_inst as usize) + ((lv as usize) << 3)) as *mut *mut LirInst) };
+            if (ldi as usize) != 0 && (unsafe { (*ldi).kind }) == LIR_INST_CONST {
+                l_is_c = true;
+                l_cval = (unsafe { (*ldi).const_val }) as i64;
+            }
+        }
+        if r_is_c && r_cval >= 0i64 && r_cval < 8i64 && acc + (r_cval as u32) < 8u32 {
+            acc = acc + (r_cval as u32);
+            cur = lv;
+        } else if l_is_c && l_cval >= 0i64 && l_cval < 8i64 && acc + (l_cval as u32) < 8u32 {
+            acc = acc + (l_cval as u32);
+            cur = rv;
+        } else {
+            return false;
+        }
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// T799t: True when `slot 0` (<= 8B non-float return value, e.g. `Option<i32>` or small struct) can be assembled
+// directly in a 64-bit virtual register without touching stack memory (eliminating store-forwarding stalls).
+fn isel_opt_can_promote_slot0(
+    arena: mut_view<Arena>,
+    ctx: view<IselOptCtx>,
+    lir: view<LirBody>,
+    interner: view<TypeInterner>
+) -> bool {
+    if lir.slot_count == 0 || ctx.ret_in_mem || ctx.bb_count == 0 {
+        return false;
+    }
+    if unsafe { (*lir_slot_at(lir.slots, 0)).is_const } {
+        return false;
+    }
+    let s0_ty = isel_slot0_ty(lir);
+    let ret_size = x64_cached_type_size(s0_ty, interner);
+    if ret_size == 0u32 || ret_size > 8u32 {
+        return false;
+    }
+    if x64_float_size(s0_ty, interner) != 0u8 {
+        return false;
+    }
+    let bcnt = ctx.bb_count;
+    let bb_writes = arena_alloc_raw(mut_view(*arena), bcnt, 1) as *mut u8;
+    let mut z: usize = 0;
+    while z < bcnt {
+        unsafe { *isel_u8_at(bb_writes, z) = 0u8; }
+        z = z + 1;
+    }
+    let mut addr0_cnt: u32 = 0u32;
+    let mut store0_cnt: u32 = 0u32;
+    let bb_sz = size_of<LirBb>();
+    let inst_sz = size_of<LirInst>();
+    let mut lbb_addr = lir.bbs as usize;
+    let mut b: usize = 0;
+    while b < bcnt {
+        let lbb = lbb_addr as *mut LirBb;
+        let icnt = unsafe { (*lbb).inst_count };
+        let mut inst_addr = unsafe { (*lbb).insts as usize };
+        let mut i: usize = 0;
+        while i < icnt {
+            let inst = inst_addr as *mut LirInst;
+            let k = unsafe { (*inst).kind };
+            if k == LIR_INST_STACK_ADDR {
+                if (unsafe { (*inst).slot.v }) == 0u32 {
+                    let dv = unsafe { (*inst).dest.v } as usize;
+                    if dv >= ctx.vreg_count {
+                        return false;
+                    }
+                    let uc = unsafe { *(((ctx.use_cnt as usize) + (dv << 2)) as *mut u32) };
+                    if uc == 0u32 || (unsafe { *(((ctx.cross_bb as usize) + dv) as *mut u8) }) != 0u8 {
+                        return false;
+                    }
+                    addr0_cnt = addr0_cnt + uc;
+                }
+            } else if k == LIR_INST_STORE {
+                let pv = unsafe { (*inst).ptr.v };
+                let vv = unsafe { (*inst).val.v };
+                let mut v_off: u32 = 0u32;
+                if isel_vreg_is_slot0_field_addr(ctx, lir, vv, mut_view(v_off)) {
+                    return false;
+                }
+                let mut off: u32 = 0u32;
+                if isel_vreg_is_slot0_field_addr(ctx, lir, pv, mut_view(off)) {
+                    if ((unsafe { (*inst).mem_flags }) & LIR_MEM_FLAG_VOLATILE) != 0u8 {
+                        return false;
+                    }
+                    let val_ty = isel_vreg_ty(lir, vv);
+                    let sz = x64_cached_type_size(val_ty, interner);
+                    if (sz != 1u32 && sz != 2u32 && sz != 4u32 && sz != 8u32) || off + sz > ret_size || off + sz > 8u32 {
+                        return false;
+                    }
+                    store0_cnt = store0_cnt + 1u32;
+                    unsafe { *isel_u8_at(bb_writes, b) = 1u8; }
+                }
+            }
+            inst_addr = inst_addr + inst_sz;
+            i = i + 1;
+        }
+        lbb_addr = lbb_addr + bb_sz;
+        b = b + 1;
+    }
+    if addr0_cnt == 0u32 || addr0_cnt != store0_cnt {
+        return false;
+    }
+    // Every block that writes slot 0 must either return directly or jump to a non-writing return block
+    // so slot 0 is never live-in to a block that writes it.
+    b = 0;
+    while b < bcnt {
+        if (unsafe { *isel_u8_at(bb_writes, b) }) != 0u8 {
+            let lbb = unsafe { lir_bb_at(lir.bbs, b) };
+            let tk = unsafe { (*lbb).term.kind };
+            if tk == LIR_TERM_RETURN {
+                // OK
+            } else if tk == LIR_TERM_JMP {
+                let tgt = (unsafe { (*lbb).term.jmp_target.v }) as usize;
+                if tgt >= bcnt || (unsafe { *isel_u8_at(bb_writes, tgt) }) != 0u8 {
+                    return false;
+                }
+                let tbb = unsafe { lir_bb_at(lir.bbs, tgt) };
+                if (unsafe { (*tbb).term.kind }) != LIR_TERM_RETURN {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        b = b + 1;
+    }
+    true
+}
+
 fn isel_opt_promote_slots(
     arena: mut_view<Arena>,
     ctx: view<IselOptCtx>,
-    lir: view<LirBody>
+    lir: view<LirBody>,
+    interner: view<TypeInterner>
 ) -> bool {
     let scnt = ctx.slot_count;
     let vcnt = ctx.vreg_count;
     let mut n: usize = 0;
+    let promote_s0 = isel_opt_can_promote_slot0(mut_view(*arena), ctx, lir, interner);
+    if promote_s0 {
+        unsafe { *(((ctx.slot_vreg as usize) + 0) as *mut u32) = (vcnt + n) as u32; }
+        n = n + 1;
+    }
     let mut s: usize = 1;
     while s < scnt {
         let off4 = s << 2;
@@ -8573,6 +8858,17 @@ fn isel_opt_promote_slots(
     let vr_sz = size_of<LirVReg>();
     let nv = arena_alloc_raw(mut_view(*arena), (vcnt + n) * vr_sz, align_of<LirVReg>());
     unsafe { ptr_copy_nonoverlapping<u8>(lir.vregs as *const u8, nv, vcnt * vr_sz); }
+    if promote_s0 {
+        let pv0 = isel_slot_vreg(ctx, 0u32);
+        let dst0 = ((nv as usize) + ((pv0 as usize) * vr_sz)) as *mut u8;
+        let mut zb: usize = 0;
+        while zb < vr_sz {
+            unsafe { *(dst0 + zb) = 0u8; }
+            zb = zb + 1;
+        }
+        let vr0 = dst0 as *mut LirVReg;
+        unsafe { (*vr0).ty.v = interner.t_u64.v; }
+    }
     s = 1;
     while s < scnt {
         let pv = isel_slot_vreg(ctx, s as u32);
@@ -9129,7 +9425,12 @@ fn isel_opt_lower_terminator(
         if is_unit {
             isel_mi_ri(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, 0i64);
         } else {
-            isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, 0u32, 0);
+            let pv0 = isel_slot_vreg(ctx, 0u32);
+            if pv0 != LIR_VREG_NONE {
+                isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, ctx.slot_offset + pv0, 0);
+            } else {
+                isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, 0u32, 0);
+            }
             let ret_fsz = x64_float_size(TypeId { v: s0_ty.v }, interner);
             if ret_fsz != 0u8 {
                 isel_mov_rr_sz(mut_view(*mi), mut_view(*mbb), ret_fsz, REG_XMM0, REG_RAX);
@@ -9196,6 +9497,7 @@ pub fn x64_isel_opt_in_arena(
     let bb_skip = arena_alloc_raw(mut_view(*arena), b_alloc, 1) as *mut u8;
     let vreg_precomputed = arena_alloc_raw(mut_view(*arena), v_alloc, 1) as *mut u8;
     let bb_skip_store = arena_alloc_raw(mut_view(*arena), b_alloc << 2, 4) as *mut u32;
+    let slot0_bb_mask = arena_alloc_raw(mut_view(*arena), b_alloc, 1) as *mut u8;
 
     let mut vi: usize = 0;
     while vi < v_alloc {
@@ -9243,6 +9545,7 @@ pub fn x64_isel_opt_in_arena(
             *(((pred_cnt as usize) + (bi << 2)) as *mut u32) = 0u32;
             *(((bb_skip as usize) + bi) as *mut u8) = 0u8;
             *(((bb_skip_store as usize) + (bi << 2)) as *mut u32) = 0xFFFFFFFFu32;
+            *(((slot0_bb_mask as usize) + bi) as *mut u8) = 0u8;
         }
         bi = bi + 1;
     }
@@ -9277,12 +9580,13 @@ pub fn x64_isel_opt_in_arena(
         vreg_const_val: 0 as *mut i64,
         vreg_precomputed: vreg_precomputed,
         bb_skip_store: bb_skip_store,
+        slot0_bb_mask: slot0_bb_mask,
     };
 
     isel_opt_pass1_defs_and_uses(view(ctx), lir);
     isel_opt_pass2_slots(view(ctx), lir, interner);
     isel_opt_pass3_aliases(mut_view(*arena), view(ctx), lir, interner);
-    if isel_opt_promote_slots(mut_view(*arena), view(ctx), lir) {
+    if isel_opt_promote_slots(mut_view(*arena), view(ctx), lir, interner) {
         unsafe { (*mi).slot_vreg = ctx.slot_vreg; }
     }
 

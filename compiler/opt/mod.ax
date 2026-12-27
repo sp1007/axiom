@@ -27,6 +27,7 @@ use compiler.mir.mir.mir_mul_usize
 use compiler.mir.mir.mir_print_ext
 use compiler.verify.verifier.verify_mir
 use compiler.verify.verifier.verify_parse_mir
+use compiler.types.types.TY_CLOSURE
 use compiler.types.types.TY_UNIT
 use compiler.types.types.type_get
 use compiler.mir.mir.MirBb
@@ -45,7 +46,9 @@ use compiler.mir.mir.MIR_LOCAL_TLS
 use compiler.mir.mir.MIR_BINOP_ADD
 use compiler.mir.mir.MIR_BINOP_DIV
 use compiler.mir.mir.MIR_BINOP_LT
+use compiler.mir.mir.MIR_BINOP_MUL
 use compiler.mir.mir.MIR_BINOP_REM
+use compiler.mir.mir.MIR_CONST_FN
 use compiler.mir.mir.MIR_CONST_INT
 use compiler.mir.mir.MIR_CONST_UNIT
 use compiler.mir.mir.MIR_STMT_ATOMIC
@@ -55,6 +58,7 @@ use compiler.mir.mir.mir_const_reset_vals
 use compiler.mir.mir.MIR_OP_CONST
 use compiler.mir.mir.MIR_OP_COPY
 use compiler.mir.mir.MIR_OP_MOVE
+use compiler.mir.mir.MIR_PROJ_DEREF
 use compiler.mir.mir.MIR_PROJ_INDEX
 use compiler.mir.mir.MIR_PROJ_SUB_SLICE
 use compiler.mir.mir.MIR_RVALUE_AGGREGATE
@@ -729,11 +733,50 @@ pub fn opt_pe_inline_call(
     let sub_mask = pe_stable_params(callee, argc) & bound_mask;
 
     // 1. A fresh caller local for every callee local (named `const` locals are shared by symbol).
+    // T799t: When `orig.destination` is a plain, non-address-taken caller local of the exact
+    // return type, map callee `_0` directly to `orig.destination.local` so inlining does not
+    // introduce a redundant aggregate copy (and store-forwarding stall) at `MIR_TERM_RETURN`.
+    let ret_ty = unsafe { (*mir_local_at(callee.locals, 0)).ty.v };
+    let mut direct_ret = false;
+    let mut direct_ret_l: u32 = 0u32;
+    if orig.destination.proj_count == 0 {
+        let dl = orig.destination.local.v as usize;
+        if dl > 0 && dl < caller.local_count &&
+           (unsafe { (*mir_local_at(caller.locals, dl)).ty.v }) == ret_ty {
+            let mut dl_ref = false;
+            let mut rb: usize = 0;
+            while rb < caller.bb_count && !dl_ref {
+                let rbb = unsafe { mir_bb_at(caller.bbs, rb) };
+                let mut rs: usize = 0;
+                while rs < (unsafe { (*rbb).stmt_count }) {
+                    let rst = unsafe { mir_stmt_at((*rbb).stmts, rs) };
+                    if (unsafe { (*rst).kind }) == MIR_STMT_ASSIGN &&
+                       (unsafe { (*rst).rvalue.kind }) == MIR_RVALUE_REF &&
+                       ((unsafe { (*rst).rvalue.place.local.v }) as usize) == dl {
+                        dl_ref = true;
+                        break;
+                    }
+                    rs = rs + 1;
+                }
+                rb = rb + 1;
+            }
+            if !dl_ref {
+                direct_ret = true;
+                direct_ret_l = dl as u32;
+            }
+        }
+    }
+
     let n = callee.local_count;
     let map = arena_alloc_raw(mut_view(*arena), mir_mul_usize(n, size_of<u32>()), align_of<u32>()) as *mut u32;
     let old_caller_locals = caller.local_count;
     let mut cl: usize = 0;
     while cl < n {
+        if cl == 0 && direct_ret {
+            unsafe { *pe_u32_at(map, 0) = direct_ret_l; }
+            cl = cl + 1;
+            continue;
+        }
         let cd = unsafe { mir_local_at(callee.locals, cl) };
         let ck = unsafe { (*cd).kind };
         let lkind: u8 = if ck == MIR_LOCAL_CONST { ck } else { MIR_LOCAL_TEMP };
@@ -765,7 +808,6 @@ pub fn opt_pe_inline_call(
         cl = cl + 1;
     }
     let ret_local = unsafe { *pe_u32_at(map, 0) };
-    let ret_ty = unsafe { (*mir_local_at(callee.locals, 0)).ty.v };
 
     // 2. Bind the arguments, left to right, in the call block.
     let cbb = unsafe { mir_bb_at(caller.bbs, call_bb) };
@@ -821,12 +863,14 @@ pub fn opt_pe_inline_call(
         let stm_p = unsafe { address_of((*sbb).terminator) };
         let dtm_p = unsafe { address_of_mut((*dbb).terminator) };
         if (unsafe { (*stm_p).kind }) == MIR_TERM_RETURN {
-            let mut rst = mir_stmt_new(MIR_STMT_ASSIGN);
-            mir_stmt_reset(mut_view(rst), MIR_STMT_ASSIGN, view(orig.span));
-            mir_clone_place(mut_view(*arena), view(orig.destination), mut_view(rst.place));
-            mir_rvalue_reset(mut_view(rst.rvalue), MIR_RVALUE_USE);
-            rst.rvalue.use_op = mir_op_move_local(ret_local);
-            unsafe { mir_bb_push_stmt(mut_view(*dbb), mut_view(*arena), view(rst)); }
+            if !direct_ret {
+                let mut rst = mir_stmt_new(MIR_STMT_ASSIGN);
+                mir_stmt_reset(mut_view(rst), MIR_STMT_ASSIGN, view(orig.span));
+                mir_clone_place(mut_view(*arena), view(orig.destination), mut_view(rst.place));
+                mir_rvalue_reset(mut_view(rst.rvalue), MIR_RVALUE_USE);
+                rst.rvalue.use_op = mir_op_move_local(ret_local);
+                unsafe { mir_bb_push_stmt(mut_view(*dbb), mut_view(*arena), view(rst)); }
+            }
             mir_term_reset(unsafe { mut_view(*dtm_p) }, MIR_TERM_GOTO, unsafe { view((*stm_p).span) });
             unsafe { (*dbb).terminator.goto_target.v = orig.call_target.v; }
         } else {
@@ -1779,6 +1823,1792 @@ fn o2_prop_lt_guards(body: mut_view<MirBody>, thir: *const Thir, scratch: mut_vi
     changed
 }
 
+// Devirtualizes indirect closure calls (`copy _f(args...)`) when `_f` traces back through
+// immutable single-definition copies to `aggregate(..., [const fn_sym, cap_0, ...])` and
+// every capture operand is a constant or an unmodified copyable local. Rewrites the call
+// into a direct `const fn_sym(cap_0, ..., args...)` call so the `-O2` inliner can inline it.
+pub fn opt_o2_devirt_closure_calls(
+    body: mut_view<MirBody>,
+    thir: *const Thir,
+    body_arena: mut_view<Arena>,
+    scratch: mut_view<Arena>
+) -> u32 {
+    if (thir as usize) == 0 || body.local_count == 0 || body.bb_count == 0 || (body.bbs as usize) == 0 {
+        return 0u32;
+    }
+    let n = body.local_count;
+    let wr = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let def_st = arena_alloc_raw(mut_view(*scratch), mir_mul_usize(n, size_of<*const MirStmt>()), align_of<*const MirStmt>()) as *mut *const MirStmt;
+    let mut z: usize = 0;
+    while z < n {
+        let lk = unsafe { (*mir_local_at(body.locals, z)).kind };
+        let blocked: bool = z == 0 || lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS || lk == MIR_LOCAL_CONST;
+        unsafe {
+            *(wr + z) = if blocked { 2u8 } else { 0u8 };
+            *(((def_st as usize) + mir_mul_usize(z, size_of<*const MirStmt>())) as *mut *const MirStmt) = 0 as *const MirStmt;
+        }
+        z = z + 1;
+    }
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n {
+                    let prev = unsafe { *(wr + dl) };
+                    if (unsafe { (*st).place.proj_count }) != 0 {
+                        unsafe { *(wr + dl) = 2u8; }
+                    } else if prev == 0u8 {
+                        unsafe {
+                            *(wr + dl) = 1u8;
+                            *(((def_st as usize) + mir_mul_usize(dl, size_of<*const MirStmt>())) as *mut *const MirStmt) = st as *const MirStmt;
+                        }
+                    } else {
+                        unsafe { *(wr + dl) = 2u8; }
+                    }
+                }
+                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF && (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT {
+                    let rl = (unsafe { (*st).rvalue.place.local.v }) as usize;
+                    if rl < n {
+                        unsafe { *(wr + rl) = 2u8; }
+                    }
+                }
+            } else if sk == MIR_STMT_ATOMIC || sk == MIR_STMT_INLINE_ASM {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n {
+                    unsafe { *(wr + dl) = 2u8; }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+           (unsafe { (*bb).terminator.has_destination }) {
+            let cl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+            if cl < n {
+                unsafe { *(wr + cl) = 2u8; }
+            }
+        }
+        b = b + 1;
+    }
+
+    let mut devirt: u32 = 0u32;
+    b = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        if !(unsafe { (*bb).has_terminator }) || (unsafe { (*bb).terminator.kind }) != MIR_TERM_CALL {
+            b = b + 1;
+            continue;
+        }
+        let fk = unsafe { (*bb).terminator.func.kind };
+        if (fk != MIR_OP_COPY && fk != MIR_OP_MOVE) || (unsafe { (*bb).terminator.func.place.proj_count }) != 0 {
+            b = b + 1;
+            continue;
+        }
+        let fl = (unsafe { (*bb).terminator.func.place.local.v }) as usize;
+        if fl >= n {
+            b = b + 1;
+            continue;
+        }
+        let mut cur = fl;
+        let mut agg_st: *const MirStmt = 0 as *const MirStmt;
+        let mut hops: u32 = 0u32;
+        while hops < 6u32 && cur < n && (unsafe { *(wr + cur) }) == 1u8 {
+            let stp = unsafe { *(((def_st as usize) + mir_mul_usize(cur, size_of<*const MirStmt>())) as *mut *const MirStmt) };
+            if (stp as usize) == 0 {
+                break;
+            }
+            let rvk = unsafe { (*stp).rvalue.kind };
+            if rvk == MIR_RVALUE_AGGREGATE {
+                agg_st = stp;
+                break;
+            } else if rvk == MIR_RVALUE_USE {
+                let uk = unsafe { (*stp).rvalue.use_op.kind };
+                if (uk == MIR_OP_COPY || uk == MIR_OP_MOVE) && (unsafe { (*stp).rvalue.use_op.place.proj_count }) == 0 {
+                    cur = (unsafe { (*stp).rvalue.use_op.place.local.v }) as usize;
+                    hops = hops + 1u32;
+                    continue;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if (agg_st as usize) == 0 {
+            b = b + 1;
+            continue;
+        }
+        let cty_v = unsafe { (*mir_local_at(body.locals, cur)).ty.v };
+        let cty = type_get(unsafe { view((*thir).interner) }, TypeId { v: cty_v });
+        if (cty as usize) == 0 || (unsafe { (*cty).kind }) != TY_CLOSURE {
+            b = b + 1;
+            continue;
+        }
+        let cap_count = unsafe { (*cty).capture_count };
+        let oc = unsafe { (*agg_st).rvalue.operand_count };
+        if oc != cap_count + 1 || (unsafe { (*agg_st).rvalue.operands as usize }) == 0 {
+            b = b + 1;
+            continue;
+        }
+        let op0 = unsafe { mir_op_at((*agg_st).rvalue.operands, 0) };
+        let op0_k = unsafe { (*op0).kind };
+        let op0_ck = unsafe { (*op0).constant.kind };
+        if op0_k != MIR_OP_CONST || (op0_ck != MIR_CONST_FN && op0_ck != MIR_CONST_INT) {
+            b = b + 1;
+            continue;
+        }
+        let fn_sym_v: u32 = if (unsafe { (*op0).constant.val }) != 0u64 {
+            (unsafe { (*op0).constant.val }) as u32
+        } else {
+            unsafe { (*op0).constant.sym.v }
+        };
+        if fn_sym_v == 0u32 {
+            b = b + 1;
+            continue;
+        }
+        let mut caps_ok = true;
+        let mut ci: usize = 0;
+        while ci < cap_count {
+            let cop = unsafe { mir_op_at((*agg_st).rvalue.operands, ci + 1) };
+            let ck = unsafe { (*cop).kind };
+            if ck == MIR_OP_CONST {
+                // OK
+            } else if ck == MIR_OP_COPY && (unsafe { (*cop).place.proj_count }) == 0 {
+                let cl = (unsafe { (*cop).place.local.v }) as usize;
+                if cl >= n {
+                    caps_ok = false;
+                    break;
+                }
+                let clk = unsafe { (*mir_local_at(body.locals, cl)).kind };
+                let cwr = unsafe { *(wr + cl) };
+                if !((clk == MIR_LOCAL_ARG && cwr == 0u8) || (clk != MIR_LOCAL_ARG && cwr == 1u8)) {
+                    caps_ok = false;
+                    break;
+                }
+            } else {
+                caps_ok = false;
+                break;
+            }
+            ci = ci + 1;
+        }
+        if !caps_ok {
+            b = b + 1;
+            continue;
+        }
+        let orig_argc = unsafe { (*bb).terminator.arg_count };
+        let total_argc = cap_count + orig_argc;
+        if total_argc > PE_MAX_ARGS {
+            b = b + 1;
+            continue;
+        }
+        let nar = arena_alloc_raw(
+            mut_view(*body_arena),
+            mir_mul_usize(if total_argc == 0 { 1 } else { total_argc }, size_of<MirOperand>()),
+            align_of<MirOperand>()
+        ) as *mut MirOperand;
+        ci = 0;
+        while ci < cap_count {
+            let cop = unsafe { mir_op_at((*agg_st).rvalue.operands, ci + 1) };
+            let da = unsafe { mir_op_at(nar, ci) };
+            mir_copy_operand(unsafe { mut_view(*da) }, unsafe { view(*cop) });
+            ci = ci + 1;
+        }
+        let mut ai: usize = 0;
+        while ai < orig_argc {
+            let oa = unsafe { mir_op_at((*bb).terminator.args, ai) };
+            let da = unsafe { mir_op_at(nar, cap_count + ai) };
+            mir_copy_operand(unsafe { mut_view(*da) }, unsafe { view(*oa) });
+            ai = ai + 1;
+        }
+        unsafe {
+            mir_copy_operand(mut_view((*bb).terminator.func), view(*op0));
+            (*bb).terminator.func.constant.kind = MIR_CONST_FN;
+            (*bb).terminator.func.constant.val = fn_sym_v as u64;
+            (*bb).terminator.func.constant.sym.v = fn_sym_v;
+            (*bb).terminator.args = nar;
+            (*bb).terminator.arg_count = total_argc;
+        }
+        devirt = devirt + 1u32;
+        b = b + 1;
+    }
+    devirt
+}
+
+// =============================================================================
+// T799t: MIR-level dominator analysis, Loop-Invariant Code Motion (LICM), and
+// dominating unsigned upper-bound propagation (`-O2`).
+// =============================================================================
+
+const O2_MAX_DOM_BBS: usize = 256;
+const O2_DOM_WORDS: usize = 4;
+
+fn o2_dom_test(dom: *const u64, b: usize, d: usize) -> bool {
+    let w = d >> 6;
+    let bit = 1u64 << ((d & 63) as u64);
+    let p = ((dom as usize) + (((b * O2_DOM_WORDS) + w) << 3)) as *const u64;
+    (unsafe { *p } & bit) != 0u64
+}
+
+fn o2_dom_set(dom: *mut u64, b: usize, d: usize) {
+    let w = d >> 6;
+    let bit = 1u64 << ((d & 63) as u64);
+    let p = ((dom as usize) + (((b * O2_DOM_WORDS) + w) << 3)) as *mut u64;
+    unsafe { *p = *p | bit; }
+}
+
+fn o2_for_each_succ_mark(
+    body: view<MirBody>,
+    b: usize,
+    mark: *mut u8,
+    queue: *mut u32,
+    qtail: mut_view<usize>
+) {
+    let bc = body.bb_count;
+    let bb = unsafe { mir_bb_at(body.bbs, b) };
+    if !(unsafe { (*bb).has_terminator }) {
+        return;
+    }
+    let tk = unsafe { (*bb).terminator.kind };
+    if tk == MIR_TERM_GOTO {
+        let t = (unsafe { (*bb).terminator.goto_target.v }) as usize;
+        if t < bc && (unsafe { *(mark + t) }) == 0u8 {
+            unsafe {
+                *(mark + t) = 1u8;
+                *pe_u32_at(queue, *qtail) = t as u32;
+            }
+            *qtail = *qtail + 1;
+        }
+    } else if tk == MIR_TERM_SWITCH_INT {
+        let ow = (unsafe { (*bb).terminator.otherwise.v }) as usize;
+        if ow < bc && (unsafe { *(mark + ow) }) == 0u8 {
+            unsafe {
+                *(mark + ow) = 1u8;
+                *pe_u32_at(queue, *qtail) = ow as u32;
+            }
+            *qtail = *qtail + 1;
+        }
+        let sc = unsafe { (*bb).terminator.switch_count };
+        let mut k: usize = 0;
+        while k < sc && (unsafe { (*bb).terminator.targets as usize }) != 0 {
+            let t = (unsafe { (*mir_bb_id_at((*bb).terminator.targets, k)).v }) as usize;
+            if t < bc && (unsafe { *(mark + t) }) == 0u8 {
+                unsafe {
+                    *(mark + t) = 1u8;
+                    *pe_u32_at(queue, *qtail) = t as u32;
+                }
+                *qtail = *qtail + 1;
+            }
+            k = k + 1;
+        }
+    } else if tk == MIR_TERM_ASSERT {
+        let t = (unsafe { (*bb).terminator.assert_target.v }) as usize;
+        if t < bc && (unsafe { *(mark + t) }) == 0u8 {
+            unsafe {
+                *(mark + t) = 1u8;
+                *pe_u32_at(queue, *qtail) = t as u32;
+            }
+            *qtail = *qtail + 1;
+        }
+    } else if tk == MIR_TERM_CALL {
+        let t = (unsafe { (*bb).terminator.call_target.v }) as usize;
+        if t < bc && (unsafe { *(mark + t) }) == 0u8 {
+            unsafe {
+                *(mark + t) = 1u8;
+                *pe_u32_at(queue, *qtail) = t as u32;
+            }
+            *qtail = *qtail + 1;
+        }
+    }
+}
+
+fn o2_bb_has_edge(body: view<MirBody>, src: usize, dst: usize) -> bool {
+    let bb = unsafe { mir_bb_at(body.bbs, src) };
+    if !(unsafe { (*bb).has_terminator }) {
+        return false;
+    }
+    let tk = unsafe { (*bb).terminator.kind };
+    if tk == MIR_TERM_GOTO {
+        return ((unsafe { (*bb).terminator.goto_target.v }) as usize) == dst;
+    }
+    if tk == MIR_TERM_SWITCH_INT {
+        if ((unsafe { (*bb).terminator.otherwise.v }) as usize) == dst {
+            return true;
+        }
+        let sc = unsafe { (*bb).terminator.switch_count };
+        let mut k: usize = 0;
+        while k < sc && (unsafe { (*bb).terminator.targets as usize }) != 0 {
+            if ((unsafe { (*mir_bb_id_at((*bb).terminator.targets, k)).v }) as usize) == dst {
+                return true;
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+    if tk == MIR_TERM_ASSERT {
+        return ((unsafe { (*bb).terminator.assert_target.v }) as usize) == dst;
+    }
+    if tk == MIR_TERM_CALL {
+        return ((unsafe { (*bb).terminator.call_target.v }) as usize) == dst;
+    }
+    false
+}
+
+fn o2_compute_reach_and_dom(
+    body: view<MirBody>,
+    scratch: mut_view<Arena>,
+    out_reach: mut_view<*mut u8>,
+    out_dom: mut_view<*mut u64>
+) -> bool {
+    let bc = body.bb_count;
+    if bc < 2 || bc > O2_MAX_DOM_BBS || (body.bbs as usize) == 0 {
+        return false;
+    }
+    let reach = arena_alloc_raw(mut_view(*scratch), bc, 1);
+    let queue = arena_alloc_raw(mut_view(*scratch), bc << 2, 4) as *mut u32;
+    let dom = arena_alloc_raw(mut_view(*scratch), (bc * O2_DOM_WORDS) << 3, 8) as *mut u64;
+    let mut b: usize = 0;
+    while b < bc {
+        unsafe { *(reach + b) = 0u8; }
+        b = b + 1;
+    }
+    unsafe {
+        *(reach + 0) = 1u8;
+        *pe_u32_at(queue, 0) = 0u32;
+    }
+    let mut qhead: usize = 0;
+    let mut qtail: usize = 1;
+    while qhead < qtail {
+        let cur = (unsafe { *pe_u32_at(queue, qhead) }) as usize;
+        qhead = qhead + 1;
+        o2_for_each_succ_mark(body, cur, reach, queue, mut_view(qtail));
+    }
+    b = 0;
+    while b < bc {
+        let mut w: usize = 0;
+        while w < O2_DOM_WORDS {
+            let p = ((dom as usize) + (((b * O2_DOM_WORDS) + w) << 3)) as *mut u64;
+            unsafe { *p = if b == 0 { 0u64 } else { 0xFFFFFFFFFFFFFFFFu64 }; }
+            w = w + 1;
+        }
+        b = b + 1;
+    }
+    o2_dom_set(dom, 0, 0);
+    let mut changed = true;
+    let mut iter: u32 = 0u32;
+    while changed && iter < 64u32 {
+        changed = false;
+        b = 1;
+        while b < bc {
+            if (unsafe { *(reach + b) }) == 0u8 {
+                b = b + 1;
+                continue;
+            }
+            let mut acc0: u64 = 0xFFFFFFFFFFFFFFFFu64;
+            let mut acc1: u64 = 0xFFFFFFFFFFFFFFFFu64;
+            let mut acc2: u64 = 0xFFFFFFFFFFFFFFFFu64;
+            let mut acc3: u64 = 0xFFFFFFFFFFFFFFFFu64;
+            let mut has_pred = false;
+            let mut p: usize = 0;
+            while p < bc {
+                if (unsafe { *(reach + p) }) != 0u8 && o2_bb_has_edge(body, p, b) {
+                    let base_p = (dom as usize) + ((p * O2_DOM_WORDS) << 3);
+                    acc0 = acc0 & (unsafe { *((base_p + 0) as *const u64) });
+                    acc1 = acc1 & (unsafe { *((base_p + 8) as *const u64) });
+                    acc2 = acc2 & (unsafe { *((base_p + 16) as *const u64) });
+                    acc3 = acc3 & (unsafe { *((base_p + 24) as *const u64) });
+                    has_pred = true;
+                }
+                p = p + 1;
+            }
+            if has_pred {
+                let bw = b >> 6;
+                let bbit = 1u64 << ((b & 63) as u64);
+                if bw == 0 { acc0 = acc0 | bbit; }
+                else if bw == 1 { acc1 = acc1 | bbit; }
+                else if bw == 2 { acc2 = acc2 | bbit; }
+                else { acc3 = acc3 | bbit; }
+                let base_b = (dom as usize) + ((b * O2_DOM_WORDS) << 3);
+                if (unsafe { *((base_b + 0) as *const u64) }) != acc0 ||
+                   (unsafe { *((base_b + 8) as *const u64) }) != acc1 ||
+                   (unsafe { *((base_b + 16) as *const u64) }) != acc2 ||
+                   (unsafe { *((base_b + 24) as *const u64) }) != acc3 {
+                    unsafe {
+                        *((base_b + 0) as *mut u64) = acc0;
+                        *((base_b + 8) as *mut u64) = acc1;
+                        *((base_b + 16) as *mut u64) = acc2;
+                        *((base_b + 24) as *mut u64) = acc3;
+                    }
+                    changed = true;
+                }
+            }
+            b = b + 1;
+        }
+        iter = iter + 1u32;
+    }
+    *out_reach = reach;
+    *out_dom = dom;
+    true
+}
+
+fn o2_op_is_loop_invariant(op: view<MirOperand>, n: usize, loop_wr: *const u8, escaped: *const u8) -> bool {
+    if op.kind == MIR_OP_CONST {
+        return true;
+    }
+    if (op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE) && op.place.proj_count == 0 {
+        let lv = op.place.local.v as usize;
+        if lv < n && (unsafe { *(loop_wr + lv) }) == 0u8 && (unsafe { *(escaped + lv) }) == 0u8 {
+            return true;
+        }
+    }
+    false
+}
+
+fn o2_licm_mir(
+    body: mut_view<MirBody>,
+    body_arena: mut_view<Arena>,
+    scratch: mut_view<Arena>
+) -> bool {
+    let bc = body.bb_count;
+    let n = body.local_count;
+    if bc < 2 || bc > O2_MAX_DOM_BBS || n == 0 || body.is_constant_time {
+        return false;
+    }
+    let mut reach: *mut u8 = 0 as *mut u8;
+    let mut dom: *mut u64 = 0 as *mut u64;
+    if !o2_compute_reach_and_dom(view(*body), mut_view(*scratch), mut_view(reach), mut_view(dom)) {
+        return false;
+    }
+    let total_wr = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    let escaped = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let mut l: usize = 0;
+    while l < n {
+        let lk = unsafe { (*mir_local_at(body.locals, l)).kind };
+        let esc: u8 = if l == 0 || lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS || lk == MIR_LOCAL_CONST { 1u8 } else { 0u8 };
+        let init_wr: u32 = if lk == MIR_LOCAL_ARG { 1u32 } else { 0u32 };
+        unsafe {
+            *pe_u32_at(total_wr, l) = init_wr;
+            *(escaped + l) = esc;
+        }
+        l = l + 1;
+    }
+    let mut b: usize = 0;
+    while b < bc {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ATOMIC || sk == MIR_STMT_INLINE_ASM {
+                return false;
+            }
+            if sk == MIR_STMT_ASSIGN {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n {
+                    unsafe {
+                        let wp = pe_u32_at(total_wr, dl);
+                        *wp = *wp + 1u32;
+                    }
+                    if (unsafe { (*st).place.proj_count }) != 0 {
+                        unsafe { *(escaped + dl) = 1u8; }
+                    }
+                }
+                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF && (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT {
+                    let rl = (unsafe { (*st).rvalue.place.local.v }) as usize;
+                    if rl < n {
+                        unsafe { *(escaped + rl) = 1u8; }
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) {
+            let tk = unsafe { (*bb).terminator.kind };
+            if tk == MIR_TERM_DROP {
+                return false;
+            }
+            if tk == MIR_TERM_CALL && (unsafe { (*bb).terminator.has_destination }) {
+                let cl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+                if cl < n {
+                    unsafe {
+                        let wp = pe_u32_at(total_wr, cl);
+                        *wp = *wp + 1u32;
+                        *(escaped + cl) = 1u8;
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+
+    let in_loop = arena_alloc_raw(mut_view(*scratch), bc, 1);
+    let queue = arena_alloc_raw(mut_view(*scratch), bc << 2, 4) as *mut u32;
+    let loop_wr = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let loop_stor = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let mut any_hoisted = false;
+
+    let mut header: usize = 0;
+    while header < bc {
+        if (unsafe { *(reach + header) }) == 0u8 {
+            header = header + 1;
+            continue;
+        }
+        let mut z: usize = 0;
+        while z < bc {
+            unsafe { *(in_loop + z) = 0u8; }
+            z = z + 1;
+        }
+        let mut has_latch = false;
+        let mut qhead: usize = 0;
+        let mut qtail: usize = 0;
+        let mut latch: usize = 0;
+        while latch < bc {
+            if (unsafe { *(reach + latch) }) != 0u8 &&
+               o2_dom_test(dom as *const u64, latch, header) &&
+               o2_bb_has_edge(view(*body), latch, header) {
+                has_latch = true;
+                if (unsafe { *(in_loop + header) }) == 0u8 {
+                    unsafe { *(in_loop + header) = 1u8; }
+                }
+                if (unsafe { *(in_loop + latch) }) == 0u8 {
+                    unsafe {
+                        *(in_loop + latch) = 1u8;
+                        *pe_u32_at(queue, qtail) = latch as u32;
+                    }
+                    qtail = qtail + 1;
+                }
+            }
+            latch = latch + 1;
+        }
+        if !has_latch {
+            header = header + 1;
+            continue;
+        }
+        while qhead < qtail {
+            let cur = (unsafe { *pe_u32_at(queue, qhead) }) as usize;
+            qhead = qhead + 1;
+            if cur == header {
+                continue;
+            }
+            let mut p: usize = 0;
+            while p < bc {
+                if (unsafe { *(reach + p) }) != 0u8 && (unsafe { *(in_loop + p) }) == 0u8 && o2_bb_has_edge(view(*body), p, cur) {
+                    unsafe {
+                        *(in_loop + p) = 1u8;
+                        *pe_u32_at(queue, qtail) = p as u32;
+                    }
+                    qtail = qtail + 1;
+                }
+                p = p + 1;
+            }
+        }
+        // Find unique outside predecessor `preheader` ending in `MIR_TERM_GOTO(header)`.
+        let mut preheader: usize = bc;
+        let mut outside_preds: u32 = 0u32;
+        let mut p: usize = 0;
+        while p < bc {
+            if (unsafe { *(reach + p) }) != 0u8 && (unsafe { *(in_loop + p) }) == 0u8 && o2_bb_has_edge(view(*body), p, header) {
+                outside_preds = outside_preds + 1u32;
+                preheader = p;
+            }
+            p = p + 1;
+        }
+        if outside_preds != 1u32 || preheader >= bc {
+            header = header + 1;
+            continue;
+        }
+        let ph_bb = unsafe { mir_bb_at(body.bbs, preheader) };
+        if !(unsafe { (*ph_bb).has_terminator }) || (unsafe { (*ph_bb).terminator.kind }) != MIR_TERM_GOTO ||
+           ((unsafe { (*ph_bb).terminator.goto_target.v }) as usize) != header {
+            header = header + 1;
+            continue;
+        }
+
+        // Compute locals written or having storage markers inside this loop.
+        l = 0;
+        while l < n {
+            unsafe {
+                *(loop_wr + l) = 0u8;
+                *(loop_stor + l) = 0u8;
+            }
+            l = l + 1;
+        }
+        b = 0;
+        while b < bc {
+            if (unsafe { *(in_loop + b) }) == 0u8 {
+                b = b + 1;
+                continue;
+            }
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let mut s: usize = 0;
+            while s < (unsafe { (*bb).stmt_count }) {
+                let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+                let sk = unsafe { (*st).kind };
+                if sk == MIR_STMT_ASSIGN {
+                    let dl = (unsafe { (*st).place.local.v }) as usize;
+                    if dl < n { unsafe { *(loop_wr + dl) = 1u8; } }
+                } else if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+                    let sl = (unsafe { (*st).storage_local.v }) as usize;
+                    if sl < n { unsafe { *(loop_stor + sl) = 1u8; } }
+                }
+                s = s + 1;
+            }
+            if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+               (unsafe { (*bb).terminator.has_destination }) {
+                let cl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+                if cl < n { unsafe { *(loop_wr + cl) = 1u8; } }
+            }
+            b = b + 1;
+        }
+
+        // Hoist pure, trap-free loop-invariant single-def assignments to `preheader`.
+        let mut pass: u32 = 0u32;
+        while pass < 3u32 {
+            let mut pass_hoisted = false;
+            b = 0;
+            while b < bc {
+                if (unsafe { *(in_loop + b) }) == 0u8 {
+                    b = b + 1;
+                    continue;
+                }
+                let bb = unsafe { mir_bb_at(body.bbs, b) };
+                let scnt = unsafe { (*bb).stmt_count };
+                let mut write_i: usize = 0;
+                let mut s: usize = 0;
+                while s < scnt {
+                    let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+                    let mut hoist = false;
+                    if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).place.proj_count }) == 0 {
+                        let dl = (unsafe { (*st).place.local.v }) as usize;
+                        if dl > 0 && dl < n &&
+                           (unsafe { *pe_u32_at(total_wr, dl) }) == 1u32 &&
+                           (unsafe { *(escaped + dl) }) == 0u8 &&
+                           (unsafe { *(loop_stor + dl) }) == 0u8 {
+                            let rk = unsafe { (*st).rvalue.kind };
+                            if rk == MIR_RVALUE_BINARY_OP {
+                                let bop = unsafe { (*st).rvalue.bin_op };
+                                if bop != MIR_BINOP_DIV && bop != MIR_BINOP_REM &&
+                                   o2_op_is_loop_invariant(unsafe { view((*st).rvalue.lhs) }, n, loop_wr as *const u8, escaped as *const u8) &&
+                                   o2_op_is_loop_invariant(unsafe { view((*st).rvalue.rhs) }, n, loop_wr as *const u8, escaped as *const u8) {
+                                    hoist = true;
+                                }
+                            } else if rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+                                if o2_op_is_loop_invariant(unsafe { view((*st).rvalue.lhs) }, n, loop_wr as *const u8, escaped as *const u8) &&
+                                   o2_op_is_loop_invariant(unsafe { view((*st).rvalue.rhs) }, n, loop_wr as *const u8, escaped as *const u8) {
+                                    hoist = true;
+                                }
+                            } else if rk == MIR_RVALUE_UNARY_OP || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_USE {
+                                if o2_op_is_loop_invariant(unsafe { view((*st).rvalue.use_op) }, n, loop_wr as *const u8, escaped as *const u8) {
+                                    hoist = true;
+                                }
+                            }
+                        }
+                    }
+                    if hoist {
+                        let dl = (unsafe { (*st).place.local.v }) as usize;
+                        let mut hst = mir_stmt_new(MIR_STMT_ASSIGN);
+                        mir_copy_stmt(mut_view(hst), unsafe { view(*st) });
+                        mir_bb_push_stmt(unsafe { mut_view(*ph_bb) }, mut_view(*body_arena), view(hst));
+                        unsafe { *(loop_wr + dl) = 0u8; }
+                        pass_hoisted = true;
+                        any_hoisted = true;
+                    } else {
+                        if write_i != s {
+                            let dst_st = unsafe { mir_stmt_at((*bb).stmts, write_i) };
+                            mir_copy_stmt(unsafe { mut_view(*dst_st) }, unsafe { view(*st) });
+                        }
+                        write_i = write_i + 1;
+                    }
+                    s = s + 1;
+                }
+                unsafe { (*bb).stmt_count = write_i; }
+                b = b + 1;
+            }
+            if !pass_hoisted {
+                break;
+            }
+            pass = pass + 1u32;
+        }
+        header = header + 1;
+    }
+    any_hoisted
+}
+
+fn o2_unsigned_type_max(thir: *const Thir, ty_v: u32) -> u64 {
+    if (thir as usize) == 0 || ty_v == 0u32 {
+        return 0u64;
+    }
+    let tid = TypeId { v: ty_v };
+    if !opt_type_is_int_scalar(thir, tid) || opt_type_is_signed(thir, tid) {
+        return 0u64;
+    }
+    let bits = opt_type_bits(thir, tid);
+    if bits == 0u32 || bits > 64u32 {
+        return 0u64;
+    }
+    opt_bit_mask(bits)
+}
+
+fn o2_op_unsigned_ub(
+    op: view<MirOperand>,
+    ty_v: u32,
+    n: usize,
+    b_has: *const u8,
+    b_ub: *const u64,
+    g_has: *const u8,
+    g_ub: *const u64,
+    g_def_bb: *const u32,
+    dom: *const u64,
+    cur_b: usize,
+    out_ub: mut_view<u64>
+) -> bool {
+    if op.kind == MIR_OP_CONST {
+        if op.constant.kind == MIR_CONST_INT && op.constant.ty.v == ty_v {
+            *out_ub = op.constant.val;
+            return true;
+        }
+        return false;
+    }
+    if (op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE) && op.place.proj_count == 0 {
+        let lv = op.place.local.v as usize;
+        if lv < n {
+            if (unsafe { *(b_has + lv) }) != 0u8 {
+                *out_ub = unsafe { *(((b_ub as usize) + (lv << 3)) as *const u64) };
+                return true;
+            }
+            if (unsafe { *(g_has + lv) }) != 0u8 {
+                let dbb = (unsafe { *pe_u32_at(g_def_bb as *mut u32, lv) }) as usize;
+                if cur_b != dbb && o2_dom_test(dom, cur_b, dbb) {
+                    *out_ub = unsafe { *(((g_ub as usize) + (lv << 3)) as *const u64) };
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn o2_prop_unsigned_bounds(
+    body: mut_view<MirBody>,
+    thir: *const Thir,
+    scratch: mut_view<Arena>
+) -> bool {
+    let bc = body.bb_count;
+    let n = body.local_count;
+    if (thir as usize) == 0 || bc < 2 || bc > O2_MAX_DOM_BBS || n == 0 || n > 512 {
+        return false;
+    }
+    let mut reach: *mut u8 = 0 as *mut u8;
+    let mut dom: *mut u64 = 0 as *mut u64;
+    if !o2_compute_reach_and_dom(view(*body), mut_view(*scratch), mut_view(reach), mut_view(dom)) {
+        return false;
+    }
+    let preds = arena_alloc_raw(mut_view(*scratch), bc << 2, 4) as *mut u32;
+    let mut b: usize = 0;
+    while b < bc {
+        unsafe { *pe_u32_at(preds, b) = 0u32; }
+        b = b + 1;
+    }
+    let mut p: usize = 0;
+    while p < bc {
+        if (unsafe { *(reach + p) }) != 0u8 {
+            b = 0;
+            while b < bc {
+                if o2_bb_has_edge(view(*body), p, b) {
+                    unsafe {
+                        let pp = pe_u32_at(preds, b);
+                        *pp = *pp + 1u32;
+                    }
+                }
+                b = b + 1;
+            }
+        }
+        p = p + 1;
+    }
+
+    let safe = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let total_wr = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    let mut l: usize = 0;
+    while l < n {
+        let lk = unsafe { (*mir_local_at(body.locals, l)).kind };
+        let ok: u8 = if l == 0 || lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS || lk == MIR_LOCAL_CONST { 0u8 } else { 1u8 };
+        let init_wr: u32 = if lk == MIR_LOCAL_ARG { 1u32 } else { 0u32 };
+        unsafe {
+            *(safe + l) = ok;
+            *pe_u32_at(total_wr, l) = init_wr;
+        }
+        l = l + 1;
+    }
+    b = 0;
+    while b < bc {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n {
+                    unsafe {
+                        let wp = pe_u32_at(total_wr, dl);
+                        *wp = *wp + 1u32;
+                    }
+                    if (unsafe { (*st).place.proj_count }) != 0 {
+                        unsafe { *(safe + dl) = 0u8; }
+                    }
+                }
+                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF && (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT {
+                    let rl = (unsafe { (*st).rvalue.place.local.v }) as usize;
+                    if rl < n { unsafe { *(safe + rl) = 0u8; } }
+                }
+            } else if sk == MIR_STMT_ATOMIC || sk == MIR_STMT_INLINE_ASM {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n { unsafe { *(safe + dl) = 0u8; } }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL &&
+           (unsafe { (*bb).terminator.has_destination }) {
+            let cl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+            if cl < n {
+                unsafe {
+                    let wp = pe_u32_at(total_wr, cl);
+                    *wp = *wp + 1u32;
+                    *(safe + cl) = 0u8;
+                }
+            }
+        }
+        b = b + 1;
+    }
+
+    // Collect up to 32 dominating unsigned `< C` guards: `(true_bb, local, ub_val)`.
+    let max_g: usize = 32;
+    let g_tbb = arena_alloc_raw(mut_view(*scratch), max_g << 2, 4) as *mut u32;
+    let g_loc = arena_alloc_raw(mut_view(*scratch), max_g << 2, 4) as *mut u32;
+    let g_ub_v = arena_alloc_raw(mut_view(*scratch), max_g << 3, 8) as *mut u64;
+    let g_dirty = arena_alloc_raw(mut_view(*scratch), max_g * bc, 1);
+    let mut g_cnt: usize = 0;
+
+    let queue = arena_alloc_raw(mut_view(*scratch), bc << 2, 4) as *mut u32;
+    p = 0;
+    while p < bc && g_cnt < max_g {
+        if (unsafe { *(reach + p) }) == 0u8 {
+            p = p + 1;
+            continue;
+        }
+        let bb_p = unsafe { mir_bb_at(body.bbs, p) };
+        if !(unsafe { (*bb_p).has_terminator }) || (unsafe { (*bb_p).terminator.kind }) != MIR_TERM_SWITCH_INT ||
+           (unsafe { (*bb_p).terminator.switch_count }) != 1 ||
+           (unsafe { (*bb_p).terminator.targets as usize }) == 0 ||
+           (unsafe { (*bb_p).terminator.values as usize }) == 0 {
+            p = p + 1;
+            continue;
+        }
+        let dk = unsafe { (*bb_p).terminator.discr.kind };
+        if (dk != MIR_OP_COPY && dk != MIR_OP_MOVE) || (unsafe { (*bb_p).terminator.discr.place.proj_count }) != 0 {
+            p = p + 1;
+            continue;
+        }
+        let cond_v = unsafe { (*bb_p).terminator.discr.place.local.v };
+        let val0 = unsafe { *mir_u64_at((*bb_p).terminator.values, 0) };
+        let tgt0 = (unsafe { (*mir_bb_id_at((*bb_p).terminator.targets, 0)).v }) as usize;
+        let ow = (unsafe { (*bb_p).terminator.otherwise.v }) as usize;
+        let mut true_bb: usize = bc;
+        if val0 == 1u64 {
+            true_bb = tgt0;
+        } else if val0 == 0u64 {
+            true_bb = ow;
+        }
+        if true_bb >= bc || true_bb == p || (unsafe { *pe_u32_at(preds, true_bb) }) != 1u32 {
+            p = p + 1;
+            continue;
+        }
+        let p_scnt = unsafe { (*bb_p).stmt_count };
+        let mut si = p_scnt;
+        let mut found = false;
+        let mut x_v: usize = 0;
+        let mut c_val: u64 = 0u64;
+        let mut lt_idx: usize = 0;
+        while si > 0 {
+            si = si - 1;
+            let st = unsafe { mir_stmt_at((*bb_p).stmts, si) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+               (unsafe { (*st).place.proj_count }) == 0 &&
+               (unsafe { (*st).place.local.v }) == cond_v {
+                if (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_BINARY_OP &&
+                   (unsafe { (*st).rvalue.bin_op }) == MIR_BINOP_LT {
+                    let lk = unsafe { (*st).rvalue.lhs.kind };
+                    let rk = unsafe { (*st).rvalue.rhs.kind };
+                    if (lk == MIR_OP_COPY || lk == MIR_OP_MOVE) && (unsafe { (*st).rvalue.lhs.place.proj_count }) == 0 &&
+                       rk == MIR_OP_CONST && (unsafe { (*st).rvalue.rhs.constant.kind }) == MIR_CONST_INT {
+                        let lx = (unsafe { (*st).rvalue.lhs.place.local.v }) as usize;
+                        if lx < n && (unsafe { *(safe + lx) }) != 0u8 {
+                            let lty_v = unsafe { (*mir_local_at(body.locals, lx)).ty.v };
+                            if o2_unsigned_type_max(thir, lty_v) > 0u64 &&
+                               (unsafe { (*st).rvalue.rhs.constant.ty.v }) == lty_v &&
+                               (unsafe { (*st).rvalue.rhs.constant.val }) > 0u64 {
+                                x_v = lx;
+                                c_val = unsafe { (*st).rvalue.rhs.constant.val };
+                                lt_idx = si;
+                                found = true;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if !found {
+            p = p + 1;
+            continue;
+        }
+        // Verify x_v not modified after lt_idx in p.
+        let mut killed = false;
+        let mut ki = lt_idx + 1;
+        while ki < p_scnt {
+            let st = unsafe { mir_stmt_at((*bb_p).stmts, ki) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN && ((unsafe { (*st).place.local.v }) as usize) == x_v {
+                killed = true;
+                break;
+            }
+            if (sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD) && ((unsafe { (*st).storage_local.v }) as usize) == x_v {
+                killed = true;
+                break;
+            }
+            ki = ki + 1;
+        }
+        if killed {
+            p = p + 1;
+            continue;
+        }
+        // Compute dirty blocks inside `dom(true_bb)`: any block reachable (inside `dom(true_bb)`)
+        // from a successor of a block in `dom(true_bb)` that writes `x_v`.
+        let dbase = ((g_dirty as usize) + (g_cnt * bc)) as *mut u8;
+        let mut zb: usize = 0;
+        while zb < bc {
+            unsafe { *(dbase + zb) = 0u8; }
+            zb = zb + 1;
+        }
+        let mut qhead: usize = 0;
+        let mut qtail: usize = 0;
+        let mut w: usize = 0;
+        while w < bc {
+            if (unsafe { *(reach + w) }) != 0u8 && o2_dom_test(dom as *const u64, w, true_bb) {
+                let wbb = unsafe { mir_bb_at(body.bbs, w) };
+                let mut w_writes = false;
+                let mut ws: usize = 0;
+                while ws < (unsafe { (*wbb).stmt_count }) {
+                    let wst = unsafe { mir_stmt_at((*wbb).stmts, ws) };
+                    let wsk = unsafe { (*wst).kind };
+                    if wsk == MIR_STMT_ASSIGN && ((unsafe { (*wst).place.local.v }) as usize) == x_v {
+                        w_writes = true;
+                        break;
+                    }
+                    ws = ws + 1;
+                }
+                if w_writes {
+                    let mut sc_b: usize = 0;
+                    while sc_b < bc {
+                        if o2_dom_test(dom as *const u64, sc_b, true_bb) && o2_bb_has_edge(view(*body), w, sc_b) &&
+                           (unsafe { *(dbase + sc_b) }) == 0u8 {
+                            unsafe {
+                                *(dbase + sc_b) = 1u8;
+                                *pe_u32_at(queue, qtail) = sc_b as u32;
+                            }
+                            qtail = qtail + 1;
+                        }
+                        sc_b = sc_b + 1;
+                    }
+                }
+            }
+            w = w + 1;
+        }
+        while qhead < qtail {
+            let cur = (unsafe { *pe_u32_at(queue, qhead) }) as usize;
+            qhead = qhead + 1;
+            let mut sc_b: usize = 0;
+            while sc_b < bc {
+                if o2_dom_test(dom as *const u64, sc_b, true_bb) && o2_bb_has_edge(view(*body), cur, sc_b) &&
+                   (unsafe { *(dbase + sc_b) }) == 0u8 {
+                    unsafe {
+                        *(dbase + sc_b) = 1u8;
+                        *pe_u32_at(queue, qtail) = sc_b as u32;
+                    }
+                    qtail = qtail + 1;
+                }
+                sc_b = sc_b + 1;
+            }
+        }
+        unsafe {
+            *pe_u32_at(g_tbb, g_cnt) = true_bb as u32;
+            *pe_u32_at(g_loc, g_cnt) = x_v as u32;
+            *(((g_ub_v as usize) + (g_cnt << 3)) as *mut u64) = c_val - 1u64;
+        }
+        g_cnt = g_cnt + 1;
+        p = p + 1;
+    }
+
+    if g_cnt == 0 {
+        return false;
+    }
+
+    // Single-def global upper bounds `(g_has[l], g_ub[l], g_def_bb[l])`.
+    let g_has = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let g_ub = arena_alloc_raw(mut_view(*scratch), n << 3, 8) as *mut u64;
+    let g_def_bb = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    let b_has = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let b_ub = arena_alloc_raw(mut_view(*scratch), n << 3, 8) as *mut u64;
+    let c_has = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let c_val = arena_alloc_raw(mut_view(*scratch), n << 3, 8) as *mut u64;
+    let gc_has = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let gc_val = arena_alloc_raw(mut_view(*scratch), n << 3, 8) as *mut u64;
+    let gc_bb = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    l = 0;
+    while l < n {
+        unsafe {
+            *(g_has + l) = 0u8;
+            *(((g_ub as usize) + (l << 3)) as *mut u64) = 0u64;
+            *pe_u32_at(g_def_bb, l) = 0u32;
+            *(gc_has + l) = 0u8;
+            *(((gc_val as usize) + (l << 3)) as *mut u64) = 0u64;
+            *pe_u32_at(gc_bb, l) = 0u32;
+        }
+        l = l + 1;
+    }
+
+    let bool_ty = opt_bool_type_id(thir);
+    let mut changed = false;
+    let mut pass: u32 = 0u32;
+    while pass < 2u32 {
+        b = 0;
+        while b < bc {
+            if (unsafe { *(reach + b) }) == 0u8 {
+                b = b + 1;
+                continue;
+            }
+            l = 0;
+            while l < n {
+                unsafe {
+                    *(b_has + l) = 0u8;
+                    *(c_has + l) = 0u8;
+                }
+                l = l + 1;
+            }
+            let mut gi: usize = 0;
+            while gi < g_cnt {
+                let tbb = (unsafe { *pe_u32_at(g_tbb, gi) }) as usize;
+                if o2_dom_test(dom as *const u64, b, tbb) && (unsafe { *(g_dirty + (gi * bc) + b) }) == 0u8 {
+                    let lv = (unsafe { *pe_u32_at(g_loc, gi) }) as usize;
+                    let uval = unsafe { *(((g_ub_v as usize) + (gi << 3)) as *const u64) };
+                    if (unsafe { *(b_has + lv) }) == 0u8 || uval < (unsafe { *(((b_ub as usize) + (lv << 3)) as *const u64) }) {
+                        unsafe {
+                            *(b_has + lv) = 1u8;
+                            *(((b_ub as usize) + (lv << 3)) as *mut u64) = uval;
+                        }
+                    }
+                }
+                gi = gi + 1;
+            }
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let mut s: usize = 0;
+            while s < (unsafe { (*bb).stmt_count }) {
+                let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+                let sk = unsafe { (*st).kind };
+                if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+                    let sl = (unsafe { (*st).storage_local.v }) as usize;
+                    if sl < n {
+                        unsafe {
+                            *(b_has + sl) = 0u8;
+                            *(c_has + sl) = 0u8;
+                        }
+                    }
+                    s = s + 1;
+                    continue;
+                }
+                if sk != MIR_STMT_ASSIGN || (unsafe { (*st).place.proj_count }) != 0 {
+                    if sk == MIR_STMT_ASSIGN {
+                        let dl = (unsafe { (*st).place.local.v }) as usize;
+                        if dl < n {
+                            unsafe {
+                                *(b_has + dl) = 0u8;
+                                *(c_has + dl) = 0u8;
+                            }
+                        }
+                    }
+                    s = s + 1;
+                    continue;
+                }
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                let rk = unsafe { (*st).rvalue.kind };
+                let mut dst_ty_v: u32 = 0u32;
+                if dl < n {
+                    dst_ty_v = unsafe { (*mir_local_at(body.locals, dl)).ty.v };
+                }
+                let mut new_has = false;
+                let mut new_ub: u64 = 0u64;
+
+                if rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+                    let bop = unsafe { (*st).rvalue.bin_op };
+                    if bop == MIR_BINOP_ADD || bop == MIR_BINOP_MUL {
+                        let mut op_ty_v: u32 = 0u32;
+                        let lk = unsafe { (*st).rvalue.lhs.kind };
+                        if lk == MIR_OP_CONST {
+                            op_ty_v = unsafe { (*st).rvalue.lhs.constant.ty.v };
+                        } else if (lk == MIR_OP_COPY || lk == MIR_OP_MOVE) && (unsafe { (*st).rvalue.lhs.place.proj_count }) == 0 {
+                            let ll = (unsafe { (*st).rvalue.lhs.place.local.v }) as usize;
+                            if ll < n { op_ty_v = unsafe { (*mir_local_at(body.locals, ll)).ty.v }; }
+                        }
+                        let tmax = o2_unsigned_type_max(thir, op_ty_v);
+                        if tmax > 0u64 {
+                            let mut lub: u64 = 0u64;
+                            let mut rub: u64 = 0u64;
+                            if o2_op_unsigned_ub(unsafe { view((*st).rvalue.lhs) }, op_ty_v, n, b_has as *const u8, b_ub as *const u64, g_has as *const u8, g_ub as *const u64, g_def_bb as *const u32, dom as *const u64, b, mut_view(lub)) &&
+                               o2_op_unsigned_ub(unsafe { view((*st).rvalue.rhs) }, op_ty_v, n, b_has as *const u8, b_ub as *const u64, g_has as *const u8, g_ub as *const u64, g_def_bb as *const u32, dom as *const u64, b, mut_view(rub)) {
+                                let mut safe_no_ovf = false;
+                                if bop == MIR_BINOP_ADD {
+                                    safe_no_ovf = lub <= tmax - rub;
+                                } else if bop == MIR_BINOP_MUL {
+                                    safe_no_ovf = rub == 0u64 || lub <= tmax / rub;
+                                }
+                                if safe_no_ovf {
+                                    let rty_v = if dst_ty_v != 0u32 { dst_ty_v } else { bool_ty.v };
+                                    unsafe {
+                                        let loc = (*st).location;
+                                        mir_rvalue_reset(mut_view((*st).rvalue), MIR_RVALUE_USE);
+                                        (*st).rvalue.use_op.kind = MIR_OP_CONST;
+                                        (*st).rvalue.use_op.location = loc;
+                                        mir_const_reset_vals(mut_view((*st).rvalue.use_op.constant), MIR_CONST_INT, rty_v, 0u64);
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if rk == MIR_RVALUE_BINARY_OP {
+                    let bop = unsafe { (*st).rvalue.bin_op };
+                    if bop == MIR_BINOP_LT {
+                        let mut op_ty_v: u32 = 0u32;
+                        let lk = unsafe { (*st).rvalue.lhs.kind };
+                        if lk == MIR_OP_CONST {
+                            op_ty_v = unsafe { (*st).rvalue.lhs.constant.ty.v };
+                        } else if (lk == MIR_OP_COPY || lk == MIR_OP_MOVE) && (unsafe { (*st).rvalue.lhs.place.proj_count }) == 0 {
+                            let ll = (unsafe { (*st).rvalue.lhs.place.local.v }) as usize;
+                            if ll < n { op_ty_v = unsafe { (*mir_local_at(body.locals, ll)).ty.v }; }
+                        }
+                        if o2_unsigned_type_max(thir, op_ty_v) > 0u64 {
+                            let mut has_rval = false;
+                            let mut rval: u64 = 0u64;
+                            let rk2 = unsafe { (*st).rvalue.rhs.kind };
+                            if rk2 == MIR_OP_CONST &&
+                               (unsafe { (*st).rvalue.rhs.constant.kind }) == MIR_CONST_INT &&
+                               (unsafe { (*st).rvalue.rhs.constant.ty.v }) == op_ty_v {
+                                has_rval = true;
+                                rval = unsafe { (*st).rvalue.rhs.constant.val };
+                            } else if (rk2 == MIR_OP_COPY || rk2 == MIR_OP_MOVE) && (unsafe { (*st).rvalue.rhs.place.proj_count }) == 0 {
+                                let rl = (unsafe { (*st).rvalue.rhs.place.local.v }) as usize;
+                                if rl < n && (unsafe { (*mir_local_at(body.locals, rl)).ty.v }) == op_ty_v {
+                                    if (unsafe { *(c_has + rl) }) != 0u8 {
+                                        has_rval = true;
+                                        rval = unsafe { *(((c_val as usize) + (rl << 3)) as *const u64) };
+                                    } else if (unsafe { *(gc_has + rl) }) != 0u8 {
+                                        let cbb = (unsafe { *pe_u32_at(gc_bb, rl) }) as usize;
+                                        if b != cbb && o2_dom_test(dom as *const u64, b, cbb) {
+                                            has_rval = true;
+                                            rval = unsafe { *(((gc_val as usize) + (rl << 3)) as *const u64) };
+                                        }
+                                    }
+                                }
+                            }
+                            let mut lub: u64 = 0u64;
+                            if has_rval &&
+                               o2_op_unsigned_ub(unsafe { view((*st).rvalue.lhs) }, op_ty_v, n, b_has as *const u8, b_ub as *const u64, g_has as *const u8, g_ub as *const u64, g_def_bb as *const u32, dom as *const u64, b, mut_view(lub)) &&
+                               lub < rval {
+                                let rty_v = if dst_ty_v != 0u32 { dst_ty_v } else { bool_ty.v };
+                                unsafe {
+                                    let loc = (*st).location;
+                                    mir_rvalue_reset(mut_view((*st).rvalue), MIR_RVALUE_USE);
+                                    (*st).rvalue.use_op.kind = MIR_OP_CONST;
+                                    (*st).rvalue.use_op.location = loc;
+                                    mir_const_reset_vals(mut_view((*st).rvalue.use_op.constant), MIR_CONST_INT, rty_v, 1u64);
+                                }
+                                changed = true;
+                            }
+                        }
+                    } else if bop == MIR_BINOP_ADD || bop == MIR_BINOP_MUL {
+                        let tmax = o2_unsigned_type_max(thir, dst_ty_v);
+                        if tmax > 0u64 {
+                            let mut lub: u64 = 0u64;
+                            let mut rub: u64 = 0u64;
+                            if o2_op_unsigned_ub(unsafe { view((*st).rvalue.lhs) }, dst_ty_v, n, b_has as *const u8, b_ub as *const u64, g_has as *const u8, g_ub as *const u64, g_def_bb as *const u32, dom as *const u64, b, mut_view(lub)) &&
+                               o2_op_unsigned_ub(unsafe { view((*st).rvalue.rhs) }, dst_ty_v, n, b_has as *const u8, b_ub as *const u64, g_has as *const u8, g_ub as *const u64, g_def_bb as *const u32, dom as *const u64, b, mut_view(rub)) {
+                                if bop == MIR_BINOP_ADD && lub <= tmax - rub {
+                                    new_has = true;
+                                    new_ub = lub + rub;
+                                } else if bop == MIR_BINOP_MUL && (rub == 0u64 || lub <= tmax / rub) {
+                                    new_has = true;
+                                    new_ub = lub * rub;
+                                }
+                            }
+                        }
+                    }
+                } else if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_CAST {
+                    let tmax = o2_unsigned_type_max(thir, dst_ty_v);
+                    if tmax > 0u64 {
+                        let mut uub: u64 = 0u64;
+                        let mut src_ty_v = dst_ty_v;
+                        let uk = unsafe { (*st).rvalue.use_op.kind };
+                        if uk == MIR_OP_CONST {
+                            src_ty_v = unsafe { (*st).rvalue.use_op.constant.ty.v };
+                        } else if (uk == MIR_OP_COPY || uk == MIR_OP_MOVE) && (unsafe { (*st).rvalue.use_op.place.proj_count }) == 0 {
+                            let ul = (unsafe { (*st).rvalue.use_op.place.local.v }) as usize;
+                            if ul < n { src_ty_v = unsafe { (*mir_local_at(body.locals, ul)).ty.v }; }
+                        }
+                        if o2_unsigned_type_max(thir, src_ty_v) > 0u64 &&
+                           o2_op_unsigned_ub(unsafe { view((*st).rvalue.use_op) }, src_ty_v, n, b_has as *const u8, b_ub as *const u64, g_has as *const u8, g_ub as *const u64, g_def_bb as *const u32, dom as *const u64, b, mut_view(uub)) &&
+                           uub <= tmax {
+                            new_has = true;
+                            new_ub = uub;
+                        }
+                    }
+                }
+
+                if dl < n {
+                    if rk == MIR_RVALUE_USE && (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_CONST &&
+                       (unsafe { (*st).rvalue.use_op.constant.kind }) == MIR_CONST_INT {
+                        let cv = unsafe { (*st).rvalue.use_op.constant.val };
+                        unsafe {
+                            *(c_has + dl) = 1u8;
+                            *(((c_val as usize) + (dl << 3)) as *mut u64) = cv;
+                        }
+                        if (unsafe { *pe_u32_at(total_wr, dl) }) == 1u32 && (unsafe { *(safe + dl) }) != 0u8 {
+                            unsafe {
+                                *(gc_has + dl) = 1u8;
+                                *(((gc_val as usize) + (dl << 3)) as *mut u64) = cv;
+                                *pe_u32_at(gc_bb, dl) = b as u32;
+                            }
+                        }
+                    } else {
+                        unsafe { *(c_has + dl) = 0u8; }
+                    }
+                    if new_has {
+                        unsafe {
+                            *(b_has + dl) = 1u8;
+                            *(((b_ub as usize) + (dl << 3)) as *mut u64) = new_ub;
+                        }
+                        if (unsafe { *pe_u32_at(total_wr, dl) }) == 1u32 && (unsafe { *(safe + dl) }) != 0u8 {
+                            unsafe {
+                                *(g_has + dl) = 1u8;
+                                *(((g_ub as usize) + (dl << 3)) as *mut u64) = new_ub;
+                                *pe_u32_at(g_def_bb, dl) = b as u32;
+                            }
+                        }
+                    } else {
+                        unsafe { *(b_has + dl) = 0u8; }
+                    }
+                }
+                s = s + 1;
+            }
+            b = b + 1;
+        }
+        pass = pass + 1u32;
+    }
+    changed
+}
+
+// T799t: Intra-block `&x` -> `*r` folding (`y = copy (*r)` -> `y = copy x`) when `r` holds a
+// shared borrow of a non-mut-borrowed scalar local `x` with no intervening write to `x`.
+// Eliminates stack escapes introduced by inlined `view<Self>` trait methods (e.g., `Better.better`).
+fn o2_fold_ref_deref(
+    body: mut_view<MirBody>,
+    thir: *const Thir,
+    scratch: mut_view<Arena>
+) -> bool {
+    let n = body.local_count;
+    if (thir as usize) == 0 || n == 0 || body.bb_count == 0 || (body.bbs as usize) == 0 {
+        return false;
+    }
+    let can_src = arena_alloc_raw(mut_view(*scratch), n, 1);
+    let mut l: usize = 0;
+    while l < n {
+        let ld = unsafe { mir_local_at(body.locals, l) };
+        let lk = unsafe { (*ld).kind };
+        let ty_v = unsafe { (*ld).ty.v };
+        let ok = lk != MIR_LOCAL_STATIC && lk != MIR_LOCAL_TLS && lk != MIR_LOCAL_CONST &&
+                 (opt_type_is_int_scalar(thir, TypeId { v: ty_v }) || opt_type_is_bool(thir, TypeId { v: ty_v }));
+        unsafe { *(can_src + l) = if ok { 1u8 } else { 0u8 }; }
+        l = l + 1;
+    }
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_REF &&
+               (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_MUT {
+                let rl = (unsafe { (*st).rvalue.place.local.v }) as usize;
+                if rl < n { unsafe { *(can_src + rl) = 0u8; } }
+            } else if sk == MIR_STMT_ATOMIC || sk == MIR_STMT_INLINE_ASM {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n { unsafe { *(can_src + dl) = 0u8; } }
+            }
+            s = s + 1;
+        }
+        b = b + 1;
+    }
+
+    let ref_tgt = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    let none: u32 = 0xFFFFFFFFu32;
+    let mut changed = false;
+    b = 0;
+    while b < body.bb_count {
+        l = 0;
+        while l < n {
+            unsafe { *pe_u32_at(ref_tgt, l) = none; }
+            l = l + 1;
+        }
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if opt_stmt_is_sync_barrier(unsafe { view(*st) }) {
+                l = 0;
+                while l < n {
+                    unsafe { *pe_u32_at(ref_tgt, l) = none; }
+                    l = l + 1;
+                }
+                s = s + 1;
+                continue;
+            }
+            if sk == MIR_STMT_STORAGE_LIVE || sk == MIR_STMT_STORAGE_DEAD {
+                let sl = (unsafe { (*st).storage_local.v }) as usize;
+                if sl < n {
+                    unsafe { *pe_u32_at(ref_tgt, sl) = none; }
+                    let mut k: usize = 0;
+                    while k < n {
+                        if (unsafe { *pe_u32_at(ref_tgt, k) }) == (sl as u32) {
+                            unsafe { *pe_u32_at(ref_tgt, k) = none; }
+                        }
+                        k = k + 1;
+                    }
+                }
+                s = s + 1;
+                continue;
+            }
+            if sk == MIR_STMT_ASSIGN {
+                let rk = unsafe { (*st).rvalue.kind };
+                if rk == MIR_RVALUE_USE {
+                    let uk = unsafe { (*st).rvalue.use_op.kind };
+                    if (uk == MIR_OP_COPY || uk == MIR_OP_MOVE) &&
+                       (unsafe { (*st).rvalue.use_op.place.proj_count }) == 1 &&
+                       (unsafe { (*st).rvalue.use_op.place.projs as usize }) != 0 {
+                        let pr = unsafe { mir_proj_at((*st).rvalue.use_op.place.projs, 0) };
+                        if (unsafe { (*pr).kind }) == MIR_PROJ_DEREF {
+                            let rl = (unsafe { (*st).rvalue.use_op.place.local.v }) as usize;
+                            if rl < n {
+                                let tgt = unsafe { *pe_u32_at(ref_tgt, rl) };
+                                if tgt != none {
+                                    unsafe {
+                                        (*st).rvalue.use_op.kind = MIR_OP_COPY;
+                                        (*st).rvalue.use_op.place.local.v = tgt;
+                                        (*st).rvalue.use_op.place.proj_count = 0;
+                                        (*st).rvalue.use_op.place.projs = 0 as *mut MirProjection;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n {
+                    // Invalidate any ref pointing to dl (if dl is written).
+                    let mut k: usize = 0;
+                    while k < n {
+                        if (unsafe { *pe_u32_at(ref_tgt, k) }) == (dl as u32) {
+                            unsafe { *pe_u32_at(ref_tgt, k) = none; }
+                        }
+                        k = k + 1;
+                    }
+                    let mut new_tgt = none;
+                    if (unsafe { (*st).place.proj_count }) == 0 {
+                        if rk == MIR_RVALUE_REF && (unsafe { (*st).rvalue.borrow_kind }) == MIR_BORROW_SHARED &&
+                           (unsafe { (*st).rvalue.place.proj_count }) == 0 {
+                            let sl = (unsafe { (*st).rvalue.place.local.v }) as usize;
+                            if sl < n && (unsafe { *(can_src + sl) }) != 0u8 {
+                                new_tgt = sl as u32;
+                            }
+                        } else if rk == MIR_RVALUE_USE {
+                            let uk = unsafe { (*st).rvalue.use_op.kind };
+                            if (uk == MIR_OP_COPY || uk == MIR_OP_MOVE) && (unsafe { (*st).rvalue.use_op.place.proj_count }) == 0 {
+                                let sl = (unsafe { (*st).rvalue.use_op.place.local.v }) as usize;
+                                if sl < n {
+                                    new_tgt = unsafe { *pe_u32_at(ref_tgt, sl) };
+                                }
+                            }
+                        }
+                    }
+                    unsafe { *pe_u32_at(ref_tgt, dl) = new_tgt; }
+                }
+            }
+            s = s + 1;
+        }
+        b = b + 1;
+    }
+    changed
+}
+
+// T799t: Fuses `_tmp = aggregate(...); _dst = copy/move _tmp` into `_dst = aggregate(...)` when `_tmp`
+// is a single-def, single-use temporary. Eliminates redundant 8B aggregate copies (and store-forwarding
+// stalls) left behind after inlining `Option<T>` / small-struct returning functions.
+fn o2_fuse_agg_copy(body: mut_view<MirBody>, scratch: mut_view<Arena>) -> bool {
+    let n = body.local_count;
+    let bc = body.bb_count;
+    if n == 0 || bc == 0 || (body.bbs as usize) == 0 {
+        return false;
+    }
+    let uses = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    let defs = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    let mut l: usize = 0;
+    while l < n {
+        unsafe {
+            *pe_u32_at(uses, l) = 0u32;
+            *pe_u32_at(defs, l) = 0u32;
+        }
+        l = l + 1;
+    }
+    let mut b: usize = 0;
+    while b < bc {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let sk = unsafe { (*st).kind };
+            if sk == MIR_STMT_ASSIGN {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n {
+                    unsafe {
+                        let dp = pe_u32_at(defs, dl);
+                        *dp = *dp + 1u32;
+                    }
+                    if (unsafe { (*st).place.proj_count }) != 0 {
+                        unsafe {
+                            let up = pe_u32_at(uses, dl);
+                            *up = *up + 2u32;
+                        }
+                    }
+                }
+                opt_count_rvalue_uses(unsafe { view((*st).rvalue) }, uses, n);
+            } else if sk != MIR_STMT_STORAGE_LIVE && sk != MIR_STMT_STORAGE_DEAD {
+                let dl = (unsafe { (*st).place.local.v }) as usize;
+                if dl < n {
+                    unsafe {
+                        let up = pe_u32_at(uses, dl);
+                        *up = *up + 2u32;
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) {
+            let tk = unsafe { (*bb).terminator.kind };
+            if tk == MIR_TERM_SWITCH_INT {
+                opt_count_operand_uses(unsafe { view((*bb).terminator.discr) }, uses, n);
+            } else if tk == MIR_TERM_ASSERT {
+                opt_count_operand_uses(unsafe { view((*bb).terminator.cond) }, uses, n);
+            } else if tk == MIR_TERM_CALL {
+                opt_count_operand_uses(unsafe { view((*bb).terminator.func) }, uses, n);
+                let mut a: usize = 0;
+                while a < (unsafe { (*bb).terminator.arg_count }) && (unsafe { (*bb).terminator.args as usize }) != 0 {
+                    let ao = unsafe { mir_op_at((*bb).terminator.args, a) };
+                    opt_count_operand_uses(unsafe { view(*ao) }, uses, n);
+                    a = a + 1;
+                }
+                if (unsafe { (*bb).terminator.has_destination }) {
+                    let cl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+                    if cl < n {
+                        unsafe {
+                            let dp = pe_u32_at(defs, cl);
+                            *dp = *dp + 2u32;
+                        }
+                    }
+                }
+            } else if tk == MIR_TERM_DROP {
+                let dl = (unsafe { (*bb).terminator.drop_place.local.v }) as usize;
+                if dl < n {
+                    unsafe {
+                        let up = pe_u32_at(uses, dl);
+                        *up = *up + 2u32;
+                    }
+                }
+            }
+        }
+        b = b + 1;
+    }
+
+    let mut changed = false;
+    b = 0;
+    while b < bc {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let scnt = unsafe { (*bb).stmt_count };
+        if scnt < 2 {
+            b = b + 1;
+            continue;
+        }
+        let mut s: usize = 0;
+        let mut wi: usize = 0;
+        while s < scnt {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            let mut fused = false;
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+               (unsafe { (*st).place.proj_count }) == 0 &&
+               (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE {
+                let tmp_l = (unsafe { (*st).place.local.v }) as usize;
+                if tmp_l > 0 && tmp_l < n &&
+                   (unsafe { (*mir_local_at(body.locals, tmp_l)).kind }) == MIR_LOCAL_TEMP &&
+                   (unsafe { *pe_u32_at(defs, tmp_l) }) == 1u32 &&
+                   (unsafe { *pe_u32_at(uses, tmp_l) }) == 1u32 {
+                    // Scan forward across StorageLive/StorageDead markers to find `_dst = copy/move _tmp`.
+                    let mut s2 = s + 1;
+                    while s2 < scnt {
+                        let k2 = unsafe { (*mir_stmt_at((*bb).stmts, s2)).kind };
+                        if k2 == MIR_STMT_STORAGE_LIVE || k2 == MIR_STMT_STORAGE_DEAD {
+                            s2 = s2 + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if s2 < scnt {
+                        let st2 = unsafe { mir_stmt_at((*bb).stmts, s2) };
+                        if (unsafe { (*st2).kind }) == MIR_STMT_ASSIGN &&
+                           (unsafe { (*st2).place.proj_count }) == 0 &&
+                           (unsafe { (*st2).rvalue.kind }) == MIR_RVALUE_USE {
+                            let uk = unsafe { (*st2).rvalue.use_op.kind };
+                            if (uk == MIR_OP_COPY || uk == MIR_OP_MOVE) &&
+                               (unsafe { (*st2).rvalue.use_op.place.proj_count }) == 0 &&
+                               ((unsafe { (*st2).rvalue.use_op.place.local.v }) as usize) == tmp_l {
+                                let dst_l = unsafe { (*st2).place.local.v };
+                                let mut dst_safe = (dst_l as usize) < n &&
+                                    (unsafe { (*mir_local_at(body.locals, dst_l as usize)).ty.v }) ==
+                                    (unsafe { (*mir_local_at(body.locals, tmp_l)).ty.v });
+                                if dst_safe {
+                                    // Verify `dst_l` has no StorageLive/StorageDead marker between `s` and `s2`.
+                                    let mut mk = s + 1;
+                                    while mk < s2 {
+                                        if (unsafe { (*mir_stmt_at((*bb).stmts, mk)).storage_local.v }) == dst_l {
+                                            dst_safe = false;
+                                            break;
+                                        }
+                                        mk = mk + 1;
+                                    }
+                                }
+                                if dst_safe {
+                                    // Verify `dst_l` is not referenced by any operand of `(*st).rvalue`.
+                                    let oc = unsafe { (*st).rvalue.operand_count };
+                                    let mut oi: usize = 0;
+                                    while oi < oc && (unsafe { (*st).rvalue.operands as usize }) != 0 {
+                                        let op = unsafe { mir_op_at((*st).rvalue.operands, oi) };
+                                        let opk = unsafe { (*op).kind };
+                                        if opk == MIR_OP_COPY || opk == MIR_OP_MOVE {
+                                            if (unsafe { (*op).place.local.v }) == dst_l {
+                                                dst_safe = false;
+                                                break;
+                                            }
+                                            let pc = unsafe { (*op).place.proj_count };
+                                            let mut pi: usize = 0;
+                                            while pi < pc && (unsafe { (*op).place.projs as usize }) != 0 {
+                                                let pr = unsafe { mir_proj_at((*op).place.projs, pi) };
+                                                let prk = unsafe { (*pr).kind };
+                                                if prk == MIR_PROJ_INDEX && (unsafe { (*pr).index_local.v }) == dst_l {
+                                                    dst_safe = false;
+                                                    break;
+                                                }
+                                                if prk == MIR_PROJ_SUB_SLICE {
+                                                    if ((unsafe { (*pr).has_from }) && (unsafe { (*pr).from_local.v }) == dst_l) ||
+                                                       ((unsafe { (*pr).has_to }) && (unsafe { (*pr).to_local.v }) == dst_l) {
+                                                        dst_safe = false;
+                                                        break;
+                                                    }
+                                                }
+                                                pi = pi + 1;
+                                            }
+                                            if !dst_safe { break; }
+                                        }
+                                        oi = oi + 1;
+                                    }
+                                }
+                                if dst_safe {
+                                    unsafe { (*st).place.local.v = dst_l; }
+                                    if wi != s {
+                                        let dst_st = unsafe { mir_stmt_at((*bb).stmts, wi) };
+                                        mir_copy_stmt(unsafe { mut_view(*dst_st) }, unsafe { view(*st) });
+                                    }
+                                    wi = wi + 1;
+                                    // Preserve any intervening StorageLive/StorageDead markers (except for tmp_l).
+                                    let mut k = s + 1;
+                                    while k < s2 {
+                                        let m_st = unsafe { mir_stmt_at((*bb).stmts, k) };
+                                        if ((unsafe { (*m_st).storage_local.v }) as usize) != tmp_l {
+                                            if wi != k {
+                                                let dst_st = unsafe { mir_stmt_at((*bb).stmts, wi) };
+                                                mir_copy_stmt(unsafe { mut_view(*dst_st) }, unsafe { view(*m_st) });
+                                            }
+                                            wi = wi + 1;
+                                        }
+                                        k = k + 1;
+                                    }
+                                    s = s2 + 1;
+                                    fused = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !fused {
+                if wi != s {
+                    let dst_st = unsafe { mir_stmt_at((*bb).stmts, wi) };
+                    mir_copy_stmt(unsafe { mut_view(*dst_st) }, unsafe { view(*st) });
+                }
+                wi = wi + 1;
+                s = s + 1;
+            }
+        }
+        unsafe { (*bb).stmt_count = wi; }
+        b = b + 1;
+    }
+    changed
+}
+
+// T799t: Jump-threads `goto bb_match` when `bb` constructs `_d = aggregate(variant#v, ...)` and
+// `bb_match` immediately dispatches on `discriminant(_d)` via `switchInt` (with a dead tag temp).
+fn o2_thread_enum_switch(body: mut_view<MirBody>, scratch: mut_view<Arena>) -> bool {
+    let n = body.local_count;
+    let bc = body.bb_count;
+    if n == 0 || bc < 2 || (body.bbs as usize) == 0 {
+        return false;
+    }
+    let uses = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+    let mut l: usize = 0;
+    while l < n {
+        unsafe { *pe_u32_at(uses, l) = 0u32; }
+        l = l + 1;
+    }
+    let mut b: usize = 0;
+    while b < bc {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let mut s: usize = 0;
+        while s < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                opt_count_rvalue_uses(unsafe { view((*st).rvalue) }, uses, n);
+            }
+            s = s + 1;
+        }
+        if (unsafe { (*bb).has_terminator }) {
+            let tk = unsafe { (*bb).terminator.kind };
+            if tk == MIR_TERM_SWITCH_INT {
+                opt_count_operand_uses(unsafe { view((*bb).terminator.discr) }, uses, n);
+            } else if tk == MIR_TERM_ASSERT {
+                opt_count_operand_uses(unsafe { view((*bb).terminator.cond) }, uses, n);
+            } else if tk == MIR_TERM_CALL {
+                opt_count_operand_uses(unsafe { view((*bb).terminator.func) }, uses, n);
+                let mut a: usize = 0;
+                while a < (unsafe { (*bb).terminator.arg_count }) && (unsafe { (*bb).terminator.args as usize }) != 0 {
+                    let ao = unsafe { mir_op_at((*bb).terminator.args, a) };
+                    opt_count_operand_uses(unsafe { view(*ao) }, uses, n);
+                    a = a + 1;
+                }
+            }
+        }
+        b = b + 1;
+    }
+
+    let mut changed = false;
+    b = 0;
+    while b < bc {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        if !(unsafe { (*bb).has_terminator }) || (unsafe { (*bb).terminator.kind }) != MIR_TERM_GOTO {
+            b = b + 1;
+            continue;
+        }
+        let m = (unsafe { (*bb).terminator.goto_target.v }) as usize;
+        if m >= bc || m == b {
+            b = b + 1;
+            continue;
+        }
+        let mbb = unsafe { mir_bb_at(body.bbs, m) };
+        if (unsafe { (*mbb).stmt_count }) != 1 || !(unsafe { (*mbb).has_terminator }) ||
+           (unsafe { (*mbb).terminator.kind }) != MIR_TERM_SWITCH_INT {
+            b = b + 1;
+            continue;
+        }
+        let mst = unsafe { mir_stmt_at((*mbb).stmts, 0) };
+        if (unsafe { (*mst).kind }) != MIR_STMT_ASSIGN ||
+           (unsafe { (*mst).place.proj_count }) != 0 ||
+           (unsafe { (*mst).rvalue.kind }) != MIR_RVALUE_DISCRIMINANT ||
+           (unsafe { (*mst).rvalue.place.proj_count }) != 0 {
+            b = b + 1;
+            continue;
+        }
+        let tag_l = (unsafe { (*mst).place.local.v }) as usize;
+        let enum_l = unsafe { (*mst).rvalue.place.local.v };
+        let dk = unsafe { (*mbb).terminator.discr.kind };
+        if tag_l >= n || (unsafe { *pe_u32_at(uses, tag_l) }) != 1u32 ||
+           (dk != MIR_OP_COPY && dk != MIR_OP_MOVE) ||
+           (unsafe { (*mbb).terminator.discr.place.proj_count }) != 0 ||
+           ((unsafe { (*mbb).terminator.discr.place.local.v }) as usize) != tag_l {
+            b = b + 1;
+            continue;
+        }
+        // Scan `bb` backwards for `_enum = aggregate(variant#v, ...)`.
+        let mut si = unsafe { (*bb).stmt_count };
+        let mut found = false;
+        let mut var_idx: u64 = 0u64;
+        while si > 0 {
+            si = si - 1;
+            let st = unsafe { mir_stmt_at((*bb).stmts, si) };
+            let sk = unsafe { (*st).kind };
+            if opt_stmt_is_sync_barrier(unsafe { view(*st) }) {
+                break;
+            }
+            if sk == MIR_STMT_ASSIGN && (unsafe { (*st).place.local.v }) == enum_l {
+                if (unsafe { (*st).place.proj_count }) == 0 && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE {
+                    var_idx = (unsafe { (*st).rvalue.variant_idx }) as u64;
+                    found = true;
+                }
+                break;
+            }
+        }
+        if !found {
+            b = b + 1;
+            continue;
+        }
+        let mut next_bb = unsafe { (*mbb).terminator.otherwise.v };
+        let sc = unsafe { (*mbb).terminator.switch_count };
+        let mut k: usize = 0;
+        while k < sc && (unsafe { (*mbb).terminator.values as usize }) != 0 && (unsafe { (*mbb).terminator.targets as usize }) != 0 {
+            if (unsafe { *mir_u64_at((*mbb).terminator.values, k) }) == var_idx {
+                next_bb = unsafe { (*mir_bb_id_at((*mbb).terminator.targets, k)).v };
+                break;
+            }
+            k = k + 1;
+        }
+        if (next_bb as usize) < bc && (next_bb as usize) != m {
+            unsafe { (*bb).terminator.goto_target.v = next_bb; }
+            changed = true;
+        }
+        b = b + 1;
+    }
+    changed
+}
+
 // Runs the `-O2` MIR optimization pipeline on top of `-O1`:
 //   1. Constant div/rem overflow folding and always-true `MIR_TERM_ASSERT` folding.
 //   2. Extended CFG simplification with single-predecessor linear block merging (`opt_cfg_simplify_with_merge`).
@@ -1801,16 +3631,21 @@ pub fn opt_run_o2_in_arena(
     while round < 3u32 {
         let c1 = o2_fold_const_div_overflows(mut_view(*body), thir);
         let c2 = o2_prop_lt_guards(mut_view(*body), thir, mut_view(*opt_scratch));
-        let c3 = if c1 || c2 { opt_const_fold_in_arena(mut_view(*body), thir, mut_view(*opt_scratch)) } else { false };
+        let c2b = o2_prop_unsigned_bounds(mut_view(*body), thir, mut_view(*opt_scratch));
+        let c3 = if c1 || c2 || c2b { opt_const_fold_in_arena(mut_view(*body), thir, mut_view(*opt_scratch)) } else { false };
         let c4 = o2_fold_const_asserts(mut_view(*body));
         let c5 = opt_cfg_simplify_with_merge(mut_view(*body), mut_view(*body_arena));
+        let c5b = o2_fold_ref_deref(mut_view(*body), thir, mut_view(*opt_scratch));
+        let c5c = o2_fuse_agg_copy(mut_view(*body), mut_view(*opt_scratch));
+        let c5d = o2_thread_enum_switch(mut_view(*body), mut_view(*opt_scratch));
         let c6 = o2_local_cse_and_copy_prop(mut_view(*body), thir, mut_view(*opt_scratch));
-        let c7 = if c6 || c4 || c5 { opt_const_fold_in_arena(mut_view(*body), thir, mut_view(*opt_scratch)) } else { false };
+        let c6b = o2_licm_mir(mut_view(*body), mut_view(*body_arena), mut_view(*opt_scratch));
+        let c7 = if c5b || c5c || c5d || c6 || c6b || c4 || c5 { opt_const_fold_in_arena(mut_view(*body), thir, mut_view(*opt_scratch)) } else { false };
         let c8 = opt_dce_in_arena(mut_view(*body), mut_view(*opt_scratch));
         if verify_each {
             verify_mir(view(*body), thir, mut_view(*sink), fn_item);
         }
-        if !c1 && !c2 && !c3 && !c4 && !c5 && !c6 && !c7 && !c8 {
+        if !c1 && !c2 && !c2b && !c3 && !c4 && !c5 && !c5b && !c5c && !c5d && !c6 && !c6b && !c7 && !c8 {
             break;
         }
         round = round + 1u32;
