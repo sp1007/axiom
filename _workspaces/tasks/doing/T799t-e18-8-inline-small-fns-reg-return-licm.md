@@ -10,7 +10,7 @@ depends: [T799s]
 priority: 13
 status: doing
 attempts: 1
-paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/opt, compiler/driver/stages/objemit.ax, tests/run/opt_inline_loops]
+paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/opt, compiler/driver/stages/objemit.ax, tests/run/opt_inline_loops, tests/mc/isel_peephole/isel_peephole_mi.mi]
 spec: [spec/SPEC-76-perf-tuning-contract.md, _workspaces/reports/T799j-codegen.md]
 covers: [REQ-OPT-292, REQ-OPT-293, REQ-OPT-294]
 timeout_min: 300

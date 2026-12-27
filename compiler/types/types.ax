@@ -29,6 +29,7 @@ use compiler.hir.hir.X64_FEATURE_BASELINE
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 @intrinsic fn wrapping_add_u64(a: u64, b: u64) -> u64 {
     let a_lo = a & 0xFFFFFFFFu64;
     let b_lo = b & 0xFFFFFFFFu64;
@@ -114,6 +115,9 @@ pub const TY_VECTOR: u8 = 57u8;
 pub const TY_MASK: u8 = 58u8;
 // T464: callee type of an `@intrinsic fn simd_*` declaration; the call is typed by `tc_check_simd_call`.
 pub const TY_BUILTIN_SIMD: u8 = 59u8;
+// T599 (E14.6, REQ-CORE-2177): associated type projection `<pointee as def<args...>>.name`.
+// Never compares equal to `TY_PARAM`; normalized to the impl's associated type once `pointee` is concrete.
+pub const TY_ASSOC: u8 = 61u8;
 
 pub const CAP_COPY: u8 = 0u8;
 pub const CAP_VIEW: u8 = 1u8;
@@ -166,7 +170,6 @@ pub struct AxType {
     pub abi: StrId,
     pub name: StrId,
     pub param_index: u32,
-    pub var_id: u32,
     pub closure_id: u32,
     pub fn_sym: u32,
     pub pointee: TypeId,
@@ -269,6 +272,9 @@ pub struct TypeInterner {
     // T558a (SPEC-10 AXS-OWN-003): generic parameters known to be `Copy` in the body under ownership checking
     // (`type_param_copy_bit`); 0 outside such a check, so a bare parameter is not `Copy`.
     pub copy_scope: u32,
+    // T599: associated type projections (`TY_ASSOC`) with a `Copy` bound in scope (`where T.Item: Copy`).
+    pub copy_assoc_args: *mut TypeId,
+    pub copy_assoc_count: usize,
     // T558r (ADR-0070 D5): true once `own_decide_captures` has run and capture modes are no longer open in typeck.
     pub captures_final: bool,
 }
@@ -366,6 +372,8 @@ pub struct Thir {
     // T558a: fn symbol -> generic parameters (`type_param_copy_bit`) with a `Copy` bound in scope, filled by
     // `compiler.own.unsafe.unsafe_check`. A function without such a parameter has no entry.
     pub copy_scopes: PtrU32Map,
+    // T599: fn symbol -> associated type projections (`TY_ASSOC`) with a `Copy` bound in scope (`where T.Item: Copy`).
+    pub copy_assoc_scopes: PtrSubstMap,
     // T558a: fn body -> the generic function it belongs to, for the functions in `copy_scopes`. An instance shares the
     // body, so an error in an instance can name the function and its type arguments.
     pub copy_items: PtrItemMap,
@@ -484,7 +492,6 @@ pub fn ax_type_reset(t: mut_view<AxType>, kind: u8) {
     t.abi.v = 0u32;
     t.name.v = 0u32;
     t.param_index = 0u32;
-    t.var_id = 0u32;
     t.closure_id = 0u32;
     t.fn_sym = 0u32;
     t.pointee.v = 0u32;
@@ -521,7 +528,6 @@ pub fn copy_ax_type_into(dst: mut_view<AxType>, src: view<AxType>) {
     dst.abi.v = src.abi.v;
     dst.name.v = src.name.v;
     dst.param_index = src.param_index;
-    dst.var_id = src.var_id;
     dst.closure_id = src.closure_id;
     dst.fn_sym = src.fn_sym;
     dst.pointee.v = src.pointee.v;
@@ -584,9 +590,7 @@ pub fn key_hash_type(k: view<AxType>) -> u64 {
             h = hash_combine(h, hash_u32(pv));
             i = i + 1;
         }
-    } else if k.kind == TY_INT_VAR || k.kind == TY_VAR || k.kind == TY_FLOAT_VAR {
-        h = hash_combine(h, hash_u32(k.var_id));
-    } else if k.kind == TY_PARAM {
+    } else if k.kind == TY_INT_VAR || k.kind == TY_VAR || k.kind == TY_FLOAT_VAR || k.kind == TY_PARAM {
         h = hash_combine(h, hash_u32(k.param_index));
     } else if k.kind == TY_PTR {
         let m_flag: u32 = if k.is_mut { 1u32 } else { 0u32 };
@@ -629,6 +633,16 @@ pub fn key_hash_type(k: view<AxType>) -> u64 {
         }
     } else if k.kind == TY_CLOSURE {
         h = hash_combine(h, hash_u32(k.closure_id));
+    } else if k.kind == TY_ASSOC {
+        h = hash_combine(h, hash_u32(k.pointee.v));
+        h = hash_combine(h, hash_u64((k.captures as usize) as u64));
+        h = hash_combine(h, hash_u32(k.name.v));
+        let mut i: usize = 0;
+        while (i < k.arg_count) {
+            let av = unsafe { (*typeid_at(k.args, i)).v };
+            h = hash_combine(h, hash_u32(av));
+            i = i + 1;
+        }
     }
     h
 }
@@ -655,10 +669,7 @@ pub fn key_eq_type(a: view<AxType>, b: view<AxType>) -> bool {
         }
         return true;
     }
-    if a.kind == TY_INT_VAR || a.kind == TY_VAR || a.kind == TY_FLOAT_VAR {
-        return a.var_id == b.var_id;
-    }
-    if a.kind == TY_PARAM {
+    if a.kind == TY_INT_VAR || a.kind == TY_VAR || a.kind == TY_FLOAT_VAR || a.kind == TY_PARAM {
         return a.param_index == b.param_index;
     }
     if a.kind == TY_PTR {
@@ -696,6 +707,22 @@ pub fn key_eq_type(a: view<AxType>, b: view<AxType>) -> bool {
             return false;
         }
         if a.arg_count != b.arg_count {
+            return false;
+        }
+        let mut i: usize = 0;
+        while (i < a.arg_count) {
+            let aa = unsafe { (*typeid_at(a.args, i)).v };
+            let ab = unsafe { (*typeid_at(b.args, i)).v };
+            if aa != ab {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if a.kind == TY_ASSOC {
+        if a.pointee.v != b.pointee.v || (a.captures as usize) != (b.captures as usize) || a.name.v != b.name.v ||
+           a.arg_count != b.arg_count {
             return false;
         }
         let mut i: usize = 0;
@@ -988,6 +1015,12 @@ pub fn intern_type(ti: mut_view<TypeInterner>, ty: view<AxType>) -> TypeId {
             }
         }
     }
+    if ty.kind == TY_ASSOC && ty.arg_count > 0 {
+        unsafe {
+            let dup_args = arena_dup_typeids(mut_view(ti.arena), ty.args, ty.arg_count);
+            (*new_type).args = dup_args;
+        }
+    }
     let idx = interner_push_ptr(mut_view(*ti), new_type);
     let id_v = (idx + 1) as u32;
     typemap_insert(mut_view(ti.map), new_type, TypeId { v: id_v });
@@ -1159,11 +1192,48 @@ pub fn intern_param_ty(ti: mut_view<TypeInterner>, name: StrId, index: u32) -> T
     intern_type(mut_view(*ti), unsafe { view(*sp) })
 }
 
+// T599: trait item for `TY_ASSOC`, stored in the unused `captures` pointer slot so `size_of<AxType>()` is unchanged
+// and `def` remains null (avoiding confusion with concrete `HIR_ITEM_TRAIT` types in erasure/verifier checks).
+pub fn ax_type_assoc_trait(t: *const AxType) -> *const HirItem {
+    if (t as usize) == 0 {
+        return 0 as *const HirItem;
+    }
+    unsafe { (*t).captures as *const HirItem }
+}
+
+pub fn ax_type_set_assoc_trait(t: *mut AxType, tr: *const HirItem) {
+    if (t as usize) == 0 {
+        return;
+    }
+    unsafe { (*t).captures = tr as *mut ClosureCapture; }
+}
+
+// T599: interns an associated type projection `<base as trait_def<args...>>.name`.
+pub fn intern_assoc_ty(
+    ti: mut_view<TypeInterner>,
+    base: TypeId,
+    trait_def: *const HirItem,
+    name: StrId,
+    args: *mut TypeId,
+    arg_count: usize
+) -> TypeId {
+    let sp = ti.scratch;
+    unsafe {
+        ax_type_reset(mut_view(*sp), TY_ASSOC);
+        (*sp).pointee.v = base.v;
+        ax_type_set_assoc_trait(sp, trait_def);
+        (*sp).name.v = name.v;
+        (*sp).args = args;
+        (*sp).arg_count = arg_count;
+    }
+    intern_type(mut_view(*ti), unsafe { view(*sp) })
+}
+
 pub fn intern_var_ty(ti: mut_view<TypeInterner>, kind: u8, var_id: u32) -> TypeId {
     let sp = ti.scratch;
     unsafe {
         ax_type_reset(mut_view(*sp), kind);
-        (*sp).var_id = var_id;
+        (*sp).param_index = var_id;
     }
     intern_type(mut_view(*ti), unsafe { view(*sp) })
 }
@@ -1197,6 +1267,8 @@ pub fn type_interner_init(ti: mut_view<TypeInterner>) {
     ti.source_db = 0 as *const u8;
     ti.panic_strategy = TY_PANIC_ABORT;
     ti.copy_scope = 0u32;
+    ti.copy_assoc_args = 0 as *mut TypeId;
+    ti.copy_assoc_count = 0;
     ti.captures_final = false;
     let scratch_ptr = arena_alloc_raw(mut_view(ti.arena), mul_usize(6, size_of<AxType>()), align_of<AxType>()) as *mut AxType;
 
@@ -1563,9 +1635,23 @@ pub fn type_copy_facts(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>, 
     }
     if k == TY_PARAM {
         let bit = type_param_copy_bit(unsafe { (*ty).param_index });
-        let mut pf = copy_facts(bit != 0u32, bit, true);
-        pf.bare = true;
-        return pf;
+        return copy_facts(bit != 0u32, bit, true);
+    }
+    if k == TY_ASSOC {
+        // T599: `T.Item` is `Copy` only when a bound in scope (`where T.Item: Copy`) says so.
+        // Never cached on `AxType.copy_state` (`stable = false`) because the scope changes per body.
+        let acnt = thir.interner.copy_assoc_count;
+        let aptr = thir.interner.copy_assoc_args;
+        if acnt > 0 && (aptr as usize) != 0 {
+            let mut ai: usize = 0;
+            while ai < acnt {
+                if (unsafe { (*typeid_at(aptr, ai)).v }) == id.v {
+                    return copy_facts(true, 0u32, false);
+                }
+                ai = ai + 1;
+            }
+        }
+        return copy_facts(false, 0u32, false);
     }
     if k == TY_CLOSURE {
         // Capture modes change while a body is inferred, so nothing is cached here.
@@ -1643,11 +1729,11 @@ fn copy_facts_store(ty: *mut AxType, f: view<CopyFacts>, known: u8, known_ok: u8
 }
 
 // SPEC-10 AXS-OWN-003: is a value of type `id` copied (not moved) by a by-value use? A generic parameter is `Copy`
-// only while `TypeInterner.copy_scope` says so (the ownership check of a body with a `T: Copy` bound), and only inside a
-// `@derive(Copy)` type: a value typed as a bare parameter can be of an associated type, which has no `Copy` bound (T599).
+// while `TypeInterner.copy_scope` says so (the ownership check of a body with a `T: Copy` bound), and an associated
+// type projection is `Copy` only while `TypeInterner.copy_assoc_args` lists it (`where T.Item: Copy`, T599).
 pub fn type_is_copy(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
     let f = type_copy_facts(id, thir, str_in, false);
-    f.ok && !f.bare && (f.params & thir.interner.copy_scope) == f.params
+    f.ok && (f.params & thir.interner.copy_scope) == f.params
 }
 
 pub fn ptr_typemap_init(m: mut_view<PtrTypeMap>) {
@@ -2603,6 +2689,7 @@ pub fn thir_init(thir: mut_view<Thir>) {
     thir.tf_allowed_span_count = 0;
     thir.tf_allowed_span_cap = 0;
     ptr_u32map_init(mut_view(thir.copy_scopes));
+    ptr_substmap_init(mut_view(thir.copy_assoc_scopes));
     ptr_u32map_init(mut_view(thir.unwind_captures));
     ptr_itemmap_init(mut_view(thir.copy_items));
     thir.source_db = 0 as *const u8;
@@ -2654,6 +2741,7 @@ pub fn thir_free(thir: mut_view<Thir>) {
     thir.tf_allowed_span_cap = 0;
     ptr_u64map_free(mut_view(thir.item_target_features));
     ptr_u32map_free(mut_view(thir.copy_scopes));
+    ptr_substmap_free(mut_view(thir.copy_assoc_scopes));
     ptr_u32map_free(mut_view(thir.unwind_captures));
     ptr_itemmap_free(mut_view(thir.copy_items));
     ptr_trymap_free(mut_view(thir.expr_try_info));
@@ -2954,7 +3042,7 @@ pub fn type_vars_resolve(tv: mut_view<TypeVarTable>, ti: view<TypeInterner>, id:
     }
     let k = unsafe { (*t).kind };
     if k == TY_INT_VAR || k == TY_VAR || k == TY_FLOAT_VAR {
-        let vid = unsafe { (*t).var_id as usize };
+        let vid = unsafe { (*t).param_index as usize };
         if vid < tv.len {
             let entry = unsafe { typevar_at(tv.items, vid) };
             let res_v = unsafe { (*entry).resolved_to.v };
@@ -3001,8 +3089,8 @@ pub fn type_vars_unify(
     // `Option<?T>` with `Option<never>`) and `Option<never>` does not unify with `Option<i32>`.
     // Top-level `never` coercion is handled in `unify_ty` (`compiler/types/typeck.ax`).
     if ka == TY_VAR {
-        let va = unsafe { (*ta).var_id as usize };
-        let vb = unsafe { (*tb).var_id as usize };
+        let va = unsafe { (*ta).param_index as usize };
+        let vb = unsafe { (*tb).param_index as usize };
         if kb != TY_VAR || va != vb {
             if va < tv.len {
                 let ea = unsafe { typevar_at(tv.items, va) };
@@ -3014,7 +3102,7 @@ pub fn type_vars_unify(
         return true;
     }
     if kb == TY_VAR {
-        let vb = unsafe { (*tb).var_id as usize };
+        let vb = unsafe { (*tb).param_index as usize };
         if vb < tv.len {
             let eb = unsafe { typevar_at(tv.items, vb) };
             unsafe {
@@ -3026,7 +3114,7 @@ pub fn type_vars_unify(
     if ka == TY_INT_VAR {
         let rb_ty = TypeId { v: rb_v };
         if kb == TY_INT_VAR || type_is_int(rb_ty, ti) {
-            let va = unsafe { (*ta).var_id as usize };
+            let va = unsafe { (*ta).param_index as usize };
             if va < tv.len {
                 let ea = unsafe { typevar_at(tv.items, va) };
                 unsafe {
@@ -3040,7 +3128,7 @@ pub fn type_vars_unify(
     if kb == TY_INT_VAR {
         let ra_ty = TypeId { v: ra_v };
         if type_is_int(ra_ty, ti) {
-            let vb = unsafe { (*tb).var_id as usize };
+            let vb = unsafe { (*tb).param_index as usize };
             if vb < tv.len {
                 let eb = unsafe { typevar_at(tv.items, vb) };
                 unsafe {
@@ -3054,7 +3142,7 @@ pub fn type_vars_unify(
     if ka == TY_FLOAT_VAR {
         let rb_ty = TypeId { v: rb_v };
         if kb == TY_FLOAT_VAR || type_is_float(rb_ty, ti) {
-            let va = unsafe { (*ta).var_id as usize };
+            let va = unsafe { (*ta).param_index as usize };
             if va < tv.len {
                 let ea = unsafe { typevar_at(tv.items, va) };
                 unsafe {
@@ -3068,7 +3156,7 @@ pub fn type_vars_unify(
     if kb == TY_FLOAT_VAR {
         let ra_ty = TypeId { v: ra_v };
         if type_is_float(ra_ty, ti) {
-            let vb = unsafe { (*tb).var_id as usize };
+            let vb = unsafe { (*tb).param_index as usize };
             if vb < tv.len {
                 let eb = unsafe { typevar_at(tv.items, vb) };
                 unsafe {
@@ -3250,6 +3338,39 @@ fn type_vars_unify_compound(
         let cidb = unsafe { (*tb).closure_id };
         return cida == cidb;
     }
+    if ka == TY_ASSOC && kb == TY_ASSOC {
+        let defa = ax_type_assoc_trait(ta as *const AxType) as usize;
+        let defb = ax_type_assoc_trait(tb as *const AxType) as usize;
+        if defa != defb {
+            return false;
+        }
+        if (unsafe { (*ta).name.v }) != (unsafe { (*tb).name.v }) {
+            return false;
+        }
+        let pta = unsafe { (*ta).pointee.v };
+        let ptb = unsafe { (*tb).pointee.v };
+        if !type_vars_unify(mut_view(*tv), ti, (TypeId { v: pta }), (TypeId { v: ptb })) {
+            return false;
+        }
+        let aca = unsafe { (*ta).arg_count };
+        let acb = unsafe { (*tb).arg_count };
+        if aca != acb {
+            return false;
+        }
+        let args_a = unsafe { (*ta).args };
+        let args_b = unsafe { (*tb).args };
+        let mut ok = true;
+        let mut i: usize = 0;
+        while (i < aca) {
+            let aav = unsafe { (*typeid_at(args_a, i)).v };
+            let abv = unsafe { (*typeid_at(args_b, i)).v };
+            if !type_vars_unify(mut_view(*tv), ti, (TypeId { v: aav }), (TypeId { v: abv })) {
+                ok = false;
+            }
+            i = i + 1;
+        }
+        return ok;
+    }
     if ka == TY_COROUTINE && kb == TY_COROUTINE {
         let defa = unsafe { (*ta).def as usize };
         let defb = unsafe { (*tb).def as usize };
@@ -3320,6 +3441,47 @@ pub fn subst_type_with_vars(
         }
         return TypeId { v: res_v };
     }
+    if kind == TY_ASSOC {
+        let orig_base_v = unsafe { (*t).pointee.v };
+        let new_base = subst_type_with_vars(TypeId { v: orig_base_v }, args, mut_view(*tv), mut_view(*ti));
+        let mut changed = new_base.v != orig_base_v;
+        let acnt = unsafe { (*t).arg_count };
+        let mut abuf: [16]TypeId = [
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }
+        ];
+        let mut new_args: *mut TypeId = 0 as *mut TypeId;
+        if acnt > 0 {
+            let orig_args = unsafe { (*t).args };
+            new_args = if acnt <= 16 {
+                unsafe { address_of_mut(abuf[0]) }
+            } else {
+                unsafe {
+                    let abytes = mul_usize(acnt, size_of<TypeId>());
+                    arena_alloc_raw(mut_view(ti.arena), abytes, align_of<TypeId>()) as *mut TypeId
+                }
+            };
+            let mut i: usize = 0;
+            while (i < acnt) {
+                let oa_v = unsafe { (*typeid_at(orig_args, i)).v };
+                let na = subst_type_with_vars(TypeId { v: oa_v }, args, mut_view(*tv), mut_view(*ti));
+                if na.v != oa_v {
+                    changed = true;
+                }
+                unsafe { (*typeid_at(new_args, i)).v = na.v; }
+                i = i + 1;
+            }
+        }
+        if !changed {
+            return TypeId { v: res_v };
+        }
+        let t_cur = type_get(view(*ti), TypeId { v: res_v });
+        let tdef = ax_type_assoc_trait(t_cur as *const AxType);
+        let tname = StrId { v: unsafe { (*t_cur).name.v } };
+        return intern_assoc_ty(mut_view(*ti), new_base, tdef, tname, new_args, acnt);
+    }
     if kind == TY_PTR || kind == TY_VIEW || kind == TY_MUT_VIEW {
         let orig_pt_v = unsafe { (*t).pointee.v };
         let orig_pt = TypeId { v: orig_pt_v };
@@ -3358,9 +3520,19 @@ pub fn subst_type_with_vars(
             return TypeId { v: res_v };
         }
         let orig_fields = unsafe { (*t).fields };
-        let new_fields = unsafe {
-            let fbytes = mul_usize(fcnt, size_of<TypeId>());
-            arena_alloc_raw(mut_view(ti.arena), fbytes, align_of<TypeId>()) as *mut TypeId
+        let mut fbuf: [16]TypeId = [
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }
+        ];
+        let new_fields = if fcnt <= 16 {
+            unsafe { address_of_mut(fbuf[0]) }
+        } else {
+            unsafe {
+                let fbytes = mul_usize(fcnt, size_of<TypeId>());
+                arena_alloc_raw(mut_view(ti.arena), fbytes, align_of<TypeId>()) as *mut TypeId
+            }
         };
         let mut changed = false;
         let mut i: usize = 0;
@@ -3395,12 +3567,22 @@ pub fn subst_type_with_vars(
         let new_ret_v = new_ret.v;
         let mut changed: bool = new_ret_v != orig_ret_v;
         let pcnt = unsafe { (*t).param_count };
+        let mut pbuf: [16]TypeId = [
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }
+        ];
         let mut new_params: *mut TypeId = 0 as *mut TypeId;
         if pcnt > 0 {
             let orig_params = unsafe { (*t).param_types };
-            new_params = unsafe {
-                let pbytes = mul_usize(pcnt, size_of<TypeId>());
-                arena_alloc_raw(mut_view(ti.arena), pbytes, align_of<TypeId>()) as *mut TypeId
+            new_params = if pcnt <= 16 {
+                unsafe { address_of_mut(pbuf[0]) }
+            } else {
+                unsafe {
+                    let pbytes = mul_usize(pcnt, size_of<TypeId>());
+                    arena_alloc_raw(mut_view(ti.arena), pbytes, align_of<TypeId>()) as *mut TypeId
+                }
             };
             let mut i: usize = 0;
             while (i < pcnt) {
@@ -3453,9 +3635,19 @@ fn subst_adt_with_vars(
             return TypeId { v: res_v };
         }
         let mut changed = false;
-        let new_args = unsafe {
-            let abytes = mul_usize(acnt, size_of<TypeId>());
-            arena_alloc_raw(mut_view(ti.arena), abytes, align_of<TypeId>()) as *mut TypeId
+        let mut abuf: [16]TypeId = [
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 },
+            TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }, TypeId { v: 0u32 }
+        ];
+        let new_args = if acnt <= 16 {
+            unsafe { address_of_mut(abuf[0]) }
+        } else {
+            unsafe {
+                let abytes = mul_usize(acnt, size_of<TypeId>());
+                arena_alloc_raw(mut_view(ti.arena), abytes, align_of<TypeId>()) as *mut TypeId
+            }
         };
         let mut i: usize = 0;
         while (i < acnt) {
