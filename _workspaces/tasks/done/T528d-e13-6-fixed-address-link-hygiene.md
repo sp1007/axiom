@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528a, T528e, T528f]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/link, compiler/obj, compiler/driver/opts.ax, compiler/driver/pipeline.ax, compiler/driver/stages/build.ax, tests/link/fixed_addr, tests/link/fixed_addr_image]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0065-fixed-address-image-emission.md, spec/diagnostics.md]
 covers: [REQ-OWNER-003]
 started: 2026-12-27 11:22:30
-agent: T528d-impl
+finished: 2026-12-27 13:08:11
 ---
 # T528d — E13.6 — Fixed-address linking: no writable+executable merge, structured overlap diagnostics, COFF relocation offsets of pinned sections
 
@@ -47,3 +47,4 @@ Close the notes of `_workspaces/reports/T528a-qa.md` that were not failures of T
 - 2026-12-23 architect (unblock-T528a): runs after T528e and T528f, which edit the same linker file; the text and data of `AX_LINK_AT_UNPLACEABLE` are T528f
 - 2026-12-26 orchestrator: priority -> 13 (owner request: close near-complete P13 phase early)
 - 2026-12-27 11:22:30 started (attempt 1) T528d-impl
+- 2026-12-27 13:08:11 accepted by QA -> done

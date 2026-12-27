@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558a]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/types, compiler/traits, compiler/mir, compiler/own, compiler/own_mir_verify, compiler/interp, tests/run/assoc_projection, tests/ui/assoc_projection, tests/run/copy_generic, tests/ui/copy_generic]
 spec: [spec/SPEC-04-core-extensibility.md, spec/SPEC-10-ownership.md, spec/SPEC-02-grammar.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CORE-2177]
 timeout_min: 300
+started: 2026-12-27 12:04:26
+agent: T599-impl
 ---
 # T599 — E14.6 — A value of an associated type has its own type (memory corruption and double drop in safe generic code)
 
@@ -65,3 +67,4 @@ and without `unsafe`. Reproduced at HEAD (programs in `_workspaces/parked/T558a-
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-24 architect (unblock-T558a cycle 2): memory-safety task: priority 165 -> 10, opus / opus, depends T592 -> T558a (T592 fixes operator results and does not touch this path; it now follows this task). The signature part moved to T599c
+- 2026-12-27 12:04:27 started (attempt 1) T599-impl

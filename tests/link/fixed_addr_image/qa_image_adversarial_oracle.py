@@ -63,7 +63,7 @@ def order(compiler, tmp):
         data = open(raw, "rb").read()
         base = 0x1000
         check(struct.unpack_from("<I", data, 0)[0] == 40, "lowest static at offset 0")
-        table = struct.unpack_from("<QQ", data, 0x01002FF0 - base)
+        table = struct.unpack_from("<QQ", data, 0x01003FF0 - base)
         check(table == (0x03001000, 0x01002000), "relocated static mut", str([hex(v) for v in table]))
         check(struct.unpack_from("<II", data, 0x01003000 - base) == (20, 30), "adjacent statics")
 
