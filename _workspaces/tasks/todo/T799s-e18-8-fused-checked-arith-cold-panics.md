@@ -6,14 +6,15 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: opus
 gate_model: opus
-depends: [T799r]
+depends: [T799r, T499m]
 priority: 12
 status: todo
 attempts: 0
-paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/target/x64/encode.ax, compiler/backend/session.ax, compiler/lir/builder.ax, tests/run/opt_fused_checks]
+paths: [compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/target/x64/encode.ax, compiler/backend/session.ax, compiler/lir/builder.ax, compiler/driver/stages/objemit.ax, tests/run/opt_fused_checks, tests/mc/isel_peephole/isel_peephole_mi.mi, tests/run/tls_clobber/opcode_semantics.ax.in]
 spec: [spec/SPEC-76-perf-tuning-contract.md, _workspaces/reports/T799j-codegen.md]
 covers: [REQ-OPT-292, REQ-OPT-293, REQ-OPT-294]
 timeout_min: 300
+started: 2026-12-27 09:05:50
 ---
 # T799s — Fused checked arithmetic (`add; jo panic`), cold panic outlining & shorter x64 instructions
 
@@ -54,3 +55,5 @@ Eliminate the remaining hot-loop bloat identified in `_workspaces/reports/T799j-
 
 ## Log
 - 2026-12-26 created by orchestrator per owner directive (T799j-codegen.md Draft 4 & Draft 6)
+- 2026-12-27 09:05:50 started (attempt 1) T799s-impl
+- 2026-12-27 09:09:43 requeue: needs compiler/driver/stages/objemit.ax currently held by T499m (not charged: attempt refunded)
