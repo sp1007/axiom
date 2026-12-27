@@ -8,13 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: [T499l, T558a]
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/driver/stages]
 locks: [compiler/README.md, tools/archcheck_rules.txt, tools/affected_map.txt]
 spec: [spec/decisions/ADR-0054-external-review-remediation.md, spec/ROADMAP.md]
 covers: []
 timeout_min: 300
+started: 2026-12-27 08:51:58
+agent: T499m-impl
 ---
 # T499m — Split compiler/driver/pipeline.ax (per-stage steps, emit/inspect, native build) into compiler/driver/stages/
 
@@ -54,3 +56,4 @@ monolith files (each has its own task).
 
 ## Log
 - 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T558a (T558a's finished edits are uncommitted in files this task also owns or locks)
+- 2026-12-27 08:51:58 started (attempt 1) T499m-impl

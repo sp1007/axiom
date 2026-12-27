@@ -1,0 +1,1822 @@
+// Axiom Compiler — ELF64 Relocatable Object Writer & Reader (compiler/elf/object.ax, T066c)
+// SPEC-80 AXS-ELFS-009, -021..026, -028; ADR-0068 D3.
+//
+// Writes target-neutral `ObjModel` records to deterministic ELF64 `ET_REL` (`.o`) files and reads
+// ELF64 `ET_REL` files (including GNU `as`, `clang`, and self-emitted objects) back into `ObjModel`.
+// Covers `SHN_ABS` symbols, `SHT_GROUP` (`GRP_COMDAT`) groups, `STB_WEAK` symbols, and non-allocated
+// `.axmeta`/`.axmir`/`.axlto` metadata sections.
+module compiler.elf.object
+
+use std.core.host.open
+use std.core.host.write
+use std.core.host.close
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+
+use compiler.obj.coff.CoffBuf
+use compiler.obj.coff.coff_buf_new
+use compiler.obj.coff.coff_buf_with_capacity
+use compiler.obj.coff.coff_buf_free
+use compiler.obj.coff.coff_buf_reserve
+use compiler.obj.coff.coff_buf_put_u8
+use compiler.obj.coff.coff_buf_put_u16
+use compiler.obj.coff.coff_buf_put_u32
+use compiler.obj.coff.coff_buf_put_u64
+use compiler.obj.coff.coff_buf_put_bytes
+use compiler.obj.coff.coff_read_u16_le
+use compiler.obj.coff.coff_read_u32_le
+use compiler.obj.coff.coff_read_u64_le
+use compiler.obj.coff.coff_write_u32_le
+use compiler.obj.coff.coff_mul_usize
+use compiler.obj.coff.cstr_len
+use compiler.obj.coff.bytes_eq
+use compiler.obj.coff.SectionId
+use compiler.obj.coff.SymbolId
+use compiler.obj.coff.ax_section_id_is_absolute
+use compiler.obj.coff.ax_section_id_none
+use compiler.obj.coff.Reloc
+use compiler.obj.coff.Section
+use compiler.obj.coff.ObjSymbol
+use compiler.obj.coff.ObjModel
+use compiler.obj.coff.AX_SEC_CODE
+use compiler.obj.coff.AX_SEC_DATA
+use compiler.obj.coff.AX_SEC_RODATA
+use compiler.obj.coff.AX_SEC_BSS
+use compiler.obj.coff.AX_SEC_DIRECTIVE
+use compiler.obj.coff.AX_SEC_TLS
+use compiler.obj.coff.AX_SEC_FLAG_NONE
+use compiler.obj.coff.AX_SEC_FLAG_EXEC
+use compiler.obj.coff.AX_SEC_FLAG_WRITE
+use compiler.obj.coff.AX_SEC_FLAG_READ
+use compiler.obj.coff.AX_RELOC_NONE
+use compiler.obj.coff.AX_RELOC_X86_64_PC32
+use compiler.obj.coff.AX_RELOC_X86_64_32
+use compiler.obj.coff.AX_RELOC_X86_64_64
+use compiler.obj.coff.AX_RELOC_X86_64_GOT32
+use compiler.obj.coff.AX_RELOC_X86_64_PLT32
+use compiler.obj.coff.AX_RELOC_X86_64_TLSREL
+use compiler.obj.coff.AX_SYM_LOCAL
+use compiler.obj.coff.AX_SYM_GLOBAL
+use compiler.obj.coff.AX_SYM_EXTERNAL
+use compiler.obj.coff.objmodel_get_section
+use compiler.obj.coff.objmodel_get_symbol
+use compiler.obj.coff.objmodel_add_section_bytes
+use compiler.obj.coff.objmodel_add_symbol_bytes
+use compiler.obj.coff.objmodel_add_absolute_symbol_bytes
+use compiler.obj.coff.section_append_bytes
+use compiler.obj.coff.section_add_reloc
+use compiler.obj.coff.section_reloc_at
+use compiler.diag.code.AX_LINK_BAD_OBJECT
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// --- ELF64 Format Constants (SPEC-80 AXS-ELFS-021..026) ---
+
+pub const ELF_EHDR_SIZE: usize = 64;
+pub const ELF_SHDR_SIZE: usize = 64;
+pub const ELF_SYM_SIZE: usize = 24;
+pub const ELF_RELA_SIZE: usize = 24;
+
+pub const ELFCLASS64: u8 = 2u8;
+pub const ELFDATA2LSB: u8 = 1u8;
+pub const EV_CURRENT: u8 = 1u8;
+pub const ELFOSABI_NONE: u8 = 0u8;
+
+pub const ET_REL: u16 = 1u16;
+pub const EM_X86_64: u16 = 62u16;
+
+pub const SHT_NULL: u32 = 0u32;
+pub const SHT_PROGBITS: u32 = 1u32;
+pub const SHT_SYMTAB: u32 = 2u32;
+pub const SHT_STRTAB: u32 = 3u32;
+pub const SHT_RELA: u32 = 4u32;
+pub const SHT_NOBITS: u32 = 8u32;
+pub const SHT_GROUP: u32 = 17u32;
+
+pub const SHF_WRITE: u64 = 0x1u64;
+pub const SHF_ALLOC: u64 = 0x2u64;
+pub const SHF_EXECINSTR: u64 = 0x4u64;
+pub const SHF_INFO_LINK: u64 = 0x40u64;
+pub const SHF_GROUP: u64 = 0x200u64;
+pub const SHF_TLS: u64 = 0x400u64;
+
+pub const GRP_COMDAT: u32 = 0x1u32;
+
+pub const STB_LOCAL: u8 = 0u8;
+pub const STB_GLOBAL: u8 = 1u8;
+pub const STB_WEAK: u8 = 2u8;
+
+pub const STT_NOTYPE: u8 = 0u8;
+pub const STT_OBJECT: u8 = 1u8;
+pub const STT_FUNC: u8 = 2u8;
+pub const STT_SECTION: u8 = 3u8;
+pub const STT_TLS: u8 = 6u8;
+
+pub const SHN_UNDEF: u16 = 0u16;
+pub const SHN_LORESERVE: u16 = 0xFF00u16;
+pub const SHN_ABS: u16 = 0xFFF1u16;
+pub const SHN_COMMON: u16 = 0xFFF2u16;
+
+pub const R_X86_64_NONE: u32 = 0u32;
+pub const R_X86_64_64: u32 = 1u32;
+pub const R_X86_64_PC32: u32 = 2u32;
+pub const R_X86_64_GOT32: u32 = 3u32;
+pub const R_X86_64_PLT32: u32 = 4u32;
+pub const R_X86_64_32: u32 = 10u32;
+pub const R_X86_64_32S: u32 = 11u32;
+pub const R_X86_64_TPOFF32: u32 = 23u32;
+
+// Extension reloc kind for R_X86_64_32S (coff.ax defines 0..6).
+pub const ELF_RELOC_X86_64_32S: u32 = 7u32;
+
+// --- Reader Error Codes (AXS-ELFS-028) ---
+
+pub const ELF_OBJ_OK: u32 = 0u32;
+pub const ELF_OBJ_ERR_NULL_INPUT: u32 = 1u32;
+pub const ELF_OBJ_ERR_TRUNCATED: u32 = 2u32;
+pub const ELF_OBJ_ERR_BAD_MAGIC: u32 = 3u32;
+pub const ELF_OBJ_ERR_BAD_CLASS: u32 = 4u32;
+pub const ELF_OBJ_ERR_BAD_DATA: u32 = 5u32;
+pub const ELF_OBJ_ERR_BAD_VERSION: u32 = 6u32;
+pub const ELF_OBJ_ERR_BAD_TYPE: u32 = 7u32;
+pub const ELF_OBJ_ERR_BAD_MACHINE: u32 = 8u32;
+pub const ELF_OBJ_ERR_BAD_HEADER: u32 = 9u32;
+pub const ELF_OBJ_ERR_BAD_SECTION: u32 = 10u32;
+pub const ELF_OBJ_ERR_BAD_SYMTAB: u32 = 11u32;
+pub const ELF_OBJ_ERR_BAD_RELA: u32 = 12u32;
+pub const ELF_OBJ_ERR_BAD_GROUP: u32 = 13u32;
+
+pub fn elf_obj_err_diag_code(err: u32) -> u32 {
+    if err == ELF_OBJ_OK {
+        0u32
+    } else {
+        AX_LINK_BAD_OBJECT
+    }
+}
+
+pub fn elf_obj_err_name(err: u32) -> Str {
+    match err {
+        0u32 => "ok",
+        1u32 => "null ELF object input",
+        2u32 => "truncated ELF object",
+        3u32 => "invalid ELF magic",
+        4u32 => "unsupported ELF class (expected ELFCLASS64)",
+        5u32 => "unsupported ELF endianness (expected ELFDATA2LSB)",
+        6u32 => "unsupported ELF version (expected EV_CURRENT)",
+        7u32 => "unsupported ELF type (expected ET_REL)",
+        8u32 => "unsupported ELF machine (expected EM_X86_64)",
+        9u32 => "malformed ELF64 file header",
+        10u32 => "malformed or out-of-bounds ELF64 section header",
+        11u32 => "malformed ELF64 symbol table",
+        12u32 => "malformed ELF64 relocation table",
+        13u32 => "malformed ELF64 section group",
+        _ => "bad ELF64 object",
+    }
+}
+
+// --- COMDAT Group & Extended Metadata Types ---
+
+pub struct ElfGroupSpec {
+    pub signature_sym: SymbolId,
+    pub flags: u32,
+    pub members: *const SectionId,
+    pub member_count: usize,
+}
+
+pub struct ElfReadGroup {
+    pub signature_sym: SymbolId,
+    pub flags: u32,
+    pub members: *mut SectionId,
+    pub member_count: usize,
+}
+
+pub struct ElfNobitsSize {
+    pub sec_id: SectionId,
+    pub size: u64,
+}
+
+pub struct ElfReadInfo {
+    pub e_class: u8,
+    pub e_data: u8,
+    pub e_type: u16,
+    pub e_machine: u16,
+    pub weak_syms: *mut SymbolId,
+    pub weak_len: usize,
+    pub weak_cap: usize,
+    pub groups: *mut ElfReadGroup,
+    pub groups_len: usize,
+    pub groups_cap: usize,
+    pub nobits_sizes: *mut ElfNobitsSize,
+    pub nobits_len: usize,
+    pub nobits_cap: usize,
+    pub has_axmeta: bool,
+    pub axmeta_sec_id: SectionId,
+}
+
+pub fn elf_read_info_new() -> ElfReadInfo {
+    ElfReadInfo {
+        e_class: 0u8,
+        e_data: 0u8,
+        e_type: 0u16,
+        e_machine: 0u16,
+        weak_syms: 0 as *mut SymbolId,
+        weak_len: 0,
+        weak_cap: 0,
+        groups: 0 as *mut ElfReadGroup,
+        groups_len: 0,
+        groups_cap: 0,
+        nobits_sizes: 0 as *mut ElfNobitsSize,
+        nobits_len: 0,
+        nobits_cap: 0,
+        has_axmeta: false,
+        axmeta_sec_id: ax_section_id_none(),
+    }
+}
+
+pub fn elf_read_info_free(info: mut_view<ElfReadInfo>) {
+    if info.weak_cap > 0 && (info.weak_syms as usize) != 0 {
+        unsafe {
+            heap_free(
+                info.weak_syms as *mut u8,
+                coff_mul_usize(info.weak_cap, size_of<SymbolId>()),
+                align_of<SymbolId>()
+            );
+        }
+    }
+    info.weak_syms = 0 as *mut SymbolId;
+    info.weak_len = 0;
+    info.weak_cap = 0;
+
+    let mut i: usize = 0;
+    while i < info.groups_len {
+        let g = unsafe { elf_read_group_slot(info.groups, i) };
+        let mc = unsafe { (*g).member_count };
+        let mp = unsafe { (*g).members };
+        if mc > 0 && (mp as usize) != 0 {
+            unsafe {
+                heap_free(
+                    mp as *mut u8,
+                    coff_mul_usize(mc, size_of<SectionId>()),
+                    align_of<SectionId>()
+                );
+            }
+        }
+        i = i + 1;
+    }
+    if info.groups_cap > 0 && (info.groups as usize) != 0 {
+        unsafe {
+            heap_free(
+                info.groups as *mut u8,
+                coff_mul_usize(info.groups_cap, size_of<ElfReadGroup>()),
+                align_of<ElfReadGroup>()
+            );
+        }
+    }
+    info.groups = 0 as *mut ElfReadGroup;
+    info.groups_len = 0;
+    info.groups_cap = 0;
+    if info.nobits_cap > 0 && (info.nobits_sizes as usize) != 0 {
+        unsafe {
+            heap_free(
+                info.nobits_sizes as *mut u8,
+                coff_mul_usize(info.nobits_cap, size_of<ElfNobitsSize>()),
+                align_of<ElfNobitsSize>()
+            );
+        }
+    }
+    info.nobits_sizes = 0 as *mut ElfNobitsSize;
+    info.nobits_len = 0;
+    info.nobits_cap = 0;
+    info.has_axmeta = false;
+    info.axmeta_sec_id = ax_section_id_none();
+}
+
+unsafe fn elf_nobits_slot(base: *mut ElfNobitsSize, idx: usize) -> *mut ElfNobitsSize {
+    ((base as usize) + coff_mul_usize(idx, size_of<ElfNobitsSize>())) as *mut ElfNobitsSize
+}
+
+fn elf_read_info_push_nobits(info: mut_view<ElfReadInfo>, sec_id: SectionId, size: u64) {
+    if info.nobits_len == info.nobits_cap {
+        let new_cap = if info.nobits_cap == 0 { 4 } else { info.nobits_cap + info.nobits_cap };
+        let new_buf = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<ElfNobitsSize>()), align_of<ElfNobitsSize>()) as *mut ElfNobitsSize
+        };
+        let mut i: usize = 0;
+        while i < info.nobits_len {
+            unsafe { *elf_nobits_slot(new_buf, i) = *elf_nobits_slot(info.nobits_sizes, i); }
+            i = i + 1;
+        }
+        if info.nobits_cap > 0 && (info.nobits_sizes as usize) != 0 {
+            unsafe {
+                heap_free(
+                    info.nobits_sizes as *mut u8,
+                    coff_mul_usize(info.nobits_cap, size_of<ElfNobitsSize>()),
+                    align_of<ElfNobitsSize>()
+                );
+            }
+        }
+        info.nobits_sizes = new_buf;
+        info.nobits_cap = new_cap;
+    }
+    let slot = unsafe { elf_nobits_slot(info.nobits_sizes, info.nobits_len) };
+    unsafe {
+        (*slot).sec_id = sec_id;
+        (*slot).size = size;
+    }
+    info.nobits_len = info.nobits_len + 1;
+}
+
+fn elf_lookup_nobits_size(nobits_sizes: *const ElfNobitsSize, nobits_count: usize, sec_id: SectionId) -> u64 {
+    if (nobits_sizes as usize) == 0 || nobits_count == 0 {
+        return 0u64;
+    }
+    let mut i: usize = 0;
+    while i < nobits_count {
+        let slot = unsafe { elf_nobits_slot(nobits_sizes as *mut ElfNobitsSize, i) };
+        if (unsafe { (*slot).sec_id.v }) == sec_id.v {
+            return unsafe { (*slot).size };
+        }
+        i = i + 1;
+    }
+    0u64
+}
+
+pub fn elf_read_info_nobits_size(info: view<ElfReadInfo>, sec_id: SectionId) -> u64 {
+    elf_lookup_nobits_size(info.nobits_sizes as *const ElfNobitsSize, info.nobits_len, sec_id)
+}
+
+unsafe fn elf_sym_id_slot(base: *mut SymbolId, idx: usize) -> *mut SymbolId {
+    ((base as usize) + coff_mul_usize(idx, size_of<SymbolId>())) as *mut SymbolId
+}
+
+unsafe fn elf_sec_id_slot(base: *const SectionId, idx: usize) -> *const SectionId {
+    ((base as usize) + coff_mul_usize(idx, size_of<SectionId>())) as *const SectionId
+}
+
+unsafe fn elf_sec_id_mut_slot(base: *mut SectionId, idx: usize) -> *mut SectionId {
+    ((base as usize) + coff_mul_usize(idx, size_of<SectionId>())) as *mut SectionId
+}
+
+unsafe fn elf_group_spec_slot(base: *const ElfGroupSpec, idx: usize) -> *const ElfGroupSpec {
+    ((base as usize) + coff_mul_usize(idx, size_of<ElfGroupSpec>())) as *const ElfGroupSpec
+}
+
+unsafe fn elf_read_group_slot(base: *mut ElfReadGroup, idx: usize) -> *mut ElfReadGroup {
+    ((base as usize) + coff_mul_usize(idx, size_of<ElfReadGroup>())) as *mut ElfReadGroup
+}
+
+unsafe fn elf_u32_slot(base: *mut u32, idx: usize) -> *mut u32 {
+    ((base as usize) + coff_mul_usize(idx, 4)) as *mut u32
+}
+
+unsafe fn elf_u64_slot(base: *mut u64, idx: usize) -> *mut u64 {
+    ((base as usize) + coff_mul_usize(idx, 8)) as *mut u64
+}
+
+fn elf_alloc_u32_zero(n: usize) -> *mut u32 {
+    let cnt = if n == 0 { 1 } else { n };
+    let p = unsafe { heap_alloc(coff_mul_usize(cnt, 4), 4) as *mut u32 };
+    let mut i: usize = 0;
+    while i < cnt {
+        unsafe { *elf_u32_slot(p, i) = 0u32; }
+        i = i + 1;
+    }
+    p
+}
+
+fn elf_free_u32(p: *mut u32, n: usize) {
+    let cnt = if n == 0 { 1 } else { n };
+    unsafe { heap_free(p as *mut u8, coff_mul_usize(cnt, 4), 4); }
+}
+
+fn elf_alloc_u64_zero(n: usize) -> *mut u64 {
+    let cnt = if n == 0 { 1 } else { n };
+    let p = unsafe { heap_alloc(coff_mul_usize(cnt, 8), 8) as *mut u64 };
+    let mut i: usize = 0;
+    while i < cnt {
+        unsafe { *elf_u64_slot(p, i) = 0u64; }
+        i = i + 1;
+    }
+    p
+}
+
+fn elf_free_u64(p: *mut u64, n: usize) {
+    let cnt = if n == 0 { 1 } else { n };
+    unsafe { heap_free(p as *mut u8, coff_mul_usize(cnt, 8), 8); }
+}
+
+fn elf_read_info_push_weak(info: mut_view<ElfReadInfo>, sym_id: SymbolId) {
+    if info.weak_len == info.weak_cap {
+        let new_cap = if info.weak_cap == 0 { 8 } else { info.weak_cap + info.weak_cap };
+        let new_buf = unsafe { heap_alloc(coff_mul_usize(new_cap, size_of<SymbolId>()), align_of<SymbolId>()) as *mut SymbolId };
+        let mut i: usize = 0;
+        while i < info.weak_len {
+            unsafe { *elf_sym_id_slot(new_buf, i) = *elf_sym_id_slot(info.weak_syms, i); }
+            i = i + 1;
+        }
+        if info.weak_cap > 0 && (info.weak_syms as usize) != 0 {
+            unsafe {
+                heap_free(
+                    info.weak_syms as *mut u8,
+                    coff_mul_usize(info.weak_cap, size_of<SymbolId>()),
+                    align_of<SymbolId>()
+                );
+            }
+        }
+        info.weak_syms = new_buf;
+        info.weak_cap = new_cap;
+    }
+    unsafe { *elf_sym_id_slot(info.weak_syms, info.weak_len) = sym_id; }
+    info.weak_len = info.weak_len + 1;
+}
+
+fn elf_read_info_push_group(info: mut_view<ElfReadInfo>, g: ElfReadGroup) {
+    if info.groups_len == info.groups_cap {
+        let new_cap = if info.groups_cap == 0 { 4 } else { info.groups_cap + info.groups_cap };
+        let new_buf = unsafe { heap_alloc(coff_mul_usize(new_cap, size_of<ElfReadGroup>()), align_of<ElfReadGroup>()) as *mut ElfReadGroup };
+        let mut i: usize = 0;
+        while i < info.groups_len {
+            unsafe { *elf_read_group_slot(new_buf, i) = *elf_read_group_slot(info.groups, i); }
+            i = i + 1;
+        }
+        if info.groups_cap > 0 && (info.groups as usize) != 0 {
+            unsafe {
+                heap_free(
+                    info.groups as *mut u8,
+                    coff_mul_usize(info.groups_cap, size_of<ElfReadGroup>()),
+                    align_of<ElfReadGroup>()
+                );
+            }
+        }
+        info.groups = new_buf;
+        info.groups_cap = new_cap;
+    }
+    unsafe { *elf_read_group_slot(info.groups, info.groups_len) = g; }
+    info.groups_len = info.groups_len + 1;
+}
+
+pub fn elf_read_info_is_weak(info: view<ElfReadInfo>, sym_id: SymbolId) -> bool {
+    let mut i: usize = 0;
+    while i < info.weak_len {
+        let w = unsafe { *elf_sym_id_slot(info.weak_syms, i) };
+        if w.v == sym_id.v {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// --- Shared Helpers ---
+
+fn elf_align_up_usize(v: usize, align: usize) -> usize {
+    if align <= 1 {
+        return v;
+    }
+    let rem = v % align;
+    if rem == 0 { v } else { v + (align - rem) }
+}
+
+fn elf_buf_pad_to(b: mut_view<CoffBuf>, align: usize) {
+    let target = elf_align_up_usize(b.len, align);
+    while b.len < target {
+        coff_buf_put_u8(mut_view(*b), 0u8);
+    }
+}
+
+fn elf_cstr_cmp_n(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> i32 {
+    let min_len = if a_len < b_len { a_len } else { b_len };
+    let mut i: usize = 0;
+    while i < min_len {
+        let ca = unsafe { *(a + i) };
+        let cb = unsafe { *(b + i) };
+        if ca != cb {
+            return if ca < cb { -1i32 } else { 1i32 };
+        }
+        i = i + 1;
+    }
+    if a_len < b_len {
+        -1i32
+    } else if a_len > b_len {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+fn elf_name_starts_with(name: *const u8, name_len: usize, prefix: Str) -> bool {
+    let p: view<[u8]> = unsafe { *(address_of(prefix) as *const view<[u8]>) };
+    let plen = len(p);
+    if name_len < plen {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < plen {
+        if (unsafe { *(name + i) }) != p[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn elf_name_eq_str(name: *const u8, name_len: usize, s: Str) -> bool {
+    let p: view<[u8]> = unsafe { *(address_of(s) as *const view<[u8]>) };
+    let slen = len(p);
+    if name_len != slen {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < slen {
+        if (unsafe { *(name + i) }) != p[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// SPEC-80 AXS-ELFS-023: metadata sections (.axmeta, .axmir, .axlto) are non-SHF_ALLOC.
+fn elf_is_metadata_section_name(name: *const u8, name_len: usize) -> bool {
+    if elf_name_eq_str(name, name_len, ".axmeta") || elf_name_eq_str(name, name_len, ".axmir") || elf_name_eq_str(name, name_len, ".axlto") {
+        return true;
+    }
+    elf_name_starts_with(name, name_len, ".axmeta.") ||
+        elf_name_starts_with(name, name_len, ".axmir.") ||
+        elf_name_starts_with(name, name_len, ".axlto.")
+}
+
+fn elf_is_axmeta_section_name(name: *const u8, name_len: usize) -> bool {
+    elf_name_eq_str(name, name_len, ".axmeta") || elf_name_starts_with(name, name_len, ".axmeta.")
+}
+
+fn elf_reloc_kind_to_type(kind: u32) -> u32 {
+    match kind {
+        1u32 => R_X86_64_PC32,   // AX_RELOC_X86_64_PC32
+        2u32 => R_X86_64_32,     // AX_RELOC_X86_64_32
+        3u32 => R_X86_64_64,     // AX_RELOC_X86_64_64
+        4u32 => R_X86_64_GOT32,  // AX_RELOC_X86_64_GOT32
+        5u32 => R_X86_64_PLT32,  // AX_RELOC_X86_64_PLT32
+        6u32 => R_X86_64_TPOFF32,// AX_RELOC_X86_64_TLSREL
+        7u32 => R_X86_64_32S,    // ELF_RELOC_X86_64_32S
+        _ => R_X86_64_NONE,
+    }
+}
+
+fn elf_reloc_type_to_kind(r_type: u32) -> u32 {
+    match r_type {
+        1u32 => AX_RELOC_X86_64_64,
+        2u32 => AX_RELOC_X86_64_PC32,
+        3u32 => AX_RELOC_X86_64_GOT32,
+        4u32 => AX_RELOC_X86_64_PLT32,
+        10u32 => AX_RELOC_X86_64_32,
+        11u32 => ELF_RELOC_X86_64_32S,
+        23u32 => AX_RELOC_X86_64_TLSREL,
+        _ => AX_RELOC_NONE,
+    }
+}
+
+fn elf_strtab_add(tab: mut_view<CoffBuf>, s: *const u8, s_len: usize) -> u32 {
+    let off = tab.len as u32;
+    if s_len > 0 && (s as usize) != 0 {
+        coff_buf_put_bytes(mut_view(*tab), s, s_len);
+    }
+    coff_buf_put_u8(mut_view(*tab), 0u8);
+    off
+}
+
+fn elf_strtab_add_str(tab: mut_view<CoffBuf>, s: Str) -> u32 {
+    let p: view<[u8]> = unsafe { *(address_of(s) as *const view<[u8]>) };
+    let off = tab.len as u32;
+    let slen = len(p);
+    let mut i: usize = 0;
+    while i < slen {
+        coff_buf_put_u8(mut_view(*tab), p[i]);
+        i = i + 1;
+    }
+    coff_buf_put_u8(mut_view(*tab), 0u8);
+    off
+}
+
+fn elf_strtab_add_rela_name(tab: mut_view<CoffBuf>, sec_name: *const u8, sec_name_len: usize) -> u32 {
+    let off = tab.len as u32;
+    // ".rela"
+    coff_buf_put_u8(mut_view(*tab), 46u8);
+    coff_buf_put_u8(mut_view(*tab), 114u8);
+    coff_buf_put_u8(mut_view(*tab), 101u8);
+    coff_buf_put_u8(mut_view(*tab), 108u8);
+    coff_buf_put_u8(mut_view(*tab), 97u8);
+    if sec_name_len > 0 && (sec_name as usize) != 0 {
+        coff_buf_put_bytes(mut_view(*tab), sec_name, sec_name_len);
+    }
+    coff_buf_put_u8(mut_view(*tab), 0u8);
+    off
+}
+
+fn elf_compute_bss_size(model: view<ObjModel>, sec_id: SectionId, sec_bytes_len: usize) -> u64 {
+    let mut bss_size: u64 = sec_bytes_len as u64;
+    let num_symbols: u32 = model.symbols_len as u32;
+    let mut s: u32 = 1u32;
+    while s <= num_symbols {
+        let sym = objmodel_get_symbol(model, SymbolId { v: s });
+        if (sym as usize) != 0 {
+            if unsafe { (*sym).section_id.v } == sec_id.v {
+                let end = (unsafe { (*sym).value }) + (unsafe { (*sym).size });
+                if end > bss_size {
+                    bss_size = end;
+                }
+            }
+        }
+        s = s + 1u32;
+    }
+    bss_size
+}
+
+fn elf_section_in_any_group(sec_id: SectionId, groups: *const ElfGroupSpec, group_count: usize) -> bool {
+    let mut gi: usize = 0;
+    while gi < group_count {
+        let g = unsafe { elf_group_spec_slot(groups, gi) };
+        let mc = unsafe { (*g).member_count };
+        let mp = unsafe { (*g).members };
+        let mut mi: usize = 0;
+        while mi < mc {
+            let sid = unsafe { *elf_sec_id_slot(mp, mi) };
+            if sid.v == sec_id.v {
+                return true;
+            }
+            mi = mi + 1;
+        }
+        gi = gi + 1;
+    }
+    false
+}
+
+fn elf_sym_is_weak_in_list(sym_id: SymbolId, weak_syms: *const SymbolId, weak_count: usize) -> bool {
+    let mut i: usize = 0;
+    while i < weak_count {
+        let w = unsafe { *elf_sym_id_slot(weak_syms as *mut SymbolId, i) };
+        if w.v == sym_id.v {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn elf_write_shdr(
+    out: mut_view<CoffBuf>,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64
+) {
+    coff_buf_put_u32(mut_view(*out), sh_name);
+    coff_buf_put_u32(mut_view(*out), sh_type);
+    coff_buf_put_u64(mut_view(*out), sh_flags);
+    coff_buf_put_u64(mut_view(*out), sh_addr);
+    coff_buf_put_u64(mut_view(*out), sh_offset);
+    coff_buf_put_u64(mut_view(*out), sh_size);
+    coff_buf_put_u32(mut_view(*out), sh_link);
+    coff_buf_put_u32(mut_view(*out), sh_info);
+    coff_buf_put_u64(mut_view(*out), sh_addralign);
+    coff_buf_put_u64(mut_view(*out), sh_entsize);
+}
+
+fn elf_write_sym(
+    out: mut_view<CoffBuf>,
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64
+) {
+    coff_buf_put_u32(mut_view(*out), st_name);
+    coff_buf_put_u8(mut_view(*out), st_info);
+    coff_buf_put_u8(mut_view(*out), st_other);
+    coff_buf_put_u16(mut_view(*out), st_shndx);
+    coff_buf_put_u64(mut_view(*out), st_value);
+    coff_buf_put_u64(mut_view(*out), st_size);
+}
+
+fn elf_write_rela(
+    out: mut_view<CoffBuf>,
+    r_offset: u64,
+    elf_sym_idx: u32,
+    r_type: u32,
+    r_addend: i64
+) {
+    let r_info: u64 = ((elf_sym_idx as u64) << 32) | (r_type as u64);
+    coff_buf_put_u64(mut_view(*out), r_offset);
+    coff_buf_put_u64(mut_view(*out), r_info);
+    coff_buf_put_u64(mut_view(*out), r_addend as u64);
+}
+
+fn elf_sort_sym_indices(model: view<ObjModel>, indices: *mut u32, count: usize) {
+    // Deterministic insertion sort by (symbol name lexicographically, SymbolId.v).
+    let mut i: usize = 1;
+    while i < count {
+        let key_v = unsafe { *elf_u32_slot(indices, i) };
+        let key_sym = objmodel_get_symbol(model, SymbolId { v: key_v });
+        let key_name = unsafe { (*key_sym).name };
+        let key_nlen = unsafe { (*key_sym).name_len };
+
+        let mut j: usize = i;
+        while j > 0 {
+            let prev_v = unsafe { *elf_u32_slot(indices, j - 1) };
+            let prev_sym = objmodel_get_symbol(model, SymbolId { v: prev_v });
+            let prev_name = unsafe { (*prev_sym).name };
+            let prev_nlen = unsafe { (*prev_sym).name_len };
+            let cmp = elf_cstr_cmp_n(prev_name, prev_nlen, key_name, key_nlen);
+            if cmp > 0i32 || (cmp == 0i32 && prev_v > key_v) {
+                unsafe { *elf_u32_slot(indices, j) = prev_v; }
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        unsafe { *elf_u32_slot(indices, j) = key_v; }
+        i = i + 1;
+    }
+}
+
+// --- ELF64 Object Writer (AXS-ELFS-021..026) ---
+
+pub fn elf_obj_write_to_buf_full(
+    model: view<ObjModel>,
+    weak_syms: *const SymbolId,
+    weak_count: usize,
+    groups: *const ElfGroupSpec,
+    group_count: usize,
+    nobits_sizes: *const ElfNobitsSize,
+    nobits_count: usize,
+    out: mut_view<CoffBuf>
+) -> bool {
+    let num_model_secs = model.sections_len;
+    let num_model_syms = model.symbols_len;
+
+    // Count how many .rela.* sections we need.
+    let mut num_rela_secs: usize = 0;
+    let mut si: usize = 0;
+    while si < num_model_secs {
+        let sec = objmodel_get_section(model, SectionId { v: (si + 1) as u32 });
+        if (sec as usize) != 0 && (unsafe { (*sec).relocs_len }) > 0 {
+            num_rela_secs = num_rela_secs + 1;
+        }
+        si = si + 1;
+    }
+
+    // Section index layout:
+    //   0                              = SHT_NULL
+    //   1 ..= num_model_secs           = model sections
+    //   group_base .. group_base+G-1   = SHT_GROUP sections
+    //   symtab_shndx                   = .symtab
+    //   rela_base .. rela_base+R-1     = .rela.<sec>
+    //   strtab_shndx                   = .strtab
+    //   shstrtab_shndx                 = .shstrtab
+    let group_base: usize = 1 + num_model_secs;
+    let symtab_shndx: usize = group_base + group_count;
+    let rela_base: usize = symtab_shndx + 1;
+    let strtab_shndx: usize = rela_base + num_rela_secs;
+    let shstrtab_shndx: usize = strtab_shndx + 1;
+    let total_shnum: usize = shstrtab_shndx + 1;
+
+    // Partition symbols into LOCAL and NON-LOCAL (GLOBAL/WEAK/EXTERNAL), sorted deterministically.
+    let local_indices = elf_alloc_u32_zero(num_model_syms);
+    let global_indices = elf_alloc_u32_zero(num_model_syms);
+    let mut local_count: usize = 0;
+    let mut global_count: usize = 0;
+
+    let mut syi: usize = 0;
+    while syi < num_model_syms {
+        let sid_v: u32 = (syi + 1) as u32;
+        let sym = objmodel_get_symbol(model, SymbolId { v: sid_v });
+        if (sym as usize) != 0 {
+            let link = unsafe { (*sym).linkage };
+            if link == AX_SYM_LOCAL {
+                unsafe { *elf_u32_slot(local_indices, local_count) = sid_v; }
+                local_count = local_count + 1;
+            } else {
+                unsafe { *elf_u32_slot(global_indices, global_count) = sid_v; }
+                global_count = global_count + 1;
+            }
+        }
+        syi = syi + 1;
+    }
+
+    elf_sort_sym_indices(model, local_indices, local_count);
+    elf_sort_sym_indices(model, global_indices, global_count);
+
+    // Build .symtab entry order:
+    //   0                         = STN_UNDEF
+    //   1 ..= num_model_secs      = STT_SECTION symbols for each model section
+    //   local_sym_base ..         = sorted STB_LOCAL symbols
+    //   first_non_local ..        = sorted STB_GLOBAL / STB_WEAK / SHN_UNDEF symbols
+    let first_non_local: usize = 1 + num_model_secs + local_count;
+    let model_sym_to_elf = elf_alloc_u32_zero(num_model_syms + 1);
+
+    let mut strtab = coff_buf_with_capacity(256);
+    coff_buf_put_u8(mut_view(strtab), 0u8); // byte 0 = '\0'
+
+    let mut shstrtab = coff_buf_with_capacity(256);
+    coff_buf_put_u8(mut_view(shstrtab), 0u8); // byte 0 = '\0'
+
+    // Per-section metadata arrays (sized total_shnum)
+    let sh_names = elf_alloc_u32_zero(total_shnum);
+    let sh_types = elf_alloc_u32_zero(total_shnum);
+    let sh_flags = elf_alloc_u64_zero(total_shnum);
+    let sh_offsets = elf_alloc_u64_zero(total_shnum);
+    let sh_sizes = elf_alloc_u64_zero(total_shnum);
+    let sh_links = elf_alloc_u32_zero(total_shnum);
+    let sh_infos = elf_alloc_u32_zero(total_shnum);
+    let sh_aligns = elf_alloc_u64_zero(total_shnum);
+    let sh_entsizes = elf_alloc_u64_zero(total_shnum);
+
+    // Map model symbol id -> ELF symtab index
+    let mut k: usize = 0;
+    while k < local_count {
+        let sv = unsafe { *elf_u32_slot(local_indices, k) };
+        unsafe { *elf_u32_slot(model_sym_to_elf, sv as usize) = (1 + num_model_secs + k) as u32; }
+        k = k + 1;
+    }
+    k = 0;
+    while k < global_count {
+        let sv = unsafe { *elf_u32_slot(global_indices, k) };
+        unsafe { *elf_u32_slot(model_sym_to_elf, sv as usize) = (first_non_local + k) as u32; }
+        k = k + 1;
+    }
+
+    // Reserve space for 64-byte Elf64_Ehdr (patched at end).
+    coff_buf_reserve(mut_view(*out), ELF_EHDR_SIZE);
+    let ehdr_start = out.len;
+    let mut z: usize = 0;
+    while z < ELF_EHDR_SIZE {
+        coff_buf_put_u8(mut_view(*out), 0u8);
+        z = z + 1;
+    }
+
+    // 1. Write model section payloads.
+    si = 0;
+    while si < num_model_secs {
+        let shndx = si + 1;
+        let sec_id = SectionId { v: shndx as u32 };
+        let sec = objmodel_get_section(model, sec_id);
+        let s_name = unsafe { (*sec).name };
+        let s_nlen = unsafe { (*sec).name_len };
+        let s_kind = unsafe { (*sec).kind };
+        let s_flags = unsafe { (*sec).flags };
+        let s_align = unsafe { (*sec).align };
+        let s_bytes = unsafe { (*sec).bytes };
+        let s_blen = unsafe { (*sec).bytes_len };
+
+        let sh_name_off = elf_strtab_add(mut_view(shstrtab), s_name, s_nlen);
+        let mut s_type: u32 = SHT_PROGBITS;
+        let mut s_elf_flags: u64 = 0u64;
+        let mut s_elf_align: u64 = s_align as u64;
+
+        if s_kind == AX_SEC_BSS {
+            s_type = SHT_NOBITS;
+            if s_elf_align == 0u64 { s_elf_align = 8u64; }
+        } else if s_kind == AX_SEC_CODE {
+            if s_elf_align == 0u64 { s_elf_align = 16u64; }
+        } else if s_kind == AX_SEC_RODATA || s_kind == AX_SEC_DATA || s_kind == AX_SEC_TLS {
+            if s_elf_align == 0u64 { s_elf_align = 8u64; }
+        } else {
+            if s_elf_align == 0u64 { s_elf_align = 1u64; }
+        }
+
+        if s_kind == AX_SEC_DIRECTIVE || elf_is_metadata_section_name(s_name, s_nlen) {
+            s_elf_flags = 0u64;
+        } else {
+            s_elf_flags = SHF_ALLOC;
+            if (s_flags & AX_SEC_FLAG_EXEC) != 0u32 || s_kind == AX_SEC_CODE {
+                s_elf_flags = s_elf_flags | SHF_EXECINSTR;
+            }
+            if (s_flags & AX_SEC_FLAG_WRITE) != 0u32 || s_kind == AX_SEC_DATA || s_kind == AX_SEC_BSS || s_kind == AX_SEC_TLS {
+                s_elf_flags = s_elf_flags | SHF_WRITE;
+            }
+            if s_kind == AX_SEC_TLS {
+                s_elf_flags = s_elf_flags | SHF_TLS;
+            }
+        }
+
+        if group_count > 0 && elf_section_in_any_group(sec_id, groups, group_count) {
+            s_elf_flags = s_elf_flags | SHF_GROUP;
+        }
+
+        let sec_file_off: u64 = if s_type == SHT_NOBITS {
+            (out.len - ehdr_start) as u64
+        } else {
+            let align_file = if s_elf_align > 4096u64 { 4096 } else if s_elf_align < 1u64 { 1 } else { s_elf_align as usize };
+            elf_buf_pad_to(mut_view(*out), align_file);
+            let off_now = (out.len - ehdr_start) as u64;
+            if s_blen > 0 && (s_bytes as usize) != 0 {
+                coff_buf_put_bytes(mut_view(*out), s_bytes as *const u8, s_blen);
+            }
+            off_now
+        };
+
+        let sec_size: u64 = if s_type == SHT_NOBITS {
+            let sym_sz = elf_compute_bss_size(model, sec_id, s_blen);
+            let explicit_sz = elf_lookup_nobits_size(nobits_sizes, nobits_count, sec_id);
+            if explicit_sz > sym_sz { explicit_sz } else { sym_sz }
+        } else {
+            s_blen as u64
+        };
+
+        unsafe {
+            *elf_u32_slot(sh_names, shndx) = sh_name_off;
+            *elf_u32_slot(sh_types, shndx) = s_type;
+            *elf_u64_slot(sh_flags, shndx) = s_elf_flags;
+            *elf_u64_slot(sh_offsets, shndx) = sec_file_off;
+            *elf_u64_slot(sh_sizes, shndx) = sec_size;
+            *elf_u32_slot(sh_links, shndx) = 0u32;
+            *elf_u32_slot(sh_infos, shndx) = 0u32;
+            *elf_u64_slot(sh_aligns, shndx) = s_elf_align;
+            *elf_u64_slot(sh_entsizes, shndx) = 0u64;
+        }
+        si = si + 1;
+    }
+
+    // 2. Write SHT_GROUP sections (COMDAT).
+    let mut gi: usize = 0;
+    while gi < group_count {
+        let g = unsafe { elf_group_spec_slot(groups, gi) };
+        let shndx = group_base + gi;
+        let grp_name_off = elf_strtab_add_str(mut_view(shstrtab), ".group");
+        elf_buf_pad_to(mut_view(*out), 4);
+        let grp_off = (out.len - ehdr_start) as u64;
+        let grp_flags = unsafe { (*g).flags };
+        let sig_sid = unsafe { (*g).signature_sym };
+        let sig_elf_idx = if sig_sid.v > 0u32 && (sig_sid.v as usize) <= num_model_syms {
+            unsafe { *elf_u32_slot(model_sym_to_elf, sig_sid.v as usize) }
+        } else {
+            0u32
+        };
+        coff_buf_put_u32(mut_view(*out), grp_flags);
+        let mc = unsafe { (*g).member_count };
+        let mp = unsafe { (*g).members };
+        let mut mi: usize = 0;
+        while mi < mc {
+            let msid = unsafe { *elf_sec_id_slot(mp, mi) };
+            coff_buf_put_u32(mut_view(*out), msid.v);
+            mi = mi + 1;
+        }
+        let grp_size = (4 + coff_mul_usize(mc, 4)) as u64;
+        unsafe {
+            *elf_u32_slot(sh_names, shndx) = grp_name_off;
+            *elf_u32_slot(sh_types, shndx) = SHT_GROUP;
+            *elf_u64_slot(sh_flags, shndx) = 0u64;
+            *elf_u64_slot(sh_offsets, shndx) = grp_off;
+            *elf_u64_slot(sh_sizes, shndx) = grp_size;
+            *elf_u32_slot(sh_links, shndx) = symtab_shndx as u32;
+            *elf_u32_slot(sh_infos, shndx) = sig_elf_idx;
+            *elf_u64_slot(sh_aligns, shndx) = 4u64;
+            *elf_u64_slot(sh_entsizes, shndx) = 4u64;
+        }
+        gi = gi + 1;
+    }
+
+    // 3. Write .symtab (local symbols before global/weak symbols; sh_info = first non-local).
+    elf_buf_pad_to(mut_view(*out), 8);
+    let symtab_off = (out.len - ehdr_start) as u64;
+    let symtab_name_off = elf_strtab_add_str(mut_view(shstrtab), ".symtab");
+
+    // Entry 0: STN_UNDEF
+    elf_write_sym(mut_view(*out), 0u32, 0u8, 0u8, SHN_UNDEF, 0u64, 0u64);
+
+    // Entries 1..=num_model_secs: STT_SECTION
+    si = 0;
+    while si < num_model_secs {
+        elf_write_sym(mut_view(*out), 0u32, STT_SECTION, 0u8, (si + 1) as u16, 0u64, 0u64);
+        si = si + 1;
+    }
+
+    // Local symbols (sorted)
+    k = 0;
+    while k < local_count {
+        let sv = unsafe { *elf_u32_slot(local_indices, k) };
+        let sym = objmodel_get_symbol(model, SymbolId { v: sv });
+        let name_off = elf_strtab_add(mut_view(strtab), unsafe { (*sym).name }, unsafe { (*sym).name_len });
+        let sec_id = unsafe { (*sym).section_id };
+        let mut st_shndx: u16 = SHN_UNDEF;
+        let mut st_type: u8 = STT_NOTYPE;
+        let mut st_value: u64 = unsafe { (*sym).value };
+        let mut st_size: u64 = unsafe { (*sym).size };
+
+        if ax_section_id_is_absolute(sec_id) {
+            st_shndx = SHN_ABS;
+            st_type = if st_size > 0u64 { STT_OBJECT } else { STT_NOTYPE };
+        } else if sec_id.v > 0u32 && (sec_id.v as usize) <= num_model_secs {
+            st_shndx = sec_id.v as u16;
+            let sec = objmodel_get_section(model, sec_id);
+            let skind = unsafe { (*sec).kind };
+            let sflags = unsafe { (*sec).flags };
+            if skind == AX_SEC_CODE || (sflags & AX_SEC_FLAG_EXEC) != 0u32 {
+                st_type = STT_FUNC;
+            } else if skind == AX_SEC_TLS {
+                st_type = STT_TLS;
+            } else {
+                st_type = STT_OBJECT;
+            }
+        } else {
+            st_value = 0u64;
+            st_size = 0u64;
+        }
+        let st_info: u8 = ((STB_LOCAL << 4) | st_type) as u8;
+        elf_write_sym(mut_view(*out), name_off, st_info, 0u8, st_shndx, st_value, st_size);
+        k = k + 1;
+    }
+
+    // Global / Weak / External symbols (sorted)
+    k = 0;
+    while k < global_count {
+        let sv = unsafe { *elf_u32_slot(global_indices, k) };
+        let sym = objmodel_get_symbol(model, SymbolId { v: sv });
+        let name_off = elf_strtab_add(mut_view(strtab), unsafe { (*sym).name }, unsafe { (*sym).name_len });
+        let sec_id = unsafe { (*sym).section_id };
+        let link = unsafe { (*sym).linkage };
+        let weak_sid = SymbolId { v: sv };
+        let bind: u8 = if weak_count > 0 && elf_sym_is_weak_in_list(weak_sid, weak_syms, weak_count) {
+            STB_WEAK
+        } else {
+            STB_GLOBAL
+        };
+
+        let mut st_shndx: u16 = SHN_UNDEF;
+        let mut st_type: u8 = STT_NOTYPE;
+        let mut st_value: u64 = unsafe { (*sym).value };
+        let mut st_size: u64 = unsafe { (*sym).size };
+
+        if ax_section_id_is_absolute(sec_id) {
+            st_shndx = SHN_ABS;
+            st_type = if st_size > 0u64 { STT_OBJECT } else { STT_NOTYPE };
+        } else if link == AX_SYM_EXTERNAL || sec_id.v == 0u32 || (sec_id.v as usize) > num_model_secs {
+            st_shndx = SHN_UNDEF;
+            st_type = STT_NOTYPE;
+            st_value = 0u64;
+            st_size = 0u64;
+        } else {
+            st_shndx = sec_id.v as u16;
+            let sec = objmodel_get_section(model, sec_id);
+            let skind = unsafe { (*sec).kind };
+            let sflags = unsafe { (*sec).flags };
+            if skind == AX_SEC_CODE || (sflags & AX_SEC_FLAG_EXEC) != 0u32 {
+                st_type = STT_FUNC;
+            } else if skind == AX_SEC_TLS {
+                st_type = STT_TLS;
+            } else {
+                st_type = STT_OBJECT;
+            }
+        }
+        let st_info: u8 = ((bind << 4) | st_type) as u8;
+        elf_write_sym(mut_view(*out), name_off, st_info, 0u8, st_shndx, st_value, st_size);
+        k = k + 1;
+    }
+
+    let symtab_count = first_non_local + global_count;
+    let symtab_size = coff_mul_usize(symtab_count, ELF_SYM_SIZE) as u64;
+    unsafe {
+        *elf_u32_slot(sh_names, symtab_shndx) = symtab_name_off;
+        *elf_u32_slot(sh_types, symtab_shndx) = SHT_SYMTAB;
+        *elf_u64_slot(sh_flags, symtab_shndx) = 0u64;
+        *elf_u64_slot(sh_offsets, symtab_shndx) = symtab_off;
+        *elf_u64_slot(sh_sizes, symtab_shndx) = symtab_size;
+        *elf_u32_slot(sh_links, symtab_shndx) = strtab_shndx as u32;
+        *elf_u32_slot(sh_infos, symtab_shndx) = first_non_local as u32;
+        *elf_u64_slot(sh_aligns, symtab_shndx) = 8u64;
+        *elf_u64_slot(sh_entsizes, symtab_shndx) = ELF_SYM_SIZE as u64;
+    }
+
+    // 4. Write .rela.<sec> sections.
+    let mut ri: usize = 0;
+    si = 0;
+    while si < num_model_secs {
+        let target_shndx = si + 1;
+        let sec = objmodel_get_section(model, SectionId { v: target_shndx as u32 });
+        let rlen = unsafe { (*sec).relocs_len };
+        if rlen > 0 {
+            let shndx = rela_base + ri;
+            let rela_name_off = elf_strtab_add_rela_name(mut_view(shstrtab), unsafe { (*sec).name }, unsafe { (*sec).name_len });
+            elf_buf_pad_to(mut_view(*out), 8);
+            let rela_off = (out.len - ehdr_start) as u64;
+            let mut j: usize = 0;
+            while j < rlen {
+                let rel = section_reloc_at(unsafe { view(*sec) }, j);
+                let r_sym_v = unsafe { (*rel).symbol_id.v };
+                let elf_sym_idx = if r_sym_v > 0u32 && (r_sym_v as usize) <= num_model_syms {
+                    unsafe { *elf_u32_slot(model_sym_to_elf, r_sym_v as usize) }
+                } else {
+                    0u32
+                };
+                let r_type = elf_reloc_kind_to_type(unsafe { (*rel).kind });
+                elf_write_rela(
+                    mut_view(*out),
+                    (unsafe { (*rel).offset }) as u64,
+                    elf_sym_idx,
+                    r_type,
+                    unsafe { (*rel).addend }
+                );
+                j = j + 1;
+            }
+            let rela_size = coff_mul_usize(rlen, ELF_RELA_SIZE) as u64;
+            unsafe {
+                *elf_u32_slot(sh_names, shndx) = rela_name_off;
+                *elf_u32_slot(sh_types, shndx) = SHT_RELA;
+                *elf_u64_slot(sh_flags, shndx) = SHF_INFO_LINK;
+                *elf_u64_slot(sh_offsets, shndx) = rela_off;
+                *elf_u64_slot(sh_sizes, shndx) = rela_size;
+                *elf_u32_slot(sh_links, shndx) = symtab_shndx as u32;
+                *elf_u32_slot(sh_infos, shndx) = target_shndx as u32;
+                *elf_u64_slot(sh_aligns, shndx) = 8u64;
+                *elf_u64_slot(sh_entsizes, shndx) = ELF_RELA_SIZE as u64;
+            }
+            ri = ri + 1;
+        }
+        si = si + 1;
+    }
+
+    // 5. Write .strtab.
+    let strtab_name_off = elf_strtab_add_str(mut_view(shstrtab), ".strtab");
+    let strtab_off = (out.len - ehdr_start) as u64;
+    coff_buf_put_bytes(mut_view(*out), strtab.ptr as *const u8, strtab.len);
+    unsafe {
+        *elf_u32_slot(sh_names, strtab_shndx) = strtab_name_off;
+        *elf_u32_slot(sh_types, strtab_shndx) = SHT_STRTAB;
+        *elf_u64_slot(sh_flags, strtab_shndx) = 0u64;
+        *elf_u64_slot(sh_offsets, strtab_shndx) = strtab_off;
+        *elf_u64_slot(sh_sizes, strtab_shndx) = strtab.len as u64;
+        *elf_u32_slot(sh_links, strtab_shndx) = 0u32;
+        *elf_u32_slot(sh_infos, strtab_shndx) = 0u32;
+        *elf_u64_slot(sh_aligns, strtab_shndx) = 1u64;
+        *elf_u64_slot(sh_entsizes, strtab_shndx) = 0u64;
+    }
+
+    // 6. Write .shstrtab (must add its own name before writing bytes!).
+    let shstrtab_name_off = elf_strtab_add_str(mut_view(shstrtab), ".shstrtab");
+    let shstrtab_off = (out.len - ehdr_start) as u64;
+    coff_buf_put_bytes(mut_view(*out), shstrtab.ptr as *const u8, shstrtab.len);
+    unsafe {
+        *elf_u32_slot(sh_names, shstrtab_shndx) = shstrtab_name_off;
+        *elf_u32_slot(sh_types, shstrtab_shndx) = SHT_STRTAB;
+        *elf_u64_slot(sh_flags, shstrtab_shndx) = 0u64;
+        *elf_u64_slot(sh_offsets, shstrtab_shndx) = shstrtab_off;
+        *elf_u64_slot(sh_sizes, shstrtab_shndx) = shstrtab.len as u64;
+        *elf_u32_slot(sh_links, shstrtab_shndx) = 0u32;
+        *elf_u32_slot(sh_infos, shstrtab_shndx) = 0u32;
+        *elf_u64_slot(sh_aligns, shstrtab_shndx) = 1u64;
+        *elf_u64_slot(sh_entsizes, shstrtab_shndx) = 0u64;
+    }
+
+    // 7. Write Section Header Table (Elf64_Shdr[]).
+    elf_buf_pad_to(mut_view(*out), 8);
+    let e_shoff = (out.len - ehdr_start) as u64;
+    let mut sh_i: usize = 0;
+    while sh_i < total_shnum {
+        elf_write_shdr(
+            mut_view(*out),
+            unsafe { *elf_u32_slot(sh_names, sh_i) },
+            unsafe { *elf_u32_slot(sh_types, sh_i) },
+            unsafe { *elf_u64_slot(sh_flags, sh_i) },
+            0u64,
+            unsafe { *elf_u64_slot(sh_offsets, sh_i) },
+            unsafe { *elf_u64_slot(sh_sizes, sh_i) },
+            unsafe { *elf_u32_slot(sh_links, sh_i) },
+            unsafe { *elf_u32_slot(sh_infos, sh_i) },
+            unsafe { *elf_u64_slot(sh_aligns, sh_i) },
+            unsafe { *elf_u64_slot(sh_entsizes, sh_i) }
+        );
+        sh_i = sh_i + 1;
+    }
+
+    // 8. Patch 64-byte Elf64_Ehdr at ehdr_start.
+    let ep = unsafe { out.ptr + ehdr_start };
+    unsafe {
+        *ep = 0x7Fu8;
+        *(ep + 1) = 0x45u8; // 'E'
+        *(ep + 2) = 0x4Cu8; // 'L'
+        *(ep + 3) = 0x46u8; // 'F'
+        *(ep + 4) = ELFCLASS64;
+        *(ep + 5) = ELFDATA2LSB;
+        *(ep + 6) = EV_CURRENT;
+        *(ep + 7) = ELFOSABI_NONE;
+        // e_ident[8..16] already zero
+    }
+    coff_write_u32_le(ep, 16, (ET_REL as u32) | ((EM_X86_64 as u32) << 16)); // e_type + e_machine
+    coff_write_u32_le(ep, 20, EV_CURRENT as u32); // e_version
+    // e_entry (24..32) = 0, e_phoff (32..40) = 0
+    coff_write_u32_le(ep, 40, (e_shoff & 0xFFFFFFFFu64) as u32); // e_shoff lo
+    coff_write_u32_le(ep, 44, ((e_shoff >> 32) & 0xFFFFFFFFu64) as u32); // e_shoff hi
+    // e_flags (48..52) = 0
+    coff_write_u32_le(ep, 52, (ELF_EHDR_SIZE as u32) | (0u32 << 16)); // e_ehsize=64, e_phentsize=0
+    coff_write_u32_le(ep, 56, 0u32 | ((ELF_SHDR_SIZE as u32) << 16)); // e_phnum=0, e_shentsize=64
+    coff_write_u32_le(ep, 60, (total_shnum as u32) | ((shstrtab_shndx as u32) << 16)); // e_shnum, e_shstrndx
+
+    // Clean up temporary buffers.
+    elf_free_u32(sh_names, total_shnum);
+    elf_free_u32(sh_types, total_shnum);
+    elf_free_u64(sh_flags, total_shnum);
+    elf_free_u64(sh_offsets, total_shnum);
+    elf_free_u64(sh_sizes, total_shnum);
+    elf_free_u32(sh_links, total_shnum);
+    elf_free_u32(sh_infos, total_shnum);
+    elf_free_u64(sh_aligns, total_shnum);
+    elf_free_u64(sh_entsizes, total_shnum);
+    elf_free_u32(model_sym_to_elf, num_model_syms + 1);
+    elf_free_u32(local_indices, num_model_syms);
+    elf_free_u32(global_indices, num_model_syms);
+    coff_buf_free(mut_view(strtab));
+    coff_buf_free(mut_view(shstrtab));
+    true
+}
+
+pub fn elf_obj_write_to_buf_ext(
+    model: view<ObjModel>,
+    weak_syms: *const SymbolId,
+    weak_count: usize,
+    groups: *const ElfGroupSpec,
+    group_count: usize,
+    out: mut_view<CoffBuf>
+) -> bool {
+    elf_obj_write_to_buf_full(
+        model,
+        weak_syms,
+        weak_count,
+        groups,
+        group_count,
+        0 as *const ElfNobitsSize,
+        0,
+        out
+    )
+}
+
+pub fn elf_obj_write_to_buf(model: view<ObjModel>, out: mut_view<CoffBuf>) -> bool {
+    elf_obj_write_to_buf_ext(
+        model,
+        0 as *const SymbolId,
+        0,
+        0 as *const ElfGroupSpec,
+        0,
+        out
+    )
+}
+
+pub fn elf_obj_write_path_bytes(model: view<ObjModel>, path_ptr: *const u8, path_len: usize) -> bool {
+    if (path_ptr as usize) == 0 || path_len == 0 {
+        return false;
+    }
+    let mut buf = coff_buf_with_capacity(512);
+    if !elf_obj_write_to_buf(model, mut_view(buf)) {
+        coff_buf_free(mut_view(buf));
+        return false;
+    }
+    let h = unsafe { open(path_ptr, path_len, 1u32) };
+    if h < 0 {
+        coff_buf_free(mut_view(buf));
+        return false;
+    }
+    let n = buf.len;
+    let mut total_written: usize = 0;
+    let mut ok: bool = true;
+    while total_written < n {
+        let rc = unsafe { write(h, buf.ptr + total_written, n - total_written) };
+        if rc <= 0 {
+            ok = false;
+            break;
+        }
+        total_written = total_written + (rc as usize);
+    }
+    unsafe { close(h); }
+    coff_buf_free(mut_view(buf));
+    ok
+}
+
+// --- ELF64 Object Reader (AXS-ELFS-028) ---
+
+fn elf_checked_range(off: u64, sz: u64, limit: usize) -> bool {
+    let lim = limit as u64;
+    if off > lim {
+        return false;
+    }
+    sz <= lim - off
+}
+
+fn elf_read_cstr_checked(
+    base: *const u8,
+    tab_off: usize,
+    tab_size: usize,
+    str_off: u32,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize
+) -> bool {
+    let so = str_off as usize;
+    if so >= tab_size {
+        return false;
+    }
+    let start = unsafe { base + tab_off + so };
+    let max_n = tab_size - so;
+    let mut n: usize = 0;
+    while n < max_n && (unsafe { *(start + n) }) != 0u8 {
+        n = n + 1;
+    }
+    if n == max_n {
+        return false; // missing NUL terminator inside string table
+    }
+    unsafe {
+        *out_ptr = start;
+        *out_len = n;
+    }
+    true
+}
+
+fn elf_shdr_off(e_shoff: usize, idx: usize) -> usize {
+    e_shoff + coff_mul_usize(idx, ELF_SHDR_SIZE)
+}
+
+pub fn elf_obj_read_from_buf_ext(
+    data: *const u8,
+    data_len: usize,
+    out_model: mut_view<ObjModel>,
+    out_info: mut_view<ElfReadInfo>
+) -> u32 {
+    if (data as usize) == 0 {
+        return ELF_OBJ_ERR_NULL_INPUT;
+    }
+    if data_len < ELF_EHDR_SIZE {
+        return ELF_OBJ_ERR_TRUNCATED;
+    }
+
+    // Validate ELF magic: "\x7FELF"
+    let m0 = unsafe { *data };
+    let m1 = unsafe { *(data + 1) };
+    let m2 = unsafe { *(data + 2) };
+    let m3 = unsafe { *(data + 3) };
+    if m0 != 0x7Fu8 || m1 != 0x45u8 || m2 != 0x4Cu8 || m3 != 0x46u8 {
+        return ELF_OBJ_ERR_BAD_MAGIC;
+    }
+
+    let e_class = unsafe { *(data + 4) };
+    let e_data = unsafe { *(data + 5) };
+    let ei_version = unsafe { *(data + 6) };
+    let e_type = coff_read_u16_le(data, 16);
+    let e_machine = coff_read_u16_le(data, 18);
+    let e_version = coff_read_u32_le(data, 20);
+    let e_shoff_u64 = coff_read_u64_le(data, 40);
+    let e_ehsize = coff_read_u16_le(data, 52);
+    let e_shentsize = coff_read_u16_le(data, 58);
+    let e_shnum = coff_read_u16_le(data, 60) as usize;
+    let e_shstrndx = coff_read_u16_le(data, 62) as usize;
+
+    out_info.e_class = e_class;
+    out_info.e_data = e_data;
+    out_info.e_type = e_type;
+    out_info.e_machine = e_machine;
+
+    if e_class != ELFCLASS64 {
+        return ELF_OBJ_ERR_BAD_CLASS;
+    }
+    if e_data != ELFDATA2LSB {
+        return ELF_OBJ_ERR_BAD_DATA;
+    }
+    if ei_version != EV_CURRENT || e_version != (EV_CURRENT as u32) {
+        return ELF_OBJ_ERR_BAD_VERSION;
+    }
+    if e_type != ET_REL {
+        return ELF_OBJ_ERR_BAD_TYPE;
+    }
+    if e_machine != EM_X86_64 {
+        return ELF_OBJ_ERR_BAD_MACHINE;
+    }
+    if e_ehsize != (ELF_EHDR_SIZE as u16) || e_shentsize != (ELF_SHDR_SIZE as u16) {
+        return ELF_OBJ_ERR_BAD_HEADER;
+    }
+    if e_shnum == 0 || e_shstrndx >= e_shnum {
+        return ELF_OBJ_ERR_BAD_HEADER;
+    }
+    let sh_table_bytes = coff_mul_usize(e_shnum, ELF_SHDR_SIZE) as u64;
+    if !elf_checked_range(e_shoff_u64, sh_table_bytes, data_len) {
+        return ELF_OBJ_ERR_TRUNCATED;
+    }
+    let e_shoff = e_shoff_u64 as usize;
+
+    // Validate .shstrtab header.
+    let shstr_hdr = elf_shdr_off(e_shoff, e_shstrndx);
+    let shstr_type = coff_read_u32_le(data, shstr_hdr + 4);
+    let shstr_off_u64 = coff_read_u64_le(data, shstr_hdr + 24);
+    let shstr_size_u64 = coff_read_u64_le(data, shstr_hdr + 32);
+    if shstr_type != SHT_STRTAB || !elf_checked_range(shstr_off_u64, shstr_size_u64, data_len) {
+        return ELF_OBJ_ERR_BAD_SECTION;
+    }
+    let shstr_off = shstr_off_u64 as usize;
+    let shstr_size = shstr_size_u64 as usize;
+
+    // Pass 1: find .symtab and load SHT_PROGBITS / SHT_NOBITS sections.
+    let shndx_to_model_sec = elf_alloc_u32_zero(e_shnum);
+    let mut symtab_shndx: usize = 0;
+    let mut has_symtab: bool = false;
+    let mut symtab_off: usize = 0;
+    let mut symtab_size: usize = 0;
+    let mut symtab_count: usize = 0;
+    let mut symstr_off: usize = 0;
+    let mut symstr_size: usize = 0;
+
+    let mut si: usize = 1;
+    while si < e_shnum {
+        let h = elf_shdr_off(e_shoff, si);
+        let sh_name_idx = coff_read_u32_le(data, h);
+        let sh_type = coff_read_u32_le(data, h + 4);
+        let sh_flags = coff_read_u64_le(data, h + 8);
+        let sh_offset_u64 = coff_read_u64_le(data, h + 24);
+        let sh_size_u64 = coff_read_u64_le(data, h + 32);
+        let sh_link = coff_read_u32_le(data, h + 40) as usize;
+        let sh_addralign = coff_read_u64_le(data, h + 48);
+        let sh_entsize = coff_read_u64_le(data, h + 56);
+
+        let mut name_ptr: *const u8 = 0 as *const u8;
+        let mut name_len: usize = 0;
+        if !elf_read_cstr_checked(
+            data,
+            shstr_off,
+            shstr_size,
+            sh_name_idx,
+            unsafe { address_of(name_ptr) as *mut *const u8 },
+            unsafe { address_of(name_len) as *mut usize }
+        ) {
+            elf_free_u32(shndx_to_model_sec, e_shnum);
+            return ELF_OBJ_ERR_BAD_SECTION;
+        }
+
+        if sh_type != SHT_NOBITS && !elf_checked_range(sh_offset_u64, sh_size_u64, data_len) {
+            elf_free_u32(shndx_to_model_sec, e_shnum);
+            return ELF_OBJ_ERR_TRUNCATED;
+        }
+
+        if sh_type == SHT_SYMTAB {
+            if sh_entsize != (ELF_SYM_SIZE as u64) || (sh_size_u64 % (ELF_SYM_SIZE as u64)) != 0u64 {
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_SYMTAB;
+            }
+            if sh_link >= e_shnum {
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_SYMTAB;
+            }
+            let str_h = elf_shdr_off(e_shoff, sh_link);
+            let str_type = coff_read_u32_le(data, str_h + 4);
+            let str_off_u64 = coff_read_u64_le(data, str_h + 24);
+            let str_sz_u64 = coff_read_u64_le(data, str_h + 32);
+            if str_type != SHT_STRTAB || !elf_checked_range(str_off_u64, str_sz_u64, data_len) {
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_SYMTAB;
+            }
+            has_symtab = true;
+            symtab_shndx = si;
+            symtab_off = sh_offset_u64 as usize;
+            symtab_size = sh_size_u64 as usize;
+            symtab_count = symtab_size / ELF_SYM_SIZE;
+            symstr_off = str_off_u64 as usize;
+            symstr_size = str_sz_u64 as usize;
+        } else if sh_type == SHT_PROGBITS || sh_type == SHT_NOBITS {
+            let mut m_kind: u32 = AX_SEC_RODATA;
+            let mut m_flags: u32 = AX_SEC_FLAG_NONE;
+            if sh_type == SHT_NOBITS {
+                m_kind = AX_SEC_BSS;
+            } else if (sh_flags & SHF_TLS) != 0u64 {
+                m_kind = AX_SEC_TLS;
+            } else if (sh_flags & SHF_ALLOC) == 0u64 {
+                m_kind = AX_SEC_DIRECTIVE;
+            } else if (sh_flags & SHF_EXECINSTR) != 0u64 {
+                m_kind = AX_SEC_CODE;
+            } else if (sh_flags & SHF_WRITE) != 0u64 {
+                m_kind = AX_SEC_DATA;
+            } else {
+                m_kind = AX_SEC_RODATA;
+            }
+
+            if (sh_flags & SHF_ALLOC) != 0u64 {
+                m_flags = m_flags | AX_SEC_FLAG_READ;
+            }
+            if (sh_flags & SHF_EXECINSTR) != 0u64 {
+                m_flags = m_flags | AX_SEC_FLAG_EXEC;
+            }
+            if (sh_flags & SHF_WRITE) != 0u64 {
+                m_flags = m_flags | AX_SEC_FLAG_WRITE;
+            }
+            let m_align: u32 = if sh_addralign == 0u64 { 1u32 } else { sh_addralign as u32 };
+            let sid = objmodel_add_section_bytes(mut_view(*out_model), name_ptr, name_len, m_kind, m_flags, m_align);
+            unsafe { *elf_u32_slot(shndx_to_model_sec, si) = sid.v; }
+
+            if sh_type == SHT_NOBITS {
+                elf_read_info_push_nobits(mut_view(*out_info), sid, sh_size_u64);
+            } else if sh_type == SHT_PROGBITS && sh_size_u64 > 0u64 {
+                let sec_mut = objmodel_get_section_mut_local(mut_view(*out_model), sid);
+                if (sec_mut as usize) != 0 {
+                    section_append_bytes(
+                        unsafe { mut_view(*sec_mut) },
+                        unsafe { data + (sh_offset_u64 as usize) },
+                        sh_size_u64 as usize
+                    );
+                }
+            }
+
+            if elf_is_axmeta_section_name(name_ptr, name_len) && !out_info.has_axmeta {
+                out_info.has_axmeta = true;
+                out_info.axmeta_sec_id = sid;
+            }
+        }
+        si = si + 1;
+    }
+
+    // Pass 2: read .symtab entries into out_model.
+    // Track elf_sym_idx -> model SymbolId.v (0 for skipped STT_SECTION until lazily materialized by a reloc).
+    let elf_sym_to_model = elf_alloc_u32_zero(symtab_count);
+    if has_symtab && symtab_count > 1 {
+        let mut s_idx: usize = 1;
+        while s_idx < symtab_count {
+            let so = symtab_off + coff_mul_usize(s_idx, ELF_SYM_SIZE);
+            let st_name = coff_read_u32_le(data, so);
+            let st_info = unsafe { *(data + so + 4) };
+            let st_shndx = coff_read_u16_le(data, so + 6);
+            let st_value = coff_read_u64_le(data, so + 8);
+            let st_size = coff_read_u64_le(data, so + 16);
+
+            let bind = (st_info >> 4) & 0xFu8;
+            let st_type = st_info & 0xFu8;
+
+            // Defer STT_SECTION symbols; materialize only if referenced by a relocation.
+            if st_type == STT_SECTION {
+                s_idx = s_idx + 1;
+                continue;
+            }
+
+            let mut sname_ptr: *const u8 = 0 as *const u8;
+            let mut sname_len: usize = 0;
+            if !elf_read_cstr_checked(
+                data,
+                symstr_off,
+                symstr_size,
+                st_name,
+                unsafe { address_of(sname_ptr) as *mut *const u8 },
+                unsafe { address_of(sname_len) as *mut usize }
+            ) {
+                elf_free_u32(elf_sym_to_model, symtab_count);
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_SYMTAB;
+            }
+
+            let linkage: u32 = if bind == STB_LOCAL {
+                AX_SYM_LOCAL
+            } else if st_shndx == SHN_UNDEF {
+                AX_SYM_EXTERNAL
+            } else {
+                AX_SYM_GLOBAL
+            };
+
+            let mut sid = SymbolId.none();
+            if st_shndx == SHN_ABS {
+                sid = objmodel_add_absolute_symbol_bytes(
+                    mut_view(*out_model),
+                    sname_ptr,
+                    sname_len,
+                    st_value,
+                    st_size,
+                    linkage
+                );
+            } else if st_shndx == SHN_UNDEF {
+                sid = objmodel_add_symbol_bytes(
+                    mut_view(*out_model),
+                    sname_ptr,
+                    sname_len,
+                    ax_section_id_none(),
+                    0u64,
+                    0u64,
+                    AX_SYM_EXTERNAL
+                );
+            } else if st_shndx >= SHN_LORESERVE {
+                // SHN_COMMON or special index: keep as undefined/external placeholder if valid.
+                sid = objmodel_add_symbol_bytes(
+                    mut_view(*out_model),
+                    sname_ptr,
+                    sname_len,
+                    ax_section_id_none(),
+                    st_value,
+                    st_size,
+                    linkage
+                );
+            } else if (st_shndx as usize) < e_shnum {
+                let sec_v = unsafe { *elf_u32_slot(shndx_to_model_sec, st_shndx as usize) };
+                if sec_v != 0u32 {
+                    sid = objmodel_add_symbol_bytes(
+                        mut_view(*out_model),
+                        sname_ptr,
+                        sname_len,
+                        SectionId { v: sec_v },
+                        st_value,
+                        st_size,
+                        linkage
+                    );
+                } else {
+                    // Symbol references a section we didn't materialize (e.g., SHT_GROUP/etc.).
+                    s_idx = s_idx + 1;
+                    continue;
+                }
+            } else {
+                elf_free_u32(elf_sym_to_model, symtab_count);
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_SYMTAB;
+            }
+
+            unsafe { *elf_u32_slot(elf_sym_to_model, s_idx) = sid.v; }
+            if bind == STB_WEAK {
+                elf_read_info_push_weak(mut_view(*out_info), sid);
+            }
+            s_idx = s_idx + 1;
+        }
+    }
+
+    // Pass 3: read SHT_RELA sections.
+    si = 1;
+    while si < e_shnum {
+        let h = elf_shdr_off(e_shoff, si);
+        let sh_type = coff_read_u32_le(data, h + 4);
+        if sh_type == SHT_RELA {
+            let sh_offset_u64 = coff_read_u64_le(data, h + 24);
+            let sh_size_u64 = coff_read_u64_le(data, h + 32);
+            let sh_link = coff_read_u32_le(data, h + 40) as usize;
+            let sh_info = coff_read_u32_le(data, h + 44) as usize;
+            let sh_entsize = coff_read_u64_le(data, h + 56);
+
+            if sh_entsize != (ELF_RELA_SIZE as u64) || (sh_size_u64 % (ELF_RELA_SIZE as u64)) != 0u64 {
+                elf_free_u32(elf_sym_to_model, symtab_count);
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_RELA;
+            }
+            if sh_info >= e_shnum {
+                elf_free_u32(elf_sym_to_model, symtab_count);
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_RELA;
+            }
+            if has_symtab && sh_link != symtab_shndx {
+                elf_free_u32(elf_sym_to_model, symtab_count);
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_RELA;
+            }
+
+            let target_sec_v = unsafe { *elf_u32_slot(shndx_to_model_sec, sh_info) };
+            if target_sec_v != 0u32 {
+                let target_sec_ptr = objmodel_get_section_mut_local(mut_view(*out_model), SectionId { v: target_sec_v });
+                let r_count = (sh_size_u64 / (ELF_RELA_SIZE as u64)) as usize;
+                let r_base = sh_offset_u64 as usize;
+                let mut r_i: usize = 0;
+                while r_i < r_count {
+                    let ro = r_base + coff_mul_usize(r_i, ELF_RELA_SIZE);
+                    let r_offset = coff_read_u64_le(data, ro);
+                    let r_info = coff_read_u64_le(data, ro + 8);
+                    let r_addend_u64 = coff_read_u64_le(data, ro + 16);
+                    let sym_idx = (r_info >> 32) as usize;
+                    let r_type = (r_info & 0xFFFFFFFFu64) as u32;
+
+                    if sym_idx >= symtab_count {
+                        elf_free_u32(elf_sym_to_model, symtab_count);
+                        elf_free_u32(shndx_to_model_sec, e_shnum);
+                        return ELF_OBJ_ERR_BAD_RELA;
+                    }
+
+                    let mut m_sym_v = unsafe { *elf_u32_slot(elf_sym_to_model, sym_idx) };
+                    if m_sym_v == 0u32 && sym_idx > 0 && has_symtab {
+                        // Materialize STT_SECTION symbol on demand for GNU as / clang compatibility.
+                        let so = symtab_off + coff_mul_usize(sym_idx, ELF_SYM_SIZE);
+                        let st_info = unsafe { *(data + so + 4) };
+                        let st_shndx = coff_read_u16_le(data, so + 6) as usize;
+                        let st_type = st_info & 0xFu8;
+                        if st_type == STT_SECTION && st_shndx < e_shnum {
+                            let ssec_v = unsafe { *elf_u32_slot(shndx_to_model_sec, st_shndx) };
+                            if ssec_v != 0u32 {
+                                let ssec_ptr = objmodel_get_section(view(*out_model), SectionId { v: ssec_v });
+                                let new_sid = objmodel_add_symbol_bytes(
+                                    mut_view(*out_model),
+                                    unsafe { (*ssec_ptr).name },
+                                    unsafe { (*ssec_ptr).name_len },
+                                    SectionId { v: ssec_v },
+                                    0u64,
+                                    0u64,
+                                    AX_SYM_LOCAL
+                                );
+                                m_sym_v = new_sid.v;
+                                unsafe { *elf_u32_slot(elf_sym_to_model, sym_idx) = m_sym_v; }
+                            }
+                        }
+                    }
+
+                    let m_kind = elf_reloc_type_to_kind(r_type);
+                    section_add_reloc(
+                        unsafe { mut_view(*target_sec_ptr) },
+                        r_offset as u32,
+                        m_kind,
+                        SymbolId { v: m_sym_v },
+                        r_addend_u64 as i64
+                    );
+                    r_i = r_i + 1;
+                }
+            }
+        }
+        si = si + 1;
+    }
+
+    // Pass 4: read SHT_GROUP sections (COMDAT).
+    si = 1;
+    while si < e_shnum {
+        let h = elf_shdr_off(e_shoff, si);
+        let sh_type = coff_read_u32_le(data, h + 4);
+        if sh_type == SHT_GROUP {
+            let sh_offset_u64 = coff_read_u64_le(data, h + 24);
+            let sh_size_u64 = coff_read_u64_le(data, h + 32);
+            let sh_link = coff_read_u32_le(data, h + 40) as usize;
+            let sh_info = coff_read_u32_le(data, h + 44) as usize;
+            if sh_size_u64 < 4u64 || (sh_size_u64 % 4u64) != 0u64 || (has_symtab && sh_link != symtab_shndx) {
+                elf_free_u32(elf_sym_to_model, symtab_count);
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_GROUP;
+            }
+            if has_symtab && sh_info >= symtab_count {
+                elf_free_u32(elf_sym_to_model, symtab_count);
+                elf_free_u32(shndx_to_model_sec, e_shnum);
+                return ELF_OBJ_ERR_BAD_GROUP;
+            }
+            let g_base = sh_offset_u64 as usize;
+            let grp_flags = coff_read_u32_le(data, g_base);
+            let n_entries = ((sh_size_u64 / 4u64) as usize) - 1;
+            let mut valid_members: usize = 0;
+            let mut mi: usize = 0;
+            while mi < n_entries {
+                let m_shndx = coff_read_u32_le(data, g_base + 4 + coff_mul_usize(mi, 4)) as usize;
+                if m_shndx >= e_shnum {
+                    elf_free_u32(elf_sym_to_model, symtab_count);
+                    elf_free_u32(shndx_to_model_sec, e_shnum);
+                    return ELF_OBJ_ERR_BAD_GROUP;
+                }
+                if (unsafe { *elf_u32_slot(shndx_to_model_sec, m_shndx) }) != 0u32 {
+                    valid_members = valid_members + 1;
+                }
+                mi = mi + 1;
+            }
+            let members_buf = if valid_members > 0 {
+                unsafe { heap_alloc(coff_mul_usize(valid_members, size_of<SectionId>()), align_of<SectionId>()) as *mut SectionId }
+            } else {
+                0 as *mut SectionId
+            };
+            let mut out_m: usize = 0;
+            mi = 0;
+            while mi < n_entries {
+                let m_shndx = coff_read_u32_le(data, g_base + 4 + coff_mul_usize(mi, 4)) as usize;
+                let mv = unsafe { *elf_u32_slot(shndx_to_model_sec, m_shndx) };
+                if mv != 0u32 {
+                    unsafe { *elf_sec_id_mut_slot(members_buf, out_m) = SectionId { v: mv }; }
+                    out_m = out_m + 1;
+                }
+                mi = mi + 1;
+            }
+            let sig_sym_v = if has_symtab && sh_info < symtab_count {
+                unsafe { *elf_u32_slot(elf_sym_to_model, sh_info) }
+            } else {
+                0u32
+            };
+            elf_read_info_push_group(
+                mut_view(*out_info),
+                ElfReadGroup {
+                    signature_sym: SymbolId { v: sig_sym_v },
+                    flags: grp_flags,
+                    members: members_buf,
+                    member_count: valid_members,
+                }
+            );
+        }
+        si = si + 1;
+    }
+
+    elf_free_u32(elf_sym_to_model, symtab_count);
+    elf_free_u32(shndx_to_model_sec, e_shnum);
+    ELF_OBJ_OK
+}
+
+pub fn elf_obj_read_from_buf(data: *const u8, data_len: usize, out_model: mut_view<ObjModel>) -> u32 {
+    let mut info = elf_read_info_new();
+    let rc = elf_obj_read_from_buf_ext(data, data_len, out_model, mut_view(info));
+    elf_read_info_free(mut_view(info));
+    rc
+}
+
+// Local helper to avoid relying on extra exports when indexing out_model.sections.
+fn objmodel_get_section_mut_local(model: mut_view<ObjModel>, sec_id: SectionId) -> *mut Section {
+    if sec_id.v == 0u32 || (sec_id.v as usize) > model.sections_len {
+        return 0 as *mut Section;
+    }
+    ((model.sections as usize) + coff_mul_usize((sec_id.v - 1u32) as usize, size_of<Section>())) as *mut Section
+}

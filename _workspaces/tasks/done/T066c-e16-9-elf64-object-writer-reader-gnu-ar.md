@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T650]
 priority: 94
-status: doing
+status: done
 attempts: 1
 paths: [compiler/elf/object.ax, compiler/elf/archive.ax, tests/obj/elf_object]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-TGT-060, REQ-TGT-101, REQ-TGT-103, REQ-TGT-104]
 started: 2026-12-27 08:14:21
-agent: T066c-impl
+finished: 2026-12-27 09:05:27
 ---
 # T066c — E16.9 — ELF64 relocatable object writer/reader and GNU `ar` archives
 
@@ -42,3 +42,4 @@ Write and read `.o` (`ET_REL`) and `.a` files as SPEC-80 §3 defines them. New m
 ## Log
 - 2026-12-23 created by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-27 08:14:21 started (attempt 1) T066c-impl
+- 2026-12-27 09:05:27 accepted by QA -> done

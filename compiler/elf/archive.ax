@@ -1,0 +1,1037 @@
+// Axiom Compiler — Deterministic GNU `ar` Archive Writer & Reader (compiler/elf/archive.ax, T066c)
+// SPEC-80 AXS-ELFS-009, -029; ADR-0068 D3.
+//
+// Writes deterministic GNU `ar` static archives (`.a`) with a big-endian `"/"` symbol table and
+// optional `"//"` extended filename table, and reads both self-emitted and GNU `ar`-created `.a`
+// files with strict bounds/header validation.
+module compiler.elf.archive
+
+use std.core.host.open
+use std.core.host.write
+use std.core.host.close
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+
+use compiler.obj.coff.CoffBuf
+use compiler.obj.coff.coff_buf_new
+use compiler.obj.coff.coff_buf_with_capacity
+use compiler.obj.coff.coff_buf_free
+use compiler.obj.coff.coff_buf_reserve
+use compiler.obj.coff.coff_buf_put_u8
+use compiler.obj.coff.coff_buf_put_u32
+use compiler.obj.coff.coff_buf_put_u32_be
+use compiler.obj.coff.coff_buf_put_bytes
+use compiler.obj.coff.coff_read_u16_le
+use compiler.obj.coff.coff_read_u32_le
+use compiler.obj.coff.coff_read_u32_be
+use compiler.obj.coff.coff_read_u64_le
+use compiler.obj.coff.coff_write_u32_le
+use compiler.obj.coff.coff_mul_usize
+use compiler.obj.coff.bytes_eq
+
+use compiler.elf.object.ELF_EHDR_SIZE
+use compiler.elf.object.ELF_SHDR_SIZE
+use compiler.elf.object.ELF_SYM_SIZE
+use compiler.elf.object.ELFCLASS64
+use compiler.elf.object.ELFDATA2LSB
+use compiler.elf.object.ET_REL
+use compiler.elf.object.SHT_SYMTAB
+use compiler.elf.object.SHT_STRTAB
+use compiler.elf.object.STB_LOCAL
+use compiler.elf.object.SHN_UNDEF
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// --- GNU `ar` Format Constants (SPEC-80 AXS-ELFS-029) ---
+
+pub const AR_MAGIC_SIZE: usize = 8;
+pub const AR_HEADER_SIZE: usize = 60;
+
+pub const AR_OK: u32 = 0u32;
+pub const AR_ERR_NULL_INPUT: u32 = 1u32;
+pub const AR_ERR_TRUNCATED: u32 = 2u32;
+pub const AR_ERR_BAD_MAGIC: u32 = 3u32;
+pub const AR_ERR_BAD_HEADER: u32 = 4u32;
+pub const AR_ERR_BAD_SYMTAB: u32 = 5u32;
+pub const AR_ERR_BAD_LONGNAMES: u32 = 6u32;
+
+pub fn gnu_ar_err_name(err: u32) -> Str {
+    match err {
+        0u32 => "ok",
+        1u32 => "null archive input",
+        2u32 => "truncated GNU ar archive",
+        3u32 => "invalid archive magic (expected !<arch>\\n)",
+        4u32 => "corrupt GNU ar member header",
+        5u32 => "corrupt GNU ar symbol table",
+        6u32 => "corrupt GNU ar extended filename table",
+        _ => "bad GNU ar archive",
+    }
+}
+
+// --- Public Data Types ---
+
+pub struct GnuArMemberInput {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub data: *const u8,
+    pub data_len: usize,
+}
+
+pub struct GnuArMember {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub file_offset: u32,
+    pub data: *const u8,
+    pub data_len: usize,
+}
+
+pub struct GnuArSymEntry {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub member_offset: u32,
+    pub member_idx: usize,
+}
+
+pub struct GnuArchive {
+    pub members: *mut GnuArMember,
+    pub members_len: usize,
+    pub members_cap: usize,
+    pub symbols: *mut GnuArSymEntry,
+    pub symbols_len: usize,
+    pub symbols_cap: usize,
+    pub name_pool: CoffBuf,
+    // Temporary offsets into name_pool are patched to stable pointers at end of read;
+    // or stored as (off, len) while building. We keep parallel offset arrays during parse.
+    pub member_name_offs: *mut usize,
+    pub sym_name_offs: *mut usize,
+}
+
+pub fn gnu_archive_new() -> GnuArchive {
+    GnuArchive {
+        members: 0 as *mut GnuArMember,
+        members_len: 0,
+        members_cap: 0,
+        symbols: 0 as *mut GnuArSymEntry,
+        symbols_len: 0,
+        symbols_cap: 0,
+        name_pool: coff_buf_new(),
+        member_name_offs: 0 as *mut usize,
+        sym_name_offs: 0 as *mut usize,
+    }
+}
+
+pub fn gnu_archive_free(ar: mut_view<GnuArchive>) {
+    if ar.members_cap > 0 && (ar.members as usize) != 0 {
+        unsafe {
+            heap_free(
+                ar.members as *mut u8,
+                coff_mul_usize(ar.members_cap, size_of<GnuArMember>()),
+                align_of<GnuArMember>()
+            );
+        }
+    }
+    if ar.members_cap > 0 && (ar.member_name_offs as usize) != 0 {
+        unsafe {
+            heap_free(
+                ar.member_name_offs as *mut u8,
+                coff_mul_usize(ar.members_cap, size_of<usize>()),
+                align_of<usize>()
+            );
+        }
+    }
+    if ar.symbols_cap > 0 && (ar.symbols as usize) != 0 {
+        unsafe {
+            heap_free(
+                ar.symbols as *mut u8,
+                coff_mul_usize(ar.symbols_cap, size_of<GnuArSymEntry>()),
+                align_of<GnuArSymEntry>()
+            );
+        }
+    }
+    if ar.symbols_cap > 0 && (ar.sym_name_offs as usize) != 0 {
+        unsafe {
+            heap_free(
+                ar.sym_name_offs as *mut u8,
+                coff_mul_usize(ar.symbols_cap, size_of<usize>()),
+                align_of<usize>()
+            );
+        }
+    }
+    ar.members = 0 as *mut GnuArMember;
+    ar.members_len = 0;
+    ar.members_cap = 0;
+    ar.member_name_offs = 0 as *mut usize;
+    ar.symbols = 0 as *mut GnuArSymEntry;
+    ar.symbols_len = 0;
+    ar.symbols_cap = 0;
+    ar.sym_name_offs = 0 as *mut usize;
+    coff_buf_free(mut_view(ar.name_pool));
+}
+
+pub fn gnu_ar_member_count(ar: view<GnuArchive>) -> usize {
+    ar.members_len
+}
+
+pub fn gnu_ar_member_at(ar: view<GnuArchive>, idx: usize) -> *const GnuArMember {
+    if idx >= ar.members_len {
+        return 0 as *const GnuArMember;
+    }
+    ((ar.members as usize) + coff_mul_usize(idx, size_of<GnuArMember>())) as *const GnuArMember
+}
+
+pub fn gnu_ar_symbol_count(ar: view<GnuArchive>) -> usize {
+    ar.symbols_len
+}
+
+pub fn gnu_ar_symbol_at(ar: view<GnuArchive>, idx: usize) -> *const GnuArSymEntry {
+    if idx >= ar.symbols_len {
+        return 0 as *const GnuArSymEntry;
+    }
+    ((ar.symbols as usize) + coff_mul_usize(idx, size_of<GnuArSymEntry>())) as *const GnuArSymEntry
+}
+
+pub fn gnu_ar_find_symbol(ar: view<GnuArchive>, name: *const u8, name_len: usize) -> i64 {
+    let mut i: usize = 0;
+    while i < ar.symbols_len {
+        let s = gnu_ar_symbol_at(ar, i);
+        if bytes_eq(unsafe { (*s).name }, unsafe { (*s).name_len }, name, name_len) {
+            return (unsafe { (*s).member_idx }) as i64;
+        }
+        i = i + 1;
+    }
+    -1i64
+}
+
+// --- Internal Helpers ---
+
+unsafe fn ar_member_input_slot(base: *const GnuArMemberInput, idx: usize) -> *const GnuArMemberInput {
+    ((base as usize) + coff_mul_usize(idx, size_of<GnuArMemberInput>())) as *const GnuArMemberInput
+}
+
+unsafe fn ar_member_mut_slot(base: *mut GnuArMember, idx: usize) -> *mut GnuArMember {
+    ((base as usize) + coff_mul_usize(idx, size_of<GnuArMember>())) as *mut GnuArMember
+}
+
+unsafe fn ar_sym_mut_slot(base: *mut GnuArSymEntry, idx: usize) -> *mut GnuArSymEntry {
+    ((base as usize) + coff_mul_usize(idx, size_of<GnuArSymEntry>())) as *mut GnuArSymEntry
+}
+
+unsafe fn ar_usize_slot(base: *mut usize, idx: usize) -> *mut usize {
+    ((base as usize) + coff_mul_usize(idx, size_of<usize>())) as *mut usize
+}
+
+fn ar_checked_range(off: u64, sz: u64, limit: usize) -> bool {
+    let lim = limit as u64;
+    if off > lim {
+        return false;
+    }
+    sz <= lim - off
+}
+
+fn ar_cstr_cmp_n(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> i32 {
+    let min_len = if a_len < b_len { a_len } else { b_len };
+    let mut i: usize = 0;
+    while i < min_len {
+        let ca = unsafe { *(a + i) };
+        let cb = unsafe { *(b + i) };
+        if ca != cb {
+            return if ca < cb { -1i32 } else { 1i32 };
+        }
+        i = i + 1;
+    }
+    if a_len < b_len {
+        -1i32
+    } else if a_len > b_len {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+fn ar_put_dec_padded(out: mut_view<CoffBuf>, val: usize, width: usize) {
+    let mut digits: [20]u8 = [0u8; 20];
+    let mut dlen: usize = 0;
+    if val == 0 {
+        digits[0] = 48u8;
+        dlen = 1;
+    } else {
+        let mut tmp: usize = val;
+        while tmp > 0 && dlen < 20 {
+            let rem = tmp - coff_mul_usize(tmp / 10, 10);
+            digits[dlen] = (48 + rem) as u8;
+            dlen = dlen + 1;
+            tmp = tmp / 10;
+        }
+    }
+    let mut written: usize = 0;
+    while dlen > 0 && written < width {
+        dlen = dlen - 1;
+        coff_buf_put_u8(mut_view(*out), digits[dlen]);
+        written = written + 1;
+    }
+    while written < width {
+        coff_buf_put_u8(mut_view(*out), 32u8);
+        written = written + 1;
+    }
+}
+
+fn ar_write_header(out: mut_view<CoffBuf>, name_16: *const u8, size: usize) {
+    coff_buf_put_bytes(mut_view(*out), name_16, 16);
+    ar_put_dec_padded(mut_view(*out), 0, 12);   // ar_date = "0           "
+    ar_put_dec_padded(mut_view(*out), 0, 6);    // ar_uid  = "0     "
+    ar_put_dec_padded(mut_view(*out), 0, 6);    // ar_gid  = "0     "
+    ar_put_dec_padded(mut_view(*out), 0, 8);    // ar_mode = "0       "
+    ar_put_dec_padded(mut_view(*out), size, 10); // ar_size
+    coff_buf_put_u8(mut_view(*out), 0x60u8);    // '`'
+    coff_buf_put_u8(mut_view(*out), 0x0Au8);    // '\n'
+}
+
+fn ar_member_basename(name: *const u8, name_len: usize, out_len: *mut usize) -> *const u8 {
+    if (name as usize) == 0 || name_len == 0 {
+        unsafe { *out_len = 0; }
+        return name;
+    }
+    let mut last_sep: usize = 0;
+    let mut has_sep: bool = false;
+    let mut i: usize = 0;
+    while i < name_len {
+        let ch = unsafe { *(name + i) };
+        if ch == 47u8 || ch == 92u8 {
+            last_sep = i + 1;
+            has_sep = true;
+        }
+        i = i + 1;
+    }
+    if has_sep && last_sep < name_len {
+        unsafe {
+            *out_len = name_len - last_sep;
+            return name + last_sep;
+        }
+    }
+    unsafe { *out_len = name_len; }
+    name
+}
+
+fn ar_read_u32_le_from_buf(b: view<CoffBuf>, off: usize) -> u32 {
+    coff_read_u32_le(b.ptr as *const u8, off)
+}
+
+// --- Writer Symbol Collection (reads ELF64 .symtab directly, zero ObjModel overhead) ---
+
+struct ArWriteSym {
+    pub member_idx: usize,
+    pub name_off: usize,
+    pub name_len: usize,
+}
+
+struct ArWriteSymList {
+    pub ptr: *mut ArWriteSym,
+    pub len: usize,
+    pub cap: usize,
+    pub str_pool: CoffBuf,
+}
+
+fn ar_write_sym_list_new() -> ArWriteSymList {
+    ArWriteSymList {
+        ptr: 0 as *mut ArWriteSym,
+        len: 0,
+        cap: 0,
+        str_pool: coff_buf_with_capacity(256),
+    }
+}
+
+fn ar_write_sym_list_free(list: mut_view<ArWriteSymList>) {
+    if list.cap > 0 && (list.ptr as usize) != 0 {
+        unsafe {
+            heap_free(
+                list.ptr as *mut u8,
+                coff_mul_usize(list.cap, size_of<ArWriteSym>()),
+                align_of<ArWriteSym>()
+            );
+        }
+    }
+    list.ptr = 0 as *mut ArWriteSym;
+    list.len = 0;
+    list.cap = 0;
+    coff_buf_free(mut_view(list.str_pool));
+}
+
+unsafe fn ar_write_sym_slot(base: *mut ArWriteSym, idx: usize) -> *mut ArWriteSym {
+    ((base as usize) + coff_mul_usize(idx, size_of<ArWriteSym>())) as *mut ArWriteSym
+}
+
+fn ar_write_sym_push(list: mut_view<ArWriteSymList>, member_idx: usize, name: *const u8, name_len: usize) {
+    if list.len == list.cap {
+        let new_cap = if list.cap == 0 { 16 } else { list.cap + list.cap };
+        let new_buf = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<ArWriteSym>()), align_of<ArWriteSym>()) as *mut ArWriteSym
+        };
+        let mut i: usize = 0;
+        while i < list.len {
+            unsafe { *ar_write_sym_slot(new_buf, i) = *ar_write_sym_slot(list.ptr, i); }
+            i = i + 1;
+        }
+        if list.cap > 0 && (list.ptr as usize) != 0 {
+            unsafe {
+                heap_free(
+                    list.ptr as *mut u8,
+                    coff_mul_usize(list.cap, size_of<ArWriteSym>()),
+                    align_of<ArWriteSym>()
+                );
+            }
+        }
+        list.ptr = new_buf;
+        list.cap = new_cap;
+    }
+    let off = list.str_pool.len;
+    if name_len > 0 && (name as usize) != 0 {
+        coff_buf_put_bytes(mut_view(list.str_pool), name, name_len);
+    }
+    coff_buf_put_u8(mut_view(list.str_pool), 0u8);
+    let slot = unsafe { ar_write_sym_slot(list.ptr, list.len) };
+    unsafe {
+        (*slot).member_idx = member_idx;
+        (*slot).name_off = off;
+        (*slot).name_len = name_len;
+    }
+    list.len = list.len + 1;
+}
+
+fn ar_scan_elf_member_symbols(list: mut_view<ArWriteSymList>, member_idx: usize, data: *const u8, data_len: usize) {
+    if (data as usize) == 0 || data_len < ELF_EHDR_SIZE {
+        return;
+    }
+    if (unsafe { *data }) != 0x7Fu8 || (unsafe { *(data + 1) }) != 0x45u8 || (unsafe { *(data + 2) }) != 0x4Cu8 || (unsafe { *(data + 3) }) != 0x46u8 {
+        return;
+    }
+    if (unsafe { *(data + 4) }) != ELFCLASS64 || (unsafe { *(data + 5) }) != ELFDATA2LSB {
+        return;
+    }
+    if coff_read_u16_le(data, 16) != ET_REL {
+        return;
+    }
+    let e_shoff_u64 = coff_read_u64_le(data, 40);
+    let e_shentsize = coff_read_u16_le(data, 58) as usize;
+    let e_shnum = coff_read_u16_le(data, 60) as usize;
+    if e_shentsize != ELF_SHDR_SIZE || e_shnum == 0 {
+        return;
+    }
+    if !ar_checked_range(e_shoff_u64, coff_mul_usize(e_shnum, ELF_SHDR_SIZE) as u64, data_len) {
+        return;
+    }
+    let e_shoff = e_shoff_u64 as usize;
+
+    let mut si: usize = 1;
+    while si < e_shnum {
+        let h = e_shoff + coff_mul_usize(si, ELF_SHDR_SIZE);
+        let sh_type = coff_read_u32_le(data, h + 4);
+        if sh_type == SHT_SYMTAB {
+            let sym_off_u64 = coff_read_u64_le(data, h + 24);
+            let sym_sz_u64 = coff_read_u64_le(data, h + 32);
+            let sh_link = coff_read_u32_le(data, h + 40) as usize;
+            let sh_info = coff_read_u32_le(data, h + 44) as usize;
+            let sh_entsize = coff_read_u64_le(data, h + 56);
+            if sh_entsize != (ELF_SYM_SIZE as u64) || sh_link >= e_shnum {
+                return;
+            }
+            if !ar_checked_range(sym_off_u64, sym_sz_u64, data_len) {
+                return;
+            }
+            let str_h = e_shoff + coff_mul_usize(sh_link, ELF_SHDR_SIZE);
+            if coff_read_u32_le(data, str_h + 4) != SHT_STRTAB {
+                return;
+            }
+            let str_off_u64 = coff_read_u64_le(data, str_h + 24);
+            let str_sz_u64 = coff_read_u64_le(data, str_h + 32);
+            if !ar_checked_range(str_off_u64, str_sz_u64, data_len) {
+                return;
+            }
+            let sym_off = sym_off_u64 as usize;
+            let sym_count = (sym_sz_u64 / (ELF_SYM_SIZE as u64)) as usize;
+            let str_off = str_off_u64 as usize;
+            let str_sz = str_sz_u64 as usize;
+            let mut s: usize = if sh_info > 0 { sh_info } else { 1 };
+            while s < sym_count {
+                let so = sym_off + coff_mul_usize(s, ELF_SYM_SIZE);
+                let st_name = coff_read_u32_le(data, so) as usize;
+                let st_info = unsafe { *(data + so + 4) };
+                let st_shndx = coff_read_u16_le(data, so + 6);
+                let bind = (st_info >> 4) & 0xFu8;
+                if bind != STB_LOCAL && st_shndx != SHN_UNDEF && st_name < str_sz {
+                    let sptr = unsafe { data + str_off + st_name };
+                    let max_n = str_sz - st_name;
+                    let mut nlen: usize = 0;
+                    while nlen < max_n && (unsafe { *(sptr + nlen) }) != 0u8 {
+                        nlen = nlen + 1;
+                    }
+                    if nlen > 0 && nlen < max_n {
+                        ar_write_sym_push(mut_view(*list), member_idx, sptr, nlen);
+                    }
+                }
+                s = s + 1;
+            }
+            return;
+        }
+        si = si + 1;
+    }
+}
+
+// --- Deterministic GNU `ar` Writer (AXS-ELFS-029) ---
+
+pub fn gnu_ar_write_to_buf(
+    members: *const GnuArMemberInput,
+    num_members: usize,
+    out: mut_view<CoffBuf>
+) -> bool {
+    if num_members > 0 && (members as usize) == 0 {
+        return false;
+    }
+
+    let mut sym_list = ar_write_sym_list_new();
+    let mut longnames_pool = coff_buf_new();
+    let mut hdr_names_buf = coff_buf_with_capacity(coff_mul_usize(num_members, 16) + 16);
+
+    let mut m: usize = 0;
+    while m < num_members {
+        let mem = unsafe { ar_member_input_slot(members, m) };
+        ar_scan_elf_member_symbols(
+            mut_view(sym_list),
+            m,
+            unsafe { (*mem).data },
+            unsafe { (*mem).data_len }
+        );
+
+        let mut base_len: usize = 0;
+        let base_ptr = ar_member_basename(
+            unsafe { (*mem).name },
+            unsafe { (*mem).name_len },
+            unsafe { address_of(base_len) as *mut usize }
+        );
+
+        if base_len <= 15 {
+            let mut k: usize = 0;
+            while k < base_len {
+                coff_buf_put_u8(mut_view(hdr_names_buf), unsafe { *(base_ptr + k) });
+                k = k + 1;
+            }
+            coff_buf_put_u8(mut_view(hdr_names_buf), 47u8); // '/'
+            k = k + 1;
+            while k < 16 {
+                coff_buf_put_u8(mut_view(hdr_names_buf), 32u8); // ' '
+                k = k + 1;
+            }
+        } else {
+            let long_off = longnames_pool.len;
+            coff_buf_put_bytes(mut_view(longnames_pool), base_ptr, base_len);
+            coff_buf_put_u8(mut_view(longnames_pool), 47u8); // '/'
+            coff_buf_put_u8(mut_view(longnames_pool), 10u8); // '\n' (GNU extended filename terminator)
+            coff_buf_put_u8(mut_view(hdr_names_buf), 47u8);  // '/'
+            ar_put_dec_padded(mut_view(hdr_names_buf), long_off, 15);
+        }
+        m = m + 1;
+    }
+
+    // Sort symbols deterministically by (name, member_idx).
+    let total_syms = sym_list.len;
+    let mut sorted_indices = coff_buf_with_capacity(coff_mul_usize(total_syms, 4) + 4);
+    let mut s_idx: usize = 0;
+    while s_idx < total_syms {
+        coff_buf_put_u32(mut_view(sorted_indices), s_idx as u32);
+        s_idx = s_idx + 1;
+    }
+    let mut i_sort: usize = 1;
+    while i_sort < total_syms {
+        let key_idx = ar_read_u32_le_from_buf(view(sorted_indices), coff_mul_usize(i_sort, 4)) as usize;
+        let key_entry = unsafe { ar_write_sym_slot(sym_list.ptr, key_idx) };
+        let key_name = unsafe { (sym_list.str_pool.ptr as *const u8) + (*key_entry).name_off };
+        let key_nlen = unsafe { (*key_entry).name_len };
+        let key_mem = unsafe { (*key_entry).member_idx };
+
+        let mut j_sort: usize = i_sort;
+        while j_sort > 0 {
+            let prev_idx = ar_read_u32_le_from_buf(view(sorted_indices), coff_mul_usize(j_sort - 1, 4)) as usize;
+            let prev_entry = unsafe { ar_write_sym_slot(sym_list.ptr, prev_idx) };
+            let prev_name = unsafe { (sym_list.str_pool.ptr as *const u8) + (*prev_entry).name_off };
+            let prev_nlen = unsafe { (*prev_entry).name_len };
+            let prev_mem = unsafe { (*prev_entry).member_idx };
+            let cmp = ar_cstr_cmp_n(prev_name, prev_nlen, key_name, key_nlen);
+            if cmp > 0i32 || (cmp == 0i32 && prev_mem > key_mem) {
+                coff_write_u32_le(sorted_indices.ptr, coff_mul_usize(j_sort, 4), prev_idx as u32);
+                j_sort = j_sort - 1;
+            } else {
+                break;
+            }
+        }
+        coff_write_u32_le(sorted_indices.ptr, coff_mul_usize(j_sort, 4), key_idx as u32);
+        i_sort = i_sort + 1;
+    }
+
+    let sum_sym_str_bytes = sym_list.str_pool.len;
+    let symtab_size: usize = 4 + coff_mul_usize(total_syms, 4) + sum_sym_str_bytes;
+    let has_longnames: bool = longnames_pool.len > 0;
+
+    // Precompute exact file offsets of each object member header.
+    let mut member_offsets_buf = coff_buf_with_capacity(coff_mul_usize(num_members, 4) + 4);
+    let mut cur_off: usize = AR_MAGIC_SIZE;
+    cur_off = cur_off + AR_HEADER_SIZE + symtab_size + (symtab_size & 1);
+    if has_longnames {
+        cur_off = cur_off + AR_HEADER_SIZE + longnames_pool.len + (longnames_pool.len & 1);
+    }
+    m = 0;
+    while m < num_members {
+        let mem = unsafe { ar_member_input_slot(members, m) };
+        let m_dlen = unsafe { (*mem).data_len };
+        coff_buf_put_u32(mut_view(member_offsets_buf), cur_off as u32);
+        cur_off = cur_off + AR_HEADER_SIZE + m_dlen + (m_dlen & 1);
+        m = m + 1;
+    }
+
+    coff_buf_reserve(mut_view(*out), cur_off);
+
+    // 1. Signature: "!<arch>\n"
+    coff_buf_put_u8(mut_view(*out), 0x21u8); // '!'
+    coff_buf_put_u8(mut_view(*out), 0x3Cu8); // '<'
+    coff_buf_put_u8(mut_view(*out), 0x61u8); // 'a'
+    coff_buf_put_u8(mut_view(*out), 0x72u8); // 'r'
+    coff_buf_put_u8(mut_view(*out), 0x63u8); // 'c'
+    coff_buf_put_u8(mut_view(*out), 0x68u8); // 'h'
+    coff_buf_put_u8(mut_view(*out), 0x3Eu8); // '>'
+    coff_buf_put_u8(mut_view(*out), 0x0Au8); // '\n'
+
+    // 2. First member: "/               " (GNU symbol table, big-endian count and offsets)
+    let mut slash_name: [16]u8 = [32u8; 16];
+    slash_name[0] = 47u8; // '/'
+    ar_write_header(mut_view(*out), unsafe { address_of(slash_name[0]) }, symtab_size);
+    coff_buf_put_u32_be(mut_view(*out), total_syms as u32);
+    s_idx = 0;
+    while s_idx < total_syms {
+        let orig_idx = ar_read_u32_le_from_buf(view(sorted_indices), coff_mul_usize(s_idx, 4)) as usize;
+        let entry = unsafe { ar_write_sym_slot(sym_list.ptr, orig_idx) };
+        let mem_idx = unsafe { (*entry).member_idx };
+        let mem_off = ar_read_u32_le_from_buf(view(member_offsets_buf), coff_mul_usize(mem_idx, 4));
+        coff_buf_put_u32_be(mut_view(*out), mem_off);
+        s_idx = s_idx + 1;
+    }
+    s_idx = 0;
+    while s_idx < total_syms {
+        let orig_idx = ar_read_u32_le_from_buf(view(sorted_indices), coff_mul_usize(s_idx, 4)) as usize;
+        let entry = unsafe { ar_write_sym_slot(sym_list.ptr, orig_idx) };
+        let name_ptr = unsafe { (sym_list.str_pool.ptr as *const u8) + (*entry).name_off };
+        let name_len = unsafe { (*entry).name_len };
+        coff_buf_put_bytes(mut_view(*out), name_ptr, name_len + 1);
+        s_idx = s_idx + 1;
+    }
+    if (symtab_size & 1) != 0 {
+        coff_buf_put_u8(mut_view(*out), 0x0Au8);
+    }
+
+    // 3. Optional "//              " extended filename table
+    if has_longnames {
+        let mut slash_slash_name: [16]u8 = [32u8; 16];
+        slash_slash_name[0] = 47u8;
+        slash_slash_name[1] = 47u8;
+        ar_write_header(mut_view(*out), unsafe { address_of(slash_slash_name[0]) }, longnames_pool.len);
+        coff_buf_put_bytes(mut_view(*out), longnames_pool.ptr as *const u8, longnames_pool.len);
+        if (longnames_pool.len & 1) != 0 {
+            coff_buf_put_u8(mut_view(*out), 0x0Au8);
+        }
+    }
+
+    // 4. Object members
+    m = 0;
+    while m < num_members {
+        let mem = unsafe { ar_member_input_slot(members, m) };
+        let m_data = unsafe { (*mem).data };
+        let m_dlen = unsafe { (*mem).data_len };
+        let hdr_name_ptr = unsafe { (hdr_names_buf.ptr as *const u8) + coff_mul_usize(m, 16) };
+        ar_write_header(mut_view(*out), hdr_name_ptr, m_dlen);
+        if m_dlen > 0 && (m_data as usize) != 0 {
+            coff_buf_put_bytes(mut_view(*out), m_data, m_dlen);
+        }
+        if (m_dlen & 1) != 0 {
+            coff_buf_put_u8(mut_view(*out), 0x0Au8);
+        }
+        m = m + 1;
+    }
+
+    coff_buf_free(mut_view(member_offsets_buf));
+    coff_buf_free(mut_view(sorted_indices));
+    coff_buf_free(mut_view(hdr_names_buf));
+    coff_buf_free(mut_view(longnames_pool));
+    ar_write_sym_list_free(mut_view(sym_list));
+    true
+}
+
+pub fn gnu_ar_write_path_bytes(
+    members: *const GnuArMemberInput,
+    num_members: usize,
+    path_ptr: *const u8,
+    path_len: usize
+) -> bool {
+    if (path_ptr as usize) == 0 || path_len == 0 {
+        return false;
+    }
+    let mut buf = coff_buf_with_capacity(512);
+    if !gnu_ar_write_to_buf(members, num_members, mut_view(buf)) {
+        coff_buf_free(mut_view(buf));
+        return false;
+    }
+    let h = unsafe { open(path_ptr, path_len, 1u32) };
+    if h < 0 {
+        coff_buf_free(mut_view(buf));
+        return false;
+    }
+    let n = buf.len;
+    let mut total_written: usize = 0;
+    let mut ok: bool = true;
+    while total_written < n {
+        let rc = unsafe { write(h, buf.ptr + total_written, n - total_written) };
+        if rc <= 0 {
+            ok = false;
+            break;
+        }
+        total_written = total_written + (rc as usize);
+    }
+    unsafe { close(h); }
+    coff_buf_free(mut_view(buf));
+    ok
+}
+
+// --- GNU `ar` Archive Reader (AXS-ELFS-029) ---
+
+fn ar_parse_dec_field(p: *const u8, width: usize, out_val: *mut usize) -> bool {
+    let mut i: usize = 0;
+    // Skip leading spaces
+    while i < width && (unsafe { *(p + i) }) == 32u8 {
+        i = i + 1;
+    }
+    if i == width {
+        return false;
+    }
+    let mut val: usize = 0;
+    let mut saw_digit: bool = false;
+    while i < width {
+        let ch = unsafe { *(p + i) };
+        if ch == 32u8 {
+            break;
+        }
+        if ch < 48u8 || ch > 57u8 {
+            return false;
+        }
+        let digit = (ch - 48u8) as usize;
+        if val > 1844674407370955161usize {
+            return false;
+        }
+        val = coff_mul_usize(val, 10) + digit;
+        saw_digit = true;
+        i = i + 1;
+    }
+    // Remainder must be trailing spaces
+    while i < width {
+        if (unsafe { *(p + i) }) != 32u8 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if !saw_digit {
+        return false;
+    }
+    unsafe { *out_val = val; }
+    true
+}
+
+fn ar_is_slash_name(hdr: *const u8) -> bool {
+    if (unsafe { *hdr }) != 47u8 {
+        return false;
+    }
+    let mut i: usize = 1;
+    while i < 16 {
+        if (unsafe { *(hdr + i) }) != 32u8 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn ar_is_longnames_name(hdr: *const u8) -> bool {
+    if (unsafe { *hdr }) != 47u8 || (unsafe { *(hdr + 1) }) != 47u8 {
+        return false;
+    }
+    let mut i: usize = 2;
+    while i < 16 {
+        if (unsafe { *(hdr + i) }) != 32u8 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn ar_push_member(ar: mut_view<GnuArchive>, name_off: usize, name_len: usize, file_offset: u32, data: *const u8, data_len: usize) {
+    if ar.members_len == ar.members_cap {
+        let new_cap = if ar.members_cap == 0 { 8 } else { ar.members_cap + ar.members_cap };
+        let new_m = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<GnuArMember>()), align_of<GnuArMember>()) as *mut GnuArMember
+        };
+        let new_o = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<usize>()), align_of<usize>()) as *mut usize
+        };
+        let mut i: usize = 0;
+        while i < ar.members_len {
+            unsafe {
+                *ar_member_mut_slot(new_m, i) = *ar_member_mut_slot(ar.members, i);
+                *ar_usize_slot(new_o, i) = *ar_usize_slot(ar.member_name_offs, i);
+            }
+            i = i + 1;
+        }
+        if ar.members_cap > 0 && (ar.members as usize) != 0 {
+            unsafe {
+                heap_free(
+                    ar.members as *mut u8,
+                    coff_mul_usize(ar.members_cap, size_of<GnuArMember>()),
+                    align_of<GnuArMember>()
+                );
+                heap_free(
+                    ar.member_name_offs as *mut u8,
+                    coff_mul_usize(ar.members_cap, size_of<usize>()),
+                    align_of<usize>()
+                );
+            }
+        }
+        ar.members = new_m;
+        ar.member_name_offs = new_o;
+        ar.members_cap = new_cap;
+    }
+    let slot = unsafe { ar_member_mut_slot(ar.members, ar.members_len) };
+    unsafe {
+        (*slot).name = 0 as *const u8;
+        (*slot).name_len = name_len;
+        (*slot).file_offset = file_offset;
+        (*slot).data = data;
+        (*slot).data_len = data_len;
+        *ar_usize_slot(ar.member_name_offs, ar.members_len) = name_off;
+    }
+    ar.members_len = ar.members_len + 1;
+}
+
+fn ar_push_symbol(ar: mut_view<GnuArchive>, name_off: usize, name_len: usize, member_offset: u32) {
+    if ar.symbols_len == ar.symbols_cap {
+        let new_cap = if ar.symbols_cap == 0 { 16 } else { ar.symbols_cap + ar.symbols_cap };
+        let new_s = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<GnuArSymEntry>()), align_of<GnuArSymEntry>()) as *mut GnuArSymEntry
+        };
+        let new_o = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<usize>()), align_of<usize>()) as *mut usize
+        };
+        let mut i: usize = 0;
+        while i < ar.symbols_len {
+            unsafe {
+                *ar_sym_mut_slot(new_s, i) = *ar_sym_mut_slot(ar.symbols, i);
+                *ar_usize_slot(new_o, i) = *ar_usize_slot(ar.sym_name_offs, i);
+            }
+            i = i + 1;
+        }
+        if ar.symbols_cap > 0 && (ar.symbols as usize) != 0 {
+            unsafe {
+                heap_free(
+                    ar.symbols as *mut u8,
+                    coff_mul_usize(ar.symbols_cap, size_of<GnuArSymEntry>()),
+                    align_of<GnuArSymEntry>()
+                );
+                heap_free(
+                    ar.sym_name_offs as *mut u8,
+                    coff_mul_usize(ar.symbols_cap, size_of<usize>()),
+                    align_of<usize>()
+                );
+            }
+        }
+        ar.symbols = new_s;
+        ar.sym_name_offs = new_o;
+        ar.symbols_cap = new_cap;
+    }
+    let slot = unsafe { ar_sym_mut_slot(ar.symbols, ar.symbols_len) };
+    unsafe {
+        (*slot).name = 0 as *const u8;
+        (*slot).name_len = name_len;
+        (*slot).member_offset = member_offset;
+        (*slot).member_idx = 0;
+        *ar_usize_slot(ar.sym_name_offs, ar.symbols_len) = name_off;
+    }
+    ar.symbols_len = ar.symbols_len + 1;
+}
+
+pub fn gnu_ar_read_from_buf(data: *const u8, data_len: usize, out_ar: mut_view<GnuArchive>) -> u32 {
+    if (data as usize) == 0 {
+        return AR_ERR_NULL_INPUT;
+    }
+    if data_len < AR_MAGIC_SIZE {
+        return AR_ERR_TRUNCATED;
+    }
+    // Validate magic: "!<arch>\n"
+    if (unsafe { *data }) != 0x21u8 || (unsafe { *(data + 1) }) != 0x3Cu8 || (unsafe { *(data + 2) }) != 0x61u8 || (unsafe { *(data + 3) }) != 0x72u8 || (unsafe { *(data + 4) }) != 0x63u8 || (unsafe { *(data + 5) }) != 0x68u8 || (unsafe { *(data + 6) }) != 0x3Eu8 || (unsafe { *(data + 7) }) != 0x0Au8 {
+        return AR_ERR_BAD_MAGIC;
+    }
+
+    let mut longnames_ptr: *const u8 = 0 as *const u8;
+    let mut longnames_len: usize = 0;
+    let mut saw_symtab: bool = false;
+    let mut off: usize = AR_MAGIC_SIZE;
+
+    while off < data_len {
+        if !ar_checked_range(off as u64, AR_HEADER_SIZE as u64, data_len) {
+            return AR_ERR_TRUNCATED;
+        }
+        let hdr = unsafe { data + off };
+        // Check trailer "`\n" (0x60, 0x0A) at bytes 58..60
+        if (unsafe { *(hdr + 58) }) != 0x60u8 || (unsafe { *(hdr + 59) }) != 0x0Au8 {
+            return AR_ERR_BAD_HEADER;
+        }
+        let mut mem_size: usize = 0;
+        if !ar_parse_dec_field(unsafe { hdr + 48 }, 10, unsafe { address_of(mem_size) as *mut usize }) {
+            return AR_ERR_BAD_HEADER;
+        }
+        let body_off = off + AR_HEADER_SIZE;
+        if !ar_checked_range(body_off as u64, mem_size as u64, data_len) {
+            return AR_ERR_TRUNCATED;
+        }
+        let body_ptr = unsafe { data + body_off };
+
+        if ar_is_slash_name(hdr) {
+            if !saw_symtab {
+                // First "/" member: GNU symbol table (4-byte BE count, BE member offsets, NUL strings).
+                saw_symtab = true;
+                if mem_size < 4 {
+                    return AR_ERR_BAD_SYMTAB;
+                }
+                let count = coff_read_u32_be(body_ptr, 0) as usize;
+                let offsets_bytes = coff_mul_usize(count, 4);
+                if mem_size < 4 || offsets_bytes > mem_size - 4 {
+                    return AR_ERR_BAD_SYMTAB;
+                }
+                let mut str_pos: usize = 4 + offsets_bytes;
+                let mut si: usize = 0;
+                while si < count {
+                    let mem_off_u32 = coff_read_u32_be(body_ptr, 4 + coff_mul_usize(si, 4));
+                    if str_pos >= mem_size {
+                        return AR_ERR_BAD_SYMTAB;
+                    }
+                    let s_start = str_pos;
+                    while str_pos < mem_size && (unsafe { *(body_ptr + str_pos) }) != 0u8 {
+                        str_pos = str_pos + 1;
+                    }
+                    if str_pos >= mem_size {
+                        return AR_ERR_BAD_SYMTAB;
+                    }
+                    let slen = str_pos - s_start;
+                    let pool_off = out_ar.name_pool.len;
+                    if slen > 0 {
+                        coff_buf_put_bytes(mut_view(out_ar.name_pool), unsafe { body_ptr + s_start }, slen);
+                    }
+                    coff_buf_put_u8(mut_view(out_ar.name_pool), 0u8);
+                    ar_push_symbol(mut_view(*out_ar), pool_off, slen, mem_off_u32);
+                    str_pos = str_pos + 1; // skip NUL
+                    si = si + 1;
+                }
+            }
+        } else if ar_is_longnames_name(hdr) {
+            longnames_ptr = body_ptr;
+            longnames_len = mem_size;
+        } else {
+            // Regular member.
+            let mut mname_src: *const u8 = 0 as *const u8;
+            let mut mname_len: usize = 0;
+            if (unsafe { *hdr }) == 47u8 && (unsafe { *(hdr + 1) }) >= 48u8 && (unsafe { *(hdr + 1) }) <= 57u8 {
+                // Extended filename reference: "/<dec_offset>"
+                let mut loff: usize = 0;
+                if !ar_parse_dec_field(unsafe { hdr + 1 }, 15, unsafe { address_of(loff) as *mut usize }) {
+                    return AR_ERR_BAD_LONGNAMES;
+                }
+                if (longnames_ptr as usize) == 0 || loff >= longnames_len {
+                    return AR_ERR_BAD_LONGNAMES;
+                }
+                let start = unsafe { longnames_ptr + loff };
+                let max_n = longnames_len - loff;
+                let mut n: usize = 0;
+                while n < max_n {
+                    let ch = unsafe { *(start + n) };
+                    if ch == 0u8 || ch == 10u8 {
+                        break;
+                    }
+                    if ch == 47u8 && (n + 1 >= max_n || (unsafe { *(start + n + 1) }) == 10u8) {
+                        break;
+                    }
+                    n = n + 1;
+                }
+                mname_src = start;
+                mname_len = n;
+            } else {
+                // Short name: terminated by '/' or trailing spaces.
+                let mut n: usize = 0;
+                while n < 16 {
+                    let ch = unsafe { *(hdr + n) };
+                    if ch == 47u8 {
+                        break;
+                    }
+                    n = n + 1;
+                }
+                while n > 0 && (unsafe { *(hdr + n - 1) }) == 32u8 {
+                    n = n - 1;
+                }
+                mname_src = hdr;
+                mname_len = n;
+            }
+            let pool_off = out_ar.name_pool.len;
+            if mname_len > 0 {
+                coff_buf_put_bytes(mut_view(out_ar.name_pool), mname_src, mname_len);
+            }
+            coff_buf_put_u8(mut_view(out_ar.name_pool), 0u8);
+            ar_push_member(mut_view(*out_ar), pool_off, mname_len, off as u32, body_ptr, mem_size);
+        }
+
+        off = body_off + mem_size;
+        if (mem_size & 1) != 0 {
+            if off < data_len {
+                off = off + 1; // skip even-byte padding '\n'
+            }
+        }
+    }
+
+    // Finalize name pointers (safe now that name_pool will no longer reallocate).
+    let pool_base = out_ar.name_pool.ptr as *const u8;
+    let mut mi: usize = 0;
+    while mi < out_ar.members_len {
+        let mslot = unsafe { ar_member_mut_slot(out_ar.members, mi) };
+        let noff = unsafe { *ar_usize_slot(out_ar.member_name_offs, mi) };
+        unsafe { (*mslot).name = pool_base + noff; }
+        mi = mi + 1;
+    }
+    let mut si: usize = 0;
+    while si < out_ar.symbols_len {
+        let sslot = unsafe { ar_sym_mut_slot(out_ar.symbols, si) };
+        let noff = unsafe { *ar_usize_slot(out_ar.sym_name_offs, si) };
+        unsafe { (*sslot).name = pool_base + noff; }
+
+        // Resolve symbol's member_offset to member_idx.
+        let target_off = unsafe { (*sslot).member_offset };
+        let mut found: bool = false;
+        let mut k: usize = 0;
+        while k < out_ar.members_len {
+            let mslot = unsafe { ar_member_mut_slot(out_ar.members, k) };
+            if (unsafe { (*mslot).file_offset }) == target_off {
+                unsafe { (*sslot).member_idx = k; }
+                found = true;
+                break;
+            }
+            k = k + 1;
+        }
+        if !found {
+            return AR_ERR_BAD_SYMTAB;
+        }
+        si = si + 1;
+    }
+
+    AR_OK
+}
