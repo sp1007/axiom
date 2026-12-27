@@ -1669,31 +1669,174 @@ fn linker_assign_rvas_pinned(ctx: mut_view<LinkerContext>, fa: u64, sa: u64) -> 
     if end > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { end as u32 }
 }
 
-// `AX_LINK_AT_UNPLACEABLE`: data = symbol (section name), address, image_base (0 when the container has none).
-pub fn linker_report_at_unplaceable(diag: *mut DiagSink, name: *const u8, address: u64, image_base: u64) {
+// Reason tags for `AX_LINK_AT_UNPLACEABLE` (T528f, REQ-OWNER-014, ADR-0065 D10).
+const AT_REASON_GENERIC: u32 = 0u32;
+const AT_REASON_COFF_WIDE: u32 = 1u32;
+const AT_REASON_PE_BELOW_FIRST: u32 = 2u32;
+const AT_REASON_PE_PAST_LIMIT: u32 = 3u32;
+const AT_REASON_DLL: u32 = 4u32;
+const AT_REASON_RAW_OVERFLOW: u32 = 5u32;
+
+fn lnk_put_hex_u64(buf: mut_view<CoffBuf>, v: u64) {
+    let mut digits: [16]u8 = [0u8; 16];
+    let mut tmp: u64 = v;
+    let mut n: usize = 0;
+    if tmp == 0u64 {
+        digits[0] = 48u8;
+        n = 1;
+    } else {
+        while tmp > 0u64 {
+            let nib: u8 = (tmp & 15u64) as u8;
+            digits[n] = if nib < 10u8 { nib + 48u8 } else { nib - 10u8 + 97u8 };
+            tmp = tmp >> 4u64;
+            n = n + 1;
+        }
+    }
+    coff_buf_put_u8(mut_view(*buf), 48u8); // '0'
+    coff_buf_put_u8(mut_view(*buf), 120u8); // 'x'
+    let mut i: usize = n;
+    while i > 0 {
+        i = i - 1;
+        coff_buf_put_u8(mut_view(*buf), digits[i]);
+    }
+}
+
+fn lnk_bytes_starts_with(p: *const u8, len: usize, prefix: str) -> bool {
+    let psv: StrView = unsafe { *(address_of(prefix) as *const StrView) };
+    if len < psv.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < psv.len {
+        if (unsafe { *(p + i) }) != (unsafe { *(psv.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Strips internal section prefixes (`.at.text.`, `.at.rdata.`, `.at.data.`) and static mangling
+// (`__ax_static_<digits>_`) so diagnostics name the item as written in source (T528f).
+fn lnk_demangle_at_item_name(name: *const u8, name_len: usize) -> StrView {
+    if (name as usize) == 0 || name_len == 0 {
+        return StrView { ptr: name, len: 0 };
+    }
+    let mut p: *const u8 = name;
+    let mut len: usize = name_len;
+    if lnk_bytes_starts_with(p, len, ".at.text.") {
+        p = unsafe { p + 9 };
+        len = len - 9;
+    } else if lnk_bytes_starts_with(p, len, ".at.rdata.") {
+        p = unsafe { p + 10 };
+        len = len - 10;
+    } else if lnk_bytes_starts_with(p, len, ".at.data.") {
+        p = unsafe { p + 9 };
+        len = len - 9;
+    }
+    if lnk_bytes_starts_with(p, len, "__ax_static_") {
+        let mut idx: usize = 12;
+        while idx < len {
+            let b: u8 = unsafe { *(p + idx) };
+            if b >= 48u8 && b <= 57u8 {
+                idx = idx + 1;
+            } else {
+                break;
+            }
+        }
+        if idx > 12 && idx < len && (unsafe { *(p + idx) }) == 95u8 && idx + 1 < len {
+            p = unsafe { p + (idx + 1) };
+            len = len - (idx + 1);
+        }
+    }
+    StrView { ptr: p, len: len }
+}
+
+fn lnk_buf_put_str(buf: mut_view<CoffBuf>, s: str) {
+    let sv: StrView = unsafe { *(address_of(s) as *const StrView) };
+    coff_buf_put_bytes(mut_view(*buf), sv.ptr, sv.len);
+}
+
+// `AX_LINK_AT_UNPLACEABLE`: names the source item, its hex address, the single reason that applies, and the remedy
+// (T528f, REQ-OWNER-014). Data fields: symbol (source name), address (hex string), image_base (hex string, ADR-0065 D10).
+pub fn linker_report_at_unplaceable_reason(
+    diag: *mut DiagSink,
+    name: *const u8,
+    address: u64,
+    image_base: u64,
+    reason_in: u32,
+    limit_addr_in: u64
+) {
     if (diag as usize) == 0 {
         return;
     }
-    let msg: str = "pinned @at/@addr address cannot be represented in this container (PE: below the first page after the headers, past the image size limit, or in a DLL; COFF: 4 GiB or more); use --format bin with --profile freestanding";
+    let name_len: usize = if (name as usize) == 0 { 0 } else { cstr_len(name) };
+    let item = lnk_demangle_at_item_name(name, name_len);
+    let mut reason: u32 = reason_in;
+    let mut limit_addr: u64 = limit_addr_in;
+    if reason == AT_REASON_GENERIC {
+        if image_base == 0u64 && address > 0xFFFFFFFFu64 {
+            reason = AT_REASON_COFF_WIDE;
+        } else if image_base != 0u64 && address < image_base + 0x1000u64 {
+            reason = AT_REASON_PE_BELOW_FIRST;
+            limit_addr = image_base + 0x1000u64;
+        } else if image_base != 0u64 {
+            reason = AT_REASON_PE_PAST_LIMIT;
+            limit_addr = image_base + LNK_IMAGE_SIZE_LIMIT;
+        } else {
+            reason = AT_REASON_COFF_WIDE;
+        }
+    }
+
+    let mut addr_buf = coff_buf_with_capacity(24);
+    lnk_put_hex_u64(mut_view(addr_buf), address);
+    let mut base_buf = coff_buf_with_capacity(24);
+    lnk_put_hex_u64(mut_view(base_buf), image_base);
+
+    let mut msg_buf = coff_buf_with_capacity(192);
+    lnk_buf_put_str(mut_view(msg_buf), "cannot place `");
+    coff_buf_put_bytes(mut_view(msg_buf), item.ptr, item.len);
+    lnk_buf_put_str(mut_view(msg_buf), "` at ");
+    coff_buf_put_bytes(mut_view(msg_buf), addr_buf.ptr as *const u8, addr_buf.len);
+    if reason == AT_REASON_COFF_WIDE {
+        lnk_buf_put_str(mut_view(msg_buf), ": COFF (.obj/.lib) cannot store addresses of 4 GiB or more; build the executable directly from the sources");
+    } else if reason == AT_REASON_PE_BELOW_FIRST {
+        lnk_buf_put_str(mut_view(msg_buf), ": below the first possible PE image address ");
+        lnk_put_hex_u64(mut_view(msg_buf), limit_addr);
+        lnk_buf_put_str(mut_view(msg_buf), "; use ");
+        lnk_put_hex_u64(mut_view(msg_buf), limit_addr);
+        lnk_buf_put_str(mut_view(msg_buf), " or higher, or --format bin with --profile freestanding");
+    } else if reason == AT_REASON_PE_PAST_LIMIT {
+        lnk_buf_put_str(mut_view(msg_buf), ": past the PE image size limit; use ");
+        lnk_put_hex_u64(mut_view(msg_buf), limit_addr);
+        lnk_buf_put_str(mut_view(msg_buf), " or lower, or --format bin with --profile freestanding");
+    } else if reason == AT_REASON_DLL {
+        lnk_buf_put_str(mut_view(msg_buf), ": an address in a DLL cannot be fixed; use an executable");
+    } else {
+        lnk_buf_put_str(mut_view(msg_buf), ": too close to the end of the 64-bit address space for a raw binary image; use a lower address");
+    }
+
     let k_sym: str = "symbol";
     let k_addr: str = "address";
     let k_base: str = "image_base";
-    let msg_sv: StrView = unsafe { *(address_of(msg) as *const StrView) };
     let sym_key: StrView = unsafe { *(address_of(k_sym) as *const StrView) };
     let addr_key: StrView = unsafe { *(address_of(k_addr) as *const StrView) };
     let base_key: StrView = unsafe { *(address_of(k_base) as *const StrView) };
-    let name_len: usize = if (name as usize) == 0 { 0 } else { cstr_len(name) };
     let mut entries: [3]DiagDataEntry = [
         lnk_make_int_data_entry(sym_key.ptr, sym_key.len, 0i64),
-        lnk_make_int_data_entry(addr_key.ptr, addr_key.len, address as i64),
-        lnk_make_int_data_entry(base_key.ptr, base_key.len, image_base as i64),
+        lnk_make_int_data_entry(addr_key.ptr, addr_key.len, 0i64),
+        lnk_make_int_data_entry(base_key.ptr, base_key.len, 0i64),
     ];
     entries[0].value.kind = DiagDataKind.String;
-    entries[0].value.str_val = StrView { ptr: name, len: name_len };
+    entries[0].value.str_val = item;
+    entries[1].value.kind = DiagDataKind.String;
+    entries[1].value.str_val = StrView { ptr: addr_buf.ptr as *const u8, len: addr_buf.len };
+    entries[2].value.kind = DiagDataKind.String;
+    entries[2].value.str_val = StrView { ptr: base_buf.ptr as *const u8, len: base_buf.len };
     let d = Diagnostic {
         code: diag_code(AX_LINK_AT_UNPLACEABLE),
         severity: DiagSeverity.Error,
-        message: msg_sv,
+        message: StrView { ptr: msg_buf.ptr as *const u8, len: msg_buf.len },
         primary: span_none(),
         labels: 0 as *mut DiagLabel,
         label_count: 0,
@@ -1707,6 +1850,14 @@ pub fn linker_report_at_unplaceable(diag: *mut DiagSink, name: *const u8, addres
         data_count: 3,
     };
     diag_sink_report(unsafe { mut_view(*diag) }, view(d));
+    coff_buf_free(mut_view(msg_buf));
+    coff_buf_free(mut_view(base_buf));
+    coff_buf_free(mut_view(addr_buf));
+}
+
+// `AX_LINK_AT_UNPLACEABLE`: data = symbol, address (hex string), image_base (hex string).
+pub fn linker_report_at_unplaceable(diag: *mut DiagSink, name: *const u8, address: u64, image_base: u64) {
+    linker_report_at_unplaceable_reason(diag, name, address, image_base, AT_REASON_GENERIC, 0u64);
 }
 
 // ADR-0065 D3: COFF `Value` / `VirtualAddress` are 32-bit. False (with `AX_LINK_AT_UNPLACEABLE`) when `model` holds a
@@ -1716,7 +1867,7 @@ pub fn linker_check_coff_representable(model: view<ObjModel>, diag: *mut DiagSin
     while i < model.sections_len {
         let sec = objmodel_get_section(model, SectionId { v: (i + 1) as u32 });
         if (sec as usize) != 0 && (unsafe { (*sec).has_pinned_vma }) && (unsafe { (*sec).pinned_vma }) > 0xFFFFFFFFu64 {
-            linker_report_at_unplaceable(diag, unsafe { (*sec).name as *const u8 }, unsafe { (*sec).pinned_vma }, 0u64);
+            linker_report_at_unplaceable_reason(diag, unsafe { (*sec).name as *const u8 }, unsafe { (*sec).pinned_vma }, 0u64, AT_REASON_COFF_WIDE, 0u64);
             return false;
         }
         i = i + 1;
@@ -1725,7 +1876,7 @@ pub fn linker_check_coff_representable(model: view<ObjModel>, diag: *mut DiagSin
     while k < model.symbols_len {
         let sym = objmodel_get_symbol(model, SymbolId { v: (k + 1) as u32 });
         if (sym as usize) != 0 && (unsafe { (*sym).section_id.v }) == AX_SEC_ID_ABSOLUTE && (unsafe { (*sym).value }) > 0xFFFFFFFFu64 {
-            linker_report_at_unplaceable(diag, unsafe { (*sym).name as *const u8 }, unsafe { (*sym).value }, 0u64);
+            linker_report_at_unplaceable_reason(diag, unsafe { (*sym).name as *const u8 }, unsafe { (*sym).value }, 0u64, AT_REASON_COFF_WIDE, 0u64);
             return false;
         }
         k = k + 1;
@@ -1813,9 +1964,17 @@ pub fn linker_layout_pinned_for_pe(ctx: mut_view<LinkerContext>, image_base: u64
         if unsafe { (*sec).has_pinned_vma } {
             let a: u64 = unsafe { (*sec).pinned_vma };
             let sz: u64 = (unsafe { (*sec).size }) as u64;
-            if a < image_base || a - image_base < 0x1000u64 || a - image_base > LNK_IMAGE_SIZE_LIMIT ||
-               a - image_base + (if sz == 0u64 { 1u64 } else { sz }) > LNK_IMAGE_SIZE_LIMIT {
-                lnk_report_pin(diag, sec, image_base);
+            let sz_eff: u64 = if sz == 0u64 { 1u64 } else { sz };
+            let first_rva: u64 = lnk_first_section_rva(nsec);
+            if a < image_base || a - image_base < 0x1000u64 {
+                lnk_report_pin_reason(diag, sec, image_base, AT_REASON_PE_BELOW_FIRST, image_base + first_rva);
+                ok = false;
+                break;
+            }
+            if a - image_base > LNK_IMAGE_SIZE_LIMIT || a - image_base + sz_eff > LNK_IMAGE_SIZE_LIMIT {
+                let sz_aligned: u64 = lnk_align_up_u64(sz_eff, PE_DEFAULT_SECTION_ALIGN as u64);
+                let last_addr: u64 = if sz_aligned > LNK_IMAGE_SIZE_LIMIT { image_base } else { image_base + LNK_IMAGE_SIZE_LIMIT - sz_aligned };
+                lnk_report_pin_reason(diag, sec, image_base, AT_REASON_PE_PAST_LIMIT, last_addr);
                 ok = false;
                 break;
             }
@@ -1889,13 +2048,17 @@ pub fn linker_layout_pinned_for_pe(ctx: mut_view<LinkerContext>, image_base: u64
 // require subsystem version 6.0, whose loader takes the full range.)
 const LNK_PE_MAX_SECTIONS: usize = 65535;
 
-fn lnk_report_pin(diag: *mut DiagSink, sec: *mut MergedSection, image_base: u64) {
+fn lnk_report_pin_reason(diag: *mut DiagSink, sec: *mut MergedSection, image_base: u64, reason: u32, limit_addr: u64) {
     let nm: *const u8 = if (unsafe { (*sec).long_name as usize }) != 0 {
         unsafe { (*sec).long_name }
     } else {
         unsafe { address_of((*sec).name[0]) as *const u8 }
     };
-    linker_report_at_unplaceable(diag, nm, unsafe { (*sec).pinned_vma }, image_base);
+    linker_report_at_unplaceable_reason(diag, nm, unsafe { (*sec).pinned_vma }, image_base, reason, limit_addr);
+}
+
+fn lnk_report_pin(diag: *mut DiagSink, sec: *mut MergedSection, image_base: u64) {
+    lnk_report_pin_reason(diag, sec, image_base, AT_REASON_GENERIC, 0u64);
 }
 
 // Bytes of address space a section needs; an empty one still takes a page (rule 3).
@@ -1958,7 +2121,7 @@ fn lnk_place_unpinned(ctx: mut_view<LinkerContext>, image_base: u64, diag: *mut 
         i = i + 1;
     }
     if n > LNK_PE_MAX_SECTIONS || ((unsafe { (*low_pin).rva }) as u64) < first {
-        lnk_report_pin(diag, low_pin, image_base);
+        lnk_report_pin_reason(diag, low_pin, image_base, AT_REASON_PE_BELOW_FIRST, image_base + first);
         return false;
     }
     i = 0;
@@ -1985,7 +2148,8 @@ fn lnk_place_unpinned(ctx: mut_view<LinkerContext>, image_base: u64, diag: *mut 
                 }
             }
             if at + span > LNK_IMAGE_SIZE_LIMIT {
-                lnk_report_pin(diag, high_pin, image_base);
+                let last_addr: u64 = if span > LNK_IMAGE_SIZE_LIMIT { image_base } else { image_base + LNK_IMAGE_SIZE_LIMIT - span };
+                lnk_report_pin_reason(diag, high_pin, image_base, AT_REASON_PE_PAST_LIMIT, last_addr);
                 return false;
             }
             unsafe { (*sec).rva = at as u32; }
@@ -2072,12 +2236,26 @@ fn lnk_misplaced_pin(ctx: view<LinkerContext>, image_base: u64, hdr: *const u8, 
 }
 
 // A DLL is relocatable (`DYNAMIC_BASE`), so no address in it is fixed: a pin is always `AX_LINK_AT_UNPLACEABLE`.
+// Checked before converting the object model to COFF so addresses >= 4 GiB still report the DLL reason (T528f).
+pub fn linker_check_dll_objmodel_pins(model: view<ObjModel>, diag: *mut DiagSink) -> bool {
+    let mut i: usize = 0;
+    while i < model.sections_len {
+        let sec = objmodel_get_section(model, SectionId { v: (i + 1) as u32 });
+        if (sec as usize) != 0 && (unsafe { (*sec).has_pinned_vma }) {
+            linker_report_at_unplaceable_reason(diag, unsafe { (*sec).name as *const u8 }, unsafe { (*sec).pinned_vma }, pe_default_dll_image_base(), AT_REASON_DLL, 0u64);
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
 fn lnk_reject_pins_in_dll(ctx: view<LinkerContext>, diag: *mut DiagSink) -> bool {
     let mut i: usize = 0;
     while i < ctx.num_sections {
         let sec = linker_section_at(ctx, i);
         if unsafe { (*sec).has_pinned_vma } {
-            lnk_report_pin(diag, sec, pe_default_dll_image_base());
+            lnk_report_pin_reason(diag, sec, pe_default_dll_image_base(), AT_REASON_DLL, 0u64);
             return false;
         }
         i = i + 1;
@@ -2094,7 +2272,7 @@ fn lnk_reject_wide_abs(ctx: mut_view<LinkerContext>, diag: *mut DiagSink) -> boo
         if (unsafe { (*r).dsec as usize }) == 0 {
             let sym = linker_add_global(mut_view(*ctx), unsafe { (*r).sym_name });
             if (unsafe { (*sym).defined }) && (unsafe { (*sym).is_absolute }) && (unsafe { (*sym).abs_value }) > 0xFFFFFFFFu64 {
-                linker_report_at_unplaceable(diag, unsafe { (*r).sym_name }, unsafe { (*sym).abs_value }, 0u64);
+                linker_report_at_unplaceable_reason(diag, unsafe { (*r).sym_name }, unsafe { (*sym).abs_value }, 0u64, AT_REASON_COFF_WIDE, 0u64);
                 return false;
             }
         }
@@ -3268,7 +3446,15 @@ fn linker_emit_pe_image_stream(
     if has_pins {
         let bad = lnk_misplaced_pin(ctx, ohdr.image_base, hdr_buf.ptr as *const u8, hdr_buf.len);
         if (bad as usize) != 0 {
-            lnk_report_pin(diag, bad, ohdr.image_base);
+            let bad_addr: u64 = unsafe { (*bad).pinned_vma };
+            let first_rva: u64 = lnk_first_section_rva(ctx.num_sections);
+            if bad_addr < ohdr.image_base + first_rva {
+                lnk_report_pin_reason(diag, bad, ohdr.image_base, AT_REASON_PE_BELOW_FIRST, ohdr.image_base + first_rva);
+            } else {
+                let sz_aligned: u64 = lnk_page_span(bad);
+                let last_addr: u64 = if sz_aligned > LNK_IMAGE_SIZE_LIMIT { ohdr.image_base } else { ohdr.image_base + LNK_IMAGE_SIZE_LIMIT - sz_aligned };
+                lnk_report_pin_reason(diag, bad, ohdr.image_base, AT_REASON_PE_PAST_LIMIT, last_addr);
+            }
             ok = false;
         }
     } else if !lnk_loader_accepts(hdr_buf.ptr as *const u8, hdr_buf.len) {
@@ -9248,7 +9434,7 @@ pub fn linker_emit_raw_binary_image(
             if sz > 0u64 {
                 let start: u64 = unsafe { (*sec).pinned_vma };
                 if start > 0xFFFFFFFFFFFFFFFFu64 - sz - 0x10000000u64 {
-                    linker_report_at_unplaceable(diag, unsafe { address_of((*sec).name[0]) as *const u8 }, start, 0u64);
+                    linker_report_at_unplaceable_reason(diag, unsafe { address_of((*sec).name[0]) as *const u8 }, start, 0u64, AT_REASON_RAW_OVERFLOW, 0u64);
                     return false;
                 }
                 let end: u64 = start + sz;

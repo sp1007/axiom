@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528a, T528e, T558a]
 priority: 10
-status: todo
-attempts: 0
-paths: [compiler/diag/json.ax, compiler/link/linker.ax, compiler/driver/pipeline.ax, compiler/types/check/items.ax, tests/link/at_diagnostics, tests/driver/output_unwritable, tests/ui/fixed_addr_diag]
+status: done
+attempts: 1
+paths: [compiler/diag/json.ax, compiler/link/linker.ax, compiler/driver/pipeline.ax, compiler/driver/stages/build.ax, compiler/types/check/items.ax, tests/link/at_diagnostics, tests/driver/output_unwritable, tests/ui/fixed_addr_diag]
 spec: [spec/SPEC-55-fixed-address-declarations.md, spec/decisions/ADR-0065-fixed-address-image-emission.md, spec/diagnostics.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-27 10:02:08
+finished: 2026-12-27 11:22:04
 ---
 # T528f — E13.6 — A failing build names the item, its address and what to write
 
@@ -46,3 +48,5 @@ REQ-OWNER-014: a diagnostic says exactly what to write instead. Three gaps, meas
 ## Log
 - 2026-12-23 created by architect (unblock-T528a, T528a-qa round 2)
 - 2026-12-26 orchestrator: priority -> 12 (owner request: close near-complete P13 phase early)
+- 2026-12-27 10:02:08 started (attempt 1) T528f-impl
+- 2026-12-27 11:22:04 accepted by QA -> done
