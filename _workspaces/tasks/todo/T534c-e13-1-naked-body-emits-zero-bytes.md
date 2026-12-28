@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: sonnet
 gate_model: opus
 depends: [T534a]
-priority: 10
+priority: 0
 status: todo
 attempts: 0
 paths: [compiler/target/x64/frame.ax, compiler/driver/stages/objemit.ax, tests/encode/naked_body, tests/link/freestanding]
@@ -54,3 +54,4 @@ inline asm, including jumps and calls.
 ## Log
 - 2026-12-28 created by axiom-architect (full sweep 18, HEAD df6737fc; `_workspaces/reports/fullrun-18.md`)
 - 2026-12-28 orchestrator: priority 0 -> 10. The owner wants the tasks already in progress (T588, T559, T066) finished first and then a stop; still the first task to run after them.
+- 2026-12-28 orchestrator: priority back to 0; T559 and T066 are done. frame.ax now contains the T066 changes.

@@ -830,6 +830,10 @@ pub fn mir_type_needs_drop_in(
     mir_type_needs_drop_cached(TypeId { v: ty.v }, thir, hir, db, str_in, cache)
 }
 
+// `const_sym` of a temporary that holds a matched value, or a part of it. The ownership check rejects a droppable value moved
+// into one out of a `view` (SPEC-11 AXS-CAP-012 rules 1 and 4).
+pub const MIR_SCRUTINEE_TEMP: u32 = 0xFFFFFFFFu32;
+
 // `mir_type_needs_drop_in` without a source database (C: `ax_type_needs_drop(..., db = NULL)`).
 pub fn mir_type_needs_drop(
     ty: TypeId,
@@ -1057,9 +1061,11 @@ unsafe fn drop_view_entry_at(base: *mut ViewDropEntry, idx: usize) -> *mut ViewD
     ((base as usize) + mir_mul_usize(idx, size_of<ViewDropEntry>())) as *mut ViewDropEntry
 }
 
-// Returns the normalised key prefix length (stopping before the first DOWNCAST) when `place`
+// Returns the normalised key prefix length when `place`
 // traverses at least one DEREF and every DEREF along that prefix dereferences a TY_VIEW or
-// TY_MUT_VIEW (never a raw pointer or dynamic index). Returns 0 otherwise.
+// TY_MUT_VIEW (never a raw pointer or dynamic index). Returns 0 otherwise. The key includes enum payload fields
+// (T588): a pattern can move one payload field out and leave the others in place, and the drop of the overwritten
+// enum must still drop those. A trailing DOWNCAST without a field is not part of the key.
 fn drop_place_view_key_len(body: view<MirBody>, thir: view<Thir>, place: view<MirPlace>) -> usize {
     if place.proj_count == 0 || (place.local.v as usize) >= body.local_count {
         return 0;
@@ -1067,12 +1073,21 @@ fn drop_place_view_key_len(body: view<MirBody>, thir: view<Thir>, place: view<Mi
     let decl = unsafe { mir_local_at(body.locals, place.local.v as usize) };
     let mut cur = TypeId { v: unsafe { (*decl).ty.v } };
     let mut has_view_deref = false;
+    let mut in_variant = false;
+    let mut variant: usize = 0;
     let mut i: usize = 0;
     while i < place.proj_count {
         let proj = unsafe { mir_proj_at(place.projs, i) };
         let pk = unsafe { (*proj).kind };
         if pk == MIR_PROJ_DOWNCAST {
-            break;
+            if in_variant || i + 1 >= place.proj_count ||
+               (unsafe { (*mir_proj_at(place.projs, i + 1)).kind }) != MIR_PROJ_FIELD {
+                break;
+            }
+            in_variant = true;
+            variant = (unsafe { (*proj).variant_idx }) as usize;
+            i = i + 1;
+            continue;
         }
         if pk == MIR_PROJ_INDEX || pk == MIR_PROJ_SUB_SLICE {
             return 0;
@@ -1090,7 +1105,13 @@ fn drop_place_view_key_len(body: view<MirBody>, thir: view<Thir>, place: view<Mi
             cur = TypeId { v: unsafe { (*t).pointee.v } };
         } else if pk == MIR_PROJ_FIELD {
             let fi = (unsafe { (*proj).field_idx }) as usize;
-            if (tk == TY_STRUCT || tk == TY_TUPLE || tk == TY_COROUTINE) && fi < (unsafe { (*t).field_count }) {
+            if in_variant {
+                if tk != TY_ENUM || variant >= (unsafe { (*t).variant_count }) || fi >= drop_variant_field_count(t, variant) {
+                    return 0;
+                }
+                cur = drop_variant_field_type(t, variant, fi);
+                in_variant = false;
+            } else if (tk == TY_STRUCT || tk == TY_TUPLE || tk == TY_COROUTINE) && fi < (unsafe { (*t).field_count }) {
                 cur = drop_field_type(unsafe { (*t).fields }, fi);
             } else {
                 return 0;
@@ -1120,6 +1141,9 @@ fn drop_view_proj_prefix(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_l
             return false;
         }
         if ka == MIR_PROJ_FIELD && (unsafe { (*pa).field_idx }) != (unsafe { (*pb).field_idx }) {
+            return false;
+        }
+        if ka == MIR_PROJ_DOWNCAST && (unsafe { (*pa).variant_idx }) != (unsafe { (*pb).variant_idx }) {
             return false;
         }
         i = i + 1;

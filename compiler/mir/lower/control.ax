@@ -229,20 +229,33 @@ use compiler.mir.lower.mono.mb_find_enclosing_generic_impl
 use compiler.mir.lower.mono.mb_item_is_trait_member
 use compiler.mir.lower.mono.mb_mono_find_or_create
 use compiler.mir.lower.mono.mb_static_trait_call_target
+use compiler.mir.lower.patterns.PAT_INPLACE_MUT_VIEW
+use compiler.mir.lower.patterns.PAT_VIEW_NONE
+use compiler.mir.lower.patterns.mb_arm_collect_inplace_syms
+use compiler.mir.lower.patterns.mb_build_scrutinee_place
 use compiler.mir.lower.patterns.mb_build_match_scrutinee
 use compiler.mir.lower.patterns.mb_build_pat_match
 use compiler.mir.lower.patterns.mb_build_pat_match_in_place
 use compiler.mir.lower.patterns.mb_declare_pat_locals
 use compiler.mir.lower.patterns.mb_expr_is_local_place
+use compiler.mir.lower.patterns.mb_scrutinee_view_kind
 use compiler.mir.lower.patterns.mb_lookup_guard_place
+use compiler.mir.lower.patterns.mb_mark_closure_write
 use compiler.mir.lower.patterns.mb_match_has_moving_guard
+use compiler.mir.lower.patterns.mb_match_wants_snapshot
 use compiler.mir.lower.patterns.mb_pat_bind_in_place
+use compiler.mir.lower.patterns.mb_pat_bind_in_place_ex
 use compiler.mir.lower.patterns.mb_pat_register_guard_places
+use compiler.mir.lower.patterns.mb_pat_register_guard_places_ex
 use compiler.mir.lower.patterns.mb_pat_test_in_place
 use compiler.mir.lower.patterns.mb_place_has_index_proj
 use compiler.mir.lower.patterns.mb_place_has_view_deref_only
+use compiler.mir.lower.patterns.mb_mark_scrutinee_temps
+use compiler.mir.lower.patterns.mb_scrutinee_tail
 use compiler.mir.lower.patterns.mb_predeclare_or_pat_locals
+use compiler.mir.lower.patterns.mb_predeclare_or_pat_locals_ex
 use compiler.mir.lower.patterns.mb_register_guard_place
+use compiler.mir.lower.patterns.mb_register_or_inplace_guard_places
 use compiler.mir.lower.places.mb_append_proj_deref
 use compiler.mir.lower.places.mb_append_proj_downcast
 use compiler.mir.lower.places.mb_append_proj_field
@@ -257,9 +270,11 @@ use compiler.mir.lower.places.mb_spill_operand_ty
 use compiler.mir.lower.places.mir_build_lvalue
 use compiler.mir.lower.rvalues.mb_build_expr_as_operand
 use compiler.mir.lower.rvalues.mb_finish_binary_operands
+use compiler.mir.lower.rvalues.mb_type_kind
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
 @intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 @intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
 
@@ -1686,7 +1701,9 @@ fn mb_build_match_loop_jump_try_closure_expr(
 
     if ek == HIR_EXPR_MATCH {
         let is_let_else = (expr as usize) != 0 && (expr as usize) == (b.let_else_match as usize);
+        let let_else_rest: *const HirStmt = if is_let_else { b.let_else_rest } else { 0 as *const HirStmt };
         b.let_else_match = 0 as *const HirExpr;
+        b.let_else_rest = 0 as *const HirStmt;
         let scrut_expr: *mut HirExpr = unsafe {
             (*expr).cond
         };
@@ -1700,19 +1717,46 @@ fn mb_build_match_loop_jump_try_closure_expr(
             Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 }
         };
         let scrut_ty = mb_expr_ty(mut_view(*b), scrut_expr);
+        let scrut_k = mb_type_kind(view(*b), TypeId { v: scrut_ty.v });
+        let scrut_is_view_val = scrut_k == TY_VIEW || scrut_k == TY_MUT_VIEW;
         let mut scrut_pl = mir_local_place(0u32);
         let mut in_place_scrut = false;
-        if mb_expr_is_local_place(view(*b), scrut_expr) &&
-           (unsafe { mir_type_needs_drop_in(TypeId { v: scrut_ty.v }, view(*b.thir), view(*b.hir), b.db, view(*b.str_in)) }) {
-            let mut dummy_sl = false;
-            let cand_pl = mir_build_lvalue(mut_view(*b), scrut_expr, mut_view(dummy_sl));
-            if cand_pl.local.v != 0u32 && !mb_place_has_raw_deref(view(*b), view(cand_pl)) &&
-               !mb_place_has_index_proj(view(cand_pl)) {
-                // T445 QA F1 + T445a (ADR-0047 §2): for a view/mut_view deref scrutinee (`match h.guard`),
-                // `own_check` stops at `DEREF`; keep a temporary scrutinee ONLY if an arm guard may move a
-                // non-Copy pattern binding so `AX_MOVE_USE_AFTER_MOVE` is preserved. Non-moving guards
-                // (`if g.id == 9u8`, `if check(view(g))`) and local scrutinees match in place.
-                if !(mb_place_has_view_deref_only(view(*b), view(cand_pl)) &&
+        let mut behind_kind: u8 = PAT_VIEW_NONE;
+        let mut moving_guard = false;
+        let first_temp = unsafe { (*b.body).local_count };
+        if scrut_is_view_val {
+            // T588 (SPEC-11 AXS-CAP-012 rule 5): when the scrutinee is a local place of type
+            // `view<E>` or `mut_view<E>` (e.g. `match p`), match it in place without moving `p`
+            // into a temporary. Otherwise (`match view(p.r)`, `match get_view()`) evaluate into
+            // a view temporary (which never owns the referent).
+            if mb_expr_is_local_place(view(*b), scrut_expr) {
+                let mut dummy_sl = false;
+                let cand_pl = mir_build_lvalue(mut_view(*b), scrut_expr, mut_view(dummy_sl));
+                if cand_pl.local.v != 0u32 && !mb_place_has_raw_deref(view(*b), view(cand_pl)) &&
+                   !mb_place_has_index_proj(view(cand_pl)) {
+                    scrut_pl = cand_pl;
+                    in_place_scrut = true;
+                }
+            }
+        } else {
+            let needs_drop = unsafe { mir_type_needs_drop_in((TypeId { v: scrut_ty.v }), view(*b.thir), view(*b.hir), b.db, view(*b.str_in)) };
+            let place_expr = mb_scrutinee_tail(scrut_expr);
+            let bk = mb_scrutinee_view_kind(mut_view(*b), place_expr);
+            if bk != PAT_VIEW_NONE {
+                // T588 rule 4: a place behind a view is matched in place. A `Copy` value, or a drop-free one that a guard may
+                // write, is read once. When a guard moves a binding, the temporary gives AX_MOVE_USE_AFTER_MOVE at the guard.
+                moving_guard = mb_match_has_moving_guard(mut_view(*b), expr, (TypeId { v: scrut_ty.v }));
+                if !moving_guard && (needs_drop || !mb_match_wants_snapshot(mut_view(*b), expr, (TypeId { v: scrut_ty.v }))) {
+                    scrut_pl = mb_build_scrutinee_place(mut_view(*b), place_expr, view(scrut_sp));
+                    in_place_scrut = true;
+                    behind_kind = bk;
+                }
+            } else if needs_drop && mb_expr_is_local_place(view(*b), scrut_expr) {
+                // T445a (ADR-0047 §2): a variable with a destructor is matched in place, a drop-free one never.
+                let mut dummy_sl = false;
+                let cand_pl = mir_build_lvalue(mut_view(*b), scrut_expr, mut_view(dummy_sl));
+                if cand_pl.local.v != 0u32 && !mb_place_has_raw_deref(view(*b), view(cand_pl)) &&
+                   !(mb_place_has_view_deref_only(view(*b), view(cand_pl)) &&
                      mb_match_has_moving_guard(mut_view(*b), expr, (TypeId { v: scrut_ty.v }))) {
                     scrut_pl = cand_pl;
                     in_place_scrut = true;
@@ -1726,11 +1770,15 @@ fn mb_build_match_loop_jump_try_closure_expr(
             scrut_pl = mir_local_place(scrut_loc.v);
             mir_build_expr(mut_view(*b), scrut_expr, mut_view(scrut_pl), true);
         }
+        if !moving_guard {
+            mb_mark_scrutinee_temps(mut_view(*b), first_temp);
+        }
 
         let bb_end = mb_new_bb(mut_view(*b), false);
         let mut any_arm_reached_end = false;
         let mut let_else_drops: *mut MirDropNode = b.current_drops;
         let mut let_else_sym_mark: usize = b.sym_map_count;
+        let mut let_else_guard_mark: usize = b.guard_place_count;
         let mut arm_idx: usize = 0;
         let mut arm: *mut HirMatchArm = unsafe {
             (*expr).arms
@@ -1754,15 +1802,40 @@ fn mb_build_match_loop_jump_try_closure_expr(
             }
             let arm_base_drops = b.current_drops;
             let arm_sym_mark = b.sym_map_count;
+            let arm_guard_mark = b.guard_place_count;
             let choice_mark = b.or_choice_count;
             let or_loc_mark = b.or_local_count;
             let use_scrut_sp = in_place_scrut && arm_idx == 0;
             let arm_pat: *mut HirPat = unsafe { (*arm).pat };
             let guard: *mut HirExpr = unsafe { (*arm).guard };
+            // A guard reads the bindings in place too. Through `mut_view`s only, they are other names for the payload.
+            let guard_mode = if behind_kind == PAT_INPLACE_MUT_VIEW { PAT_VIEW_NONE } else { behind_kind };
+            let mut arm_inplace = small_u32_init();
+            if behind_kind != PAT_VIEW_NONE {
+                let arm_rest = if is_let_else && arm_idx == 0 { let_else_rest } else { 0 as *const HirStmt };
+                mb_arm_collect_inplace_syms(
+                    mut_view(*b),
+                    arm_pat,
+                    TypeId { v: scrut_ty.v },
+                    behind_kind,
+                    guard,
+                    unsafe { (*arm).body },
+                    arm_rest,
+                    mut_view(arm_inplace)
+                );
+            }
+            let inplace_cnt = arm_inplace.len;
+            let inplace_ptr: *const u32 = if inplace_cnt == 0 {
+                0 as *const u32
+            } else if (arm_inplace.heap_ptr as usize) != 0 {
+                arm_inplace.heap_ptr as *const u32
+            } else {
+                unsafe { address_of(arm_inplace.inline_buf[0]) }
+            };
 
             if (guard as usize) != 0 && (arm_pat as usize) != 0 && (unsafe { (*arm_pat).kind }) == HIR_PAT_OR {
                 let first_alt: *mut HirPat = unsafe { (*arm_pat).pats };
-                mb_predeclare_or_pat_locals(mut_view(*b), first_alt, (TypeId { v: scrut_ty.v }), or_loc_mark);
+                mb_predeclare_or_pat_locals_ex(mut_view(*b), first_alt, (TypeId { v: scrut_ty.v }), or_loc_mark, behind_kind, inplace_ptr, inplace_cnt);
                 let bb_arm_body = mb_new_bb(mut_view(*b), false);
                 let mut any_alt_ok = false;
                 let mut alt: *mut HirPat = first_alt;
@@ -1785,7 +1858,7 @@ fn mb_build_match_loop_jump_try_closure_expr(
                         view(scrut_sp)
                     );
                     let g_mark = b.guard_place_count;
-                    mb_pat_register_guard_places(mut_view(*b), alt, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark);
+                    mb_pat_register_guard_places_ex(mut_view(*b), alt, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark, guard_mode);
                     let guard_base_drops = b.current_drops;
                     let mut g_op = mb_zero_operand(MIR_OP_COPY);
                     mb_build_expr_as_operand(mut_view(*b), guard, mut_view(g_op));
@@ -1796,7 +1869,7 @@ fn mb_build_match_loop_jump_try_closure_expr(
                         mb_emit_switch_single(mut_view(*b), view(g_op), 0u64, MirBbId { v: next_or.v }, MirBbId { v: bb_alt_ok.v }, view(sp));
                         b.curr_bb.v = bb_alt_ok.v;
                         b.is_diverged = false;
-                        mb_pat_bind_in_place(mut_view(*b), alt, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark);
+                        mb_pat_bind_in_place_ex(mut_view(*b), alt, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark, behind_kind, inplace_ptr, inplace_cnt);
                         b.or_choice_count = sub_c_mark;
                         mb_terminate_goto(mut_view(*b), (MirBbId { v: bb_arm_body.v }), view(sp));
                         any_alt_ok = true;
@@ -1810,6 +1883,7 @@ fn mb_build_match_loop_jump_try_closure_expr(
                     alt = next_alt;
                     alt_i = alt_i + 1;
                 }
+                mb_register_or_inplace_guard_places(mut_view(*b), or_loc_mark, inplace_ptr, inplace_cnt);
                 b.or_choice_count = choice_mark;
                 b.or_local_count = or_loc_mark;
                 b.curr_bb.v = bb_arm_body.v;
@@ -1838,7 +1912,7 @@ fn mb_build_match_loop_jump_try_closure_expr(
                 );
                 if (guard as usize) != 0 {
                     let g_mark = b.guard_place_count;
-                    mb_pat_register_guard_places(mut_view(*b), arm_pat, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark);
+                    mb_pat_register_guard_places_ex(mut_view(*b), arm_pat, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark, guard_mode);
                     let guard_base_drops = b.current_drops;
                     let mut g_op = mb_zero_operand(MIR_OP_COPY);
                     mb_build_expr_as_operand(mut_view(*b), guard, mut_view(g_op));
@@ -1856,11 +1930,12 @@ fn mb_build_match_loop_jump_try_closure_expr(
                     }
                 }
                 if !b.is_diverged {
-                    mb_pat_bind_in_place(mut_view(*b), arm_pat, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark);
+                    mb_pat_bind_in_place_ex(mut_view(*b), arm_pat, view(scrut_pl), TypeId { v: scrut_ty.v }, or_loc_mark, behind_kind, inplace_ptr, inplace_cnt);
                 }
                 b.or_choice_count = choice_mark;
                 b.or_local_count = or_loc_mark;
             }
+            small_u32_free(mut_view(arm_inplace));
 
             mir_build_expr(mut_view(*b), unsafe {
                 (*arm).body
@@ -1875,8 +1950,10 @@ fn mb_build_match_loop_jump_try_closure_expr(
                 }
                 let_else_drops = b.current_drops;
                 let_else_sym_mark = b.sym_map_count;
+                let_else_guard_mark = b.guard_place_count;
                 b.current_drops = arm_base_drops;
                 b.sym_map_count = arm_sym_mark;
+                b.guard_place_count = arm_guard_mark;
             } else {
                 if !b.is_diverged {
                     any_arm_reached_end = true;
@@ -1886,6 +1963,7 @@ fn mb_build_match_loop_jump_try_closure_expr(
                 }
                 b.current_drops = arm_base_drops;
                 b.sym_map_count = arm_sym_mark;
+                b.guard_place_count = arm_guard_mark;
             }
 
             b.curr_bb.v = bb_next_arm.v;
@@ -1896,6 +1974,7 @@ fn mb_build_match_loop_jump_try_closure_expr(
         if is_let_else {
             b.current_drops = let_else_drops;
             b.sym_map_count = let_else_sym_mark;
+            b.guard_place_count = let_else_guard_mark;
         }
         b.curr_bb.v = bb_end.v;
         b.is_diverged = !any_arm_reached_end;
@@ -2514,6 +2593,8 @@ fn mb_build_match_loop_jump_try_closure_expr(
                         if found && mb_capture_source_is_view_param(mut_view(*b), (MirLocalId { v: cloc.v }), cmode, (TypeId { v: cty.v })) {
                             cap_pl = mb_append_proj_deref(mut_view(*b), view(cap_pl));
                         }
+                    } else if cmode == CAP_VIEW {
+                        mb_mark_closure_write(mut_view(*b), expr as *const HirExpr, (SymbolId { v: csym.v }), view(cap_pl), view(sp));
                     }
                     let dst_op = unsafe {
                         mir_op_at(ops, 1 + i)
@@ -2940,6 +3021,7 @@ pub fn mir_build_stmt(b: mut_view<MirBuilder>, stmt: *mut HirStmt) {
         };
         if (unsafe { (*stmt).else_block as usize }) != 0 && (unsafe { (*stmt).pat as usize }) != 0 {
             b.let_else_match = e as *const HirExpr;
+            b.let_else_rest = unsafe { (*stmt).next as *const HirStmt };
         }
         let e_ty = mb_expr_ty(mut_view(*b), e);
         if e_ty.v != 0u32 {
@@ -2970,6 +3052,7 @@ pub fn mir_build_block(
         end: unsafe { (*blk).span.end },
     };
     let old_drops: *mut MirDropNode = b.current_drops;
+    let old_guard_places: usize = b.guard_place_count;
     let mut st: *mut HirStmt = unsafe {
         (*blk).stmts
     };
@@ -3039,6 +3122,7 @@ pub fn mir_build_block(
         }, view(sp));
     }
     b.current_drops = old_drops;
+    b.guard_place_count = old_guard_places;
 }
 
 pub fn mir_build_closure(
@@ -3092,6 +3176,7 @@ pub fn mir_build_closure(
         is_const_body: false,
         suspend_point_count: 0u32,
         let_else_match: 0 as *const HirExpr,
+        let_else_rest: 0 as *const HirStmt,
         guard_places: 0 as *mut MirGuardPlaceEntry,
         guard_place_count: 0,
         guard_place_cap: 0,

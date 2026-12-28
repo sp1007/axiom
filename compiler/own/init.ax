@@ -13,6 +13,7 @@ use compiler.kernel.interner.StrView
 use compiler.kernel.interner.interner_get
 use compiler.source.span.Span
 use compiler.diag.code.AX_INIT_USE_UNINIT
+use compiler.diag.code.AX_CAP_CONFLICT_MUT
 use compiler.diag.code.AX_MOVE_OUT_OF_PLACE
 use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
 use compiler.diag.code.AX_CAP_DMA_ACTIVE_CONFLICT
@@ -82,6 +83,8 @@ use compiler.traits.solver.copy_param_count
 use compiler.types.types.typeid_at
 use compiler.types.types.typeid_ptr_at
 use compiler.types.types.usize_at
+use compiler.mir.mir.MIR_DROP_FLAG_NONE
+use compiler.mir.drop.MIR_SCRUTINEE_TEMP
 use compiler.mir.drop.drop_find_impl_fn_with_thir
 use compiler.mir.drop.mir_type_needs_drop
 use compiler.source.manager.SourceDatabase
@@ -150,6 +153,7 @@ use compiler.own.cap.cap_guard_leaf_at
 use compiler.own.cap.cap_guards_add
 use compiler.own.cap.cap_guards_free
 use compiler.own.cap.cap_guards_new
+use compiler.own.cap.cap_is_inplace_pat_local
 use compiler.own.cap.CAP_PLACE_VK_MASK
 use compiler.own.cap.CAP_PLACE_WB_DST
 use compiler.own.cap.CAP_PLACE_WB_SRC
@@ -758,7 +762,114 @@ fn own_local_is_static_or_tls(body: *const MirBody, loc_v: u32) -> bool {
     lk == MIR_LOCAL_STATIC || lk == MIR_LOCAL_TLS
 }
 
+// T588 (SPEC-11 AXS-CAP-001, AXS-CAP-012 rule 4): `place` is the payload named by a pattern binding on a place behind a
+// view, or a part of it that is reached without another dereference.
+fn own_is_pat_payload(body: *const MirBody, place: view<MirPlace>) -> bool {
+    if (body as usize) == 0 || place.proj_count == 0 || !(unsafe { cap_is_inplace_pat_local(view(*body), place.local.v) }) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        if ((unsafe { (*mir_proj_at(place.projs, i)).kind }) == MIR_PROJ_DEREF) != (i == 0) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// `place` is moved by a binding that takes its payload out of a place that does not allow it: the hidden view of such a
+// binding is `mut` (`mb_hidden_binding_view`). Until T594 only a payload that needs a drop counts.
+fn own_pat_payload_moved(body: *const MirBody, thir: *const Thir, str_in: *const StrInterner, place: view<MirPlace>) -> bool {
+    if (thir as usize) == 0 || (str_in as usize) == 0 || !own_is_pat_payload(body, place) ||
+       !(unsafe { (*mir_local_at((*body).locals, place.local.v as usize)).mut_flag }) {
+        return false;
+    }
+    let none = HirFile { items: 0 as *mut HirItem };
+    let ty = unsafe { own_place_type(view(*body), view(*thir), place) };
+    unsafe { mir_type_needs_drop(TypeId { v: ty.v }, view(*thir), view(none), view(*str_in)) }
+}
+
+// Whether `st` moves a droppable value out of a `view` into a temporary of a matched value (`MIR_SCRUTINEE_TEMP`). A raw pointer on
+// the way ends the check: what it points to has no owner that the compiler knows.
+fn own_scrutinee_leaves_view(body: *const MirBody, thir: *const Thir, str_in: *const StrInterner, st: view<MirStmt>) -> bool {
+    if (body as usize) == 0 || (thir as usize) == 0 || (str_in as usize) == 0 || (st.place.local.v as usize) >= (unsafe { (*body).local_count }) ||
+       (unsafe { (*mir_local_at((*body).locals, st.place.local.v as usize)).const_sym.v }) != MIR_SCRUTINEE_TEMP {
+        return false;
+    }
+    if st.rvalue.kind == MIR_RVALUE_USE {
+        return unsafe { own_operand_leaves_view(view(*body), view(*thir), view(*str_in), view(st.rvalue.use_op)) };
+    }
+    let mut i: usize = 0;
+    while st.rvalue.kind == MIR_RVALUE_AGGREGATE && i < st.rvalue.operand_count {
+        let op = unsafe { mir_op_at(st.rvalue.operands, i) };
+        if unsafe { own_operand_leaves_view(view(*body), view(*thir), view(*str_in), view(*op)) } {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn own_operand_leaves_view(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, op: view<MirOperand>) -> bool {
+    // A value read through a `Deref` is a `copy` operand in MIR, whatever its type.
+    if op.kind != MIR_OP_MOVE && op.kind != MIR_OP_COPY {
+        return false;
+    }
+    let mut from_view = false;
+    let mut prefix = MirPlace {
+        local: MirLocalId { v: op.place.local.v }, region: 0u8, view_kind: 0u8, projs: op.place.projs, proj_count: 0, drop_flag: MIR_DROP_FLAG_NONE
+    };
+    let mut i: usize = 0;
+    while i < op.place.proj_count {
+        if (unsafe { (*mir_proj_at(op.place.projs, i)).kind }) == MIR_PROJ_DEREF {
+            prefix.proj_count = i;
+            let t = own_place_type(body, thir, view(prefix));
+            let k = if t.v != 0u32 { unsafe { (*type_get(view(thir.interner), t)).kind } } else { TY_PTR };
+            from_view = k == TY_VIEW || (from_view && k == TY_MUT_VIEW);
+        }
+        i = i + 1;
+    }
+    if !from_view {
+        return false;
+    }
+    let none = HirFile { items: 0 as *mut HirItem };
+    let ty = own_place_type(body, thir, view(op.place));
+    mir_type_needs_drop(TypeId { v: ty.v }, thir, view(none), str_in)
+}
+
+// Reports a change of (`is_move` false) or a move out of the payload that a pattern binding only reads in place.
+fn own_report_pat_payload(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span, is_move: bool) {
+    let name = unsafe { interner_get(view(*v.str_in), StrId { v: (*mir_local_at((*v.body).locals, place.local.v as usize)).name.v }) };
+    let mut mbuf = rfl_buf_new();
+    let mut hbuf = rfl_buf_new();
+    rfl_buf_push_lit(mut_view(mbuf), if is_move { "cannot move `" } else { "cannot change `" });
+    rfl_buf_push_sv(mut_view(mbuf), view(name));
+    if is_move {
+        rfl_buf_push_lit(mut_view(mbuf), "` out of the matched place");
+        rfl_buf_push_lit(mut_view(hbuf), "bind `");
+        rfl_buf_push_sv(mut_view(hbuf), view(name));
+        rfl_buf_push_lit(mut_view(hbuf), "` without `mut` and only read it, or copy it with `");
+        rfl_buf_push_sv(mut_view(hbuf), view(name));
+        rfl_buf_push_lit(mut_view(hbuf), ".clone()`");
+    } else {
+        rfl_buf_push_lit(mut_view(mbuf), "`, which the pattern only reads in place");
+        rfl_buf_push_lit(mut_view(hbuf), "take the matched value as a `mut_view` and write `match mut_view(...)`, or change a copy: `let mut r = ");
+        rfl_buf_push_sv(mut_view(hbuf), view(name));
+        rfl_buf_push_lit(mut_view(hbuf), ".clone()`");
+    }
+    let msg = unsafe { own_buf_sv(mut_view(*v.sink), view(mbuf)) };
+    let help = unsafe { own_buf_sv(mut_view(*v.sink), view(hbuf)) };
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    let zloc = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+    own_emit_once(unsafe { mut_view(*v.sink) }, if is_move { AX_MOVE_OUT_OF_PLACE } else { AX_CAP_CONFLICT_MUT }, msg, loc, empty, zloc, help);
+}
+
 pub fn own_do_move(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
+    if v.report && own_pat_payload_moved(v.body, v.thir, v.str_in, place) {
+        own_report_pat_payload(v, place, loc, true);
+        return;
+    }
     let mut base = mir_place_local(MirLocalId { v: 0u32 });
     let had_deref = truncate_at_deref(place, mut_view(base));
     if had_deref && (v.moves as usize) != 0 {
@@ -863,6 +974,9 @@ pub fn own_visit_rvalue(v: mut_view<OwnVisitor>, rv: view<MirRvalue>, loc: Span)
     } else if k == MIR_RVALUE_REPEAT {
         own_visit_operand(v, view(rv.use_op), loc);
     } else if k == MIR_RVALUE_REF {
+        if v.report && rv.borrow_kind == MIR_BORROW_MUT && own_is_pat_payload(v.body, view(rv.place)) {
+            own_report_pat_payload(mut_view(*v), view(rv.place), own_span_copy(view(loc)), false);
+        }
         if !own_is_temp_mut_ref(v.body, rv) {
             own_check_use(mut_view(*v), view(rv.place), loc);
         }
@@ -899,6 +1013,14 @@ pub fn own_visit_stmt(v: mut_view<OwnVisitor>, stmt: view<MirStmt>) {
     let sk = stmt.kind;
     let loc = Span { file: FileId { v: stmt.location.file.v }, start: stmt.location.start, end: stmt.location.end };
     if sk == MIR_STMT_ASSIGN {
+        if v.report && own_scrutinee_leaves_view(v.body, v.thir, v.str_in, stmt) {
+            let empty = StrView { ptr: 0 as *const u8, len: 0 };
+            let zloc = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+            let msg = unsafe { own_lit_sv(mut_view(*v.sink), "cannot move the matched value out of a `view`") };
+            let help = unsafe { own_lit_sv(mut_view(*v.sink), "match the place itself, as in `match p.r`, or copy the value with `.clone()`") };
+            own_emit_once(unsafe { mut_view(*v.sink) }, AX_MOVE_OUT_OF_PLACE, msg, loc, empty, zloc, help);
+            return;
+        }
         if (v.moves as usize) != 0 && stmt.rvalue.kind == MIR_RVALUE_USE && stmt.place.proj_count == 0 &&
            (stmt.rvalue.use_op.kind == MIR_OP_COPY || stmt.rvalue.use_op.kind == MIR_OP_MOVE) &&
            unsafe { own_only_read(view(*v.body), view(*v.thir), view(*v.str_in), stmt.place.local.v) } {
@@ -2117,6 +2239,9 @@ fn own_bits_use_and_move(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>
         *found_error = true;
     }
     if had_deref {
+        if check_errors && own_pat_payload_moved(env.body, env.thir, env.str_in, place) {
+            *found_error = true;
+        }
         return;
     }
     if check_errors && !(*found_error) && own_is_indexed_drop_move(env.body, env.thir, env.str_in, place) {
@@ -2161,7 +2286,10 @@ fn own_bits_visit_rvalue(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>
         own_bits_visit_operand(bits, ctx, env, view(rv.use_op), check_errors, found_error);
     } else if k == MIR_RVALUE_REF || k == MIR_RVALUE_LEN || k == MIR_RVALUE_DISCRIMINANT {
         if check_errors && !own_is_temp_mut_ref(env.body, rv) {
-            own_bits_check_use(bits as *const u64, ctx, view(rv.place), true, found_error);
+            own_bits_check_use(bits as *const u64, ctx, view(rv.place), true, mut_view(*found_error));
+        }
+        if check_errors && k == MIR_RVALUE_REF && rv.borrow_kind == MIR_BORROW_MUT && own_is_pat_payload(env.body, view(rv.place)) {
+            *found_error = true;
         }
     } else if k == MIR_RVALUE_BINARY_OP || k == MIR_RVALUE_OVERFLOWS_BINARY_OP {
         own_bits_visit_operand(bits, ctx, env, view(rv.lhs), check_errors, mut_view(*found_error));
@@ -2194,6 +2322,9 @@ fn own_bits_visit_bb(
         let st = unsafe { mir_stmt_at(bb.stmts, i) };
         let sk = unsafe { (*st).kind };
         if sk == MIR_STMT_ASSIGN {
+            if check_errors && (unsafe { own_scrutinee_leaves_view(env.body, env.thir, env.str_in, view(*st)) }) {
+                *found_error = true;
+            }
             unsafe {
                 own_bits_visit_rvalue(bits, ctx, env, view((*st).rvalue), check_errors, mut_view(*found_error));
                 own_bits_do_assign(bits, ctx, view((*st).place), check_errors, mut_view(*found_error));

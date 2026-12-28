@@ -98,6 +98,7 @@ use compiler.types.types.TY_USIZE
 use compiler.types.types.TY_VIEW
 use compiler.types.types.Thir
 use compiler.types.types.TypeVarTable
+use compiler.types.types.intern_view_ty
 use compiler.types.types.ptr_substmap_insert
 use compiler.types.types.thir_set_pat_type
 use compiler.types.types.type_get
@@ -117,6 +118,7 @@ use compiler.types.typeck.check_expr
 use compiler.types.check.coercion.float_literal_type
 use compiler.types.check.const_len.tc_reject_const_len_member
 use compiler.types.check.const_len.tc_tuple_decl_type
+use compiler.types.check.exprs.tc_is_copy_here
 use compiler.types.check.items.hir_type_to_typeid
 use compiler.types.check.coercion.int_literal_type
 use compiler.types.check.coercion.is_error
@@ -919,14 +921,73 @@ pub fn desugar_for(cx: mut_view<TypeckCtx>, expr: *mut HirExpr) {
     }
 }
 
+const PAT_BIND_VALUE: u8 = 0u8;
+const PAT_BIND_VIEW: u8 = 1u8;
+const PAT_BIND_MUT_VIEW: u8 = 2u8;
+
+// T588 (SPEC-11 AXS-CAP-012 rule 5): peels `view<E>` / `mut_view<E>` from a pattern's expected type,
+// updating the active binding mode (any `view` layer makes bindings read-only).
+fn tc_peel_pat_view(cx: mut_view<TypeckCtx>, ty: TypeId, bind_mode: u8, out_mode: mut_view<u8>) -> TypeId {
+    let mut cur = TypeId { v: ty.v };
+    let mut mode = bind_mode;
+    let mut depth: usize = 0;
+    while cur.v != 0u32 && depth < 8 {
+        let r = resolve_ty(mut_view(*cx), TypeId { v: cur.v });
+        if r.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: r.v })) {
+            break;
+        }
+        let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: r.v }) };
+        if (t as usize) == 0 {
+            break;
+        }
+        let tk = unsafe { (*t).kind };
+        if tk == TY_VIEW || tk == TY_MUT_VIEW {
+            let pv = unsafe { (*t).pointee.v };
+            if pv == 0u32 {
+                break;
+            }
+            if tk == TY_VIEW || mode == PAT_BIND_VIEW {
+                mode = PAT_BIND_VIEW;
+            } else {
+                mode = PAT_BIND_MUT_VIEW;
+            }
+            cur.v = pv;
+            depth = depth + 1;
+        } else {
+            break;
+        }
+    }
+    *out_mode = mode;
+    cur
+}
+
+fn tc_pat_binding_type(cx: mut_view<TypeckCtx>, inner_ty: TypeId, bind_mode: u8) -> TypeId {
+    if bind_mode == PAT_BIND_VALUE || inner_ty.v == 0u32 || is_error(mut_view(*cx), (TypeId { v: inner_ty.v })) {
+        return (TypeId { v: inner_ty.v });
+    }
+    let r = resolve_ty(mut_view(*cx), (TypeId { v: inner_ty.v }));
+    if is_error(mut_view(*cx), (TypeId { v: r.v })) {
+        return (TypeId { v: r.v });
+    }
+    if bind_mode == PAT_BIND_MUT_VIEW {
+        return unsafe { intern_view_ty(mut_view((*cx.thir).interner), (TypeId { v: r.v }), true) };
+    }
+    if tc_is_copy_here(mut_view(*cx), (TypeId { v: r.v })) {
+        return (TypeId { v: r.v });
+    }
+    unsafe { intern_view_ty(mut_view((*cx.thir).interner), (TypeId { v: r.v }), false) }
+}
+
 pub fn is_pat_irrefutable(cx: mut_view<TypeckCtx>, pat: *const HirPat, ty: TypeId) -> bool {
     if (pat as usize) == 0 { return true; }
     let pk = unsafe { (*pat).kind };
     if pk == HIR_PAT_WILDCARD || pk == HIR_PAT_BINDING { return true; }
+    let mut dummy_mode: u8 = PAT_BIND_VALUE;
+    let eff_ty = tc_peel_pat_view(mut_view(*cx), TypeId { v: ty.v }, PAT_BIND_VALUE, mut_view(dummy_mode));
     if pk == HIR_PAT_TUPLE {
         let mut p: *mut HirPat = unsafe { (*pat).elems };
         if (p as usize) != 0 {
-            let t = if ty.v == 0u32 { 0 as *mut AxType } else { unsafe { type_get(view((*cx.thir).interner), (TypeId { v: ty.v })) } };
+            let t = if eff_ty.v == 0u32 { 0 as *mut AxType } else { unsafe { type_get(view((*cx.thir).interner), (TypeId { v: eff_ty.v })) } };
             let mut i: usize = 0;
             while ((p as usize) != 0) {
                 let mut inner_ty = (TypeId { v: 0u32 });
@@ -943,8 +1004,8 @@ pub fn is_pat_irrefutable(cx: mut_view<TypeckCtx>, pat: *const HirPat, ty: TypeI
         return true;
     }
     if pk == HIR_PAT_STRUCT || pk == HIR_PAT_PATH {
-        if ty.v == 0u32 { return true; }
-        let t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: ty.v })) };
+        if eff_ty.v == 0u32 { return true; }
+        let t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: eff_ty.v })) };
         if (t as usize) == 0 { return true; }
         let tk = unsafe { (*t).kind };
         if tk == TY_STRUCT {
@@ -1005,6 +1066,10 @@ pub fn is_pat_irrefutable(cx: mut_view<TypeckCtx>, pat: *const HirPat, ty: TypeI
 }
 
 pub fn check_pat(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, is_init: bool) -> TypeId {
+    check_pat_mode(cx, pat, expected, is_init, PAT_BIND_VALUE)
+}
+
+fn check_pat_mode(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, is_init: bool, bind_mode: u8) -> TypeId {
     if (pat as usize) == 0 {
         let uv = unsafe { (*cx.thir).interner.t_unit.v };
         return (TypeId { v: uv });
@@ -1012,13 +1077,17 @@ pub fn check_pat(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, 
     let mut ty = (TypeId { v: expected.v });
     let pk = unsafe { (*pat).kind };
     if pk == HIR_PAT_BINDING {
+        let bind_ty = tc_pat_binding_type(mut_view(*cx), (TypeId { v: ty.v }), bind_mode);
         let sym_v = unsafe { (*pat).symbol.v };
         if sym_v != 0u32 {
-            unsafe { thir_set_symbol_type(mut_view(*cx.thir), (SymbolId { v: sym_v }), (TypeId { v: ty.v })); }
+            unsafe { thir_set_symbol_type(mut_view(*cx.thir), (SymbolId { v: sym_v }), (TypeId { v: bind_ty.v })); }
             let is_m = unsafe { (*pat).is_mut };
             push_var_state(mut_view(*cx), (SymbolId { v: sym_v }), is_m, is_init);
         }
+        ty.v = bind_ty.v;
     } else if pk == HIR_PAT_LITERAL {
+        let mut dummy_mode: u8 = bind_mode;
+        ty = tc_peel_pat_view(mut_view(*cx), (TypeId { v: ty.v }), bind_mode, mut_view(dummy_mode));
         let tk = unsafe { (*pat).tok.kind };
         let mut lit_ty = TypeId { v: unsafe { (*cx.thir).interner.t_error.v } };
         if tk == TOK_KW_TRUE || tk == TOK_KW_FALSE {
@@ -1061,9 +1130,9 @@ pub fn check_pat(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, 
     } else if pk == HIR_PAT_WILDCARD {
         // nothing
     } else if pk == HIR_PAT_STRUCT {
-        return check_pat_struct(mut_view(*cx), pat, (TypeId { v: ty.v }), is_init);
+        return check_pat_struct(mut_view(*cx), pat, (TypeId { v: ty.v }), is_init, bind_mode);
     } else {
-        return check_pat_path_or_compound(mut_view(*cx), pat, (TypeId { v: ty.v }), is_init, pk);
+        return check_pat_path_or_compound(mut_view(*cx), pat, (TypeId { v: ty.v }), is_init, pk, bind_mode);
     }
     unsafe { thir_set_pat_type(mut_view(*cx.thir), pat, (TypeId { v: ty.v })); }
     ty
@@ -1071,17 +1140,18 @@ pub fn check_pat(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, 
 
 // The pattern of a field or payload of declared type `decl`: a method cannot bind an array whose length is a const
 // parameter of its `impl` (T558b).
-fn check_member_pat(cx: mut_view<TypeckCtx>, pat: *mut HirPat, decl: *const HirType, ty_v: u32, is_init: bool) {
+fn check_member_pat(cx: mut_view<TypeckCtx>, pat: *mut HirPat, decl: *const HirType, ty_v: u32, is_init: bool, bind_mode: u8) {
     let mut expected_v = ty_v;
     if (pat as usize) != 0 && (unsafe { (*pat).kind }) != HIR_PAT_WILDCARD &&
        tc_reject_const_len_member(mut_view(*cx), decl, ty_v, unsafe { view((*pat).span) }) {
         expected_v = unsafe { (*cx.thir).interner.t_error.v };
     }
-    check_pat(cx, pat, (TypeId { v: expected_v }), is_init);
+    check_pat_mode(cx, pat, (TypeId { v: expected_v }), is_init, bind_mode);
 }
 
-fn check_pat_struct(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, is_init: bool) -> TypeId {
-    let mut ty = (TypeId { v: expected.v });
+fn check_pat_struct(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, is_init: bool, bind_mode: u8) -> TypeId {
+    let mut eff_mode: u8 = bind_mode;
+    let mut ty = tc_peel_pat_view(mut_view(*cx), (TypeId { v: expected.v }), bind_mode, mut_view(eff_mode));
     if true {
         let mut gargs = (GenericArgsSlice { args: 0 as *mut TypeId, count: 0 });
         let path_ty = unsafe { lookup_path_type(mut_view(*cx), view((*pat).path), mut_view(gargs)) };
@@ -1134,7 +1204,7 @@ fn check_pat_struct(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeI
                                 found = true;
                                 let fty_v = unsafe { (*typeid_at(row, idx)).v };
                                 let pf_pat: *mut HirPat = unsafe { (*pf).pat };
-                                check_member_pat(mut_view(*cx), pf_pat, unsafe { (*f).ty as *const HirType }, fty_v, is_init);
+                                check_member_pat(mut_view(*cx), pf_pat, unsafe { (*f).ty as *const HirType }, fty_v, is_init, eff_mode);
                                 break;
                             }
                             idx = idx + 1;
@@ -1186,7 +1256,7 @@ fn check_pat_struct(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeI
                         found = true;
                         let fty_v = unsafe { (*typeid_at(fptr, idx)).v };
                         let pf_pat: *mut HirPat = unsafe { (*pf).pat };
-                        check_member_pat(mut_view(*cx), pf_pat, unsafe { (*f).ty as *const HirType }, fty_v, is_init);
+                        check_member_pat(mut_view(*cx), pf_pat, unsafe { (*f).ty as *const HirType }, fty_v, is_init, eff_mode);
                         break;
                     }
                     idx = idx + 1;
@@ -1225,9 +1295,11 @@ fn check_pat_struct(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeI
     ty
 }
 
-fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, is_init: bool, pk: u8) -> TypeId {
+fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expected: TypeId, is_init: bool, pk: u8, bind_mode: u8) -> TypeId {
     let mut ty = (TypeId { v: expected.v });
     if pk == HIR_PAT_PATH {
+        let mut eff_mode: u8 = bind_mode;
+        ty = tc_peel_pat_view(mut_view(*cx), (TypeId { v: ty.v }), bind_mode, mut_view(eff_mode));
         let mut gargs = (GenericArgsSlice { args: 0 as *mut TypeId, count: 0 });
         let path_ty = unsafe { lookup_path_type(mut_view(*cx), view((*pat).path), mut_view(gargs)) };
         if gargs.count > 0 {
@@ -1288,7 +1360,7 @@ fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expec
                         let fty_v = unsafe { (*typeid_at(row, i)).v };
                         let r_fty = resolve_ty(mut_view(*cx), (TypeId { v: fty_v }));
                         let decl = tc_tuple_decl_type(unsafe { (*v).tuple_types }, i);
-                        check_member_pat(mut_view(*cx), p, decl, r_fty.v, is_init);
+                        check_member_pat(mut_view(*cx), p, decl, r_fty.v, is_init, eff_mode);
                         i = i + 1;
                         p = unsafe { (*p).next };
                     }
@@ -1314,6 +1386,8 @@ fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expec
         if ty.v == 0u32 {
             return unsafe { type_error(mut_view(*cx), view((*pat).span), AX_TYPE_UNKNOWN) };
         }
+        let mut eff_mode: u8 = bind_mode;
+        ty = tc_peel_pat_view(mut_view(*cx), (TypeId { v: ty.v }), bind_mode, mut_view(eff_mode));
         let rty = resolve_ty(mut_view(*cx), (TypeId { v: ty.v }));
         let t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: rty.v })) };
         if (t as usize) == 0 || unsafe { (*t).kind } != TY_TUPLE {
@@ -1333,7 +1407,7 @@ fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expec
         p = unsafe { (*pat).elems };
         while ((p as usize) != 0) {
             let fty_v = unsafe { (*typeid_at(fptr, i)).v };
-            check_pat(mut_view(*cx), p, (TypeId { v: fty_v }), is_init);
+            check_pat_mode(mut_view(*cx), p, (TypeId { v: fty_v }), is_init, eff_mode);
             i = i + 1;
             p = unsafe { (*p).next };
         }
@@ -1345,6 +1419,8 @@ fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expec
         if ty.v == 0u32 {
             return unsafe { type_error(mut_view(*cx), view((*pat).span), AX_TYPE_UNKNOWN) };
         }
+        let mut dummy_mode: u8 = bind_mode;
+        ty = tc_peel_pat_view(mut_view(*cx), (TypeId { v: ty.v }), bind_mode, mut_view(dummy_mode));
         let rty = resolve_ty(mut_view(*cx), (TypeId { v: ty.v }));
         let k = kind_of(mut_view(*cx), (TypeId { v: rty.v }));
         if k != TY_I8 && k != TY_I16 && k != TY_I32 && k != TY_I64 && k != TY_I128 && k != TY_ISIZE &&
@@ -1354,8 +1430,8 @@ fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expec
         }
         let sp_start: *mut HirPat = unsafe { (*pat).start_pat };
         let sp_end: *mut HirPat = unsafe { (*pat).end_pat };
-        check_pat(mut_view(*cx), sp_start, (TypeId { v: ty.v }), is_init);
-        check_pat(mut_view(*cx), sp_end, (TypeId { v: ty.v }), is_init);
+        check_pat_mode(mut_view(*cx), sp_start, (TypeId { v: ty.v }), is_init, PAT_BIND_VALUE);
+        check_pat_mode(mut_view(*cx), sp_end, (TypeId { v: ty.v }), is_init, PAT_BIND_VALUE);
     } else if pk == HIR_PAT_OR {
         if is_error(mut_view(*cx), (TypeId { v: ty.v })) {
             let ev = unsafe { (*cx.thir).interner.t_error.v };
@@ -1363,7 +1439,7 @@ fn check_pat_path_or_compound(cx: mut_view<TypeckCtx>, pat: *const HirPat, expec
         }
         let mut p: *mut HirPat = unsafe { (*pat).pats };
         while ((p as usize) != 0) {
-            check_pat(mut_view(*cx), p, (TypeId { v: ty.v }), is_init);
+            check_pat_mode(mut_view(*cx), p, (TypeId { v: ty.v }), is_init, bind_mode);
             p = unsafe { (*p).next };
         }
     } else {
