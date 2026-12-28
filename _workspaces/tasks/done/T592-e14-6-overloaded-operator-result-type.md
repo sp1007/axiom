@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T558a, T558b, T599]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [compiler/types/check, compiler/mir/builder.ax, compiler/mir/lower/rvalues.ax, tests/run/operator_generic, tests/ui/operator_generic]
 spec: [spec/SPEC-04-core-extensibility.md, spec/SPEC-12-drop.md, spec/SPEC-03-core-semantics.md]
 covers: []
 started: 2026-12-28 06:08:15
-agent: T592-impl
+finished: 2026-12-28 08:49:41
 ---
 # T592 — E14.6 — The result of an overloaded operator has the instantiated type (leak and rejected valid programs with generic impls)
 
@@ -52,3 +52,4 @@ An impl for a concrete type (`impl Add for K`) is correct.
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-24 architect (unblock-T558a cycle 2): depends += T599: the return type of an operator method can be `Self.Output`, which T599 makes a type of its own; this task then only applies the method-call path
 - 2026-12-28 06:08:15 started (attempt 1) T592-impl
+- 2026-12-28 08:49:41 accepted by QA -> done

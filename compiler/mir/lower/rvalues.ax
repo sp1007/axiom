@@ -4,6 +4,7 @@
 module compiler.mir.lower.rvalues
 
 use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.interner.StrInterner
 use compiler.kernel.id.FileId
 use compiler.kernel.id.StrId
 use compiler.kernel.id.SymbolId
@@ -90,8 +91,19 @@ use compiler.types.types.type_is_signed
 use compiler.types.types.capture_at
 use compiler.types.types.intern_singleton
 use compiler.types.types.sym_constmap_get
+use compiler.types.types.GenericArgsSlice
+use compiler.types.types.ptr_substmap_get
 use compiler.types.types.thir_get_expr_method
 use compiler.types.types.thir_get_expr_variant
+use compiler.types.types.thir_get_item_type
+use compiler.types.types.thir_get_mono_engine
+use compiler.types.types.thir_is_mono_prepared
+use compiler.traits.mono.MonoEngine
+use compiler.traits.mono.deduce_args
+use compiler.traits.mono.mono_has_concrete_args
+use compiler.traits.mono.mono_normalize_assoc_ty
+use compiler.traits.mono.mono_type_has_assoc
+use compiler.traits.mono.subst_ty_self
 use compiler.types.types.type_get
 use compiler.types.layout.type_layout
 use compiler.types.types.type_is_int
@@ -184,6 +196,14 @@ use compiler.mir.lower.consts.mb_zero_rvalue
 use compiler.mir.lower.drops.mb_emit_assert
 use compiler.mir.lower.drops.mb_emit_assert_pi
 use compiler.mir.lower.drops.mb_pi_ov_text
+use compiler.mir.builder.mb_has_intrinsic_attr
+use compiler.mir.builder.mb_is_atomic_fn_item
+use compiler.mir.builder.mb_is_intrinsic_fn
+use compiler.mir.lower.mono.mb_count_generic_params
+use compiler.mir.lower.mono.mb_count_generic_params_in_hir
+use compiler.mir.lower.mono.mb_find_enclosing_generic_impl
+use compiler.mir.lower.mono.mb_item_is_trait_member
+use compiler.mir.lower.mono.mb_mono_find_or_create
 use compiler.mir.lower.mono.mb_self_impl_const
 use compiler.mir.lower.patterns.mb_lookup_guard_place
 use compiler.mir.lower.places.mb_build_lvalue_inner
@@ -773,6 +793,7 @@ fn mb_type_bit_width(b: view<MirBuilder>, ty: TypeId) -> u64 {
 
 fn mb_build_op_trait_binary(
     b: mut_view<MirBuilder>,
+    expr: *mut HirExpr,
     method_item: *mut HirItem,
     op: u8,
     left_expr: *mut HirExpr,
@@ -780,14 +801,13 @@ fn mb_build_op_trait_binary(
     dest: mut_view<MirPlace>,
     sp: view<Span>
 ) {
-    let fn_ty_id = mb_item_ty(mut_view(*b), method_item);
-    let fn_ax = unsafe { type_get(view((*b.thir).interner), (TypeId { v: fn_ty_id.v })) };
-    let callee_op = MirOperand {
+    let mut fn_ty_id = TypeId { v: 0u32 };
+    let mut callee_op = MirOperand {
         kind: MIR_OP_CONST,
         location: Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 },
         place: mir_local_place(0u32),
         constant: MirConst {
-            ty: TypeId { v: fn_ty_id.v },
+            ty: TypeId { v: 0u32 },
             kind: MIR_CONST_FN,
             val: (unsafe { (*method_item).symbol.v }) as u64,
             str_bytes: 0 as *const u8,
@@ -795,6 +815,140 @@ fn mb_build_op_trait_binary(
             sym: SymbolId { v: unsafe { (*method_item).symbol.v } },
         },
     };
+    let left_ty = mb_expr_ty(mut_view(*b), left_expr);
+    let method_is_generic = mb_count_generic_params_in_hir(
+        b.thir as *const Thir,
+        b.hir,
+        b.str_in as *const StrInterner,
+        method_item as *const HirItem
+    ) > 0;
+    if method_is_generic {
+        let raw_ptr = unsafe { thir_get_item_type(view(*b.thir), method_item as *const HirItem) };
+        if (raw_ptr as usize) != 0 {
+            fn_ty_id = TypeId { v: unsafe { (*raw_ptr).v } };
+        }
+        let is_prep_m = unsafe { thir_is_mono_prepared(view(*b.thir)) };
+        if is_prep_m && !mb_item_is_trait_member(b.thir as *const Thir, b.hir, b.str_in as *const StrInterner, method_item) &&
+           !mb_is_intrinsic_fn(b.str_in, b.db, method_item) &&
+           !mb_is_atomic_fn_item(b.thir as *const Thir, b.hir, b.str_in, method_item) &&
+           !mb_has_intrinsic_attr(b.str_in, b.db, method_item) {
+            let eng_m = (unsafe { thir_get_mono_engine(view(*b.thir)) }) as *mut MonoEngine;
+            let impl_it_m = mb_find_enclosing_generic_impl(b.thir as *const Thir, b.hir, b.str_in as *const StrInterner, method_item as *const HirItem);
+            let impl_n_m = if (impl_it_m as usize) != 0 { mb_count_generic_params(impl_it_m as *const HirItem) } else { 0 };
+            let own_n_m = mb_count_generic_params(method_item as *const HirItem);
+            let gcnt_m = impl_n_m + own_n_m;
+            if (eng_m as usize) != 0 && gcnt_m > 0 {
+                let dbytes_m = mir_mul_usize(gcnt_m, size_of<TypeId>());
+                let d_args_m = unsafe {
+                    arena_alloc_raw(mut_view(*b.arena), dbytes_m, align_of<TypeId>()) as *mut TypeId
+                };
+                let mut zi_m: usize = 0;
+                while zi_m < gcnt_m {
+                    unsafe { (*typeid_at(d_args_m, zi_m)).v = 0u32; }
+                    zi_m = zi_m + 1;
+                }
+                if impl_n_m > 0 {
+                    let mut base_rv = left_ty.v;
+                    let mut pd: usize = 0;
+                    while pd < 8 && base_rv != 0u32 {
+                        let bt = unsafe { type_get(view((*b.thir).interner), TypeId { v: base_rv }) };
+                        if (bt as usize) == 0 { break; }
+                        let bk = unsafe { (*bt).kind };
+                        if bk == TY_VIEW || bk == TY_MUT_VIEW || bk == TY_PTR {
+                            base_rv = unsafe { (*bt).pointee.v };
+                        } else {
+                            break;
+                        }
+                        pd = pd + 1;
+                    }
+                    if base_rv != 0u32 {
+                        let ipty_m = unsafe { thir_get_item_type(view(*b.thir), impl_it_m as *const HirItem) };
+                        if (ipty_m as usize) != 0 && (unsafe { (*ipty_m).v }) != 0u32 {
+                            unsafe {
+                                deduce_args(TypeId { v: (*ipty_m).v }, TypeId { v: base_rv }, view((*b.thir).interner), d_args_m, impl_n_m);
+                            }
+                        }
+                        let base_t = unsafe { type_get(view((*b.thir).interner), TypeId { v: base_rv }) };
+                        if (base_t as usize) != 0 && (unsafe { (*base_t).arg_count }) == impl_n_m && (unsafe { (*base_t).args as usize }) != 0 {
+                            let mut ai_m: usize = 0;
+                            while ai_m < impl_n_m {
+                                let dp_m = unsafe { typeid_at(d_args_m, ai_m) };
+                                if (unsafe { (*dp_m).v }) == 0u32 {
+                                    unsafe { (*dp_m).v = (*typeid_at((*base_t).args, ai_m)).v; }
+                                }
+                                ai_m = ai_m + 1;
+                            }
+                        }
+                    }
+                }
+                if own_n_m > 0 && (expr as usize) != 0 {
+                    let m_sub = unsafe { ptr_substmap_get(view((*b.thir).expr_substs), expr as usize) };
+                    if (m_sub as usize) != 0 && (unsafe { (*m_sub).count }) == own_n_m {
+                        let mut mi_m: usize = 0;
+                        while mi_m < own_n_m {
+                            let raw_mv = unsafe { (*typeid_at((*m_sub).args, mi_m)).v };
+                            let res_mv = mb_resolve_ty(mut_view(*b), TypeId { v: raw_mv });
+                            unsafe { (*typeid_at(d_args_m, impl_n_m + mi_m)).v = res_mv.v; }
+                            mi_m = mi_m + 1;
+                        }
+                    }
+                }
+                let gslice_m = GenericArgsSlice { args: d_args_m, count: gcnt_m };
+                if unsafe { mono_has_concrete_args(view(gslice_m), view((*b.thir).interner)) } {
+                    let inst_m = mb_mono_find_or_create(eng_m, b.thir, b.hir, b.str_in, method_item, view(gslice_m));
+                    if (inst_m as usize) != 0 {
+                        callee_op.constant.sym.v = unsafe { (*inst_m).mangled_sym.v };
+                        callee_op.constant.val = callee_op.constant.sym.v as u64;
+                        let inst_m_ty = unsafe { thir_get_item_type(view(*b.thir), (*inst_m).new_item as *const HirItem) };
+                        if (inst_m_ty as usize) != 0 && (unsafe { (*inst_m_ty).v }) != 0u32 {
+                            fn_ty_id = TypeId { v: unsafe { (*inst_m_ty).v } };
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        fn_ty_id = mb_item_ty(mut_view(*b), method_item);
+    }
+    if fn_ty_id.v != 0u32 && unsafe { mono_type_has_assoc(view((*b.thir).interner), (TypeId { v: fn_ty_id.v }), 0) } {
+        let mut recv_base_v = left_ty.v;
+        let mut rpd: usize = 0;
+        while rpd < 8 && recv_base_v != 0u32 {
+            let rbt = unsafe { type_get(view((*b.thir).interner), TypeId { v: recv_base_v }) };
+            if (rbt as usize) == 0 { break; }
+            let rbk = unsafe { (*rbt).kind };
+            if rbk == TY_VIEW || rbk == TY_MUT_VIEW || rbk == TY_PTR {
+                recv_base_v = unsafe { (*rbt).pointee.v };
+            } else {
+                break;
+            }
+            rpd = rpd + 1;
+        }
+        if recv_base_v != 0u32 {
+            let mut use_s = GenericArgsSlice { args: 0 as *mut TypeId, count: 0 };
+            if (expr as usize) != 0 {
+                let es_p = unsafe { ptr_substmap_get(view((*b.thir).expr_substs), expr as usize) };
+                if (es_p as usize) != 0 && (unsafe { (*es_p).count }) > 0 {
+                    let ecnt = unsafe { (*es_p).count };
+                    let ebytes = mir_mul_usize(ecnt, size_of<TypeId>());
+                    let earr = unsafe { arena_alloc_raw(mut_view(*b.arena), ebytes, align_of<TypeId>()) as *mut TypeId };
+                    let mut ei: usize = 0;
+                    while ei < ecnt {
+                        let ev = unsafe { (*typeid_at((*es_p).args, ei)).v };
+                        let rev = mb_resolve_ty(mut_view(*b), TypeId { v: ev });
+                        unsafe { (*typeid_at(earr, ei)).v = rev.v; }
+                        ei = ei + 1;
+                    }
+                    use_s.args = earr;
+                    use_s.count = ecnt;
+                }
+            }
+            let sub_fn = unsafe { subst_ty_self(mut_view((*b.thir).interner), TypeId { v: fn_ty_id.v }, view(use_s), recv_base_v) };
+            fn_ty_id = mono_normalize_assoc_ty(b.hir, b.thir, b.str_in, sub_fn, 0);
+        }
+    }
+    callee_op.constant.ty.v = fn_ty_id.v;
+    let fn_ax = unsafe { type_get(view((*b.thir).interner), (TypeId { v: fn_ty_id.v })) };
     let args_bytes = mir_mul_usize(2, size_of<MirOperand>());
     let args_arr = unsafe {
         arena_alloc_raw(mut_view(*b.arena), args_bytes, align_of<MirOperand>()) as *mut MirOperand
@@ -809,12 +963,18 @@ fn mb_build_op_trait_binary(
     } else {
         TypeId { v: 0u32 }
     };
-    let ret_ty = if (fn_ax as usize) != 0 {
+    let mut ret_ty = if (fn_ax as usize) != 0 {
         mb_resolve_ty(mut_view(*b), TypeId { v: unsafe { (*fn_ax).ret_type.v } })
     } else {
         TypeId { v: 0u32 }
     };
-    let left_ty = mb_expr_ty(mut_view(*b), left_expr);
+    let is_cmp_op = op == BINOP_EQ || op == BINOP_NE || op == BINOP_LT || op == BINOP_LE || op == BINOP_GT || op == BINOP_GE;
+    if !is_cmp_op && (expr as usize) != 0 {
+        let e_ret_ty = mb_expr_ty(mut_view(*b), expr);
+        if e_ret_ty.v != 0u32 {
+            ret_ty = mb_resolve_ty(mut_view(*b), TypeId { v: e_ret_ty.v });
+        }
+    }
     let left_t = unsafe { type_get(view((*b.thir).interner), (TypeId { v: left_ty.v })) };
     let self_t = unsafe { type_get(view((*b.thir).interner), (TypeId { v: self_ty.v })) };
     let arg0_dst = unsafe { mir_op_at(args_arr, 0) };
@@ -1193,7 +1353,7 @@ pub fn mb_build_binary_expr(b: mut_view<MirBuilder>, expr: *mut HirExpr, dest: m
 
     let mp = unsafe { thir_get_expr_method(view(*b.thir), expr as *const HirExpr) };
     if (mp as usize) != 0 && (unsafe { *mp as usize }) != 0 {
-        mb_build_op_trait_binary(mut_view(*b), unsafe { (*mp) as *mut HirItem }, op, left_expr, right_expr, dest, view(sp));
+        mb_build_op_trait_binary(mut_view(*b), expr, unsafe { (*mp) as *mut HirItem }, op, left_expr, right_expr, dest, view(sp));
         return;
     }
     if mb_try_build_simd_binary(mut_view(*b), op, left_expr, right_expr, view(*dest), view(sp)) {
