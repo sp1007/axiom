@@ -172,6 +172,17 @@ Tài liệu `SPEC-61` chuẩn hóa mô hình phản chiếu tại thời điểm
      - `@skip`: omits a field from `Serialize` / `Debug` (and uses `Default.default()` on `Deserialize`);
      - `@default(expr)`: supplies a fallback expression when a field is absent during `Deserialize` or `Default`.
    - Every derived method specializes at compile time into direct field-by-field or variant-match MIR operations with **zero runtime reflection table overhead** (`AZREFLECT-22`).
+2. **Text format of `Serialize` / `Deserialize` (`T559`)**:
+   - The text is JSON-like: named fields as `{"key":value,...}`, strings, field keys and variant names quoted. `serialize` escapes `"`, `\` and bytes below 0x20 (`\n`, `\r`, `\t`, else `\u00XX`); other text stays UTF-8.
+   - `DeriveReader` never allocates. A string without escapes is a view of the input. A string with escapes is decoded into memory the caller gives with `set_scratch(ptr, cap)`; without enough of it the read fails.
+   - A failed read clears `ok` and never panics or wraps: a number outside the target type, an unknown key, a repeated key, a missing, extra or trailing separator, a superfluous zero, a raw control byte, an unknown escape, a lone surrogate, invalid UTF-8, or a reader made from an overflowed `BufWriter`.
+   - Keys may come in any order; an absent key takes the default of its field. `deserialize` also reads nested values, so it cannot see trailing data: `DeriveReader.finish()` is true only when `ok` holds and nothing is left.
+3. **Requirements on members (`T559`)**:
+   - `Debug`, `Default`, `Serialize` and `Deserialize` need an impl of the trait for each member that is not exempt by `@skip` or `@default(expr)`, derived or written by hand alike; else `AX_DERIVE_FIELD_BOUND`, one error per member.
+   - `Deserialize` also needs `Default` for every named field without `@default(expr)` (value of an absent key) and for the payload of the default variant; the label names `Default` and `@default(value)`.
+   - The trait is identified by its definition, not by its name: a user trait named `Default` does not count.
+   - Two members with the same serialized name (after `@rename`) are `AX_DERIVE_CONFLICT`: the second could not be read back.
+   - A union, and for `Default` and `Deserialize` an enum without variants, is `AX_DERIVE_UNSUPPORTED_ITEM`.
 
 ---
 
@@ -186,10 +197,10 @@ In addition to `AX_TRAIT_UNKNOWN_DERIVE` (`spec/diagnostics.md §11`), self-host
 | `AX_REFLECT_PRIVATE_FIELD` | E | T557 | cross-module reflection (`fields_of<T>()`, `type_info<T>()`, `offset_of<T, F>()`) accesses private fields of `T` without defining-module or `@derive` authority (`AXS-RFL-010`, `AMETA-33..34`) |
 | `AX_REFLECT_UNSPECIFIED_LAYOUT` | E | T557 | `offset_of` queried on a non-existent field or a type whose representation does not define a valid addressable field offset (`AXS-RFL-012`, `AMETA-31..32`) |
 | `AX_REFLECT_RUNTIME_NOT_ENABLED` | E | T557 | `runtime_type_info<T>()` requested for a type `T` not explicitly opted into runtime reflection via `@reflect(runtime)` (`AXS-RFL-002`, `REQ-CTM-039`, `AMETA-26`, `AMETA-38`) |
-| `AX_DERIVE_FIELD_BOUND` | E | T558 | `@derive(Trait)` applied to a struct or enum whose field or variant payload type does not implement `Trait`, carrying provenance spans for both `@derive` and the offending field/variant (`AXS-RFL-021..022`, `AMETA-44`, `AMETA-60`) |
-| `AX_DERIVE_CONFLICT` | E | T558 | duplicate `@derive(Trait)` on the same type, or conflict between `@derive(Trait)` and an explicit `impl Trait for T` (`AXS-RFL-022`, `AMETA-69`, `AMETA-91`, `COMPTIME-61`) |
+| `AX_DERIVE_FIELD_BOUND` | E | T558 | `@derive(Trait)` applied to a struct or enum whose field or variant payload type does not implement `Trait` (for `Deserialize` also `Default`, `AXS-RFL-024`), carrying provenance spans for both `@derive` and the offending field/variant (`AXS-RFL-021..022`, `AMETA-44`, `AMETA-60`) |
+| `AX_DERIVE_CONFLICT` | E | T558 | duplicate `@derive(Trait)` on the same type, or conflict between `@derive(Trait)` and an explicit `impl Trait for T`, or two members with the same serialized name (T559, `AXS-RFL-024`) (`AXS-RFL-022`, `AMETA-69`, `AMETA-91`, `COMPTIME-61`) |
 | `AX_DERIVE_CYCLE` | E | T558 | cyclic derive or compile-time declaration generation dependency (`AXS-RFL-022`, `AMETA-70`, `COMPTIME-62`) |
-| `AX_DERIVE_UNSUPPORTED_ITEM` | E | T454c (Copy + Drop), T558 | `@derive(...)` attached to an unsupported declaration kind or illegal combination such as `@derive(Copy)` on a type implementing `Drop` (`AXS-RFL-021`, `AMETA-45`) |
+| `AX_DERIVE_UNSUPPORTED_ITEM` | E | T454c (Copy + Drop), T558 | `@derive(...)` attached to an unsupported declaration kind or illegal combination such as `@derive(Copy)` on a type implementing `Drop`; the library traits on a union, or `Default` / `Deserialize` on an enum without variants (T559, `AXS-RFL-024`) (`AXS-RFL-021`, `AMETA-45`) |
 
 ### AXS-RFL-051 — Canonical Positive & Negative Examples (`axiom-syntax`: `=` and `.` only)
 

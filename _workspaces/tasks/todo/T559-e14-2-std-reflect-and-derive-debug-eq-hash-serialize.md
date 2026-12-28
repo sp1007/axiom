@@ -8,13 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T558, T558b, T559a]
 priority: 179
-status: blocked
-attempts: 1
+status: todo
+attempts: 0
 paths: [std/reflect, std/derive, compiler/syntax, compiler/hir/derive.ax, compiler/types/derive_check.ax, tests/run/derive_std, tests/selfhost/parse/qa_parse_qa_edge.ax.in]
 locks: [tests/selfhost/bundle_common.py]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, tasks/0343, tasks/0296, tasks/0433]
 covers: [REQ-CORE-660, REQ-CORE-661, REQ-CORE-662, REQ-CORE-663, REQ-CORE-664, REQ-CORE-665, REQ-CORE-666, REQ-CORE-667, REQ-CORE-668, REQ-CORE-669, REQ-CORE-670, REQ-CORE-671, REQ-CORE-672]
 started: 2026-12-28 06:08:16
+unblocks: 1
 ---
 # T559 — E14.2 — Standard library std.reflect API & reflection-driven derive(Debug, Eq, Ord, Hash, Clone, Default, Serialize)
 
@@ -31,6 +32,31 @@ Implement the `std.reflect` compile-time reflection library and reflection-drive
 - [ ] Full test suite passes in the snapshot (`axiomc2.exe`) with `0 WEAK-NATIVE`.
 - [ ] Report `_workspaces/reports/T559-report.md` with exact `## Files changed`.
 
+## Round 3 (architect, unblock after QA round 2)
+Fix these two findings on the existing uncommitted code; keep everything else. No other scope.
+
+**G. `i128` / `u128` in `dg_type_default_expr` (`compiler/syntax/derive.ax`).** The parser marks these types `TYPE_PATH | 128` (also `never`), and the name in an
+expression `EXPR_PATH | 128`. The resolver skips flagged nodes and HIR lowering knows the names; without the flag it reports `AX_NAME_UNRESOLVED`. Therefore:
+- compare the kind without the flag: `((*ty).kind & 127u8) != TYPE_PATH`;
+- give the generated path expression the same flag: kind `EXPR_PATH | ((*ty).kind & 128u8)`. Masking the comparison alone is not enough.
+- Siblings read by the architect in `compiler/syntax/derive.ax` and `compiler/types/derive_check.ax`: this is the only wrong place. `dg_clone_types`, `dg_clone_expr` and
+  `dg_src_typed_call` keep the flag, `dg_types_need_param` tests only kinds that never carry it, and HIR kinds have none.
+- Correct the comment above the function; the branch with `loop {}` stays only for types without a path, which the field check rejects.
+
+**H. Trait identity in `dc_check_library_derive` (`compiler/types/derive_check.ax`).** QA's cause is right. `cx.trait_sym_v` is the symbol of the trait *item*, while a trait
+*reference* (the impl header) carries the collection id of the trait (`lower_path_domain`, `compiler/hir/lower.ax`); the two ids differ, so no hand-written impl matches.
+`dc_find_default_trait` also takes the first trait of the program that is named `Default`, which may be a trait of the user. Therefore:
+- identify the trait by its reference: take the symbol from the trait path of an impl whose path has `def_dom == 2`, `def_mod == "std.core.default"` and `def_name == "Default"`
+  (`HirPath`; `compiler/traits/solver.ax` compares `def_mod` / `def_name` in the same way). Do not compare it with the symbol of an item. Remove `dc_find_default_trait` if it is unused then.
+- an impl of a user trait named `Default` in another module does not satisfy the bound; the bounds of a generic hand-written impl (`impl<T: Default> Default for W<T>`) are checked.
+
+### Acceptance of round 3
+- [ ] `tests/run/derive_std/derive_qa_int128_default.ax` and `derive_qa_manual_default.ax` pass in interp, native and native-O1, unchanged.
+- [ ] `derive_member_types.ax` or a new test also has: `@derive(Deserialize)` with an absent `i128` field and with a field of a generic type with a hand-written `impl Default`.
+- [ ] `derive_field_bound_err.ax` or a new test: a field type that implements only a user trait named `Default` is `AX_DERIVE_FIELD_BOUND` for `@derive(Deserialize)`; a field without any `Default` still is.
+- [ ] `run/derive_std`, `run/derive_bodies`, `run/reflect`, `ui/derive`, `parse/derive` pass; `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; the task gate passes.
+- `selfhost/obj_link_driver/qa_obj_link_driver_diff.ax` is already in `_workspaces/baseline-failures.txt` (T442a): not a finding of this task.
+
 ## Out of scope
 - E14.2 conformance suite (`T560`) and generators (`E14.3`).
 - Editing `docs/` or `bootstrap/axiom0/` (frozen at `axiom0-frozen`).
@@ -45,3 +71,5 @@ Implement the `std.reflect` compile-time reflection library and reflection-drive
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558b, T559a; paths += compiler derive files (it could not register a new derive before); Clone/Eq/Ord/Hash bodies moved to T558b
 - 2026-12-28 06:08:16 started (attempt 1) T559-impl
 - 2026-12-28 16:20:19 block: QA round 2 FAIL: (G) dg_type_default_expr in compiler/syntax/derive.ax misses the 0x80 flag of i128/u128, derive(Default) generates loop {}; (H) derive(Deserialize) rejects a field type with a hand-written impl Default (AX_DERIVE_FIELD_BOUND). Repros derive_qa_int128_default.ax, derive_qa_manual_default.ax. See T559-qa.md round 2
+- 2026-12-28 architect (unblock-T559): round 3 on the same code, section above; SPEC-61 and spec/diagnostics.md amended
+- 2026-12-28 20:58:41 unblocked (cycle 1) 
