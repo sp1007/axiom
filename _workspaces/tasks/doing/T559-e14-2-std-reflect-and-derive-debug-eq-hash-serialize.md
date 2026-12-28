@@ -8,14 +8,15 @@ model: sonnet
 gate_model: sonnet
 depends: [T558, T558b, T559a]
 priority: 179
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/reflect, std/derive, compiler/syntax, compiler/hir/derive.ax, compiler/types/derive_check.ax, tests/run/derive_std, tests/selfhost/parse/qa_parse_qa_edge.ax.in]
 locks: [tests/selfhost/bundle_common.py]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, tasks/0343, tasks/0296, tasks/0433]
 covers: [REQ-CORE-660, REQ-CORE-661, REQ-CORE-662, REQ-CORE-663, REQ-CORE-664, REQ-CORE-665, REQ-CORE-666, REQ-CORE-667, REQ-CORE-668, REQ-CORE-669, REQ-CORE-670, REQ-CORE-671, REQ-CORE-672]
-started: 2026-12-28 06:08:16
+started: 2026-12-28 21:00:52
 unblocks: 1
+agent: T559-fix3
 ---
 # T559 — E14.2 — Standard library std.reflect API & reflection-driven derive(Debug, Eq, Ord, Hash, Clone, Default, Serialize)
 
@@ -73,3 +74,4 @@ expression `EXPR_PATH | 128`. The resolver skips flagged nodes and HIR lowering 
 - 2026-12-28 16:20:19 block: QA round 2 FAIL: (G) dg_type_default_expr in compiler/syntax/derive.ax misses the 0x80 flag of i128/u128, derive(Default) generates loop {}; (H) derive(Deserialize) rejects a field type with a hand-written impl Default (AX_DERIVE_FIELD_BOUND). Repros derive_qa_int128_default.ax, derive_qa_manual_default.ax. See T559-qa.md round 2
 - 2026-12-28 architect (unblock-T559): round 3 on the same code, section above; SPEC-61 and spec/diagnostics.md amended
 - 2026-12-28 20:58:41 unblocked (cycle 1) 
+- 2026-12-28 21:00:52 started (attempt 1) T559-fix3

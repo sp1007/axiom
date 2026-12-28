@@ -28,11 +28,16 @@ known or deferred, so nothing checks the differential obj/link/driver corpus.
   `known_divergent.txt` to get green. A defect outside `paths` is reported with a minimal repro for a split.
 - The bundle is generated (`gen_obj_link_driver_tests.py`) and never edited or committed.
 
+- Also `selfhost/obj_link_driver/qa_t442_obj_link_driver_bounds.test`, which fails at HEAD df6737fc: `main_42.ax --emit=obj -O1` gives 292 bytes,
+  expected 302 (T066-qa.md, Round 2). Find the commit that changed the object. If the shorter code is right, regenerate the expected blob from its
+  oracle and say why; otherwise fix the compiler.
+
 ## Acceptance
 - [ ] The id passes in `build-snap-T442a`, native `-O0` and `-O1`, with its `// stdout: OK` line;
       `qa_obj_link_driver_smoke.ax` passes.
 - [ ] A compiler defect gets a small regression test under `tests/selfhost/obj_link_driver`.
-- [ ] Its line is removed from `_workspaces/baseline-failures.txt`; `FIXED-POINT (O1) OK` if `compiler/` changed; report
+- [ ] `qa_t442_obj_link_driver_bounds.test` passes and still fails for a changed object.
+- [ ] Both lines are removed from `_workspaces/baseline-failures.txt`; `FIXED-POINT (O1) OK` if `compiler/` changed; report
       `_workspaces/reports/T442a-report.md`.
 
 ## Out of scope
@@ -40,3 +45,4 @@ known or deferred, so nothing checks the differential obj/link/driver corpus.
 
 ## Log
 - 2026-12-28 created by axiom-architect (full sweep 18, HEAD df6737fc; `_workspaces/reports/fullrun-18.md`)
+- 2026-12-28 architect (unblock-T066): added `qa_t442_obj_link_driver_bounds.test`
