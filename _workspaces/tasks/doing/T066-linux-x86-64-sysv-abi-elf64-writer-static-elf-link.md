@@ -10,7 +10,7 @@ depends: [T216, T650, T066b, T066c, T651b]
 priority: 93
 status: doing
 attempts: 1
-paths: [compiler/abi/sysv64.ax, compiler/abi/win64.ax, compiler/abi/mod.ax, compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/backend/session.ax, compiler/lir/builder.ax, compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, compiler/driver/stages/objemit.ax, compiler/driver/stages/build.ax, compiler/driver/stages/inspect.ax, tests/run/linux_c_abi, tests/ui/linux_c_abi]
+paths: [compiler/abi/sysv64.ax, compiler/abi/win64.ax, compiler/abi/mod.ax, compiler/target/x64/isel.ax, compiler/target/x64/frame.ax, compiler/backend/session.ax, compiler/lir/builder.ax, compiler/elf/object.ax, compiler/driver/target_linux.ax, compiler/driver/pipeline.ax, compiler/driver/stages/objemit.ax, compiler/driver/stages/build.ax, compiler/driver/stages/inspect.ax, tests/run/linux_c_abi, tests/ui/linux_c_abi, tests/ui/linux_target, tests/selfhost/abi/gen_abi_tests.py, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/isel/gen_isel_tests.py, compiler/elf/start.ax, tools/affected_map.txt]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md, 0192, 0053]
 covers: [REQ-TGT-041, REQ-TGT-042, REQ-TGT-043, REQ-TGT-101]
 timeout_min: 300
@@ -47,3 +47,4 @@ Axiom programs for Linux can call C code and be called by it, and can write and 
 - 2026-12-08 17:02:22 architect (plan-bootloader, ADR-0057 D8): under --profile kernel the SysV lowering must never use memory below rsp (no red zone) - SPEC-92 rule
 - 2026-12-23 rescoped (SysV only at the C boundary; T313 removed; image writer moved to T066b, object files to T066c) by architect (plan-linux-host-1223, ADR-0068)
 - 2026-12-28 07:48:21 started (attempt 1) T066-impl
+- 2026-12-28 orchestrator: QA round 1 FAIL; paths += compiler/elf/start.ax (its stubs are called with SysV registers now) and tools/affected_map.txt (the task gate does not select the Linux tests for ABI/backend changes)

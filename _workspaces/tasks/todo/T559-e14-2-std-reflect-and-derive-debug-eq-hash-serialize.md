@@ -8,14 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T558, T558b, T559a]
 priority: 179
-status: doing
+status: blocked
 attempts: 1
-paths: [std/reflect, std/derive, compiler/syntax, compiler/hir/derive.ax, compiler/types/derive_check.ax, tests/run/derive_std]
+paths: [std/reflect, std/derive, compiler/syntax, compiler/hir/derive.ax, compiler/types/derive_check.ax, tests/run/derive_std, tests/selfhost/parse/qa_parse_qa_edge.ax.in]
 locks: [tests/selfhost/bundle_common.py]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0066-derive-field-rule-conditional-copy-generation.md, tasks/0343, tasks/0296, tasks/0433]
 covers: [REQ-CORE-660, REQ-CORE-661, REQ-CORE-662, REQ-CORE-663, REQ-CORE-664, REQ-CORE-665, REQ-CORE-666, REQ-CORE-667, REQ-CORE-668, REQ-CORE-669, REQ-CORE-670, REQ-CORE-671, REQ-CORE-672]
 started: 2026-12-28 06:08:16
-agent: T559-impl
 ---
 # T559 — E14.2 — Standard library std.reflect API & reflection-driven derive(Debug, Eq, Ord, Hash, Clone, Default, Serialize)
 
@@ -45,3 +44,4 @@ Implement the `std.reflect` compile-time reflection library and reflection-drive
 - 2026-11-03 02:21:00 created by T214 (P14 phase planning)
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558b, T559a; paths += compiler derive files (it could not register a new derive before); Clone/Eq/Ord/Hash bodies moved to T558b
 - 2026-12-28 06:08:16 started (attempt 1) T559-impl
+- 2026-12-28 16:20:19 block: QA round 2 FAIL: (G) dg_type_default_expr in compiler/syntax/derive.ax misses the 0x80 flag of i128/u128, derive(Default) generates loop {}; (H) derive(Deserialize) rejects a field type with a hand-written impl Default (AX_DERIVE_FIELD_BOUND). Repros derive_qa_int128_default.ax, derive_qa_manual_default.ax. See T559-qa.md round 2

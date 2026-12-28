@@ -1,0 +1,42 @@
+---
+id: T442a
+title: Fix `selfhost/obj_link_driver/qa_obj_link_driver_diff.ax`: the native leg exits 103
+phase: P18-compiler-architecture-2-0
+owner: axiom-backend
+reviewer: axiom-qa
+model: sonnet
+gate_model: sonnet
+depends: [T442]
+priority: 13
+status: todo
+attempts: 0
+paths: [tests/selfhost/obj_link_driver, compiler/obj_link_driver, compiler/link, compiler/obj]
+locks: [_workspaces/baseline-failures.txt]
+spec: [spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md, spec/SPEC-20-selfhost.md]
+covers: [REQ-TST-095, REQ-TST-046]
+---
+# T442a — Fix `selfhost/obj_link_driver/qa_obj_link_driver_diff.ax`: the native leg exits 103
+
+## Goal
+The bundle fails on its native leg at HEAD df6737fc with exit 103 (`-O1` at HEAD not yet confirmed). Gates list it as
+known or deferred, so nothing checks the differential obj/link/driver corpus.
+
+## Scope
+- Reproduce at HEAD, native `-O0` and `-O1`; state both. Find what exits with 103 (the failing case) and the first commit
+  that fails, using the cached compilers of accepted snapshots.
+- Fix the compiler defect or the generator case, whichever is wrong. A corpus case is not removed or added to
+  `known_divergent.txt` to get green. A defect outside `paths` is reported with a minimal repro for a split.
+- The bundle is generated (`gen_obj_link_driver_tests.py`) and never edited or committed.
+
+## Acceptance
+- [ ] The id passes in `build-snap-T442a`, native `-O0` and `-O1`, with its `// stdout: OK` line;
+      `qa_obj_link_driver_smoke.ax` passes.
+- [ ] A compiler defect gets a small regression test under `tests/selfhost/obj_link_driver`.
+- [ ] Its line is removed from `_workspaces/baseline-failures.txt`; `FIXED-POINT (O1) OK` if `compiler/` changed; report
+      `_workspaces/reports/T442a-report.md`.
+
+## Out of scope
+- `docs/`, `bootstrap/axiom0/`.
+
+## Log
+- 2026-12-28 created by axiom-architect (full sweep 18, HEAD df6737fc; `_workspaces/reports/fullrun-18.md`)

@@ -8,12 +8,13 @@ model: opus
 gate_model: opus
 depends: [T558a, T558b]
 priority: 11
-status: todo
-attempts: 0
-paths: [compiler/types/check, compiler/types/exhaust.ax, compiler/mir/builder.ax, compiler/own/cap.ax, compiler/own/init.ax, compiler/own/move.ax, compiler/mir/drop.ax, tests/run/match_view, tests/ui/match_view]
+status: doing
+attempts: 1
+paths: [compiler/types/check, compiler/types/exhaust.ax, compiler/mir/builder.ax, compiler/mir/lower, compiler/own/cap.ax, compiler/own/init.ax, compiler/own/move.ax, compiler/mir/drop.ax, tests/run/match_view, tests/ui/match_view, tests/run/own_mut_view_fields/match_field_reinit_drop.ax, tests/run/own_mut_view_fields/qa_adv_drop_paths.ax, tests/mir/derive_bodies/enum_eq.mir, tests/perf/memory/stage1_stubs.txt]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-12-drop.md, spec/SPEC-50-unsafe-ub-ffi.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CAP-012, REQ-OWNER-013]
 timeout_min: 300
+started: 2026-12-28 10:03:26
 ---
 # T588 — E14.6 — `match` / `if let` / `while let` through a view reads the payload in place, without `view(...)`
 
@@ -63,3 +64,7 @@ it twice. The explicit form `match view(p.r)`, which gives `AX_TYPE_MISMATCH` to
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-23 orchestrator: owner feedback on `match view(p.r)`; ADR-0067 D3 amended, scope gets the in-place bindings of rule 4 (REQ-OWNER-013)
+- 2026-12-28 08:50:27 started (attempt 1) T588-impl
+- 2026-12-28 10:03:25 requeue: session cut (quota); continue from files on disk (not charged: attempt refunded)
+- 2026-12-28 10:03:26 started (attempt 1) 
+- 2026-12-28 orchestrator: paths += two own_mut_view_fields tests and the enum_eq MIR golden. AXS-CAP-012 rule 4 (an in-place binding is not dropped at the end of the arm) wins over the acceptance line "own_mut_view_fields passes" with the old drop order; the gate must derive the new order from the rule. paths += stage1_stubs.txt: the list is stale at HEAD (stub #00457, complete stage 1 = 4941 MB at df6737fc)
