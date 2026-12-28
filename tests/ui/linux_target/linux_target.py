@@ -39,36 +39,12 @@ fn main() -> i32 {
     0
 }
 """, [], "@link", 0),
-    "foreign_function": ("""extern "C" {
-    fn puts(s: *const u8) -> i32
-}
-
-fn main() -> i32 {
-    let p = 0 as *const u8
-    let _r = unsafe { puts(p) }
-    0
-}
-""", [], "foreign functions", 7),
-    "foreign_in_static_table": ("""extern "C" {
-    fn puts(s: *const u8) -> i32
-}
-
-static T: [1]unsafe extern "C" fn(*const u8) -> i32 = [puts]
-
-fn main() -> i32 {
-    let _t = T
-    0
-}
-""", [], "foreign functions", 5),
     "stack_protector": (PLAIN, ["--stack-protector", "strong"], "--stack-protector", 0),
     "hardened": (PLAIN, ["--hardened"], "--stack-protector=none", 0),
     "missing_upper_case_input": (PLAIN, ["absent.SO"], "absent.SO", 0),
     "versioned_library": (PLAIN, ["libabsent.so.6"], "libabsent.so.6", 0),
-    "object_input": (PLAIN, ["extra.obj"], "foreign object", 0),
-    "library_name": (PLAIN, ["-l", "user32"], "-l", 0),
+    "object_input": (PLAIN, ["extra.obj"], "shared-library or Windows object", 0),
     "panic_unwind": (PLAIN, ["--panic", "unwind"], "--panic unwind", 0),
-    "kind_object": (PLAIN, ["--kind", "obj"], "artifact kinds", 0),
-    "kind_library": (PLAIN, ["--kind", "lib"], "artifact kinds", 0),
     "kind_dll": (PLAIN, ["--kind", "dll"], "artifact kinds", 0),
 }
 
@@ -132,12 +108,16 @@ def main():
     code, out = compile_(["run", std] + LINUX + [src], d)
     if code != 2 or UNSUPPORTED not in out or b"build --target x86_64-linux" not in out:
         die("run: exit %s, output %r" % (code, out[-2000:]))
+    # T066: inspect --emit=obj and build --emit=obj now emit ELF64 relocatable objects.
     code, out = compile_(["inspect", std, "--emit=obj"] + LINUX + [src], d)
-    if code != 1 or UNSUPPORTED not in out:
-        die("inspect --emit=obj: exit %s, output %r" % (code, out[-2000:]))
+    if code != 0 or not out.startswith(b"\x7fELF"):
+        die("inspect --emit=obj: exit %s, output %r" % (code, out[:64]))
     code, out = compile_(["build", std] + LINUX + ["--emit=obj", src, "-o", "out.o"], d)
-    if code != 1 or UNSUPPORTED not in out or os.path.exists(os.path.join(d, "out.o")):
+    if code != 0 or not os.path.isfile(os.path.join(d, "out.o")):
         die("build --emit=obj: exit %s, output %r" % (code, out[-2000:]))
+    with open(os.path.join(d, "out.o"), "rb") as f:
+        if f.read(4) != b"\x7fELF":
+            die("build --emit=obj: output is not ELF64")
     cases += 3
 
     # AXS-ELFS-059: an unknown target lists the short names.

@@ -14,9 +14,9 @@ BUNDLES = [
     bc.MergeGroup(
         'qa_abi_classify_and_seam.ax',
         ['qa_abi_boundary_seam.ax', 'qa_abi_win64_classify.ax'],
-        ['compiler.kernel.id', 'compiler.kernel.hash', 'compiler.kernel.arena', 'compiler.kernel.interner', 'compiler.source.span', 'compiler.source.manager', 'compiler.diag.code', 'compiler.diag.emitter', 'compiler.diag.format', 'compiler.lex.token', 'compiler.syntax.ast', 'compiler.hir.hir', 'compiler.types.types', 'compiler.types.layout', 'compiler.lir.lir', 'compiler.abi.win64', 'compiler.abi'],
+        ['compiler.kernel.id', 'compiler.kernel.hash', 'compiler.kernel.arena', 'compiler.kernel.interner', 'compiler.source.span', 'compiler.source.manager', 'compiler.diag.code', 'compiler.diag.emitter', 'compiler.diag.format', 'compiler.lex.token', 'compiler.syntax.ast', 'compiler.hir.hir', 'compiler.types.types', 'compiler.types.layout', 'compiler.lir.lir', 'compiler.abi.win64', 'compiler.abi.sysv64', 'compiler.abi'],
     ),
-    ('qa_abi_lir_lower.ax', ['compiler.kernel.id', 'compiler.kernel.hash', 'compiler.kernel.arena', 'compiler.kernel.interner', 'compiler.source.span', 'compiler.source.manager', 'compiler.diag.code', 'compiler.diag.emitter', 'compiler.diag.format', 'compiler.lex.token', 'compiler.syntax.ast', 'compiler.hir.hir', 'compiler.types.types', 'compiler.types.layout', 'compiler.mir.mir', 'compiler.lir.lir', 'compiler.lir.builder', 'compiler.lir', 'compiler.abi.win64', 'compiler.abi']),
+    ('qa_abi_lir_lower.ax', ['compiler.kernel.id', 'compiler.kernel.hash', 'compiler.kernel.arena', 'compiler.kernel.interner', 'compiler.source.span', 'compiler.source.manager', 'compiler.diag.code', 'compiler.diag.emitter', 'compiler.diag.format', 'compiler.lex.token', 'compiler.syntax.ast', 'compiler.hir.hir', 'compiler.types.types', 'compiler.types.layout', 'compiler.mir.mir', 'compiler.lir.lir', 'compiler.abi.win64', 'compiler.abi.sysv64', 'compiler.abi', 'compiler.lir.builder', 'compiler.lir']),
 ]
 
 

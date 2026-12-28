@@ -21,6 +21,8 @@ use compiler.types.layout.type_align
 use compiler.abi.win64.ABI_LOC_REG
 use compiler.abi.win64.ABI_LOC_STACK
 use compiler.abi.win64.ABI_LOC_INDIRECT
+use compiler.abi.sysv64.SYSV64_ALL_CALLER_SAVED_MASK
+use compiler.abi.sysv64.SYSV64_ARG_REG_MASK
 use compiler.lir.lir.LIR_VREG_NONE
 use compiler.lir.lir.LIR_INST_ADD
 use compiler.lir.lir.LIR_INST_SUB
@@ -2379,6 +2381,9 @@ fn mi_inst_phys_def_mask(inst: view<X64MI>) -> u32 {
         return 0u32;
     }
     if opc == X64_MI_CALL {
+        if inst.call_abi != 0u8 {
+            return SYSV64_ALL_CALLER_SAVED_MASK;
+        }
         return X64_ALL_CALLER_SAVED_MASK;
     }
     if opc == X64_MI_KCFI_CHECK {
@@ -2585,6 +2590,9 @@ fn mi_inst_phys_read_mask(inst: view<X64MI>) -> u32 {
         return X64_ALL_REGS_MASK;
     }
     if opc == X64_MI_RET {
+        if inst.call_abi != 0u8 {
+            return 0x00030005u32; // RAX | RDX | XMM0 | XMM1 (SysV two-register result, AXS-ELFS-014)
+        }
         return 0x00010001u32; // RAX | XMM0 (scalar float return, T459)
     }
     if opc == X64_MI_CMOVCC {
@@ -2656,14 +2664,21 @@ fn mi_gpr_dead_after(inst: *mut X64MI, reg: i32, live_out_mask: u32) -> bool {
     while (curr as usize) != 0 {
         let opc: u32 = unsafe { (*curr).opcode };
         if opc == X64_MI_RET {
-            return reg != REG_RAX;
+            return reg != REG_RAX && !(reg == REG_RDX && (unsafe { (*curr).call_abi }) != 0u8);
         }
         let u_mask: u32 = unsafe { mi_inst_phys_use_mask(view(*curr)) };
         if (u_mask & rbit) != 0u32 {
             return false;
         }
-        if opc == X64_MI_CALL && (rbit & 0x00000306u32) != 0u32 {
-            return false;
+        if opc == X64_MI_CALL {
+            let call_arg_mask: u32 = if (unsafe { (*curr).call_abi }) != 0u8 {
+                SYSV64_ARG_REG_MASK | (1u32 << (REG_RAX as u32))
+            } else {
+                0x00000306u32
+            };
+            if (rbit & call_arg_mask) != 0u32 {
+                return false;
+            }
         }
         let d_mask: u32 = unsafe { mi_inst_phys_def_mask(view(*curr)) };
         if (d_mask & rbit) != 0u32 && opc != X64_MI_SETCC && opc != X64_MI_CMOVCC && !mi_is_partial_reg_write(curr) {
@@ -3390,7 +3405,17 @@ pub fn x64_regalloc_with_pgo_in_arena(
                 mi_buf_cap = new_cap;
             }
 
-            let abi_arg_reg_mask: u32 = 0x000F0306u32; // RCX | RDX | R8 | R9 | XMM0..XMM3
+            let mut abi_arg_reg_mask: u32 = 0x000F0306u32; // RCX | RDX | R8 | R9 | XMM0..XMM3
+            let mut scan_sv = first_inst;
+            let mut scan_sv_i: usize = 0;
+            while scan_sv_i < block_mi_cnt {
+                if (unsafe { (*scan_sv).opcode }) == X64_MI_CALL && (unsafe { (*scan_sv).call_abi }) != 0u8 {
+                    abi_arg_reg_mask = abi_arg_reg_mask | SYSV64_ARG_REG_MASK;
+                    break;
+                }
+                scan_sv = unsafe { (*scan_sv).next };
+                scan_sv_i = scan_sv_i + 1;
+            }
             let mut pending_call_args: u32 = 0u32;
             let mut m: usize = 0;
             let mut cur = first_inst;
@@ -4509,7 +4534,7 @@ pub fn x64_frame_lower_baseline_in_arena(
             let sty_v = unsafe { (*slot).ty.v };
             let mut size = x64_cached_type_size(TypeId { v: sty_v }, interner);
             let mut align = x64_cached_type_align(TypeId { v: sty_v }, interner);
-            if i == 0 && lir.bb_count > 0 && frame_size_is_ret_in_mem(size) {
+            if i == 0 && lir.bb_count > 0 && !body.slot0_is_value && frame_size_is_ret_in_mem(size) {
                 size = 8u32;
                 align = 8u32;
             }
@@ -4688,6 +4713,9 @@ pub fn x64_flags_are_dead_after(inst: *mut X64MI) -> bool {
 fn peep_inst_phys_use_mask(inst: view<X64MI>) -> u32 {
     let mask = mi_inst_phys_read_mask(inst);
     if inst.opcode == X64_MI_CALL {
+        if inst.call_abi != 0u8 {
+            return mask | SYSV64_ARG_REG_MASK | (1u32 << (REG_RAX as u32));
+        }
         return mask | 0x000F0306u32; // RCX | RDX | R8 | R9 | XMM0..XMM3 (T459)
     }
     mask
@@ -4702,6 +4730,9 @@ fn peep_reg_dead_after(inst: *mut X64MI, reg: i32) -> bool {
             return false;
         }
         if opc == X64_MI_RET {
+            if (unsafe { (*curr).call_abi }) != 0u8 {
+                return reg != REG_RAX && reg != REG_RDX && reg != REG_XMM0 && reg != REG_XMM1;
+            }
             return reg != REG_RAX && reg != REG_XMM0;
         }
         let u_mask: u32 = unsafe { peep_inst_phys_use_mask(view(*curr)) };
@@ -5467,7 +5498,8 @@ pub fn x64_frame_lower_opt_in_arena(
         while (inst as usize) != 0 {
             let opc = unsafe { (*inst).opcode };
             // A CALL preserves them. Inline asm is opaque and an unknown opcode writes everything: both save all.
-            if opc != X64_MI_CALL {
+            // A SysV call does not preserve RSI, RDI, XMM6..XMM15, which this function's Axiom callers expect (T066).
+            if opc != X64_MI_CALL || (unsafe { (*inst).call_abi }) != 0u8 {
                 let dm = unsafe { mi_inst_phys_def_mask(view(*inst)) };
                 extra_callee_mask = extra_callee_mask | (dm & X64_ALL_CALLEE_SAVED_MASK);
             }
@@ -5548,7 +5580,7 @@ pub fn x64_frame_lower_opt_in_arena(
                 }
             } else {
                 let mut align = x64_cached_type_align(TypeId { v: sty_v }, interner);
-                if i == 0 && lir.bb_count > 0 && frame_size_is_ret_in_mem(size) {
+                if i == 0 && lir.bb_count > 0 && !body.slot0_is_value && frame_size_is_ret_in_mem(size) {
                     size = 8u32;
                     align = 8u32;
                 }

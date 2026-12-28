@@ -24,8 +24,8 @@ pub fn _start() -> i32 {
 
 # name, source, extra arguments, needle
 # Note: hosted @at bindings are supported on x86_64-linux as of T651k.
+# Note: ELF .o inputs are supported on x86_64-linux as of T066.
 CASES = (
-    ("elf_object", PLAIN, ["extra.o"], b"extra.o"),
     ("elf_shared", PLAIN, ["extra.so"], b"extra.so"),
 )
 

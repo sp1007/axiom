@@ -102,6 +102,7 @@ use compiler.backend.session.backend_resolve_item_fn_ty
 use compiler.backend.session.backend_populate_hir_const_aggregates
 use compiler.backend.session.backend_emit_const_tables_ex
 use compiler.backend.session.backend_lower_fn_to_mc_checked_hardened
+use compiler.backend.session.backend_lower_fn_to_mc_checked_target
 use compiler.backend.session.backend_lower_placed_redirect_helper_to_mc_checked
 use compiler.backend.session.backend_lower_placed_slots_init_helper_to_mc_checked
 use compiler.lir.builder.LirPlacedSlotReloc
@@ -122,6 +123,7 @@ use compiler.obj.coff.SEC_FLAG_EXEC
 use compiler.obj.coff.SEC_FLAG_READ
 use compiler.obj.coff.SYM_GLOBAL
 use compiler.obj.coff.SYM_LOCAL
+use compiler.obj.coff.SymbolId
 use compiler.obj.coff.SYM_EXTERNAL
 use compiler.obj.coff.ObjSymbol
 use compiler.obj.coff.ObjModel
@@ -139,6 +141,9 @@ use compiler.target.x64.encode.X64_MI_MOV
 use compiler.target.x64.encode.X64_MI_CMP
 use compiler.target.x64.encode.x64_nop
 use compiler.target.x64.encode.x64_emit_panic_handler_thunk
+use compiler.target.x64.encode.x64_mov_rr
+use compiler.target.x64.encode.x64_jmp_sym
+use compiler.abi.sysv64.sysv64_is_sysv_abi_id
 use compiler.target.x64.isel.X64MIBody
 use compiler.target.x64.isel.x64_mi_bb_at
 use compiler.target.x64.frame.X64_VERIFY_OK
@@ -188,6 +193,7 @@ use compiler.driver.opts.sv_eq
 use compiler.driver.opts.sv_ends_with_ax
 use compiler.driver.opts.sv_ends_with_mir
 use compiler.driver.opts.sv_ends_with_obj
+use compiler.driver.opts.sv_ends_with_a
 use compiler.driver.opts.sv_is_obj_or_archive
 use compiler.driver.opts.sv_slot_get
 use compiler.driver.opts.sv_slot_set
@@ -203,15 +209,20 @@ use compiler.driver.target_linux.linux_scan_new
 use compiler.driver.target_linux.linux_scan_free
 use compiler.driver.target_linux.linux_scan_body
 use compiler.driver.target_linux.linux_check_request
+use compiler.driver.target_linux.linux_check_artifact_inputs
 use compiler.driver.target_linux.linux_check_declarations
 use compiler.driver.target_linux.linux_check_reached
 use compiler.driver.target_linux.linux_prepare_object
-use compiler.driver.target_linux.linux_link
+use compiler.driver.target_linux.linux_link_with_inputs
 use compiler.driver.target_linux.linux_write_image
 use compiler.driver.target_linux.target_rename_reserved
 use compiler.driver.target_linux.linux_check_object
 use compiler.driver.target_linux.linux_is_foreign_input
+use compiler.driver.target_linux.linux_is_elf_obj_or_archive
 use compiler.driver.target_linux.linux_entry_needs_stub
+use compiler.elf.object.elf_obj_write_to_buf
+use compiler.elf.archive.GnuArMemberInput
+use compiler.elf.archive.gnu_ar_write_to_buf
 use compiler.driver.opts.HARDEN_STACK_PROTECTOR
 use compiler.driver.opts.emit_driver_diag
 use compiler.driver.opts.driver_parse_u32_decimal
@@ -338,6 +349,21 @@ use compiler.driver.stages.objemit.x64_mi_is_sub64_atomic
 @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
 @intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 
+// T066: the panic thunk passes `view<PanicInfo>` in RCX; an `extern "C"` handler of a Linux image reads RDI.
+// Emits `mov rdi, rcx ; jmp handler` and returns its symbol.
+fn pipe_add_c_panic_handler_adapter(obj: mut_view<ObjModel>, text_id_v: u32, handler: SymbolId) -> SymbolId {
+    let sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
+    let start = unsafe { (*sec).bytes_len as u64 };
+    unsafe {
+        x64_mov_rr(mut_view(*sec), 8u8, 7, 1);
+        x64_jmp_sym(mut_view(*sec), handler);
+    }
+    let end = unsafe { (*sec).bytes_len as u64 };
+    let name = "$ax.panic_handler";
+    let name_ptr = unsafe { *(address_of(name) as *const *const u8) };
+    objmodel_add_symbol_bytes(mut_view(*obj), name_ptr, len(name), SectionId { v: text_id_v }, start, end - start, SYM_LOCAL)
+}
+
 fn driver_emit_objmodel_filtered_ex(
     ctx: mut_view<PipelineCtx>,
     run_drop_elab: bool,
@@ -361,7 +387,7 @@ fn driver_emit_objmodel_filtered_ex(
     if session_has_errors(view(ctx.sess)) {
         return false;
     }
-    let for_linux: bool = ctx.target.os == TARGET_OS_LINUX && is_build_mode && !for_lib && !for_obj;
+    let for_linux: bool = ctx.target.os == TARGET_OS_LINUX && is_build_mode;
     let unhosted: bool = ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL;
     if for_linux && !linux_check_declarations(mut_view(ctx.sess.diag_sink), view(ctx.sess.interner), ctx.hir.items,
         ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unhosted) {
@@ -1310,7 +1336,7 @@ fn driver_emit_objmodel_filtered_ex(
         let mut lir_body: *mut LirBody = 0 as *mut LirBody;
         let mut mi_body: *mut X64MIBody = 0 as *mut X64MIBody;
         bt0 = bt_add(mut_view(*ctx), BT_ENCODE, bt0);
-        let mut v_err = backend_lower_fn_to_mc_checked_hardened(
+        let mut v_err = backend_lower_fn_to_mc_checked_target(
             mut_view(ctx.backend_fn_arena),
             mir_body,
             hir_ptr,
@@ -1324,7 +1350,8 @@ fn driver_emit_objmodel_filtered_ex(
             mut_view(layout),
             run_opt,
             ctx.hardening_flags,
-            lower_ns
+            lower_ns,
+            ctx.target.os == TARGET_OS_LINUX
         );
         bt0 = monotonic_ns();
         if v_err != X64_VERIFY_OK || mv_force.code != X64_VERIFY_OK {
@@ -1595,7 +1622,12 @@ fn driver_emit_objmodel_filtered_ex(
                 let pn_sv = StrView { ptr: unsafe { address_of(pn[0]) }, len: 11 };
                 let pn_ptr = pipe_sv_to_cstr_in_arena(mut_view(ctx.backend_arena), view(pn_sv));
                 let th_sec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
-                let th_start = x64_emit_panic_handler_thunk(unsafe { mut_view(*th_sec) }, ph_sym);
+                let mut th_target = ph_sym;
+                let ph_abi = unsafe { StrId { v: (*ph).abi.v } };
+                if ctx.target.os == TARGET_OS_LINUX && sysv64_is_sysv_abi_id(ph_abi, unsafe { address_of(ctx.sess.interner.bytes.head) as *const StrInterner }) {
+                    th_target = pipe_add_c_panic_handler_adapter(mut_view(*obj), text_id_v, ph_sym);
+                }
+                let th_start = x64_emit_panic_handler_thunk(unsafe { mut_view(*th_sec) }, th_target);
                 let th_end = unsafe { (*th_sec).bytes_len as u64 };
                 let ex_sym = objmodel_find_symbol_bytes(view(*obj), pn_ptr, 11);
                 let ex_ptr = if ex_sym.v != 0u32 { objmodel_get_symbol_mut(mut_view(*obj), ex_sym) } else { 0 as *mut ObjSymbol };
@@ -1990,7 +2022,11 @@ fn driver_emit_objmodel_filtered_ex(
             coff_buf_free(mut_view(drectve_buf));
             return false;
         }
-        linux_prepare_object(mut_view(*obj), mut_view(ctx.backend_arena), SectionId { v: text_id_v }, unhosted);
+    }
+    if ctx.target.os == TARGET_OS_LINUX {
+        // An object or a library leaves `axiom_panic` to the link: the executable may have the `@panic_handler`.
+        linux_prepare_object(mut_view(*obj), mut_view(ctx.backend_arena), SectionId { v: text_id_v }, unhosted,
+            is_build_mode && !for_lib && !for_obj);
     }
 
     coff_buf_free(mut_view(drectve_buf));
@@ -2086,6 +2122,14 @@ fn pipe_stem_to_obj_name_in_arena(arena: mut_view<Arena>, path_sv: view<StrView>
         *(dst + slen + 4) = 0u8;
     }
     StrView { ptr: dst as *const u8, len: slen + 4 }
+}
+
+// A relocatable object among the inputs: `.obj`, on Linux `.o` (an `.obj` was rejected by `linux_check_request`).
+fn pipe_is_obj_input(sv: view<StrView>, is_linux: bool) -> bool {
+    if is_linux {
+        return linux_is_elf_obj_or_archive(sv) && !sv_ends_with_a(sv);
+    }
+    sv_ends_with_obj(sv)
 }
 
 fn pipe_basename_in_arena(arena: mut_view<Arena>, path_sv: view<StrView>) -> StrView {
@@ -3942,6 +3986,11 @@ pub fn driver_execute_build_into_ctx(
             }
             fpi = fpi + 1;
         }
+        if (eff_kind == ARTIFACT_LIB || eff_kind == ARTIFACT_OBJ) && !linux_check_artifact_inputs(mut_view(ctx.sess.diag_sink), eff_kind,
+            dopts.pos_args as *const StrView, dopts.pos_argc) {
+            driver_flush_diagnostics(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf));
+            return AX_EXIT_DIAG;
+        }
         if !linux_check_request(mut_view(ctx.sess.diag_sink), eff_kind, ctx.eff_panic_strategy != PANIC_STRATEGY_ABORT,
             view(foreign), dopts.rt_obj.len > 0, dopts.lib_dir_count != 0 || dopts.lib_name_count != 0,
             (driver_hardening_flags(dopts) & HARDEN_STACK_PROTECTOR) != 0u32) {
@@ -3998,7 +4047,7 @@ pub fn driver_execute_build_into_ctx(
         let mut pi0: usize = 1;
         while pi0 < dopts.pos_argc {
             let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, pi0);
-            if sv_ends_with_obj(view(arg_sv)) {
+            if pipe_is_obj_input(view(arg_sv), ctx.target.os == TARGET_OS_LINUX) {
                 extra_obj_count = extra_obj_count + 1;
             }
             pi0 = pi0 + 1;
@@ -4032,7 +4081,12 @@ pub fn driver_execute_build_into_ctx(
                         section_add_byte(unsafe { mut_view(*rdata_sec) }, 0u8);
                     }
                     let mut mbuf = coff_buf_with_capacity(1024);
-                    if !pipe_model_to_coff(mut_view(*ctx), view(mod_obj), mut_view(mbuf)) {
+                    let emit_ok = if ctx.target.os == TARGET_OS_LINUX {
+                        elf_obj_write_to_buf(view(mod_obj), mut_view(mbuf))
+                    } else {
+                        pipe_model_to_coff(mut_view(*ctx), view(mod_obj), mut_view(mbuf))
+                    };
+                    if !emit_ok {
                         rc = AX_EXIT_DIAG;
                     } else {
                         let mbytes = arena_alloc_raw(mut_view(ctx.backend_arena), mbuf.len + 1, 1);
@@ -4081,7 +4135,12 @@ pub fn driver_execute_build_into_ctx(
                                 section_add_byte(unsafe { mut_view(*rdata_sec) }, 0u8);
                             }
                             let mut mbuf = coff_buf_with_capacity(1024);
-                            if !pipe_model_to_coff(mut_view(*ctx), view(mod_obj), mut_view(mbuf)) {
+                            let emit_ok = if ctx.target.os == TARGET_OS_LINUX {
+                                elf_obj_write_to_buf(view(mod_obj), mut_view(mbuf))
+                            } else {
+                                pipe_model_to_coff(mut_view(*ctx), view(mod_obj), mut_view(mbuf))
+                            };
+                            if !emit_ok {
                                 rc = AX_EXIT_DIAG;
                             } else {
                                 let mbytes = arena_alloc_raw(mut_view(ctx.backend_arena), mbuf.len + 1, 1);
@@ -4110,13 +4169,14 @@ pub fn driver_execute_build_into_ctx(
         }
 
         let mut overlays = objmodel_new();
-        if has_ax_sources && extra_obj_count != 0 {
+        // The check below reads COFF; an ELF link checks the range of every address itself.
+        if has_ax_sources && extra_obj_count != 0 && ctx.target.os != TARGET_OS_LINUX {
             pipe_collect_overlays(mut_view(*ctx), true, mut_view(overlays));
         }
         let mut pi1: usize = 1;
         while pi1 < dopts.pos_argc && rc == AX_EXIT_OK {
             let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, pi1);
-            if sv_ends_with_obj(view(arg_sv)) {
+            if pipe_is_obj_input(view(arg_sv), ctx.target.os == TARGET_OS_LINUX) {
                 let mut ok_read: bool = false;
                 let ok_ptr = unsafe { ptr_from_mut(mut_view(ok_read)) };
                 let obj_bytes = host_read_file_in_arena(view(arg_sv), mut_view(ctx.backend_arena), ok_ptr);
@@ -4147,7 +4207,31 @@ pub fn driver_execute_build_into_ctx(
         }
         if rc == AX_EXIT_OK {
             let mut lib_buf = coff_buf_with_capacity(4096);
-            if !coff_write_archive_to_buf(members as *const CoffArchiveMember, member_count, mut_view(lib_buf)) {
+            let mut ar_ok = false;
+            if ctx.target.os == TARGET_OS_LINUX {
+                let gmem_alloc = if member_count == 0 { 1 } else { member_count };
+                let gmembers = arena_alloc_raw(
+                    mut_view(ctx.backend_arena),
+                    opts_mul_usize(gmem_alloc, size_of<GnuArMemberInput>()),
+                    align_of<GnuArMemberInput>()
+                ) as *mut GnuArMemberInput;
+                let mut gi: usize = 0;
+                while gi < member_count {
+                    let ms = unsafe { pipe_archive_member_at(members, gi) };
+                    let gm = ((gmembers as usize) + opts_mul_usize(gi, size_of<GnuArMemberInput>())) as *mut GnuArMemberInput;
+                    unsafe {
+                        (*gm).name = (*ms).name;
+                        (*gm).name_len = (*ms).name_len;
+                        (*gm).data = (*ms).data;
+                        (*gm).data_len = (*ms).data_len;
+                    }
+                    gi = gi + 1;
+                }
+                ar_ok = gnu_ar_write_to_buf(gmembers as *const GnuArMemberInput, member_count, mut_view(lib_buf));
+            } else {
+                ar_ok = coff_write_archive_to_buf(members as *const CoffArchiveMember, member_count, mut_view(lib_buf));
+            }
+            if !ar_ok {
                 rc = AX_EXIT_DIAG;
             } else {
                 if (out_artifact as usize) != 0 {
@@ -4300,7 +4384,12 @@ pub fn driver_execute_build_into_ctx(
 
             if eff_kind == ARTIFACT_OBJ {
                 let mut obj_file_buf = coff_buf_with_capacity(1024);
-                if !pipe_model_to_coff(mut_view(*ctx), view(obj), mut_view(obj_file_buf)) {
+                let emit_ok = if ctx.target.os == TARGET_OS_LINUX {
+                    elf_obj_write_to_buf(view(obj), mut_view(obj_file_buf))
+                } else {
+                    pipe_model_to_coff(mut_view(*ctx), view(obj), mut_view(obj_file_buf))
+                };
+                if !emit_ok {
                     rc = AX_EXIT_DIAG;
                 } else {
                     if (out_artifact as usize) != 0 {
@@ -4379,12 +4468,40 @@ pub fn driver_execute_build_into_ctx(
                         }
                     }
                 } else if ctx.target.os == TARGET_OS_LINUX {
-                    // T651b: every Linux build links the one object with `compiler.elf` (AXS-ELFS-056); `-l`, `-L`,
-                    // foreign inputs and `@link` were rejected above. 0 is the default stack of `compiler.elf`.
+                    // T066/T651b: link `obj` plus optional `.o`/`.a` inputs and `-L`/`-l` archives with `compiler.elf`.
                     let linux_stack: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 0u32);
                     let entry_stub = linux_entry_needs_stub(view(ctx.sess.interner), ctx.hir.items,
                         ctx.proj.files as *const ProjectFile, ctx.proj.file_count, entry_cname);
-                    if !linux_link(mut_view(obj), entry_cname, entry_stub, linux_stack as u64, mut_view(pe_buf), sink_ptr) {
+                    let mut lx_extra_count: usize = 0;
+                    let lx_extras = arena_alloc_raw(
+                        mut_view(ctx.backend_arena),
+                        opts_mul_usize(dopts.pos_argc + 1, size_of<StrView>()),
+                        align_of<StrView>()
+                    ) as *mut StrView;
+                    let mut lxi: usize = 1;
+                    while lxi < dopts.pos_argc {
+                        let arg_sv = sv_slot_get(dopts.pos_args as *const StrView, lxi);
+                        if linux_is_elf_obj_or_archive(view(arg_sv)) {
+                            sv_slot_set(lx_extras, lx_extra_count, view(arg_sv));
+                            lx_extra_count = lx_extra_count + 1;
+                        }
+                        lxi = lxi + 1;
+                    }
+                    if !linux_link_with_inputs(
+                        mut_view(obj),
+                        mut_view(ctx.backend_arena),
+                        lx_extras as *const StrView,
+                        lx_extra_count,
+                        dopts.lib_dirs as *const StrView,
+                        dopts.lib_dir_count,
+                        dopts.lib_names as *const StrView,
+                        dopts.lib_name_count,
+                        entry_cname,
+                        entry_stub,
+                        linux_stack as u64,
+                        mut_view(pe_buf),
+                        sink_ptr
+                    ) {
                         rc = AX_EXIT_DIAG;
                     } else {
                         if (out_artifact as usize) != 0 {

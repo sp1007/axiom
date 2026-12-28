@@ -1,0 +1,1026 @@
+// Axiom Compiler — System V AMD64 ABI Classification & LIR ABI Lowering (compiler/abi/sysv64.ax)
+// SPEC-80 AXS-ELFS-010..020, ADR-0068 D2.
+//
+// Used on `x86_64-linux` strictly at the `extern "C"` / `extern "system"` boundary (definitions,
+// direct calls, and indirect function-pointer calls). Plain Axiom `fn` keeps the shared Axiom
+// convention (`compiler.abi.win64`) on every x86-64 system.
+//
+// Never uses memory below RSP (no red zone; SPEC-92, ADR-0057 D8).
+module compiler.abi.sysv64
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.StrId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.interner_get
+use compiler.types.types.AxType
+use compiler.types.types.TypeInterner
+use compiler.types.types.TY_UNIT
+use compiler.types.types.TY_NEVER
+use compiler.types.types.TY_BOOL
+use compiler.types.types.TY_CHAR
+use compiler.types.types.TY_I8
+use compiler.types.types.TY_I16
+use compiler.types.types.TY_I32
+use compiler.types.types.TY_I64
+use compiler.types.types.TY_I128
+use compiler.types.types.TY_ISIZE
+use compiler.types.types.TY_U8
+use compiler.types.types.TY_U16
+use compiler.types.types.TY_U32
+use compiler.types.types.TY_U64
+use compiler.types.types.TY_U128
+use compiler.types.types.TY_USIZE
+use compiler.types.types.TY_F16
+use compiler.types.types.TY_F32
+use compiler.types.types.TY_F64
+use compiler.types.types.TY_STR
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_VIEW
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_CLOSURE
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_VECTOR
+use compiler.types.types.TY_MASK
+use compiler.types.types.TY_BUILTIN_PRINT
+use compiler.types.types.TY_BUILTIN_PRINT_INT
+use compiler.types.types.TYPEID_F16
+use compiler.types.types.TYPEID_F32
+use compiler.types.types.TYPEID_F64
+use compiler.types.types.type_get
+use compiler.types.types.typeid_at
+use compiler.types.layout.type_size
+use compiler.types.layout.type_align
+use compiler.types.layout.type_field_offset
+use compiler.abi.win64.ABI_LOC_REG
+use compiler.abi.win64.ABI_LOC_STACK
+use compiler.abi.win64.ABI_LOC_INDIRECT
+use compiler.abi.win64.Abi
+use compiler.abi.win64.AbiLoc
+use compiler.abi.win64.AbiArg
+use compiler.abi.win64.AbiSig
+use compiler.abi.win64.abi_arg_at
+use compiler.abi.win64.abi_loc_reg_or_offset
+use compiler.abi.win64.abi_loc_is_indirect_in_reg
+use compiler.abi.win64.abi_sig_empty
+use compiler.abi.win64.win64_classify
+use compiler.abi.win64.win64_is_vector_type
+use compiler.abi.win64.win64_is_mask_type
+use compiler.abi.win64.win64_vector_slot_align
+use compiler.abi.win64.WIN64_VEC256_ALIGN
+use compiler.lir.lir.LIR_VREG_NONE
+use compiler.lir.lir.LIR_INST_CALL
+use compiler.lir.lir.LIR_INST_ABI_ARG
+use compiler.lir.lir.LIR_INST_ABI_RESULT
+use compiler.lir.lir.LirInst
+use compiler.lir.lir.LirBody
+use compiler.lir.lir.lir_bb_at
+use compiler.lir.lir.lir_inst_at
+use compiler.lir.lir.lir_slot_at
+use compiler.lir.lir.lir_vreg_at
+use compiler.lir.lir.lir_mul_usize
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+
+// --- Target ABI Identifier ---
+
+pub const ABI_KIND_SYSV64: u8 = 1u8;
+
+// --- SysV64 ABI Location Kinds (distinct from Win64 0..3 so Win64 codegen is untouched) ---
+
+// One register. `loc_reg_or_offset`: bits 0..7 = reg (0..31), bits 8..15 = size (1..8, or 16 / 32 for a vector in XMM / YMM).
+pub const ABI_LOC_SYSV_REG: u32 = 4u32;
+// Two eightbytes in two registers. `loc_reg_or_offset`: bits 0..7 = reg0, bits 8..15 = reg1, bits 16..23 = size (9..16).
+pub const ABI_LOC_SYSV_PAIR: u32 = 5u32;
+// Value copied onto the stack. `loc_reg_or_offset` = byte offset; the byte size is in `LirInst.bit_width`
+// (`AbiLoc.offset` in a signature), so neither is limited.
+pub const ABI_LOC_SYSV_MEM_ARG: u32 = 6u32;
+// Hidden `sret` return pointer passed in RDI and returned in RAX.
+pub const ABI_LOC_SYSV_SRET: u32 = 7u32;
+
+// Bit layout of `LIR_INST_CALL.loc_reg_or_offset` when `loc_kind == ABI_KIND_SYSV64`.
+pub const SYSV_CALL_FLAG_SRET: u32 = 0x100u32;
+pub const SYSV_CALL_FLAG_VARIADIC: u32 = 0x200u32;
+// A 256-bit vector is passed in a YMM register (AVX is enabled in the caller).
+pub const SYSV_CALL_FLAG_YMM: u32 = 0x400u32;
+pub const SYSV_CALL_AL_MASK: u32 = 0xFFu32;
+
+// `X64MI.call_abi` of a SysV call or return whose arguments or result use a YMM register: like `ABI_KIND_SYSV64`, and no
+// VZEROUPPER may be placed in front of it.
+pub const ABI_KIND_SYSV64_YMM: u8 = 2u8;
+
+// X64_FEAT_AVX of `compiler/hir/hir.ax` (bit 10), in `LirFrameReq.target_features`.
+const SYSV_FEAT_AVX: u64 = 1024u64;
+
+// Return kind encoded in `LirFrameReq.sysv_ret_kind`.
+pub const SYSV_RET_NONE: u8 = 0u8;      // Axiom/Win64 function (not SysV64).
+pub const SYSV_RET_VOID: u8 = 1u8;      // SysV64 returning unit / ZST.
+pub const SYSV_RET_REG: u8 = 2u8;       // SysV64 returning 1 eightbyte in RAX or XMM0.
+pub const SYSV_RET_PAIR: u8 = 3u8;      // SysV64 returning 2 eightbytes in (reg0, reg1).
+pub const SYSV_RET_SRET: u8 = 4u8;      // SysV64 returning MEMORY via hidden sret ptr in RDI -> RAX.
+
+// --- System V AMD64 Register Identifiers (matching ax_x64_reg_t) ---
+
+pub const SYSV64_REG_RAX: u32 = 0u32;
+pub const SYSV64_REG_RCX: u32 = 1u32;
+pub const SYSV64_REG_RDX: u32 = 2u32;
+pub const SYSV64_REG_RBX: u32 = 3u32;
+pub const SYSV64_REG_RSP: u32 = 4u32;
+pub const SYSV64_REG_RBP: u32 = 5u32;
+pub const SYSV64_REG_RSI: u32 = 6u32;
+pub const SYSV64_REG_RDI: u32 = 7u32;
+pub const SYSV64_REG_R8: u32 = 8u32;
+pub const SYSV64_REG_R9: u32 = 9u32;
+pub const SYSV64_REG_R10: u32 = 10u32;
+pub const SYSV64_REG_R11: u32 = 11u32;
+pub const SYSV64_REG_R12: u32 = 12u32;
+pub const SYSV64_REG_R13: u32 = 13u32;
+pub const SYSV64_REG_R14: u32 = 14u32;
+pub const SYSV64_REG_R15: u32 = 15u32;
+pub const SYSV64_REG_NONE: u32 = 0xFFFFFFFFu32;
+
+pub const SYSV64_REG_XMM0: u32 = 16u32;
+pub const SYSV64_REG_XMM1: u32 = 17u32;
+pub const SYSV64_REG_XMM7: u32 = 23u32;
+pub const SYSV64_REG_XMM15: u32 = 31u32;
+
+pub const SYSV64_SHADOW_SPACE: u32 = 0u32;
+pub const SYSV64_RED_ZONE: u32 = 0u32;
+pub const SYSV64_STACK_ALIGN: u32 = 16u32;
+pub const SYSV64_STACK_SLOT_SIZE: u32 = 8u32;
+pub const SYSV64_MAX_GPR_ARGS: u32 = 6u32;
+pub const SYSV64_MAX_XMM_ARGS: u32 = 8u32;
+
+// RDI (7), RSI (6), RDX (2), RCX (1), R8 (8), R9 (9).
+pub const SYSV64_ARG_REGS: [6]u32 = [
+    7u32,
+    6u32,
+    2u32,
+    1u32,
+    8u32,
+    9u32,
+];
+
+// XMM0 (16) .. XMM7 (23).
+pub const SYSV64_ARG_XMM_REGS: [8]u32 = [
+    16u32,
+    17u32,
+    18u32,
+    19u32,
+    20u32,
+    21u32,
+    22u32,
+    23u32,
+];
+
+// Caller-saved bitmasks (bit = physical reg number):
+// GPR: RAX(0), RCX(1), RDX(2), RSI(6), RDI(7), R8(8), R9(9), R10(10), R11(11) = 0x00000FC7
+// XMM: XMM0..XMM15 (16..31) = 0xFFFF0000
+pub const SYSV64_GPR_CALLER_SAVED_MASK: u32 = 0x00000FC7u32;
+pub const SYSV64_XMM_CALLER_SAVED_MASK: u32 = 0xFFFF0000u32;
+pub const SYSV64_ALL_CALLER_SAVED_MASK: u32 = 0xFFFF0FC7u32;
+
+// SysV64 argument register mask: RDI | RSI | RDX | RCX | R8 | R9 | XMM0..XMM7 = 0x00FF03C6.
+pub const SYSV64_ARG_REG_MASK: u32 = 0x00FF03C6u32;
+
+// Callee-saved GPRs: RBX(3), RBP(5), R12(12), R13(13), R14(14), R15(15).
+pub const SYSV64_CALLEE_SAVED_REGS: [6]u32 = [
+    3u32,
+    5u32,
+    12u32,
+    13u32,
+    14u32,
+    15u32,
+];
+
+// --- Eightbyte Classification Classes (SPEC-80 AXS-ELFS-013) ---
+
+pub const SYSV_CLASS_NO_CLASS: u8 = 0u8;
+pub const SYSV_CLASS_INTEGER: u8 = 1u8;
+pub const SYSV_CLASS_SSE: u8 = 2u8;
+pub const SYSV_CLASS_MEMORY: u8 = 3u8;
+// The upper part of the vector register of the eightbyte before it: needs no register of its own (psABI SSEUP).
+pub const SYSV_CLASS_SSEUP: u8 = 4u8;
+
+pub struct SysvClassPair {
+    pub c0: u8,
+    pub c1: u8,
+    pub size: u32,
+}
+
+pub fn abi_sysv64() -> Abi {
+    Abi { kind: ABI_KIND_SYSV64 }
+}
+
+pub fn sysv64_pack_reg(reg: u32, size: u32) -> u32 {
+    (reg & 0xFFu32) | ((size & 0xFFu32) << 8u32)
+}
+
+pub fn sysv64_pack_pair(reg0: u32, reg1: u32, size: u32) -> u32 {
+    (reg0 & 0xFFu32) | ((reg1 & 0xFFu32) << 8u32) | ((size & 0xFFu32) << 16u32)
+}
+
+fn sysv64_mem_loc(offset: u32, size: u32) -> AbiLoc {
+    AbiLoc { kind: ABI_LOC_SYSV_MEM_ARG, reg: offset, offset: size }
+}
+
+pub fn sysv64_is_sysv_abi_id(abi: StrId, str_in: *const StrInterner) -> bool {
+    if abi.v == 0u32 || (str_in as usize) == 0 {
+        return false;
+    }
+    let sv = unsafe { interner_get(view(*str_in), abi) };
+    if sv.len == 1 {
+        return (unsafe { *sv.ptr }) == 67u8; // "C"
+    }
+    if sv.len == 6 {
+        return (unsafe { *(sv.ptr + 0) }) == 115u8 && // 's'
+               (unsafe { *(sv.ptr + 1) }) == 121u8 && // 'y'
+               (unsafe { *(sv.ptr + 2) }) == 115u8 && // 's'
+               (unsafe { *(sv.ptr + 3) }) == 116u8 && // 't'
+               (unsafe { *(sv.ptr + 4) }) == 101u8 && // 'e'
+               (unsafe { *(sv.ptr + 5) }) == 109u8;   // 'm'
+    }
+    false
+}
+
+pub fn sysv64_fn_ty_is_sysv(fn_ty: *const AxType, interner: view<TypeInterner>, str_in: *const StrInterner) -> bool {
+    if (fn_ty as usize) == 0 || (str_in as usize) == 0 {
+        return false;
+    }
+    let mut fty = fn_ty;
+    if (unsafe { (*fty).kind }) == TY_CLOSURE {
+        let tid = unsafe { (*fty).fn_type };
+        if tid.v == 0u32 {
+            return false;
+        }
+        fty = type_get(interner, tid) as *const AxType;
+        if (fty as usize) == 0 {
+            return false;
+        }
+    }
+    if (unsafe { (*fty).kind }) != TY_FN {
+        return false;
+    }
+    sysv64_is_sysv_abi_id(unsafe { (*fty).abi }, str_in)
+}
+
+// SysV AMD64 associative merge rule (AXS-ELFS-013).
+pub fn sysv64_merge_class(a: u8, b: u8) -> u8 {
+    if a == b {
+        return a;
+    }
+    if a == SYSV_CLASS_NO_CLASS {
+        return b;
+    }
+    if b == SYSV_CLASS_NO_CLASS {
+        return a;
+    }
+    if a == SYSV_CLASS_MEMORY || b == SYSV_CLASS_MEMORY {
+        return SYSV_CLASS_MEMORY;
+    }
+    if a == SYSV_CLASS_INTEGER || b == SYSV_CLASS_INTEGER {
+        return SYSV_CLASS_INTEGER;
+    }
+    SYSV_CLASS_SSE
+}
+
+fn sysv64_align_up_u32(val: u32, align: u32) -> u32 {
+    if align <= 1u32 {
+        return val;
+    }
+    let mask = align - 1u32;
+    (val + mask) & (0xFFFFFFFFu32 ^ mask)
+}
+
+fn sysv64_merge_range(pair: mut_view<SysvClassPair>, off: u32, sz: u32, cls: u8) {
+    if sz == 0u32 || cls == SYSV_CLASS_NO_CLASS {
+        return;
+    }
+    let end = off + sz;
+    if off < 8u32 {
+        pair.c0 = sysv64_merge_class(pair.c0, cls);
+    }
+    if end > 8u32 {
+        pair.c1 = sysv64_merge_class(pair.c1, cls);
+    }
+}
+
+// A scalar at offset `off` of an aggregate. One that is not at a multiple of its natural alignment (only in
+// `@repr(packed)`) puts the whole aggregate in memory; packing alone does not (AXS-ELFS-013 rule 1).
+fn sysv64_merge_leaf(pair: mut_view<SysvClassPair>, off: u32, sz: u32, align: u32, cls: u8) {
+    if align > 1u32 && (off % align) != 0u32 {
+        pair.c0 = SYSV_CLASS_MEMORY;
+        pair.c1 = SYSV_CLASS_MEMORY;
+        return;
+    }
+    sysv64_merge_range(mut_view(*pair), off, sz, cls);
+}
+
+fn sysv64_classify_fields(
+    pair: mut_view<SysvClassPair>,
+    ty: TypeId,
+    base_off: u32,
+    interner: view<TypeInterner>,
+    depth: u32
+) {
+    if ty.v == 0u32 || depth > 16u32 {
+        pair.c0 = SYSV_CLASS_MEMORY;
+        pair.c1 = SYSV_CLASS_MEMORY;
+        return;
+    }
+    if ty.v == TYPEID_F16 || ty.v == TYPEID_F32 || ty.v == TYPEID_F64 {
+        let fsz = if ty.v == TYPEID_F16 { 2u32 } else if ty.v == TYPEID_F32 { 4u32 } else { 8u32 };
+        sysv64_merge_leaf(mut_view(*pair), base_off, fsz, fsz, SYSV_CLASS_SSE);
+        return;
+    }
+    let t = type_get(interner, ty);
+    if (t as usize) == 0 {
+        sysv64_merge_leaf(mut_view(*pair), base_off, type_size(ty, interner), type_align(ty, interner), SYSV_CLASS_INTEGER);
+        return;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_UNIT || k == TY_NEVER {
+        return;
+    }
+    if k == TY_F16 {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 2u32, 2u32, SYSV_CLASS_SSE);
+        return;
+    }
+    if k == TY_F32 {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 4u32, 4u32, SYSV_CLASS_SSE);
+        return;
+    }
+    if k == TY_F64 {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 8u32, 8u32, SYSV_CLASS_SSE);
+        return;
+    }
+    if k == TY_VECTOR || k == TY_MASK {
+        let vsz = type_size(ty, interner);
+        if vsz <= 8u32 {
+            sysv64_merge_leaf(mut_view(*pair), base_off, vsz, vsz, SYSV_CLASS_SSE);
+        } else if vsz <= 16u32 && base_off == 0u32 {
+            // AXS-ELFS-011: one XMM register holds both eightbytes.
+            pair.c0 = sysv64_merge_class(pair.c0, SYSV_CLASS_SSE);
+            pair.c1 = sysv64_merge_class(pair.c1, SYSV_CLASS_SSEUP);
+        } else {
+            pair.c0 = SYSV_CLASS_MEMORY;
+            pair.c1 = SYSV_CLASS_MEMORY;
+        }
+        return;
+    }
+    if k == TY_BOOL || k == TY_I8 || k == TY_U8 {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 1u32, 1u32, SYSV_CLASS_INTEGER);
+        return;
+    }
+    if k == TY_I16 || k == TY_U16 {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 2u32, 2u32, SYSV_CLASS_INTEGER);
+        return;
+    }
+    if k == TY_I32 || k == TY_U32 || k == TY_CHAR {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 4u32, 4u32, SYSV_CLASS_INTEGER);
+        return;
+    }
+    if k == TY_I64 || k == TY_U64 || k == TY_ISIZE || k == TY_USIZE || k == TY_PTR || k == TY_FN {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 8u32, 8u32, SYSV_CLASS_INTEGER);
+        return;
+    }
+    if k == TY_I128 || k == TY_U128 || k == TY_STR || k == TY_SLICE {
+        sysv64_merge_leaf(mut_view(*pair), base_off, 8u32, 8u32, SYSV_CLASS_INTEGER);
+        sysv64_merge_leaf(mut_view(*pair), base_off + 8u32, 8u32, 8u32, SYSV_CLASS_INTEGER);
+        return;
+    }
+    if k == TY_VIEW || k == TY_MUT_VIEW {
+        let sz = type_size(ty, interner);
+        if sz <= 8u32 {
+            sysv64_merge_leaf(mut_view(*pair), base_off, sz, 8u32, SYSV_CLASS_INTEGER);
+        } else {
+            sysv64_merge_leaf(mut_view(*pair), base_off, 8u32, 8u32, SYSV_CLASS_INTEGER);
+            sysv64_merge_leaf(mut_view(*pair), base_off + 8u32, sz - 8u32, 8u32, SYSV_CLASS_INTEGER);
+        }
+        return;
+    }
+    if k == TY_ARRAY {
+        let elem = unsafe { (*t).elem };
+        let len = unsafe { (*t).array_len };
+        let esz = type_size(elem, interner);
+        if esz == 0u32 || len == 0u64 {
+            return;
+        }
+        let mut i: u64 = 0u64;
+        while i < len {
+            let eoff = base_off + ((i as u32) * esz);
+            sysv64_classify_fields(mut_view(*pair), elem, eoff, interner, depth + 1u32);
+            i = i + 1u64;
+        }
+        return;
+    }
+    if k == TY_STRUCT || k == TY_TUPLE {
+        let fcnt = unsafe { (*t).field_count };
+        let fields = unsafe { (*t).fields };
+        if (fields as usize) == 0 || fcnt == 0 {
+            return;
+        }
+        let mut fi: usize = 0;
+        while fi < fcnt {
+            let fty = unsafe { *typeid_at(fields, fi) };
+            let foff = base_off + type_field_offset(ty, fi, interner);
+            sysv64_classify_fields(mut_view(*pair), fty, foff, interner, depth + 1u32);
+            fi = fi + 1;
+        }
+        return;
+    }
+    if k == TY_ENUM {
+        let esz = type_size(ty, interner);
+        if esz == 0u32 {
+            return;
+        }
+        if esz <= 8u32 {
+            // The natural alignment of a C enum is its size; a payload in between has the alignment of its type.
+            let al = if (esz & (esz - 1u32)) == 0u32 { esz } else { type_align(ty, interner) };
+            sysv64_merge_leaf(mut_view(*pair), base_off, esz, al, SYSV_CLASS_INTEGER);
+        } else {
+            pair.c0 = SYSV_CLASS_MEMORY;
+            pair.c1 = SYSV_CLASS_MEMORY;
+        }
+        return;
+    }
+    let sz_fallback = type_size(ty, interner);
+    if sz_fallback > 16u32 {
+        pair.c0 = SYSV_CLASS_MEMORY;
+        pair.c1 = SYSV_CLASS_MEMORY;
+    } else if sz_fallback > 0u32 {
+        sysv64_merge_leaf(mut_view(*pair), base_off, sz_fallback, type_align(ty, interner), SYSV_CLASS_INTEGER);
+    }
+}
+
+// A 256-bit vector, alone or as the only field of a struct, tuple or one-element array: one YMM register with AVX.
+fn sysv64_is_vec256(ty: TypeId, interner: view<TypeInterner>, depth: u32) -> bool {
+    if ty.v == 0u32 || depth > 16u32 || type_size(ty, interner) != 32u32 {
+        return false;
+    }
+    let t = type_get(interner, ty);
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_VECTOR || k == TY_MASK {
+        return true;
+    }
+    if k == TY_ARRAY {
+        return (unsafe { (*t).array_len }) == 1u64 && sysv64_is_vec256(unsafe { (*t).elem }, interner, depth + 1u32);
+    }
+    if k != TY_STRUCT && k != TY_TUPLE {
+        return false;
+    }
+    let fields = unsafe { (*t).fields };
+    let fcnt = unsafe { (*t).field_count };
+    if (fields as usize) == 0 {
+        return false;
+    }
+    let mut found = false;
+    let mut fi: usize = 0;
+    while fi < fcnt {
+        let fty = unsafe { *typeid_at(fields, fi) };
+        if type_size(fty, interner) != 0u32 {
+            if !sysv64_is_vec256(fty, interner, depth + 1u32) {
+                return false;
+            }
+            found = true;
+        }
+        fi = fi + 1;
+    }
+    found
+}
+
+// `avx`: AVX is enabled in the function that defines or calls the signature.
+pub fn sysv64_classify_type(ty: TypeId, interner: view<TypeInterner>, avx: bool) -> SysvClassPair {
+    let mut pair = SysvClassPair { c0: SYSV_CLASS_NO_CLASS, c1: SYSV_CLASS_NO_CLASS, size: 0u32 };
+    if ty.v == 0u32 {
+        return pair;
+    }
+    let sz = type_size(ty, interner);
+    pair.size = sz;
+    if sz == 0u32 {
+        return pair;
+    }
+    if avx && sysv64_is_vec256(ty, interner, 0u32) {
+        pair.c0 = SYSV_CLASS_SSE;
+        pair.c1 = SYSV_CLASS_SSEUP;
+        return pair;
+    }
+    if sz > 16u32 {
+        pair.c0 = SYSV_CLASS_MEMORY;
+        pair.c1 = SYSV_CLASS_MEMORY;
+        return pair;
+    }
+    sysv64_classify_fields(mut_view(pair), ty, 0u32, interner, 0u32);
+    if pair.c1 == SYSV_CLASS_SSEUP && pair.c0 != SYSV_CLASS_SSE {
+        pair.c1 = SYSV_CLASS_SSE;
+    }
+    if pair.c0 == SYSV_CLASS_MEMORY || pair.c1 == SYSV_CLASS_MEMORY {
+        pair.c0 = SYSV_CLASS_MEMORY;
+        pair.c1 = SYSV_CLASS_MEMORY;
+    }
+    pair
+}
+
+pub struct SysvAbiSig {
+    pub sig: AbiSig,
+    pub ret_class: SysvClassPair,
+    pub ret_kind: u8,
+    pub ret_reg0: u32,
+    pub ret_reg1: u32,
+    pub al_count: u32,
+    pub is_variadic: bool,
+    pub uses_ymm_args: bool,
+}
+
+// Classifies a `TY_FN` signature under System V AMD64 ABI (AXS-ELFS-010..015, -019).
+pub fn sysv64_classify(
+    fn_ty: *const AxType,
+    interner: *mut TypeInterner,
+    arena: mut_view<Arena>,
+    variadic: bool,
+    avx: bool
+) -> SysvAbiSig {
+    let mut out = SysvAbiSig {
+        sig: abi_sig_empty(),
+        ret_class: SysvClassPair { c0: SYSV_CLASS_NO_CLASS, c1: SYSV_CLASS_NO_CLASS, size: 0u32 },
+        ret_kind: SYSV_RET_VOID,
+        ret_reg0: SYSV64_REG_NONE,
+        ret_reg1: SYSV64_REG_NONE,
+        al_count: 0u32,
+        is_variadic: variadic,
+        uses_ymm_args: false,
+    };
+    if (fn_ty as usize) == 0 || (interner as usize) == 0 {
+        return out;
+    }
+    let mut fty = fn_ty;
+    if (unsafe { (*fty).kind }) == TY_CLOSURE {
+        let fid = unsafe { (*fty).fn_type };
+        if fid.v != 0u32 {
+            fty = unsafe { type_get(view(*interner), fid) as *const AxType };
+            if (fty as usize) == 0 {
+                return out;
+            }
+        }
+    }
+    if (unsafe { (*fty).kind }) != TY_FN {
+        return out;
+    }
+
+    let mut int_idx: u32 = 0u32;
+    let mut sse_idx: u32 = 0u32;
+    let mut stack_off: u32 = 0u32;
+
+    // 1. Return value classification (AXS-ELFS-014..015).
+    let ret_ty = unsafe { (*fty).ret_type };
+    let ret_cls = unsafe { sysv64_classify_type(ret_ty, view(*interner), avx) };
+    out.ret_class = SysvClassPair { c0: ret_cls.c0, c1: ret_cls.c1, size: ret_cls.size };
+    out.sig.ret.ty = ret_ty;
+    let ret_align = unsafe { type_align(ret_ty, view(*interner)) };
+    out.sig.ret.align = if ret_align > 0u32 { ret_align } else { 8u32 };
+
+    if ret_cls.size == 0u32 || (ret_cls.c0 == SYSV_CLASS_NO_CLASS && ret_cls.c1 == SYSV_CLASS_NO_CLASS) {
+        out.ret_kind = SYSV_RET_VOID;
+        out.sig.ret.loc = AbiLoc { kind: ABI_LOC_SYSV_REG, reg: SYSV64_REG_RAX, offset: SYSV64_REG_RAX };
+    } else if ret_cls.c0 == SYSV_CLASS_MEMORY {
+        out.ret_kind = SYSV_RET_SRET;
+        out.ret_reg0 = SYSV64_REG_RDI;
+        int_idx = 1u32; // sret occupies RDI; explicit integer params start at RSI.
+        out.sig.ret.loc = AbiLoc { kind: ABI_LOC_SYSV_SRET, reg: SYSV64_REG_RDI, offset: SYSV64_REG_RDI };
+    } else {
+        let mut r_int: u32 = 0u32;
+        let mut r_sse: u32 = 0u32;
+        let mut rr0: u32 = SYSV64_REG_NONE;
+        let mut rr1: u32 = SYSV64_REG_NONE;
+        if ret_cls.c0 == SYSV_CLASS_INTEGER {
+            rr0 = SYSV64_REG_RAX;
+            r_int = r_int + 1u32;
+        } else if ret_cls.c0 == SYSV_CLASS_SSE {
+            rr0 = SYSV64_REG_XMM0;
+            r_sse = r_sse + 1u32;
+        }
+        if ret_cls.c1 == SYSV_CLASS_INTEGER {
+            let r = if r_int == 0u32 { SYSV64_REG_RAX } else { SYSV64_REG_RDX };
+            if rr0 == SYSV64_REG_NONE { rr0 = r; } else { rr1 = r; }
+            r_int = r_int + 1u32;
+        } else if ret_cls.c1 == SYSV_CLASS_SSE {
+            let r = if r_sse == 0u32 { SYSV64_REG_XMM0 } else { SYSV64_REG_XMM1 };
+            if rr0 == SYSV64_REG_NONE { rr0 = r; } else { rr1 = r; }
+            r_sse = r_sse + 1u32;
+        }
+        out.ret_reg0 = rr0;
+        out.ret_reg1 = rr1;
+        if rr1 == SYSV64_REG_NONE {
+            out.ret_kind = SYSV_RET_REG;
+            let pk = sysv64_pack_reg(rr0, ret_cls.size);
+            out.sig.ret.loc = AbiLoc { kind: ABI_LOC_SYSV_REG, reg: pk, offset: pk };
+        } else {
+            out.ret_kind = SYSV_RET_PAIR;
+            let pk = sysv64_pack_pair(rr0, rr1, ret_cls.size);
+            out.sig.ret.loc = AbiLoc { kind: ABI_LOC_SYSV_PAIR, reg: pk, offset: pk };
+        }
+    }
+
+    // 2. Parameters (AXS-ELFS-010..013).
+    let param_count = unsafe { (*fty).param_count };
+    let ptypes = unsafe { (*fty).param_types };
+    out.sig.arg_count = param_count;
+    out.sig.shadow_space = SYSV64_SHADOW_SPACE;
+    if param_count > 0 {
+        let abytes = lir_mul_usize(param_count, size_of<AbiArg>());
+        out.sig.args = arena_alloc_raw(mut_view(*arena), abytes, align_of<AbiArg>()) as *mut AbiArg;
+    }
+
+    let mut i: usize = 0;
+    while i < param_count {
+        let pty = if (ptypes as usize) != 0 {
+            unsafe { *typeid_at(ptypes, i) }
+        } else {
+            TypeId { v: 0u32 }
+        };
+        let pcls = unsafe { sysv64_classify_type(pty, view(*interner), avx) };
+        let pa_raw = unsafe { type_align(pty, view(*interner)) };
+        let palign = if pa_raw > 8u32 { pa_raw } else { 8u32 };
+        if palign > out.sig.max_arg_align {
+            out.sig.max_arg_align = palign;
+        }
+        let arg_ptr = unsafe { abi_arg_at(out.sig.args, i) };
+        unsafe {
+            (*arg_ptr).ty = pty;
+            (*arg_ptr).align = palign;
+        }
+
+        let mut need_int: u32 = 0u32;
+        let mut need_sse: u32 = 0u32;
+        if pcls.c0 == SYSV_CLASS_INTEGER { need_int = need_int + 1u32; }
+        else if pcls.c0 == SYSV_CLASS_SSE { need_sse = need_sse + 1u32; }
+        if pcls.c1 == SYSV_CLASS_INTEGER { need_int = need_int + 1u32; }
+        else if pcls.c1 == SYSV_CLASS_SSE { need_sse = need_sse + 1u32; }
+
+        let fits_regs =
+            pcls.c0 != SYSV_CLASS_MEMORY &&
+            (int_idx + need_int) <= SYSV64_MAX_GPR_ARGS &&
+            (sse_idx + need_sse) <= SYSV64_MAX_XMM_ARGS;
+
+        if pcls.size == 0u32 || (pcls.c0 == SYSV_CLASS_NO_CLASS && pcls.c1 == SYSV_CLASS_NO_CLASS) {
+            unsafe { (*arg_ptr).loc = sysv64_mem_loc(stack_off, 0u32); }
+        } else if !fits_regs {
+            // AXS-ELFS-007, -013: pass entire argument by copy on the stack without consuming any regs.
+            stack_off = sysv64_align_up_u32(stack_off, palign);
+            unsafe { (*arg_ptr).loc = sysv64_mem_loc(stack_off, pcls.size); }
+            stack_off = stack_off + sysv64_align_up_u32(pcls.size, 8u32);
+        } else {
+            let mut ar0: u32 = SYSV64_REG_NONE;
+            let mut ar1: u32 = SYSV64_REG_NONE;
+            if pcls.c0 == SYSV_CLASS_INTEGER {
+                ar0 = SYSV64_ARG_REGS[int_idx as usize];
+                int_idx = int_idx + 1u32;
+            } else if pcls.c0 == SYSV_CLASS_SSE {
+                ar0 = SYSV64_ARG_XMM_REGS[sse_idx as usize];
+                sse_idx = sse_idx + 1u32;
+            }
+            if pcls.c1 == SYSV_CLASS_INTEGER {
+                let r = SYSV64_ARG_REGS[int_idx as usize];
+                int_idx = int_idx + 1u32;
+                if ar0 == SYSV64_REG_NONE { ar0 = r; } else { ar1 = r; }
+            } else if pcls.c1 == SYSV_CLASS_SSE {
+                let r = SYSV64_ARG_XMM_REGS[sse_idx as usize];
+                sse_idx = sse_idx + 1u32;
+                if ar0 == SYSV64_REG_NONE { ar0 = r; } else { ar1 = r; }
+            }
+            if ar1 == SYSV64_REG_NONE {
+                if pcls.size == 32u32 {
+                    out.uses_ymm_args = true;
+                }
+                let pk = sysv64_pack_reg(ar0, pcls.size);
+                unsafe {
+                    (*arg_ptr).loc = AbiLoc { kind: ABI_LOC_SYSV_REG, reg: pk, offset: pk };
+                }
+            } else {
+                let pk = sysv64_pack_pair(ar0, ar1, pcls.size);
+                unsafe {
+                    (*arg_ptr).loc = AbiLoc { kind: ABI_LOC_SYSV_PAIR, reg: pk, offset: pk };
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    out.al_count = sse_idx;
+    out.sig.stack_args_size = stack_off;
+    out
+}
+
+// Lowers a function body targeting `x86_64-linux` (ADR-0068 D2):
+// - If `fn_ty` is `extern "C"` / `extern "system"`, its entry parameters and return use SysV64.
+// - Otherwise (plain Axiom `fn`), its entry parameters and return keep the Axiom/Win64 convention.
+// - Every outgoing `LIR_INST_CALL` is classified independently: SysV64 if the callee type has
+//   `abi = "C" | "system"`, Axiom/Win64 otherwise.
+pub fn lir_lower_sysv64_abi_in_arena(
+    body: *mut LirBody,
+    interner: *mut TypeInterner,
+    str_in: *const StrInterner,
+    fn_ty: *const AxType,
+    arena: mut_view<Arena>
+) -> u32 {
+    if (body as usize) == 0 {
+        return 0u32;
+    }
+    let def_is_sysv = if (interner as usize) != 0 {
+        unsafe { sysv64_fn_ty_is_sysv(fn_ty, view(*interner), str_in) }
+    } else {
+        false
+    };
+
+    let avx = ((unsafe { (*body).frame_req.target_features }) & SYSV_FEAT_AVX) != 0u64;
+    let def_win_sig = win64_classify(fn_ty, interner, mut_view(*arena));
+    let def_sysv_sig = if def_is_sysv {
+        sysv64_classify(fn_ty, interner, mut_view(*arena), false, avx)
+    } else {
+        SysvAbiSig {
+            sig: abi_sig_empty(),
+            ret_class: SysvClassPair { c0: SYSV_CLASS_NO_CLASS, c1: SYSV_CLASS_NO_CLASS, size: 0u32 },
+            ret_kind: SYSV_RET_NONE,
+            ret_reg0: SYSV64_REG_NONE,
+            ret_reg1: SYSV64_REG_NONE,
+            al_count: 0u32,
+            is_variadic: false,
+            uses_ymm_args: false,
+        }
+    };
+
+    let mut max_align: u32 = if def_is_sysv {
+        def_sysv_sig.sig.max_arg_align
+    } else {
+        def_win_sig.max_arg_align
+    };
+    let mut max_outgoing: u32 = 0u32;
+
+    let def_ret_pack: u32 = if def_is_sysv {
+        ((def_sysv_sig.ret_kind as u32) & 0xFFu32) |
+        (((def_sysv_sig.ret_reg0 as u32) & 0xFFu32) << 8u32) |
+        (((def_sysv_sig.ret_reg1 as u32) & 0xFFu32) << 16u32) |
+        (((def_sysv_sig.ret_class.size as u32) & 0xFFu32) << 24u32)
+    } else {
+        0u32
+    };
+
+    unsafe {
+        (*body).frame_req.requires_16_byte_alignment = true;
+        if (*body).frame_req.max_slot_align > max_align {
+            max_align = (*body).frame_req.max_slot_align;
+        }
+        let scnt = (*body).slot_count;
+        let slots = (*body).slots;
+        if (slots as usize) != 0 && (interner as usize) != 0 {
+            let mut si: usize = 0;
+            while si < scnt {
+                let sp = lir_slot_at(slots, si);
+                let sty_v = (*sp).ty.v;
+                if win64_is_vector_type((TypeId { v: sty_v }), view(*interner)) || win64_is_mask_type((TypeId { v: sty_v }), view(*interner)) {
+                    let va = win64_vector_slot_align(TypeId { v: sty_v }, view(*interner));
+                    if va > (*sp).align {
+                        (*sp).align = va;
+                    }
+                    if va > max_align {
+                        max_align = va;
+                    }
+                }
+                si = si + 1;
+            }
+        }
+    }
+
+    let bb_count = unsafe { (*body).bb_count };
+    let bbs = unsafe { (*body).bbs };
+    let mut b: usize = 0;
+    while b < bb_count {
+        let bb = unsafe { lir_bb_at(bbs, b) };
+        let inst_count = unsafe { (*bb).inst_count };
+        let insts = unsafe { (*bb).insts };
+        let mut i: usize = 0;
+        while i < inst_count {
+            let inst = unsafe { lir_inst_at(insts, i) };
+            let kind = unsafe { (*inst).kind };
+
+            if kind == LIR_INST_ABI_ARG {
+                let idx = unsafe { (*inst).index as usize };
+                let dest_v = unsafe { (*inst).dest.v };
+                if dest_v != LIR_VREG_NONE {
+                    if def_is_sysv {
+                        if idx < def_sysv_sig.sig.arg_count {
+                            let arg_p = unsafe { abi_arg_at(def_sysv_sig.sig.args, idx) };
+                            unsafe {
+                                (*inst).loc_kind = (*arg_p).loc.kind;
+                                (*inst).loc_reg_or_offset = (*arg_p).loc.reg;
+                                (*inst).bit_width = if (*arg_p).loc.kind == ABI_LOC_SYSV_MEM_ARG { (*arg_p).loc.offset } else { 0u32 };
+                            }
+                        }
+                    } else if idx < def_win_sig.arg_count {
+                        let arg_p = unsafe { abi_arg_at(def_win_sig.args, idx) };
+                        let mut loc_k = unsafe { (*arg_p).loc.kind };
+                        let loc_ro = unsafe { abi_loc_reg_or_offset(view((*arg_p).loc)) };
+                        if loc_k == ABI_LOC_INDIRECT && (interner as usize) != 0 {
+                            let vcnt = unsafe { (*body).vreg_count };
+                            let vregs = unsafe { (*body).vregs };
+                            if (vregs as usize) != 0 && (dest_v as usize) < vcnt {
+                                let vp = unsafe { lir_vreg_at(vregs, dest_v as usize) };
+                                let vty = unsafe { (*vp).ty.v };
+                                let t_usize_v = unsafe { (*interner).t_usize.v };
+                                if vty != 0u32 && vty == t_usize_v {
+                                    loc_k = if unsafe { abi_loc_is_indirect_in_reg(view((*arg_p).loc)) } {
+                                        ABI_LOC_REG
+                                    } else {
+                                        ABI_LOC_STACK
+                                    };
+                                }
+                            }
+                        }
+                        unsafe {
+                            (*inst).loc_kind = loc_k;
+                            (*inst).loc_reg_or_offset = loc_ro;
+                        }
+                    }
+                } else {
+                    let mut call_inst: *mut LirInst = 0 as *mut LirInst;
+                    let mut j: usize = i + 1;
+                    while j < inst_count {
+                        let cand = unsafe { lir_inst_at(insts, j) };
+                        if (unsafe { (*cand).kind }) == LIR_INST_CALL {
+                            call_inst = cand;
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                    if (call_inst as usize) != 0 && (interner as usize) != 0 {
+                        let callee_ty_id = unsafe { (*call_inst).callee_ty };
+                        let callee = unsafe { type_get(view(*interner), callee_ty_id) as *const AxType };
+                        if (callee as usize) != 0 {
+                            let c_is_sysv = unsafe { sysv64_fn_ty_is_sysv(callee, view(*interner), str_in) };
+                            if c_is_sysv {
+                                let csig = sysv64_classify(callee, interner, mut_view(*arena), false, avx);
+                                if idx < csig.sig.arg_count {
+                                    let carg_p = unsafe { abi_arg_at(csig.sig.args, idx) };
+                                    unsafe {
+                                        (*inst).loc_kind = (*carg_p).loc.kind;
+                                        (*inst).loc_reg_or_offset = (*carg_p).loc.reg;
+                                        (*inst).bit_width = if (*carg_p).loc.kind == ABI_LOC_SYSV_MEM_ARG { (*carg_p).loc.offset } else { 0u32 };
+                                    }
+                                }
+                                if csig.sig.max_arg_align > max_align {
+                                    max_align = csig.sig.max_arg_align;
+                                }
+                                if csig.sig.stack_args_size > max_outgoing {
+                                    max_outgoing = csig.sig.stack_args_size;
+                                }
+                            } else {
+                                let call_sig = win64_classify(callee, interner, mut_view(*arena));
+                                if idx < call_sig.arg_count {
+                                    let carg_p = unsafe { abi_arg_at(call_sig.args, idx) };
+                                    let mut loc_k = unsafe { (*carg_p).loc.kind };
+                                    let loc_ro = unsafe { abi_loc_reg_or_offset(view((*carg_p).loc)) };
+                                    let val_v = unsafe { (*inst).val.v };
+                                    if loc_k == ABI_LOC_INDIRECT {
+                                        let vcnt = unsafe { (*body).vreg_count };
+                                        let vregs = unsafe { (*body).vregs };
+                                        if (vregs as usize) != 0 && (val_v as usize) < vcnt {
+                                            let vp = unsafe { lir_vreg_at(vregs, val_v as usize) };
+                                            let vty = unsafe { (*vp).ty.v };
+                                            let t_usize_v = unsafe { (*interner).t_usize.v };
+                                            if vty != 0u32 && vty == t_usize_v {
+                                                loc_k = if unsafe { abi_loc_is_indirect_in_reg(view((*carg_p).loc)) } {
+                                                    ABI_LOC_REG
+                                                } else {
+                                                    ABI_LOC_STACK
+                                                };
+                                            }
+                                        }
+                                    }
+                                    unsafe {
+                                        (*inst).loc_kind = loc_k;
+                                        (*inst).loc_reg_or_offset = loc_ro;
+                                    }
+                                }
+                                let outgoing = call_sig.shadow_space + call_sig.stack_args_size;
+                                if call_sig.max_arg_align > max_align {
+                                    max_align = call_sig.max_arg_align;
+                                }
+                                if outgoing > max_outgoing {
+                                    max_outgoing = outgoing;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if kind == LIR_INST_CALL {
+                if (interner as usize) != 0 {
+                    let callee_ty_id = unsafe { (*inst).callee_ty };
+                    let callee = unsafe { type_get(view(*interner), callee_ty_id) as *const AxType };
+                    if (callee as usize) != 0 && unsafe { sysv64_fn_ty_is_sysv(callee, view(*interner), str_in) } {
+                        let csig = sysv64_classify(callee, interner, mut_view(*arena), false, avx);
+                        let mut flags = csig.al_count & SYSV_CALL_AL_MASK;
+                        if csig.ret_kind == SYSV_RET_SRET {
+                            flags = flags | SYSV_CALL_FLAG_SRET;
+                        }
+                        if csig.is_variadic {
+                            flags = flags | SYSV_CALL_FLAG_VARIADIC;
+                        }
+                        if csig.uses_ymm_args {
+                            flags = flags | SYSV_CALL_FLAG_YMM;
+                        }
+                        // Encode call return class/regs in `index` so isel can store register-returned
+                        // aggregates (size 3/5/6/7/9..16) straight to `[dst_addr]` even when
+                        // LirBuilder omitted `LIR_INST_ABI_RESULT`.
+                        let ret_pack = ((csig.ret_kind as u32) & 0xFFu32) |
+                                       (((csig.ret_reg0 as u32) & 0xFFu32) << 8u32) |
+                                       (((csig.ret_reg1 as u32) & 0xFFu32) << 16u32) |
+                                       (((csig.ret_class.size as u32) & 0xFFu32) << 24u32);
+                        unsafe {
+                            (*inst).loc_kind = ABI_KIND_SYSV64 as u32;
+                            (*inst).loc_reg_or_offset = flags;
+                            (*inst).index = ret_pack;
+                        }
+                        if csig.sig.stack_args_size > max_outgoing {
+                            max_outgoing = csig.sig.stack_args_size;
+                        }
+                    } else if (callee as usize) != 0 {
+                        let call_sig = win64_classify(callee, interner, mut_view(*arena));
+                        let outgoing = call_sig.shadow_space + call_sig.stack_args_size;
+                        if outgoing > max_outgoing {
+                            max_outgoing = outgoing;
+                        }
+                    }
+                }
+            } else if kind == LIR_INST_ABI_RESULT {
+                let mut call_inst: *mut LirInst = 0 as *mut LirInst;
+                let mut j: usize = i;
+                while j > 0 {
+                    let cand = unsafe { lir_inst_at(insts, j - 1) };
+                    if (unsafe { (*cand).kind }) == LIR_INST_CALL {
+                        call_inst = cand;
+                        break;
+                    }
+                    j = j - 1;
+                }
+                if (call_inst as usize) != 0 && (interner as usize) != 0 {
+                    let callee_ty_id = unsafe { (*call_inst).callee_ty };
+                    let callee = unsafe { type_get(view(*interner), callee_ty_id) as *const AxType };
+                    if (callee as usize) != 0 && unsafe { sysv64_fn_ty_is_sysv(callee, view(*interner), str_in) } {
+                        let csig = sysv64_classify(callee, interner, mut_view(*arena), false, avx);
+                        unsafe {
+                            (*inst).loc_kind = csig.sig.ret.loc.kind;
+                            (*inst).loc_reg_or_offset = csig.sig.ret.loc.reg;
+                        }
+                    } else if (callee as usize) != 0 {
+                        let call_sig = win64_classify(callee, interner, mut_view(*arena));
+                        let loc_k = call_sig.ret.loc.kind;
+                        let loc_ro = abi_loc_reg_or_offset(view(call_sig.ret.loc));
+                        unsafe {
+                            (*inst).loc_kind = loc_k;
+                            (*inst).loc_reg_or_offset = loc_ro;
+                        }
+                    }
+                } else if def_is_sysv {
+                    unsafe {
+                        (*inst).loc_kind = def_sysv_sig.sig.ret.loc.kind;
+                        (*inst).loc_reg_or_offset = def_sysv_sig.sig.ret.loc.reg;
+                    }
+                } else {
+                    let loc_k = def_win_sig.ret.loc.kind;
+                    let loc_ro = abi_loc_reg_or_offset(view(def_win_sig.ret.loc));
+                    unsafe {
+                        (*inst).loc_kind = loc_k;
+                        (*inst).loc_reg_or_offset = loc_ro;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+
+    // Reserve at least 32 bytes for Axiom shadow space if this function is Axiom-convention or makes any Axiom call.
+    if !def_is_sysv && max_outgoing < def_win_sig.shadow_space {
+        max_outgoing = def_win_sig.shadow_space;
+    }
+    unsafe {
+        (*body).frame_req.max_outgoing_args_bytes = max_outgoing;
+        if max_align > (*body).frame_req.max_slot_align {
+            (*body).frame_req.max_slot_align = max_align;
+        }
+        if max_align >= WIN64_VEC256_ALIGN {
+            (*body).frame_req.requires_32_byte_alignment = true;
+        }
+    }
+    def_ret_pack
+}
