@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T558a]
 priority: 20
-status: doing
+status: done
 attempts: 1
 paths: [compiler/own, compiler/own_mir_verify, compiler/mir/drop.ax, compiler/verify, compiler/driver/pipeline.ax, compiler/driver/stages/frontend.ax, tests/ui/nested_generic_time]
 spec: [spec/SPEC-12-drop.md, spec/SPEC-76-performance-contract.md]
 covers: []
 started: 2026-12-28 06:03:32
-agent: T595-impl
+finished: 2026-12-28 07:47:30
 ---
 # T595 — E14.6 — The own stage is exponential on nested generic instances
 
@@ -45,3 +45,4 @@ A small valid program can hang `check`. At HEAD `ca4bba63`, with `@derive(Copy) 
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-28 06:03:32 started (attempt 1) T595-impl
+- 2026-12-28 07:47:30 accepted by QA -> done
