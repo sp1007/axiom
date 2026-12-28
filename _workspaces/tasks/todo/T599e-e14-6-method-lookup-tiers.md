@@ -6,7 +6,7 @@ owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
 gate_model: sonnet
-depends: [T559a, T799g, T558i, T558e]
+depends: [T559a, T799g, T558i, T558e, T559e]
 priority: 14
 status: todo
 attempts: 0
@@ -50,3 +50,4 @@ fn main() -> i32 { let w = W<i32> { v: 1 }; w.go() }        // the receiver type
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225, ADR-0069; found by the check of T559a and by the orchestrator)
+- 2026-12-28 architect: depends += T559e (derived `Debug`/`Default`/`Serialize`/`Deserialize` still use ordinary lookup; inherent-first would silently change what they call)
