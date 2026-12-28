@@ -36,7 +36,7 @@ Finding E: the cause in the check report fits the code (`DropNeedsCache.states` 
 
 ## Checks
 
-`taskctl.py lint` and `validate`: OK (993 tasks). `reqcov.py --strict`: COVERAGE OK. `harness_check.py`: `HARNESS OK` with its search for stray `_workspaces` directories left out: that walk of the disk took longer than 3 minutes on the busy machine; the full run was still going when this was written.
+`taskctl.py lint` and `validate`: OK (993 tasks). `reqcov.py --strict`: COVERAGE OK. `harness_check.py`: `HARNESS OK` (full run; slow on the busy machine).
 
 ## Files changed
 

@@ -1,5 +1,7 @@
 Xem CLAUDE.md
 
+Khi chạy trong Codex, đọc thêm [CODEX.md](CODEX.md) để chọn model và điều phối agent.
+
 ## Quy tắc chọn model khi chạy trong Antigravity
 
 Do các model Gemini 4 dùng chung bể quota trong khi dự án đã có đặc tả (`SPEC-*`/`ADR-*`), oracle và bộ kiểm định tự động chặt chẽ, áp dụng phân tầng 3 mức để tối ưu chất lượng/quota:

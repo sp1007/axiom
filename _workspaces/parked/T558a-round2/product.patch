@@ -1,0 +1,3438 @@
+diff --git a/compiler/driver/pipeline.ax b/compiler/driver/pipeline.ax
+index c16a9ac0..4639ab71 100644
+--- a/compiler/driver/pipeline.ax
++++ b/compiler/driver/pipeline.ax
+@@ -6564,6 +6564,18 @@ fn pipe_build_item_body(
+         let _ = bt_add(mut_view(*ctx), BT_MIR, tb);
+         return body;
+     }
++    // T558a (SPEC-10 AXS-OWN-003): a generic body was checked under its `Copy` bounds only; repeat the move check on each
++    // concrete instance, as `run` does.
++    if (unsafe { (*it).span.file.v }) == 0xFFFFFFFEu32 || (unsafe { (*it).symbol.v }) >= 0x08000000u32 {
++        session_mark_body_copy_locals(view(ctx.sess), unsafe { mut_view(*body) }, view(ctx.thir));
++        own_check_init_only(
++            it as *const HirItem,
++            unsafe { mut_view(*body) },
++            view(ctx.thir),
++            mut_view(ctx.sess.diag_sink),
++            view(ctx.sess.interner)
++        );
++    }
+     backend_promote_const_aggregates(unsafe { mut_view(*body) }, view(ctx.thir));
+     tb = bt_add(mut_view(*ctx), BT_MIR, tb);
+     if run_drop_elab {
+diff --git a/compiler/mir/drop.ax b/compiler/mir/drop.ax
+index aaac6cce..a9454f24 100644
+--- a/compiler/mir/drop.ax
++++ b/compiler/mir/drop.ax
+@@ -70,7 +70,7 @@ use compiler.types.types.intern_view_ty
+ use compiler.types.types.ptr_itemmap_get
+ use compiler.types.types.thir_get_item_type
+ use compiler.types.types.type_get
+-use compiler.types.types.type_is_copy
++use compiler.types.types.type_copy_facts
+ use compiler.types.types.typeid_at
+ use compiler.types.types.typeid_ptr_at
+ use compiler.types.types.u32_at
+@@ -617,8 +617,7 @@ fn drop_copy_fill(c: *mut DropNeedsCache, thir: view<Thir>, str_in: view<StrInte
+     while v < n {
+         let t = drop_type_get(thir, TypeId { v: v as u32 });
+         if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_STRUCT {
+-            let is_copy = type_is_copy(TypeId { v: v as u32 }, thir, str_in);
+-            let st: u8 = if is_copy { 1u8 } else { 2u8 };
++            let st: u8 = if drop_type_may_copy(v as u32, thir, str_in) { 1u8 } else { 2u8 };
+             unsafe {
+                 *((((*c).copy_states) as usize + v) as *mut u8) = st;
+             }
+@@ -630,6 +629,13 @@ fn drop_copy_fill(c: *mut DropNeedsCache, thir: view<Thir>, str_in: view<StrInte
+     }
+ }
+ 
++// T558a: in a generic body `W<T>` counts as Copy here when only `T` decides it, as `T` itself needs no drop there; the
++// concrete type decides after monomorphization, where no parameter is left.
++fn drop_type_may_copy(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
++    let f = type_copy_facts(TypeId { v: ty_v }, thir, str_in, false);
++    f.ok
++}
++
+ // T454a: is the struct type `ty_v` Copy? It gives the same answer with or without a string interner,
+ // provided a caller with one used this THIR before (drop elaboration always runs before the verifier).
+ fn drop_struct_is_copy(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>, cache: *mut DropNeedsCache) -> bool {
+@@ -637,7 +643,7 @@ fn drop_struct_is_copy(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>, c
+         if (cache as usize) != 0 {
+             drop_copy_fill(cache, thir, str_in);
+         }
+-        return type_is_copy(TypeId { v: ty_v }, thir, str_in);
++        return drop_type_may_copy(ty_v, thir, str_in);
+     }
+     if (cache as usize) != 0 {
+         let idx = ty_v as usize;
+@@ -651,7 +657,7 @@ fn drop_struct_is_copy(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>, c
+             }
+         }
+     }
+-    type_is_copy(TypeId { v: ty_v }, thir, str_in)
++    drop_type_may_copy(ty_v, thir, str_in)
+ }
+ 
+ fn mir_type_needs_drop_cached(
+diff --git a/compiler/own/init.ax b/compiler/own/init.ax
+index 999d4bc3..b2fa20d9 100644
+--- a/compiler/own/init.ax
++++ b/compiler/own/init.ax
+@@ -10,6 +10,7 @@ use compiler.kernel.id.FileId
+ use compiler.kernel.id.TypeId
+ use compiler.kernel.interner.StrInterner
+ use compiler.kernel.interner.StrView
++use compiler.kernel.interner.interner_get
+ use compiler.source.span.Span
+ use compiler.diag.code.AX_INIT_USE_UNINIT
+ use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
+@@ -25,7 +26,9 @@ use compiler.diag.emitter.diag_sink_report
+ use compiler.hir.hir.HIR_ITEM_FN
+ use compiler.hir.hir.HirItem
+ use compiler.hir.hir.HirParam
++use compiler.hir.hir.HirGenericParams
+ use compiler.types.types.CAP_MOVE
++use compiler.types.types.CAP_COPY
+ use compiler.types.types.CAP_MUT_VIEW
+ use compiler.types.types.CAP_VIEW
+ use compiler.types.types.ClosureCapture
+@@ -40,10 +43,29 @@ use compiler.types.types.TY_STRUCT
+ use compiler.types.types.TY_TUPLE
+ use compiler.types.types.TY_COROUTINE
+ use compiler.types.types.TY_UNIT
++use compiler.types.types.AxType
+ use compiler.types.types.Thir
+ use compiler.types.types.mul_usize
+ use compiler.types.types.type_get
+-use compiler.types.types.type_is_copy
++use compiler.types.types.type_copy_facts
++use compiler.types.types.thir_get_orig_item_name
++use compiler.types.types.ptr_u32map_get
++use compiler.types.types.ptr_u32map_insert
++use compiler.own.move.own_local_is_item
++use compiler.own.move.own_value_is_copy
++use compiler.own.move.OWN_ITEM_REACH_KEY
++use compiler.own.move.OWN_ITEM_SIG_KEY
++use compiler.own.move.OWN_ITEM_CAPS_KEY
++use compiler.types.types.type_param_copy_bit
++use compiler.types.types.ptr_itemmap_get
++use compiler.types.types.thir_get_item_type
++use compiler.types.types.simd_sv_is
++use compiler.types.check.reflect.RflBuf
++use compiler.types.check.reflect.rfl_buf_new
++use compiler.types.check.reflect.rfl_buf_push_lit
++use compiler.types.check.reflect.rfl_buf_push_sv
++use compiler.types.check.reflect.rfl_fmt_type
++use compiler.traits.solver.copy_param_count
+ use compiler.types.types.typeid_at
+ use compiler.types.types.typeid_ptr_at
+ use compiler.types.types.usize_at
+@@ -127,14 +149,13 @@ use compiler.own.move.path_ctx_init
+ use compiler.own.move.path_child
+ use compiler.own.move.path_node_at
+ use compiler.own.move.ptr_copy_nonoverlapping
++use compiler.own.move.own_copy_scope_of
++use compiler.own.move.own_set_copy_scope
+ use compiler.own.move.update_parent
+ use compiler.diag.code.AX_CAP_OUTLIVES_OWNER
+ use compiler.kernel.id.StrId
+-use compiler.kernel.interner.interner_get
+ use compiler.mir.mir.MIR_VIEW_UNKNOWN
+ use compiler.types.types.TY_FN
+-use compiler.types.types.ptr_itemmap_get
+-use compiler.types.types.thir_get_item_type
+ use compiler.types.types.thir_get_mono_engine
+ use compiler.types.types.thir_is_mono_prepared
+ use compiler.traits.mono.MonoEngine
+@@ -408,7 +429,7 @@ fn own_operand_is_indexed_copy_read(
+     if ty.v == 0u32 {
+         return false;
+     }
+-    unsafe { type_is_copy(TypeId { v: ty.v }, view(*thir), view(*str_in)) }
++    unsafe { own_value_is_copy(TypeId { v: ty.v }, op.place.local.v, view(*thir), view(*str_in)) }
+ }
+ 
+ pub fn own_check_use(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
+@@ -633,7 +654,7 @@ pub fn own_visit_bb(v: mut_view<OwnVisitor>, bb: view<MirBb>) {
+                             }
+                             ci = ci + 1;
+                         }
+-                        if !has_move {
++                        if !has_move && !(unsafe { own_local_is_item(view(*v.thir), flocal as u32) }) {
+                             moves_callee = false;
+                         }
+                     } else if t_kind == TY_PARAM {
+@@ -1002,7 +1023,7 @@ fn own_bits_visit_bb(
+                             }
+                             ci = ci + 1;
+                         }
+-                        if !has_move {
++                        if !has_move && !own_local_is_item(thir, flocal as u32) {
+                             moves_callee = false;
+                         }
+                     } else if t_kind == TY_PARAM {
+@@ -1279,12 +1300,628 @@ fn own_check_exact_fallback(
+     }
+ }
+ 
++// T558a: the MIR of a generic body is built without its `T: Copy` bounds, so arrays that hold a parameter are read
++// with MOVE. Rewrites those whose type is `Copy` in this scope to COPY (SPEC-10 AXS-OWN-003), as for a concrete
++// array of `Copy` elements; the untyped move checks of the MIR verifier depend on the operand kind.
++fn own_scope_fix_operand(op: *mut MirOperand, body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>) {
++    if (unsafe { (*op).kind }) != MIR_OP_MOVE {
++        return;
++    }
++    let ty = unsafe { own_place_type(body, thir, view((*op).place)) };
++    let l = unsafe { (*op).place.local.v };
++    let is_cp = own_value_is_copy(TypeId { v: ty.v }, l, thir, str_in);
++    if ty.v != 0u32 && is_cp {
++        unsafe { (*op).kind = MIR_OP_COPY; }
++    }
++}
++
++fn own_scope_fix_body(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>) {
++    let mut b: usize = 0;
++    while b < body.bb_count {
++        let bb = unsafe { mir_bb_at(body.bbs, b) };
++        let sc = unsafe { (*bb).stmt_count };
++        let mut s: usize = 0;
++        while s < sc {
++            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
++            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
++                let k = unsafe { (*st).rvalue.kind };
++                if k == MIR_RVALUE_USE || k == MIR_RVALUE_REPEAT || k == MIR_RVALUE_CAST {
++                    own_scope_fix_operand(unsafe { address_of_mut((*st).rvalue.use_op) }, body, thir, str_in);
++                } else if k == MIR_RVALUE_AGGREGATE {
++                    let oc = unsafe { (*st).rvalue.operand_count };
++                    let mut i: usize = 0;
++                    while i < oc {
++                        own_scope_fix_operand(unsafe { mir_op_at((*st).rvalue.operands, i) }, body, thir, str_in);
++                        i = i + 1;
++                    }
++                }
++            }
++            s = s + 1;
++        }
++        if (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
++            let ac = unsafe { (*bb).terminator.arg_count };
++            let mut a: usize = 0;
++            while a < ac {
++                own_scope_fix_operand(unsafe { mir_op_at((*bb).terminator.args, a) }, body, thir, str_in);
++                a = a + 1;
++            }
++        }
++        b = b + 1;
++    }
++}
++
++// Definite initialization and move check of one body. T558a: a `T: Copy` bound of the function (or of its impl) makes
++// `T` `Copy` during this check only.
+ pub fn own_check_init_only(
+     it: *const HirItem,
+     body: mut_view<MirBody>,
+     thir: view<Thir>,
+     sink: mut_view<DiagSink>,
+     str_in: view<StrInterner>
++) {
++    let orig = own_instance_origin(it, thir);
++    if (orig as usize) != 0 {
++        let mut args: [32]u32 = [0u32; 32];
++        let bad_v = own_instance_bad_arg(orig, it, thir, str_in, mut_view(args));
++        if bad_v != 0u32 {
++            own_check_bad_instance(orig, it, mut_view(*body), thir, mut_view(*sink), str_in, bad_v, view(args));
++            return;
++        }
++    }
++    let scope = own_copy_scope_of(it, thir);
++    if scope != 0u32 {
++        own_set_copy_scope(thir, scope);
++        own_find_item_locals(it, view(*body), thir);
++        own_scope_fix_body(view(*body), thir, str_in);
++    }
++    own_check_init_in_scope(it, mut_view(*body), thir, mut_view(*sink), str_in);
++    if scope != 0u32 {
++        own_set_copy_scope(thir, 0u32);
++        own_free_item_locals(view(*body), thir);
++    }
++    own_check_copied_captures(view(*body), thir, mut_view(*sink), str_in);
++}
++
++// Does the type mention the first generic parameter?
++fn own_mentions_first(thir: view<Thir>, ty_v: u32, depth: usize) -> bool {
++    let t = type_get(view(thir.interner), TypeId { v: ty_v });
++    if ty_v == 0u32 || (t as usize) == 0 || depth > 16 {
++        return false;
++    }
++    let k = unsafe { (*t).kind };
++    if k == TY_PARAM {
++        return (unsafe { (*t).param_index }) == 0u32;
++    }
++    if k == TY_CLOSURE {
++        return true;
++    }
++    if (unsafe { own_mentions_first(thir, (*t).pointee.v, depth + 1) || own_mentions_first(thir, (*t).elem.v, depth + 1) }) {
++        return true;
++    }
++    let is_tuple = k == TY_TUPLE;
++    let items = if is_tuple { unsafe { (*t).fields } } else { unsafe { (*t).args } };
++    let n = if is_tuple { unsafe { (*t).field_count } } else { unsafe { (*t).arg_count } };
++    let mut prev: u32 = 0u32;
++    let mut i: usize = 0;
++    while i < n && (items as usize) != 0 {
++        let a_v = unsafe { (*typeid_at(items, i)).v };
++        if a_v != prev && own_mentions_first(thir, a_v, depth + 1) {
++            return true;
++        }
++        prev = a_v;
++        i = i + 1;
++    }
++    false
++}
++
++unsafe fn own_byte_at(base: *mut u8, idx: usize) -> *mut u8 {
++    ((base as usize) + idx) as *mut u8
++}
++
++// Marks the local of `op` (a place) when its type can hold an associated type; true when that is new.
++fn own_mark_item(marks: *mut u8, op: *const MirOperand, body: view<MirBody>, thir: view<Thir>) -> bool {
++    if (unsafe { (*op).kind }) != MIR_OP_COPY && (unsafe { (*op).kind }) != MIR_OP_MOVE {
++        return false;
++    }
++    own_mark_item_local(marks, unsafe { (*op).place.local.v }, body, thir)
++}
++
++fn own_mark_item_local(marks: *mut u8, l: u32, body: view<MirBody>, thir: view<Thir>) -> bool {
++    if (l as usize) >= body.local_count || (unsafe { *own_byte_at(marks, l as usize) }) != 0u8 ||
++       !own_mentions_first(thir, unsafe { (*mir_local_at(body.locals, l as usize)).ty.v }, 0) {
++        return false;
++    }
++    unsafe { *own_byte_at(marks, l as usize) = 1u8; }
++    true
++}
++
++fn own_op_is_item(marks: *mut u8, op: *const MirOperand, body: view<MirBody>) -> bool {
++    let k = unsafe { (*op).kind };
++    let l = (unsafe { (*op).place.local.v }) as usize;
++    (k == MIR_OP_COPY || k == MIR_OP_MOVE) && l < body.local_count && (unsafe { *own_byte_at(marks, l) }) != 0u8
++}
++
++// The kind of the type of a place operand's local; `ret_first`: it is a function whose result mentions the first parameter.
++fn own_op_local_kind(op: *const MirOperand, body: view<MirBody>, thir: view<Thir>, ret_first: mut_view<bool>) -> u8 {
++    *ret_first = false;
++    let k = unsafe { (*op).kind };
++    let l = (unsafe { (*op).place.local.v }) as usize;
++    if (k != MIR_OP_COPY && k != MIR_OP_MOVE) || l >= body.local_count {
++        return TY_UNIT;
++    }
++    let t = type_get(view(thir.interner), TypeId { v: unsafe { (*mir_local_at(body.locals, l)).ty.v } });
++    if (t as usize) == 0 {
++        return TY_UNIT;
++    }
++    let tk = unsafe { (*t).kind };
++    if tk == TY_FN || tk == TY_CLOSURE {
++        *ret_first = own_mentions_first(thir, unsafe { (*t).ret_type.v }, 0);
++    }
++    tk
++}
++
++fn own_mark_call_items(marks: *mut u8, t: view<MirTerminator>, body: view<MirBody>, thir: view<Thir>) -> bool {
++    let mut ch = false;
++    let mut sig: u32 = 0u32;
++    let mut res = false;
++    if t.func.kind == MIR_OP_CONST {
++        let sp = ptr_u32map_get(view(thir.copy_scopes), (t.func.constant.sym.v as usize) | OWN_ITEM_SIG_KEY);
++        if (sp as usize) != 0 {
++            sig = unsafe { *sp };
++        }
++        res = (sig & 1u32) != 0u32;
++    } else {
++        let _ = own_op_local_kind(address_of_operand(view(t.func)), body, thir, mut_view(res));
++        res = res || own_op_is_item(marks, address_of_operand(view(t.func)), body);
++    }
++    let mut any = false;
++    let mut i: usize = 0;
++    while i < t.arg_count {
++        let op = unsafe { mir_op_at(t.args, i) as *const MirOperand };
++        if i < 31 && (sig & (2u32 << (i as u32))) != 0u32 && own_mark_item(marks, op, body, thir) {
++            ch = true;
++        }
++        let mut from_fn = false;
++        let _ = own_op_local_kind(op, body, thir, mut_view(from_fn));
++        if from_fn || own_op_is_item(marks, op, body) {
++            any = true;
++        }
++        i = i + 1;
++    }
++    if (res || any) && own_mark_item_local(marks, t.destination.local.v, body, thir) {
++        ch = true;
++    }
++    // The callee can store what it got through a `mut_view`.
++    i = 0;
++    while any && i < t.arg_count {
++        let op = unsafe { mir_op_at(t.args, i) as *const MirOperand };
++        let mut from_fn = false;
++        if own_op_local_kind(op, body, thir, mut_view(from_fn)) == TY_MUT_VIEW && own_mark_item(marks, op, body, thir) {
++            ch = true;
++        }
++        i = i + 1;
++    }
++    ch
++}
++
++fn address_of_operand(op: view<MirOperand>) -> *const MirOperand {
++    unsafe { address_of(*op) }
++}
++
++fn own_mark_assign_items(marks: *mut u8, st: *const MirStmt, body: view<MirBody>, thir: view<Thir>) -> bool {
++    let rk = unsafe { (*st).rvalue.kind };
++    let dst = unsafe { (*st).place.local.v };
++    let mut ch = false;
++    if rk == MIR_RVALUE_REF {
++        let src = unsafe { (*st).rvalue.place.local.v };
++        if (src as usize) < body.local_count && (dst as usize) < body.local_count {
++            if (unsafe { *own_byte_at(marks, src as usize) }) != 0u8 && own_mark_item_local(marks, dst, body, thir) {
++                ch = true;
++            }
++            if (unsafe { *own_byte_at(marks, dst as usize) }) != 0u8 && own_mark_item_local(marks, src, body, thir) {
++                ch = true;
++            }
++        }
++        return ch;
++    }
++    let is_agg = rk == MIR_RVALUE_AGGREGATE;
++    if !is_agg && rk != MIR_RVALUE_USE && rk != MIR_RVALUE_CAST && rk != MIR_RVALUE_REPEAT {
++        return false;
++    }
++    let n = if is_agg { unsafe { (*st).rvalue.operand_count } } else { 1 };
++    // What a closure captures is not one value: a marked capture says nothing about the others.
++    let back = !is_agg || (unsafe { own_closure_of((*st).place.local.v, body, thir) as usize }) == 0;
++    let mut i: usize = 0;
++    while i < n {
++        let op = if is_agg { unsafe { mir_op_at((*st).rvalue.operands, i) as *const MirOperand } } else { unsafe { address_of((*st).rvalue.use_op) } };
++        if own_op_is_item(marks, op, body) && own_mark_item_local(marks, dst, body, thir) {
++            ch = true;
++        }
++        if back && (dst as usize) < body.local_count && (unsafe { *own_byte_at(marks, dst as usize) }) != 0u8 && own_mark_item(marks, op, body, thir) {
++            ch = true;
++        }
++        i = i + 1;
++    }
++    ch
++}
++
++// The closure type of a local, or null.
++fn own_closure_of(l: u32, body: view<MirBody>, thir: view<Thir>) -> *const AxType {
++    if (l as usize) >= body.local_count {
++        return 0 as *const AxType;
++    }
++    let t = type_get(view(thir.interner), TypeId { v: unsafe { (*mir_local_at(body.locals, l as usize)).ty.v } });
++    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_CLOSURE {
++        return 0 as *const AxType;
++    }
++    t as *const AxType
++}
++
++// T558a: fills `Thir.item_locals`. An associated type (`T.Item`) has the type number of the first parameter, so `T: Copy`
++// must not make it `Copy`. Such a value comes from a trait method whose signature mentions `Self.Item`; the marks follow
++// it through assignments, aggregates and calls. A value that the callee takes as `Self.Item` is marked as well.
++fn own_find_item_locals(it: *const HirItem, body: view<MirBody>, thir: view<Thir>) {
++    let mut fn_v = unsafe { (*it).symbol.v };
++    let is_closure = fn_v >= 0x40000000u32 && fn_v < 0x50000000u32;
++    if is_closure {
++        let fp = ptr_itemmap_get(view(thir.expr_methods), (it as usize) | 1usize);
++        if (fp as usize) == 0 || (unsafe { *fp as usize }) == 0 {
++            return;
++        }
++        fn_v = unsafe { (**fp).symbol.v };
++    }
++    if body.local_count == 0 || (ptr_u32map_get(view(thir.copy_scopes), (fn_v as usize) | OWN_ITEM_REACH_KEY) as usize) == 0 {
++        return;
++    }
++    let marks = unsafe { heap_alloc(body.local_count, 1) };
++    let mut i: usize = 0;
++    while i < body.local_count {
++        unsafe { *own_byte_at(marks, i) = 0u8; }
++        i = i + 1;
++    }
++    if is_closure {
++        // The captures come first in the argument list. Before the function around the closure is checked every one counts.
++        let cp = ptr_u32map_get(view(thir.copy_scopes), ((unsafe { (*it).symbol.v }) as usize) | OWN_ITEM_CAPS_KEY);
++        let caps = if (cp as usize) != 0 { unsafe { *cp } } else { 0xFFFFFFFFu32 };
++        i = 0;
++        while i < body.arg_count {
++            if i >= 32 || (caps & (1u32 << (i as u32))) != 0u32 {
++                let _ = own_mark_item_local(marks, (i + 1) as u32, body, thir);
++            }
++            i = i + 1;
++        }
++    }
++    let mut ch = true;
++    while ch {
++        ch = false;
++        let mut b: usize = 0;
++        while b < body.bb_count {
++            let bb = unsafe { mir_bb_at(body.bbs, b) };
++            let sc = unsafe { (*bb).stmt_count };
++            let mut s: usize = 0;
++            while s < sc {
++                let st = unsafe { mir_stmt_at((*bb).stmts, s) as *const MirStmt };
++                if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && own_mark_assign_items(marks, st, body, thir) {
++                    ch = true;
++                }
++                s = s + 1;
++            }
++            if (unsafe { (*bb).has_terminator && (*bb).terminator.kind == MIR_TERM_CALL }) &&
++               (unsafe { own_mark_call_items(marks, view((*bb).terminator), body, thir) }) {
++                ch = true;
++            }
++            b = b + 1;
++        }
++    }
++    own_record_closure_items(marks, body, thir);
++    unsafe {
++        let tp = address_of(*thir) as *mut Thir;
++        (*tp).item_locals = marks;
++    }
++}
++
++fn own_record_closure_items(marks: *mut u8, body: view<MirBody>, thir: view<Thir>) {
++    let mut b: usize = 0;
++    while b < body.bb_count {
++        let bb = unsafe { mir_bb_at(body.bbs, b) };
++        let sc = unsafe { (*bb).stmt_count };
++        let mut s: usize = 0;
++        while s < sc {
++            let st = unsafe { mir_stmt_at((*bb).stmts, s) as *const MirStmt };
++            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE {
++                let ct = own_closure_of(unsafe { (*st).place.local.v }, body, thir);
++                if (ct as usize) != 0 {
++                    // Any caller may pass an associated type for a parameter of the closure itself: those bits stay set.
++                    let mut caps: u32 = 0xFFFFFFFFu32;
++                    let n = unsafe { (*st).rvalue.operand_count };
++                    // Operand 0 is the code pointer.
++                    let mut i: usize = 1;
++                    while i < n && i <= 32 {
++                        if !own_op_is_item(marks, unsafe { mir_op_at((*st).rvalue.operands, i) as *const MirOperand }, body) {
++                            caps = caps - (1u32 << ((i - 1) as u32));
++                        }
++                        i = i + 1;
++                    }
++                    unsafe {
++                        let tp = address_of(*thir) as *mut Thir;
++                        ptr_u32map_insert(mut_view((*tp).copy_scopes), ((0x40000000u32 + (*ct).closure_id) as usize) | OWN_ITEM_CAPS_KEY, caps);
++                    }
++                }
++            }
++            s = s + 1;
++        }
++        b = b + 1;
++    }
++}
++
++fn own_free_item_locals(body: view<MirBody>, thir: view<Thir>) {
++    if (thir.item_locals as usize) != 0 {
++        unsafe {
++            heap_free(thir.item_locals, body.local_count, 1);
++            let tp = address_of(*thir) as *mut Thir;
++            (*tp).item_locals = 0 as *mut u8;
++        }
++    }
++}
++
++// T558a (ADR-0067 D1): the generic function with `Copy` parameters that `it` is an instance of, or null.
++fn own_instance_origin(it: *const HirItem, thir: view<Thir>) -> *const HirItem {
++    if (it as usize) == 0 || (unsafe { (*it).body as usize }) == 0 {
++        return 0 as *const HirItem;
++    }
++    let op = ptr_itemmap_get(view(thir.copy_items), unsafe { (*it).body as usize });
++    if (op as usize) == 0 || (unsafe { (**op).symbol.v }) == (unsafe { (*it).symbol.v }) {
++        return 0 as *const HirItem;
++    }
++    unsafe { *op }
++}
++
++// Matches the generic type `pat_v` with its instance `ty_v`: `args[i]` becomes the type that parameter `i` stands for.
++fn own_bind_params(thir: view<Thir>, pat_v: u32, ty_v: u32, args: mut_view<[32]u32>, depth: usize) {
++    if pat_v == 0u32 || ty_v == 0u32 || pat_v == ty_v || depth > 16 {
++        return;
++    }
++    let p = type_get(view(thir.interner), TypeId { v: pat_v });
++    let t = type_get(view(thir.interner), TypeId { v: ty_v });
++    if (p as usize) == 0 || (t as usize) == 0 {
++        return;
++    }
++    let k = unsafe { (*p).kind };
++    if k == TY_PARAM {
++        let idx = (unsafe { (*p).param_index }) as usize;
++        if idx < 32 && (*args)[idx] == 0u32 {
++            (*args)[idx] = ty_v;
++        }
++        return;
++    }
++    if k != (unsafe { (*t).kind }) {
++        return;
++    }
++    unsafe {
++        own_bind_params(thir, (*p).pointee.v, (*t).pointee.v, mut_view(*args), depth + 1);
++        own_bind_params(thir, (*p).elem.v, (*t).elem.v, mut_view(*args), depth + 1);
++        own_bind_params(thir, (*p).ret_type.v, (*t).ret_type.v, mut_view(*args), depth + 1);
++        own_bind_list(thir, (*p).args, (*p).arg_count, (*t).args, (*t).arg_count, mut_view(*args), depth + 1);
++        own_bind_list(thir, (*p).param_types, (*p).param_count, (*t).param_types, (*t).param_count, mut_view(*args), depth + 1);
++        if k == TY_TUPLE {
++            own_bind_list(thir, (*p).fields, (*p).field_count, (*t).fields, (*t).field_count, mut_view(*args), depth + 1);
++        }
++    }
++}
++
++fn own_bind_list(thir: view<Thir>, ps: *mut TypeId, pn: usize, ts: *mut TypeId, tn: usize, args: mut_view<[32]u32>, depth: usize) {
++    if pn != tn || (ps as usize) == 0 || (ts as usize) == 0 {
++        return;
++    }
++    let mut i: usize = 0;
++    while i < pn {
++        own_bind_params(thir, unsafe { (*typeid_at(ps, i)).v }, unsafe { (*typeid_at(ts, i)).v }, mut_view(*args), depth);
++        i = i + 1;
++    }
++}
++
++// The first type argument of the instance `it` of `orig` that is not `Copy` although its parameter has that bound; 0
++// when there is none. `args` receives the type arguments that the signature shows.
++fn own_instance_bad_arg(
++    orig: *const HirItem,
++    it: *const HirItem,
++    thir: view<Thir>,
++    str_in: view<StrInterner>,
++    args: mut_view<[32]u32>
++) -> u32 {
++    let pp = thir_get_item_type(thir, orig);
++    let tp = thir_get_item_type(thir, it);
++    if (pp as usize) == 0 || (tp as usize) == 0 {
++        return 0u32;
++    }
++    own_bind_params(thir, unsafe { (*pp).v }, unsafe { (*tp).v }, mut_view(*args), 0);
++    let scope = own_copy_scope_of(orig, thir);
++    let mut i: usize = 0;
++    while i < 32 {
++        let a_v = (*args)[i];
++        if a_v != 0u32 && (scope & type_param_copy_bit(i as u32)) != 0u32 {
++            let f = type_copy_facts(TypeId { v: a_v }, thir, str_in, false);
++            if !f.ok {
++                return a_v;
++            }
++        }
++        i = i + 1;
++    }
++    0u32
++}
++
++// The check of an instance whose type arguments break a `Copy` bound: a use that slipped past the check of the bounds
++// (drop glue, for example). The body is correct as written, so the one error it gives names the instance. Each such
++// instance is reported, also after an error in another one.
++fn own_check_bad_instance(
++    orig: *const HirItem,
++    it: *const HirItem,
++    body: mut_view<MirBody>,
++    thir: view<Thir>,
++    sink: mut_view<DiagSink>,
++    str_in: view<StrInterner>,
++    bad_v: u32,
++    args: view<[32]u32>
++) {
++    let errors = sink.errors;
++    let n0 = sink.len;
++    sink.errors = 0;
++    own_check_init_in_scope(it, mut_view(*body), thir, mut_view(*sink), str_in);
++    own_check_copied_captures(view(*body), thir, mut_view(*sink), str_in);
++    sink.errors = errors;
++    if sink.len == n0 {
++        return;
++    }
++    sink.len = n0;
++    let mut b = rfl_buf_new();
++    rfl_buf_push_lit(mut_view(b), "`");
++    rfl_fmt_type(mut_view(b), TypeId { v: bad_v }, view(thir.interner), str_in, 0u32);
++    rfl_buf_push_lit(mut_view(b), "` is not `Copy`, but the bounds of `");
++    own_push_instance_name(mut_view(b), orig, thir, str_in, args);
++    rfl_buf_push_lit(mut_view(b), "` require it");
++    let d = unsafe { ((sink.diags as usize) + mul_usize(n0, size_of<Diagnostic>())) as *mut Diagnostic };
++    let mut i: usize = 0;
++    while i < n0 {
++        let q = unsafe { ((sink.diags as usize) + mul_usize(i, size_of<Diagnostic>())) as *const Diagnostic };
++        let same = unsafe {
++            (*q).code.v == (*d).code.v && (*q).primary.file.v == (*d).primary.file.v && (*q).primary.start == (*d).primary.start &&
++            own_msg_is((*q).message.ptr, (*q).message.len, view(b))
++        };
++        if same {
++            return;
++        }
++        i = i + 1;
++    }
++    let buf = arena_alloc_raw(mut_view(sink.arena), b.len + 1, 1);
++    i = 0;
++    while i < b.len {
++        unsafe { *(buf + i) = b.data[i]; }
++        i = i + 1;
++    }
++    unsafe {
++        *(buf + b.len) = 0u8;
++        (*d).message.ptr = buf as *const u8;
++        (*d).message.len = b.len;
++    }
++    sink.len = n0 + 1;
++    sink.errors = errors + 1;
++}
++
++fn own_msg_is(p: *const u8, n: usize, b: view<RflBuf>) -> bool {
++    if n != b.len {
++        return false;
++    }
++    let mut i: usize = 0;
++    while i < n {
++        if (unsafe { *(p + i) }) != b.data[i] {
++            return false;
++        }
++        i = i + 1;
++    }
++    true
++}
++
++// `twice<R>`, or `W<R>.two` for a method.
++fn own_push_instance_name(b: mut_view<RflBuf>, orig: *const HirItem, thir: view<Thir>, str_in: view<StrInterner>, args: view<[32]u32>) {
++    let own_n = copy_param_count(unsafe { (*orig).generic_params as *const HirGenericParams }) as usize;
++    let mut n: usize = 32;
++    while n > 0 && (*args)[n - 1] == 0u32 {
++        n = n - 1;
++    }
++    let first = unsafe { (*orig).params };
++    if (first as usize) != 0 && n > own_n {
++        // A method: the parameters of its impl come first, and `self` shows the type.
++        let fv = unsafe { (*first).name.v };
++        let nsv = if fv != 0u32 { interner_get(str_in, StrId { v: fv }) } else { StrView { ptr: 0 as *const u8, len: 0 } };
++        let ptp = thir_get_item_type(thir, orig);
++        let ft = if (ptp as usize) != 0 { type_get(view(thir.interner), TypeId { v: unsafe { (*ptp).v } }) } else { 0 as *mut AxType };
++        if simd_sv_is(view(nsv), "self") && (ft as usize) != 0 && (unsafe { (*ft).param_count }) > 0 {
++            let mut st = type_get(view(thir.interner), TypeId { v: unsafe { (*typeid_at((*ft).param_types, 0)).v } });
++            while (st as usize) != 0 && ((unsafe { (*st).kind }) == TY_VIEW || (unsafe { (*st).kind }) == TY_MUT_VIEW) {
++                st = type_get(view(thir.interner), TypeId { v: unsafe { (*st).pointee.v } });
++            }
++            if (st as usize) != 0 && (unsafe { (*st).def as usize }) != 0 {
++                let dsv = interner_get(str_in, StrId { v: unsafe { (*(*st).def).name.v } });
++                rfl_buf_push_sv(mut_view(*b), view(dsv));
++                own_push_args(mut_view(*b), thir, str_in, args, 0, n - own_n);
++                rfl_buf_push_lit(mut_view(*b), ".");
++            }
++        }
++    }
++    // Impl members are renamed to unique names; the written one is kept aside.
++    let wp = thir_get_orig_item_name(thir, orig);
++    let name_v = if (wp as usize) != 0 { unsafe { *wp } } else { unsafe { (*orig).name.v } };
++    let sv = interner_get(str_in, StrId { v: name_v });
++    rfl_buf_push_sv(mut_view(*b), view(sv));
++    if own_n > 0 && n >= own_n {
++        own_push_args(mut_view(*b), thir, str_in, args, n - own_n, n);
++    }
++}
++
++fn own_push_args(b: mut_view<RflBuf>, thir: view<Thir>, str_in: view<StrInterner>, args: view<[32]u32>, from: usize, to: usize) {
++    rfl_buf_push_lit(mut_view(*b), "<");
++    let mut i = from;
++    while i < to {
++        if i > from {
++            rfl_buf_push_lit(mut_view(*b), ", ");
++        }
++        rfl_fmt_type(mut_view(*b), TypeId { v: (*args)[i] }, view(thir.interner), str_in, 0u32);
++        i = i + 1;
++    }
++    rfl_buf_push_lit(mut_view(*b), ">");
++}
++
++// T558a: a closure captures a value of a generic type by copy when a `Copy` bound is in scope (typeck, `tc_is_copy_here`),
++// and can then be called repeatedly. In an instance that breaks the bound the closure would give the value away on each
++// call, so building it is an error there.
++fn own_check_copied_captures(body: view<MirBody>, thir: view<Thir>, sink: mut_view<DiagSink>, str_in: view<StrInterner>) {
++    let mut b: usize = 0;
++    while b < body.bb_count && sink.errors == 0 {
++        let bb = unsafe { mir_bb_at(body.bbs, b) };
++        let sc = unsafe { (*bb).stmt_count };
++        let mut s: usize = 0;
++        while s < sc {
++            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
++            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE {
++                let ty = unsafe { own_place_type(body, thir, view((*st).place)) };
++                if own_copies_non_copy_capture(ty.v, thir, str_in) {
++                    let loc = unsafe { own_span_copy(view((*st).location)) };
++                    emit_own_diag(mut_view(*sink), false, loc, false, Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 });
++                    return;
++                }
++            }
++            s = s + 1;
++        }
++        b = b + 1;
++    }
++}
++
++fn own_copies_non_copy_capture(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
++    let t = type_get(view(thir.interner), TypeId { v: ty_v });
++    if ty_v == 0u32 || (t as usize) == 0 || (unsafe { (*t).kind }) != TY_CLOSURE {
++        return false;
++    }
++    let n = unsafe { (*t).capture_count };
++    let mut i: usize = 0;
++    while i < n {
++        let cp = unsafe { closure_cap_at((*t).captures as *const ClosureCapture, i) };
++        if (unsafe { (*cp).mode }) == CAP_COPY {
++            let f = type_copy_facts(TypeId { v: unsafe { (*cp).ty.v } }, thir, str_in, false);
++            if !f.ok && f.stable {
++                return true;
++            }
++        }
++        i = i + 1;
++    }
++    false
++}
++
++fn own_check_init_in_scope(
++    it: *const HirItem,
++    body: mut_view<MirBody>,
++    thir: view<Thir>,
++    sink: mut_view<DiagSink>,
++    str_in: view<StrInterner>
+ ) {
+     if body.bb_count == 0 || sink.errors > 0 {
+         return;
+diff --git a/compiler/own/move.ax b/compiler/own/move.ax
+index 08ef1c6d..cb20ed12 100644
+--- a/compiler/own/move.ax
++++ b/compiler/own/move.ax
+@@ -16,6 +16,10 @@ use compiler.types.types.Thir
+ use compiler.types.types.mul_usize
+ use compiler.types.types.type_get
+ use compiler.types.types.type_is_copy
++use compiler.types.types.type_copy_facts
++use compiler.types.types.ptr_itemmap_get
++use compiler.types.types.ptr_u32map_get
++use compiler.hir.hir.HirItem
+ use compiler.mir.mir.MIR_PROJ_DOWNCAST
+ use compiler.mir.mir.MIR_PROJ_FIELD
+ use compiler.mir.mir.MirBody
+@@ -25,6 +29,7 @@ use compiler.mir.mir.mir_proj_at
+ 
+ @intrinsic fn size_of<T>() -> usize { 0 }
+ @intrinsic fn align_of<T>() -> usize { 0 }
++@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+ @intrinsic pub unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
+ 
+ pub const OWN_UNINIT: u8 = 0u8;
+@@ -88,6 +93,69 @@ pub fn own_type_is_copy(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>)
+     type_is_copy(id, thir, str_in)
+ }
+ 
++// T558a (SPEC-10 AXS-OWN-003): the generic parameters (`type_param_copy_bit`) that are `Copy` in the body of `it`,
++// as recorded by `compiler.own.unsafe.unsafe_check`. A lifted closure item has the scope of its enclosing function
++// (typeck records that function under the key `item | 1`).
++pub fn own_copy_scope_of(it: *const HirItem, thir: view<Thir>) -> u32 {
++    if (it as usize) == 0 {
++        return 0u32;
++    }
++    let mut sym_v = unsafe { (*it).symbol.v };
++    if sym_v >= 0x40000000u32 && sym_v < 0x50000000u32 {
++        let fp = ptr_itemmap_get(view(thir.expr_methods), (it as usize) | 1usize);
++        // Without generic parameters typeck records the scope under the closure itself.
++        if (fp as usize) != 0 && (unsafe { *fp as usize }) != 0 {
++            let encl: *const HirItem = unsafe { *fp };
++            sym_v = unsafe { (*encl).symbol.v };
++        }
++    }
++    if sym_v == 0u32 {
++        return 0u32;
++    }
++    let mp = ptr_u32map_get(view(thir.copy_scopes), sym_v as usize);
++    if (mp as usize) == 0 {
++        return 0u32;
++    }
++    unsafe { *mp }
++}
++
++// `Thir.copy_scopes` keys (added to a function symbol) about associated types. Typeck gives an unresolved `T.Item` the
++// number of the first parameter (T599), so the type of a value does not tell the two apart; its origin does.
++//   REACH  the function has a bound (or is in a trait) with an associated type
++//   SIG    a trait method: bit 0 the result, bit i + 1 parameter i mentions `Self.Item`
++//   CAPS   a closure: bit i argument i (the captures come first) can hold an associated type (recorded when the function around it is checked)
++pub const OWN_ITEM_REACH_KEY: usize = 0x200000000usize;
++pub const OWN_ITEM_SIG_KEY: usize = 0x400000000usize;
++pub const OWN_ITEM_CAPS_KEY: usize = 0x800000000usize;
++
++// Can the local `local_v` of the body under check hold an associated type?
++pub fn own_local_is_item(thir: view<Thir>, local_v: u32) -> bool {
++    (thir.item_locals as usize) != 0 && (unsafe { *(((thir.item_locals as usize) + (local_v as usize)) as *const u8) }) != 0u8
++}
++
++// `type_is_copy` for a value read from the local `local_v`: the first parameter counts as `Copy` only when it cannot be
++// an associated type there.
++pub fn own_value_is_copy(id: TypeId, local_v: u32, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
++    let f = type_copy_facts(id, thir, str_in, false);
++    let mut scope = thir.interner.copy_scope;
++    if own_local_is_item(thir, local_v) {
++        scope = scope & 0xFFFFFFFEu32;
++    }
++    f.ok && (f.params & scope) == f.params
++}
++
++// Sets the scope `type_is_copy` answers generic parameters in. The caller resets it to 0 when it leaves the body.
++pub fn own_set_copy_scope(thir: view<Thir>, scope: u32) {
++    unsafe {
++        let tp = own_thir_addr(thir) as *mut Thir;
++        (*tp).interner.copy_scope = scope;
++    }
++}
++
++fn own_thir_addr(thir: view<Thir>) -> *const Thir {
++    unsafe { address_of(*thir) }
++}
++
+ fn path_ctx_ensure_cap(ctx: mut_view<PathCtx>, needed: usize) {
+     if needed <= ctx.cap {
+         return;
+@@ -298,7 +366,7 @@ pub fn path_ctx_init(
+ 
+         let ldecl = unsafe { mir_local_at(body.locals, i) };
+         let lty_v = unsafe { (*ldecl).ty.v };
+-        let is_cp = type_is_copy(TypeId { v: lty_v }, thir, str_in);
++        let is_cp = own_value_is_copy(TypeId { v: lty_v }, i as u32, thir, str_in);
+ 
+         let np = unsafe { path_node_at_mut(ctx.nodes, node_idx as usize) };
+         unsafe {
+@@ -317,7 +385,14 @@ pub fn path_ctx_init(
+         let root_idx = unsafe { *root_p };
+         let ldecl = unsafe { mir_local_at(body.locals, i) };
+         let lty_v = unsafe { (*ldecl).ty.v };
++        let scope = thir.interner.copy_scope;
++        if own_local_is_item(thir, i as u32) {
++            own_set_copy_scope(thir, scope & 0xFFFFFFFEu32);
++        }
+         populate_path_tree(mut_view(*ctx), root_idx, TypeId { v: lty_v }, thir, str_in);
++        if scope != 0u32 {
++            own_set_copy_scope(thir, scope);
++        }
+         i = i + 1;
+     }
+ }
+diff --git a/compiler/own/unsafe.ax b/compiler/own/unsafe.ax
+index 9573769b..b33bb028 100644
+--- a/compiler/own/unsafe.ax
++++ b/compiler/own/unsafe.ax
+@@ -20,6 +20,15 @@ use compiler.kernel.interner.StrInterner
+ use compiler.kernel.interner.StrView
+ use compiler.kernel.interner.interner_get
+ use compiler.source.span.Span
++use compiler.traits.solver.copy_bound_params
++use compiler.traits.solver.copy_bound_trait_item
++use compiler.traits.solver.copy_bounds_imply
++use compiler.traits.solver.copy_impl_is_drop
++use compiler.traits.solver.copy_item_params
++use compiler.traits.solver.copy_param_count
++use compiler.traits.solver.sv_is_copy_trait
++use compiler.traits.solver.trait_has_assoc_type
++use compiler.types.types.ptr_itemmap_insert
+ use compiler.diag.code.AX_CONC_ATOMIC_MUT_VIEW
+ use compiler.diag.code.AX_CONC_GUARD_ESCAPE
+ use compiler.diag.code.AX_CONC_SHARED_MUT
+@@ -78,6 +87,7 @@ use compiler.hir.hir.HIR_ITEM_IMPL
+ use compiler.hir.hir.HIR_ITEM_STATIC
+ use compiler.hir.hir.HIR_ITEM_STRUCT
+ use compiler.hir.hir.HIR_ITEM_TRAIT
++use compiler.hir.hir.HIR_ITEM_TYPE_ALIAS
+ use compiler.hir.hir.HIR_PAT_BINDING
+ use compiler.hir.hir.HIR_STMT_ASSIGN
+ use compiler.hir.hir.HIR_STMT_EXPR
+@@ -131,8 +141,41 @@ use compiler.types.types.TY_PTR
+ use compiler.types.types.TY_SLICE
+ use compiler.types.types.TY_STRUCT
+ use compiler.types.types.TY_STR
++use compiler.types.types.TY_ERROR
++use compiler.types.types.TY_VAR
+ use compiler.types.types.thir_get_param_type
+ use compiler.own.move.own_type_is_copy
++use compiler.own.move.own_copy_scope_of
++use compiler.own.move.OWN_ITEM_REACH_KEY
++use compiler.own.move.OWN_ITEM_SIG_KEY
++use compiler.types.types.type_is_first_param
++use compiler.own.move.own_set_copy_scope
++use compiler.diag.code.AX_TRAIT_UNSATISFIED_BOUND
++use compiler.types.types.ptr_substmap_get
++use compiler.types.types.thir_is_mono_prepared
++use compiler.types.types.type_copy_facts
++use compiler.types.types.GenericArgsSlice
++use compiler.types.types.TY_I8
++use compiler.types.types.TY_USIZE
++use compiler.types.types.TY_I128
++use compiler.types.types.TY_U128
++use compiler.types.types.TY_INT_VAR
++use compiler.types.types.TypeInterner
++use compiler.types.types.intern_param_ty
++use compiler.types.types.intern_ptr_ty_addr_space
++use compiler.types.types.intern_slice_ty
++use compiler.types.types.intern_tuple_ty
++use compiler.types.types.intern_view_ty
++use compiler.types.types.simd_sv_is
++use compiler.traits.mono.MONO_SELF_PARAM_INDEX
++use compiler.traits.mono.subst_ty
++use compiler.traits.solver.sv_eq
++use compiler.hir.hir.HIR_TYPE_PTR
++use compiler.hir.hir.HIR_TYPE_SLICE
++use compiler.hir.hir.HIR_TYPE_TUPLE
++use compiler.hir.hir.HIR_TYPE_VIEW
++use compiler.hir.hir.HirGenericArg
++use compiler.hir.hir.HirGenericArgs
+ use compiler.diag.code.AX_GEN_SELF_BORROW_ACROSS_YIELD
+ use compiler.diag.code.AX_GEN_VIEW_ACROSS_YIELD
+ use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
+@@ -280,6 +323,10 @@ pub struct UnsafeChecker {
+     pub item_index: bool,
+     pub static_count: usize,
+     pub unsafe_fns: PtrU32Map,
++    // T558a: the trait items with an impl or a supertrait that can need `Copy` (`copy_req_relevant`), and the callee
++    // whose call is checked with its arguments.
++    pub copy_traits: PtrU32Map,
++    pub copy_callee: *const HirExpr,
+ }
+ 
+ // Name keys of `UnsafeChecker.unsafe_fns` live above every symbol key.
+@@ -3314,6 +3361,1434 @@ pub fn unsafe_check_block(c: mut_view<UnsafeChecker>, block: *const HirBlock) {
+     c.bind_count = saved_binds;
+ }
+ 
++// =============================================================================
++// T558a (SPEC-10 AXS-OWN-003, ADR-0066 D2): `Copy` bounds of generic functions
++// =============================================================================
++//
++// `W<T>` and `T` are `Copy` inside a generic body only with a `T: Copy` bound, and the body is checked once, before
++// monomorphization. The trait solver accepts every type that mentions the caller's own parameters and does not look at
++// the bounds of an inherent impl, so each use of a function is checked here: all bounds of the function and of its impl
++// that can lead to a `Copy` requirement must hold under the bounds of the caller (`copy_req_solve`).
++//
++// `Thir.copy_scopes` holds, per function symbol, the parameters that are `Copy` in its body; an entry under
++// `symbol | COPY_REQ_KEY` marks a function with a bound to check at its uses. Parameters are numbered as in
++// `expr_substs`: those of the impl or trait first, then the function's own.
++
++const COPY_REQ_KEY: usize = 0x100000000usize;
++
++// The trait item a bound names, or null.
++fn copy_req_trait_item(c: view<UnsafeChecker>, bound: *const HirType) -> *const HirItem {
++    unsafe { copy_bound_trait_item(view(*c.hir), bound, view(*c.interner)) }
++}
++
++// Does one of `bounds` say `Copy`, directly or through a supertrait? `assoc` is set when a trait with an associated
++// type is among them.
++fn copy_req_bounds_imply(c: view<UnsafeChecker>, bounds: *const HirType, assoc: mut_view<bool>) -> bool {
++    unsafe { copy_bounds_imply(view(*c.hir), bounds, view(*c.interner), 0, mut_view(*assoc)) }
++}
++
++// The parameters of `gps`, numbered from `base`, that have a `Copy` bound in the list or in `wc`.
++fn copy_req_params(
++    c: view<UnsafeChecker>,
++    gps: *const HirGenericParams,
++    wc: *const HirWhereClause,
++    base: u32,
++    assoc: mut_view<bool>
++) -> u32 {
++    unsafe { copy_bound_params(view(*c.hir), gps, wc, base, view(*c.interner), mut_view(*assoc)) }
++}
++
++// `where W<T>: Copy` holds only when the parameters `W<T>` stores are `Copy`, so they are `Copy` in the body.
++fn copy_req_where_params(c: view<UnsafeChecker>, wc: *const HirWhereClause, ps: view<CopyPreds>) -> u32 {
++    let mut mask: u32 = 0u32;
++    let mut assoc = false;
++    let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
++    while (wp as usize) != 0 {
++        if copy_req_bounds_imply(c, unsafe { (*wp).bounds as *const HirType }, mut_view(assoc)) {
++            let w_v = copy_req_lower(c, unsafe { (*wp).ty as *const HirType }, ps, 0);
++            if w_v != 0u32 {
++                let f = unsafe { type_copy_facts(TypeId { v: w_v }, view(*c.thir), view(*c.interner), false) };
++                if f.ok {
++                    mask = mask | f.params;
++                }
++            }
++        }
++        wp = unsafe { (*wp).next };
++    }
++    mask
++}
++
++// Records the `Copy` parameters of `f`, a member of the impl or trait `parent` (null for a free function).
++fn copy_req_record(c: mut_view<UnsafeChecker>, f: *const HirItem, parent: *const HirItem) {
++    let sym_v = unsafe { (*f).symbol.v };
++    if sym_v == 0u32 {
++        return;
++    }
++    let f_gps = unsafe { (*f).generic_params as *const HirGenericParams };
++    let f_wc = unsafe { (*f).where_clause as *const HirWhereClause };
++    let mut req = copy_req_list_relevant(view(*c), f_gps, f_wc);
++    if (parent as usize) != 0 {
++        let p_gps = unsafe { (*parent).generic_params as *const HirGenericParams };
++        let p_wc = unsafe { (*parent).where_clause as *const HirWhereClause };
++        req = req || copy_req_list_relevant(view(*c), p_gps, p_wc) ||
++            ((unsafe { (*parent).kind }) == HIR_ITEM_TRAIT && (ptr_u32map_get(view(c.copy_traits), parent as usize) as usize) != 0);
++    }
++    let mut scope = 0u32;
++    let mut assoc = false;
++    if !(unsafe { copy_impl_is_drop(parent, view(*c.interner)) }) {
++        scope = unsafe { copy_item_params(view(*c.hir), f, parent, view(*c.interner), mut_view(assoc)) };
++        if (f_wc as usize) != 0 || ((parent as usize) != 0 && (unsafe { (*parent).where_clause as usize }) != 0) {
++            let ps = copy_req_body_preds(view(*c), f, parent);
++            scope = scope | copy_req_where_params(view(*c), ps.wc, view(ps)) | copy_req_where_params(view(*c), ps.own_wc, view(ps));
++        }
++    }
++    unsafe {
++        let tp = c.thir as *mut Thir;
++        if scope != 0u32 || (ptr_u32map_get(view((*tp).copy_scopes), sym_v as usize) as usize) != 0 {
++            ptr_u32map_insert(mut_view((*tp).copy_scopes), sym_v as usize, scope);
++            if ((*f).body as usize) != 0 {
++                ptr_itemmap_insert(mut_view((*tp).copy_items), (*f).body as usize, f);
++            }
++        }
++        if req {
++            ptr_u32map_insert(mut_view((*tp).copy_scopes), (sym_v as usize) | COPY_REQ_KEY, 1u32);
++        }
++        if assoc && (scope & 1u32) != 0u32 {
++            ptr_u32map_insert(mut_view((*tp).copy_scopes), (sym_v as usize) | OWN_ITEM_REACH_KEY, 1u32);
++        }
++        if (parent as usize) != 0 && (*parent).kind == HIR_ITEM_TRAIT {
++            let sig = copy_req_item_sig(view(*c), f);
++            if sig != 0u32 {
++                ptr_u32map_insert(mut_view((*tp).copy_scopes), (sym_v as usize) | OWN_ITEM_SIG_KEY, sig);
++            }
++        }
++    }
++}
++
++// Is `name_v` the name of an associated type of some trait? A type of a module with that name only makes the check stricter.
++fn copy_req_is_item_name(c: view<UnsafeChecker>, name_v: u32) -> bool {
++    let mut it = unsafe { (*c.hir).items as *const HirItem };
++    while (it as usize) != 0 {
++        if (unsafe { (*it).kind }) == HIR_ITEM_TRAIT {
++            let mut m = unsafe { (*it).members as *const HirItem };
++            while (m as usize) != 0 {
++                if (unsafe { (*m).kind }) == HIR_ITEM_TYPE_ALIAS && (unsafe { (*m).name.v }) == name_v {
++                    return true;
++                }
++                m = unsafe { (*m).next as *const HirItem };
++            }
++        }
++        it = unsafe { (*it).next as *const HirItem };
++    }
++    false
++}
++
++// Does the type mention an associated type of its trait (`Self.Item`)?
++fn copy_req_mentions_item(c: view<UnsafeChecker>, list: *const HirType) -> bool {
++    let mut t = list;
++    while (t as usize) != 0 {
++        if (unsafe { (*t).kind }) == HIR_TYPE_PATH {
++            // `name` is only the last segment; the span covers the whole path.
++            let sv = conc_get_name_sv(c, unsafe { (*t).path.name.v });
++            let sp_len = (unsafe { (*t).path.span.end - (*t).path.span.start }) as usize;
++            if sv.len != 0 && sp_len > sv.len && copy_req_is_item_name(c, unsafe { (*t).path.name.v }) {
++                return true;
++            }
++            let hga: *mut HirGenericArgs = unsafe { (*t).path.generic_args };
++            let mut ga: *mut HirGenericArg = if (hga as usize) != 0 { unsafe { (*hga).args } } else { 0 as *mut HirGenericArg };
++            while (ga as usize) != 0 {
++                if copy_req_mentions_item(c, unsafe { (*ga).ty as *const HirType }) {
++                    return true;
++                }
++                ga = unsafe { (*ga).next };
++            }
++        }
++        if (unsafe {
++            copy_req_mentions_item(c, (*t).elem as *const HirType) || copy_req_mentions_item(c, (*t).elem_types as *const HirType) ||
++            copy_req_mentions_item(c, (*t).param_types as *const HirType) || copy_req_mentions_item(c, (*t).ret_type as *const HirType)
++        }) {
++            return true;
++        }
++        t = unsafe { (*t).next as *const HirType };
++    }
++    false
++}
++
++// `OWN_ITEM_SIG_KEY`: where the signature of the trait method `f` mentions an associated type.
++fn copy_req_item_sig(c: view<UnsafeChecker>, f: *const HirItem) -> u32 {
++    let mut sig: u32 = 0u32;
++    if copy_req_mentions_item(c, unsafe { (*f).ret_type as *const HirType }) {
++        sig = 1u32;
++    }
++    let mut p: *mut HirParam = unsafe { (*f).params };
++    let mut bit: u32 = 2u32;
++    while (p as usize) != 0 && bit != 0u32 {
++        if copy_req_mentions_item(c, unsafe { (*p).ty as *const HirType }) {
++            sig = sig | bit;
++        }
++        bit = bit << 1u32;
++        p = unsafe { (*p).next };
++    }
++    sig
++}
++
++fn copy_req_collect(c: mut_view<UnsafeChecker>) {
++    copy_req_collect_traits(mut_view(*c));
++    // Top-level items include a copy of every impl member (same symbol) that does not name its impl: the impl and
++    // trait pass runs second and replaces those entries.
++    let mut it = unsafe { (*c.hir).items as *const HirItem };
++    while (it as usize) != 0 {
++        if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).generic_params as usize }) != 0 {
++            copy_req_record(mut_view(*c), it, 0 as *const HirItem);
++        }
++        it = unsafe { (*it).next as *const HirItem };
++    }
++    it = unsafe { (*c.hir).items as *const HirItem };
++    while (it as usize) != 0 {
++        let k = unsafe { (*it).kind };
++        if k == HIR_ITEM_IMPL || k == HIR_ITEM_TRAIT {
++            let mut m = unsafe { (*it).members as *const HirItem };
++            while (m as usize) != 0 {
++                if (unsafe { (*m).kind }) == HIR_ITEM_FN &&
++                   (k == HIR_ITEM_TRAIT || (unsafe { (*it).generic_params as usize }) != 0 || (unsafe { (*m).generic_params as usize }) != 0) {
++                    copy_req_record(mut_view(*c), m, it);
++                }
++                m = unsafe { (*m).next as *const HirItem };
++            }
++        }
++        if k == HIR_ITEM_IMPL {
++            copy_req_check_impl(mut_view(*c), it);
++        }
++        it = unsafe { (*it).next as *const HirItem };
++    }
++}
++
++// Is `ty` a struct or enum with a hand-written `impl Copy`? Its meaning is not part of this check.
++fn copy_req_has_manual_impl(c: view<UnsafeChecker>, ty: TypeId) -> bool {
++    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty.v }) };
++    if (t as usize) == 0 || (unsafe { (*t).def as usize }) == 0 {
++        return false;
++    }
++    let mut it = unsafe { (*c.hir).items as *const HirItem };
++    while (it as usize) != 0 {
++        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (unsafe { (*it).trait_path as usize }) != 0 &&
++           (unsafe { (*it).gen_prov_id.v }) == 0u32 && !(unsafe { (*it).is_negative }) {
++            let sv = conc_get_name_sv(c, unsafe { (*(*it).trait_path).path.name.v });
++            if sv_is_copy_trait(view(sv)) {
++                let sty = unsafe_get_item_ty(c, it);
++                let st = unsafe { type_get(view((*c.thir).interner), TypeId { v: sty.v }) };
++                if (st as usize) != 0 && (unsafe { (*st).def as usize }) == (unsafe { (*t).def as usize }) {
++                    return true;
++                }
++            }
++        }
++        it = unsafe { (*it).next as *const HirItem };
++    }
++    false
++}
++
++fn copy_req_report(c: mut_view<UnsafeChecker>, span: Span) {
++    if (c.sink as usize) == 0 || c.suppress_branch_diags {
++        return;
++    }
++    // The body of an impl member is visited as a top-level item and as a member.
++    let mut di: usize = 0;
++    while di < (unsafe { (*c.sink).len }) {
++        let dp = unsafe { (((*c.sink).diags as usize) + mul_usize(di, size_of<Diagnostic>())) as *const Diagnostic };
++        if (unsafe { (*dp).code.v }) == AX_TRAIT_UNSATISFIED_BOUND && (unsafe { (*dp).primary.file.v }) == span.file.v &&
++           (unsafe { (*dp).primary.start }) == span.start && (unsafe { (*dp).primary.end }) == span.end {
++            return;
++        }
++        di = di + 1;
++    }
++    let text: str = diag_code_default_message(DiagCode { v: AX_TRAIT_UNSATISFIED_BOUND });
++    let raw: StrView = unsafe { *(address_of(text) as *const StrView) };
++    let n = raw.len;
++    let buf = unsafe { arena_alloc_raw(mut_view((*c.sink).arena), n + 1, 1) };
++    let mut bi: usize = 0;
++    while bi < n {
++        unsafe { *(buf + bi) = *(raw.ptr + bi); }
++        bi = bi + 1;
++    }
++    unsafe { *(buf + n) = 0u8; }
++    let msg = StrView { ptr: buf as *const u8, len: n };
++    let d = Diagnostic {
++        code: DiagCode { v: AX_TRAIT_UNSATISFIED_BOUND },
++        severity: DiagSeverity.Error,
++        message: msg,
++        primary: span,
++        labels: 0 as *mut DiagLabel,
++        label_count: 0,
++        notes: 0 as *mut StrView,
++        note_count: 0,
++        helps: 0 as *mut StrView,
++        help_count: 0,
++        fixes: 0 as *mut DiagFix,
++        fix_count: 0,
++        data: 0 as *mut DiagDataEntry,
++        data_count: 0,
++    };
++    unsafe {
++        diag_sink_report(mut_view(*c.sink), view(d));
++    }
++}
++
++// Matches the type `pat` of a generic declaration with the type `ty_v` of a use and binds the declaration's
++// parameters (0 = not bound yet) in `binds`. Returns false when the two differ. Without `bind` a parameter matches only itself.
++fn copy_req_unify(c: view<UnsafeChecker>, pat_v: u32, ty_v: u32, binds: mut_view<[32]u32>, bind: bool, depth: usize) -> bool {
++    if pat_v == 0u32 || ty_v == 0u32 || depth > 64 {
++        return false;
++    }
++    let p = unsafe { type_get(view((*c.thir).interner), TypeId { v: pat_v }) };
++    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
++    if (p as usize) == 0 || (t as usize) == 0 {
++        return false;
++    }
++    let pk = unsafe { (*p).kind };
++    let tk = unsafe { (*t).kind };
++    if pk == TY_PARAM {
++        let idx = unsafe { (*p).param_index };
++        if !bind {
++            return tk == TY_PARAM && idx == (unsafe { (*t).param_index });
++        }
++        if idx < 32u32 && (*binds)[idx as usize] != 0u32 {
++            return copy_req_same_ty(c, (*binds)[idx as usize], ty_v);
++        }
++        if idx < 32u32 && (*binds)[idx as usize] == 0u32 {
++            (*binds)[idx as usize] = ty_v;
++        }
++        return true;
++    }
++    if pk != tk {
++        // An integer literal without a suffix.
++        return tk == TY_INT_VAR && ((pk >= TY_I8 && pk <= TY_USIZE) || pk == TY_I128 || pk == TY_U128);
++    }
++    if pk == TY_VIEW || pk == TY_MUT_VIEW || pk == TY_PTR {
++        if (unsafe { (*p).is_mut }) != (unsafe { (*t).is_mut }) {
++            return false;
++        }
++        return copy_req_unify(c, unsafe { (*p).pointee.v }, unsafe { (*t).pointee.v }, mut_view(*binds), bind, depth + 1);
++    }
++    if pk == TY_ARRAY || pk == TY_SLICE {
++        if pk == TY_ARRAY && (unsafe { (*p).array_len }) != (unsafe { (*t).array_len }) {
++            return false;
++        }
++        return copy_req_unify(c, unsafe { (*p).elem.v }, unsafe { (*t).elem.v }, mut_view(*binds), bind, depth + 1);
++    }
++    let mut n: usize = 0;
++    let mut ps: *mut TypeId = 0 as *mut TypeId;
++    let mut ts: *mut TypeId = 0 as *mut TypeId;
++    if pk == TY_STRUCT || pk == TY_ENUM {
++        if (unsafe { (*p).def as usize }) != (unsafe { (*t).def as usize }) || (unsafe { (*p).arg_count }) != (unsafe { (*t).arg_count }) {
++            return false;
++        }
++        n = unsafe { (*p).arg_count };
++        ps = unsafe { (*p).args };
++        ts = unsafe { (*t).args };
++    } else if pk == TY_TUPLE {
++        if (unsafe { (*p).field_count }) != (unsafe { (*t).field_count }) {
++            return false;
++        }
++        n = unsafe { (*p).field_count };
++        ps = unsafe { (*p).fields };
++        ts = unsafe { (*t).fields };
++    } else {
++        return pat_v == ty_v;
++    }
++    let mut i: usize = 0;
++    while i < n {
++        let pa = unsafe { (*typeid_at(ps, i)).v };
++        let ta = unsafe { (*typeid_at(ts, i)).v };
++        let repeated = i > 0 && pa == (unsafe { (*typeid_at(ps, i - 1)).v }) && ta == (unsafe { (*typeid_at(ts, i - 1)).v });
++        if !repeated && !copy_req_unify(c, pa, ta, mut_view(*binds), bind, depth + 1) {
++            return false;
++        }
++        i = i + 1;
++    }
++    true
++}
++
++// Does the type contain a generic parameter (in its type arguments, elements or pointees)?
++fn copy_req_mentions_param(c: view<UnsafeChecker>, ty_v: u32, depth: usize) -> bool {
++    if ty_v == 0u32 || depth > 64 {
++        return false;
++    }
++    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
++    if (t as usize) == 0 {
++        return false;
++    }
++    let k = unsafe { (*t).kind };
++    if k == TY_PARAM {
++        return true;
++    }
++    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
++        return copy_req_mentions_param(c, unsafe { (*t).pointee.v }, depth + 1);
++    }
++    if k == TY_ARRAY || k == TY_SLICE {
++        return copy_req_mentions_param(c, unsafe { (*t).elem.v }, depth + 1);
++    }
++    let mut n: usize = 0;
++    let mut items: *mut TypeId = 0 as *mut TypeId;
++    if k == TY_STRUCT || k == TY_ENUM {
++        n = unsafe { (*t).arg_count };
++        items = unsafe { (*t).args };
++    } else if k == TY_TUPLE {
++        n = unsafe { (*t).field_count };
++        items = unsafe { (*t).fields };
++    }
++    let mut i: usize = 0;
++    while i < n {
++        // Skipping a repeated argument keeps `P<X, X>` nested in itself linear.
++        let a_v = unsafe { (*typeid_at(items, i)).v };
++        let repeated = i > 0 && a_v == (unsafe { (*typeid_at(items, i - 1)).v });
++        if !repeated && copy_req_mentions_param(c, a_v, depth + 1) {
++            return true;
++        }
++        i = i + 1;
++    }
++    false
++}
++
++// Is `a_v` `Copy` with the parameters of `scope`? Unknown types were reported by typeck.
++fn copy_req_arg_ok(c: view<UnsafeChecker>, a_v: u32, scope: u32) -> bool {
++    if a_v == 0u32 {
++        return true;
++    }
++    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: a_v }) };
++    if (t as usize) == 0 || (unsafe { (*t).kind }) == TY_ERROR || (unsafe { (*t).kind }) == TY_VAR {
++        return true;
++    }
++    let f = unsafe { type_copy_facts(TypeId { v: a_v }, view(*c.thir), view(*c.interner), false) };
++    if f.ok && (f.params & scope) == f.params {
++        return true;
++    }
++    copy_req_has_manual_impl(c, TypeId { v: a_v })
++}
++
++// The impl or trait with a member that has the symbol `sym_v`, or null.
++fn copy_req_parent_of(c: view<UnsafeChecker>, sym_v: u32) -> *const HirItem {
++    let mut it = unsafe { (*c.hir).items as *const HirItem };
++    while (it as usize) != 0 {
++        let k = unsafe { (*it).kind };
++        if k == HIR_ITEM_IMPL || k == HIR_ITEM_TRAIT {
++            let mut m = unsafe { (*it).members as *const HirItem };
++            while (m as usize) != 0 {
++                if (unsafe { (*m).symbol.v }) == sym_v {
++                    return it;
++                }
++                m = unsafe { (*m).next as *const HirItem };
++            }
++        }
++        it = unsafe { (*it).next as *const HirItem };
++    }
++    0 as *const HirItem
++}
++
++// Is `ek` an operator expression that can call the method of an operator trait (`a + b`, `-a`, `a[i]`)?
++fn copy_req_is_operator(ek: u8) -> bool {
++    ek == HIR_EXPR_BINARY || ek == HIR_EXPR_UNARY || ek == HIR_EXPR_INDEX
++}
++
++// Binds the parameters of a called method from the receiver, the arguments and the result. Typeck records type
++// arguments only for a method that has parameters of its own. Returns the receiver's type without views.
++fn copy_req_bind_call(
++    c: view<UnsafeChecker>,
++    expr: *const HirExpr,
++    m_item: *const HirItem,
++    parent: *const HirItem,
++    binds: mut_view<[32]u32>
++) -> u32 {
++    let mut recv_v: u32 = 0u32;
++    let ek = unsafe { (*expr).kind };
++    let mut recv = 0 as *const HirExpr;
++    // An operator has one operand after the receiver at most.
++    let mut args = 0 as *const HirExpr;
++    if ek == HIR_EXPR_METHOD_CALL {
++        recv = unsafe { (*expr).receiver as *const HirExpr };
++        args = unsafe { (*expr).args as *const HirExpr };
++    } else if ek == HIR_EXPR_CALL {
++        args = unsafe { (*expr).args as *const HirExpr };
++    } else if ek == HIR_EXPR_BINARY {
++        recv = unsafe { (*expr).left as *const HirExpr };
++        args = unsafe { (*expr).right as *const HirExpr };
++    } else if ek == HIR_EXPR_UNARY {
++        recv = unsafe { (*expr).inner as *const HirExpr };
++    } else if ek == HIR_EXPR_INDEX {
++        recv = unsafe { (*expr).base as *const HirExpr };
++        args = unsafe { (*expr).index_arg as *const HirExpr };
++    }
++    if (parent as usize) != 0 && (recv as usize) != 0 {
++        let self_ty = unsafe_get_item_ty(c, parent);
++        let mut rt = unsafe_get_expr_ty(c, recv).v;
++        let mut hops: usize = 0;
++        while hops < 8 && !copy_req_unify(c, self_ty.v, rt, mut_view(*binds), true, 0) {
++            let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: rt }) };
++            if rt == 0u32 || (t as usize) == 0 {
++                break;
++            }
++            let k = unsafe { (*t).kind };
++            if k != TY_VIEW && k != TY_MUT_VIEW && k != TY_PTR {
++                break;
++            }
++            rt = unsafe { (*t).pointee.v };
++            hops = hops + 1;
++        }
++        recv_v = rt;
++    }
++    let mut f_ty = unsafe_get_item_ty(c, m_item);
++    if f_ty.v == 0u32 && (parent as usize) != 0 {
++        // The top-level copy of an impl member shares the type of the member.
++        let mut m = unsafe { (*parent).members as *const HirItem };
++        while (m as usize) != 0 {
++            if (unsafe { (*m).symbol.v }) == (unsafe { (*m_item).symbol.v }) {
++                f_ty.v = unsafe_get_item_ty(c, m).v;
++            }
++            m = unsafe { (*m).next as *const HirItem };
++        }
++    }
++    let ft = unsafe { type_get(view((*c.thir).interner), TypeId { v: f_ty.v }) };
++    if f_ty.v == 0u32 || (ft as usize) == 0 || (unsafe { (*ft).kind }) != TY_FN {
++        return recv_v;
++    }
++    let pc = unsafe { (*ft).param_count };
++    let mut ac: usize = 0;
++    let mut a = args;
++    while (a as usize) != 0 {
++        ac = ac + 1;
++        a = unsafe { (*a).next as *const HirExpr };
++    }
++    // `x.m(a)` passes `x` first; `S.m(a)` does not.
++    let mut i: usize = if pc == ac + 1 { 1 } else { 0 };
++    a = args;
++    while (a as usize) != 0 && i < pc {
++        let _ = copy_req_unify(
++            c,
++            unsafe { (*typeid_at((*ft).param_types, i)).v },
++            unsafe_get_expr_ty(c, a).v,
++            mut_view(*binds),
++            true,
++            0
++        );
++        i = i + 1;
++        a = unsafe { (*a).next as *const HirExpr };
++    }
++    let _ = copy_req_unify(c, unsafe { (*ft).ret_type.v }, unsafe_get_expr_ty(c, expr).v, mut_view(*binds), true, 0);
++    recv_v
++}
++
++// A list of bounds and the types its generic parameters stand for. The bounds of a member are those of its impl or trait
++// (`gps`, `wc`) and its own; `vals` is numbered as `expr_substs`. An unknown type is 0.
++struct CopyPreds {
++    gps: *const HirGenericParams,
++    wc: *const HirWhereClause,
++    own_gps: *const HirGenericParams,
++    own_wc: *const HirWhereClause,
++    // The trait whose member this is: its body may use the trait (and its supertraits) on `Self`.
++    self_trait: *const HirItem,
++    self_v: u32,
++    vals: [32]u32,
++}
++
++// The bounds that hold at a use. `scope`: the parameters that are `Copy` there.
++struct CopyEnv {
++    a: *const CopyPreds,
++    b: *const CopyPreds,
++    scope: u32,
++}
++
++// The question "does `ty_v` implement `tr`?" (`is_copy`: the built-in `Copy`, without a trait item).
++struct CopyGoal {
++    tr: *const HirItem,
++    ty_v: u32,
++    is_copy: bool,
++    argc: usize,
++    args: [8]u32,
++}
++
++const COPY_GOAL_NO: u8 = 0u8;
++const COPY_GOAL_YES: u8 = 1u8;
++// No impl of the trait has a matching header, or the types are not known here.
++const COPY_GOAL_UNKNOWN: u8 = 2u8;
++
++fn copy_preds_new(gps: *const HirGenericParams, wc: *const HirWhereClause, self_v: u32) -> CopyPreds {
++    CopyPreds {
++        gps: gps,
++        wc: wc,
++        own_gps: 0 as *const HirGenericParams,
++        own_wc: 0 as *const HirWhereClause,
++        self_trait: 0 as *const HirItem,
++        self_v: self_v,
++        vals: [0u32; 32],
++    }
++}
++
++fn copy_req_ti(c: view<UnsafeChecker>) -> *mut TypeInterner {
++    unsafe {
++        let tp = c.thir as *mut Thir;
++        address_of_mut((*tp).interner) as *mut TypeInterner
++    }
++}
++
++// Is the trait of `b` `Copy`, or one whose impls or supertraits can need `Copy` (`copy_traits`)? No other bound can lead
++// to a `Copy` requirement, so only these are checked.
++fn copy_req_relevant(c: view<UnsafeChecker>, b: *const HirType) -> bool {
++    if (unsafe { (*b).kind }) != HIR_TYPE_PATH {
++        return false;
++    }
++    let sv = conc_get_name_sv(c, unsafe { (*b).path.name.v });
++    if sv_is_copy_trait(view(sv)) {
++        return true;
++    }
++    if c.copy_traits.len == 0 {
++        return false;
++    }
++    let tr = copy_req_trait_item(c, b);
++    (tr as usize) != 0 && (ptr_u32map_get(view(c.copy_traits), tr as usize) as usize) != 0
++}
++
++fn copy_req_any_relevant(c: view<UnsafeChecker>, bounds: *const HirType) -> bool {
++    let mut b = bounds;
++    while (b as usize) != 0 {
++        if copy_req_relevant(c, b) {
++            return true;
++        }
++        b = unsafe { (*b).next as *const HirType };
++    }
++    false
++}
++
++fn copy_req_list_relevant(c: view<UnsafeChecker>, gps: *const HirGenericParams, wc: *const HirWhereClause) -> bool {
++    if (gps as usize) != 0 {
++        let mut gp: *mut HirGenericParam = unsafe { (*gps).params };
++        while (gp as usize) != 0 {
++            if copy_req_any_relevant(c, unsafe { (*gp).bounds as *const HirType }) {
++                return true;
++            }
++            gp = unsafe { (*gp).next };
++        }
++    }
++    if (wc as usize) != 0 {
++        let mut wp: *mut HirWherePred = unsafe { (*wc).preds };
++        while (wp as usize) != 0 {
++            if copy_req_any_relevant(c, unsafe { (*wp).bounds as *const HirType }) {
++                return true;
++            }
++            wp = unsafe { (*wp).next };
++        }
++    }
++    false
++}
++
++// Fills `copy_traits`: a trait is in it when a supertrait, or a bound of one of its impls, is relevant.
++fn copy_req_collect_traits(c: mut_view<UnsafeChecker>) {
++    let mut changed = true;
++    while changed {
++        changed = false;
++        let mut it = unsafe { (*c.hir).items as *const HirItem };
++        while (it as usize) != 0 {
++            let k = unsafe { (*it).kind };
++            let gps = unsafe { (*it).generic_params as *const HirGenericParams };
++            let wc = unsafe { (*it).where_clause as *const HirWhereClause };
++            let mut tr = 0 as *const HirItem;
++            if k == HIR_ITEM_TRAIT {
++                if copy_req_any_relevant(view(*c), unsafe { (*it).supertraits as *const HirType }) ||
++                   copy_req_list_relevant(view(*c), 0 as *const HirGenericParams, wc) {
++                    tr = it;
++                }
++            } else if k == HIR_ITEM_IMPL && (unsafe { (*it).trait_path as usize }) != 0 && !(unsafe { (*it).is_negative }) &&
++                      ((gps as usize) != 0 || (wc as usize) != 0) {
++                let tp = unsafe { (*it).trait_path as *const HirType };
++                let sv = conc_get_name_sv(view(*c), unsafe { (*tp).path.name.v });
++                if !sv_is_copy_trait(view(sv)) && copy_req_list_relevant(view(*c), gps, wc) {
++                    tr = copy_req_trait_item(view(*c), tp);
++                }
++            }
++            if (tr as usize) != 0 && (ptr_u32map_get(view(c.copy_traits), tr as usize) as usize) == 0 {
++                ptr_u32map_insert(mut_view(c.copy_traits), tr as usize, 1u32);
++                changed = true;
++            }
++            it = unsafe { (*it).next as *const HirItem };
++        }
++    }
++}
++
++// The number of the generic parameter the path `ht` names, or 32.
++fn copy_req_param_index(ps: view<CopyPreds>, ht: *const HirType) -> usize {
++    if (unsafe { (*ht).path.generic_args as usize }) != 0 {
++        return 32;
++    }
++    let sym_v = unsafe { (*ht).path.symbol.v };
++    let name_v = unsafe { (*ht).path.name.v };
++    let mut idx: usize = 0;
++    let mut round: usize = 0;
++    while round < 2 {
++        let gps = if round == 0 { ps.gps } else { ps.own_gps };
++        let mut gp: *mut HirGenericParam = if (gps as usize) != 0 { unsafe { (*gps).params } } else { 0 as *mut HirGenericParam };
++        while (gp as usize) != 0 && idx < 32 {
++            let same = if sym_v != 0u32 && (unsafe { (*gp).symbol.v }) != 0u32 {
++                sym_v == (unsafe { (*gp).symbol.v })
++            } else {
++                name_v != 0u32 && name_v == (unsafe { (*gp).name.v })
++            };
++            if same {
++                return idx;
++            }
++            idx = idx + 1;
++            gp = unsafe { (*gp).next };
++        }
++        round = round + 1;
++    }
++    32
++}
++
++fn copy_req_prim(c: view<UnsafeChecker>, n: view<StrView>) -> u32 {
++    let ti = copy_req_ti(c);
++    unsafe {
++        if simd_sv_is(n, "i32") { return (*ti).t_i32.v; }
++        if simd_sv_is(n, "u32") { return (*ti).t_u32.v; }
++        if simd_sv_is(n, "i64") { return (*ti).t_i64.v; }
++        if simd_sv_is(n, "u64") { return (*ti).t_u64.v; }
++        if simd_sv_is(n, "i128") { return (*ti).t_i128.v; }
++        if simd_sv_is(n, "u128") { return (*ti).t_u128.v; }
++        if simd_sv_is(n, "i16") { return (*ti).t_i16.v; }
++        if simd_sv_is(n, "u16") { return (*ti).t_u16.v; }
++        if simd_sv_is(n, "i8") { return (*ti).t_i8.v; }
++        if simd_sv_is(n, "u8") { return (*ti).t_u8.v; }
++        if simd_sv_is(n, "isize") { return (*ti).t_isize.v; }
++        if simd_sv_is(n, "usize") { return (*ti).t_usize.v; }
++        if simd_sv_is(n, "bool") { return (*ti).t_bool.v; }
++        if simd_sv_is(n, "char") { return (*ti).t_char.v; }
++        if simd_sv_is(n, "Str") { return (*ti).t_str.v; }
++    }
++    0u32
++}
++
++// The struct or enum `ht` names, or null when there is none or more than one candidate.
++fn copy_req_adt_item(c: view<UnsafeChecker>, ht: *const HirType) -> *const HirItem {
++    let sym_v = unsafe { (*ht).path.symbol.v };
++    let mut n = unsafe { (*ht).path.def_name };
++    if n.len == 0 || (n.ptr as usize) == 0 {
++        n = conc_get_name_sv(c, unsafe { (*ht).path.name.v });
++    }
++    let mut found = 0 as *const HirItem;
++    let mut many = false;
++    let mut it = unsafe { (*c.hir).items as *const HirItem };
++    while (it as usize) != 0 {
++        let k = unsafe { (*it).kind };
++        if k == HIR_ITEM_STRUCT || k == HIR_ITEM_ENUM {
++            if sym_v != 0u32 && (unsafe { (*it).symbol.v }) == sym_v {
++                return it;
++            }
++            let inm = conc_get_name_sv(c, unsafe { (*it).name.v });
++            if n.len > 0 && sv_eq(view(inm), view(n)) {
++                many = (found as usize) != 0;
++                found = it;
++            }
++        }
++        it = unsafe { (*it).next as *const HirItem };
++    }
++    if many { 0 as *const HirItem } else { found }
++}
++
++// `ty_v` with its parameters replaced by `ps.vals`; 0 when it mentions one that is not known.
++fn copy_req_subst(c: view<UnsafeChecker>, ty_v: u32, ps: view<CopyPreds>) -> u32 {
++    if ty_v == 0u32 || !copy_req_mentions_param(c, ty_v, 0) {
++        return ty_v;
++    }
++    if !copy_req_params_known(c, ty_v, ps, 0) {
++        return 0u32;
++    }
++    unsafe {
++        let ti = copy_req_ti(c);
++        let args = arena_alloc_raw(mut_view((*ti).arena), mul_usize(32, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId;
++        let mut i: usize = 0;
++        while i < 32 {
++            (*typeid_at(args, i)).v = ps.vals[i];
++            i = i + 1;
++        }
++        let gs = GenericArgsSlice { args: args, count: 32 };
++        subst_ty(mut_view(*ti), TypeId { v: ty_v }, view(gs)).v
++    }
++}
++
++fn copy_req_params_known(c: view<UnsafeChecker>, ty_v: u32, ps: view<CopyPreds>, depth: usize) -> bool {
++    if ty_v == 0u32 || depth > 64 {
++        return false;
++    }
++    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
++    if (t as usize) == 0 {
++        return false;
++    }
++    let k = unsafe { (*t).kind };
++    if k == TY_PARAM {
++        let idx = unsafe { (*t).param_index };
++        return idx < 32u32 && ps.vals[idx as usize] != 0u32;
++    }
++    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
++        return copy_req_params_known(c, unsafe { (*t).pointee.v }, ps, depth + 1);
++    }
++    if k == TY_ARRAY || k == TY_SLICE {
++        return copy_req_params_known(c, unsafe { (*t).elem.v }, ps, depth + 1);
++    }
++    let mut n: usize = 0;
++    let mut items: *mut TypeId = 0 as *mut TypeId;
++    if k == TY_STRUCT || k == TY_ENUM {
++        n = unsafe { (*t).arg_count };
++        items = unsafe { (*t).args };
++    } else if k == TY_TUPLE {
++        n = unsafe { (*t).field_count };
++        items = unsafe { (*t).fields };
++    }
++    let mut i: usize = 0;
++    while i < n {
++        let a_v = unsafe { (*typeid_at(items, i)).v };
++        let repeated = i > 0 && a_v == (unsafe { (*typeid_at(items, i - 1)).v });
++        if !repeated && !copy_req_params_known(c, a_v, ps, depth + 1) {
++            return false;
++        }
++        i = i + 1;
++    }
++    true
++}
++
++// The type a bound writes as `ht`, with the parameters of `ps` replaced; 0 when it is not known here.
++fn copy_req_lower(c: view<UnsafeChecker>, ht: *const HirType, ps: view<CopyPreds>, depth: usize) -> u32 {
++    if (ht as usize) == 0 || depth > 16 {
++        return 0u32;
++    }
++    let k = unsafe { (*ht).kind };
++    if k == HIR_TYPE_VIEW || k == HIR_TYPE_PTR || k == HIR_TYPE_SLICE {
++        let e_v = copy_req_lower(c, unsafe { (*ht).elem as *const HirType }, ps, depth + 1);
++        if e_v == 0u32 {
++            return 0u32;
++        }
++        return unsafe {
++            let ti = copy_req_ti(c);
++            if k == HIR_TYPE_VIEW {
++                intern_view_ty(mut_view(*ti), TypeId { v: e_v }, (*ht).is_mut).v
++            } else if k == HIR_TYPE_PTR {
++                intern_ptr_ty_addr_space(mut_view(*ti), TypeId { v: e_v }, (*ht).is_mut, (*ht).addr_space).v
++            } else {
++                intern_slice_ty(mut_view(*ti), TypeId { v: e_v }).v
++            }
++        };
++    }
++    if k == HIR_TYPE_TUPLE {
++        let mut n: usize = 0;
++        let mut e = unsafe { (*ht).elem_types as *const HirType };
++        while (e as usize) != 0 {
++            n = n + 1;
++            e = unsafe { (*e).next as *const HirType };
++        }
++        if n == 0 {
++            return unsafe { (*c.thir).interner.t_unit.v };
++        }
++        let ti = copy_req_ti(c);
++        let fs = unsafe {
++            arena_alloc_raw(mut_view((*ti).arena), mul_usize(n, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId
++        };
++        let mut i: usize = 0;
++        e = unsafe { (*ht).elem_types as *const HirType };
++        while (e as usize) != 0 {
++            let e_v = copy_req_lower(c, e, ps, depth + 1);
++            if e_v == 0u32 {
++                return 0u32;
++            }
++            unsafe { (*typeid_at(fs, i)).v = e_v; }
++            i = i + 1;
++            e = unsafe { (*e).next as *const HirType };
++        }
++        return unsafe { intern_tuple_ty(mut_view(*ti), fs, n).v };
++    }
++    if k != HIR_TYPE_PATH {
++        return 0u32;
++    }
++    let idx = copy_req_param_index(ps, ht);
++    if idx < 32 {
++        return ps.vals[idx];
++    }
++    let name = conc_get_name_sv(c, unsafe { (*ht).path.name.v });
++    let hga: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
++    if (hga as usize) == 0 {
++        if simd_sv_is(view(name), "Self") {
++            return ps.self_v;
++        }
++        let prim = copy_req_prim(c, view(name));
++        if prim != 0u32 {
++            return prim;
++        }
++    }
++    let def = copy_req_adt_item(c, ht);
++    if (def as usize) == 0 {
++        return 0u32;
++    }
++    let tmpl = unsafe_get_item_ty(c, def).v;
++    if tmpl == 0u32 || !copy_req_mentions_param(c, tmpl, 0) {
++        return tmpl;
++    }
++    let mut inner = copy_preds_new(0 as *const HirGenericParams, 0 as *const HirWhereClause, 0u32);
++    let n = copy_req_lower_args(c, ht, ps, mut_view(inner.vals), depth + 1);
++    if n == 0 {
++        return 0u32;
++    }
++    copy_req_subst(c, tmpl, view(inner))
++}
++
++// The types of the unnamed generic arguments of the path `ht`; returns their number.
++fn copy_req_lower_args(
++    c: view<UnsafeChecker>,
++    ht: *const HirType,
++    ps: view<CopyPreds>,
++    out: mut_view<[32]u32>,
++    depth: usize
++) -> usize {
++    let hga: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
++    let mut n: usize = 0;
++    if (hga as usize) != 0 {
++        let mut ga: *mut HirGenericArg = unsafe { (*hga).args };
++        while (ga as usize) != 0 && n < 32 {
++            if (unsafe { (*ga).name.v }) == 0u32 {
++                (*out)[n] = copy_req_lower(c, unsafe { (*ga).ty as *const HirType }, ps, depth);
++                n = n + 1;
++            }
++            ga = unsafe { (*ga).next };
++        }
++    }
++    n
++}
++
++fn copy_req_goal(c: view<UnsafeChecker>, b: *const HirType, ps: view<CopyPreds>, ty_v: u32) -> CopyGoal {
++    let mut args: [32]u32 = [0u32; 32];
++    let sv = conc_get_name_sv(c, unsafe { (*b).path.name.v });
++    let is_copy = sv_is_copy_trait(view(sv));
++    let mut g = CopyGoal {
++        tr: if is_copy { 0 as *const HirItem } else { copy_req_trait_item(c, b) },
++        ty_v: ty_v,
++        is_copy: is_copy,
++        argc: 0,
++        args: [0u32; 8],
++    };
++    let n = copy_req_lower_args(c, b, ps, mut_view(args), 0);
++    g.argc = if n < 8 { n } else { 8 };
++    let mut i: usize = 0;
++    while i < g.argc {
++        g.args[i] = args[i];
++        i = i + 1;
++    }
++    g
++}
++
++fn copy_req_same_ty(c: view<UnsafeChecker>, a_v: u32, b_v: u32) -> bool {
++    let mut none: [32]u32 = [0u32; 32];
++    a_v == b_v || copy_req_unify(c, a_v, b_v, mut_view(none), false, 0)
++}
++
++// Does the bound `b` (written in `ps`, for the type of `g`) promise `g`, directly or through a supertrait?
++fn copy_req_bound_gives(c: view<UnsafeChecker>, b: *const HirType, ps: view<CopyPreds>, g: view<CopyGoal>, depth: usize) -> bool {
++    if (unsafe { (*b).kind }) != HIR_TYPE_PATH || depth > 16 {
++        return false;
++    }
++    let have = copy_req_goal(c, b, ps, g.ty_v);
++    if g.is_copy && have.is_copy {
++        return true;
++    }
++    if (have.tr as usize) == 0 {
++        return false;
++    }
++    if (have.tr as usize) == (g.tr as usize) {
++        let mut same = true;
++        let mut i: usize = 0;
++        while i < g.argc && i < have.argc {
++            if g.args[i] != 0u32 && have.args[i] != 0u32 && !copy_req_same_ty(c, have.args[i], g.args[i]) {
++                same = false;
++            }
++            i = i + 1;
++        }
++        if same {
++            return true;
++        }
++    }
++    copy_req_trait_gives(c, view(have), g, depth + 1)
++}
++
++// Does the type of `g` have `g` because it implements the trait `have.tr`?
++fn copy_req_trait_gives(c: view<UnsafeChecker>, have: view<CopyGoal>, g: view<CopyGoal>, depth: usize) -> bool {
++    let tr = have.tr;
++    let wc = unsafe { (*tr).where_clause as *const HirWhereClause };
++    let mut inner = copy_preds_new(unsafe { (*tr).generic_params as *const HirGenericParams }, wc, g.ty_v);
++    let mut i: usize = 0;
++    while i < have.argc {
++        inner.vals[i] = have.args[i];
++        i = i + 1;
++    }
++    let mut st = unsafe { (*tr).supertraits as *const HirType };
++    while (st as usize) != 0 {
++        if copy_req_bound_gives(c, st, view(inner), g, depth) {
++            return true;
++        }
++        st = unsafe { (*st).next as *const HirType };
++    }
++    let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
++    while (wp as usize) != 0 {
++        let w_v = copy_req_lower(c, unsafe { (*wp).ty as *const HirType }, view(inner), 0);
++        if w_v != 0u32 && w_v == g.ty_v {
++            let mut b = unsafe { (*wp).bounds as *const HirType };
++            while (b as usize) != 0 {
++                if copy_req_bound_gives(c, b, view(inner), g, depth) {
++                    return true;
++                }
++                b = unsafe { (*b).next as *const HirType };
++            }
++        }
++        wp = unsafe { (*wp).next };
++    }
++    false
++}
++
++fn copy_req_list_gives(
++    c: view<UnsafeChecker>,
++    gps: *const HirGenericParams,
++    base: usize,
++    wc: *const HirWhereClause,
++    ps: view<CopyPreds>,
++    g: view<CopyGoal>
++) -> bool {
++    let mut idx = base;
++    let mut gp: *mut HirGenericParam = if (gps as usize) != 0 { unsafe { (*gps).params } } else { 0 as *mut HirGenericParam };
++    while (gp as usize) != 0 && idx < 32 {
++        let mut b = unsafe { (*gp).bounds as *const HirType };
++        if (b as usize) != 0 && ps.vals[idx] != 0u32 && copy_req_same_ty(c, ps.vals[idx], g.ty_v) {
++            while (b as usize) != 0 {
++                if copy_req_bound_gives(c, b, ps, g, 0) {
++                    return true;
++                }
++                b = unsafe { (*b).next as *const HirType };
++            }
++        }
++        idx = idx + 1;
++        gp = unsafe { (*gp).next };
++    }
++    let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
++    while (wp as usize) != 0 {
++        let w_v = copy_req_lower(c, unsafe { (*wp).ty as *const HirType }, ps, 0);
++        if w_v != 0u32 && copy_req_same_ty(c, w_v, g.ty_v) {
++            let mut b = unsafe { (*wp).bounds as *const HirType };
++            while (b as usize) != 0 {
++                if copy_req_bound_gives(c, b, ps, g, 0) {
++                    return true;
++                }
++                b = unsafe { (*b).next as *const HirType };
++            }
++        }
++        wp = unsafe { (*wp).next };
++    }
++    false
++}
++
++fn copy_req_env_gives(c: view<UnsafeChecker>, env: view<CopyEnv>, g: view<CopyGoal>) -> bool {
++    let mut round: usize = 0;
++    while round < 2 {
++        let pp = if round == 0 { env.a } else { env.b };
++        if (pp as usize) != 0 {
++            let ps = unsafe { view(*pp) };
++            if (ps.self_trait as usize) != 0 && ps.self_v != 0u32 && copy_req_same_ty(c, ps.self_v, g.ty_v) {
++                if (ps.self_trait as usize) == (g.tr as usize) {
++                    return true;
++                }
++                let have = CopyGoal { tr: ps.self_trait, ty_v: g.ty_v, is_copy: false, argc: 0, args: [0u32; 8] };
++                if copy_req_trait_gives(c, view(have), g, 0) {
++                    return true;
++                }
++            }
++            let base = copy_param_count(ps.gps) as usize;
++            if copy_req_list_gives(c, ps.gps, 0, ps.wc, ps, g) || copy_req_list_gives(c, ps.own_gps, base, ps.own_wc, ps, g) {
++                return true;
++            }
++        }
++        round = round + 1;
++    }
++    false
++}
++
++// Decides `g` under `env`: a bound in scope promises it, or an impl with a matching header whose own bounds hold.
++fn copy_req_solve(c: view<UnsafeChecker>, g: view<CopyGoal>, env: view<CopyEnv>, depth: usize) -> u8 {
++    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: g.ty_v }) };
++    if g.ty_v == 0u32 || (t as usize) == 0 || (unsafe { (*t).kind }) == TY_ERROR || (unsafe { (*t).kind }) == TY_VAR || depth > 16 {
++        return COPY_GOAL_UNKNOWN;
++    }
++    if g.is_copy {
++        if copy_req_arg_ok(c, g.ty_v, env.scope) || copy_req_env_gives(c, env, g) {
++            return COPY_GOAL_YES;
++        }
++        return COPY_GOAL_NO;
++    }
++    if copy_req_env_gives(c, env, g) {
++        return COPY_GOAL_YES;
++    }
++    let mut res = COPY_GOAL_UNKNOWN;
++    let mut it = unsafe { (*c.hir).items as *const HirItem };
++    while (it as usize) != 0 {
++        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (unsafe { (*it).trait_path as usize }) != 0 && !(unsafe { (*it).is_negative }) {
++            let tp = unsafe { (*it).trait_path as *const HirType };
++            let gps = unsafe { (*it).generic_params as *const HirGenericParams };
++            let wc = unsafe { (*it).where_clause as *const HirWhereClause };
++            let mut ps = copy_preds_new(gps, wc, g.ty_v);
++            if copy_req_unify(c, unsafe_get_item_ty(c, it).v, g.ty_v, mut_view(ps.vals), true, 0) &&
++               (copy_req_trait_item(c, tp) as usize) == (g.tr as usize) {
++                let id = copy_req_identity(c, gps, 0 as *const HirGenericParams, 0u32);
++                let head = copy_req_goal(c, tp, view(id), g.ty_v);
++                let mut same = true;
++                let mut i: usize = 0;
++                while i < g.argc && i < head.argc && same {
++                    if g.args[i] != 0u32 && head.args[i] != 0u32 {
++                        same = copy_req_unify(c, head.args[i], g.args[i], mut_view(ps.vals), true, 0);
++                    }
++                    i = i + 1;
++                }
++                if same {
++                    if copy_req_list_holds(c, gps, 0, wc, view(ps), env, depth + 1) {
++                        return COPY_GOAL_YES;
++                    }
++                    res = COPY_GOAL_NO;
++                }
++            }
++        }
++        it = unsafe { (*it).next as *const HirItem };
++    }
++    res
++}
++
++fn copy_req_bounds_hold(
++    c: view<UnsafeChecker>,
++    bounds: *const HirType,
++    ty_v: u32,
++    ps: view<CopyPreds>,
++    env: view<CopyEnv>,
++    depth: usize
++) -> bool {
++    let mut b = bounds;
++    while (b as usize) != 0 {
++        if ty_v != 0u32 && copy_req_relevant(c, b) {
++            let g = copy_req_goal(c, b, ps, ty_v);
++            let r = copy_req_solve(c, view(g), env, depth);
++            // Without an impl the solver has decided a concrete type, but it accepts every type with a parameter in it.
++            if r == COPY_GOAL_NO || (r == COPY_GOAL_UNKNOWN && depth <= 16 && copy_req_is_open(c, ty_v)) {
++                return false;
++            }
++        }
++        b = unsafe { (*b).next as *const HirType };
++    }
++    true
++}
++
++// Is the type a parameter in scope, or does it contain one? An associated type (numbered from 32 up) is not known here.
++fn copy_req_is_open(c: view<UnsafeChecker>, ty_v: u32) -> bool {
++    let t = unsafe { type_get(view((*c.thir).interner), TypeId { v: ty_v }) };
++    if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_PARAM {
++        let idx = unsafe { (*t).param_index };
++        return idx < 32u32 || idx == MONO_SELF_PARAM_INDEX;
++    }
++    copy_req_mentions_param(c, ty_v, 0)
++}
++
++// Do the bounds of `gps` (numbered from `base`) and `wc` hold for the types in `ps`? Only bounds that can lead to a
++// `Copy` requirement count; a type that is not known here passes.
++fn copy_req_list_holds(
++    c: view<UnsafeChecker>,
++    gps: *const HirGenericParams,
++    base: usize,
++    wc: *const HirWhereClause,
++    ps: view<CopyPreds>,
++    env: view<CopyEnv>,
++    depth: usize
++) -> bool {
++    let mut idx = base;
++    let mut gp: *mut HirGenericParam = if (gps as usize) != 0 { unsafe { (*gps).params } } else { 0 as *mut HirGenericParam };
++    while (gp as usize) != 0 && idx < 32 {
++        if !(unsafe { (*gp).is_const }) &&
++           !copy_req_bounds_hold(c, unsafe { (*gp).bounds as *const HirType }, ps.vals[idx], ps, env, depth) {
++            return false;
++        }
++        idx = idx + 1;
++        gp = unsafe { (*gp).next };
++    }
++    let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
++    while (wp as usize) != 0 {
++        let bounds = unsafe { (*wp).bounds as *const HirType };
++        if copy_req_any_relevant(c, bounds) &&
++           !copy_req_bounds_hold(c, bounds, copy_req_lower(c, unsafe { (*wp).ty as *const HirType }, ps, 0), ps, env, depth) {
++            return false;
++        }
++        wp = unsafe { (*wp).next };
++    }
++    true
++}
++
++// Each parameter of the two lists stands for itself.
++fn copy_req_identity(
++    c: view<UnsafeChecker>,
++    gps: *const HirGenericParams,
++    own_gps: *const HirGenericParams,
++    self_v: u32
++) -> CopyPreds {
++    let ti = copy_req_ti(c);
++    let mut ps = copy_preds_new(gps, 0 as *const HirWhereClause, self_v);
++    ps.own_gps = own_gps;
++    let mut idx: usize = 0;
++    let mut round: usize = 0;
++    while round < 2 {
++        let l = if round == 0 { gps } else { own_gps };
++        let mut gp: *mut HirGenericParam = if (l as usize) != 0 { unsafe { (*l).params } } else { 0 as *mut HirGenericParam };
++        while (gp as usize) != 0 && idx < 32 {
++            ps.vals[idx] = unsafe {
++                intern_param_ty(mut_view(*ti), StrId { v: (*gp).name.v }, idx as u32).v
++            };
++            idx = idx + 1;
++            gp = unsafe { (*gp).next };
++        }
++        round = round + 1;
++    }
++    ps
++}
++
++// The bounds in scope in the body of `f`, a member of `parent` (or null).
++fn copy_req_body_preds(c: view<UnsafeChecker>, f: *const HirItem, parent: *const HirItem) -> CopyPreds {
++    let has_p = (parent as usize) != 0;
++    let gps = if has_p { unsafe { (*parent).generic_params as *const HirGenericParams } } else { 0 as *const HirGenericParams };
++    let own = if (f as usize) != 0 { unsafe { (*f).generic_params as *const HirGenericParams } } else { 0 as *const HirGenericParams };
++    let is_trait = has_p && (unsafe { (*parent).kind }) == HIR_ITEM_TRAIT;
++    let ti = copy_req_ti(c);
++    let self_v = if is_trait {
++        unsafe { intern_param_ty(mut_view(*ti), StrId { v: 0u32 }, MONO_SELF_PARAM_INDEX).v }
++    } else if has_p {
++        unsafe_get_item_ty(c, parent).v
++    } else {
++        0u32
++    };
++    let mut ps = copy_req_identity(c, gps, own, self_v);
++    if has_p {
++        ps.wc = unsafe { (*parent).where_clause as *const HirWhereClause };
++    }
++    if (f as usize) != 0 {
++        ps.own_wc = unsafe { (*f).where_clause as *const HirWhereClause };
++    }
++    if is_trait {
++        ps.self_trait = parent;
++    }
++    ps
++}
++
++// The parameters a use may treat as `Copy`: those of the body, and the first one when typeck may have given its number
++// to an associated type (see `copy_req_record`).
++fn copy_req_env_scope(c: view<UnsafeChecker>, ps: view<CopyPreds>) -> u32 {
++    let base = copy_param_count(ps.gps);
++    let mut assoc = false;
++    let mut mask = copy_req_params(c, ps.gps, ps.wc, 0u32, mut_view(assoc)) |
++        copy_req_params(c, ps.gps, ps.own_wc, 0u32, mut_view(assoc)) |
++        copy_req_params(c, ps.own_gps, ps.own_wc, base, mut_view(assoc));
++    if (ps.self_trait as usize) != 0 && trait_has_assoc_type(ps.self_trait) {
++        assoc = true;
++    }
++    if assoc {
++        mask = mask | 1u32;
++    }
++    mask
++}
++
++// `call` (or null for a function value) calls the function `f`. Typeck records the type arguments under `key`: the callee,
++// the function value or the method call. Every bound of `f` and of its impl that can lead to a `Copy` requirement must
++// hold under the bounds of the caller.
++fn copy_req_check_use(c: mut_view<UnsafeChecker>, key: *const HirExpr, call: *const HirExpr, f: *const HirItem) {
++    if (f as usize) == 0 || (c.thir as usize) == 0 || (c.interner as usize) == 0 || (unsafe { (*f).kind }) != HIR_ITEM_FN {
++        return;
++    }
++    let sym_v = unsafe { (*f).symbol.v };
++    if sym_v == 0u32 || unsafe { thir_is_mono_prepared(view(*c.thir)) } {
++        return;
++    }
++    if (unsafe { ptr_u32map_get(view((*c.thir).copy_scopes), (sym_v as usize) | COPY_REQ_KEY) as usize }) == 0 {
++        return;
++    }
++    let parent = copy_req_parent_of(view(*c), sym_v);
++    let has_p = (parent as usize) != 0;
++    let p_gps = if has_p { unsafe { (*parent).generic_params as *const HirGenericParams } } else { 0 as *const HirGenericParams };
++    let p_wc = if has_p { unsafe { (*parent).where_clause as *const HirWhereClause } } else { 0 as *const HirWhereClause };
++    let mut ps = copy_preds_new(p_gps, p_wc, 0u32);
++    ps.own_gps = unsafe { (*f).generic_params as *const HirGenericParams };
++    ps.own_wc = unsafe { (*f).where_clause as *const HirWhereClause };
++    let p_n = copy_param_count(p_gps) as usize;
++    let own_n = copy_param_count(ps.own_gps) as usize;
++
++    let sp = unsafe { ptr_substmap_get(view((*c.thir).expr_substs), key as usize) };
++    if (sp as usize) != 0 {
++        // A method call has only the arguments of the method itself; those of the impl come from the receiver.
++        let count = unsafe { (*sp).count };
++        let off: usize = if count == own_n { p_n } else { 0 };
++        let mut i: usize = 0;
++        while i < count && i + off < 32 {
++            ps.vals[i + off] = unsafe { (*typeid_at((*sp).args, i)).v };
++            i = i + 1;
++        }
++    }
++    let mut recv_v: u32 = 0u32;
++    if (call as usize) != 0 {
++        recv_v = copy_req_bind_call(view(*c), call, f, parent, mut_view(ps.vals));
++    }
++
++    let encl = copy_req_enclosing_fn(view(*c));
++    let encl_p = if (encl as usize) != 0 { copy_req_parent_of(view(*c), unsafe { (*encl).symbol.v }) } else { 0 as *const HirItem };
++    let scope_ps = copy_req_body_preds(view(*c), encl, encl_p);
++    let env = CopyEnv {
++        a: unsafe { address_of(scope_ps) },
++        b: 0 as *const CopyPreds,
++        scope: copy_req_env_scope(view(*c), view(scope_ps)),
++    };
++
++    let mut ok = true;
++    if has_p && (unsafe { (*parent).kind }) == HIR_ITEM_IMPL {
++        ps.self_v = copy_req_subst(view(*c), unsafe_get_item_ty(view(*c), parent).v, view(ps));
++        ok = copy_req_list_holds(view(*c), p_gps, 0, p_wc, view(ps), view(env), 0);
++        let tp = unsafe { (*parent).trait_path as *const HirType };
++        if !ok && (tp as usize) != 0 && ps.self_v != 0u32 {
++            // `where H<X>: Tr` in the caller promises the impl without its bounds.
++            let g = copy_req_goal(view(*c), tp, view(ps), ps.self_v);
++            ok = copy_req_env_gives(view(*c), view(env), view(g));
++        }
++    } else if has_p && (unsafe { (*parent).kind }) == HIR_ITEM_TRAIT {
++        ps.self_v = recv_v;
++        if recv_v != 0u32 {
++            let g = CopyGoal { tr: parent, ty_v: recv_v, is_copy: false, argc: 0, args: [0u32; 8] };
++            ok = copy_req_solve(view(*c), view(g), view(env), 0) != COPY_GOAL_NO;
++        }
++    }
++    if ok {
++        ok = copy_req_list_holds(view(*c), ps.own_gps, p_n, ps.own_wc, view(ps), view(env), 0);
++    }
++    if !ok {
++        let es = unsafe { view((*key).span) };
++        copy_req_report(c, conc_copy_span(es));
++    }
++}
++
++// The function whose bounds are in scope: a lifted closure item has those of the function around it.
++fn copy_req_enclosing_fn(c: view<UnsafeChecker>) -> *const HirItem {
++    let f = c.current_fn;
++    if (f as usize) != 0 {
++        let s = unsafe { (*f).symbol.v };
++        if s >= 0x40000000u32 && s < 0x50000000u32 {
++            let fp = unsafe { ptr_itemmap_get(view((*c.thir).expr_methods), (f as usize) | 1usize) };
++            return if (fp as usize) != 0 { unsafe { *fp } } else { 0 as *const HirItem };
++        }
++    }
++    f
++}
++
++// An impl of a trait: callers that know only the trait rely on (1) the bounds the trait has on `Self` and (2) the bounds of
++// the trait's methods. Reports an impl that needs more than they promise.
++fn copy_req_check_impl(c: mut_view<UnsafeChecker>, it: *const HirItem) {
++    let tp = unsafe { (*it).trait_path as *const HirType };
++    if (tp as usize) == 0 || (unsafe { (*it).is_negative }) || (unsafe { (*tp).kind }) != HIR_TYPE_PATH {
++        return;
++    }
++    let sv = conc_get_name_sv(view(*c), unsafe { (*tp).path.name.v });
++    if sv_is_copy_trait(view(sv)) {
++        return;
++    }
++    let gps = unsafe { (*it).generic_params as *const HirGenericParams };
++    let mut extra = false;
++    let mut m = unsafe { (*it).members as *const HirItem };
++    while (m as usize) != 0 && !extra {
++        extra = (unsafe { (*m).kind }) == HIR_ITEM_FN && copy_req_list_relevant(
++            view(*c),
++            unsafe { (*m).generic_params as *const HirGenericParams },
++            unsafe { (*m).where_clause as *const HirWhereClause }
++        );
++        m = unsafe { (*m).next as *const HirItem };
++    }
++    if !extra && (gps as usize) == 0 {
++        // The solver decides a concrete type.
++        return;
++    }
++    let tr = copy_req_trait_item(view(*c), tp);
++    if (tr as usize) == 0 || (unsafe { (*tr).kind }) != HIR_ITEM_TRAIT {
++        return;
++    }
++    let impl_ps = copy_req_body_preds(view(*c), 0 as *const HirItem, it);
++    let self_v = impl_ps.self_v;
++    let impl_scope = copy_req_env_scope(view(*c), view(impl_ps));
++    let mut tr_ps = copy_preds_new(
++        unsafe { (*tr).generic_params as *const HirGenericParams },
++        unsafe { (*tr).where_clause as *const HirWhereClause },
++        self_v
++    );
++    let _ = copy_req_lower_args(view(*c), tp, view(impl_ps), mut_view(tr_ps.vals), 0);
++
++    if (ptr_u32map_get(view(c.copy_traits), tr as usize) as usize) != 0 && copy_req_is_open(view(*c), self_v) {
++        let env = CopyEnv { a: unsafe { address_of(impl_ps) }, b: 0 as *const CopyPreds, scope: impl_scope };
++        let sup = unsafe { (*tr).supertraits as *const HirType };
++        if !copy_req_bounds_hold(view(*c), sup, self_v, view(tr_ps), view(env), 0) ||
++           !copy_req_list_holds(view(*c), 0 as *const HirGenericParams, 0, tr_ps.wc, view(tr_ps), view(env), 0) {
++            let es = unsafe { view((*tp).span) };
++            copy_req_report(mut_view(*c), conc_copy_span(es));
++        }
++    }
++    if extra {
++        copy_req_check_impl_methods(c, it, tr, view(tr_ps), impl_scope);
++    }
++}
++
++fn copy_req_check_impl_methods(
++    c: mut_view<UnsafeChecker>,
++    it: *const HirItem,
++    tr: *const HirItem,
++    tr_ps: view<CopyPreds>,
++    impl_scope: u32
++) {
++    let impl_n = copy_param_count(unsafe { (*it).generic_params as *const HirGenericParams });
++    let tr_n = copy_param_count(tr_ps.gps) as usize;
++    let mut m = unsafe { (*it).members as *const HirItem };
++    while (m as usize) != 0 {
++        let m_gps = unsafe { (*m).generic_params as *const HirGenericParams };
++        let m_wc = unsafe { (*m).where_clause as *const HirWhereClause };
++        let mut t = 0 as *const HirItem;
++        if (unsafe { (*m).kind }) == HIR_ITEM_FN && copy_req_list_relevant(view(*c), m_gps, m_wc) {
++            t = unsafe { (*tr).members as *const HirItem };
++            while (t as usize) != 0 && ((unsafe { (*t).kind }) != HIR_ITEM_FN || (unsafe { (*t).name.v }) != (unsafe { (*m).name.v })) {
++                t = unsafe { (*t).next as *const HirItem };
++            }
++        }
++        if (t as usize) != 0 {
++            // The bounds of the impl, and those of the trait method in the terms of the impl method.
++            let mut goal_ps = copy_req_body_preds(view(*c), m, it);
++            let impl_ps = copy_req_body_preds(view(*c), 0 as *const HirItem, it);
++            let mut t_ps = copy_preds_new(tr_ps.gps, tr_ps.wc, tr_ps.self_v);
++            t_ps.own_gps = unsafe { (*t).generic_params as *const HirGenericParams };
++            t_ps.own_wc = unsafe { (*t).where_clause as *const HirWhereClause };
++            let mut i: usize = 0;
++            while i < tr_n && i < 32 {
++                t_ps.vals[i] = tr_ps.vals[i];
++                i = i + 1;
++            }
++            i = 0;
++            while i + tr_n < 32 && i + (impl_n as usize) < 32 {
++                t_ps.vals[i + tr_n] = goal_ps.vals[i + (impl_n as usize)];
++                i = i + 1;
++            }
++            let mut assoc = false;
++            let env = CopyEnv {
++                a: unsafe { address_of(impl_ps) },
++                b: unsafe { address_of(t_ps) },
++                scope: impl_scope | copy_req_params(view(*c), t_ps.own_gps, t_ps.own_wc, impl_n, mut_view(assoc)),
++            };
++            if !copy_req_list_holds(view(*c), m_gps, impl_n as usize, m_wc, view(goal_ps), view(env), 0) {
++                let es = unsafe { view((*m).span) };
++                copy_req_report(mut_view(*c), conc_copy_span(es));
++            }
++        }
++        m = unsafe { (*m).next as *const HirItem };
++    }
++}
++
+ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
+     if (expr as usize) == 0 {
+         return;
+@@ -3331,11 +4806,22 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
+         let st_it = conc_find_static_item(view(*c), sym_v, name_v);
+         if (st_it as usize) != 0 {
+             if (unsafe { (*st_it).is_mut }) && c.unsafe_depth == 0 && !(unsafe { (*st_it).is_tls }) {
+-                conc_report_unsync_static(c, sp, unsafe { (*st_it).name.v });
++                conc_report_unsync_static(mut_view(*c), sp, unsafe { (*st_it).name.v });
+             }
+         }
++        if (c.thir as usize) != 0 && (expr as usize) != (c.copy_callee as usize) &&
++           (unsafe { ptr_substmap_get(view((*c.thir).expr_substs), expr as usize) as usize }) != 0 {
++            let f_it = conc_resolve_call_def(view(*c), expr);
++            copy_req_check_use(c, expr, 0 as *const HirExpr, f_it);
++        }
+         return;
+     }
++    if copy_req_is_operator(ek) && (c.thir as usize) != 0 {
++        let om = unsafe { thir_get_expr_method(view(*c.thir), expr) };
++        if (om as usize) != 0 && (unsafe { *om as usize }) != 0 {
++            copy_req_check_use(mut_view(*c), expr, expr, unsafe { *om });
++        }
++    }
+ 
+     if ek == HIR_EXPR_UNSAFE {
+         c.unsafe_depth = c.unsafe_depth + 1;
+@@ -3422,7 +4908,21 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
+                 report_unsafe_required(mut_view(*c), conc_copy_span(view(sp)));
+             }
+         }
++        c.copy_callee = callee;
+         unsafe_check_expr(mut_view(*c), callee);
++        c.copy_callee = 0 as *const HirExpr;
++        if (callee as usize) != 0 && (c.thir as usize) != 0 {
++            let mut cf = 0 as *const HirItem;
++            if (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
++                cf = conc_resolve_call_def(view(*c), callee);
++            } else {
++                let cm = unsafe { thir_get_expr_method(view(*c.thir), callee) };
++                if (cm as usize) != 0 {
++                    cf = unsafe { *cm };
++                }
++            }
++            copy_req_check_use(mut_view(*c), callee, expr, cf);
++        }
+         let skip_path_args = is_callee_addr_intrinsic(view(*c), callee);
+         let mut arg = unsafe { (*expr).args as *const HirExpr };
+         while ((arg as usize) != 0) {
+@@ -3442,6 +4942,9 @@ pub fn unsafe_check_expr(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
+                         report_unsafe_required(mut_view(*c), conc_copy_span(view(sp)));
+                     }
+                 }
++                if (m_item as usize) != 0 {
++                    copy_req_check_use(mut_view(*c), expr, expr, m_item);
++                }
+             }
+         }
+         let recv = unsafe { (*expr).receiver as *const HirExpr };
+@@ -3688,8 +5191,17 @@ pub fn unsafe_check(
+             len: 0,
+             cap: 0,
+         },
++        copy_traits: PtrU32Map {
++            keys: 0 as *mut usize,
++            vals: 0 as *mut u32,
++            states: 0 as *mut u8,
++            len: 0,
++            cap: 0,
++        },
++        copy_callee: 0 as *const HirExpr,
+     };
+     ptr_u32map_init(mut_view(c.unsafe_fns));
++    ptr_u32map_init(mut_view(c.copy_traits));
+     // T485: one pass builds the item index (an impl's members are walked with `it_scan` too).
+     it_scan = hir.items as *const HirItem;
+     while ((it_scan as usize) != 0) {
+@@ -3713,12 +5225,17 @@ pub fn unsafe_check(
+         it_scan = unsafe { (*it_scan).next as *const HirItem };
+     }
+ 
++    if (c.thir as usize) != 0 && !(unsafe { thir_is_mono_prepared(view(*c.thir)) }) {
++        copy_req_collect(mut_view(c));
++    }
++
+     let mut it = hir.items as *const HirItem;
+     while ((it as usize) != 0) {
+         unsafe_check_item(mut_view(c), it);
+         it = unsafe { (*it).next as *const HirItem };
+     }
+     ptr_u32map_free(mut_view(c.unsafe_fns));
++    ptr_u32map_free(mut_view(c.copy_traits));
+     gen_check_file(hir, thir, mut_view(*sink), interner);
+ }
+ 
+@@ -3768,6 +5285,8 @@ struct GenLoopRange {
+ }
+ 
+ struct GenChecker {
++    // T558a: a value typed as the first parameter may be an associated type (`OWN_ITEM_REACH_KEY`).
++    item_reach: bool,
+     hir: *const HirFile,
+     thir: *const Thir,
+     sink: *mut DiagSink,
+@@ -3959,7 +5478,8 @@ fn gen_register_var(c: mut_view<GenChecker>, sym_v: u32, ty_v: u32, is_param: bo
+         false
+     };
+     let is_cp = if (c.thir as usize) != 0 && (c.interner as usize) != 0 && ty_v != 0u32 {
+-        own_type_is_copy(TypeId { v: ty_v }, unsafe { view(*c.thir) }, unsafe { view(*c.interner) })
++        own_type_is_copy(TypeId { v: ty_v }, unsafe { view(*c.thir) }, unsafe { view(*c.interner) }) &&
++        !(c.item_reach && type_is_first_param(TypeId { v: ty_v }, unsafe { view(*c.thir) }))
+     } else {
+         true
+     };
+@@ -4501,6 +6021,14 @@ fn gen_analyze_fn(c: mut_view<GenChecker>, fn_it: *const HirItem) {
+     c.yield_count = 0;
+     c.loop_count = 0;
+     c.active_loop_depth = 0;
++    // T558a: `T: Copy` bounds of the generator decide whether its variables move.
++    if (c.thir as usize) != 0 {
++        unsafe {
++            own_set_copy_scope(view(*c.thir), own_copy_scope_of(fn_it, view(*c.thir)));
++            let rk = ((*fn_it).symbol.v as usize) | OWN_ITEM_REACH_KEY;
++            c.item_reach = (ptr_u32map_get(view((*c.thir).copy_scopes), rk) as usize) != 0;
++        }
++    }
+ 
+     let mut p: *mut HirParam = unsafe { (*fn_it).params };
+     while (p as usize) != 0 {
+@@ -4512,6 +6040,9 @@ fn gen_analyze_fn(c: mut_view<GenChecker>, fn_it: *const HirItem) {
+     }
+ 
+     gen_walk_block(mut_view(*c), body);
++    if (c.thir as usize) != 0 {
++        unsafe { own_set_copy_scope(view(*c.thir), 0u32); }
++    }
+ 
+     let mut vi: usize = 0;
+     while vi < c.var_count {
+@@ -4584,6 +6115,7 @@ fn gen_checker_init(
+     let z_yp = GenYieldPoint { yield_id: 0u32, order: 0u32, span: z_span };
+     let z_lr = GenLoopRange { start_order: 0u32, end_order: 0u32 };
+     GenChecker {
++        item_reach: false,
+         hir: hir,
+         thir: thir,
+         sink: sink_ptr,
+diff --git a/compiler/traits/solver.ax b/compiler/traits/solver.ax
+index 48dd07e9..cd9a7aa3 100644
+--- a/compiler/traits/solver.ax
++++ b/compiler/traits/solver.ax
+@@ -5,6 +5,7 @@
+ module compiler.traits.solver
+ 
+ use compiler.kernel.arena.Arena
++use compiler.kernel.arena.arena_new
+ use compiler.kernel.arena.arena_alloc_raw
+ use compiler.kernel.id.FileId
+ use compiler.kernel.id.StrId
+@@ -15,6 +16,7 @@ use compiler.kernel.interner.StrView
+ use compiler.kernel.interner.interner_get
+ use compiler.source.span.Span
+ use compiler.source.manager.SourceDatabase
++use compiler.source.manager.SourceFile
+ use compiler.source.manager.source_db_span_text
+ use compiler.diag.code.AX_CONC_NOT_SEND
+ use compiler.diag.code.AX_CONC_NOT_SHARE
+@@ -100,7 +102,9 @@ use compiler.types.types.capture_at
+ use compiler.types.types.ptr_itemmap_get
+ use compiler.types.types.thir_get_item_type
+ use compiler.types.types.type_get
+-use compiler.types.types.type_is_copy
++use compiler.types.types.type_copy_facts
++use compiler.types.types.type_param_copy_bit
++use compiler.types.types.COPY_PARAM_SELF_BIT
+ use compiler.types.types.typeid_at
+ use compiler.types.types.typeid_ptr_at
+ use compiler.types.types.usize_at
+@@ -2872,9 +2876,14 @@ fn satisfies_bound_depth(
+         }
+     }
+ 
+-    // Copy bound check via built-in / @derive(Copy) rules before scanning impl blocks
+-    if sv_is_4(view(tr_name), 67u8, 111u8, 112u8, 121u8) {
+-        if type_is_copy((TypeId { v: arg_v }), thir, str_in) {
++    // Copy bound check via built-in / @derive(Copy) rules before scanning impl blocks. T558a (ADR-0066 D2): generic
++    // parameters inside the type are accepted here like a bare parameter above; the ownership check of the body
++    // (`compiler.own.unsafe`) then requires their `Copy` bound. The impl generated by `@derive(Copy)` is conditional
++    // on the stored members, which the first test decided, so it never satisfies the bound on its own.
++    let is_copy_bound = sv_is_4(view(tr_name), 67u8, 111u8, 112u8, 121u8);
++    if is_copy_bound {
++        let facts = type_copy_facts((TypeId { v: arg_v }), thir, str_in, false);
++        if facts.ok {
+             return true;
+         }
+     }
+@@ -2897,6 +2906,9 @@ fn satisfies_bound_depth(
+                         trait_match = true;
+                     }
+                 }
++                if trait_match && is_copy_bound && (unsafe { (*it).gen_prov_id.v }) != 0u32 {
++                    trait_match = false;
++                }
+                 if trait_match {
+                     if unsafe { (*it).is_negative } {
+                         if type_matches_impl_self_exact(thir, str_in, it, (TypeId { v: arg_v })) &&
+@@ -3693,3 +3705,191 @@ pub fn check_impl_supertraits(
+     }
+     all_ok
+ }
++
++// =============================================================================
++// T558a (SPEC-10 AXS-OWN-003): the generic parameters with a `Copy` bound in scope
++// =============================================================================
++//
++// Two passes need the same answer: typeck, which decides how a closure captures a value, and the ownership check of the
++// body (`compiler.own.unsafe`). A parameter is a bit of `type_param_copy_bit`; those of the impl or trait come first.
++
++pub fn sv_is_copy_trait(sv: view<StrView>) -> bool {
++    sv_is_4(sv, 67u8, 111u8, 112u8, 121u8)
++}
++
++fn copy_name_sv(name_v: u32, str_in: view<StrInterner>) -> StrView {
++    if name_v == 0u32 {
++        return StrView { ptr: 0 as *const u8, len: 0 };
++    }
++    interner_get(str_in, StrId { v: name_v })
++}
++
++// The trait item a bound names, or null. The symbol of a path is not the symbol of the trait item, so this looks the
++// name up; every lowered path has a name, hence no source text is needed.
++pub fn copy_bound_trait_item(hir: view<HirFile>, bound: *const HirType, str_in: view<StrInterner>) -> *const HirItem {
++    if (bound as usize) == 0 || (unsafe { (*bound).kind }) != HIR_TYPE_PATH || (unsafe { (*bound).path.name.v }) == 0u32 {
++        return 0 as *const HirItem;
++    }
++    let db = SourceDatabase { arena: arena_new(), files: 0 as *mut SourceFile, files_count: 0, files_cap: 0 };
++    find_trait_by_type_path(hir, bound, str_in, view(db)) as *const HirItem
++}
++
++pub fn trait_has_assoc_type(it: *const HirItem) -> bool {
++    let mut m = unsafe { (*it).members as *const HirItem };
++    while (m as usize) != 0 {
++        if (unsafe { (*m).kind }) == HIR_ITEM_TYPE_ALIAS {
++            return true;
++        }
++        m = unsafe { (*m).next as *const HirItem };
++    }
++    false
++}
++
++// Does one of `bounds` say `Copy`, directly or through a supertrait? `assoc` is set when a trait with an associated
++// type is among them.
++pub fn copy_bounds_imply(
++    hir: view<HirFile>,
++    bounds: *const HirType,
++    str_in: view<StrInterner>,
++    depth: usize,
++    assoc: mut_view<bool>
++) -> bool {
++    let mut found = false;
++    let mut b = bounds;
++    while (b as usize) != 0 {
++        if (unsafe { (*b).kind }) == HIR_TYPE_PATH {
++            let sv = copy_name_sv(unsafe { (*b).path.name.v }, str_in);
++            if sv_is_copy_trait(view(sv)) {
++                found = true;
++            } else if depth < 16 {
++                let tr = copy_bound_trait_item(hir, b, str_in);
++                if (tr as usize) != 0 && (unsafe { (*tr).kind }) == HIR_ITEM_TRAIT {
++                    if trait_has_assoc_type(tr) {
++                        *assoc = true;
++                    }
++                    if copy_bounds_imply(hir, unsafe { (*tr).supertraits as *const HirType }, str_in, depth + 1, mut_view(*assoc)) {
++                        found = true;
++                    }
++                }
++            }
++        }
++        b = unsafe { (*b).next as *const HirType };
++    }
++    found
++}
++
++pub fn copy_param_count(gps: *const HirGenericParams) -> u32 {
++    let mut n: u32 = 0u32;
++    if (gps as usize) != 0 {
++        let mut gp: *mut HirGenericParam = unsafe { (*gps).params };
++        while (gp as usize) != 0 {
++            n = n + 1u32;
++            gp = unsafe { (*gp).next };
++        }
++    }
++    n
++}
++
++// The parameters of `gps`, numbered from `base`, that have a `Copy` bound in the list or in `wc`.
++pub fn copy_bound_params(
++    hir: view<HirFile>,
++    gps: *const HirGenericParams,
++    wc: *const HirWhereClause,
++    base: u32,
++    str_in: view<StrInterner>,
++    assoc: mut_view<bool>
++) -> u32 {
++    if (gps as usize) == 0 {
++        return 0u32;
++    }
++    let mut mask: u32 = 0u32;
++    let mut idx = base;
++    let mut gp: *mut HirGenericParam = unsafe { (*gps).params };
++    while (gp as usize) != 0 {
++        let mut is_cp = copy_bounds_imply(hir, unsafe { (*gp).bounds as *const HirType }, str_in, 0, mut_view(*assoc));
++        let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
++        while (wp as usize) != 0 {
++            let wty: *mut HirType = unsafe { (*wp).ty };
++            if (wty as usize) != 0 && (unsafe { (*wty).kind }) == HIR_TYPE_PATH {
++                let ws = unsafe { (*wty).path.symbol.v };
++                let same = if ws != 0u32 {
++                    ws == (unsafe { (*gp).symbol.v })
++                } else {
++                    (unsafe { (*wty).path.name.v }) != 0u32 && (unsafe { (*wty).path.name.v }) == (unsafe { (*gp).name.v })
++                };
++                if same && copy_bounds_imply(hir, unsafe { (*wp).bounds as *const HirType }, str_in, 0, mut_view(*assoc)) {
++                    is_cp = true;
++                }
++            }
++            wp = unsafe { (*wp).next };
++        }
++        if is_cp && !(unsafe { (*gp).is_const }) {
++            mask = mask | type_param_copy_bit(idx);
++        }
++        idx = idx + 1u32;
++        gp = unsafe { (*gp).next };
++    }
++    mask
++}
++
++fn copy_self_in_where(hir: view<HirFile>, wc: *const HirWhereClause, str_in: view<StrInterner>) -> bool {
++    let mut assoc = false;
++    let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
++    while (wp as usize) != 0 {
++        let wty: *mut HirType = unsafe { (*wp).ty };
++        if (wty as usize) != 0 && (unsafe { (*wty).kind }) == HIR_TYPE_PATH {
++            let sv = copy_name_sv(unsafe { (*wty).path.name.v }, str_in);
++            if sv_is_4(view(sv), 83u8, 101u8, 108u8, 102u8) &&
++               copy_bounds_imply(hir, unsafe { (*wp).bounds as *const HirType }, str_in, 0, mut_view(assoc)) {
++                return true;
++            }
++        }
++        wp = unsafe { (*wp).next };
++    }
++    false
++}
++
++// The parameters with a `Copy` bound in the body of `f`, a member of the impl or trait `parent` (null for a free
++// function). A bound on another type (`where W<T>: Copy`) is left to the caller, which can lower the type. `assoc` is set
++// when a trait with an associated type is in reach.
++pub fn copy_item_params(
++    hir: view<HirFile>,
++    f: *const HirItem,
++    parent: *const HirItem,
++    str_in: view<StrInterner>,
++    assoc: mut_view<bool>
++) -> u32 {
++    let f_gps = unsafe { (*f).generic_params as *const HirGenericParams };
++    let f_wc = unsafe { (*f).where_clause as *const HirWhereClause };
++    let mut mask: u32 = 0u32;
++    let mut base: u32 = 0u32;
++    if (parent as usize) != 0 {
++        let p_gps = unsafe { (*parent).generic_params as *const HirGenericParams };
++        let p_wc = unsafe { (*parent).where_clause as *const HirWhereClause };
++        base = copy_param_count(p_gps);
++        mask = copy_bound_params(hir, p_gps, p_wc, 0u32, str_in, mut_view(*assoc));
++        if (f_wc as usize) != 0 {
++            mask = mask | copy_bound_params(hir, p_gps, f_wc, 0u32, str_in, mut_view(*assoc));
++        }
++        if (unsafe { (*parent).kind }) == HIR_ITEM_TRAIT && trait_has_assoc_type(parent) {
++            *assoc = true;
++        }
++        // Every impl of a trait with such a supertrait is checked by `copy_req_check_impl`.
++        if (unsafe { (*parent).kind }) == HIR_ITEM_TRAIT &&
++           (copy_bounds_imply(hir, unsafe { (*parent).supertraits as *const HirType }, str_in, 0, mut_view(*assoc)) ||
++            copy_self_in_where(hir, p_wc, str_in)) {
++            mask = mask | COPY_PARAM_SELF_BIT;
++        }
++    }
++    mask | copy_bound_params(hir, f_gps, f_wc, base, str_in, mut_view(*assoc))
++}
++
++// Is `parent` an `impl Drop`? A value is dropped wherever it goes out of scope, without a call whose bounds could be
++// checked, so a destructor has no `Copy` parameters.
++pub fn copy_impl_is_drop(parent: *const HirItem, str_in: view<StrInterner>) -> bool {
++    if (parent as usize) == 0 || (unsafe { (*parent).trait_path as usize }) == 0 {
++        return false;
++    }
++    let sv = copy_name_sv(unsafe { (*(*parent).trait_path).path.name.v }, str_in);
++    simd_sv_is(view(sv), "Drop")
++}
+diff --git a/compiler/types/check/exprs.ax b/compiler/types/check/exprs.ax
+index 7b0cef12..82ad0bc0 100644
+--- a/compiler/types/check/exprs.ax
++++ b/compiler/types/check/exprs.ax
+@@ -177,13 +177,18 @@ use compiler.types.types.thir_set_item_type
+ use compiler.types.types.thir_set_param_type
+ use compiler.types.types.thir_set_sym_type
+ use compiler.types.types.type_get
+-use compiler.types.types.type_is_copy
++use compiler.types.types.type_copy_facts
++use compiler.types.types.ptr_u32map_insert
++use compiler.types.types.type_is_first_param
+ use compiler.types.types.type_is_int
+ use compiler.types.types.TY_COROUTINE
+ use compiler.types.types.typeid_at
+ use compiler.types.types.typeid_ptr_at
+ use compiler.types.types.usize_at
+ use compiler.traits.solver.TRAIT_DISPROVEN
++use compiler.traits.solver.copy_bounds_imply
++use compiler.traits.solver.copy_impl_is_drop
++use compiler.traits.solver.copy_item_params
+ use compiler.traits.solver.emit_conc_bound_diag
+ use compiler.traits.solver.find_method_in_scope
+ use compiler.traits.solver.sv_eq
+@@ -468,6 +473,56 @@ fn tc_is_builtin_drop_callee(
+     true
+ }
+ 
++// T558a (SPEC-10 AXS-OWN-003): is a value of type `ty` copied, not moved, by a by-value use in the function being
++// checked? A generic parameter is `Copy` only with a bound in scope, as in the ownership check of the same body.
++fn tc_is_copy_here(cx: mut_view<TypeckCtx>, ty: TypeId) -> bool {
++    let f = unsafe { type_copy_facts(TypeId { v: ty.v }, view(*cx.thir), view(*cx.str_in), false) };
++    if !f.ok || f.params == 0u32 {
++        return f.ok;
++    }
++    let mut assoc = false;
++    let mut scope = tc_copy_scope(mut_view(*cx), mut_view(assoc));
++    // What looks like the first parameter may be an associated type (`T.Item`), which no bound makes `Copy`.
++    if assoc && (unsafe { type_is_first_param(ty, view(*cx.thir)) }) {
++        scope = scope & 0xFFFFFFFEu32;
++    }
++    (f.params & scope) == f.params
++}
++
++// The generic parameters (`type_param_copy_bit`) that are `Copy` in the current function; `copy_req_record`
++// (compiler/own/unsafe.ax) gives the same answer for the ownership check.
++fn tc_copy_scope(cx: mut_view<TypeckCtx>, assoc: mut_view<bool>) -> u32 {
++    let f = cx.current_fn;
++    if (f as usize) == 0 || (cx.hir as usize) == 0 {
++        return 0u32;
++    }
++    let parent = if (cx.current_impl as usize) != (f as usize) { cx.current_impl } else { 0 as *const HirItem };
++    if unsafe { copy_impl_is_drop(parent, view(*cx.str_in)) } {
++        return 0u32;
++    }
++    let mut mask = unsafe { copy_item_params(view(*cx.hir), f, parent, view(*cx.str_in), mut_view(*assoc)) };
++    // `where W<T>: Copy` holds only when the parameters `W<T>` stores are `Copy`.
++    let mut round: usize = 0;
++    while round < 2 {
++        let src = if round == 0 { f } else { parent };
++        let wc: *mut HirWhereClause = if (src as usize) != 0 { unsafe { (*src).where_clause } } else { 0 as *mut HirWhereClause };
++        let mut wp: *mut HirWherePred = if (wc as usize) != 0 { unsafe { (*wc).preds } } else { 0 as *mut HirWherePred };
++        while (wp as usize) != 0 {
++            if unsafe { copy_bounds_imply(view(*cx.hir), (*wp).bounds as *const HirType, view(*cx.str_in), 0, mut_view(*assoc)) } {
++                let wty: *mut HirType = unsafe { (*wp).ty };
++                let w_ty = hir_type_to_typeid(mut_view(*cx), wty);
++                let w = unsafe { type_copy_facts(w_ty, view(*cx.thir), view(*cx.str_in), false) };
++                if w.ok {
++                    mask = mask | w.params;
++                }
++            }
++            wp = unsafe { (*wp).next };
++        }
++        round = round + 1;
++    }
++    mask
++}
++
+ fn scan_expr_captures(
+     cx: mut_view<TypeckCtx>,
+     expr: *const HirExpr,
+@@ -562,7 +617,7 @@ fn scan_expr_captures(
+             if !arg_move && unsafe { (*a).kind } == HIR_EXPR_PATH && unsafe { (*a).path.symbol.v } != 0u32 {
+                 let vty = unsafe { thir_get_symbol_type(view(*cx.thir), (SymbolId { v: (*a).path.symbol.v })) };
+                 if vty.v != 0u32 && (cx.str_in as usize) != 0 {
+-                    let is_c = unsafe { type_is_copy((TypeId { v: vty.v }), view(*cx.thir), view(*cx.str_in)) };
++                    let is_c = tc_is_copy_here(mut_view(*cx), (TypeId { v: vty.v }));
+                     if !is_c { arg_move = true; }
+                 }
+             }
+@@ -1740,7 +1795,7 @@ pub fn check_expr_closure(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
+                     }
+                 } else {
+                     let is_c = if (cx.str_in as usize) != 0 {
+-                        unsafe { type_is_copy((TypeId { v: base_ty_v }), view(*cx.thir), view(*cx.str_in)) }
++                        tc_is_copy_here(mut_view(*cx), (TypeId { v: base_ty_v }))
+                     } else {
+                         true
+                     };
+@@ -2003,6 +2058,15 @@ fn finish_closure_item(
+             };
+             let fn_gn = tc_item_generic_count(cx.current_fn);
+             let enc_gn = impl_gn + fn_gn;
++            if enc_gn == 0 {
++                // T558a: without generic parameters the closure is not tied to its function below, but `Self` in a default
++                // method can be `Copy` (`own_copy_scope_of`).
++                let mut assoc = false;
++                let scope = tc_copy_scope(mut_view(*cx), mut_view(assoc));
++                if scope != 0u32 {
++                    unsafe { ptr_u32map_insert(mut_view((*cx.thir).copy_scopes), closure_sym as usize, scope); }
++                }
++            }
+             if enc_gn > 0 {
+                 let gbytes = mul_usize(enc_gn, size_of<TypeId>());
+                 let clos_gargs = unsafe {
+@@ -3679,7 +3743,7 @@ fn verify_closure_at_boundary(
+             );
+         } else {
+             if (boundary_kind == 1u8 || boundary_kind == 2u8 || boundary_kind == 4u8) && mode != CAP_MOVE && mode != CAP_MUT_VIEW {
+-                let is_c = unsafe { type_is_copy((TypeId { v: base_ty.v }), view(*cx.thir), view(*cx.str_in)) };
++                let is_c = tc_is_copy_here(mut_view(*cx), (TypeId { v: base_ty.v }));
+                 if !is_c {
+                     unsafe {
+                         (*cc).mode = CAP_MOVE;
+@@ -4224,7 +4288,7 @@ fn check_spawn_moves_expr(cx: mut_view<TypeckCtx>, expr: *const HirExpr, tr: mut
+                     let at_v = unsafe { thir_get_expr_type(view(*cx.thir), a).v };
+                     if at_v != 0u32 {
+                         let arg_ty = resolve_ty(mut_view(*cx), TypeId { v: at_v });
+-                        let is_c = unsafe { type_is_copy(arg_ty, view(*cx.thir), view(*cx.str_in)) };
++                        let is_c = tc_is_copy_here(mut_view(*cx), arg_ty);
+                         if !is_c {
+                             let asp = Span {
+                                 file: (FileId { v: unsafe { (*a).span.file.v } }),
+diff --git a/compiler/types/types.ax b/compiler/types/types.ax
+index a68b1cb8..a06943ec 100644
+--- a/compiler/types/types.ax
++++ b/compiler/types/types.ax
+@@ -173,12 +173,16 @@ pub struct AxType {
+     pub elem: TypeId,
+     pub ret_type: TypeId,
+     pub fn_type: TypeId,
++    // T558a (SPEC-10 AXS-OWN-003): cached answer of `type_copy_facts` (`COPY_ST_*` bits) and, for a type that is
++    // `Copy` only under conditions, the generic parameters it stores by value (`type_param_copy_bit`).
++    pub copy_params: u32,
+     pub kind: u8,
+     pub is_unsafe: bool,
+     pub is_mut: bool,
+     pub is_repr_c: bool,
+     pub is_union: bool,
+     pub addr_space: u8,
++    pub copy_state: u8,
+ }
+ 
+ pub struct ConstValue {
+@@ -260,6 +264,9 @@ pub struct TypeInterner {
+     pub fixed_unhosted: bool,
+     // T522 (SPEC-54 AXS-PAN-002): 0 = Abort (`--panic abort`), 1 = Unwind (`--panic unwind`).
+     pub panic_strategy: u32,
++    // T558a (SPEC-10 AXS-OWN-003): generic parameters known to be `Copy` in the body under ownership checking
++    // (`type_param_copy_bit`); 0 outside such a check, so a bare parameter is not `Copy`.
++    pub copy_scope: u32,
+ }
+ 
+ pub const TY_PANIC_ABORT: u32 = 0u32;
+@@ -352,6 +359,15 @@ pub struct Thir {
+     pub tf_allowed_spans: *mut Span,
+     pub tf_allowed_span_count: usize,
+     pub tf_allowed_span_cap: usize,
++    // T558a: fn symbol -> generic parameters (`type_param_copy_bit`) with a `Copy` bound in scope, filled by
++    // `compiler.own.unsafe.unsafe_check`. A function without such a parameter has no entry.
++    pub copy_scopes: PtrU32Map,
++    // T558a: fn body -> the generic function it belongs to, for the functions in `copy_scopes`. An instance shares the
++    // body, so an error in an instance can name the function and its type arguments.
++    pub copy_items: PtrItemMap,
++    // T558a: one byte per local of the body under ownership checking, 1 when the local can hold an associated type
++    // (`own_find_item_locals`); null when there is none.
++    pub item_locals: *mut u8,
+ }
+ 
+ fn types_zero_bytes(ptr: *mut u8, n: usize) {
+@@ -481,6 +497,8 @@ pub fn ax_type_reset(t: mut_view<AxType>, kind: u8) {
+     t.captures = 0 as *mut ClosureCapture;
+     t.capture_count = 0;
+     t.target_features = 0u64;
++    t.copy_params = 0u32;
++    t.copy_state = 0u8;
+ }
+ 
+ pub fn copy_ax_type_into(dst: mut_view<AxType>, src: view<AxType>) {
+@@ -516,6 +534,9 @@ pub fn copy_ax_type_into(dst: mut_view<AxType>, src: view<AxType>) {
+     dst.captures = src.captures;
+     dst.capture_count = src.capture_count;
+     dst.target_features = src.target_features;
++    // The Copy answer belongs to one interned type; a copy (possibly with other members) starts without one.
++    dst.copy_params = 0u32;
++    dst.copy_state = 0u8;
+ }
+ 
+ pub fn copy_const_value_into(dst: mut_view<ConstValue>, src: view<ConstValue>) {
+@@ -1166,6 +1187,7 @@ pub fn type_interner_init(ti: mut_view<TypeInterner>) {
+     ti.next_int_var = 1u32;
+     ti.fixed_unhosted = false;
+     ti.panic_strategy = TY_PANIC_ABORT;
++    ti.copy_scope = 0u32;
+     let scratch_ptr = arena_alloc_raw(mut_view(ti.arena), mul_usize(6, size_of<AxType>()), align_of<AxType>()) as *mut AxType;
+ 
+     ti.scratch = scratch_ptr;
+@@ -1353,115 +1375,276 @@ fn sv_is_copy(sv: view<StrView>) -> bool {
+     }
+ }
+ 
+-pub fn type_is_copy(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
+-    if id.v == 0 {
+-        return false;
++// Does the definition carry `@derive(Copy)`?
++fn type_def_derives_copy(def: *const HirItem, str_in: view<StrInterner>) -> bool {
++    let mut attr: *mut HirAttr = unsafe { (*def).attrs };
++    while ((attr as usize) != 0) {
++        let aname_v = unsafe { (*attr).name.v };
++        if aname_v != 0u32 {
++            let sv = interner_get(str_in, StrId { v: aname_v });
++            if sv_is_derive(view(sv)) {
++                let mut arg: *mut HirAttrArg = unsafe { (*attr).args };
++                while ((arg as usize) != 0) {
++                    let mut arg_name_v = unsafe { (*arg).name.v };
++                    if arg_name_v == 0u32 {
++                        let aexpr: *mut HirExpr = unsafe { (*arg).expr };
++                        if (aexpr as usize) != 0 {
++                            let ek = unsafe { (*aexpr).kind };
++                            if ek == HIR_EXPR_PATH {
++                                arg_name_v = unsafe { (*aexpr).path.name.v };
++                            }
++                        }
++                    }
++                    if arg_name_v != 0u32 {
++                        let asv = interner_get(str_in, StrId { v: arg_name_v });
++                        if sv_is_copy(view(asv)) {
++                            return true;
++                        }
++                    }
++                    arg = unsafe { (*arg).next };
++                }
++            }
++        }
++        attr = unsafe { (*attr).next };
++    }
++    false
++}
++
++// T558a (SPEC-10 AXS-OWN-003, ADR-0066 D2): what decides whether a type is `Copy`.
++//   ok      false: never `Copy`; true: `Copy` when every parameter in `params` is
++//   params  generic parameters stored by value (`type_param_copy_bit`)
++//   stable  false: the type is not complete yet (inference variable, field-less shell, closure under inference),
++//           so the answer must not be cached
++pub struct CopyFacts {
++    pub ok: bool,
++    pub params: u32,
++    pub stable: bool,
++}
++
++pub const COPY_PARAM_SELF_BIT: u32 = 0x80000000u32;
++const COPY_PARAM_MAX: u32 = 31u32;
++// `TC_SELF_PARAM_INDEX` (compiler/types/typeck.ax, which includes this module).
++const COPY_SELF_PARAM_INDEX: u32 = 0xFFFFFF00u32;
++
++// `AxType.copy_state`: the answer for the type as a value, and as a member of a `@derive(Copy)` type (where a
++// `Str` counts as `Copy`). The two differ only for arrays and tuples.
++const COPY_ST_VALUE_KNOWN: u8 = 1u8;
++const COPY_ST_VALUE_OK: u8 = 2u8;
++const COPY_ST_MEMBER_KNOWN: u8 = 4u8;
++const COPY_ST_MEMBER_OK: u8 = 8u8;
++const COPY_ST_ACTIVE: u8 = 16u8;
++
++// The bit of a generic parameter in `CopyFacts.params` / `TypeInterner.copy_scope`; 0 when it has none (more than
++// 31 parameters, or an associated type of a generic trait), which makes it never `Copy`.
++pub fn type_param_copy_bit(param_index: u32) -> u32 {
++    if param_index < COPY_PARAM_MAX {
++        return 1u32 << param_index;
++    }
++    if param_index == COPY_SELF_PARAM_INDEX {
++        return COPY_PARAM_SELF_BIT;
++    }
++    0u32
++}
++
++fn copy_facts(ok: bool, params: u32, stable: bool) -> CopyFacts {
++    CopyFacts { ok: ok, params: if ok { params } else { 0u32 }, stable: stable }
++}
++
++// All of `count` types at `items`, stopping at the first that is never `Copy`.
++fn copy_facts_all(
++    items: *mut TypeId,
++    count: usize,
++    thir: view<Thir>,
++    str_in: view<StrInterner>,
++    member: bool,
++    acc: mut_view<CopyFacts>
++) {
++    let mut i: usize = 0;
++    while i < count && acc.ok {
++        let f_v = unsafe { (*typeid_at(items, i)).v };
++        let f = type_copy_facts(TypeId { v: f_v }, thir, str_in, member);
++        acc.ok = f.ok;
++        acc.params = acc.params | f.params;
++        if !f.stable {
++            acc.stable = false;
++        }
++        i = i + 1;
++    }
++}
++
++fn copy_facts_adt(ty: *mut AxType, thir: view<Thir>, str_in: view<StrInterner>) -> CopyFacts {
++    let def = unsafe { (*ty).def };
++    if (def as usize) == 0 {
++        return copy_facts(false, 0u32, true);
++    }
++    let is_struct = (unsafe { (*ty).kind }) == TY_STRUCT;
++    let mut acc = copy_facts(true, 0u32, true);
++    if !type_def_derives_copy(def, str_in) {
++        // T507 (SPEC-51 AXS-MEM-011): a `@repr(C)` union whose fields are all `Copy` is `Copy`.
++        if is_struct && (unsafe { (*ty).is_union }) && (unsafe { (*ty).is_repr_c }) {
++            copy_facts_all(unsafe { (*ty).fields }, unsafe { (*ty).field_count }, thir, str_in, false, mut_view(acc));
++            return acc;
++        }
++        // Without names (a verifier call with an empty interner) a derive is not visible.
++        return copy_facts(false, 0u32, str_in.len > 0);
++    }
++    if (unsafe { (*ty).arg_count }) == 0 {
++        return acc;
++    }
++    if is_struct {
++        let count = unsafe { (*ty).field_count };
++        if count == 0 && ((unsafe { (*def).struct_fields as usize }) != 0 || (unsafe { (*def).tuple_types as usize }) != 0) {
++            return copy_facts(false, 0u32, false);
++        }
++        copy_facts_all(unsafe { (*ty).fields }, count, thir, str_in, true, mut_view(acc));
++        return acc;
++    }
++    let vcount = unsafe { (*ty).variant_count };
++    let vcounts = unsafe { (*ty).variant_field_counts };
++    let vfields = unsafe { (*ty).variant_fields };
++    if vcount == 0 && (unsafe { (*def).variants as usize }) != 0 {
++        return copy_facts(false, 0u32, false);
++    }
++    if (vcounts as usize) == 0 || (vfields as usize) == 0 {
++        return acc;
++    }
++    let mut v: usize = 0;
++    while v < vcount && acc.ok {
++        let fc = unsafe { *usize_at(vcounts, v) };
++        if fc > 0 {
++            copy_facts_all(unsafe { *typeid_ptr_at(vfields, v) }, fc, thir, str_in, true, mut_view(acc));
++        }
++        v = v + 1;
++    }
++    acc
++}
++
++// Decides `Copy` for `id` without looking at the parameters in scope. `member`: the type is stored in a
++// `@derive(Copy)` type. Each distinct array, tuple, struct and enum type is walked once and then answered from
++// `AxType.copy_state`, so nested instances cost linear time.
++pub fn type_copy_facts(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>, member: bool) -> CopyFacts {
++    if id.v == 0u32 {
++        return copy_facts(false, 0u32, false);
+     }
+     let ty = type_get(view(thir.interner), id);
+     if (ty as usize) == 0 {
+-        return false;
++        return copy_facts(false, 0u32, false);
+     }
+     let k = unsafe { (*ty).kind };
+-    if k == TY_ERROR || k == TY_STR {
+-        return false;
+-    }
+     if (k >= TY_UNIT && k <= TY_FN) || k == TY_I128 || k == TY_U128 || k == TY_PTR || k == TY_INT_VAR || k == TY_VIEW ||
+        k == TY_F16 || k == TY_F32 || k == TY_F64 || k == TY_FLOAT_VAR || k == TY_VECTOR || k == TY_MASK {
+-        return true;
++        return copy_facts(true, 0u32, true);
+     }
+-    if k == TY_ARRAY {
+-        let elem_v = unsafe { (*ty).elem.v };
+-        let elem_ty = TypeId { v: elem_v };
+-        return type_is_copy(elem_ty, thir, str_in);
++    if k == TY_STR {
++        return copy_facts(member, 0u32, true);
+     }
+-    if k == TY_TUPLE {
+-        let count = unsafe { (*ty).field_count };
+-        let fields = unsafe { (*ty).fields };
+-        let mut i: usize = 0;
+-        while (i < count) {
+-            let f_v = unsafe { (*typeid_at(fields, i)).v };
+-            let f_ty = TypeId { v: f_v };
+-            if !type_is_copy(f_ty, thir, str_in) {
+-                return false;
+-            }
+-            i = i + 1;
+-        }
+-        return true;
++    if k == TY_ERROR {
++        // Already reported; a member of an unknown type adds no second error.
++        return copy_facts(member, 0u32, false);
++    }
++    if k == TY_PARAM {
++        let bit = type_param_copy_bit(unsafe { (*ty).param_index });
++        return copy_facts(bit != 0u32, bit, true);
+     }
+     if k == TY_CLOSURE {
++        // Capture modes change while a body is inferred, so nothing is cached here.
+         let count = unsafe { (*ty).capture_count };
+         let caps = unsafe { (*ty).captures };
++        let mut acc = copy_facts(true, 0u32, false);
+         let mut i: usize = 0;
+         while (i < count) {
+             let cap = unsafe { capture_at(caps, i) };
+             let mode = unsafe { (*cap).mode };
+             if mode == CAP_MUT_VIEW || mode == CAP_MOVE {
+-                return false;
++                return copy_facts(false, 0u32, false);
+             }
+             let cty_v = unsafe { (*cap).ty.v };
+-            let cty = TypeId { v: cty_v };
+-            if !type_is_copy(cty, thir, str_in) {
+-                return false;
++            let f = type_copy_facts(TypeId { v: cty_v }, thir, str_in, false);
++            if !f.ok {
++                return copy_facts(false, 0u32, false);
+             }
++            acc.params = acc.params | f.params;
+             i = i + 1;
+         }
+-        return true;
++        return acc;
+     }
+-    if k == TY_STRUCT || k == TY_ENUM {
+-        let def = unsafe { (*ty).def };
+-        if (def as usize) == 0 {
+-            return false;
++    if k != TY_ARRAY && k != TY_TUPLE && k != TY_STRUCT && k != TY_ENUM {
++        return copy_facts(false, 0u32, k != TY_VAR);
++    }
++    let st = unsafe { (*ty).copy_state };
++    let known: u8 = if member { COPY_ST_MEMBER_KNOWN } else { COPY_ST_VALUE_KNOWN };
++    let known_ok: u8 = if member { COPY_ST_MEMBER_OK } else { COPY_ST_VALUE_OK };
++    if (st & known) != 0u8 {
++        return copy_facts((st & known_ok) != 0u8, unsafe { (*ty).copy_params }, true);
++    }
++    if (st & COPY_ST_ACTIVE) != 0u8 {
++        // By-value recursion: an infinite type, rejected elsewhere. It adds no member of its own.
++        return copy_facts(true, 0u32, true);
++    }
++    if k == TY_ARRAY || k == TY_TUPLE {
++        let mut acc = copy_facts(true, 0u32, true);
++        if k == TY_ARRAY {
++            acc = type_copy_facts(TypeId { v: unsafe { (*ty).elem.v } }, thir, str_in, member);
++        } else {
++            copy_facts_all(unsafe { (*ty).fields }, unsafe { (*ty).field_count }, thir, str_in, member, mut_view(acc));
+         }
+-        let mut attr: *mut HirAttr = unsafe { (*def).attrs };
+-        while ((attr as usize) != 0) {
+-            let aname_v = unsafe { (*attr).name.v };
+-            if aname_v != 0u32 {
+-                let sv = interner_get(str_in, StrId { v: aname_v });
+-                if sv_is_derive(view(sv)) {
+-                    let mut arg: *mut HirAttrArg = unsafe { (*attr).args };
+-                    while ((arg as usize) != 0) {
+-                        let mut arg_name_v = unsafe { (*arg).name.v };
+-                        if arg_name_v == 0u32 {
+-                            let aexpr: *mut HirExpr = unsafe { (*arg).expr };
+-                            if (aexpr as usize) != 0 {
+-                                let ek = unsafe { (*aexpr).kind };
+-                                if ek == HIR_EXPR_PATH {
+-                                    arg_name_v = unsafe { (*aexpr).path.name.v };
+-                                }
+-                            }
+-                        }
+-                        if arg_name_v != 0u32 {
+-                            let asv = interner_get(str_in, StrId { v: arg_name_v });
+-                            if sv_is_copy(view(asv)) {
+-                                return true;
+-                            }
+-                        }
+-                        arg = unsafe { (*arg).next };
+-                    }
+-                }
+-            }
+-            attr = unsafe { (*attr).next };
++        copy_facts_store(ty, view(acc), known, known_ok);
++        return copy_facts(acc.ok, acc.params, acc.stable);
++    }
++    unsafe { (*ty).copy_state = st | COPY_ST_ACTIVE; }
++    let res = copy_facts_adt(ty, thir, str_in);
++    unsafe { (*ty).copy_state = st; }
++    // A struct or enum has the same answer as a value and as a member.
++    copy_facts_store(ty, view(res), COPY_ST_VALUE_KNOWN | COPY_ST_MEMBER_KNOWN, COPY_ST_VALUE_OK | COPY_ST_MEMBER_OK);
++    copy_facts(res.ok, res.params, res.stable)
++}
++
++fn copy_facts_store(ty: *mut AxType, f: view<CopyFacts>, known: u8, known_ok: u8) {
++    if !f.stable {
++        return;
++    }
++    unsafe {
++        if f.ok {
++            (*ty).copy_params = f.params;
++            (*ty).copy_state = (*ty).copy_state | known | known_ok;
++        } else {
++            (*ty).copy_state = (*ty).copy_state | known;
+         }
+-        // T507 (SPEC-51 AXS-MEM-011): a `@repr(C)` union whose fields are all `Copy` is `Copy`.
+-        if k == TY_STRUCT && (unsafe { (*ty).is_union }) && (unsafe { (*ty).is_repr_c }) {
+-            let count = unsafe { (*ty).field_count };
+-            let fields = unsafe { (*ty).fields };
+-            let mut i: usize = 0;
+-            let mut all_copy = true;
+-            while i < count {
+-                let f_v = unsafe { (*typeid_at(fields, i)).v };
+-                let f_ty = TypeId { v: f_v };
+-                if !type_is_copy(f_ty, thir, str_in) {
+-                    all_copy = false;
+-                    break;
+-                }
+-                i = i + 1;
+-            }
+-            if all_copy {
++    }
++}
++
++// SPEC-10 AXS-OWN-003: is a value of type `id` copied (not moved) by a by-value use? A generic parameter is `Copy`
++// only while `TypeInterner.copy_scope` says so (the ownership check of a body with a `T: Copy` bound).
++pub fn type_is_copy(id: TypeId, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
++    let f = type_copy_facts(id, thir, str_in, false);
++    f.ok && (f.params & thir.interner.copy_scope) == f.params
++}
++
++// Is `id` the first generic parameter itself, or an array or tuple of it? With a bound that has an associated type in
++// scope this may be `T.Item`, which typeck gives the number of the first parameter (T599).
++pub fn type_is_first_param(id: TypeId, thir: view<Thir>) -> bool {
++    let t = type_get(view(thir.interner), TypeId { v: id.v });
++    if id.v == 0u32 || (t as usize) == 0 {
++        return false;
++    }
++    let k = unsafe { (*t).kind };
++    if k == TY_PARAM {
++        return (unsafe { (*t).param_index }) == 0u32;
++    }
++    if k == TY_ARRAY {
++        return type_is_first_param(TypeId { v: unsafe { (*t).elem.v } }, thir);
++    }
++    if k == TY_TUPLE {
++        let n = unsafe { (*t).field_count };
++        let mut i: usize = 0;
++        while i < n {
++            let f_v = unsafe { (*typeid_at((*t).fields, i)).v };
++            let is_f = type_is_first_param(TypeId { v: f_v }, thir);
++            if is_f {
+                 return true;
+             }
++            i = i + 1;
+         }
+-        return false;
+     }
+     false
+ }
+@@ -2418,6 +2601,9 @@ pub fn thir_init(thir: mut_view<Thir>) {
+     thir.tf_allowed_spans = 0 as *mut Span;
+     thir.tf_allowed_span_count = 0;
+     thir.tf_allowed_span_cap = 0;
++    ptr_u32map_init(mut_view(thir.copy_scopes));
++    ptr_itemmap_init(mut_view(thir.copy_items));
++    thir.item_locals = 0 as *mut u8;
+ }
+ 
+ // T783 (ADR-0064 D3): releases the expression/pattern/param THIR side tables and unsafe-check
+@@ -2464,6 +2650,8 @@ pub fn thir_free(thir: mut_view<Thir>) {
+     thir.tf_allowed_span_count = 0;
+     thir.tf_allowed_span_cap = 0;
+     ptr_u64map_free(mut_view(thir.item_target_features));
++    ptr_u32map_free(mut_view(thir.copy_scopes));
++    ptr_itemmap_free(mut_view(thir.copy_items));
+     ptr_trymap_free(mut_view(thir.expr_try_info));
+     ptr_substmap_free(mut_view(thir.pat_substs));
+     ptr_substmap_free(mut_view(thir.expr_substs));
+diff --git a/std/component/hot_reload/mod.ax b/std/component/hot_reload/mod.ax
+index ce668449..7ce93b2a 100644
+--- a/std/component/hot_reload/mod.ax
++++ b/std/component/hot_reload/mod.ax
+@@ -113,7 +113,8 @@ pub struct ComponentHandleTable<T> {
+     pub current_epoch: u32,
+ }
+ 
+-pub fn handle_table_new<T>(epoch_id: u32, default_val: T) -> ComponentHandleTable<T> {
++// A table is created by copying one empty slot, and `handle_table_get` copies the value out, so `T` must be `Copy`.
++pub fn handle_table_new<T: Copy>(epoch_id: u32, default_val: T) -> ComponentHandleTable<T> {
+     let empty_slot = HandleSlot {
+         generation: 1u32,
+         epoch_id: epoch_id,
+@@ -160,7 +161,7 @@ pub fn handle_table_insert<T>(tbl: mut_view<ComponentHandleTable<T>>, val: T) ->
+ }
+ 
+ // Retrieves item from slot table with deterministic generation & epoch safety check (AXS-COMP-022 §3)
+-pub fn handle_table_get<T>(
++pub fn handle_table_get<T: Copy>(
+     tbl: view<ComponentHandleTable<T>>,
+     handle: ComponentHandle<T>,
+     out_val: mut_view<T>

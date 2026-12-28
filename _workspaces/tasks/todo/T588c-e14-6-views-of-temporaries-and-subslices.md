@@ -31,6 +31,8 @@ Programs that should compile (T588 and T559 gates; the same at HEAD `df6737fc`):
 - `AX_MOVE_OUT_OF_PLACE` for an element says "bind `q` without `mut`" only when `q` is `mut`.
 
 ## Acceptance
+- [ ] N1 (T588-qa.md round 2): `let Option.Some(q) = w(p).v.r else {..}`, where the root owns a droppable value and the payload is drop-free but not
+      `Copy`, is accepted again and runs correctly in all three modes (it ran before T588, now `AX_CAP_OUTLIVES_OWNER`; `match` works).
 - [ ] `tests/run/view_of_temporary` (interp, native, native-O1; exact stdout): each form of the Scope; out of bounds in each of the two steps panics with exit code 101.
 - [ ] `tests/ui/view_of_temporary`: a view of a temporary value, and a result kept after the real owner dies, are still refused, in each form that is accepted now. `tests/ui/array_move`: the changed help.
 - [ ] `FIXED-POINT (O1) OK`, `STAGE0-GUARD OK`; memgate PASS; the task gate passes with failing ids within `_workspaces/baseline-failures.txt` and `0 WEAK-NATIVE` for the new tests.
@@ -41,3 +43,4 @@ Programs that should compile (T588 and T559 gates; the same at HEAD `df6737fc`):
 
 ## Log
 - 2026-12-28 created by architect (unblock-T559)
+- 2026-12-28 orchestrator: N1 added from the T588 check.
