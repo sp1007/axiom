@@ -8,6 +8,8 @@
 //   3. `AX_DERIVE_FIELD_BOUND`  — field or enum variant payload type does not satisfy the derived
 //                                 trait bound, reporting primary span at `@derive(...)` and a
 //                                 secondary label at the offending field or variant declaration.
+//   4. For `Debug`, `Default`, `Serialize`, `Deserialize` (T559) also: two members written under the same
+//      name (`AX_DERIVE_CONFLICT`), unions and enums without a value (`AX_DERIVE_UNSUPPORTED_ITEM`).
 //
 // Note: `@derive(Copy)` + language `impl Drop` -> `AX_DERIVE_UNSUPPORTED_ITEM` is already enforced
 // by `tc_check_derive_copy_with_drop` (T454c) in `compiler/types/check/items.ax` and is not
@@ -30,12 +32,14 @@ use compiler.kernel.id.TypeId
 use compiler.kernel.interner.StrInterner
 use compiler.kernel.interner.StrView
 use compiler.kernel.interner.interner_get
+use compiler.lex.token.TOK_STR
 use compiler.source.manager.SourceDatabase
 use compiler.source.span.Span
 use compiler.syntax.ast.AstDottedName
 use compiler.diag.code.AX_DERIVE_CONFLICT
 use compiler.diag.code.AX_DERIVE_CYCLE
 use compiler.diag.code.AX_DERIVE_FIELD_BOUND
+use compiler.diag.code.AX_DERIVE_UNSUPPORTED_ITEM
 use compiler.diag.code.DiagCode
 use compiler.diag.code.diag_code_default_message
 use compiler.diag.code.diag_code_severity
@@ -51,12 +55,17 @@ use compiler.hir.derive.hir_derive_is_generated_impl
 use compiler.hir.derive.hir_derive_item_has_trait
 use compiler.hir.derive.hir_derive_trait_is_clone
 use compiler.hir.derive.hir_derive_trait_is_copy
+use compiler.hir.derive.hir_derive_trait_is_debug
+use compiler.hir.derive.hir_derive_trait_is_default
+use compiler.hir.derive.hir_derive_trait_is_deserialize
 use compiler.hir.derive.hir_derive_trait_is_eq
 use compiler.hir.derive.hir_derive_trait_is_hash
 use compiler.hir.derive.hir_derive_trait_is_ord
 use compiler.hir.derive.hir_derive_trait_is_partial_eq
+use compiler.hir.derive.hir_derive_trait_is_serialize
 use compiler.hir.derive.hir_sv_is_derive
 use compiler.hir.hir.GenProvenance
+use compiler.hir.hir.HIR_EXPR_LITERAL
 use compiler.hir.hir.HIR_ITEM_ENUM
 use compiler.hir.hir.HIR_ITEM_IMPL
 use compiler.hir.hir.HIR_ITEM_STRUCT
@@ -65,6 +74,8 @@ use compiler.hir.hir.HIR_TYPE_PATH
 use compiler.hir.hir.HIR_TYPE_TUPLE
 use compiler.hir.hir.HirAttr
 use compiler.hir.hir.HirAttrArg
+use compiler.hir.hir.HirBlock
+use compiler.hir.hir.HirExpr
 use compiler.hir.hir.HirFieldDecl
 use compiler.hir.hir.HirFile
 use compiler.hir.hir.HirGenericParam
@@ -636,6 +647,12 @@ const DC_TR_PARTIAL_EQ: u8 = 3u8;
 const DC_TR_EQ: u8 = 4u8;
 const DC_TR_ORD: u8 = 5u8;
 const DC_TR_HASH: u8 = 6u8;
+// The traits of `std.derive` and `std.core.default` (T559): their impls are ordinary library items, and `@skip` /
+// `@default(expr)` exempt a field. The value of every class from here on is at least `DC_TR_DEBUG`.
+const DC_TR_DEBUG: u8 = 7u8;
+const DC_TR_DEFAULT: u8 = 8u8;
+const DC_TR_SERIALIZE: u8 = 9u8;
+const DC_TR_DESERIALIZE: u8 = 10u8;
 
 // Table answers.
 const DC_NO: u8 = 0u8;
@@ -664,6 +681,10 @@ fn dc_trait_class(tr_sv: view<StrView>) -> u8 {
     if hir_derive_trait_is_eq(tr_sv) { return DC_TR_EQ; }
     if hir_derive_trait_is_ord(tr_sv) { return DC_TR_ORD; }
     if hir_derive_trait_is_hash(tr_sv) { return DC_TR_HASH; }
+    if hir_derive_trait_is_debug(tr_sv) { return DC_TR_DEBUG; }
+    if hir_derive_trait_is_default(tr_sv) { return DC_TR_DEFAULT; }
+    if hir_derive_trait_is_serialize(tr_sv) { return DC_TR_SERIALIZE; }
+    if hir_derive_trait_is_deserialize(tr_sv) { return DC_TR_DESERIALIZE; }
     DC_TR_OTHER
 }
 
@@ -680,8 +701,17 @@ fn dc_table(ty: *mut AxType, tc: u8, thir: view<Thir>) -> u8 {
         return DC_YES;
     }
     // Integers (8 to 128 bits, `isize`, `usize`), `bool`, `char`, `()`, `never`.
-    if (k >= TY_I8 && k <= TY_USIZE) || k == TY_BOOL || k == TY_CHAR || k == TY_UNIT || k == TY_NEVER {
+    if (k >= TY_I8 && k <= TY_USIZE) || k == TY_BOOL || k == TY_CHAR || k == TY_UNIT ||
+       (k == TY_NEVER && tc < DC_TR_DEBUG) {
         return DC_YES;
+    }
+    // The library traits: `Str` and the types above have impls in std, a struct or enum derives or implements the
+    // trait, and every other type (floats, arrays, tuples, views, ...) needs an explicit impl.
+    if tc >= DC_TR_DEBUG {
+        if k == TY_STRUCT || k == TY_ENUM {
+            return DC_WALK;
+        }
+        return dc_yes_if(k == TY_STR);
     }
     // `f16`, `f32`, `f64` (SPEC-41 AXS-FLT-005): no `Eq`, `Ord`, `Hash`.
     if k == TY_F16 || k == TY_F32 || k == TY_F64 || k == TY_FLOAT_VAR {
@@ -1012,10 +1042,59 @@ fn dc_explicit_impl_ok(
     false
 }
 
-// Every type of a resolved type list (struct fields, tuple elements, one variant's payload).
+fn dc_name_is(name_v: u32, want: view<StrView>, str_in: view<StrInterner>) -> bool {
+    if name_v == 0u32 {
+        return false;
+    }
+    let name = interner_get(str_in, StrId { v: name_v });
+    dc_sv_eq(view(name), want)
+}
+
+fn dc_find_attr(attrs: *mut HirAttr, name: str, str_in: view<StrInterner>) -> *mut HirAttr {
+    let want: StrView = unsafe { *(address_of(name) as *const StrView) };
+    let mut a: *mut HirAttr = attrs;
+    while (a as usize) != 0 {
+        if dc_name_is(unsafe { (*a).name.v }, view(want), str_in) {
+            return a;
+        }
+        a = unsafe { (*a).next };
+    }
+    0 as *mut HirAttr
+}
+
+// Whether the generated impl of the trait class `tc` never uses the trait on the named field `f`:
+// `@skip` fields are neither written nor read, `@default(expr)` fields do not need `Default`.
+fn dc_field_is_exempt(f: *mut HirFieldDecl, tc: u8, str_in: view<StrInterner>) -> bool {
+    if (f as usize) == 0 || tc < DC_TR_DEBUG {
+        return false;
+    }
+    let attrs: *mut HirAttr = unsafe { (*f).attrs };
+    if tc == DC_TR_DEFAULT {
+        let a = dc_find_attr(attrs, "default", str_in);
+        return (a as usize) != 0 && (unsafe { (*a).args as usize }) != 0;
+    }
+    (dc_find_attr(attrs, "skip", str_in) as usize) != 0
+}
+
+// The variant whose value `Default` and a failed `Deserialize` give: the first `@default` one, or the first.
+fn dc_default_variant(def: *const HirItem, str_in: view<StrInterner>) -> *mut HirVariantDecl {
+    let first: *mut HirVariantDecl = unsafe { (*def).variants };
+    let mut v = first;
+    while (v as usize) != 0 {
+        if (dc_find_attr(unsafe { (*v).attrs }, "default", str_in) as usize) != 0 {
+            return v;
+        }
+        v = unsafe { (*v).next };
+    }
+    first
+}
+
+// Every type of a resolved type list (struct fields, tuple elements, one variant's payload). `named` is the parallel
+// list of field declarations, or null for unnamed members.
 fn dc_types_satisfy_trait(
     ids: *mut TypeId,
     count: usize,
+    named: *mut HirFieldDecl,
     hir_file: view<HirFile>,
     thir: view<Thir>,
     str_in: view<StrInterner>,
@@ -1025,10 +1104,15 @@ fn dc_types_satisfy_trait(
     if (ids as usize) == 0 {
         return true;
     }
+    let mut f: *mut HirFieldDecl = named;
     let mut i: usize = 0;
     while i < count {
-        if !dc_type_satisfies_trait(dc_type_id_at(ids, i), hir_file, thir, str_in, db, mut_view(*cx)) {
+        if !dc_field_is_exempt(f, cx.tc, str_in) &&
+           !dc_type_satisfies_trait(dc_type_id_at(ids, i), hir_file, thir, str_in, db, mut_view(*cx)) {
             return false;
+        }
+        if (f as usize) != 0 {
+            f = unsafe { (*f).next };
         }
         i = i + 1;
     }
@@ -1061,18 +1145,33 @@ fn dc_members_satisfy_trait(
     db: view<SourceDatabase>,
     cx: mut_view<DcCx>
 ) -> bool {
+    let def: *const HirItem = unsafe { (*ty).def };
+    let has_def = (def as usize) != 0;
     if (unsafe { (*ty).kind }) == TY_STRUCT {
+        let named = if has_def { unsafe { (*def).struct_fields } } else { 0 as *mut HirFieldDecl };
         return dc_types_satisfy_trait(
-            unsafe { (*ty).fields }, unsafe { (*ty).field_count }, hir_file, thir, str_in, db, mut_view(*cx)
+            unsafe { (*ty).fields }, unsafe { (*ty).field_count }, named, hir_file, thir, str_in, db, mut_view(*cx)
         );
     }
+    let mut decl = if has_def { unsafe { (*def).variants } } else { 0 as *mut HirVariantDecl };
+    let default_decl = if has_def && cx.tc == DC_TR_DEFAULT {
+        dc_default_variant(def, str_in)
+    } else {
+        0 as *mut HirVariantDecl
+    };
     let vcount = unsafe { (*ty).variant_count };
     let mut v: usize = 0;
     while v < vcount {
-        if !dc_types_satisfy_trait(
-            dc_variant_types(ty, v), dc_variant_type_count(ty, v), hir_file, thir, str_in, db, mut_view(*cx)
+        let named = if (decl as usize) != 0 { unsafe { (*decl).struct_fields } } else { 0 as *mut HirFieldDecl };
+        // `Default` builds one variant only.
+        let used = (default_decl as usize) == 0 || (default_decl as usize) == (decl as usize);
+        if used && !dc_types_satisfy_trait(
+            dc_variant_types(ty, v), dc_variant_type_count(ty, v), named, hir_file, thir, str_in, db, mut_view(*cx)
         ) {
             return false;
+        }
+        if (decl as usize) != 0 {
+            decl = unsafe { (*decl).next };
         }
         v = v + 1;
     }
@@ -1151,7 +1250,10 @@ fn dc_type_satisfies_trait(
     let elems_ok = if k == TY_ARRAY {
         dc_type_satisfies_trait(unsafe { (*ty).elem }, hir_file, thir, str_in, db, mut_view(*cx))
     } else {
-        dc_types_satisfy_trait(unsafe { (*ty).fields }, unsafe { (*ty).field_count }, hir_file, thir, str_in, db, mut_view(*cx))
+        dc_types_satisfy_trait(
+            unsafe { (*ty).fields }, unsafe { (*ty).field_count }, 0 as *mut HirFieldDecl,
+            hir_file, thir, str_in, db, mut_view(*cx)
+        )
     };
     if elems_ok {
         return true;
@@ -1172,9 +1274,14 @@ fn dc_report_field_bound(
     sink: mut_view<DiagSink>,
     attr_span: view<Span>,
     member_span: view<Span>,
-    member_kind: u8
+    member_kind: u8,
+    needs_default: bool
 ) {
-    let label_msg = if member_kind == DC_MEMBER_VARIANT_FIELD {
+    let label_msg = if needs_default && member_kind == DC_MEMBER_VARIANT_PAYLOAD {
+        "variant payload type does not implement `Default`; mark another variant `@default`"
+    } else if needs_default {
+        "field type does not implement `Default`; write `@default(value)` on this field"
+    } else if member_kind == DC_MEMBER_VARIANT_FIELD {
         "variant field type does not implement the derived trait"
     } else if member_kind == DC_MEMBER_VARIANT_PAYLOAD {
         "variant payload type does not implement the derived trait"
@@ -1182,6 +1289,15 @@ fn dc_report_field_bound(
         "field type does not implement the derived trait"
     };
     dc_report_with_label(mut_view(*sink), AX_DERIVE_FIELD_BOUND, attr_span, member_span, label_msg);
+}
+
+// Whether `@derive(Default)` has no spelling for the default value of a member of the declared type `t`: only a path
+// and `()` have one. Members of `Deserialize` are named by type and need only the impl.
+fn dc_type_has_no_default_spelling(t: *mut HirType) -> bool {
+    if (t as usize) == 0 || (unsafe { (*t).kind }) == HIR_TYPE_PATH {
+        return false;
+    }
+    (unsafe { (*t).kind }) != HIR_TYPE_TUPLE || (unsafe { (*t).elem_types as usize }) != 0
 }
 
 // Reports `AX_DERIVE_FIELD_BOUND` for each member of one struct body or one enum variant whose resolved type
@@ -1193,6 +1309,7 @@ fn dc_check_member_list(
     unnamed: *mut HirType,
     owner_span: view<Span>,
     member_kind: u8,
+    derives_default: bool,
     hir_file: view<HirFile>,
     attr_span: view<Span>,
     thir: view<Thir>,
@@ -1200,23 +1317,30 @@ fn dc_check_member_list(
     db: view<SourceDatabase>,
     cx: mut_view<DcCx>,
     sink: mut_view<DiagSink>
-) {
+) -> bool {
     if (ids as usize) == 0 {
-        return;
+        return true;
     }
+    let mut all_ok = true;
     let mut f: *mut HirFieldDecl = named;
     let mut t: *mut HirType = unnamed;
     let mut i: usize = 0;
     while i < count {
         // Each member starts from an empty set: an earlier failing member may have left types in it.
         cx.seen_len = 0;
-        if !dc_type_satisfies_trait(dc_type_id_at(ids, i), hir_file, thir, str_in, db, mut_view(*cx)) {
+        let declared: *mut HirType = if (f as usize) != 0 { unsafe { (*f).ty } } else { t };
+        if !dc_field_is_exempt(f, cx.tc, str_in) &&
+           ((derives_default && dc_type_has_no_default_spelling(declared)) ||
+            !dc_type_satisfies_trait(dc_type_id_at(ids, i), hir_file, thir, str_in, db, mut_view(*cx))) {
+            all_ok = false;
             let member_sp = if (f as usize) != 0 {
                 unsafe { (*f).span }
             } else {
                 dc_type_span_or(t, owner_span)
             };
-            dc_report_field_bound(mut_view(*sink), attr_span, view(member_sp), member_kind);
+            dc_report_field_bound(
+                mut_view(*sink), attr_span, view(member_sp), member_kind, cx.tc == DC_TR_DEFAULT
+            );
         }
         if (f as usize) != 0 {
             f = unsafe { (*f).next };
@@ -1225,6 +1349,222 @@ fn dc_check_member_list(
             t = unsafe { (*t).next };
         }
         i = i + 1;
+    }
+    all_ok
+}
+
+// The members of the definition `def_it` (resolved type `self_ty`) against the trait of `cx`. With `absent_only`, the
+// members whose value a derived `Deserialize` takes from `Default`: the named fields (absent key) and the payload of
+// the default variant (failed read).
+fn dc_check_members(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    self_ty: *mut AxType,
+    absent_only: bool,
+    attr_span: view<Span>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>,
+    sink: mut_view<DiagSink>
+) -> bool {
+    let derives_default = cx.tc == DC_TR_DEFAULT && !absent_only;
+    let sk = unsafe { (*self_ty).kind };
+    if sk == TY_STRUCT {
+        if absent_only && (unsafe { (*def_it).is_tuple }) {
+            return true;
+        }
+        return dc_check_member_list(
+            unsafe { (*self_ty).fields }, unsafe { (*self_ty).field_count },
+            unsafe { (*def_it).struct_fields }, unsafe { (*def_it).tuple_types },
+            unsafe { view((*def_it).span) },
+            DC_MEMBER_FIELD, derives_default,
+            hir_file, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+        );
+    }
+    if sk != TY_ENUM {
+        return true;
+    }
+    let mut all_ok = true;
+    let default_variant = dc_default_variant(def_it, str_in);
+    let mut v: *mut HirVariantDecl = unsafe { (*def_it).variants };
+    let mut vi: usize = 0;
+    while (v as usize) != 0 {
+        let is_struct = unsafe { (*v).is_struct };
+        let is_default = (v as usize) == (default_variant as usize);
+        let member_kind = if is_struct { DC_MEMBER_VARIANT_FIELD } else { DC_MEMBER_VARIANT_PAYLOAD };
+        if cx.tc != DC_TR_DEFAULT || is_default || (absent_only && is_struct) {
+            if !dc_check_member_list(
+                dc_variant_types(self_ty, vi), dc_variant_type_count(self_ty, vi),
+                unsafe { (*v).struct_fields }, unsafe { (*v).tuple_types },
+                unsafe { view((*v).span) },
+                member_kind, derives_default,
+                hir_file, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+            ) {
+                all_ok = false;
+            }
+        }
+        v = unsafe { (*v).next };
+        vi = vi + 1;
+    }
+    all_ok
+}
+
+// The key of a field or variant in the serialized text: the argument of `@rename("...")`, or the name.
+fn dc_wire_name(attrs: *mut HirAttr, name_v: u32, str_in: view<StrInterner>) -> StrView {
+    let a = dc_find_attr(attrs, "rename", str_in);
+    if (a as usize) != 0 && (unsafe { (*a).args as usize }) != 0 {
+        let arg: *mut HirAttrArg = unsafe { (*a).args };
+        let e: *mut HirExpr = unsafe { (*arg).expr };
+        if (e as usize) != 0 && (unsafe { (*e).kind }) == HIR_EXPR_LITERAL &&
+           (unsafe { (*e).literal.kind }) == TOK_STR {
+            return StrView { ptr: unsafe { (*e).literal.str_ptr }, len: unsafe { (*e).literal.str_len } };
+        }
+    }
+    interner_get(str_in, StrId { v: name_v })
+}
+
+fn dc_report_same_wire_name(sink: mut_view<DiagSink>, attr_span: view<Span>, member_span: view<Span>) -> bool {
+    dc_report_with_label(
+        mut_view(*sink), AX_DERIVE_CONFLICT, attr_span, member_span,
+        "another field or variant has the same serialized name; write a different `@rename`"
+    );
+    false
+}
+
+// Two written fields of one body with the same key could not be told apart when read back.
+fn dc_check_field_names(
+    fields: *mut HirFieldDecl,
+    attr_span: view<Span>,
+    str_in: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) -> bool {
+    let mut f: *mut HirFieldDecl = fields;
+    while (f as usize) != 0 {
+        if !dc_field_is_exempt(f, DC_TR_SERIALIZE, str_in) {
+            let name = dc_wire_name(unsafe { (*f).attrs }, unsafe { (*f).name.v }, str_in);
+            let mut o: *mut HirFieldDecl = fields;
+            while (o as usize) != (f as usize) {
+                if !dc_field_is_exempt(o, DC_TR_SERIALIZE, str_in) {
+                    let other = dc_wire_name(unsafe { (*o).attrs }, unsafe { (*o).name.v }, str_in);
+                    if dc_sv_eq(view(name), view(other)) {
+                        return dc_report_same_wire_name(mut_view(*sink), attr_span, unsafe { view((*f).span) });
+                    }
+                }
+                o = unsafe { (*o).next };
+            }
+        }
+        f = unsafe { (*f).next };
+    }
+    true
+}
+
+fn dc_check_wire_names(
+    def_it: *const HirItem,
+    attr_span: view<Span>,
+    str_in: view<StrInterner>,
+    sink: mut_view<DiagSink>
+) -> bool {
+    let mut all_ok = dc_check_field_names(unsafe { (*def_it).struct_fields }, attr_span, str_in, mut_view(*sink));
+    let first: *mut HirVariantDecl = unsafe { (*def_it).variants };
+    let mut v = first;
+    while (v as usize) != 0 {
+        let name = dc_wire_name(unsafe { (*v).attrs }, unsafe { (*v).name.v }, str_in);
+        let mut o = first;
+        while (o as usize) != (v as usize) {
+            let other = dc_wire_name(unsafe { (*o).attrs }, unsafe { (*o).name.v }, str_in);
+            if dc_sv_eq(view(name), view(other)) {
+                all_ok = dc_report_same_wire_name(mut_view(*sink), attr_span, unsafe { view((*v).span) });
+                break;
+            }
+            o = unsafe { (*o).next };
+        }
+        if !dc_check_field_names(unsafe { (*v).struct_fields }, attr_span, str_in, mut_view(*sink)) {
+            all_ok = false;
+        }
+        v = unsafe { (*v).next };
+    }
+    all_ok
+}
+
+// The path of an impl header that names the trait `Default` of `std.core.default`, written as `Default` (null when that
+// module is not part of the program; its own impls for the primitive types always match). References to a trait carry
+// another symbol than the trait item, and another module may declare a trait of the same name: the defining module and
+// name decide.
+fn dc_std_default_trait_path(hir_file: view<HirFile>, str_in: view<StrInterner>) -> *mut HirType {
+    let module_text = "std.core.default";
+    let trait_text = "Default";
+    let want_mod: StrView = unsafe { *(address_of(module_text) as *const StrView) };
+    let want_name: StrView = unsafe { *(address_of(trait_text) as *const StrView) };
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        let tp: *mut HirType = unsafe { (*it).trait_path };
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && (tp as usize) != 0 &&
+           (unsafe { (*tp).kind }) == HIR_TYPE_PATH && (unsafe { (*tp).path.def_dom }) == 2u8 {
+            let def_mod = unsafe { (*tp).path.def_mod };
+            let def_name = unsafe { (*tp).path.def_name };
+            if dc_sv_eq(view(def_name), view(want_name)) && dc_sv_eq(view(def_mod), view(want_mod)) &&
+               dc_name_is(unsafe { (*tp).path.name.v }, view(want_name), str_in) {
+                return tp;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *mut HirType
+}
+
+// The checks of `Debug`, `Default`, `Serialize` and `Deserialize` beside the field rule. False when something was
+// reported.
+fn dc_check_library_derive(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    self_ty: *mut AxType,
+    attr_span: view<Span>,
+    thir: view<Thir>,
+    str_in: view<StrInterner>,
+    db: view<SourceDatabase>,
+    cx: mut_view<DcCx>,
+    sink: mut_view<DiagSink>
+) -> bool {
+    let tc = cx.tc;
+    let mut all_ok = true;
+    if tc == DC_TR_SERIALIZE || tc == DC_TR_DESERIALIZE {
+        all_ok = dc_check_wire_names(def_it, attr_span, str_in, mut_view(*sink));
+    }
+    if tc == DC_TR_DESERIALIZE {
+        let default_path = dc_std_default_trait_path(hir_file, str_in);
+        if (default_path as usize) != 0 {
+            cx.tc = DC_TR_DEFAULT;
+            cx.trait_name_v = unsafe { (*default_path).path.name.v };
+            cx.trait_sym_v = unsafe { (*default_path).path.symbol.v };
+            if !dc_check_members(
+                hir_file, def_it, self_ty, true, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+            ) {
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
+}
+
+// The body of the impl generated for `@derive(<trait_name_v>)` on `def_it` is not checked after an error of the
+// derive itself: it would only repeat the error in terms of code the user did not write.
+fn dc_drop_generated_body(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    trait_name_v: u32,
+    str_in: view<StrInterner>
+) {
+    let it = dc_find_generated_impl(hir_file, def_it, trait_name_v, str_in);
+    if (it as usize) == 0 {
+        return;
+    }
+    let mut m: *mut HirItem = unsafe { (*it).members };
+    while (m as usize) != 0 {
+        unsafe {
+            (*m).body = 0 as *mut HirBlock;
+            m = (*m).next;
+        }
     }
 }
 
@@ -1262,35 +1602,57 @@ fn dc_check_field_bounds_for_derive(
     if (self_ty as usize) == 0 {
         return;
     }
-    let sk = unsafe { (*self_ty).kind };
-    if sk == TY_STRUCT {
-        dc_check_member_list(
-            unsafe { (*self_ty).fields }, unsafe { (*self_ty).field_count },
-            unsafe { (*def_it).struct_fields }, unsafe { (*def_it).tuple_types },
-            unsafe { view((*def_it).span) },
-            DC_MEMBER_FIELD,
-            hir_file, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
-        );
-    } else if sk == TY_ENUM {
-        let mut v: *mut HirVariantDecl = unsafe { (*def_it).variants };
-        let mut vi: usize = 0;
-        while (v as usize) != 0 {
-            let member_kind = if unsafe { (*v).is_struct } {
-                DC_MEMBER_VARIANT_FIELD
+    if tc >= DC_TR_DEBUG {
+        let is_union = unsafe { (*def_it).is_union };
+        let has_no_value = (unsafe { (*def_it).kind }) == HIR_ITEM_ENUM &&
+            (unsafe { (*def_it).variants as usize }) == 0;
+        if is_union || (has_no_value && (tc == DC_TR_DEFAULT || tc == DC_TR_DESERIALIZE)) {
+            let why = if is_union {
+                "the active field of a union is unknown; write the impl by hand"
             } else {
-                DC_MEMBER_VARIANT_PAYLOAD
+                "an enum without variants has no value"
             };
-            dc_check_member_list(
-                dc_variant_types(self_ty, vi), dc_variant_type_count(self_ty, vi),
-                unsafe { (*v).struct_fields }, unsafe { (*v).tuple_types },
-                unsafe { view((*v).span) },
-                member_kind,
-                hir_file, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+            dc_report_with_label(
+                mut_view(*sink), AX_DERIVE_UNSUPPORTED_ITEM, attr_span, unsafe { view((*def_it).span) }, why
             );
-            v = unsafe { (*v).next };
-            vi = vi + 1;
+            dc_drop_generated_body(hir_file, def_it, trait_name_v, str_in);
+            return;
         }
     }
+    let mut all_ok = dc_check_members(
+        hir_file, def_it, self_ty, false, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+    );
+    if tc >= DC_TR_DEBUG {
+        if !dc_check_library_derive(
+            hir_file, def_it, self_ty, attr_span, thir, str_in, db, mut_view(*cx), mut_view(*sink)
+        ) {
+            all_ok = false;
+        }
+        if !all_ok {
+            dc_drop_generated_body(hir_file, def_it, trait_name_v, str_in);
+        }
+    }
+}
+
+// The impl generated for `@derive(<trait_name_v>)` on `def_it`, or null.
+fn dc_find_generated_impl(
+    hir_file: view<HirFile>,
+    def_it: *const HirItem,
+    trait_name_v: u32,
+    str_in: view<StrInterner>
+) -> *mut HirItem {
+    let mut it: *mut HirItem = hir_file.items;
+    while (it as usize) != 0 {
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && hir_derive_is_generated_impl(it as *const HirItem) {
+            let p: *mut GenProvenance = unsafe { (*it).gen_prov };
+            if (unsafe { (*p).target_def as usize }) == (def_it as usize) &&
+               dc_impl_matches_trait_name(it as *const HirItem, trait_name_v, str_in) {
+                return it;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    0 as *mut HirItem
 }
 
 // Symbol of the trait path of the impl generated for `@derive(<trait_name_v>)` on `def_it` (0 when it is not
@@ -1301,19 +1663,12 @@ fn dc_generated_trait_sym(
     trait_name_v: u32,
     str_in: view<StrInterner>
 ) -> u32 {
-    let mut it: *mut HirItem = hir_file.items;
-    while (it as usize) != 0 {
-        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && hir_derive_is_generated_impl(it as *const HirItem) {
-            let p: *mut GenProvenance = unsafe { (*it).gen_prov };
-            if (unsafe { (*p).target_def as usize }) == (def_it as usize) &&
-               dc_impl_matches_trait_name(it as *const HirItem, trait_name_v, str_in) {
-                let tp: *mut HirType = unsafe { (*it).trait_path };
-                return unsafe { (*tp).path.symbol.v };
-            }
-        }
-        it = unsafe { (*it).next };
+    let it = dc_find_generated_impl(hir_file, def_it, trait_name_v, str_in);
+    if (it as usize) == 0 {
+        return 0u32;
     }
-    0u32
+    let tp: *mut HirType = unsafe { (*it).trait_path };
+    unsafe { (*tp).path.symbol.v }
 }
 
 // Entry point called from `typeck_pass1b_and_2` (Pass 1c).

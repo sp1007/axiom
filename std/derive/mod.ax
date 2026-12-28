@@ -1,0 +1,813 @@
+// Reflection-driven derive traits and their run-time support (T559 / E14.2, SPEC-61 AXS-RFL-024).
+//
+// Defines `Debug`, `Serialize`, `Deserialize`, re-exports `std.core.default.Default` and
+// `std.core.fmt.BufWriter`, and provides the allocation-free `DeriveReader` plus compile-time
+// reflection helpers for the `@rename`, `@skip` and `@default` field/variant attributes.
+//
+// `@derive(...)` generates direct field-by-field and variant-match code over these items; there are no
+// reflection tables at run time.
+//
+// Text format: JSON.
+//   struct {"field":value,...}, tuple struct [value,...], unit variant "Name", payload variant {"Name":[...]} or
+//   {"Name":{...}}, integers in decimal, `bool` true/false, `char` its code point, `()` null.
+//   Strings, field keys and variant names are quoted; `"`, `\` and bytes below 0x20 are escaped, other text is UTF-8.
+// Reading accepts exactly this grammar (keys in any order, white space between tokens). Every other text clears
+// `DeriveReader.ok`: a value is either read back equal or `is_ok()` is false. Nothing panics on malformed input.
+module std.derive
+
+pub use std.core.default.Default
+pub use std.core.fmt.BufWriter
+use std.core.result.Result
+use std.reflect.AttributeInfo
+use std.reflect.attr_first_arg
+use std.reflect.fields_of
+use std.reflect.has_attr
+use std.reflect.variants_of
+use std.text.utf8.char_encode_utf8
+use std.text.utf8.validate_utf8
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+const QUOTE: u8 = 34u8;
+const BACKSLASH: u8 = 92u8;
+
+// The caller guarantees that `n` bytes at `ptr` are readable and valid UTF-8.
+unsafe fn str_of(ptr: *const u8, n: usize) -> Str {
+    let pair: [2]usize = [ptr as usize, n];
+    unsafe { *(address_of(pair[0]) as *const Str) }
+}
+
+unsafe fn is_utf8(ptr: *const u8, n: usize) -> bool {
+    let pair: [2]usize = [ptr as usize, n];
+    let bytes: view<[u8]> = unsafe { *(address_of(pair[0]) as *const view<[u8]>) };
+    match validate_utf8(bytes) {
+        Result.Ok(_) => true,
+        Result.Err(_) => false,
+    }
+}
+
+// Cursor over a caller-owned byte buffer for `Deserialize`. It never allocates: a string without escapes is returned
+// as a view of the buffer; a string with escapes needs `set_scratch`, otherwise it is rejected.
+pub struct DeriveReader {
+    pub ptr: *const u8,
+    pub len: usize,
+    pub pos: usize,
+    pub ok: bool,
+    scratch: *mut u8,
+    scratch_cap: usize,
+    scratch_len: usize,
+}
+
+impl DeriveReader {
+    pub fn new(ptr: *const u8, length: usize) -> DeriveReader {
+        DeriveReader {
+            ptr: ptr,
+            len: length,
+            pos: 0,
+            ok: true,
+            scratch: 0 as *mut u8,
+            scratch_cap: 0,
+            scratch_len: 0,
+        }
+    }
+
+    /// Reads what `w` has written. The text of a writer that overflowed is incomplete, so `ok` starts false.
+    pub fn from_writer(w: view<BufWriter>) -> DeriveReader {
+        let mut r = DeriveReader.new(w.ptr as *const u8, w.len);
+        r.ok = !w.overflow;
+        r
+    }
+
+    /// Gives the reader `cap` bytes at `ptr` for the decoded text of strings that contain escapes. The strings read
+    /// refer to this memory, so the caller keeps it alive as long as they are used.
+    pub fn set_scratch(self: mut_view<DeriveReader>, ptr: *mut u8, cap: usize) {
+        self.scratch = ptr;
+        self.scratch_cap = cap;
+        self.scratch_len = 0;
+    }
+
+    pub fn is_ok(self: view<DeriveReader>) -> bool {
+        self.ok
+    }
+
+    /// Ends the reading of a whole text: anything but white space after the value clears `ok`. Returns `ok`.
+    pub fn finish(self: mut_view<DeriveReader>) -> bool {
+        self.skip_ws();
+        if self.pos < self.len {
+            self.ok = false;
+        }
+        self.ok
+    }
+
+    /// Reads one value of type `T`.
+    pub fn read_value<T: Deserialize>(self: mut_view<DeriveReader>) -> T {
+        T.deserialize(mut_view(*self))
+    }
+
+    /// The value of an absent field of type `T`.
+    pub fn default_value<T: Default>(self: view<DeriveReader>) -> T {
+        T.default()
+    }
+
+    pub fn remaining(self: view<DeriveReader>) -> usize {
+        if self.pos >= self.len {
+            return 0;
+        }
+        self.len - self.pos
+    }
+
+    /// The next byte, or 0 at the end.
+    pub fn peek_byte(self: view<DeriveReader>) -> u8 {
+        if self.pos >= self.len {
+            return 0u8;
+        }
+        unsafe { *(self.ptr + self.pos) }
+    }
+
+    pub fn read_byte(self: mut_view<DeriveReader>) -> u8 {
+        if self.pos >= self.len {
+            self.ok = false;
+            return 0u8;
+        }
+        let b = self.peek_byte();
+        self.pos = self.pos + 1;
+        b
+    }
+
+    pub fn skip_ws(self: mut_view<DeriveReader>) {
+        while self.pos < self.len {
+            let b = self.peek_byte();
+            if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+                break;
+            }
+            self.pos = self.pos + 1;
+        }
+    }
+
+    pub fn try_byte(self: mut_view<DeriveReader>, expected: u8) -> bool {
+        self.skip_ws();
+        if self.pos >= self.len || self.peek_byte() != expected {
+            return false;
+        }
+        self.pos = self.pos + 1;
+        true
+    }
+
+    pub fn expect_byte(self: mut_view<DeriveReader>, expected: u8) -> bool {
+        if self.try_byte(expected) {
+            return true;
+        }
+        self.ok = false;
+        false
+    }
+
+    pub fn try_str(self: mut_view<DeriveReader>, s: Str) -> bool {
+        self.skip_ws();
+        let n = len(s);
+        if n > self.remaining() {
+            return false;
+        }
+        let p = unsafe { *(address_of(s) as *const *const u8) };
+        let mut i: usize = 0;
+        while i < n {
+            if (unsafe { *(self.ptr + self.pos + i) }) != (unsafe { *(p + i) }) {
+                return false;
+            }
+            i = i + 1;
+        }
+        self.pos = self.pos + n;
+        true
+    }
+
+    pub fn expect_str(self: mut_view<DeriveReader>, s: Str) -> bool {
+        if self.try_str(s) {
+            return true;
+        }
+        self.ok = false;
+        false
+    }
+
+    /// Whether another member of an object or list follows; consumes the `,` before it, or the closing byte.
+    /// `first` tells that no member was read yet. False as soon as `ok` is false.
+    pub fn next_member(self: mut_view<DeriveReader>, first: bool, close: u8) -> bool {
+        if !self.ok || self.try_byte(close) {
+            return false;
+        }
+        first || self.expect_byte(44u8)
+    }
+
+    // Consumes the quoted string `"text"`, whatever escapes it uses, or nothing.
+    fn match_quoted(self: mut_view<DeriveReader>, text: Str) -> bool {
+        let saved = self.pos;
+        if !self.try_byte(QUOTE) {
+            self.pos = saved;
+            return false;
+        }
+        let n = len(text);
+        let p = unsafe { *(address_of(text) as *const *const u8) };
+        let mut i: usize = 0;
+        while self.pos < self.len {
+            let b = self.read_byte();
+            if b == QUOTE {
+                if i == n {
+                    return true;
+                }
+                break;
+            }
+            let mut unit: [4]u8 = [b, 0u8, 0u8, 0u8];
+            let mut count: usize = 1;
+            if b == BACKSLASH {
+                let c = self.read_escape();
+                if !self.ok {
+                    break;
+                }
+                count = unsafe { char_encode_utf8(c, address_of(unit[0]) as *mut u8) };
+            } else if b < 32u8 {
+                break;
+            }
+            if count > n - i {
+                break;
+            }
+            let mut k: usize = 0;
+            while k < count && unit[k] == (unsafe { *(p + i + k) }) {
+                k = k + 1;
+            }
+            if k < count {
+                break;
+            }
+            i = i + count;
+        }
+        self.pos = saved;
+        false
+    }
+
+    /// Consumes the object key `"key":` if it is next.
+    pub fn try_key(self: mut_view<DeriveReader>, key: Str) -> bool {
+        let saved = self.pos;
+        if self.match_quoted(key) && self.try_byte(58u8) {
+            return true;
+        }
+        self.pos = saved;
+        false
+    }
+
+    /// Consumes the string `"tag"` if it is next.
+    pub fn try_quoted_str(self: mut_view<DeriveReader>, tag: Str) -> bool {
+        self.match_quoted(tag)
+    }
+
+    // A number, `true`, `false` or `null` ends at white space, `,`, `]`, `}` or the end of the text.
+    fn end_token(self: mut_view<DeriveReader>) -> bool {
+        if self.pos < self.len {
+            let b = self.peek_byte();
+            if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 && b != 44u8 && b != 93u8 && b != 125u8 {
+                self.ok = false;
+                return false;
+            }
+        }
+        true
+    }
+
+    // Decimal digits without superfluous zeros, up to the end of the token, with a value of at most `max`;
+    // anything else clears `ok` and gives 0.
+    fn read_digits(self: mut_view<DeriveReader>, max: u128) -> u128 {
+        let start = self.pos;
+        let starts_with_zero = self.peek_byte() == 48u8;
+        let quotient = max / 10u128;
+        let last = max % 10u128;
+        let mut in_range = true;
+        let mut v: u128 = 0u128;
+        while self.pos < self.len {
+            let b = self.peek_byte();
+            if b < 48u8 || b > 57u8 {
+                break;
+            }
+            let digit = (b - 48u8) as u128;
+            if v < quotient || (v == quotient && digit <= last) {
+                v = v * 10u128 + digit;
+            } else {
+                in_range = false;
+            }
+            self.pos = self.pos + 1;
+        }
+        let count = self.pos - start;
+        if count == 0 || (starts_with_zero && count > 1) || !in_range {
+            self.ok = false;
+            return 0u128;
+        }
+        if !self.end_token() {
+            return 0u128;
+        }
+        v
+    }
+
+    /// An unsigned integer of at most `max`; anything else clears `ok` and gives 0.
+    pub fn read_unsigned(self: mut_view<DeriveReader>, max: u128) -> u128 {
+        self.skip_ws();
+        self.read_digits(max)
+    }
+
+    /// An integer from `-max - 1` to `max`; anything else clears `ok` and gives 0.
+    pub fn read_signed(self: mut_view<DeriveReader>, max: i128) -> i128 {
+        self.skip_ws();
+        if self.peek_byte() != 45u8 {
+            return self.read_digits(max as u128) as i128;
+        }
+        self.pos = self.pos + 1;
+        let magnitude = self.read_digits((max as u128) + 1u128);
+        if magnitude == 0u128 {
+            return 0i128;
+        }
+        -((magnitude - 1u128) as i128) - 1i128
+    }
+
+    pub fn read_u64(self: mut_view<DeriveReader>) -> u64 {
+        self.read_unsigned((~0u64) as u128) as u64
+    }
+
+    pub fn read_i64(self: mut_view<DeriveReader>) -> i64 {
+        self.read_signed(((~0u64) >> 1u32) as i128) as i64
+    }
+
+    pub fn read_bool(self: mut_view<DeriveReader>) -> bool {
+        if self.try_str("true") {
+            return self.end_token();
+        }
+        if self.expect_str("false") {
+            let _ = self.end_token();
+        }
+        false
+    }
+
+    pub fn read_null(self: mut_view<DeriveReader>) {
+        if self.expect_str("null") {
+            let _ = self.end_token();
+        }
+    }
+
+    // A code point; surrogates and values above U+10FFFF clear `ok`.
+    fn checked_char(self: mut_view<DeriveReader>, code: u32) -> char {
+        if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+            self.ok = false;
+            return '\0';
+        }
+        code as char
+    }
+
+    pub fn read_char(self: mut_view<DeriveReader>) -> char {
+        let code = self.read_unsigned(0x10FFFFu128) as u32;
+        self.checked_char(code)
+    }
+
+    fn read_hex4(self: mut_view<DeriveReader>) -> u32 {
+        let mut v: u32 = 0u32;
+        let mut i: usize = 0;
+        while i < 4 {
+            let b = self.read_byte();
+            let digit = if b >= 48u8 && b <= 57u8 {
+                b - 48u8
+            } else if b >= 97u8 && b <= 102u8 {
+                b - 87u8
+            } else if b >= 65u8 && b <= 70u8 {
+                b - 55u8
+            } else {
+                self.ok = false;
+                return 0u32;
+            };
+            v = v * 16u32 + (digit as u32);
+            i = i + 1;
+        }
+        v
+    }
+
+    // The character of an escape whose `\` was just read.
+    fn read_escape(self: mut_view<DeriveReader>) -> char {
+        let b = self.read_byte();
+        if b == QUOTE || b == BACKSLASH || b == 47u8 {
+            return self.checked_char(b as u32);
+        }
+        if b == 110u8 { return '\n'; }
+        if b == 114u8 { return '\r'; }
+        if b == 116u8 { return '\t'; }
+        if b == 98u8 { return '\x08'; }
+        if b == 102u8 { return '\x0c'; }
+        if b != 117u8 {
+            self.ok = false;
+            return '\0';
+        }
+        let high = self.read_hex4();
+        if high < 0xD800u32 || high > 0xDBFFu32 {
+            return self.checked_char(high);
+        }
+        // A surrogate pair: `\uD83D\uDE00`.
+        if self.read_byte() != BACKSLASH || self.read_byte() != 117u8 {
+            self.ok = false;
+            return '\0';
+        }
+        let low = self.read_hex4();
+        if low < 0xDC00u32 || low > 0xDFFFu32 {
+            self.ok = false;
+            return '\0';
+        }
+        self.checked_char(0x10000u32 + ((high - 0xD800u32) << 10u32) + (low - 0xDC00u32))
+    }
+
+    /// A quoted string. The result refers to the buffer, or to the scratch memory when the string has escapes;
+    /// an escape without enough scratch memory, a raw control byte or invalid UTF-8 clears `ok` and gives `""`.
+    pub fn read_str(self: mut_view<DeriveReader>) -> Str {
+        if !self.expect_byte(QUOTE) {
+            return "";
+        }
+        let start = self.pos;
+        let mut ascii = true;
+        while self.pos < self.len {
+            let b = self.read_byte();
+            if b == QUOTE {
+                return self.checked_str(unsafe { self.ptr + start }, self.pos - 1 - start, ascii);
+            }
+            if b == BACKSLASH {
+                self.pos = start;
+                return self.read_escaped_str();
+            }
+            if b < 32u8 {
+                break;
+            }
+            ascii = ascii && b < 128u8;
+        }
+        self.ok = false;
+        ""
+    }
+
+    fn checked_str(self: mut_view<DeriveReader>, ptr: *const u8, n: usize, ascii: bool) -> Str {
+        if n == 0 {
+            return "";
+        }
+        if !ascii && !(unsafe { is_utf8(ptr, n) }) {
+            self.ok = false;
+            return "";
+        }
+        unsafe { str_of(ptr, n) }
+    }
+
+    // The rest of a string after its opening quote, decoded into the scratch memory.
+    fn read_escaped_str(self: mut_view<DeriveReader>) -> Str {
+        let start = self.scratch_len;
+        let mut n: usize = start;
+        while self.pos < self.len {
+            let b = self.read_byte();
+            if b == QUOTE {
+                self.scratch_len = n;
+                return self.checked_str(unsafe { (self.scratch + start) as *const u8 }, n - start, false);
+            }
+            let mut unit: [4]u8 = [b, 0u8, 0u8, 0u8];
+            let mut count: usize = 1;
+            if b == BACKSLASH {
+                let c = self.read_escape();
+                if !self.ok {
+                    return "";
+                }
+                count = unsafe { char_encode_utf8(c, address_of(unit[0]) as *mut u8) };
+            } else if b < 32u8 {
+                break;
+            }
+            if count > self.scratch_cap - n {
+                break;
+            }
+            let mut k: usize = 0;
+            while k < count {
+                unsafe { *(self.scratch + n + k) = unit[k]; }
+                k = k + 1;
+            }
+            n = n + count;
+        }
+        self.ok = false;
+        ""
+    }
+}
+
+// Formatting & serialization traits.
+
+pub trait Debug {
+    fn debug_fmt(self: view<Self>, out: mut_view<BufWriter>);
+}
+
+pub trait Serialize {
+    fn serialize(self: view<Self>, out: mut_view<BufWriter>);
+}
+
+pub trait Deserialize {
+    /// Reads a value. On malformed input `src.is_ok()` is false and the value is unspecified.
+    fn deserialize(src: mut_view<DeriveReader>) -> Self;
+}
+
+/// Returns `Default.default()` for any `T: Default` (works for structs, enums, primitives, and generic `T`).
+pub fn default_of<T: Default>() -> T {
+    T.default()
+}
+
+/// Calls `Deserialize.deserialize(src)` for any `T: Deserialize` (works for structs, enums, primitives, and generic `T`).
+pub fn deserialize_of<T: Deserialize>(src: mut_view<DeriveReader>) -> T {
+    T.deserialize(src)
+}
+
+fn write_escape(out: mut_view<BufWriter>, b: u8) {
+    let _ = out.write_byte(BACKSLASH);
+    if b == QUOTE || b == BACKSLASH {
+        let _ = out.write_byte(b);
+    } else if b == 10u8 {
+        let _ = out.write_byte(110u8);
+    } else if b == 13u8 {
+        let _ = out.write_byte(114u8);
+    } else if b == 9u8 {
+        let _ = out.write_byte(116u8);
+    } else {
+        let _ = out.write_byte(117u8);
+        let _ = out.write_hex_u64(b as u64, 4);
+    }
+}
+
+// `s` in quotes, with `"`, `\` and bytes below 0x20 escaped.
+fn write_quoted(out: mut_view<BufWriter>, s: Str) {
+    let p = unsafe { *(address_of(s) as *const *const u8) };
+    let n = len(s);
+    let _ = out.write_byte(QUOTE);
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let b = unsafe { *(p + i) };
+        if b < 32u8 || b == QUOTE || b == BACKSLASH {
+            let _ = out.write_bytes(unsafe { p + start }, i - start);
+            write_escape(mut_view(*out), b);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < n {
+        let _ = out.write_bytes(unsafe { p + start }, n - start);
+    }
+    let _ = out.write_byte(QUOTE);
+}
+
+fn write_u128(out: mut_view<BufWriter>, v: u128) {
+    let mut digits: [40]u8 = [0u8; 40];
+    let mut n: usize = 0;
+    let mut rest = v;
+    loop {
+        digits[n] = 48u8 + ((rest % 10u128) as u8);
+        n = n + 1;
+        rest = rest / 10u128;
+        if rest == 0u128 {
+            break;
+        }
+    }
+    while n > 0 {
+        n = n - 1;
+        let _ = out.write_byte(digits[n]);
+    }
+}
+
+fn write_i128(out: mut_view<BufWriter>, v: i128) {
+    if v >= 0i128 {
+        write_u128(mut_view(*out), v as u128);
+        return;
+    }
+    let _ = out.write_byte(45u8);
+    write_u128(mut_view(*out), ((-(v + 1i128)) as u128) + 1u128);
+}
+
+// Primitive Debug impls.
+
+impl Debug for u8 {
+    fn debug_fmt(self: view<u8>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Debug for u16 {
+    fn debug_fmt(self: view<u16>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Debug for u32 {
+    fn debug_fmt(self: view<u32>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Debug for u64 {
+    fn debug_fmt(self: view<u64>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self); }
+}
+impl Debug for u128 {
+    fn debug_fmt(self: view<u128>, out: mut_view<BufWriter>) { write_u128(mut_view(*out), *self); }
+}
+impl Debug for i128 {
+    fn debug_fmt(self: view<i128>, out: mut_view<BufWriter>) { write_i128(mut_view(*out), *self); }
+}
+impl Debug for usize {
+    fn debug_fmt(self: view<usize>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Debug for i8 {
+    fn debug_fmt(self: view<i8>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Debug for i16 {
+    fn debug_fmt(self: view<i16>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Debug for i32 {
+    fn debug_fmt(self: view<i32>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Debug for i64 {
+    fn debug_fmt(self: view<i64>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self); }
+}
+impl Debug for isize {
+    fn debug_fmt(self: view<isize>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Debug for bool {
+    fn debug_fmt(self: view<bool>, out: mut_view<BufWriter>) {
+        if *self {
+            let _ = out.write_str("true");
+        } else {
+            let _ = out.write_str("false");
+        }
+    }
+}
+impl Debug for char {
+    fn debug_fmt(self: view<char>, out: mut_view<BufWriter>) {
+        let _ = out.write_byte(39u8);
+        let _ = out.write_u64((*self as u32) as u64);
+        let _ = out.write_byte(39u8);
+    }
+}
+impl Debug for () {
+    fn debug_fmt(self: view<()>, out: mut_view<BufWriter>) {
+        let _ = out.write_str("()");
+    }
+}
+impl Debug for Str {
+    fn debug_fmt(self: view<Str>, out: mut_view<BufWriter>) {
+        write_quoted(mut_view(*out), *self);
+    }
+}
+
+// Primitive Serialize impls.
+
+impl Serialize for u8 {
+    fn serialize(self: view<u8>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Serialize for u16 {
+    fn serialize(self: view<u16>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Serialize for u32 {
+    fn serialize(self: view<u32>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Serialize for u64 {
+    fn serialize(self: view<u64>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self); }
+}
+impl Serialize for u128 {
+    fn serialize(self: view<u128>, out: mut_view<BufWriter>) { write_u128(mut_view(*out), *self); }
+}
+impl Serialize for i128 {
+    fn serialize(self: view<i128>, out: mut_view<BufWriter>) { write_i128(mut_view(*out), *self); }
+}
+impl Serialize for usize {
+    fn serialize(self: view<usize>, out: mut_view<BufWriter>) { let _ = out.write_u64(*self as u64); }
+}
+impl Serialize for i8 {
+    fn serialize(self: view<i8>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Serialize for i16 {
+    fn serialize(self: view<i16>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Serialize for i32 {
+    fn serialize(self: view<i32>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Serialize for i64 {
+    fn serialize(self: view<i64>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self); }
+}
+impl Serialize for isize {
+    fn serialize(self: view<isize>, out: mut_view<BufWriter>) { let _ = out.write_i64(*self as i64); }
+}
+impl Serialize for bool {
+    fn serialize(self: view<bool>, out: mut_view<BufWriter>) {
+        if *self {
+            let _ = out.write_str("true");
+        } else {
+            let _ = out.write_str("false");
+        }
+    }
+}
+impl Serialize for char {
+    fn serialize(self: view<char>, out: mut_view<BufWriter>) {
+        let _ = out.write_u64((*self as u32) as u64);
+    }
+}
+impl Serialize for () {
+    fn serialize(self: view<()>, out: mut_view<BufWriter>) {
+        let _ = out.write_str("null");
+    }
+}
+impl Serialize for Str {
+    fn serialize(self: view<Str>, out: mut_view<BufWriter>) {
+        write_quoted(mut_view(*out), *self);
+    }
+}
+
+// Primitive Deserialize impls.
+
+impl Deserialize for u8 {
+    fn deserialize(src: mut_view<DeriveReader>) -> u8 { src.read_unsigned(0xFFu128) as u8 }
+}
+impl Deserialize for u16 {
+    fn deserialize(src: mut_view<DeriveReader>) -> u16 { src.read_unsigned(0xFFFFu128) as u16 }
+}
+impl Deserialize for u32 {
+    fn deserialize(src: mut_view<DeriveReader>) -> u32 { src.read_unsigned(0xFFFF_FFFFu128) as u32 }
+}
+impl Deserialize for u64 {
+    fn deserialize(src: mut_view<DeriveReader>) -> u64 { src.read_u64() }
+}
+impl Deserialize for u128 {
+    fn deserialize(src: mut_view<DeriveReader>) -> u128 { src.read_unsigned(~0u128) }
+}
+impl Deserialize for i128 {
+    fn deserialize(src: mut_view<DeriveReader>) -> i128 { src.read_signed(((~0u128) >> 1u32) as i128) }
+}
+impl Deserialize for usize {
+    fn deserialize(src: mut_view<DeriveReader>) -> usize { src.read_unsigned((~0usize) as u128) as usize }
+}
+impl Deserialize for i8 {
+    fn deserialize(src: mut_view<DeriveReader>) -> i8 { src.read_signed(0x7Fi128) as i8 }
+}
+impl Deserialize for i16 {
+    fn deserialize(src: mut_view<DeriveReader>) -> i16 { src.read_signed(0x7FFFi128) as i16 }
+}
+impl Deserialize for i32 {
+    fn deserialize(src: mut_view<DeriveReader>) -> i32 { src.read_signed(0x7FFF_FFFFi128) as i32 }
+}
+impl Deserialize for i64 {
+    fn deserialize(src: mut_view<DeriveReader>) -> i64 { src.read_i64() }
+}
+impl Deserialize for isize {
+    fn deserialize(src: mut_view<DeriveReader>) -> isize { src.read_signed(((~0usize) >> 1u32) as i128) as isize }
+}
+impl Deserialize for bool {
+    fn deserialize(src: mut_view<DeriveReader>) -> bool { src.read_bool() }
+}
+impl Deserialize for char {
+    fn deserialize(src: mut_view<DeriveReader>) -> char { src.read_char() }
+}
+impl Deserialize for () {
+    fn deserialize(src: mut_view<DeriveReader>) -> () {
+        src.read_null();
+    }
+}
+impl Deserialize for Str {
+    fn deserialize(src: mut_view<DeriveReader>) -> Str {
+        src.read_str()
+    }
+}
+
+// Compile-time reflection attribute helpers used by reflection-driven derive tooling.
+
+pub comptime fn derive_has_attr(attrs: view<[AttributeInfo]>, name: view<str>) -> bool {
+    has_attr(attrs, name)
+}
+
+pub comptime fn derive_rename_of(attrs: view<[AttributeInfo]>, fallback: str) -> str {
+    let k = "rename";
+    let r = attr_first_arg(attrs, view(k));
+    if len(r) > 0 {
+        return r;
+    }
+    fallback
+}
+
+pub comptime fn derive_is_skipped(attrs: view<[AttributeInfo]>) -> bool {
+    let k = "skip";
+    has_attr(attrs, view(k))
+}
+
+pub comptime fn derive_has_default(attrs: view<[AttributeInfo]>) -> bool {
+    let k = "default";
+    has_attr(attrs, view(k))
+}
+
+pub comptime fn derive_field_wire_name<T>(index: usize) -> str {
+    let fs = fields_of<T>();
+    derive_rename_of(fs[index].attributes, fs[index].name)
+}
+
+pub comptime fn derive_field_skipped<T>(index: usize) -> bool {
+    let fs = fields_of<T>();
+    derive_is_skipped(fs[index].attributes)
+}
+
+pub comptime fn derive_variant_wire_name<T>(index: usize) -> str {
+    let vs = variants_of<T>();
+    derive_rename_of(vs[index].attributes, vs[index].name)
+}
+
+pub comptime fn derive_visible_field_count<T>() -> usize {
+    let fs = fields_of<T>();
+    let n = len(fs);
+    let mut i: usize = 0;
+    let mut vis: usize = 0;
+    while i < n {
+        if !derive_is_skipped(fs[i].attributes) {
+            vis = vis + 1;
+        }
+        i = i + 1;
+    }
+    vis
+}
