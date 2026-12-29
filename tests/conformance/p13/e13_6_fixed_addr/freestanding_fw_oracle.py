@@ -46,7 +46,10 @@ def main():
     src = os.path.join(HERE, "fixtures", "freestanding_fw.ax")
     obj = os.path.join(tmp, "freestanding_fw.obj")
     img = os.path.join(tmp, "freestanding_fw.bin")
-    free = ["--profile", "freestanding"]
+    # Pinned sections are a PE/COFF property; pin the target so the oracle
+    # checks the same artifact on a Linux host (default target x86_64-linux
+    # rejects @at pins) as on Windows.
+    free = ["--profile", "freestanding", "--target", "x86_64-windows"]
 
     # 1. --emit obj: verify pinned section VMAs and absolute overlay symbols.
     r = subprocess.run([compiler, "build", src] + free + ["--emit", "obj", "-o", obj],
@@ -114,7 +117,7 @@ def main():
     h_bin = os.path.join(tmp, "hosted.bin")
     if os.path.exists(h_bin):
         os.remove(h_bin)
-    rh = subprocess.run([compiler, "build", src, "--format", "bin", "-o", h_bin],
+    rh = subprocess.run([compiler, "build", src, "--target", "x86_64-windows", "--format", "bin", "-o", h_bin],
                         capture_output=True, text=True, errors="replace", timeout=120)
     check(rh.returncode != 0 and "AX_DRIVER_FORMAT_UNSUPPORTED" in rh.stdout + rh.stderr and not os.path.exists(h_bin),
           "--format bin in hosted profile rejected", rh.stdout + rh.stderr)
