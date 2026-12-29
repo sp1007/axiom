@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T526, T527, T530, T558, T558a, T528c]
 priority: 11
-status: todo
-attempts: 0
-paths: [compiler/hir, compiler/types, compiler/mir, compiler/interp, tests/ui/module_rel, tests/run/module_rel_oracle]
+status: done
+attempts: 1
+paths: [compiler/hir, compiler/types, compiler/mir, compiler/interp, tests/ui/module_rel, tests/run/module_rel_oracle, compiler/diag/code.ax]
 spec: [spec/SPEC-56-module-relative-bindings.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0187, 0104, tasks/0336]
 covers: [REQ-OWNER-005, REQ-CAP-132]
+started: 2026-12-29 03:45:25
+finished: 2026-12-29 04:47:32
 ---
 # T531 — E13.7 — image("mod") / image_self() overlay expressions, load-time slot HIR/MIR lowering & oracle module-map
 
@@ -45,3 +47,6 @@ Implement `image("name") + offset` and `image_self() + offset` overlay expressio
 - 2026-12-22 architect (unblock-T558a, ADR-0067): depends += T558a (T558a's finished edits are uncommitted in files this task also owns or locks)
 - 2026-12-23 architect (arch-followups-1223): depends += T528c (bodyless `extern fn` overlays)
 - 2026-12-26 orchestrator: priority -> 14 (owner request: close near-complete P13 phase early)
+- 2026-12-29 03:45:25 started (attempt 1) T531-impl
+- 2026-12-29 architect: impl BLOCKED on diagnostic codes 352/353 printing <unknown>; paths extended with compiler/diag/code.ax only (std/driver/own items stay follow-ups).
+- 2026-12-29 04:47:32 accepted by QA -> done

@@ -32,6 +32,7 @@ use compiler.diag.code.AX_ADDR_BAD_ARGS
 use compiler.diag.code.AX_ADDR_BAD_TARGET
 use compiler.diag.code.AX_UNSAFE_MISALIGNED_AT
 use compiler.diag.code.AX_UNSAFE_INVALID_AT_LAYOUT
+use compiler.diag.code.AX_UNSAFE_AT_FOREIGN_PLACEMENT
 use compiler.diag.code.AX_TYPE_MAIN_SIGNATURE
 use compiler.types.types.SmallU32List
 use compiler.types.types.small_u32_init
@@ -56,6 +57,7 @@ use compiler.diag.emitter.Diagnostic
 use compiler.diag.emitter.diag_sink_report
 use compiler.lex.token.TOK_INT
 use compiler.syntax.ast.UNOP_DEREF
+use compiler.hir.hir.HIR_EXPR_BINARY
 use compiler.hir.hir.HIR_EXPR_CALL
 use compiler.hir.hir.HIR_EXPR_FIELD
 use compiler.hir.hir.HIR_EXPR_LITERAL
@@ -4692,6 +4694,91 @@ fn tc_report_addr_in_extern_block(cx: mut_view<TypeckCtx>, sp: view<Span>) {
     unsafe { diag_sink_report(mut_view(*sink), view(d)); }
 }
 
+
+// T531 (SPEC-56 AXS-MOD-003): the address expression `E` of an item placement (hidden const, or the
+// hidden runtime fn HIR lowering made of a dynamic `E`), or null.
+fn tc_addr_src_expr(src: *mut HirItem) -> *mut HirExpr {
+    if (src as usize) == 0 {
+        return 0 as *mut HirExpr;
+    }
+    if (unsafe { (*src).kind }) == HIR_ITEM_CONST {
+        return unsafe { (*src).expr };
+    }
+    if (unsafe { (*src).kind }) == HIR_ITEM_FN {
+        let blk: *mut HirBlock = unsafe { (*src).body };
+        if (blk as usize) != 0 {
+            let st: *mut HirStmt = unsafe { (*blk).stmts };
+            if (st as usize) != 0 {
+                return unsafe { (*st).expr };
+            }
+        }
+    }
+    0 as *mut HirExpr
+}
+
+// T531: true when `e` calls `image("...")` or `image_self()` anywhere (module-relative address).
+fn tc_expr_has_image(cx: view<TypeckCtx>, e: *mut HirExpr) -> bool {
+    if (e as usize) == 0 || (cx.str_in as usize) == 0 {
+        return false;
+    }
+    if (unsafe { (*e).kind }) == HIR_EXPR_CALL {
+        let callee: *mut HirExpr = unsafe { (*e).callee };
+        if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+            let nv = unsafe { (*callee).path.name.v };
+            if nv != 0u32 {
+                let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: nv }) };
+                if fre_sv_eq_str(view(sv), "image") || fre_sv_eq_str(view(sv), "image_self") {
+                    return true;
+                }
+            }
+        }
+    }
+    if tc_expr_has_image(cx, unsafe { (*e).left }) || tc_expr_has_image(cx, unsafe { (*e).right }) ||
+       tc_expr_has_image(cx, unsafe { (*e).inner }) || tc_expr_has_image(cx, unsafe { (*e).base }) ||
+       tc_expr_has_image(cx, unsafe { (*e).callee }) || tc_expr_has_image(cx, unsafe { (*e).receiver }) ||
+       tc_expr_has_image(cx, unsafe { (*e).cond }) || tc_expr_has_image(cx, unsafe { (*e).else_branch }) ||
+       tc_expr_has_image(cx, unsafe { (*e).index_arg }) {
+        return true;
+    }
+    let mut a: *mut HirExpr = unsafe { (*e).args };
+    while (a as usize) != 0 {
+        if tc_expr_has_image(cx, a) {
+            return true;
+        }
+        a = unsafe { (*a).next };
+    }
+    false
+}
+
+// T531 (SPEC-56 AXS-MOD-003): constant offset of `image(...) + off` / `image_self() + off` / bare
+// `image(...)` (offset 0); false for any other shape (alignment then rests with the oracle bind).
+fn tc_image_rel_offset(cx: mut_view<TypeckCtx>, e: *mut HirExpr, out: mut_view<u64>) -> bool {
+    if (e as usize) == 0 {
+        return false;
+    }
+    if (unsafe { (*e).kind }) == HIR_EXPR_CALL && tc_expr_has_image(view(*cx), e) {
+        *out = 0u64;
+        return true;
+    }
+    if (unsafe { (*e).kind }) == HIR_EXPR_BINARY {
+        let l: *mut HirExpr = unsafe { (*e).left };
+        let r: *mut HirExpr = unsafe { (*e).right };
+        let mut err: u32 = 0u32;
+        let mut off: u64 = 0u64;
+        if tc_expr_has_image(view(*cx), l) && eval_const_expr_int(mut_view(*cx), r as *const HirExpr, mut_view(off), mut_view(err)) && err == 0u32 {
+            *out = off;
+            return true;
+        }
+        err = 0u32;
+        off = 0u64;
+        if tc_expr_has_image(view(*cx), r) && eval_const_expr_int(mut_view(*cx), l as *const HirExpr, mut_view(off), mut_view(err)) && err == 0u32 {
+            *out = off;
+            return true;
+        }
+    }
+    false
+}
+
 // Item-scope placement: `@addr(E) unsafe static [mut] S: T` (overlay) and `@addr(E) unsafe fn f(...)` (placement).
 // The address expression `E` was hoisted by the parser into the hidden `const __ax_addr_<n>: usize = E` item (`addr_src`),
 // which typeck and const evaluation check like any other `usize` constant (`E` of another type is `AX_TYPE_MISMATCH`).
@@ -4720,12 +4807,35 @@ fn tc_validate_addr_item(cx: mut_view<TypeckCtx>, it: *mut HirItem) {
         let mut addr: u64 = 0u64;
         let is_const = tc_addr_item_const(mut_view(*cx), unsafe { (*it).addr_src }, mut_view(addr));
         tc_check_addr_object_ex(mut_view(*cx), at, (TypeId { v: obj_ty.v }), is_const, addr, is_placement);
+        // T531 (SPEC-56 AXS-MOD-003): module-relative bindings are overlay-only; a constant offset
+        // must satisfy the object alignment (module bases are page-aligned).
+        let src_e: *mut HirExpr = tc_addr_src_expr(unsafe { (*it).addr_src });
+        if tc_expr_has_image(view(*cx), src_e) {
+            if is_placement {
+                let _ = unsafe { type_error(mut_view(*cx), view((*at).span), AX_UNSAFE_AT_FOREIGN_PLACEMENT) };
+            } else {
+                let mut off: u64 = 0u64;
+                if tc_image_rel_offset(mut_view(*cx), src_e, mut_view(off)) && obj_ty.v != 0u32 &&
+                   !is_error(mut_view(*cx), (TypeId { v: obj_ty.v })) {
+                    let r = resolve_ty(mut_view(*cx), (TypeId { v: obj_ty.v }));
+                    let mut al: u64 = unsafe { type_align((TypeId { v: r.v }), view((*cx.thir).interner)) } as u64;
+                    if al == 0u64 { al = 1u64; }
+                    if (off % al) != 0u64 {
+                        tc_report_misaligned_at(mut_view(*cx), unsafe { view((*at).span) }, off, al);
+                    }
+                }
+            }
+        }
     } else if ik == HIR_ITEM_FN {
         let is_overlay_fn = (unsafe { (*it).body } as usize) == 0;
         let mut faddr: u64 = 0u64;
         let fis_const = tc_addr_item_const(mut_view(*cx), unsafe { (*it).addr_src }, mut_view(faddr));
         if is_overlay_fn && fis_const && faddr == 0u64 {
             tc_report_misaligned_at(mut_view(*cx), unsafe { view((*at).span) }, faddr, 1u64);
+        }
+        // T531: a module-relative fn with a body is foreign placement (AXS-MOD-003).
+        if !is_overlay_fn && tc_expr_has_image(view(*cx), tc_addr_src_expr(unsafe { (*it).addr_src })) {
+            let _ = unsafe { type_error(mut_view(*cx), view((*at).span), AX_UNSAFE_AT_FOREIGN_PLACEMENT) };
         }
     }
 }
