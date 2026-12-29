@@ -35,6 +35,21 @@ use compiler.kernel_source_diag.session.session_has_errors
 use compiler.resolve.symtab.resolve_symbol_canonical_name
 use compiler.hir.hir.HIR_EXPR_LITERAL
 use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_EXPR_BLOCK
+use compiler.hir.hir.HIR_EXPR_IF
+use compiler.hir.hir.HIR_EXPR_MATCH
+use compiler.hir.hir.HIR_EXPR_LOOP
+use compiler.hir.hir.HIR_EXPR_WHILE
+use compiler.hir.hir.HIR_EXPR_FOR
+use compiler.hir.hir.HIR_EXPR_UNSAFE
+use compiler.hir.hir.HIR_EXPR_JUMP
+use compiler.hir.hir.HIR_EXPR_CALL
+use compiler.hir.hir.HIR_STMT_LET
+use compiler.hir.hir.HIR_STMT_EXPR
+use compiler.hir.hir.HirBlock
+use compiler.hir.hir.HirStmt
+use compiler.hir.hir.HirMatchArm
+use compiler.diag.code.AX_TYPE_INVALID_NAKED_FN
 use compiler.hir.hir.HIR_ITEM_CONST
 use compiler.hir.hir.HIR_ITEM_FN
 use compiler.hir.hir.HIR_ITEM_IMPL
@@ -47,6 +62,7 @@ use compiler.hir.hir.HirExpr
 use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirFile
 use compiler.types.types.AxType
+use compiler.types.types.TY_ERROR
 use compiler.types.types.TY_UNIT
 use compiler.types.types.TY_NEVER
 use compiler.types.types.TY_BOOL
@@ -231,8 +247,6 @@ use compiler.target.x64.encode.x64_jcc
 use compiler.target.x64.encode.x64_patch_rel32
 use compiler.target.x64.encode.x64_emit_panic_sequence
 use compiler.target.x64.encode.x64_emit_panic_sequence_opt
-use compiler.target.x64.encode.X64_MI_INLINE_ASM
-use compiler.target.x64.encode.x64_encode_inline_asm
 use compiler.target.x64.isel.X64MIBody
 use compiler.target.x64.isel.x64_mi_bb_at
 use compiler.target.x64.frame.X64FrameLayout
@@ -243,6 +257,7 @@ use compiler.target.x64.frame.X64_FRAME_KIND_NAKED
 use compiler.target.x64.frame.X64_FRAME_KIND_INTERRUPT
 use compiler.target.x64.frame.X64_FRAME_KIND_INTERRUPT_ERR
 use compiler.target.x64.frame.x64_encode_mi_inst_obj
+use compiler.target.x64.frame.x64_naked_reachable_bbs
 use compiler.diag.code.AX_LINK_IMAGE_TOO_LARGE
 use compiler.link.pe.AX_LINK_DUPLICATE_EXPORT
 use compiler.link.pe.SYM_BIND_STRONG
@@ -436,28 +451,10 @@ pub fn driver_emit_build_mi_body_obj(
     let text_id_v = text_sec_id.v;
     let rdata_id_v = rdata_sec_id.v;
     let text_sec0 = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
-    if x64_frame_kind(layout) == X64_FRAME_KIND_NAKED {
-        let mut nb: usize = 0;
-        while nb < body.bb_count {
-            let nmbb = unsafe { x64_mi_bb_at(body.bbs, nb) };
-            let mut ninst = unsafe { (*nmbb).first_inst };
-            while (ninst as usize) != 0 {
-                let n_opc: u32 = unsafe { (*ninst).opcode };
-                if n_opc == X64_MI_INLINE_ASM {
-                    let n_msg: *const u8 = unsafe { (*ninst).msg };
-                    let n_len: usize = unsafe { (*ninst).msg_len };
-                    x64_encode_inline_asm(
-                        unsafe { mut_view(*text_sec0) },
-                        n_msg,
-                        n_len
-                    );
-                }
-                ninst = unsafe { (*ninst).next };
-            }
-            nb = nb + 1;
-        }
-        return;
-    }
+    // T534c: a `@naked` body goes through the same block/fixup emission as any other body, so its
+    // jumps and calls are emitted with their fixups; `x64_encode_mi_inst_obj` drops only the frame
+    // bookkeeping a naked frame cannot have, and unreachable blocks are skipped below.
+    let naked = x64_frame_kind(layout) == X64_FRAME_KIND_NAKED;
     x64_frame_emit_prologue(unsafe { mut_view(*text_sec0) }, layout);
     if body.bb_count == 0 {
         return;
@@ -501,11 +498,17 @@ pub fn driver_emit_build_mi_body_obj(
     let mut num_fixups: usize = 0;
     let mut num_panics: usize = 0;
 
+    let reach = if naked { x64_naked_reachable_bbs(body) } else { 0 as *mut u8 };
+
     let mut b: usize = 0;
     while b < body.bb_count {
         let tsec_bb = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
         unsafe {
             *pipe_u32_at(bb_offsets, b) = (*tsec_bb).bytes_len as u32;
+        }
+        if naked && (unsafe { *(reach + b) }) == 0u8 {
+            b = b + 1;
+            continue;
         }
         let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
         let mut inst = unsafe { (*mbb).first_inst };
@@ -514,14 +517,18 @@ pub fn driver_emit_build_mi_body_obj(
             let tsec = objmodel_get_section_mut(mut_view(*obj), SectionId { v: text_id_v });
             if opc == X64_MI_JMP {
                 let tgt = unsafe { (*inst).ops[0usize].imm as u32 };
-                let fx_off = unsafe { ((*tsec).bytes_len + 1) as u32 };
-                x64_jmp(unsafe { mut_view(*tsec) }, 0);
-                let fp = unsafe { pipe_fixup_at(fixups, num_fixups) };
-                unsafe {
-                    (*fp).fixup = fx_off;
-                    (*fp).target = tgt;
+                // T534c: a naked jump to the next block is a fallthrough (`loop {}` is one
+                // self-jump, not a jump to a jump).
+                if !(naked && (tgt as usize) == b + 1) {
+                    let fx_off = unsafe { ((*tsec).bytes_len + 1) as u32 };
+                    x64_jmp(unsafe { mut_view(*tsec) }, 0);
+                    let fp = unsafe { pipe_fixup_at(fixups, num_fixups) };
+                    unsafe {
+                        (*fp).fixup = fx_off;
+                        (*fp).target = tgt;
+                    }
+                    num_fixups = num_fixups + 1;
                 }
-                num_fixups = num_fixups + 1;
             } else if opc == X64_MI_JCC {
                 let cc = unsafe { (*inst).ops[0usize].imm as u8 };
                 let tgt = unsafe { (*inst).ops[1usize].imm as u32 };
@@ -2101,7 +2108,384 @@ fn pipe_validate_export_item(
     }
 }
 
+// T534c (AXS-FRE-013, REQ-OWNER-014): a `@naked` body has no frame, so the encoder emits only inline
+// asm, `loop`/`break`/`continue` jumps, a direct zero-argument call and the return of a body that
+// falls off its end (`x64_naked_mi_is_emitted`); every other machine instruction in the body is frame
+// bookkeeping for a compiler temporary and is dropped. A body whose source meaning would live in such
+// an instruction must therefore be refused here, with a diagnostic that says what to write, instead
+// of being silently miscompiled (a `loop {}` once compiled to zero bytes, a condition was dropped, a
+// call argument never reached its register). This runs at the typeck stage through
+// `pipe_validate_exports`, the objemit validation hook the frontend already calls there, so the
+// refusal is the same at -O0 and -O1 and for `--interp`. Bodies the profile check already rejects
+// (not `unsafe`, `async`, a stack local, a signature type that needs a frame) are left to it, so a
+// naked function never collects two diagnostics for one mistake.
+fn pipe_naked_report(ctx: mut_view<PipelineCtx>, sp: Span, msg: str) {
+    let d = Diagnostic {
+        code: DiagCode { v: AX_TYPE_INVALID_NAKED_FN },
+        severity: DiagSeverity.Error,
+        message: pipe_lit(mut_view(ctx.hir_arena), msg),
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(ctx.sess.diag_sink), view(d));
+}
+
+// The signature types AXS-FRE-013 allows, mirroring the profile check: a scalar, unit, never, a
+// pointer or a function, or an aggregate of at most 8 bytes that needs no drop.
+fn pipe_naked_type_ok(ctx: view<PipelineCtx>, tid_v: u32) -> bool {
+    if tid_v == 0u32 {
+        return true;
+    }
+    let t = type_get(view(ctx.thir.interner), TypeId { v: tid_v });
+    if (t as usize) == 0 {
+        return true;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_ERROR || k == TY_UNIT || k == TY_NEVER || k == TY_BOOL || k == TY_CHAR ||
+       k == TY_I8 || k == TY_I16 || k == TY_I32 || k == TY_I64 || k == TY_ISIZE ||
+       k == TY_U8 || k == TY_U16 || k == TY_U32 || k == TY_U64 || k == TY_USIZE ||
+       k == TY_PTR || k == TY_FN {
+        return true;
+    }
+    if k == TY_STRUCT || k == TY_ENUM || k == TY_TUPLE {
+        return type_size(TypeId { v: tid_v }, view(ctx.thir.interner)) <= 8u32 &&
+            !mir_type_needs_drop_in(
+                TypeId { v: tid_v },
+                view(ctx.thir),
+                view(ctx.hir),
+                0 as *const SourceDatabase,
+                view(ctx.sess.interner)
+            );
+    }
+    false
+}
+
+// True when the body contains a `let` or a `for`, which the profile check already reports.
+fn pipe_naked_expr_has_let_or_for(expr: *mut HirExpr) -> bool {
+    let mut cur = expr;
+    while (cur as usize) != 0 {
+        let k = unsafe { (*cur).kind };
+        if k == HIR_EXPR_FOR {
+            return true;
+        }
+        if pipe_naked_block_has_let_or_for(unsafe { (*cur).block }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).cond }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).else_branch }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).iter }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).inner }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).left }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).right }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).base }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).callee }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).args }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).receiver }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).elems }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).index_arg }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).count_expr }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).start_expr }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*cur).end_expr }) {
+            return true;
+        }
+        let mut arm: *mut HirMatchArm = unsafe { (*cur).arms };
+        while (arm as usize) != 0 {
+            if pipe_naked_expr_has_let_or_for(unsafe { (*arm).guard }) ||
+               pipe_naked_expr_has_let_or_for(unsafe { (*arm).body }) {
+                return true;
+            }
+            arm = unsafe { (*arm).next };
+        }
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+fn pipe_naked_block_has_let_or_for(blk: *mut HirBlock) -> bool {
+    if (blk as usize) == 0 {
+        return false;
+    }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        if (unsafe { (*s).kind }) == HIR_STMT_LET ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*s).expr }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*s).left }) ||
+           pipe_naked_expr_has_let_or_for(unsafe { (*s).right }) ||
+           pipe_naked_block_has_let_or_for(unsafe { (*s).else_block }) {
+            return true;
+        }
+        s = unsafe { (*s).next };
+    }
+    false
+}
+
+fn pipe_naked_block_ok(
+    ctx: mut_view<PipelineCtx>,
+    blk: *mut HirBlock,
+    in_loop: bool,
+    is_fn_tail: bool,
+    ret_kind: u8
+) -> bool {
+    if (blk as usize) == 0 {
+        return true;
+    }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        let is_tail = is_fn_tail && (unsafe { (*s).next as usize }) == 0 && !(unsafe { (*s).has_semi });
+        if (unsafe { (*s).kind }) != HIR_STMT_EXPR {
+            pipe_naked_report(
+                mut_view(*ctx),
+                unsafe { (*s).span },
+                "@naked body: only unsafe asm(...), loop { ... }, break/continue, a bare return; and zero-argument calls are emitted; write this in unsafe asm(...) or remove @naked so the compiler emits a frame"
+            );
+            return false;
+        }
+        if !pipe_naked_expr_ok(mut_view(*ctx), unsafe { (*s).expr }, in_loop, is_tail, ret_kind) {
+            return false;
+        }
+        s = unsafe { (*s).next };
+    }
+    true
+}
+
+fn pipe_naked_expr_ok(
+    ctx: mut_view<PipelineCtx>,
+    expr: *mut HirExpr,
+    in_loop: bool,
+    is_tail: bool,
+    ret_kind: u8
+) -> bool {
+    if (expr as usize) == 0 {
+        return true;
+    }
+    let k = unsafe { (*expr).kind };
+    let sp = unsafe { (*expr).span };
+    if k == HIR_EXPR_UNSAFE {
+        if unsafe { (*expr).is_inline_asm } {
+            if (unsafe { (*expr).asm_operands as usize }) != 0 {
+                pipe_naked_report(
+                    mut_view(*ctx),
+                    sp,
+                    "@naked body: unsafe asm operands are not emitted (they need a frame); use the registers directly in the asm template"
+                );
+                return false;
+            }
+            return true;
+        }
+        return pipe_naked_block_ok(mut_view(*ctx), unsafe { (*expr).block }, in_loop, is_tail, ret_kind);
+    }
+    if k == HIR_EXPR_BLOCK {
+        return pipe_naked_block_ok(mut_view(*ctx), unsafe { (*expr).block }, in_loop, is_tail, ret_kind);
+    }
+    if k == HIR_EXPR_LOOP {
+        return pipe_naked_block_ok(mut_view(*ctx), unsafe { (*expr).block }, true, false, ret_kind);
+    }
+    if k == HIR_EXPR_JUMP {
+        // jump_kind: 0 = return, 1 = break, 2 = continue.
+        if (unsafe { (*expr).inner as usize }) != 0 {
+            pipe_naked_report(
+                mut_view(*ctx),
+                sp,
+                "@naked body: a returned or break value is not emitted (it needs a frame); put the value in rax and ret in unsafe asm(...), or remove @naked"
+            );
+            return false;
+        }
+        return true;
+    }
+    if k == HIR_EXPR_CALL {
+        let callee = unsafe { (*expr).callee };
+        let callee_name = if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_EXPR_PATH {
+            interner_get(view(ctx.sess.interner), unsafe { (*callee).path.name })
+        } else {
+            sv_empty()
+        };
+        if pipe_sv_eq_lit(view(callee_name), "panic") || pipe_sv_eq_lit(view(callee_name), "assert") ||
+           pipe_sv_eq_lit(view(callee_name), "unreachable") {
+            pipe_naked_report(
+                mut_view(*ctx),
+                sp,
+                "@naked body: panic/assert/unreachable is not emitted (the panic path needs a frame); write loop {} or a trap in unsafe asm(...), or remove @naked"
+            );
+            return false;
+        }
+        if callee_name.len == 0 || (unsafe { (*callee).path.def_dom }) == 0u8 ||
+           (unsafe { (*expr).args as usize }) != 0 {
+            pipe_naked_report(
+                mut_view(*ctx),
+                sp,
+                "@naked body: only a direct zero-argument call is emitted; set the argument registers and call in unsafe asm(...), or remove @naked"
+            );
+            return false;
+        }
+        if is_tail && (ret_kind == TY_STRUCT || ret_kind == TY_ENUM || ret_kind == TY_TUPLE) {
+            pipe_naked_report(
+                mut_view(*ctx),
+                sp,
+                "@naked body: a tail call returning an aggregate is not emitted (it needs a frame); call in unsafe asm(...) and ret there, or remove @naked"
+            );
+            return false;
+        }
+        return true;
+    }
+    if k == HIR_EXPR_WHILE {
+        pipe_naked_report(
+            mut_view(*ctx),
+            sp,
+            "@naked body: while is not emitted (its condition needs a frame); write loop { ... } with break, put the condition and branch in unsafe asm(...), or remove @naked"
+        );
+        return false;
+    }
+    if k == HIR_EXPR_IF || k == HIR_EXPR_MATCH {
+        pipe_naked_report(
+            mut_view(*ctx),
+            sp,
+            "@naked body: if/match is not emitted (its condition needs a frame); put the condition and branch in unsafe asm(...), or remove @naked"
+        );
+        return false;
+    }
+    pipe_naked_report(
+        mut_view(*ctx),
+        sp,
+        "@naked body: only unsafe asm(...), loop { ... }, break/continue, a bare return; and zero-argument calls are emitted; write this in unsafe asm(...) or remove @naked so the compiler emits a frame"
+    );
+    false
+}
+
+// True when a `break` that can leave this loop appears in `blk` (a labelled break inside a nested
+// loop counts, an unlabelled one there does not).
+fn pipe_naked_block_has_break(blk: *mut HirBlock, nested: bool) -> bool {
+    if (blk as usize) == 0 {
+        return false;
+    }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        if pipe_naked_expr_has_break(unsafe { (*s).expr }, nested) {
+            return true;
+        }
+        s = unsafe { (*s).next };
+    }
+    false
+}
+
+fn pipe_naked_expr_has_break(expr: *mut HirExpr, nested: bool) -> bool {
+    if (expr as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*expr).kind };
+    if k == HIR_EXPR_JUMP && (unsafe { (*expr).jump_kind }) == 1u8 {
+        return !nested || (unsafe { (*expr).label.v }) != 0u32;
+    }
+    if k == HIR_EXPR_LOOP {
+        return pipe_naked_block_has_break(unsafe { (*expr).block }, true);
+    }
+    if k == HIR_EXPR_UNSAFE || k == HIR_EXPR_BLOCK {
+        return pipe_naked_block_has_break(unsafe { (*expr).block }, nested);
+    }
+    false
+}
+
+fn pipe_naked_expr_diverges(expr: *mut HirExpr, is_tail: bool) -> bool {
+    if (expr as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*expr).kind };
+    if k == HIR_EXPR_LOOP {
+        return !pipe_naked_block_has_break(unsafe { (*expr).block }, false);
+    }
+    if k == HIR_EXPR_CALL {
+        return is_tail;
+    }
+    if k == HIR_EXPR_JUMP {
+        return (unsafe { (*expr).jump_kind }) == 0u8;
+    }
+    if k == HIR_EXPR_UNSAFE || k == HIR_EXPR_BLOCK {
+        return pipe_naked_block_diverges(unsafe { (*expr).block }, is_tail);
+    }
+    false
+}
+
+fn pipe_naked_block_diverges(blk: *mut HirBlock, is_fn_tail: bool) -> bool {
+    if (blk as usize) == 0 {
+        return false;
+    }
+    let mut s: *mut HirStmt = unsafe { (*blk).stmts };
+    while (s as usize) != 0 {
+        let is_tail = is_fn_tail && (unsafe { (*s).next as usize }) == 0 && !(unsafe { (*s).has_semi });
+        if pipe_naked_expr_diverges(unsafe { (*s).expr }, is_tail) {
+            return true;
+        }
+        s = unsafe { (*s).next };
+    }
+    false
+}
+
+fn pipe_validate_naked_item(ctx: mut_view<PipelineCtx>, it: *const HirItem) {
+    if (unsafe { (*it).kind }) != HIR_ITEM_FN || !(unsafe { (*it).is_naked }) ||
+       (unsafe { (*it).body as usize }) == 0 || (unsafe { (*it).is_async }) {
+        return;
+    }
+    if !(unsafe { (*it).is_unsafe }) && !(unsafe { (*it).is_entry }) &&
+       !pipe_item_is_interrupt_abi(it, view(ctx.sess.interner)) {
+        return;
+    }
+    let fn_ty = pipe_lookup_item_fn_ty(view(ctx.thir), it);
+    if (fn_ty as usize) == 0 || (unsafe { (*fn_ty).kind }) != TY_FN {
+        return;
+    }
+    let pc = unsafe { (*fn_ty).param_count };
+    let mut pi: usize = 0;
+    while pi < pc {
+        let pt_v = unsafe { (*typeid_at((*fn_ty).param_types, pi)).v };
+        if !pipe_naked_type_ok(view(*ctx), pt_v) {
+            return;
+        }
+        pi = pi + 1;
+    }
+    let ret_tid_v = unsafe { (*fn_ty).ret_type.v };
+    if !pipe_naked_type_ok(view(*ctx), ret_tid_v) {
+        return;
+    }
+    if pipe_naked_block_has_let_or_for(unsafe { (*it).body }) {
+        return;
+    }
+    let ret_t = type_get(view(ctx.thir.interner), TypeId { v: ret_tid_v });
+    let ret_kind = if (ret_t as usize) != 0 { unsafe { (*ret_t).kind } } else { TY_ERROR };
+    if !pipe_naked_block_ok(mut_view(*ctx), unsafe { (*it).body }, false, true, ret_kind) {
+        return;
+    }
+    if ret_kind == TY_NEVER && !pipe_naked_block_diverges(unsafe { (*it).body }, true) {
+        pipe_naked_report(
+            mut_view(*ctx),
+            unsafe { (*it).span },
+            "@naked function returning never must diverge in the source: end it with loop {} or a tail call without ';' (write g() not g();); unsafe asm alone does not diverge, so add loop {} after it"
+        );
+    }
+}
+
+fn pipe_validate_naked_bodies(ctx: mut_view<PipelineCtx>) {
+    let mut it: *mut HirItem = ctx.hir.items;
+    while (it as usize) != 0 {
+        pipe_validate_naked_item(mut_view(*ctx), it as *const HirItem);
+        if (unsafe { (*it).kind }) == HIR_ITEM_IMPL {
+            let mut m: *mut HirItem = unsafe { (*it).members };
+            while (m as usize) != 0 {
+                pipe_validate_naked_item(mut_view(*ctx), m as *const HirItem);
+                m = unsafe { (*m).next };
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+}
+
 pub fn pipe_validate_exports(ctx: mut_view<PipelineCtx>) {
+    pipe_validate_naked_bodies(mut_view(*ctx));
     let mut cap: usize = 0;
     let mut it0: *mut HirItem = ctx.hir.items;
     while (it0 as usize) != 0 {
@@ -2647,8 +3031,8 @@ fn pipe_emit_fixed_overlay(
     if is_static {
         name = backend_format_static_sym_name(
             mut_view(ctx.backend_arena),
-            unsafe { address_of(ctx.hir.items) as *const HirFile },
-            unsafe { address_of(ctx.sess.interner.bytes.head) as *const StrInterner },
+            unsafe { address_of(ctx.hir) as *const HirFile },
+            unsafe { address_of(ctx.sess.interner) as *const StrInterner },
             unsafe { (*it).symbol.v }
         );
         let p_ty = thir_get_item_type(view(ctx.thir), it);
@@ -2811,8 +3195,8 @@ pub fn pipe_emit_statics(
     let restrict_private: bool = for_lib || (for_obj && filter_fid_v != 0u32);
     let mut bss_sec_id_v: u32 = 0u32;
     let mut bss_offset: u64 = 0u64;
-    let hir_ptr = unsafe { address_of(ctx.hir.items) as *const HirFile };
-    let str_in_ptr = unsafe { address_of(ctx.sess.interner.bytes.head) as *const StrInterner };
+    let hir_ptr = unsafe { address_of(ctx.hir) as *const HirFile };
+    let str_in_ptr = unsafe { address_of(ctx.sess.interner) as *const StrInterner };
 
     let mut sit: *mut HirItem = ctx.hir.items;
     while (sit as usize) != 0 {
@@ -4263,8 +4647,8 @@ pub fn pipe_emit_axmeta_section(
                   pipe_fid_is_std(ctx.proj.files as *const ProjectFile, ctx.proj.file_count, unsafe { (*cit).span.file.v }) {
             let internal_sv = backend_format_static_sym_name(
                 mut_view(ctx.backend_arena),
-                unsafe { address_of(ctx.hir.items) as *const HirFile },
-                unsafe { address_of(ctx.sess.interner.bytes.head) as *const StrInterner },
+                unsafe { address_of(ctx.hir) as *const HirFile },
+                unsafe { address_of(ctx.sess.interner) as *const StrInterner },
                 unsafe { (*cit).symbol.v }
             );
             if internal_sv.len > 0 && objmodel_find_symbol_bytes(view(*obj), internal_sv.ptr, internal_sv.len).v != 0u32 {
