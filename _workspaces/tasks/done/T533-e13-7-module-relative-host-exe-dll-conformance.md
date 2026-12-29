@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T531, T532]
 priority: 11
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/conformance/p13/e13_7_module_relative]
 spec: [spec/SPEC-56-module-relative-bindings.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0187, 0104, tasks/0336]
 covers: [REQ-OWNER-005, REQ-FFI-042]
+started: 2026-12-29 05:32:28
+finished: 2026-12-29 05:40:01
 ---
 # T533 — E13.7 — Module-relative bindings (@at(image("mod") + off)) host EXE + test DLL conformance suite
 
@@ -41,3 +43,5 @@ Certify the E13.7 exit criterion ("a test DLL loaded into a test host EXE calls 
 ## Log
 - 2026-11-03 02:06:00 created by T213 (P13 phase planning)
 - 2026-12-26 orchestrator: priority -> 16 (owner request: close near-complete P13 phase early)
+- 2026-12-29 05:32:28 started (attempt 1) T533-impl
+- 2026-12-29 05:40:01 accepted by QA -> done
