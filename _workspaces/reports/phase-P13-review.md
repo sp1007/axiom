@@ -90,3 +90,12 @@ the failing test not readable from outside.
   from the `ci-logs` artifact; it predates the P13 closing tasks.
 - Spec drift / shortcuts to retire: none found in the P13 conformance surface
   beyond the host-target oracle fixed in this gate.
+
+## Round 1 update (2026-12-29, HEAD 8eae0a01)
+
+T651u/T799x/T651v done. Conformance P13 again 204 = 142 PASS / 0 FAIL / 62 SKIP.
+Tier-2 full sweep run to completion: TOTAL 10815 PASS 9419 FAIL 100 SKIP 1296.
+Failures are outside P13 (unclassified selfhost `@link` native legs, std/num
+AX_IO_WRITE_FAILED, windows-named std tests, bootstrap/obj-link ids); detail and
+proposed child tasks in `T313-report.md`. Gate remains BLOCKED on "full suite
+green"; no bar lowered.
