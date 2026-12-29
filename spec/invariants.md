@@ -163,6 +163,13 @@ address introspection & fixed-address placement, and FFI/ABI (`SPEC-50`), `MEM` 
 - since: T006
 - check: a fixture `std/x.c` fails (this rule must be in T006's rules file; see ADR-0011 consequences)
 
+### INV-LAYER-009 — Address of the whole value, not of its first field
+- statement: In `compiler/` and `std/`, no cast takes the address of a member and casts it to a pointer to a struct type (`address_of(x.field) as *Struct`) unless that member is itself the wanted struct. Struct fields are sorted, so a named field is at offset 0 only by accident; a new field silently makes a wrong pointer. Take the address of the whole value (`address_of(*x)` for a view, `address_of(x)` for a place).
+- source: T799 crash 2026-12-24; T799o
+- verify: tools/archcheck.py, tools/tests/archcheck
+- since: T799o
+- check: archcheck scans `compiler/` and `std/` `.ax` sources for member-address casts to struct pointers, with a reasoned allow-list for wanted-member lines; a reintroduced first-field cast fails
+
 ## 4. Diagnostics
 
 ### INV-DIAG-001 — Diagnostics are data with stable codes

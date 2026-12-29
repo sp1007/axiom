@@ -91,13 +91,24 @@ def check_order(names):
 
 
 def check_monotone(rows):
-    """Stage lines never decrease; a `build.*` sub-phase line is a sample taken inside the build stage, so it lies
-    between the `mono` line and the `build` line, and the sub-phases are ordered among themselves."""
+    """Stage lines never decrease, with one designed exception (T799b, ADR-0064 D3): the project arena, which holds
+    the text of every std file, is released at the first stage boundary after `source`, so `proj` is positive on the
+    `source` line and exactly 0 on every later line, and the total may drop at that one step by at most the released
+    proj bytes. The non-proj arenas never decrease anywhere; a decrease at any other step, or a proj that survives
+    past `source`, fails. A `build.*` sub-phase line is a sample taken inside the build stage, so it lies between
+    the `mono` line and the `build` line, and the sub-phases are ordered among themselves."""
     prev = 0
-    by_name = dict((r["name"], int(r["arenas"])) for r in rows)
+    prev_total = 0
+    by_name = dict((r["name"], int(r["arenas"]) - int(r["proj"])) for r in rows)
     prev_sub = None
     for r in rows:
-        a = int(r["arenas"])
+        proj = int(r["proj"])
+        a = int(r["arenas"]) - proj
+        if r["name"] == "source":
+            if proj <= 0:
+                fail("source: proj=%d, the project arena must hold the std index at the source stage" % proj)
+        elif proj != 0:
+            fail("%s: proj=%d, the project arena must be released after the source stage" % (r["name"], proj))
         if r["name"].startswith("build."):
             if not (by_name["mono"] <= a <= by_name["build"]):
                 fail("%s: arenas=%d outside [mono=%d, build=%d]" % (r["name"], a, by_name["mono"], by_name["build"]))
@@ -106,8 +117,11 @@ def check_monotone(rows):
             prev_sub = a
             continue
         if a < prev:
-            fail("arenas decreased at %s: %d < %d" % (r["name"], a, prev))
+            fail("non-proj arenas decreased at %s: %d < %d" % (r["name"], a, prev))
+        if r["name"] != "lex" and int(r["arenas"]) < prev_total:
+            fail("arenas decreased at %s: %s < %d (only the proj release at lex may decrease)" % (r["name"], r["arenas"], prev_total))
         prev = a
+        prev_total = int(r["arenas"])
 
 
 def sha(path):
@@ -131,8 +145,8 @@ if [deterministic(r) for r in rows1] != [deterministic(r) for r in rows2]:
     fail("arenas fields differ between two runs of the same input")
 if rows1[-1]["arenas"] != rows1[-2]["arenas"]:
     fail("total arenas must equal the last stage's arenas for `check`")
-if int(rows1[1]["arenas"]) <= int(rows1[0]["arenas"]):
-    fail("lexing must grow the arenas")
+if int(rows1[1]["arenas"]) - int(rows1[1]["proj"]) <= int(rows1[0]["arenas"]) - int(rows1[0]["proj"]):
+    fail("lexing must grow the non-proj arenas")
 if r1.stderr != b"":
     fail("check --mem-report wrote to stderr: %r" % r1.stderr[:200])
 

@@ -28,7 +28,7 @@ Kèm theo: linker vá relocation `REL32`/`ADDR32NB` không kiểm tra tràn (tr�
 ảnh > 2 GiB; stack mặc định của chương trình người dùng giữ 1 MB (giống MSVC), axiomc vẫn build với 64 MB.
 13 task T778–T790 (epic E18.8), gắn vào gate T313/T314 (đo + cổng hồi quy), T316 (mốc ≤ 2 GB + linker) và T323.
 
-Sửa đổi 2026-12-24: nâng một lần mốc `arenas_bytes` của `b2_json_fmt_O1` (13644037 → 13979856) cho T651e; chỉ là tạm thời, T799b phải đưa về 13644037 hoặc thấp hơn.
+Sửa đổi 2026-12-24: nâng một lần mốc `arenas_bytes` của `b2_json_fmt_O1` (13644037 → 13979856) cho T651e; chỉ là tạm thời, T799b phải đưa về 13644037 hoặc thấp hơn. T799b (2026-12-29) đã gỡ nâng này: arena dự án (text của mọi tệp std trong std index) được giải phóng sau giai đoạn source, mốc dùng chung trở lại 13644037 và số đo Linux là 11460025.
 
 ## Context
 
@@ -208,3 +208,13 @@ memory whether or not a program loads them. Moving the process services into mod
 the growth; a further split cannot remove the rest.
 
 The raise is temporary. T799b (std growth against the memory ratchet) must bring the number back to 13644037 or lower.
+
+Resolution 2026-12-29 (T799b): the project arena is released at the first stage boundary past the source stage
+(`pipe_release_project_arena` in `compiler/driver/pipeline.ax`); only the display/module paths, and the disk
+paths/texts a dep file or `--low-memory` still needs, are copied into the session arena first. The std index
+texts of unloaded std files therefore cost nothing after parsing, and the peak no longer depends on the root
+path length. Measured on Linux: `b2_json_fmt_O1` arenas 13748146 -> 11459935 (memgate recording 11460025),
+heap_peak 21961188 -> 19247614, output byte-identical. The shared baseline is lowered back to 13644037; the
+Linux platform section is lowered to the measured numbers by `--update-baseline`. The shared Windows numbers
+are re-recorded on Windows at the next recording; the deterministic arena count there drops by the same
+project-arena share.

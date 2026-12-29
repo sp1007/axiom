@@ -24,6 +24,11 @@ def main():
     mem = root / "tests" / "perf" / "memory"
     base = json.loads((mem / "baseline.json").read_text(encoding="utf-8"))
     b5_base, b6_base = base["workloads"][B5]["rss_mb"], base["workloads"][B6]["rss_mb"]
+    # T651r: on a platform host memgate reads platforms.<host>.workloads and a missing entry is a
+    # first recording (never a raise). Seed B5/B6 there so the ratchet cases below decide on every
+    # host exactly as they do on Windows.
+    for plat in base.get("platforms", {}).values():
+        plat.setdefault("workloads", {}).update({B5: {"rss_mb": b5_base}, B6: {"rss_mb": b6_base}})
 
     def gate(b5_text, b6_text, base_doc=None, args=()):
         (tmp / "b5.log").write_text(b5_text, encoding="utf-8")
@@ -46,6 +51,8 @@ def main():
     # cap boundary (baseline high enough that only the cap decides)
     high = copy.deepcopy(base)
     high["workloads"][B6]["rss_mb"] = 512.0
+    for plat in high.get("platforms", {}).values():
+        plat["workloads"][B6]["rss_mb"] = 512.0
     rc, out = gate(b5, log_line("STAGE2", 512.0), base_doc=high)
     expect(rc == 0, "512.0 MB is within the cap: " + out)
     rc, out = gate(b5, log_line("STAGE2", 512.1), base_doc=high)
@@ -54,6 +61,8 @@ def main():
     # no baseline entry
     none = copy.deepcopy(base)
     del none["workloads"][B6]
+    for plat in none.get("platforms", {}).values():
+        del plat["workloads"][B6]
     rc, out = gate(b5, log_line("STAGE2", b6_base), base_doc=none)
     expect(rc == 1 and "MEMGATE FAIL %s" % B6 in out, "missing baseline entry must fail: " + out)
 

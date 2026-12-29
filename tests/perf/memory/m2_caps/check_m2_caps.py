@@ -50,6 +50,11 @@ def main():
         doc = copy.deepcopy(base)
         for wid, lim in active.items():
             doc["workloads"][wid]["rss_mb"] = lim["rss_mb"] + (0.1 if wid == over else 0.0)
+            # T651r platform sections override the shared numbers on their host; mirror the
+            # synthetic values there too or the cap probe measures the recorded baseline instead.
+            for plat in doc.get("platforms", {}).values():
+                if wid in plat.get("workloads", {}):
+                    plat["workloads"][wid]["rss_mb"] = doc["workloads"][wid]["rss_mb"]
         fake.write_text(json.dumps(doc), encoding="utf-8")
         r = subprocess.run([sys.executable, str(root / "tools" / "memgate.py"), "--root", str(root), "--corpus", "full", "--fake",
                             "--baseline", str(fake)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)

@@ -55,11 +55,16 @@ def main():
 
     low_cap = copy.deepcopy(caps)
     low_cap["milestones"]["M2"][B6]["rss_mb"] = 200
+    for plat in low_cap.get("platforms", {}).values():   # platform caps override shared (T651r)
+        if B6 in plat.get("milestones", {}).get("M2", {}):
+            plat["milestones"]["M2"][B6]["rss_mb"] = 200
     rc, out = gate(b5_base, b6_base, caps_doc=low_cap)
     expect(rc == 1 and "%s: rss_mb %.1f above the active milestone cap 200.0" % (B6, b6_base) in out, "200 MB cap: " + out)
 
     lowered = copy.deepcopy(base)
     lowered["workloads"][B6]["rss_mb"] = round(b6_base * 0.8, 1)
+    for plat in lowered.get("platforms", {}).values():   # seed the platform entry the ratchet reads
+        plat.setdefault("workloads", {})[B6] = {"rss_mb": round(b6_base * 0.8, 1)}
     rc, out = gate(b5_base, b6_base, base_doc=lowered)
     expect(rc == 1 and "MEMGATE FAIL %s: rss_mb" % B6 in out and "x 1.15" in out, "baseline -20 %: " + out)
 

@@ -12,6 +12,9 @@ the std/ tree:
   INV-LAYER-006  no mutable globals, no printing/terminating in library layers
   INV-LAYER-007  diagnostic codes only in diag/codes/<AREA>.def
   INV-LAYER-008  std/ holds no C sources
+  INV-LAYER-009  no cast of a member address to a struct pointer in compiler/ or std/ (T799o):
+                 struct fields are sorted, so a named field is at offset 0 only by accident;
+                 take the address of the whole value, or allow-list the line with a reason
 
 Usage: python tools/archcheck.py [--root DIR] [--rules FILE] [--json] [-v]
 Exit status: 0 clean, 1 violations found, 2 usage or rules-file error.
@@ -77,6 +80,8 @@ class Rules:
         self.output_fns = []
         self.output_stream_fns = []
         self.output_allow = []  # (glob, set of fns or None)
+        self.member_cast_roots = []   # dirs of .ax sources scanned for INV-LAYER-009
+        self.member_cast_allow = []   # (glob, member chain, reason)
 
 
 def _split_colon(parts, lineno):
@@ -126,6 +131,10 @@ def parse_rules(text):
             r.output_stream_fns = args
         elif key == "output-allow" and args:
             r.output_allow.append((args[0], set(args[1:]) or None))
+        elif key == "member-cast-root" and len(args) == 1:
+            r.member_cast_roots.append(args[0].strip("/"))
+        elif key == "member-cast-allow" and len(args) >= 4 and args[2] == ":":
+            r.member_cast_allow.append((args[0], args[1], " ".join(args[3:])))
         else:
             raise RulesError("line %d: bad directive: %s" % (lineno, line))
     # layers named by deny/only/users but absent from the order are low layers like objmodel
@@ -636,6 +645,49 @@ def check_std(rules, root, out):
     return count
 
 
+# ----------------------------------------------------------------------------- member casts
+
+MEMBER_CAST_RE = re.compile(
+    r"\baddress_of(?:_mut)?\s*\(\s*([a-z_]\w*(?:\.[a-z_]\w*)+)\s*\)\s+as\s+\*(?:const|mut)\s+([A-Z]\w*)")
+
+
+def check_member_casts(rules, root, out):
+    """INV-LAYER-009 (T799o): address_of(x.field) as *Struct assumes the field is at offset 0.
+
+    The compiler sorts struct fields, so that holds only by accident and a new field silently
+    makes a wrong pointer. The address of the whole value (address_of(*x) for a view parameter,
+    address_of(x) for a place) is always right. A line whose member is itself the wanted struct
+    (address_of(thir.interner.arena) as *mut Arena) is allow-listed in the rules file with its
+    reason; so is a line in a file a task may not edit yet, until its follow-up lands.
+    """
+    count = 0
+    for cast_root in rules.member_cast_roots:
+        base = os.path.join(root, *cast_root.split("/"))
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for f in sorted(filenames):
+                if not f.endswith(".ax"):
+                    continue
+                full = os.path.join(dirpath, f)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                if not (rules.std_root and rel.startswith(rules.std_root + "/")):
+                    count += 1  # std files are already counted by check_std
+                code = strip_c(read_text(full), False)
+                for m in MEMBER_CAST_RE.finditer(code):
+                    chain, ty = m.group(1), m.group(2)
+                    if any(fnmatch.fnmatch(rel, glob) and chain == expr
+                           for glob, expr, _reason in rules.member_cast_allow):
+                        continue
+                    out.append(Violation(
+                        rel, code.count("\n", 0, m.start()) + 1, "INV-LAYER-009",
+                        "cast of the address of member '%s' to *%s assumes that field is at "
+                        "offset 0 (fields are sorted); take the address of the whole value, or "
+                        "allow-list it in tools/archcheck_rules.txt with a reason" % (chain, ty)))
+    return count
+
+
 # ----------------------------------------------------------------------------- driver
 
 
@@ -668,7 +720,7 @@ def run_checks(rules, root):
     check_pragmas(rules.src_root, files, out)
     check_globals(rules, rules.src_root, files, out)
     check_codes(rules, rules.src_root, files, out)
-    scanned = len(files) + check_std(rules, root, out)
+    scanned = len(files) + check_std(rules, root, out) + check_member_casts(rules, root, out)
     uniq = {v.key(): v for v in out}
     return [uniq[k] for k in sorted(uniq)], scanned
 
