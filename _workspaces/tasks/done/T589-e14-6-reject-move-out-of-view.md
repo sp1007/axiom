@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T588]
 priority: 11
-status: todo
-attempts: 0
-paths: [compiler/own, compiler/diag, compiler/mir/drop.ax, std, tests/run/move_out_view, tests/ui/move_out_view]
+status: done
+attempts: 1
+paths: [compiler/own, compiler/diag, compiler/mir/drop.ax, std, tests/run/move_out_view, tests/ui/move_out_view, tests/ui/match_view/mut_binding_through_view_help.test, tests/run/derive_trait_method, tests/run/layout_fwd_pointee]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-50-unsafe-ub-ffi.md, spec/diagnostics.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CAP-024, REQ-OWNER-014]
 timeout_min: 300
+started: 2026-12-29 17:40:55
+finished: 2026-12-29 20:37:27
 ---
 # T589 — E14.6 — Reject moves out of a `view` (double drop in safe code)
 
@@ -73,3 +75,7 @@ The same happens in methods (`self.r` with `self: view<Self>`), with a view stor
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-23 architect (arch-followups-1223): acceptance for the std tuple impls (T558b-qa follow-up)
 - 2026-12-23 orchestrator: read-only `match p.r` stays valid (ADR-0067 D3 amended, REQ-OWNER-013)
+- 2026-12-29 17:40:55 started (attempt 1) T589-impl
+- 2026-12-30 architect unblock: paths extended with the one pinned-help test file; help wording per REQ-OWNER-014 stays.
+- 2026-12-30 architect: QA FAIL on two old tests moving T out of view; paths extended to fix tests, check stays.
+- 2026-12-29 20:37:27 accepted by QA -> done
