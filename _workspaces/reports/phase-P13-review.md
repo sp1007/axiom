@@ -99,3 +99,17 @@ Failures are outside P13 (unclassified selfhost `@link` native legs, std/num
 AX_IO_WRITE_FAILED, windows-named std tests, bootstrap/obj-link ids); detail and
 proposed child tasks in `T313-report.md`. Gate remains BLOCKED on "full suite
 green"; no bar lowered.
+
+## Round 2 update (2026-12-29, HEAD 68ca94f2)
+
+All round-1 child tasks done (T651u/w/x, T442a/b, T799x, T651v, T533b).
+Conformance P13 again 204 = 142 PASS / 0 FAIL / 62 SKIP, WEAK-NATIVE 0,
+fixed-point O1 `285749c8…`, memgate small PASS 5/5, reqcov strict gaps 0,
+archcheck 511 files 0 violations. Tier-2 full sweep: TOTAL 10815 PASS 9442
+FAIL 11 SKIP 1362 (down from 100 FAIL). Remaining 9 new ids outside P13
+paths: std_reach + panic_hook_slot x2 (`@link`/DLL unsupported on Linux,
+classification), tls_clobber opcode_semantics build failure, handle_tables
+x4 (stdout diff + native segfault, real diagnosis needed), long_paths
+env_name stdout diff x3 legs. harness_check: 3 problems (done task files
+T442b/T651w/T651x lack `## Acceptance` heading). Gate remains BLOCKED on
+"full suite green" + harness exit 0; no bar lowered.
