@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T651t]
 priority: 5
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/windows-only.list, _workspaces/baseline-failures.txt, tools/axtest.py]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-29 05:59:59
+finished: 2026-12-29 06:05:31
 ---
 # T651u — E16.9 — Classify pre-existing Linux gate ids
 
@@ -40,3 +42,5 @@ without hiding real failures.
 
 ## Log
 - 2026-12-29 created by architect from T313 BLOCKED report.
+- 2026-12-29 05:59:59 started (attempt 1) T651u-impl
+- 2026-12-29 06:05:31 accepted by QA -> done

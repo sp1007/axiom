@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T213, T500, T501, T502, T503, T504, T505, T506, T507, T508, T509, T510, T511, T512, T513, T514, T515, T516, T517, T518, T519, T520, T521, T522, T523, T524, T525, T526, T527, T528, T528a, T529, T530, T531, T532, T533, T534, T535, T536, T537, T538, T548a, T501b, T501c, T504c, T504d, T504g, T541a, T576, T577, T536a, T536b, T778, T780, T781, T584, T585, T586, T587, T528b, T528c, T528d, T528e, T528f, T534a]
 priority: 11
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/conformance/p13, _workspaces/reports/phase-P13-review.md]
 spec: [spec/ROADMAP.md]
 covers: [REQ-SEC-123]
+started: 2026-12-29 05:40:09
+agent: T313-impl
 ---
 # T313 — Phase P13 gate: Low-level systems, unsafe, freestanding, security
 
@@ -48,3 +50,4 @@ requirements mapped to the phase are implemented.
 - 2026-12-22 depends += T528a (architect, unblock-T528; ADR-0065)
 - 2026-12-23 architect (arch-followups-1223): depends += T528b, T528c, T528d (E13.6 follow-ups of T528a)
 - 2026-12-26 orchestrator: priority -> 17 (owner request: close near-complete P13 phase early)
+- 2026-12-29 05:40:09 started (attempt 1) T313-impl
