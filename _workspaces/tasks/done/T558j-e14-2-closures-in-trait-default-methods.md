@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558a, T558i]
 priority: 11
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/driver/pipeline.ax, compiler/mir/builder.ax, compiler/types/check, compiler/own, tests/run/closure_default_method, tests/ui/closure_default_method]
 spec: [spec/SPEC-10-ownership.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
+started: 2026-12-29 13:20:21
+finished: 2026-12-29 14:45:00
 ---
 # T558j — E14.2 — Closures in trait default methods call the wrong generic instance or none
 
@@ -54,3 +56,5 @@ Found by T558a (report, "Found, not caused by this task", points 1 and 2):
 ## Log
 - 2026-12-24 created by orchestrator (T558a report round 2; reproduced on HEAD)
 - 2026-12-24 architect (unblock-T558a cycle 2): depends unchanged. `pipeline.ax` is shared with T651b, which goes first. Calls on `self` whose result is `Self.Item` belong to T599
+- 2026-12-29 13:20:21 started (attempt 1) T558j-impl
+- 2026-12-29 14:45:00 accepted by QA -> done
