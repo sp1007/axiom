@@ -125,6 +125,9 @@ use compiler.driver.opts.AX_DRIVER_INVALID_ARTIFACT_KIND
 use compiler.driver.opts.err_run_kind_not_supported
 use compiler.driver.opts.DriverOptions
 use compiler.driver.opts.Project
+use compiler.driver.opts.ProjectFile
+use compiler.driver.opts.ProjectProbe
+use compiler.driver.opts.project_file_at
 use compiler.driver.opts.opts_mul_usize
 use compiler.driver.opts.opts_arena_init
 use compiler.driver.opts.sv_empty
@@ -795,6 +798,9 @@ fn pipe_set_arena_chunk(a: mut_view<Arena>, chunk: usize) {
 
 pub fn pipeline_ctx_apply_opts(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptions>) {
     ctx.low_memory = dopts.low_memory;
+    if dopts.dep_file.len > 0 {
+        ctx.dep_file_requested = true;
+    }
     ctx.opt_o2 = dopts.opt_O2;
     ctx.target = driver_target(view(dopts.target));
     ctx.max_memory_bytes = dopts.max_memory_bytes;
@@ -840,9 +846,80 @@ fn pipe_stage_name_in_arena(arena: mut_view<Arena>, stage_idx: u32) -> StrView {
     sv
 }
 
-// Checks `heap_peak_bytes` against `ctx.max_memory_bytes`. On excess, emits `AX_DRIVER_MEMORY_LIMIT`
-// with `data.stage`, `data.limit`, `data.current` and returns false (deterministic, exit 1, no artifact).
+// T799b (ADR-0064 D3, AXS-MEM-004): releases `ctx.proj.arena` once the source stage is done. The arena holds the
+// text of every std file (the std index keeps what it read for the module headers, loaded or not: 2.29 MB of the
+// 13.75 MB `b2_json_fmt_O1` arena peak at HEAD, and the reason that number grew with std and with the length of
+// the root path), the probe paths and the loaded files' texts (copied into `sess.source_db` by then). The strings
+// later phases still read are copied into `sess.arena` first: each file's display and module path always, its disk
+// path and text when a dep file will hash them at the end of the command, and a user file's text in `--low-memory`
+// mode, whose discovery context splits it into per-module units after this boundary. Everything else in the arena
+// is dead: the std index is a local of the source stage, diagnostics copy their messages into the diag arena, and
+// the manifest strings live in the manifest's own arena. `inspect` keeps the arena (`keep_frontend_arenas`).
+pub fn pipe_release_project_arena(ctx: mut_view<PipelineCtx>) {
+    if ctx.keep_frontend_arenas || ctx.proj_arena_released {
+        return;
+    }
+    ctx.proj_arena_released = true;
+    if arena_bytes_requested(view(ctx.proj.arena)) == 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < ctx.proj.file_count {
+        let pf = unsafe { project_file_at(ctx.proj.files, i) };
+        let disp = unsafe { (*pf).display_path };
+        let disp_copy = arena_clone_sv(mut_view(ctx.sess.arena), view(disp));
+        let modp = unsafe { (*pf).module_path };
+        let mod_copy = arena_clone_sv(mut_view(ctx.sess.arena), view(modp));
+        let is_std = unsafe { (*pf).is_std };
+        let keep_disk = ctx.dep_file_requested || ctx.low_memory;
+        let disk_copy = if keep_disk {
+            let disk = unsafe { (*pf).disk_path };
+            arena_clone_sv(mut_view(ctx.sess.arena), view(disk))
+        } else {
+            sv_empty()
+        };
+        let keep_text = ctx.dep_file_requested || (ctx.low_memory && !is_std);
+        let text_copy = if keep_text {
+            let txt = unsafe { (*pf).text };
+            if txt.len > 0 {
+                arena_clone_sv(mut_view(ctx.sess.arena), view(txt))
+            } else {
+                sv_empty()
+            }
+        } else {
+            sv_empty()
+        };
+        unsafe {
+            (*pf).display_path = disp_copy;
+            (*pf).module_path = mod_copy;
+            (*pf).disk_path = disk_copy;
+            (*pf).text = text_copy;
+        }
+        i = i + 1;
+    }
+    if ctx.dep_file_requested {
+        let mut p: usize = 0;
+        while p < ctx.proj.probe_count {
+            let pr = ((ctx.proj.probes as usize) + opts_mul_usize(p, size_of<ProjectProbe>())) as *mut ProjectProbe;
+            let path = unsafe { (*pr).path };
+            let path_copy = arena_clone_sv(mut_view(ctx.sess.arena), view(path));
+            unsafe {
+                (*pr).path = path_copy;
+            }
+            p = p + 1;
+        }
+    }
+    sv_clear(mut_view(ctx.proj.root_dir));
+    sv_clear(mut_view(ctx.proj.std_root));
+    pipe_poison_and_destroy_arena(mut_view(ctx.proj.arena), ctx.debug_poison_arenas);
+}
+
+// Stage-boundary hook called after every pipeline stage (and inside the build loop): releases the project arena
+// at the first boundary past the source stage, then checks `heap_peak_bytes` against `ctx.max_memory_bytes`.
+// On excess, emits `AX_DRIVER_MEMORY_LIMIT` with `data.stage`, `data.limit`, `data.current` and returns false
+// (deterministic, exit 1, no artifact).
 pub fn pipe_check_mem_limit(ctx: mut_view<PipelineCtx>, stage_idx: u32) -> bool {
+    pipe_release_project_arena(mut_view(*ctx));
     if ctx.max_memory_bytes == 0u64 {
         return true;
     }
@@ -1608,6 +1685,10 @@ pub struct PipelineCtx {
     // `debug_poison_arenas` caches `AXIOM_DEBUG_POISON_ARENA` once per context and fills released chunks with 0xDD.
     pub keep_frontend_arenas: bool,
     pub debug_poison_arenas: bool,
+    // T799b (ADR-0064 D3): the project arena (std index texts of every std file, probe paths) is released at the
+    // first stage boundary after the source stage; only the strings later phases still read are copied out first.
+    pub proj_arena_released: bool,
+    pub dep_file_requested: bool,
     // T784 (ADR-0064 D3, AXS-MEM-012): live comptime cache bytes reported in `--mem-report`.
     pub ctm_cache_bytes: u64,
     // T578 (REQ-CTM-041): comptime result cache configuration & observability counters.
@@ -1723,6 +1804,8 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
     ctx.mem_peak_arenas = 0u64;
     ctx.keep_frontend_arenas = false;
     ctx.debug_poison_arenas = backend_read_debug_poison_arena();
+    ctx.proj_arena_released = false;
+    ctx.dep_file_requested = false;
     ctx.ctm_cache_bytes = 0u64;
     sv_clear(mut_view(ctx.ctm_cache_dir));
     sv_clear(mut_view(ctx.ctm_cap_policy_str));
