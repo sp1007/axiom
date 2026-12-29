@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T533]
 priority: 5
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/link, compiler/lir, tests/link/module_rel_dll, tests/conformance/p13/e13_7_module_relative]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-005]
 timeout_min: 300
+started: 2026-12-29 08:57:08
+finished: 2026-12-29 09:20:29
 ---
 # T533b — Module-relative host crash on Windows
 
@@ -34,3 +36,5 @@ LoadLibraryW/plugin call or descriptor resolution at runtime.
 
 ## Log
 - 2026-12-29 created by architect from CI #329 log.
+- 2026-12-29 08:57:08 started (attempt 1) T533b-impl
+- 2026-12-29 09:20:29 accepted by QA -> done

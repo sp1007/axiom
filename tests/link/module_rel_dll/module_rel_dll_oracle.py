@@ -317,6 +317,22 @@ def check_dll_structure(dll_path, module_name, export_name):
     slot_val = struct.unpack_from("<Q", pe.data, pe.rva_to_off(slot_rva))[0]
     if slot_val != 0:
         raise ValidationError(f"{dll_path}: slot not zero-initialised on disk: {slot_val:#x}")
+    # T533b: the __ax_modbase stub must be `mov rax,[rip+slot]; ret` (8 bytes:
+    # 48 8B 05 disp32 C3) with rip+7+disp == slot_rva. A 7-byte stub let the
+    # REL32 patch overwrite the ret and crashed the host on Windows.
+    stub_found = False
+    for s in pe.sections:
+        if not (s["chars"] & 0x20000000):  # MEM_EXECUTE
+            continue
+        for pos in range(s["raw_ptr"], s["raw_ptr"] + s["raw_size"] - 8):
+            if pe.data[pos:pos + 3] == b"\x48\x8b\x05" and pe.data[pos + 7] == 0xC3:
+                disp = struct.unpack_from("<i", pe.data, pos + 3)[0]
+                stub_rva = s["vaddr"] + (pos - s["raw_ptr"])
+                if stub_rva + 7 + disp == slot_rva:
+                    stub_found = True
+    if not stub_found:
+        raise ValidationError(
+            f"{dll_path}: no intact mov-rax/ret modbase stub targeting slot {slot_rva:#x}")
     relocs = pe.reloc_rvas()
     for field_rva in (desc_rva, desc_rva + 8):
         if field_rva not in relocs:
