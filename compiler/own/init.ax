@@ -132,6 +132,7 @@ use compiler.mir.mir.MirBody
 use compiler.mir.mir.MirLocalId
 use compiler.mir.mir.MirOperand
 use compiler.mir.mir.MirPlace
+use compiler.mir.mir.MirProjection
 use compiler.mir.mir.MirRvalue
 use compiler.mir.mir.MirStmt
 use compiler.mir.mir.MirTerminator
@@ -3573,6 +3574,763 @@ fn own_copies_non_copy_capture(ty_v: u32, thir: view<Thir>, str_in: view<StrInte
     false
 }
 
+// ============================================================================================
+// T590 (SPEC-11 AXS-CAP-012 rules 2 and 3, ADR-0067 D2): a move out of a `mut_view` place
+// leaves a hole. The place must be assigned again on every path to a function exit; while the
+// hole is open the path, a prefix or a sub-place may not be read, viewed, moved or passed on,
+// and `await`/`yield` may not suspend with it open. Forward may-analysis over the moved places
+// of the body (one bit each: the hole may be open), like `own_capture_flow` for captures.
+// Unwinding with an open hole aborts at run time (drop flags, `compiler/mir/drop.ax`).
+
+struct HoleEntry {
+    place: *mut MirPlace,
+    loc: Span,
+}
+
+struct HoleCtx {
+    entries: *mut HoleEntry,
+    count: usize,
+    cap: usize,
+    body: *const MirBody,
+    thir: *const Thir,
+    str_in: *const StrInterner,
+    sink: *mut DiagSink,
+    report: bool,
+}
+
+unsafe fn hole_entry_at(base: *mut HoleEntry, idx: usize) -> *mut HoleEntry {
+    ((base as usize) + mul_usize(idx, size_of<HoleEntry>())) as *mut HoleEntry
+}
+
+fn hole_place_equal(a: view<MirPlace>, b: view<MirPlace>) -> bool {
+    a.local.v == b.local.v && a.proj_count == b.proj_count && own_place_covers(a, b)
+}
+
+// May `a` and `b` name overlapping storage? Field/variant projections must agree; an index is
+// unknown, so it overlaps any index of the same array place.
+fn hole_may_overlap(a: view<MirPlace>, b: view<MirPlace>) -> bool {
+    if a.local.v != b.local.v {
+        return false;
+    }
+    let n = if a.proj_count < b.proj_count { a.proj_count } else { b.proj_count };
+    let mut i: usize = 0;
+    while i < n {
+        let pa = unsafe { mir_proj_at(a.projs, i) };
+        let pb = unsafe { mir_proj_at(b.projs, i) };
+        let ka = unsafe { (*pa).kind };
+        let kb = unsafe { (*pb).kind };
+        if ka != kb {
+            // A downcast and the field after it are one step in some places and two in others;
+            // stay conservative and call it an overlap.
+            return true;
+        }
+        if ka == MIR_PROJ_FIELD && (unsafe { (*pa).field_idx }) != (unsafe { (*pb).field_idx }) {
+            return false;
+        }
+        if ka == MIR_PROJ_DOWNCAST && (unsafe { (*pa).variant_idx }) != (unsafe { (*pb).variant_idx }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// `place` is reached through `mut_view` dereferences only: at least one, and no `view` or raw
+// pointer dereference on the way (rule 1 and SPEC-50 cover those).
+fn hole_through_mut_view(body: view<MirBody>, thir: view<Thir>, place: view<MirPlace>) -> bool {
+    let mut through = false;
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        let pk = unsafe { (*mir_proj_at(place.projs, i)).kind };
+        if pk == MIR_PROJ_DEREF {
+            let prefix = MirPlace {
+                local: MirLocalId { v: place.local.v },
+                region: 0u8,
+                view_kind: 0u8,
+                projs: place.projs,
+                proj_count: i,
+                drop_flag: MIR_DROP_FLAG_NONE,
+            };
+            let pt = own_place_type(body, thir, view(prefix));
+            let pkind = if pt.v != 0u32 && (pt.v as usize) <= thir.interner.len {
+                let ptp: *mut AxType = type_get(view(thir.interner), TypeId { v: pt.v });
+                if (ptp as usize) != 0 { unsafe { (*ptp).kind } } else { 0u8 }
+            } else {
+                0u8
+            };
+            if pkind == TY_MUT_VIEW {
+                through = true;
+            } else {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    through
+}
+
+fn hole_is_opener(ctx: view<HoleCtx>, place: view<MirPlace>) -> bool {
+    if !hole_through_mut_view(unsafe { view(*ctx.body) }, unsafe { view(*ctx.thir) }, place) {
+        return false;
+    }
+    let ty = unsafe { own_place_type(view(*ctx.body), view(*ctx.thir), place) };
+    ty.v != 0u32 && unsafe { own_type_owner_like(ty.v, view(*ctx.thir), view(*ctx.str_in)) }
+}
+
+
+// T590: a nested pattern copies the payload into a scrutinee temporary and extracts from it
+// (`let Option.Some(z) = q`, where `q` was bound in place behind a `mut_view`). The copy into
+// the temporary only inspects; the extraction is the move, and its hole is the payload place
+// behind the `mut_view`, reached by following the temporary copies back.
+fn hole_local_definition(body: view<MirBody>, local: u32, out: mut_view<MirPlace>) -> bool {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        b = b + 1;
+        let mut i: usize = 0;
+        while i < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+            i = i + 1;
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).place.local.v }) == local &&
+               (unsafe { (*st).place.proj_count }) == 0 && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_USE &&
+               ((unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_COPY ||
+                (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_MOVE) {
+                mir_copy_place(out, unsafe { view((*st).rvalue.use_op.place) });
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hole_is_scrutinee_temp(body: view<MirBody>, local: u32) -> bool {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        b = b + 1;
+        let mut i: usize = 0;
+        while i < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+            i = i + 1;
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+               (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_DISCRIMINANT &&
+               (unsafe { (*st).rvalue.place.local.v }) == local {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hole_place_has_downcast(place: view<MirPlace>) -> bool {
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        if (unsafe { (*mir_proj_at(place.projs, i)).kind }) == MIR_PROJ_DOWNCAST {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// An allocated copy of `place` with `extra` projections appended; the caller frees it with
+// `hole_free_place` or hands it to a `HoleEntry`.
+fn hole_place_copy(place: view<MirPlace>, extra: view<MirPlace>) -> *mut MirPlace {
+    let out = unsafe { heap_alloc(size_of<MirPlace>(), align_of<MirPlace>()) } as *mut MirPlace;
+    let n = place.proj_count + extra.proj_count;
+    let projs = if n > 0 {
+        unsafe { heap_alloc(mul_usize(n, size_of<MirProjection>()), align_of<MirProjection>()) } as *mut MirProjection
+    } else {
+        0 as *mut MirProjection
+    };
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        let src = unsafe { mir_proj_at(place.projs, i) };
+        let dst = unsafe { mir_proj_at(projs, i) };
+        unsafe { *dst = *src; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < extra.proj_count {
+        let src = unsafe { mir_proj_at(extra.projs, i) };
+        let dst = unsafe { mir_proj_at(projs, place.proj_count + i) };
+        unsafe { *dst = *src; }
+        i = i + 1;
+    }
+    unsafe {
+        (*out).projs = projs;
+        (*out).proj_count = n;
+        (*out).local.v = place.local.v;
+        (*out).drop_flag = MIR_DROP_FLAG_NONE;
+        (*out).region = 0u8;
+        (*out).view_kind = 0u8;
+    }
+    out
+}
+
+fn hole_free_place(place: *mut MirPlace) {
+    if (place as usize) == 0 {
+        return;
+    }
+    unsafe {
+        if (*place).proj_count > 0 {
+            heap_free((*place).projs as *mut u8, mul_usize((*place).proj_count, size_of<MirProjection>()), align_of<MirProjection>());
+        }
+        heap_free(place as *mut u8, size_of<MirPlace>(), align_of<MirPlace>());
+    }
+}
+
+// The place behind the `mut_view` that `place` names, following scrutinee-temporary copies;
+// null when it is not behind a `mut_view`. Allocated; see `hole_place_copy`.
+fn hole_resolve(ctx: view<HoleCtx>, place: view<MirPlace>, depth: usize) -> *mut MirPlace {
+    if depth > 16 {
+        return 0 as *mut MirPlace;
+    }
+    if hole_through_mut_view(unsafe { view(*ctx.body) }, unsafe { view(*ctx.thir) }, place) {
+        let empty = mir_place_local(MirLocalId { v: 0u32 });
+        return hole_place_copy(place, view(empty));
+    }
+    if place.proj_count > 0 && !hole_place_has_downcast(place) {
+        return 0 as *mut MirPlace;
+    }
+    // Only a scrutinee temporary copied from a payload is inspection; following an owned
+    // local's definition would re-open a hole its move already opened (and an assign closed).
+    if !hole_is_scrutinee_temp(unsafe { view(*ctx.body) }, place.local.v) {
+        return 0 as *mut MirPlace;
+    }
+    let mut src = mir_place_local(MirLocalId { v: 0u32 });
+    if !hole_local_definition(unsafe { view(*ctx.body) }, place.local.v, mut_view(src)) ||
+       !hole_place_has_downcast(view(src)) {
+        return 0 as *mut MirPlace;
+    }
+    let base = hole_resolve(ctx, view(src), depth + 1);
+    if (base as usize) == 0 {
+        return 0 as *mut MirPlace;
+    }
+    let out = hole_place_copy(unsafe { view(*base) }, place);
+    hole_free_place(base);
+    out
+}
+
+// The hole an operand opens, allocated, or null: a move through a `mut_view`, or an extraction
+// from a scrutinee temporary that was copied from behind one.
+fn hole_operand_place(ctx: view<HoleCtx>, op: view<MirOperand>) -> *mut MirPlace {
+    if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
+        return 0 as *mut MirPlace;
+    }
+    if !hole_through_mut_view(unsafe { view(*ctx.body) }, unsafe { view(*ctx.thir) }, view(op.place)) &&
+       !hole_place_has_downcast(view(op.place)) {
+        return 0 as *mut MirPlace;
+    }
+    let ty = unsafe { own_place_type(view(*ctx.body), view(*ctx.thir), view(op.place)) };
+    if ty.v == 0u32 || !(unsafe { own_type_owner_like(ty.v, view(*ctx.thir), view(*ctx.str_in)) }) {
+        return 0 as *mut MirPlace;
+    }
+    hole_resolve(ctx, view(op.place), 0)
+}
+
+// `stmt` copies a matched value into its scrutinee temporary for inspection.
+fn hole_is_scrutinee_copy(ctx: view<HoleCtx>, stmt: view<MirStmt>) -> bool {
+    if stmt.kind != MIR_STMT_ASSIGN || stmt.rvalue.kind != MIR_RVALUE_USE || stmt.place.proj_count != 0 {
+        return false;
+    }
+    if own_is_scrutinee_holder(unsafe { view(*ctx.body) }, stmt.place.local.v) {
+        return true;
+    }
+    hole_is_scrutinee_temp(unsafe { view(*ctx.body) }, stmt.place.local.v) &&
+        hole_place_has_downcast(view(stmt.rvalue.use_op.place))
+}
+
+fn hole_collect_place(ctx: mut_view<HoleCtx>, place: *mut MirPlace, loc: Span) {
+    let mut i: usize = 0;
+    while i < ctx.count {
+        let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, i) };
+        if hole_place_equal(unsafe { view(*(*e).place) }, unsafe { view(*place) }) {
+            hole_free_place(place);
+            return;
+        }
+        i = i + 1;
+    }
+    if ctx.count == ctx.cap {
+        let new_cap: usize = if ctx.cap == 0 { 8 } else { ctx.cap + ctx.cap };
+        let fresh = unsafe { heap_alloc(mul_usize(new_cap, size_of<HoleEntry>()), align_of<HoleEntry>()) } as *mut HoleEntry;
+        i = 0;
+        while i < ctx.count {
+            let src: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, i) };
+            let dst: *mut HoleEntry = unsafe { hole_entry_at(fresh, i) };
+            unsafe {
+                (*dst).place = (*src).place;
+                (*dst).loc = own_span_copy(view((*src).loc));
+            }
+            i = i + 1;
+        }
+        if ctx.cap > 0 {
+            unsafe { heap_free(ctx.entries as *mut u8, mul_usize(ctx.cap, size_of<HoleEntry>()), align_of<HoleEntry>()); }
+        }
+        ctx.entries = fresh;
+        ctx.cap = new_cap;
+    }
+    let slot: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, ctx.count) };
+    unsafe {
+        (*slot).place = place;
+        (*slot).loc = own_span_copy(view(loc));
+    }
+    ctx.count = ctx.count + 1;
+}
+
+fn hole_collect_operand(ctx: mut_view<HoleCtx>, op: view<MirOperand>, loc: Span) {
+    let resolved = hole_operand_place(view(*ctx), op);
+    if (resolved as usize) != 0 {
+        let oloc = if op.location.file.v != 0u32 { own_span_copy(view(op.location)) } else { own_span_copy(view(loc)) };
+        hole_collect_place(mut_view(*ctx), resolved, oloc);
+    }
+}
+
+fn hole_collect_rvalue(ctx: mut_view<HoleCtx>, rv: view<MirRvalue>, loc: Span) {
+    let k = rv.kind;
+    if k == MIR_RVALUE_USE || k == MIR_RVALUE_REPEAT || k == MIR_RVALUE_CAST || k == MIR_RVALUE_UNARY_OP {
+        hole_collect_operand(mut_view(*ctx), view(rv.use_op), loc);
+    } else if k == MIR_RVALUE_BINARY_OP || k == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+        hole_collect_operand(mut_view(*ctx), view(rv.lhs), own_span_copy(view(loc)));
+        hole_collect_operand(mut_view(*ctx), view(rv.rhs), loc);
+    } else if k == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(k) {
+        let mut i: usize = 0;
+        while i < rv.operand_count {
+            let op = unsafe { mir_op_at(rv.operands, i) };
+            unsafe { hole_collect_operand(mut_view(*ctx), view(*op), own_span_copy(view(loc))); }
+            i = i + 1;
+        }
+    }
+}
+
+fn hole_is_open(bits: *const u64, i: usize) -> bool {
+    own_bit_test(bits, i)
+}
+
+// Bits `count + i` are the sealed state: a covering assign already ran, so an extraction from a
+// scrutinee temporary copied before that assign is an owned value, not a new hole. A fresh move
+// through the `mut_view` unseals.
+fn hole_is_sealed(ctx: view<HoleCtx>, bits: *const u64, i: usize) -> bool {
+    own_bit_test(bits, ctx.count + i)
+}
+
+// `p.r` for messages, or empty when the place has no written form.
+fn hole_place_sv(ctx: view<HoleCtx>, place: view<MirPlace>) -> StrView {
+    let mut pbuf = rfl_buf_new();
+    let has = unsafe { own_format_place(view(*ctx.body), view(*ctx.thir), view(*ctx.str_in), place, mut_view(pbuf)) };
+    if has {
+        unsafe { own_buf_sv(mut_view(*ctx.sink), view(pbuf)) }
+    } else {
+        StrView { ptr: 0 as *const u8, len: 0 }
+    }
+}
+
+fn hole_report(ctx: view<HoleCtx>, entry: *mut HoleEntry, kind: u8, loc: Span) {
+    // kind: 0 = use while open, 1 = still open at the exit, 2 = suspend while open.
+    if !ctx.report || (unsafe { (*ctx.sink).errors }) > 0 {
+        return;
+    }
+    let place: *mut MirPlace = unsafe { (*entry).place };
+    let psv = hole_place_sv(ctx, unsafe { view(*place) });
+    let mut mbuf = rfl_buf_new();
+    let mut hbuf = rfl_buf_new();
+    if kind == 0u8 {
+        rfl_buf_push_lit(mut_view(mbuf), "use of moved value");
+        if psv.len > 0 {
+            rfl_buf_push_lit(mut_view(hbuf), "`");
+            rfl_buf_push_sv(mut_view(hbuf), view(psv));
+            rfl_buf_push_lit(mut_view(hbuf), "` was moved out of the `mut_view` and is empty here; assign `");
+            rfl_buf_push_sv(mut_view(hbuf), view(psv));
+            rfl_buf_push_lit(mut_view(hbuf), " = ...` before using it or the `mut_view` again");
+        } else {
+            rfl_buf_push_lit(mut_view(hbuf), "the place was moved out of the `mut_view` and is empty here; assign it again before using it or the `mut_view` again");
+        }
+    } else if kind == 1u8 {
+        if psv.len > 0 {
+            rfl_buf_push_lit(mut_view(mbuf), "cannot move `");
+            rfl_buf_push_sv(mut_view(mbuf), view(psv));
+            rfl_buf_push_lit(mut_view(mbuf), "` out of a `mut_view` without assigning it again");
+            rfl_buf_push_lit(mut_view(hbuf), "assign `");
+            rfl_buf_push_sv(mut_view(hbuf), view(psv));
+            rfl_buf_push_lit(mut_view(hbuf), " = ...` on every path before the function ends, or read it through `view(");
+            rfl_buf_push_sv(mut_view(hbuf), view(psv));
+            rfl_buf_push_lit(mut_view(hbuf), ")`");
+        } else {
+            rfl_buf_push_lit(mut_view(mbuf), "cannot move this value out of a `mut_view` without assigning it again");
+            rfl_buf_push_lit(mut_view(hbuf), "assign the place again on every path before the function ends, or read it through `view(...)`");
+        }
+    } else {
+        if psv.len > 0 {
+            rfl_buf_push_lit(mut_view(mbuf), "cannot suspend while `");
+            rfl_buf_push_sv(mut_view(mbuf), view(psv));
+            rfl_buf_push_lit(mut_view(mbuf), "` is moved out of the `mut_view`");
+            rfl_buf_push_lit(mut_view(hbuf), "assign `");
+            rfl_buf_push_sv(mut_view(hbuf), view(psv));
+            rfl_buf_push_lit(mut_view(hbuf), " = ...` before the `await` or `yield`");
+        } else {
+            rfl_buf_push_lit(mut_view(mbuf), "cannot suspend while a place is moved out of a `mut_view`");
+            rfl_buf_push_lit(mut_view(hbuf), "assign the place again before the `await` or `yield`");
+        }
+    }
+    let msg = unsafe { own_buf_sv(mut_view(*ctx.sink), view(mbuf)) };
+    let help = unsafe { own_buf_sv(mut_view(*ctx.sink), view(hbuf)) };
+    let move_loc = unsafe { own_span_copy(view((*entry).loc)) };
+    if kind == 1u8 {
+        let lbl = unsafe { own_lit_sv(mut_view(*ctx.sink), "the function ends here") };
+        own_emit_once(unsafe { mut_view(*ctx.sink) }, AX_MOVE_OUT_OF_PLACE, msg, move_loc, lbl, loc, help);
+    } else {
+        let lbl = StrView { ptr: unsafe { address_of(OWN_LBL_MOVED_HERE[0]) }, len: 10 };
+        let code_v = if kind == 0u8 { AX_MOVE_USE_AFTER_MOVE } else { AX_MOVE_OUT_OF_PLACE };
+        own_emit_once(unsafe { mut_view(*ctx.sink) }, code_v, msg, loc, lbl, move_loc, help);
+    }
+}
+
+// A read, view, move or pass-on of `place` while an overlapping hole may be open.
+fn hole_check_use(ctx: view<HoleCtx>, bits: *const u64, place: view<MirPlace>, loc: Span) {
+    let mut i: usize = 0;
+    while i < ctx.count {
+        if hole_is_open(bits, i) {
+            let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, i) };
+            if hole_may_overlap(unsafe { view(*(*e).place) }, place) {
+                hole_report(ctx, e, 0u8, loc);
+                return;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn hole_visit_operand(ctx: view<HoleCtx>, bits: *mut u64, op: view<MirOperand>, loc: Span, can_open: bool) {
+    if op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE {
+        return;
+    }
+    let oloc = if op.location.file.v != 0u32 { own_span_copy(view(op.location)) } else { own_span_copy(view(loc)) };
+    if can_open {
+        let resolved = hole_operand_place(ctx, op);
+        if (resolved as usize) != 0 {
+            let through = hole_through_mut_view(unsafe { view(*ctx.body) }, unsafe { view(*ctx.thir) }, view(op.place));
+            let mut i: usize = 0;
+            let mut sealed = false;
+            while i < ctx.count {
+                let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, i) };
+                if hole_place_equal(unsafe { view(*(*e).place) }, unsafe { view(*resolved) }) {
+                    sealed = hole_is_sealed(ctx, bits as *const u64, i) && !through;
+                    if !sealed {
+                        // Opening a hole that overlaps an open one is a use of the empty place.
+                        hole_check_use(ctx, bits as *const u64, unsafe { view(*resolved) }, own_span_copy(view(oloc)));
+                        own_bit_clear(bits, ctx.count + i);
+                        own_bit_set(bits, i);
+                    }
+                    break;
+                }
+                i = i + 1;
+            }
+            hole_free_place(resolved);
+            return;
+        }
+    }
+    hole_check_use(ctx, bits as *const u64, view(op.place), oloc);
+}
+
+fn hole_visit_rvalue(ctx: view<HoleCtx>, bits: *mut u64, rv: view<MirRvalue>, loc: Span) {
+    let k = rv.kind;
+    if k == MIR_RVALUE_USE || k == MIR_RVALUE_REPEAT || k == MIR_RVALUE_CAST || k == MIR_RVALUE_UNARY_OP {
+        hole_visit_operand(ctx, bits, view(rv.use_op), loc, true);
+    } else if k == MIR_RVALUE_REF || k == MIR_RVALUE_LEN || k == MIR_RVALUE_DISCRIMINANT {
+        if !own_is_temp_mut_ref(ctx.body, rv) {
+            hole_check_use(ctx, bits as *const u64, view(rv.place), loc);
+        }
+    } else if k == MIR_RVALUE_BINARY_OP || k == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+        hole_visit_operand(ctx, bits, view(rv.lhs), own_span_copy(view(loc)), true);
+        hole_visit_operand(ctx, bits, view(rv.rhs), loc, true);
+    } else if k == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(k) {
+        let mut i: usize = 0;
+        while i < rv.operand_count {
+            let op = unsafe { mir_op_at(rv.operands, i) };
+            unsafe { hole_visit_operand(ctx, bits, view(*op), own_span_copy(view(loc)), true); }
+            i = i + 1;
+        }
+    }
+}
+
+// A store into `place`: it closes every hole it covers through the `mut_view`; any other store
+// that may touch an open hole (a sub-place, or rebinding the capability itself) is a use of it.
+fn hole_assign(ctx: view<HoleCtx>, bits: *mut u64, place: view<MirPlace>, loc: Span) {
+    let through = hole_through_mut_view(unsafe { view(*ctx.body) }, unsafe { view(*ctx.thir) }, place);
+    let mut i: usize = 0;
+    while i < ctx.count {
+        let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, i) };
+        let ep: *mut MirPlace = unsafe { (*e).place };
+        if through && own_place_covers(place, unsafe { view(*ep) }) {
+            own_bit_clear(bits, i);
+            own_bit_set(bits, ctx.count + i);
+        } else if hole_is_open(bits as *const u64, i) && hole_may_overlap(unsafe { view(*ep) }, place) {
+            hole_report(ctx, e, 0u8, own_span_copy(view(loc)));
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn hole_visit_bb(ctx: view<HoleCtx>, bits: *mut u64, bb: view<MirBb>) {
+    let mut i: usize = 0;
+    while i < bb.stmt_count {
+        let st = unsafe { mir_stmt_at(bb.stmts, i) };
+        i = i + 1;
+        let sk = unsafe { (*st).kind };
+        let loc = unsafe { own_span_copy(view((*st).location)) };
+        if sk == MIR_STMT_ASSIGN {
+            if hole_is_scrutinee_copy(ctx, unsafe { view(*st) }) {
+                // Inspecting the matched value moves nothing; a by-value binding use opens the hole.
+                let resolved = hole_resolve(ctx, unsafe { view((*st).rvalue.use_op.place) }, 0);
+                if (resolved as usize) != 0 {
+                    hole_check_use(ctx, bits as *const u64, unsafe { view(*resolved) }, loc);
+                    hole_free_place(resolved);
+                }
+            } else {
+                unsafe { hole_visit_rvalue(ctx, bits, view((*st).rvalue), own_span_copy(view(loc))); }
+                hole_assign(ctx, bits, unsafe { view((*st).place) }, loc);
+            }
+        } else if sk == MIR_STMT_DROP {
+            let resolved = if hole_is_opener(ctx, unsafe { view((*st).place) }) {
+                hole_resolve(ctx, unsafe { view((*st).place) }, 0)
+            } else {
+                0 as *mut MirPlace
+            };
+            if (resolved as usize) != 0 {
+                hole_check_use(ctx, bits as *const u64, unsafe { view(*resolved) }, own_span_copy(view(loc)));
+                let mut j: usize = 0;
+                while j < ctx.count {
+                    let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, j) };
+                    if hole_place_equal(unsafe { view(*(*e).place) }, unsafe { view(*resolved) }) {
+                        own_bit_set(bits, j);
+                    }
+                    j = j + 1;
+                }
+                hole_free_place(resolved);
+            } else {
+                hole_check_use(ctx, bits as *const u64, unsafe { view((*st).place) }, loc);
+            }
+        }
+    }
+    if !bb.has_terminator {
+        return;
+    }
+    let tk = bb.terminator.kind;
+    let loc = own_span_copy(view(bb.terminator.location));
+    if tk == MIR_TERM_SWITCH_INT {
+        hole_visit_operand(ctx, bits, view(bb.terminator.discr), loc, false);
+    } else if tk == MIR_TERM_DROP {
+        if own_drop_before_store(ctx.body, view(bb.terminator)) {
+            // The drop of the old value before `place = ...` stores into it; the flag decides.
+            return;
+        }
+        let resolved = if bb.terminator.drop_is_explicit && hole_is_opener(ctx, view(bb.terminator.drop_place)) {
+            hole_resolve(ctx, view(bb.terminator.drop_place), 0)
+        } else {
+            0 as *mut MirPlace
+        };
+        if (resolved as usize) != 0 {
+            hole_check_use(ctx, bits as *const u64, unsafe { view(*resolved) }, own_span_copy(view(loc)));
+            let mut j: usize = 0;
+            while j < ctx.count {
+                let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, j) };
+                if hole_place_equal(unsafe { view(*(*e).place) }, unsafe { view(*resolved) }) {
+                    own_bit_set(bits, j);
+                }
+                j = j + 1;
+            }
+            hole_free_place(resolved);
+        } else {
+            hole_check_use(ctx, bits as *const u64, view(bb.terminator.drop_place), loc);
+        }
+    } else if tk == MIR_TERM_CALL {
+        hole_visit_operand(ctx, bits, view(bb.terminator.func), own_span_copy(view(loc)), false);
+        let mut a: usize = 0;
+        while a < bb.terminator.arg_count {
+            let arg = unsafe { mir_op_at(bb.terminator.args, a) };
+            unsafe { hole_visit_operand(ctx, bits, view(*arg), own_span_copy(view(loc)), true); }
+            a = a + 1;
+        }
+        hole_assign(ctx, bits, view(bb.terminator.destination), loc);
+    } else if tk == MIR_TERM_SUSPEND {
+        hole_check_use(ctx, bits as *const u64, view(bb.terminator.drop_place), own_span_copy(view(loc)));
+        let mut j: usize = 0;
+        while j < ctx.count {
+            if hole_is_open(bits as *const u64, j) {
+                let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, j) };
+                hole_report(ctx, e, 2u8, own_span_copy(view(loc)));
+                break;
+            }
+            j = j + 1;
+        }
+        hole_assign(ctx, bits, view(bb.terminator.destination), loc);
+    } else if tk == MIR_TERM_ASSERT {
+        hole_visit_operand(ctx, bits, view(bb.terminator.cond), loc, false);
+    } else if tk == MIR_TERM_RETURN {
+        let mut j: usize = 0;
+        while j < ctx.count {
+            if hole_is_open(bits as *const u64, j) {
+                let e: *mut HoleEntry = unsafe { hole_entry_at(ctx.entries, j) };
+                hole_report(ctx, e, 1u8, own_span_copy(view(loc)));
+                break;
+            }
+            j = j + 1;
+        }
+    }
+}
+
+fn own_check_mut_view_holes(it: *const HirItem, body: view<MirBody>, thir: view<Thir>, sink: mut_view<DiagSink>, str_in: view<StrInterner>) {
+    // An `unsafe fn` may re-initialise through raw pointers (std `mem.swap`); its author
+    // carries the hole rule, as for raw-pointer places (SPEC-50).
+    if body.bb_count == 0 || sink.errors > 0 || ((it as usize) != 0 && (unsafe { (*it).is_unsafe })) {
+        return;
+    }
+    let mut ctx = HoleCtx {
+        entries: 0 as *mut HoleEntry,
+        count: 0,
+        cap: 0,
+        body: unsafe { address_of(*body) },
+        thir: unsafe { address_of(*thir) },
+        str_in: unsafe { address_of(*str_in) },
+        sink: unsafe { address_of_mut(*sink) },
+        report: false,
+    };
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        b = b + 1;
+        let mut i: usize = 0;
+        while i < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+            i = i + 1;
+            let loc = unsafe { own_span_copy(view((*st).location)) };
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN {
+                if !hole_is_scrutinee_copy(view(ctx), unsafe { view(*st) }) {
+                    unsafe { hole_collect_rvalue(mut_view(ctx), view((*st).rvalue), loc); }
+                }
+            } else if (unsafe { (*st).kind }) == MIR_STMT_DROP {
+                if hole_is_opener(view(ctx), unsafe { view((*st).place) }) {
+                    let resolved = hole_resolve(view(ctx), unsafe { view((*st).place) }, 0);
+                    if (resolved as usize) != 0 {
+                        hole_collect_place(mut_view(ctx), resolved, loc);
+                    }
+                }
+            }
+        }
+        if unsafe { (*bb).has_terminator } {
+            let tk = unsafe { (*bb).terminator.kind };
+            let loc = unsafe { own_span_copy(view((*bb).terminator.location)) };
+            if tk == MIR_TERM_CALL {
+                let mut a: usize = 0;
+                while a < (unsafe { (*bb).terminator.arg_count }) {
+                    let arg = unsafe { mir_op_at((*bb).terminator.args, a) };
+                    unsafe { hole_collect_operand(mut_view(ctx), view(*arg), own_span_copy(view(loc))); }
+                    a = a + 1;
+                }
+            } else if tk == MIR_TERM_DROP && (unsafe { (*bb).terminator.drop_is_explicit }) {
+                if hole_is_opener(view(ctx), unsafe { view((*bb).terminator.drop_place) }) {
+                    let resolved = hole_resolve(view(ctx), unsafe { view((*bb).terminator.drop_place) }, 0);
+                    if (resolved as usize) != 0 {
+                        hole_collect_place(mut_view(ctx), resolved, loc);
+                    }
+                }
+            }
+        }
+    }
+    if ctx.count == 0 {
+        return;
+    }
+    let words: usize = ((ctx.count + ctx.count) + 63usize) >> 6usize;
+    let rows = unsafe { heap_alloc(mul_usize(body.bb_count + 1, words << 3usize), 8) } as *mut u64;
+    let reach = unsafe { heap_alloc(body.bb_count, 1) };
+    let mut i: usize = 0;
+    while i < mul_usize(body.bb_count + 1, words) {
+        unsafe { *own_u64_at_mut(rows, i) = 0u64; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < body.bb_count {
+        unsafe { *(reach + i) = 0u8; }
+        i = i + 1;
+    }
+    unsafe { *reach = 1u8; }
+    let now = unsafe { own_u64_at_mut(rows, mul_usize(body.bb_count, words)) };
+    let mut again = true;
+    while again {
+        again = false;
+        b = 0;
+        while b < body.bb_count {
+            if (unsafe { *(reach + b) }) != 0u8 {
+                let bb = unsafe { mir_bb_at(body.bbs, b) };
+                let from = unsafe { own_u64_at_mut(rows, mul_usize(b, words)) };
+                i = 0;
+                while i < words {
+                    unsafe { *own_u64_at_mut(now, i) = *own_u64_at_mut(from, i); }
+                    i = i + 1;
+                }
+                unsafe { hole_visit_bb(view(ctx), now, view(*bb)); }
+                if unsafe { (*bb).has_terminator } {
+                    let n_succ = unsafe { own_term_succ_count(view((*bb).terminator)) };
+                    i = 0;
+                    while i < n_succ {
+                        let sb = (unsafe { own_term_succ_at(view((*bb).terminator), i) }) as usize;
+                        if sb < body.bb_count {
+                            if (unsafe { *(reach + sb) }) == 0u8 {
+                                unsafe { *(reach + sb) = 1u8; }
+                                again = true;
+                            }
+                            let to = unsafe { own_u64_at_mut(rows, mul_usize(sb, words)) };
+                            let mut w: usize = 0;
+                            while w < words {
+                                unsafe {
+                                    let was = *own_u64_at_mut(to, w);
+                                    let all = was | *own_u64_at_mut(now, w);
+                                    if all != was {
+                                        *own_u64_at_mut(to, w) = all;
+                                        again = true;
+                                    }
+                                }
+                                w = w + 1;
+                            }
+                        }
+                        i = i + 1;
+                    }
+                }
+            }
+            b = b + 1;
+        }
+    }
+    ctx.report = true;
+    b = 0;
+    while b < body.bb_count && sink.errors == 0 {
+        if (unsafe { *(reach + b) }) != 0u8 {
+            let bb = unsafe { mir_bb_at(body.bbs, b) };
+            let from = unsafe { own_u64_at_mut(rows, mul_usize(b, words)) };
+            i = 0;
+            while i < words {
+                unsafe { *own_u64_at_mut(now, i) = *own_u64_at_mut(from, i); }
+                i = i + 1;
+            }
+            unsafe { hole_visit_bb(view(ctx), now, view(*bb)); }
+        }
+        b = b + 1;
+    }
+    unsafe {
+        heap_free(rows as *mut u8, mul_usize(body.bb_count + 1, words << 3usize), 8);
+        heap_free(reach, body.bb_count, 1);
+        if ctx.cap > 0 {
+            let mut ei: usize = 0;
+            while ei < ctx.count {
+                let e: *mut HoleEntry = hole_entry_at(ctx.entries, ei);
+                hole_free_place((*e).place);
+                ei = ei + 1;
+            }
+            heap_free(ctx.entries as *mut u8, mul_usize(ctx.cap, size_of<HoleEntry>()), align_of<HoleEntry>());
+        }
+    }
+}
+
 fn own_check_init_in_scope(
     it: *const HirItem,
     body: mut_view<MirBody>,
@@ -3792,9 +4550,9 @@ fn own_check_init_in_scope(
 
     if found_error {
         own_check_exact_fallback(
-            body,
+            mut_view(*body),
             thir,
-            sink,
+            mut_view(*sink),
             ctx as *const PathCtx,
             arg_count,
             rpo_post as *const u32,
@@ -3802,6 +4560,9 @@ fn own_check_init_in_scope(
             rpo_len,
             unsafe { address_of(*str_in) }
         );
+    }
+    if sink.errors == 0 {
+        own_check_mut_view_holes(it, view(*body), thir, mut_view(*sink), str_in);
     }
 
     unsafe {

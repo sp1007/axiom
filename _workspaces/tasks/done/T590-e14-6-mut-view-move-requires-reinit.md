@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T589]
 priority: 11
-status: todo
-attempts: 0
-paths: [compiler/own, compiler/mir/drop.ax, compiler/mir/builder.ax, std, tests/run/mut_view_hole, tests/ui/mut_view_hole]
+status: done
+attempts: 1
+paths: [compiler/own, compiler/mir/drop.ax, compiler/mir/builder.ax, std, tests/run/mut_view_hole, tests/ui/mut_view_hole, tests/run/own_mut_view_fields, tests/windows-only.list, tests/run/unsafe/oracle_ub_alias]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-12-drop.md, spec/SPEC-54-panic-unwinding.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: []
 timeout_min: 300
+started: 2026-12-29 20:55:36
+finished: 2026-12-29 22:00:34
 ---
 # T590 — E14.6 — A move out of a `mut_view` place must be re-initialised on every path; unwinding with an open hole aborts
 
@@ -58,3 +60,7 @@ fn g4(p: mut_view<S>) { p.r = boom(p.r); }                                // boo
 
 ## Log
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
+- 2026-12-29 20:55:36 started (attempt 1) T590-impl
+- 2026-12-30 architect unblock: paths extended for the violating old test and windows-only entries; check stays.
+- 2026-12-30 architect: QA FAIL on old peek<T> test missed by T589; paths extended, check stays.
+- 2026-12-29 22:00:34 accepted by QA -> done

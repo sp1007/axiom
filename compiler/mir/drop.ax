@@ -1094,6 +1094,9 @@ struct ViewDropEntry {
     place: MirPlace,
     key_proj_count: usize,
     flag_local_v: u32,
+    // T590: a real move out of the place (not a scrutinee-holder copy) can leave a hole in a
+    // `mut_view`; unwinding while its flag is clear aborts (AXS-CAP-012 rule 3).
+    hole: bool,
 }
 
 struct ViewDropFlags {
@@ -1201,13 +1204,17 @@ fn drop_view_flags_add(
     vdf: mut_view<ViewDropFlags>,
     arena: mut_view<Arena>,
     place: view<MirPlace>,
-    klen: usize
+    klen: usize,
+    hole: bool
 ) {
     let mut i: usize = 0;
     while i < vdf.count {
         let e = unsafe { drop_view_entry_at(vdf.entries, i) };
         let ek = unsafe { (*e).key_proj_count };
         if ek == klen && (unsafe { drop_view_proj_prefix(view((*e).place), ek, place, klen) }) {
+            if hole {
+                unsafe { (*e).hole = true; }
+            }
             return;
         }
         i = i + 1;
@@ -1230,6 +1237,7 @@ fn drop_view_flags_add(
         mir_copy_place(mut_view((*slot).place), place);
         (*slot).key_proj_count = klen;
         (*slot).flag_local_v = 0u32;
+        (*slot).hole = hole;
     }
     vdf.count = vdf.count + 1;
 }
@@ -1243,7 +1251,8 @@ fn drop_collect_view_place(
     cache: *mut DropNeedsCache,
     place: view<MirPlace>,
     vdf: mut_view<ViewDropFlags>,
-    arena: mut_view<Arena>
+    arena: mut_view<Arena>,
+    hole: bool
 ) {
     let klen = drop_place_view_key_len(body, thir, place);
     if klen == 0 {
@@ -1251,7 +1260,7 @@ fn drop_collect_view_place(
     }
     let pty = mir_drop_place_type(body, thir, place);
     if mir_type_needs_drop_cached(pty, thir, hir, db, str_in, cache) {
-        drop_view_flags_add(mut_view(*vdf), mut_view(*arena), place, klen);
+        drop_view_flags_add(mut_view(*vdf), mut_view(*arena), place, klen, hole);
     }
 }
 
@@ -1264,13 +1273,14 @@ fn drop_collect_view_operand(
     cache: *mut DropNeedsCache,
     op: view<MirOperand>,
     vdf: mut_view<ViewDropFlags>,
-    arena: mut_view<Arena>
+    arena: mut_view<Arena>,
+    hole: bool
 ) {
     if op.kind != MIR_OP_MOVE && op.kind != MIR_OP_COPY {
         return;
     }
     if op.place.proj_count > 0 {
-        drop_collect_view_place(body, thir, hir, db, str_in, cache, view(op.place), mut_view(*vdf), mut_view(*arena));
+        drop_collect_view_place(body, thir, hir, db, str_in, cache, view(op.place), mut_view(*vdf), mut_view(*arena), hole);
     }
 }
 
@@ -1283,27 +1293,114 @@ fn drop_collect_view_rvalue(
     cache: *mut DropNeedsCache,
     rv: view<MirRvalue>,
     vdf: mut_view<ViewDropFlags>,
-    arena: mut_view<Arena>
+    arena: mut_view<Arena>,
+    hole: bool
 ) {
     if rv.kind == MIR_RVALUE_USE || rv.kind == MIR_RVALUE_CAST || rv.kind == MIR_RVALUE_UNARY_OP {
-        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.use_op), mut_view(*vdf), mut_view(*arena));
+        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.use_op), mut_view(*vdf), mut_view(*arena), hole);
     } else if rv.kind == MIR_RVALUE_REPEAT {
-        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.use_op), mut_view(*vdf), mut_view(*arena));
+        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.use_op), mut_view(*vdf), mut_view(*arena), hole);
         if (rv.repeat_count_op as usize) != 0 {
             unsafe {
-                drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(*rv.repeat_count_op), mut_view(*vdf), mut_view(*arena));
+                drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(*rv.repeat_count_op), mut_view(*vdf), mut_view(*arena), hole);
             }
         }
     } else if rv.kind == MIR_RVALUE_BINARY_OP || rv.kind == MIR_RVALUE_OVERFLOWS_BINARY_OP {
-        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.lhs), mut_view(*vdf), mut_view(*arena));
-        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.rhs), mut_view(*vdf), mut_view(*arena));
+        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.lhs), mut_view(*vdf), mut_view(*arena), hole);
+        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(rv.rhs), mut_view(*vdf), mut_view(*arena), hole);
     } else if rv.kind == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rv.kind) {
         let mut i: usize = 0;
         while i < rv.operand_count {
             let op = unsafe { mir_op_at(rv.operands, i) };
             unsafe {
-                drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(*op), mut_view(*vdf), mut_view(*arena));
+                drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(*op), mut_view(*vdf), mut_view(*arena), hole);
             }
+            i = i + 1;
+        }
+    }
+}
+
+// T590: `stmt` copies the matched value into its scrutinee holder for inspection; that copy
+// moves nothing out of the `mut_view` (a by-value binding use is a separate operand).
+fn drop_is_scrutinee_holder_copy(body: view<MirBody>, stmt: view<MirStmt>) -> bool {
+    if stmt.kind != MIR_STMT_ASSIGN || stmt.rvalue.kind != MIR_RVALUE_USE || stmt.place.proj_count != 0 {
+        return false;
+    }
+    let lv = stmt.place.local.v as usize;
+    if lv >= body.local_count {
+        return false;
+    }
+    let decl = unsafe { mir_local_at(body.locals, lv) };
+    (unsafe { (*decl).const_sym.v }) == MIR_SCRUTINEE_TEMP
+}
+
+
+// T590: an extraction from a scrutinee temporary (`let Option.Some(z) = q`) moves the payload
+// out of the place the temporary was copied from; mark that place's flag as a hole flag, so
+// unwinding before the re-assign aborts even though the holder copy itself moved nothing.
+fn drop_place_has_downcast(place: view<MirPlace>) -> bool {
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        if (unsafe { (*mir_proj_at(place.projs, i)).kind }) == MIR_PROJ_DOWNCAST {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn drop_local_copy_src(body: view<MirBody>, local: u32, out: mut_view<MirPlace>) -> bool {
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        b = b + 1;
+        let mut i: usize = 0;
+        while i < (unsafe { (*bb).stmt_count }) {
+            let st = unsafe { mir_stmt_at((*bb).stmts, i) };
+            i = i + 1;
+            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN && (unsafe { (*st).place.local.v }) == local &&
+               (unsafe { (*st).place.proj_count }) == 0 && (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_USE &&
+               ((unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_COPY ||
+                (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_MOVE) {
+                mir_copy_place(out, unsafe { view((*st).rvalue.use_op.place) });
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn drop_mark_operand_extraction(body: view<MirBody>, vdf: mut_view<ViewDropFlags>, op: view<MirOperand>) {
+    if (op.kind != MIR_OP_COPY && op.kind != MIR_OP_MOVE) || !drop_place_has_downcast(view(op.place)) {
+        return;
+    }
+    let mut src = mir_local_place(0u32);
+    if !drop_local_copy_src(body, op.place.local.v, mut_view(src)) || src.proj_count == 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < vdf.count {
+        let e = unsafe { drop_view_entry_at(vdf.entries, i) };
+        if (unsafe { (*e).place.local.v }) == src.local.v &&
+           (unsafe { drop_view_proj_prefix(view((*e).place), (*e).key_proj_count, view(src), src.proj_count) } ||
+            unsafe { drop_view_proj_prefix(view(src), src.proj_count, view((*e).place), (*e).key_proj_count) }) {
+            unsafe { (*e).hole = true; }
+        }
+        i = i + 1;
+    }
+}
+
+fn drop_mark_rvalue_extractions(body: view<MirBody>, vdf: mut_view<ViewDropFlags>, rv: view<MirRvalue>) {
+    if rv.kind == MIR_RVALUE_USE || rv.kind == MIR_RVALUE_CAST || rv.kind == MIR_RVALUE_UNARY_OP || rv.kind == MIR_RVALUE_REPEAT {
+        drop_mark_operand_extraction(body, mut_view(*vdf), view(rv.use_op));
+    } else if rv.kind == MIR_RVALUE_BINARY_OP || rv.kind == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+        drop_mark_operand_extraction(body, mut_view(*vdf), view(rv.lhs));
+        drop_mark_operand_extraction(body, mut_view(*vdf), view(rv.rhs));
+    } else if rv.kind == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rv.kind) {
+        let mut i: usize = 0;
+        while i < rv.operand_count {
+            let op = unsafe { mir_op_at(rv.operands, i) };
+            unsafe { drop_mark_operand_extraction(body, mut_view(*vdf), view(*op)); }
             i = i + 1;
         }
     }
@@ -1328,7 +1425,7 @@ fn drop_collect_view_flags(
             let stmt = unsafe { mir_stmt_at((*bb).stmts, s) };
             if (unsafe { (*stmt).kind }) == MIR_STMT_ASSIGN {
                 unsafe {
-                    drop_collect_view_rvalue(body, thir, hir, db, str_in, cache, view((*stmt).rvalue), mut_view(*vdf), mut_view(*arena));
+                    drop_collect_view_rvalue(body, thir, hir, db, str_in, cache, view((*stmt).rvalue), mut_view(*vdf), mut_view(*arena), !drop_is_scrutinee_holder_copy(body, view(*stmt)));
                 }
             }
             s = s + 1;
@@ -1337,11 +1434,11 @@ fn drop_collect_view_flags(
             let tk = unsafe { (*bb).terminator.kind };
             if tk == MIR_TERM_SWITCH_INT {
                 unsafe {
-                    drop_collect_view_operand(body, thir, hir, db, str_in, cache, view((*bb).terminator.discr), mut_view(*vdf), mut_view(*arena));
+                    drop_collect_view_operand(body, thir, hir, db, str_in, cache, view((*bb).terminator.discr), mut_view(*vdf), mut_view(*arena), false);
                 }
             } else if tk == MIR_TERM_CALL {
                 unsafe {
-                    drop_collect_view_operand(body, thir, hir, db, str_in, cache, view((*bb).terminator.func), mut_view(*vdf), mut_view(*arena));
+                    drop_collect_view_operand(body, thir, hir, db, str_in, cache, view((*bb).terminator.func), mut_view(*vdf), mut_view(*arena), false);
                 }
                 let ac = unsafe { (*bb).terminator.arg_count };
                 let args = unsafe { (*bb).terminator.args };
@@ -1349,22 +1446,62 @@ fn drop_collect_view_flags(
                 while a < ac {
                     let arg = unsafe { mir_op_at(args, a) };
                     unsafe {
-                        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(*arg), mut_view(*vdf), mut_view(*arena));
+                        drop_collect_view_operand(body, thir, hir, db, str_in, cache, view(*arg), mut_view(*vdf), mut_view(*arena), true);
                     }
                     a = a + 1;
                 }
             } else if tk == MIR_TERM_ASSERT {
                 unsafe {
-                    drop_collect_view_operand(body, thir, hir, db, str_in, cache, view((*bb).terminator.cond), mut_view(*vdf), mut_view(*arena));
+                    drop_collect_view_operand(body, thir, hir, db, str_in, cache, view((*bb).terminator.cond), mut_view(*vdf), mut_view(*arena), false);
                 }
             } else if tk == MIR_TERM_DROP && (unsafe { (*bb).terminator.drop_is_explicit }) {
                 unsafe {
-                    drop_collect_view_place(body, thir, hir, db, str_in, cache, view((*bb).terminator.drop_place), mut_view(*vdf), mut_view(*arena));
+                    drop_collect_view_place(body, thir, hir, db, str_in, cache, view((*bb).terminator.drop_place), mut_view(*vdf), mut_view(*arena), true);
                 }
             }
         }
         b = b + 1;
     }
+    b = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < sc {
+            let stmt = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*stmt).kind }) == MIR_STMT_ASSIGN {
+                unsafe {
+                    drop_mark_rvalue_extractions(body, mut_view(*vdf), view((*stmt).rvalue));
+                }
+            }
+            s = s + 1;
+        }
+        if unsafe { (*bb).has_terminator } && (unsafe { (*bb).terminator.kind }) == MIR_TERM_CALL {
+            let ac = unsafe { (*bb).terminator.arg_count };
+            let args = unsafe { (*bb).terminator.args };
+            let mut a: usize = 0;
+            while a < ac {
+                let arg = unsafe { mir_op_at(args, a) };
+                unsafe {
+                    drop_mark_operand_extraction(body, mut_view(*vdf), view(*arg));
+                }
+                a = a + 1;
+            }
+        }
+        b = b + 1;
+    }
+}
+
+fn drop_vdf_has_hole(vdf: view<ViewDropFlags>) -> bool {
+    let mut i: usize = 0;
+    while i < vdf.count {
+        let e = unsafe { drop_view_entry_at(vdf.entries, i) };
+        if (unsafe { (*e).hole }) && (unsafe { (*e).flag_local_v }) != 0u32 {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
 }
 
 fn drop_vdf_has_local(vdf: view<ViewDropFlags>, local_v: u32) -> bool {
@@ -4199,7 +4336,7 @@ pub fn mir_drop_elaborate(
     //     `STATE_PANICKED` before running original code, so the future's drop glue drops nothing afterwards); the
     //     sub-future `poll` call of a suspension point is the exception (`drop_async_is_subfuture_poll`).
     if thir.interner.panic_strategy == TY_PANIC_UNWIND && !body.is_no_panic {
-        let needs_cleanup = flag_count > 0 || sdf.root_count > 0 || body.is_ffi_boundary;
+        let needs_cleanup = flag_count > 0 || sdf.root_count > 0 || body.is_ffi_boundary || drop_vdf_has_hole(view(vdf));
         if needs_cleanup && body.bb_count > 0 {
             let orig_bb_count = body.bb_count;
             let term_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
@@ -4249,6 +4386,50 @@ pub fn mir_drop_elaborate(
                     }
                     li = li + 1;
                 }
+            }
+
+            // T590 (AXS-CAP-012 rule 3): unwinding out with a hole open in a `mut_view`
+            // aborts before any cleanup drop, because the owner in a caller would drop the
+            // moved value again. The view drop flag of the place is clear exactly then; no
+            // cost on the normal path.
+            if drop_vdf_has_hole(view(vdf)) {
+                if dp_abort_v == 0u32 {
+                    let dp_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
+                    let dp_ptr = unsafe { mir_bb_at(body.bbs, dp_bb.v as usize) };
+                    unsafe {
+                        mir_term_zero(mut_view((*dp_ptr).terminator), MIR_TERM_UNREACHABLE);
+                        (*dp_ptr).has_terminator = true;
+                        (*dp_ptr).cleanup_kind = MIR_CLEANUP_DOUBLE_PANIC_ABORT;
+                    }
+                    dp_abort_v = dp_bb.v;
+                }
+                let mut hole_head_v = cleanup_head_v;
+                let mut vi: usize = vdf.count;
+                while vi > 0 {
+                    vi = vi - 1;
+                    let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
+                    if (unsafe { (*e).hole }) && (unsafe { (*e).flag_local_v }) != 0u32 {
+                        let flag_v = unsafe { (*e).flag_local_v };
+                        let chk_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
+                        let values = arena_alloc_raw(mut_view(*arena), size_of<u64>(), align_of<u64>()) as *mut u64;
+                        let targets = arena_alloc_raw(mut_view(*arena), size_of<MirBbId>(), align_of<MirBbId>()) as *mut MirBbId;
+                        unsafe {
+                            *values = 0u64;
+                            (*targets).v = dp_abort_v;
+                            let chk_ptr = mir_bb_at(body.bbs, chk_bb.v as usize);
+                            mir_term_zero(mut_view((*chk_ptr).terminator), MIR_TERM_SWITCH_INT);
+                            mir_operand_zero(mut_view((*chk_ptr).terminator.discr), MIR_OP_COPY);
+                            mir_place_reset_u32(mut_view((*chk_ptr).terminator.discr.place), flag_v);
+                            (*chk_ptr).terminator.values = values;
+                            (*chk_ptr).terminator.targets = targets;
+                            (*chk_ptr).terminator.switch_count = 1;
+                            (*chk_ptr).terminator.otherwise.v = hole_head_v;
+                            (*chk_ptr).has_terminator = true;
+                        }
+                        hole_head_v = chk_bb.v;
+                    }
+                }
+                cleanup_head_v = hole_head_v;
             }
 
             let mut bi: usize = 0;
