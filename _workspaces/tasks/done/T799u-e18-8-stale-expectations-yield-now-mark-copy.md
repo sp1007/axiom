@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T651j, T595]
 priority: 12
-status: todo
-attempts: 0
-paths: [tests/perf/typeck_scaling/qa_linux_first_error.py, tests/perf/own_scaling/own_wave2_subtimers_and_scaling.py]
+status: done
+attempts: 1
+paths: [tests/perf/typeck_scaling/qa_linux_first_error.py, tests/perf/own_scaling/own_wave2_subtimers_and_scaling.py, _workspaces/baseline-failures.txt]
 locks: [_workspaces/baseline-failures.txt]
 spec: [spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md]
 covers: [REQ-TST-046]
+started: 2026-12-29 01:27:15
+finished: 2026-12-29 01:45:35
 ---
 # T799u — E18.8 — Update two stale perf tests (`yield_now` works on Linux, `mark_copy` sub-timer)
 
@@ -40,3 +42,6 @@ Two tests expect behaviour that accepted tasks changed. Update the expectation a
 
 ## Log
 - 2026-12-28 created by axiom-architect (full sweep 18, HEAD df6737fc; `_workspaces/reports/fullrun-18.md`)
+- 2026-12-29 01:27:15 started (attempt 1) T799u-impl
+- 2026-12-29 architect: both tests pass again, so their two baseline lines are removed in this task; paths extended with _workspaces/baseline-failures.txt.
+- 2026-12-29 01:45:35 accepted by QA -> done

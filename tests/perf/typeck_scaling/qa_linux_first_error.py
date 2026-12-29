@@ -10,34 +10,39 @@ import sys
 
 # Function values in static tables pass the MIR reach check and are refused by the pass over the object, which stops at
 # the first one.
-TABLES = """use std.thread.yield_now
+# `aio_*` intrinsics are still refused for x86_64-linux (T651j made `std.thread.yield_now` work there, and foreign
+# `extern "C"` declarations are allowed since T066), so they are the refused operation both cases reach.
+TABLES = """use std.core.host.aio_create
+use std.core.host.aio_destroy
 
-extern "C" {
-    fn puts(s: *const u8) -> i32
-}
+static T: [2]fn() -> i64 = [aio_create, aio_create]
 
-static A: [3]unsafe extern "C" fn(*const u8) -> i32 = [puts, puts, puts]
-
-static T: [2]fn() = [yield_now, yield_now]
+static U: [2]fn(i64) -> i64 = [aio_destroy, aio_destroy]
 
 fn main() -> i32 {
-    T[0]()
-    T[1]()
-    let _t = A
+    let _x = T[0]()
+    let _y = T[1]()
+    let _z = U[0](0i64)
     0
 }
 """
 
-REPEAT = """use std.thread.yield_now
+# The refused operation is named once, in `make_reactor`; the repeat arrays in `a` and `b` both reach it. The pass
+# must report that first reference once, not the second function's reference to it.
+REPEAT = """use std.core.host.aio_create
+
+fn make_reactor() -> i64 {
+    aio_create()
+}
 
 fn a() {
-    let t = [yield_now; 3]
-    t[0]()
+    let t = [make_reactor; 3]
+    let _x = t[0]()
 }
 
 fn b() {
-    let t = [yield_now; 2]
-    t[1]()
+    let t = [make_reactor; 2]
+    let _x = t[1]()
 }
 
 fn main() -> i32 {
@@ -49,8 +54,8 @@ fn main() -> i32 {
 
 # name -> (source, text of the first error, its place, text that must not appear)
 CASES = {
-    "tables": (TABLES, "`puts`", ":7:1", "thread"),
-    "repeat": (REPEAT, "`yield_now`", ":8:1", ".ax:4:"),
+    "tables": (TABLES, "`aio_create`", ":4:1", "aio_destroy"),
+    "repeat": (REPEAT, "`aio_create`", ":4:5", ".ax:13:"),
 }
 
 

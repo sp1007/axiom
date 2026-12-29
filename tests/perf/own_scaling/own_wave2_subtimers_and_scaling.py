@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """T493 perf/correctness guard:
-1. Verifies `--time-passes` preserves all 9 top-level `time:` lines unchanged and emits all 9
+1. Verifies `--time-passes` preserves all 9 top-level `time:` lines unchanged and emits all 10
    `time-own:` sub-timers (`unsafe`, `async`, `mir_build`, `verify_mir`, `own_cap`, `own_init`,
-   `verify_own`, `mir_drop`, `own_rest`) immediately after `time: own` with sum matching `time: own`.
+   `verify_own`, `mir_drop`, `mark_copy`, `own_rest`) immediately after `time: own` with sum matching `time: own`.
 2. Stresses intra-procedural `own_cap_check` (compact capability-slot bitset) and `own_check`
    (1-bit definite-ownership bitset + iterative RPO) on a single large function with many locals,
    branches, loops, partial struct moves, and `view`/`mut_view` borrows at N and 4*N blocks:
@@ -23,7 +23,7 @@ EXPECTED_TOP = [
 ]
 EXPECTED_OWN_SUB = [
     "unsafe", "async", "mir_build", "verify_mir",
-    "own_cap", "own_init", "verify_own", "mir_drop", "own_rest",
+    "own_cap", "own_init", "verify_own", "mir_drop", "mark_copy", "own_rest",
 ]
 
 TOP_RE = re.compile(r"^time:\s+(\w+)\s+([0-9]+\.[0-9]{4})s$")
