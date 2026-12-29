@@ -21,7 +21,8 @@ finished: 2026-12-29 09:56:41
 Tier-2 sweep 2026-12-29 (T313): reduced_compiler, fixedpoint, stage1_bootstrap,
 obj_link_driver e2e/cli_edges/smoke fail on Linux. Diagnose each: real bug vs platform
 classification with evidence.
-Acceptance: named ids green or honestly classified, QA PASS.
+## Acceptance
+- [x] Named ids green or honestly classified; QA PASS.
 ## Log
 - 2026-12-29 created by architect from T313 round 1.
 - 2026-12-29 09:20:35 started (attempt 1) T442b-impl

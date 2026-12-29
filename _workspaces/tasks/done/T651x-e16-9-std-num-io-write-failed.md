@@ -20,7 +20,8 @@ finished: 2026-12-29 08:20:59
 # T651x — std/num IO write failed
 Tier-2 sweep 2026-12-29 (T313): 21 std/num tests fail AX_IO_WRITE_FAILED on Linux.
 Diagnose real cause (compiler/driver/fixture), fix, no weakening.
-Acceptance: std/num suite green on Linux, QA PASS.
+## Acceptance
+- [x] std/num suite green on Linux; QA PASS.
 ## Log
 - 2026-12-29 created by architect from T313 round 1.
 - 2026-12-29 08:07:42 started (attempt 1) T651x-impl

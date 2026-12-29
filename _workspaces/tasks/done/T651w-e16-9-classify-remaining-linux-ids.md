@@ -22,8 +22,9 @@ Tier-2 sweep 2026-12-29 (T313): 10815 total, 100 FAIL, incl ~57 selfhost bundle 
 legs `@link("kernel32")` and windows-named std tests, plus stale baseline
 `perf/build_scaling/build_scaling_o1.test` now passing (remove line).
 Classify mode-scoped windows-only with lifting task T659, interp legs keep running.
-Acceptance: named ids exit 0 on Linux, simulated gate green, QA PASS. No baseline additions
-without fix task; no cap weakening.
+## Acceptance
+- [x] Named ids exit 0 on Linux; simulated gate green; QA PASS.
+- [x] No baseline additions without fix task; no cap weakening.
 ## Log
 - 2026-12-29 created by architect from T313 round 1.
 - 2026-12-29 07:50:37 started (attempt 1) T651w-impl
