@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T651u]
 priority: 5
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/driver, tests/build/low_memory]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-29 06:21:53
+finished: 2026-12-29 06:42:07
 ---
 # T651v — E16.9 — --low-memory std resolution
 
@@ -33,3 +35,5 @@ error[AX_NAME_UNRESOLVED_IMPORT]: use path does not name an existing item or mod
 
 ## Log
 - 2026-12-29 created by architect from CI hosted log.
+- 2026-12-29 06:21:53 started (attempt 1) T651v-impl
+- 2026-12-29 06:42:07 accepted by QA -> done
