@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T589]
 priority: 5
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/own, tests/run/parity/mir_builder]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-29 22:28:06
+finished: 2026-12-29 22:35:41
 ---
 # T589z — assign through mut_view slice
 CI hosted 2026-12-30: 9402 total, 9389 pass, 9 fail. Bootstrap passed.
@@ -26,3 +28,5 @@ mut_view is a write, not a move-out. Fix root cause, keep move-out check.
 - [ ] Both tests pass all legs; move-out-of-view still blocked; QA PASS; CI green.
 ## Log
 - 2026-12-30 created by architect from CI log.
+- 2026-12-29 22:28:06 started (attempt 1) T589z-impl
+- 2026-12-29 22:35:41 accepted by QA -> done
