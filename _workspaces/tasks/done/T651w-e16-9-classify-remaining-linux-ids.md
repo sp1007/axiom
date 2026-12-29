@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T651u]
 priority: 5
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tests/windows-only.list, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-29 07:50:37
+finished: 2026-12-29 08:07:37
 ---
 # T651w — Classify remaining Linux ids
 Tier-2 sweep 2026-12-29 (T313): 10815 total, 100 FAIL, incl ~57 selfhost bundle native
@@ -24,3 +26,5 @@ Acceptance: named ids exit 0 on Linux, simulated gate green, QA PASS. No baselin
 without fix task; no cap weakening.
 ## Log
 - 2026-12-29 created by architect from T313 round 1.
+- 2026-12-29 07:50:37 started (attempt 1) T651w-impl
+- 2026-12-29 08:07:37 accepted by QA -> done
