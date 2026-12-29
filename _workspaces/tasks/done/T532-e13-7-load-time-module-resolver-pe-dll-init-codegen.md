@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528, T531, T751]
 priority: 11
-status: todo
-attempts: 0
-paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/module_rel_dll]
+status: done
+attempts: 1
+paths: [compiler/lir, compiler/target/x64, compiler/obj, compiler/link, tests/link/module_rel_dll, compiler/driver/stages/objemit.ax, compiler/opt, compiler/mir]
 spec: [spec/SPEC-56-module-relative-bindings.md, spec/decisions/ADR-0001-fixed-address-declarations.md, 0187, 0104, tasks/0336]
 covers: [REQ-OWNER-005, REQ-FFI-119]
+started: 2026-12-29 04:47:42
+finished: 2026-12-29 05:32:21
 ---
 # T532 — E13.7 — Load-time module resolver, indirect slot codegen & PE DLL/EXE initialiser failure hooks (REQ-OWNER-005)
 
@@ -40,3 +42,6 @@ Lower `image("mod") + offset` and `image_self() + offset` module-relative bindin
 ## Log
 - 2026-11-03 02:06:00 created by T213 (P13 phase planning)
 - 2026-12-26 orchestrator: priority -> 15 (owner request: close near-complete P13 phase early)
+- 2026-12-29 04:47:42 started (attempt 1) T532-impl
+- 2026-12-29 architect: impl BLOCKED on objemit pipe_visit_body_operands not knowing rvalue kind 16; paths extended with objemit.ax plus compiler/opt and compiler/mir for sibling exhaustive switches.
+- 2026-12-29 05:32:21 accepted by QA -> done

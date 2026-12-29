@@ -43,6 +43,7 @@ use compiler.obj.coff.IMAGE_SCN_MEM_EXECUTE
 use compiler.obj.coff.IMAGE_SCN_MEM_READ
 use compiler.obj.coff.IMAGE_SCN_MEM_WRITE
 use compiler.obj.coff.IMAGE_REL_AMD64_REL32
+use compiler.obj.coff.IMAGE_REL_AMD64_ADDR64
 use compiler.obj.coff.IMAGE_REL_AMD64_ADDR32NB
 use compiler.obj.coff.IMAGE_REL_AMD64_SECREL
 use compiler.obj.coff.AX_RELOC_X86_64_TLSREL
@@ -688,6 +689,516 @@ pub fn linker_emit_unwind_runtime(ctx: mut_view<LinkerContext>, axiom_start_offs
         if (unsafe { (*rel).sec }) == text_sec && (unsafe { (*rel).offset }) == axiom_start_offset + 59u32 &&
            cstr_eq_str(unsafe { (*rel).sym_name }, { "main" }) {
             unsafe { (*rel).sym_name = guard_name; }
+        }
+        ri = ri + 1;
+    }
+}
+
+// --- T532 (SPEC-56 AXS-MOD-011/012): load-time module-relative bindings ---
+//
+// The LIR builder lowers `image("name")` to a call of `__ax_modbase$<hex of the UTF-8 name>` and
+// `image_self()` to the address of `__ImageBase`. After every input object and archive member is
+// loaded (and before `<dll>$<sym>` rewriting / import discovery), this pass synthesizes, for each
+// distinct referenced module:
+//   - an 8-byte zero slot `__ax_modslot$<hex>` in `.data`,
+//   - the UTF-16LE module name `__ax_modname$<hex>` in `.rdata`,
+//   - a stub `__ax_modbase$<hex>`: `mov rax, [rip + slot]; ret`,
+//   - one 24-byte descriptor `{slot_ptr, name_ptr, offset}` in the `.rdata` table
+//     `__ax_modrel_table`..`__ax_modrel_table_end` (ADDR64 relocations, so a rebased DLL gets
+//     DIR64 fixups), terminated by a zero entry,
+// and the resolver `__ax_resolve_module_bindings() -> bool`, which walks the table, resolves each
+// name with `GetModuleHandleW` (a null name resolves to `__ImageBase`), stores `base + offset`
+// into the slot, and returns false on the first module that is not loaded. In a DLL the
+// synthesized `_DllMainCRTStartup` calls it on `DLL_PROCESS_ATTACH` and returns FALSE when it
+// fails, so `LoadLibraryW` returns NULL; in an EXE a wrapper `__ax_modbase_start` replaces the
+// `axiom_start` call target, runs the resolver before `main`/`__ax_main_guard`, and returns exit
+// code 101 without running user code when a module is missing. Images with no module-relative
+// reference are left byte-identical. An input that already defines
+// `__ax_resolve_module_bindings` (the T751 hook) keeps its resolver and is responsible for
+// filling the slots.
+
+unsafe fn modrel_cstr_slot(base: *mut *const u8, idx: usize) -> *mut *const u8 {
+    ((base as usize) + coff_mul_usize(idx, size_of<*const u8>())) as *mut *const u8
+}
+
+fn modrel_hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8) as i32;
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return (c - 97u8 + 10u8) as i32;
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return (c - 65u8 + 10u8) as i32;
+    }
+    0i32 - 1i32
+}
+
+// True when `s` is `__ax_modbase$<non-empty even-length hex>`.
+fn modrel_is_modbase_sym(s: *const u8) -> bool {
+    if !cstr_starts_with_str(s, { "__ax_modbase$" }) {
+        return false;
+    }
+    let n = cstr_len(s);
+    if n <= 13 || ((n - 13) & 1) != 0 {
+        return false;
+    }
+    let mut i: usize = 13;
+    while i < n {
+        if modrel_hex_val(unsafe { *(s + i) }) < 0i32 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn modrel_define_global(ctx: mut_view<LinkerContext>, name: *const u8, sec: *mut MergedSection, offset: u32) {
+    let g: *mut GlobalSymbol = linker_add_global(mut_view(*ctx), name);
+    unsafe {
+        (*g).defined = true;
+        (*g).sec = sec;
+        (*g).offset = offset;
+        (*g).is_absolute = false;
+    }
+}
+
+// `__ax_modslot$<hex>` / `__ax_modname$<hex>` for a `__ax_modbase$<hex>` symbol name.
+fn modrel_sibling_name(ctx: mut_view<LinkerContext>, sym: *const u8, prefix: Str) -> *const u8 {
+    let bytes: view<[u8]> = unsafe { *(address_of(prefix) as *const view<[u8]>) };
+    let plen = len(bytes);
+    let hex_len = cstr_len(sym) - 13;
+    let mut buf = coff_buf_with_capacity(plen + hex_len + 1);
+    let mut i: usize = 0;
+    while i < plen {
+        coff_buf_put_u8(mut_view(buf), bytes[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < hex_len {
+        coff_buf_put_u8(mut_view(buf), unsafe { *(sym + 13 + i) });
+        i = i + 1;
+    }
+    let res = linker_dup_bytes(mut_view(*ctx), buf.ptr as *const u8, plen + hex_len);
+    coff_buf_free(mut_view(buf));
+    res
+}
+
+// Appends the UTF-16LE NUL-terminated form of the hex-decoded module name to `.rdata`; returns its offset.
+fn modrel_append_wide_name(rdata_sec: *mut MergedSection, sym: *const u8) -> u32 {
+    let hex_len = cstr_len(sym) - 13;
+    let byte_len = hex_len / 2;
+    let mut wide = coff_buf_with_capacity(byte_len * 2 + 2);
+    let mut i: usize = 0;
+    while i < byte_len {
+        let hi = modrel_hex_val(unsafe { *(sym + 13 + i * 2) }) as u32;
+        let lo = modrel_hex_val(unsafe { *(sym + 13 + i * 2 + 1) }) as u32;
+        let mut cp: u32 = hi * 16u32 + lo;
+        let mut adv: usize = 1;
+        if cp >= 0xC2u32 && cp < 0xE0u32 && i + 1 < byte_len {
+            let hi2 = modrel_hex_val(unsafe { *(sym + 13 + (i + 1) * 2) }) as u32;
+            let lo2 = modrel_hex_val(unsafe { *(sym + 13 + (i + 1) * 2 + 1) }) as u32;
+            let b2: u32 = hi2 * 16u32 + lo2;
+            if b2 >= 0x80u32 && b2 < 0xC0u32 {
+                cp = (cp & 0x1Fu32) * 64u32 + (b2 & 0x3Fu32);
+                adv = 2;
+            }
+        } else if cp >= 0xE0u32 && cp < 0xF0u32 && i + 2 < byte_len {
+            let hi2 = modrel_hex_val(unsafe { *(sym + 13 + (i + 1) * 2) }) as u32;
+            let lo2 = modrel_hex_val(unsafe { *(sym + 13 + (i + 1) * 2 + 1) }) as u32;
+            let hi3 = modrel_hex_val(unsafe { *(sym + 13 + (i + 2) * 2) }) as u32;
+            let lo3 = modrel_hex_val(unsafe { *(sym + 13 + (i + 2) * 2 + 1) }) as u32;
+            let b2: u32 = hi2 * 16u32 + lo2;
+            let b3: u32 = hi3 * 16u32 + lo3;
+            if b2 >= 0x80u32 && b2 < 0xC0u32 && b3 >= 0x80u32 && b3 < 0xC0u32 {
+                cp = (cp & 0x0Fu32) * 4096u32 + (b2 & 0x3Fu32) * 64u32 + (b3 & 0x3Fu32);
+                adv = 3;
+            }
+        } else if cp >= 0xF0u32 && cp < 0xF5u32 && i + 3 < byte_len {
+            let hi2 = modrel_hex_val(unsafe { *(sym + 13 + (i + 1) * 2) }) as u32;
+            let lo2 = modrel_hex_val(unsafe { *(sym + 13 + (i + 1) * 2 + 1) }) as u32;
+            let hi3 = modrel_hex_val(unsafe { *(sym + 13 + (i + 2) * 2) }) as u32;
+            let lo3 = modrel_hex_val(unsafe { *(sym + 13 + (i + 2) * 2 + 1) }) as u32;
+            let hi4 = modrel_hex_val(unsafe { *(sym + 13 + (i + 3) * 2) }) as u32;
+            let lo4 = modrel_hex_val(unsafe { *(sym + 13 + (i + 3) * 2 + 1) }) as u32;
+            let b2: u32 = hi2 * 16u32 + lo2;
+            let b3: u32 = hi3 * 16u32 + lo3;
+            let b4: u32 = hi4 * 16u32 + lo4;
+            if b2 >= 0x80u32 && b2 < 0xC0u32 && b3 >= 0x80u32 && b3 < 0xC0u32 && b4 >= 0x80u32 && b4 < 0xC0u32 {
+                cp = (cp & 0x07u32) * 262144u32 + (b2 & 0x3Fu32) * 4096u32 + (b3 & 0x3Fu32) * 64u32 + (b4 & 0x3Fu32);
+                adv = 4;
+            }
+        }
+        if cp >= 0x10000u32 {
+            let v: u32 = cp - 0x10000u32;
+            let hi_s: u16 = (0xD800u32 + (v / 1024u32)) as u16;
+            let lo_s: u16 = (0xDC00u32 + (v & 1023u32)) as u16;
+            coff_buf_put_u8(mut_view(wide), (hi_s & 255u16) as u8);
+            coff_buf_put_u8(mut_view(wide), (hi_s / 256u16) as u8);
+            coff_buf_put_u8(mut_view(wide), (lo_s & 255u16) as u8);
+            coff_buf_put_u8(mut_view(wide), (lo_s / 256u16) as u8);
+        } else {
+            coff_buf_put_u8(mut_view(wide), (cp & 255u32) as u8);
+            coff_buf_put_u8(mut_view(wide), (cp / 256u32) as u8);
+        }
+        i = i + adv;
+    }
+    coff_buf_put_u8(mut_view(wide), 0u8);
+    coff_buf_put_u8(mut_view(wide), 0u8);
+    let mut off_out: [1]u32 = [0u32];
+    let poff: *mut u32 = unsafe { address_of(off_out[0]) as *mut u32 };
+    linker_append_section_data(rdata_sec, wide.ptr as *const u8, wide.len as u32, 2u32, poff);
+    coff_buf_free(mut_view(wide));
+    off_out[0]
+}
+
+pub fn linker_emit_modrel_runtime(ctx: mut_view<LinkerContext>, axiom_start_offset: u32, is_dll: bool) {
+    // Collect the distinct undefined `__ax_modbase$<hex>` symbols named by relocations, and note
+    // any `__ImageBase` reference.
+    let num_relocs0 = ctx.num_relocs;
+    let mut names: *mut *const u8 = 0 as *mut *const u8;
+    let mut name_count: usize = 0;
+    let mut name_cap: usize = 0;
+    let mut image_base_used: bool = false;
+    let mut i: usize = 0;
+    while i < num_relocs0 {
+        let rel = linker_reloc_at(view(*ctx), i);
+        let sname: *const u8 = unsafe { (*rel).sym_name };
+        if (unsafe { (*rel).dsec as usize }) == 0 && (sname as usize) != 0 {
+            if cstr_eq_str(sname, { "__ImageBase" }) {
+                image_base_used = true;
+            } else if modrel_is_modbase_sym(sname) {
+                let existing: *mut GlobalSymbol = linker_find_global(view(*ctx), sname);
+                let is_defined: bool = if (existing as usize) != 0 {
+                    unsafe { (*existing).defined }
+                } else {
+                    false
+                };
+                if !is_defined {
+                    let mut seen: bool = false;
+                    let mut k: usize = 0;
+                    while k < name_count {
+                        let prev: *const u8 = unsafe { *modrel_cstr_slot(names, k) };
+                        if cstr_eq(prev, sname) {
+                            seen = true;
+                            break;
+                        }
+                        k = k + 1;
+                    }
+                    if !seen {
+                        if name_count == name_cap {
+                            let new_cap: usize = if name_cap == 0 { 8 } else { name_cap * 2 };
+                            let new_names: *mut *const u8 = unsafe {
+                                heap_alloc(coff_mul_usize(new_cap, 8), 8) as *mut *const u8
+                            };
+                            let mut k2: usize = 0;
+                            while k2 < name_count {
+                                unsafe {
+                                    *modrel_cstr_slot(new_names, k2) =
+                                        *modrel_cstr_slot(names, k2);
+                                }
+                                k2 = k2 + 1;
+                            }
+                            if (names as usize) != 0 {
+                                unsafe { heap_free(names as *mut u8, coff_mul_usize(name_cap, 8), 8); }
+                            }
+                            names = new_names;
+                            name_cap = new_cap;
+                        }
+                        unsafe {
+                            *modrel_cstr_slot(names, name_count) =
+                                linker_dup_cstr(mut_view(*ctx), sname);
+                        }
+                        name_count = name_count + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    if name_count == 0 && !image_base_used {
+        return;
+    }
+
+    // `__ImageBase` is the image base itself: defined with no section and offset 0, so its RVA is
+    // 0 and RIP-relative references yield the actual load base under ASLR/rebase.
+    if !linker_has_defined_global_str(view(*ctx), { "__ImageBase" }) {
+        let ib: *mut GlobalSymbol = linker_add_global_str(mut_view(*ctx), { "__ImageBase" });
+        unsafe {
+            (*ib).defined = true;
+            (*ib).sec = 0 as *mut MergedSection;
+            (*ib).offset = 0u32;
+            (*ib).is_absolute = false;
+        }
+    }
+    if name_count == 0 {
+        return;
+    }
+
+    let text_chars = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    let text_sec: *mut MergedSection = linker_get_or_create_section_str(mut_view(*ctx), { ".text" }, text_chars);
+    let data_chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+    let data_sec: *mut MergedSection = linker_get_or_create_section_str(mut_view(*ctx), { ".data" }, data_chars);
+    let rdata_chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    let rdata_sec: *mut MergedSection = linker_get_or_create_section_str(mut_view(*ctx), { ".rdata" }, rdata_chars);
+
+    // Slots, names, stubs; remember slot/name symbol names for the descriptor relocations.
+    let slot_names: *mut *const u8 = unsafe { heap_alloc(coff_mul_usize(name_count, 8), 8) as *mut *const u8 };
+    let wide_names: *mut *const u8 = unsafe { heap_alloc(coff_mul_usize(name_count, 8), 8) as *mut *const u8 };
+    let zero8: [8]u8 = [0u8; 8];
+    i = 0;
+    while i < name_count {
+        let sym: *const u8 = unsafe { *modrel_cstr_slot(names, i) };
+        let slot_name: *const u8 = modrel_sibling_name(mut_view(*ctx), sym, { "__ax_modslot$" });
+        let wide_name: *const u8 = modrel_sibling_name(mut_view(*ctx), sym, { "__ax_modname$" });
+        unsafe {
+            *modrel_cstr_slot(slot_names, i) = slot_name;
+            *modrel_cstr_slot(wide_names, i) = wide_name;
+        }
+        let slot_existing: *mut GlobalSymbol = linker_find_global(view(*ctx), slot_name);
+        if (slot_existing as usize) == 0 || !(unsafe { (*slot_existing).defined }) {
+            let slot_off = linker_append_section_slice(data_sec, view(zero8), 8u32);
+            modrel_define_global(mut_view(*ctx), slot_name, data_sec, slot_off);
+        }
+        let wide_existing: *mut GlobalSymbol = linker_find_global(view(*ctx), wide_name);
+        if (wide_existing as usize) == 0 || !(unsafe { (*wide_existing).defined }) {
+            let wide_off = modrel_append_wide_name(rdata_sec, sym);
+            modrel_define_global(mut_view(*ctx), wide_name, rdata_sec, wide_off);
+        }
+        // Stub: mov rax, [rip + slot]; ret
+        let stub_code: [7]u8 = [0x48u8, 0x8Bu8, 0x05u8, 0u8, 0u8, 0u8, 0xC3u8];
+        let stub_off = linker_append_section_slice(text_sec, view(stub_code), 16u32);
+        linker_add_reloc(mut_view(*ctx), text_sec, stub_off + 3u32, IMAGE_REL_AMD64_REL32, slot_name, 0i64);
+        modrel_define_global(mut_view(*ctx), sym, text_sec, stub_off);
+        i = i + 1;
+    }
+
+    // Descriptor table: {slot_ptr, name_ptr, offset} entries plus a zero sentinel.
+    let entry_size: u32 = 24u32;
+    let table_bytes: u32 = coff_mul_u32((name_count + 1) as u32, entry_size);
+    let mut table_off_out: [1]u32 = [0u32];
+    let ptable_off: *mut u32 = unsafe { address_of(table_off_out[0]) as *mut u32 };
+    linker_append_section_data(rdata_sec, 0 as *const u8, table_bytes, 8u32, ptable_off);
+    let table_off: u32 = table_off_out[0];
+    linker_define_global_at(mut_view(*ctx), { "__ax_modrel_table" }, rdata_sec, table_off);
+    linker_define_global_at(
+        mut_view(*ctx),
+        { "__ax_modrel_table_end" },
+        rdata_sec,
+        table_off + coff_mul_u32(name_count as u32, entry_size)
+    );
+    i = 0;
+    while i < name_count {
+        let entry_off: u32 = table_off + coff_mul_u32(i as u32, entry_size);
+        let slot_name: *const u8 = unsafe { *modrel_cstr_slot(slot_names, i) };
+        let wide_name: *const u8 = unsafe { *modrel_cstr_slot(wide_names, i) };
+        linker_add_reloc(mut_view(*ctx), rdata_sec, entry_off, IMAGE_REL_AMD64_ADDR64, slot_name, 0i64);
+        linker_add_reloc(mut_view(*ctx), rdata_sec, entry_off + 8u32, IMAGE_REL_AMD64_ADDR64, wide_name, 0i64);
+        i = i + 1;
+    }
+    unsafe {
+        heap_free(slot_names as *mut u8, coff_mul_usize(name_count, 8), 8);
+        heap_free(wide_names as *mut u8, coff_mul_usize(name_count, 8), 8);
+        heap_free(names as *mut u8, coff_mul_usize(name_cap, 8), 8);
+    }
+
+    if linker_has_defined_global_str(view(*ctx), { "__ax_resolve_module_bindings" }) {
+        return;
+    }
+
+    // Resolver: walk the descriptor table; GetModuleHandleW each name (null name = __ImageBase);
+    // store base + offset into the slot; false on the first missing module.
+    let mut code = coff_buf_with_capacity(128);
+    coff_buf_put_u8(mut_view(code), 0x53u8); // push rbx
+    coff_buf_put_u8(mut_view(code), 0x56u8); // push rsi
+    coff_buf_put_u8(mut_view(code), 0x48u8); // sub rsp, 0x28
+    coff_buf_put_u8(mut_view(code), 0x83u8);
+    coff_buf_put_u8(mut_view(code), 0xECu8);
+    coff_buf_put_u8(mut_view(code), 0x28u8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // lea rbx, [rip + __ax_modrel_table]
+    coff_buf_put_u8(mut_view(code), 0x8Du8);
+    coff_buf_put_u8(mut_view(code), 0x1Du8);
+    let lea_table_disp: usize = code.len;
+    coff_buf_put_u32(mut_view(code), 0u32);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // lea rsi, [rip + __ax_modrel_table_end]
+    coff_buf_put_u8(mut_view(code), 0x8Du8);
+    coff_buf_put_u8(mut_view(code), 0x35u8);
+    let lea_end_disp: usize = code.len;
+    coff_buf_put_u32(mut_view(code), 0u32);
+    let loop_label: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0x48u8); // cmp rbx, rsi
+    coff_buf_put_u8(mut_view(code), 0x39u8);
+    coff_buf_put_u8(mut_view(code), 0xF3u8);
+    coff_buf_put_u8(mut_view(code), 0x73u8); // jae ok
+    let jae_ok_disp: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0u8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // mov rcx, [rbx] (slot ptr; sentinel is 0)
+    coff_buf_put_u8(mut_view(code), 0x8Bu8);
+    coff_buf_put_u8(mut_view(code), 0x0Bu8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // test rcx, rcx
+    coff_buf_put_u8(mut_view(code), 0x85u8);
+    coff_buf_put_u8(mut_view(code), 0xC9u8);
+    coff_buf_put_u8(mut_view(code), 0x74u8); // jz ok
+    let jz_ok_disp: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0u8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // mov rcx, [rbx + 8] (name ptr)
+    coff_buf_put_u8(mut_view(code), 0x8Bu8);
+    coff_buf_put_u8(mut_view(code), 0x4Bu8);
+    coff_buf_put_u8(mut_view(code), 0x08u8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // test rcx, rcx
+    coff_buf_put_u8(mut_view(code), 0x85u8);
+    coff_buf_put_u8(mut_view(code), 0xC9u8);
+    coff_buf_put_u8(mut_view(code), 0x74u8); // jz self
+    let jz_self_disp: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0u8);
+    coff_buf_put_u8(mut_view(code), 0xFFu8); // call [rip + __IAT_GetModuleHandleW]
+    coff_buf_put_u8(mut_view(code), 0x15u8);
+    let call_gmh_disp: usize = code.len;
+    coff_buf_put_u32(mut_view(code), 0u32);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // test rax, rax
+    coff_buf_put_u8(mut_view(code), 0x85u8);
+    coff_buf_put_u8(mut_view(code), 0xC0u8);
+    coff_buf_put_u8(mut_view(code), 0x74u8); // jz fail
+    let jz_fail_disp: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0u8);
+    coff_buf_put_u8(mut_view(code), 0xEBu8); // jmp store
+    let jmp_store_disp: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0u8);
+    let self_label: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0x48u8); // lea rax, [rip + __ImageBase]
+    coff_buf_put_u8(mut_view(code), 0x8Du8);
+    coff_buf_put_u8(mut_view(code), 0x05u8);
+    let lea_self_disp: usize = code.len;
+    coff_buf_put_u32(mut_view(code), 0u32);
+    let store_label: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0x48u8); // mov rcx, [rbx]
+    coff_buf_put_u8(mut_view(code), 0x8Bu8);
+    coff_buf_put_u8(mut_view(code), 0x0Bu8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // add rax, [rbx + 16]
+    coff_buf_put_u8(mut_view(code), 0x03u8);
+    coff_buf_put_u8(mut_view(code), 0x43u8);
+    coff_buf_put_u8(mut_view(code), 0x10u8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // mov [rcx], rax
+    coff_buf_put_u8(mut_view(code), 0x89u8);
+    coff_buf_put_u8(mut_view(code), 0x01u8);
+    coff_buf_put_u8(mut_view(code), 0x48u8); // add rbx, 24
+    coff_buf_put_u8(mut_view(code), 0x83u8);
+    coff_buf_put_u8(mut_view(code), 0xC3u8);
+    coff_buf_put_u8(mut_view(code), 0x18u8);
+    coff_buf_put_u8(mut_view(code), 0xEBu8); // jmp loop
+    let jmp_loop_disp: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0u8);
+    let ok_label: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0xB8u8); // mov eax, 1
+    coff_buf_put_u32(mut_view(code), 1u32);
+    coff_buf_put_u8(mut_view(code), 0xEBu8); // jmp epilogue
+    coff_buf_put_u8(mut_view(code), 0x02u8);
+    let fail_label: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0x31u8); // xor eax, eax
+    coff_buf_put_u8(mut_view(code), 0xC0u8);
+    let epilogue_label: usize = code.len;
+    coff_buf_put_u8(mut_view(code), 0x48u8); // add rsp, 0x28
+    coff_buf_put_u8(mut_view(code), 0x83u8);
+    coff_buf_put_u8(mut_view(code), 0xC4u8);
+    coff_buf_put_u8(mut_view(code), 0x28u8);
+    coff_buf_put_u8(mut_view(code), 0x5Eu8); // pop rsi
+    coff_buf_put_u8(mut_view(code), 0x5Bu8); // pop rbx
+    coff_buf_put_u8(mut_view(code), 0xC3u8); // ret
+
+    let code_ptr: *mut u8 = code.ptr;
+    unsafe {
+        *(code_ptr + jae_ok_disp) = ((ok_label as i32) - ((jae_ok_disp + 1) as i32)) as u8;
+        *(code_ptr + jz_ok_disp) = ((ok_label as i32) - ((jz_ok_disp + 1) as i32)) as u8;
+        *(code_ptr + jz_self_disp) = ((self_label as i32) - ((jz_self_disp + 1) as i32)) as u8;
+        *(code_ptr + jz_fail_disp) = ((fail_label as i32) - ((jz_fail_disp + 1) as i32)) as u8;
+        *(code_ptr + jmp_store_disp) = ((store_label as i32) - ((jmp_store_disp + 1) as i32)) as u8;
+        *(code_ptr + jmp_loop_disp) = ((loop_label as i32) - ((jmp_loop_disp + 1) as i32)) as u8;
+    }
+    let _ = epilogue_label;
+    let mut resolver_off_out: [1]u32 = [0u32];
+    let presolver_off: *mut u32 = unsafe { address_of(resolver_off_out[0]) as *mut u32 };
+    linker_append_section_data(text_sec, code.ptr as *const u8, code.len as u32, 16u32, presolver_off);
+    let resolver_off: u32 = resolver_off_out[0];
+    coff_buf_free(mut_view(code));
+    linker_add_reloc_str(mut_view(*ctx), text_sec, resolver_off + (lea_table_disp as u32), IMAGE_REL_AMD64_REL32, { "__ax_modrel_table" }, 0i64);
+    linker_add_reloc_str(mut_view(*ctx), text_sec, resolver_off + (lea_end_disp as u32), IMAGE_REL_AMD64_REL32, { "__ax_modrel_table_end" }, 0i64);
+    linker_add_reloc_str(mut_view(*ctx), text_sec, resolver_off + (call_gmh_disp as u32), IMAGE_REL_AMD64_REL32, { "__IAT_GetModuleHandleW" }, 0i64);
+    linker_add_reloc_str(mut_view(*ctx), text_sec, resolver_off + (lea_self_disp as u32), IMAGE_REL_AMD64_REL32, { "__ImageBase" }, 0i64);
+    linker_define_global_at(mut_view(*ctx), { "__ax_resolve_module_bindings" }, text_sec, resolver_off);
+
+    if is_dll {
+        return;
+    }
+
+    // EXE: run the resolver before `main` (or the unwind guard) via a wrapper that replaces the
+    // `axiom_start` call target; a missing module returns exit code 101 without user code running.
+    let mut target_name: *const u8 = 0 as *const u8;
+    let mut ri: usize = 0;
+    while ri < ctx.num_relocs {
+        let rel = linker_reloc_at(view(*ctx), ri);
+        if (unsafe { (*rel).sec }) == text_sec && (unsafe { (*rel).offset }) == axiom_start_offset + 59u32 &&
+           (unsafe { (*rel).dsec as usize }) == 0 {
+            target_name = unsafe { (*rel).sym_name };
+            break;
+        }
+        ri = ri + 1;
+    }
+    if (target_name as usize) == 0 {
+        return;
+    }
+    let mut wrap = coff_buf_with_capacity(48);
+    coff_buf_put_u8(mut_view(wrap), 0x48u8); // sub rsp, 0x28
+    coff_buf_put_u8(mut_view(wrap), 0x83u8);
+    coff_buf_put_u8(mut_view(wrap), 0xECu8);
+    coff_buf_put_u8(mut_view(wrap), 0x28u8);
+    coff_buf_put_u8(mut_view(wrap), 0xE8u8); // call __ax_resolve_module_bindings
+    let wrap_call_disp: usize = wrap.len;
+    coff_buf_put_u32(mut_view(wrap), 0u32);
+    coff_buf_put_u8(mut_view(wrap), 0x84u8); // test al, al
+    coff_buf_put_u8(mut_view(wrap), 0xC0u8);
+    coff_buf_put_u8(mut_view(wrap), 0x75u8); // jnz ok
+    let wrap_jnz_disp: usize = wrap.len;
+    coff_buf_put_u8(mut_view(wrap), 0u8);
+    coff_buf_put_u8(mut_view(wrap), 0xB8u8); // mov eax, 101
+    coff_buf_put_u32(mut_view(wrap), 101u32);
+    coff_buf_put_u8(mut_view(wrap), 0x48u8); // add rsp, 0x28
+    coff_buf_put_u8(mut_view(wrap), 0x83u8);
+    coff_buf_put_u8(mut_view(wrap), 0xC4u8);
+    coff_buf_put_u8(mut_view(wrap), 0x28u8);
+    coff_buf_put_u8(mut_view(wrap), 0xC3u8); // ret
+    let wrap_ok_label: usize = wrap.len;
+    coff_buf_put_u8(mut_view(wrap), 0xE8u8); // call main / __ax_main_guard
+    let wrap_main_disp: usize = wrap.len;
+    coff_buf_put_u32(mut_view(wrap), 0u32);
+    coff_buf_put_u8(mut_view(wrap), 0x48u8); // add rsp, 0x28
+    coff_buf_put_u8(mut_view(wrap), 0x83u8);
+    coff_buf_put_u8(mut_view(wrap), 0xC4u8);
+    coff_buf_put_u8(mut_view(wrap), 0x28u8);
+    coff_buf_put_u8(mut_view(wrap), 0xC3u8); // ret
+    let wrap_ptr: *mut u8 = wrap.ptr;
+    unsafe {
+        *(wrap_ptr + wrap_jnz_disp) = ((wrap_ok_label as i32) - ((wrap_jnz_disp + 1) as i32)) as u8;
+    }
+    let mut wrap_off_out: [1]u32 = [0u32];
+    let pwrap_off: *mut u32 = unsafe { address_of(wrap_off_out[0]) as *mut u32 };
+    linker_append_section_data(text_sec, wrap.ptr as *const u8, wrap.len as u32, 16u32, pwrap_off);
+    let wrap_off: u32 = wrap_off_out[0];
+    coff_buf_free(mut_view(wrap));
+    linker_add_reloc_str(mut_view(*ctx), text_sec, wrap_off + (wrap_call_disp as u32), IMAGE_REL_AMD64_REL32, { "__ax_resolve_module_bindings" }, 0i64);
+    linker_add_reloc(mut_view(*ctx), text_sec, wrap_off + (wrap_main_disp as u32), IMAGE_REL_AMD64_REL32, target_name, 0i64);
+    linker_define_global_at(mut_view(*ctx), { "__ax_modbase_start" }, text_sec, wrap_off);
+
+    let mut wbuf = pe_str_to_cstr_buf({ "__ax_modbase_start" });
+    let wrap_name: *const u8 = linker_dup_cstr(mut_view(*ctx), wbuf.ptr as *const u8);
+    coff_buf_free(mut_view(wbuf));
+    ri = 0;
+    while ri < ctx.num_relocs {
+        let rel = linker_reloc_at(view(*ctx), ri);
+        if (unsafe { (*rel).sec }) == text_sec && (unsafe { (*rel).offset }) == axiom_start_offset + 59u32 &&
+           (unsafe { (*rel).dsec as usize }) == 0 {
+            unsafe { (*rel).sym_name = wrap_name; }
+            break;
         }
         ri = ri + 1;
     }

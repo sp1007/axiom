@@ -260,6 +260,7 @@ use compiler.mir.mir.MIR_RVALUE_EXTRACT
 use compiler.mir.mir.MIR_RVALUE_INSERT
 use compiler.mir.mir.MIR_RVALUE_SHUFFLE
 use compiler.mir.mir.MIR_RVALUE_REDUCE
+use compiler.mir.mir.MIR_RVALUE_IMAGE_BASE
 use compiler.mir.mir.mir_rvalue_is_simd
 use compiler.mir.mir.mir_simd_lanes
 use compiler.mir.mir.mir_simd_lanes_out
@@ -4285,6 +4286,75 @@ fn lower_float_cast(
     dest
 }
 
+// T532 (SPEC-56 AXS-MOD-011/012): native lowering of a load-time module base. `image_self()` is the
+// address of the linker-defined `__ImageBase` symbol (RVA 0, so the RIP-relative `lea` yields the actual
+// load base under ASLR/rebase). `image("name")` calls the linker-synthesized stub
+// `__ax_modbase$<hex of the UTF-8 module name>`, which loads the `.data` slot that
+// `__ax_resolve_module_bindings` fills at DLL attach / EXE startup (before user code); the hex encoding
+// keeps the symbol in the linker's `__ax_` namespace so it is never read as a `dll$func` import.
+fn lb_lower_image_base(b: mut_view<LirBuilder>, rv: view<MirRvalue>, dest_ty_v: u32) -> u32 {
+    let usize_ty: u32 = unsafe { (*b.interner).t_usize.v };
+    let mut base_v: u32 = LIR_VREG_NONE;
+    if rv.use_op.kind == MIR_OP_CONST && rv.use_op.constant.kind == MIR_CONST_STR {
+        let name_ptr: *const u8 = rv.use_op.constant.str_bytes;
+        let name_len: usize = rv.use_op.constant.str_len;
+        let prefix = lb_str_view("__ax_modbase$");
+        let sym_len: usize = prefix.len + name_len * 2;
+        let sym_buf: *mut u8 = unsafe { arena_alloc_raw(mut_view(*b.arena), sym_len + 1, 1) as *mut u8 };
+        let mut i: usize = 0;
+        while i < prefix.len {
+            unsafe { *(sym_buf + i) = *(prefix.ptr + i); }
+            i = i + 1;
+        }
+        let hex = lb_str_view("0123456789abcdef");
+        i = 0;
+        while i < name_len {
+            let byte_v: u8 = unsafe { *(name_ptr + i) };
+            unsafe {
+                *(sym_buf + prefix.len + i * 2) = *(hex.ptr + ((byte_v >> 4u8) as usize));
+                *(sym_buf + prefix.len + i * 2 + 1) = *(hex.ptr + ((byte_v & 15u8) as usize));
+            }
+            i = i + 1;
+        }
+        unsafe { *(sym_buf + sym_len) = 0u8; }
+        let mut dummy: u32 = 0u32;
+        let dummy_ptr: *mut TypeId = unsafe { address_of_mut(dummy) as *mut TypeId };
+        let callee_ty = unsafe {
+            intern_fn_ty(mut_view(*b.interner), false, StrId { v: 0u32 }, dummy_ptr, 0, TypeId { v: usize_ty })
+        };
+        let call_inst: *mut LirInst = push_new_inst(mut_view(*b), LIR_INST_CALL);
+        unsafe {
+            (*call_inst).sym_name = sym_buf as *const u8;
+            (*call_inst).sym_len = sym_len;
+            (*call_inst).callee_ty.v = callee_ty.v;
+            (*call_inst).dst_addr.v = LIR_VREG_NONE;
+            (*call_inst).callee_vreg.v = LIR_VREG_NONE;
+        }
+        base_v = make_vreg(mut_view(*b), usize_ty);
+        let rinst: *mut LirInst = push_new_inst(mut_view(*b), LIR_INST_ABI_RESULT);
+        unsafe {
+            (*rinst).dest.v = base_v;
+            (*rinst).index = 0u32;
+        }
+        let next_bb = add_lir_bb(mut_view(*b));
+        finish_jmp_bb(mut_view(*b), b.cur_bb, next_bb as u32);
+        b.cur_bb = next_bb;
+        b.cur_inst_count = 0;
+    } else {
+        let sym_sv = lb_str_view("__ImageBase");
+        let sym = lb_alloc_cstr(b.arena, sym_sv.ptr, sym_sv.len);
+        base_v = make_vreg(mut_view(*b), usize_ty);
+        emit_fn_addr_inst(mut_view(*b), base_v, sym.ptr, sym.len);
+    }
+    if dest_ty_v == usize_ty || dest_ty_v == 0u32 {
+        return base_v;
+    }
+    let zero = emit_const(mut_view(*b), 0u64, usize_ty);
+    let res = make_vreg(mut_view(*b), dest_ty_v);
+    emit_bin_inst(mut_view(*b), LIR_INST_ADD, res, base_v, zero);
+    res
+}
+
 fn lower_rvalue(b: mut_view<LirBuilder>, rv: view<MirRvalue>, dest_ty_v: u32) -> u32 {
     let rvk = rv.kind;
     if rvk == MIR_RVALUE_USE {
@@ -4611,6 +4681,9 @@ fn lower_rvalue(b: mut_view<LirBuilder>, rv: view<MirRvalue>, dest_ty_v: u32) ->
         }
         b.has_ice = true;
         return emit_const(mut_view(*b), 0u64, usize_ty);
+    }
+    if rvk == MIR_RVALUE_IMAGE_BASE {
+        return lb_lower_image_base(mut_view(*b), rv, dest_ty_v);
     }
     if rvk == MIR_RVALUE_AGGREGATE {
         return emit_const(mut_view(*b), 0u64, dest_ty_v);
