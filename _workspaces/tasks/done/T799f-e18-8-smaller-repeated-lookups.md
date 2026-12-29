@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T799e, T651e, T651b, T799o]
 priority: 10
-status: todo
-attempts: 0
-paths: [compiler/types/check/items.ax, compiler/driver/pipeline.ax, compiler/typeck_traits/session.ax, tests/perf/typeck_scaling]
+status: done
+attempts: 1
+paths: [compiler/types/check/items.ax, compiler/driver/pipeline.ax, compiler/typeck_traits/session.ax, tests/perf/typeck_scaling, compiler/driver/stages/frontend.ax, compiler/driver/stages/objemit.ax]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-29 00:30:11
+finished: 2026-12-29 01:26:41
 ---
 # T799f — E18.8 — Smaller repeated lookups in type checking and the driver (self-build 166 to 111 s of CPU)
 
@@ -36,3 +38,6 @@ own 43.2 -> 33.3 s, build 81.0 -> 53.3 s, output byte-identical.
 ## Log
 - 2026-12-24 created by orchestrator (T799, second finding)
 - 2026-12-25 architect (arch-findings-1225): depends += T799o (no pointer casts from a first field), so that new fields are safe
+- 2026-12-29 00:30:11 started (attempt 1) T799f-impl
+- 2026-12-29 architect unblock: the two remaining lookups (pipe_check_spawn_send, pipe_pe_try_call) moved to compiler/driver/stages/frontend.ax and objemit.ax after this task was written; paths extended with both, re-run impl round 1. In-paths part already measured: typeck 7.78 -> 5.72 s min.
+- 2026-12-29 01:26:41 accepted by QA -> done
