@@ -113,3 +113,11 @@ x4 (stdout diff + native segfault, real diagnosis needed), long_paths
 env_name stdout diff x3 legs. harness_check: 3 problems (done task files
 T442b/T651w/T651x lack `## Acceptance` heading). Gate remains BLOCKED on
 "full suite green" + harness exit 0; no bar lowered.
+
+## Round 3 (2026-12-29, HEAD e4aa27a4)
+
+Gate xanh toàn bộ trên Linux: conformance 204 = 142 PASS / 0 FAIL / 62 SKIP,
+Tier-2 full sweep 10815 = 9450 PASS / 0 FAIL / 1365 SKIP (BASELINE OK),
+memgate PASS 5 workload, reqcov strict gaps 0, HARNESS OK, archcheck 511
+file 0 vi phạm, fixed-point O1 `2031c8da1d37fe8e…`. Các leg native Windows
+vẫn chờ CI hosted subset làm chứng minh cuối.

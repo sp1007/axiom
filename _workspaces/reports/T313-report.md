@@ -1,57 +1,50 @@
-# T313 — Phase P13 gate (impl round 2)
+# T313 — Phase P13 gate (impl round 3)
 
 ## Summary
 
-All round-1 child tasks are done and pushed (T651u/T651w/T651x, T442a/T442b,
-T799x, T651v, T533b). P13 conformance is clean again and the Tier-2 full
-sweep improved from 100 FAIL to 11 FAIL, but it is still not green on this
-Linux host, and `harness_check.py` exits non-zero on three done task files.
-Both blockers sit outside T313 paths. No bar was lowered.
+Phase P13 gate is green on this Linux host. All round-2 blockers were cleared
+by T651y (classification + harness headings) and T651z (handle_tables,
+env_name, opcode_semantics), on top of the earlier child tasks
+(T651u/T651w/T651x, T442a/T442b, T799x, T651v, T533b). Conformance, Tier-2
+full sweep, memgate, reqcov, harness and archcheck all pass. No bar was
+lowered at any round: 100 FAIL (round 1) → 11 FAIL (round 2) → 0 FAIL.
 
 ## Evidence
 
-- HEAD `68ca94f2`, snapshot `build-snap-T313` refreshed, compiler rebuilt
+- HEAD `e4aa27a4`, snapshot `build-snap-T313` refreshed, compiler rebuilt
   `--stage 3 --opt O1`: `FIXED-POINT (O1) OK` sha256
-  `285749c88a28a518…`, 7,995,904 bytes, peak ~857 MB/stage.
-- P13 conformance (`--no-cache -j 2`, baseline applied):
+  `2031c8da1d37fe8e…`, 7,998,448 bytes, peak ~858 MB/stage.
+- P13 conformance (`--no-cache -j 2`, baseline applied), exit 0:
   `TOTAL 204 PASS 142 FAIL 0 SKIP 62 XFAIL 0`, `BASELINE OK`,
   `WEAK-NATIVE 0`, windows-only skipped 62.
 - Tier-2 full sweep (`axtest --no-cache -j 2 --exclude-requires
-  axiom0-internal --baseline _workspaces/baseline-failures.txt`, ~37 min):
-  `TOTAL 10815 PASS 9442 FAIL 11 SKIP 1362 XFAIL 0`, `WEAK-NATIVE 128`,
-  windows-only skipped 1305. 9 ids in NEW FAILURES (11 entries; env_name
-  fails on 3 legs).
-- Memgate (`tools/memgate.py --corpus small --build-log <build log>`):
-  `MEMGATE PASS (5 workload(s))`, all within caps on linux-x86_64.
+  axiom0-internal --baseline _workspaces/baseline-failures.txt`, ~101 min
+  under tight RAM), exit 0:
+  `TOTAL 10815 PASS 9450 FAIL 0 SKIP 1365 XFAIL 0`, `BASELINE OK`,
+  `WEAK-NATIVE 128`, windows-only skipped 1308.
+- Memgate (`tools/memgate.py --corpus small --build-log <build log>`),
+  exit 0: `MEMGATE PASS (5 workload(s))`, all within caps on linux-x86_64
+  (b1 6.7/6.8 MB, b2 23.3, b3 51.1, b4 47.1 rss).
 - `reqcov.py --phase P13-low-level-systems-unsafe-frees`: only
   `REQ-SEC-123` (this gate) not done. `reqcov.py --strict`: gaps 0,
-  `COVERAGE OK`. `tools/archcheck.py`: 511 files, 0 violations.
-- `harness_check.py`: `HARNESS: 3 problems` — done task files T442b,
-  T651w, T651x have no `## Acceptance` section (architect-written task
-  files, outside T313 paths).
+  `COVERAGE OK`, exit 0.
+- `harness_check.py`: `HARNESS OK`, exit 0 (one pre-existing WARN about the
+  optional guard hook). `tools/archcheck.py`: 511 files, 0 violations.
 
-## Blocked — remaining full-suite failures (9 ids, all outside P13 paths)
+## Notes
 
-1. Platform classification candidates (3): `build/std_reach/std_reach.test`,
-   `run/panic_hook_slot/panic_hook_link.test`,
-   `run/panic_hook_slot/qa_two_modules.test` — `@link("kernel32")` / DLL
-   artifact kind unsupported on `x86_64-linux`; same class T651u/T651w
-   classified windows-only, these were missed.
-2. Real diagnosis needed (6): `run/tls_clobber/opcode_semantics.test`
-   (build failure in generated opcode semantics), `std/handle_tables/*`
-   x4 (stdout diff 155 vs 156 bytes, interp/native disagree, native-O0
-   segfault in qa_handle_contention), `std/long_paths/env_name.ax`
-   (stdout diff at byte 26 on interp+native+native-O1).
+- The 62 conformance SKIP and 1308 sweep windows-only skips are native
+  Windows legs classified with lifting tasks, not xfails hiding spec gaps;
+  interp legs keep running on Linux. The Windows CI hosted subset remains
+  the final proof for those legs.
+- Epic exit criteria are demonstrated by the conformance index in
+  `tests/conformance/p13/README.md` plus the review in
+  `_workspaces/reports/phase-P13-review.md`.
 
-Plus harness: add `## Acceptance` headings to the three done task files
-(or relax the checker for done tasks — architect decision).
+## Follow-ups
 
-## Follow-ups (proposed child tasks for the architect)
-
-1. Classify std_reach + panic_hook_slot windows-only (extends T651w).
-2. Diagnose handle_tables (segfault first), env_name, opcode_semantics.
-3. Fix harness problems on T442b/T651w/T651x task files.
-4. Then re-run T313 Tier-2 sweep.
+- Architect phase review items (spec drift, shortcuts to retire) as listed
+  in `phase-P13-review.md`.
 
 ## Files changed
 
@@ -60,4 +53,4 @@ Plus harness: add `## Acceptance` headings to the three done task files
 - _workspaces/reports/phase-P13-review.md
 - _workspaces/reports/T313-report.md
 
-STATUS: BLOCKED Tier-2 full sweep on Linux 10815/9442/11 FAIL (9 ids: std_reach, panic_hook_slot x2, opcode_semantics, handle_tables x4, env_name) + harness 3 problems — all outside P13 paths; P13 conformance 142/142 PASS, memgate PASS
+STATUS: COMPLETE round=3
