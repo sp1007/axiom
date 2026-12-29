@@ -38,6 +38,7 @@ use compiler.hir.hir.HIR_EXPR_CLOSURE
 use compiler.hir.hir.HIR_EXPR_COMPTIME
 use compiler.hir.hir.HIR_EXPR_ERROR
 use compiler.hir.hir.HIR_EXPR_FIELD
+use compiler.hir.hir.HIR_EXPR_FOR
 use compiler.hir.hir.HIR_EXPR_IF
 use compiler.hir.hir.HIR_EXPR_INDEX
 use compiler.hir.hir.HIR_EXPR_JUMP
@@ -359,6 +360,8 @@ pub const PAT_INPLACE_MUT_ELEM: u8 = 5u8;
 const MOVE_SCAN_LAX: u8 = 0u8;
 const MOVE_SCAN_STRICT: u8 = 1u8;
 const MOVE_SCAN_WRITES: u8 = 2u8;
+// T588a: any use at all, reads included (whether a pattern binding is used in its arm).
+const MOVE_SCAN_ANY: u8 = 3u8;
 
 // How `place` is reached: PAT_INPLACE_VIEW when a view is dereferenced on the way, PAT_INPLACE_MUT_VIEW for `mut_view`s only.
 // What comes before a raw pointer does not count: the memory behind it has no owner that the compiler knows.
@@ -872,7 +875,7 @@ fn mb_collect_noncopy_pat_syms(
 // Whether `e` is a place rooted in a local whose evaluation moves none of `syms`: a field, tuple field, dereference or
 // element of such a place. An index expression is evaluated for its value, so it must not move a symbol itself.
 fn mb_expr_is_pure_sym_place(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *const u32, sym_cnt: usize, scan: u8) -> bool {
-    if (e as usize) == 0 {
+    if (e as usize) == 0 || scan == MOVE_SCAN_ANY {
         return false;
     }
     let ek = unsafe { (*e).kind };
@@ -1204,6 +1207,9 @@ fn mb_expr_may_move_syms_ex(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *c
                 let csym_v = unsafe { (*cap).sym.v };
                 let cmode = unsafe { (*cap).mode };
                 if mb_sym_in_list(csym_v, syms, sym_cnt) {
+                    if scan == MOVE_SCAN_ANY {
+                        return true;
+                    }
                     if cmode == CAP_VIEW {
                         by_view = true;
                     } else if scan != MOVE_SCAN_WRITES || cmode == CAP_MUT_VIEW {
@@ -1216,6 +1222,10 @@ fn mb_expr_may_move_syms_ex(b: mut_view<MirBuilder>, e: *const HirExpr, syms: *c
                    mb_expr_may_move_syms_ex(mut_view(*b), unsafe { (*e).body as *const HirExpr }, syms, sym_cnt, scan);
         }
         return true;
+    }
+    if ek == HIR_EXPR_FOR {
+        return mb_expr_may_move_syms_ex(mut_view(*b), unsafe { (*e).iter as *const HirExpr }, syms, sym_cnt, scan) ||
+               mb_block_may_move_syms_ex(mut_view(*b), unsafe { (*e).block as *const HirBlock }, syms, sym_cnt, scan);
     }
     if ek == HIR_EXPR_MATCH {
         return mb_match_may_move_syms(mut_view(*b), e, 0 as *const HirStmt, syms, sym_cnt, scan);
@@ -2194,7 +2204,7 @@ pub fn mb_pat_register_guard_places(
     scrut_ty: TypeId,
     or_mark: usize
 ) {
-    mb_pat_register_guard_places_ex(b, pat, scrutinee, scrut_ty, or_mark, PAT_VIEW_NONE);
+    mb_pat_register_guard_places_ex(b, pat, scrutinee, scrut_ty, or_mark, PAT_VIEW_NONE, false);
 }
 
 pub fn mb_pat_register_guard_places_ex(
@@ -2203,7 +2213,8 @@ pub fn mb_pat_register_guard_places_ex(
     scrutinee: view<MirPlace>,
     scrut_ty: TypeId,
     or_mark: usize,
-    view_mode: u8
+    view_mode: u8,
+    cap_holder: bool
 ) {
     if (pat as usize) == 0 {
         return;
@@ -2242,8 +2253,23 @@ pub fn mb_pat_register_guard_places_ex(
                 mir_copy_place(mut_view(ref_rv.place), scrutinee);
                 mb_emit_assign(mut_view(*b), view(gv_pl), view(ref_rv), view(sp));
                 mb_register_guard_place(mut_view(*b), (SymbolId { v: sym.v }), (StrId { v: name.v }), view(gv_pl));
-            } else if (view_mode == PAT_INPLACE_VIEW || view_mode == PAT_INPLACE_MUT_ELEM) &&
-                      !mb_type_is_copy(view(*b), (TypeId { v: if p_ty.v != 0u32 { p_ty.v } else { s_ty.v } })) {
+            } else if cap_holder && unsafe { (*pat).is_mut } {
+                // T588a: a `mut` binding still reads/writes its payload place in the guard, but a
+                // shared-view holder of the payload is taken first; `mb_emit_guard_holder_uses`
+                // uses it after the guard when the binding is used in the arm, so a guard write
+                // to the matched place conflicts with the live binding (AX_CAP_CONFLICT_MUT).
+                // The holder entry carries the symbol with the top bit set so guard lookup,
+                // which takes the last entry for a symbol, still finds the alias place.
+                let g_ty = TypeId { v: if p_ty.v != 0u32 { p_ty.v } else { s_ty.v } };
+                let g_pl = mb_hidden_binding_view(mut_view(*b), pat, g_ty, scrutinee, false, view(sp));
+                let holder_pl = mir_local_place(g_pl.local.v);
+                mb_register_guard_place(mut_view(*b), (SymbolId { v: sym.v }), (StrId { v: name.v }), scrutinee);
+                mb_register_guard_place(mut_view(*b), (SymbolId { v: sym.v | 2147483648u32 }), (StrId { v: name.v }), view(holder_pl));
+            } else if ((view_mode == PAT_INPLACE_VIEW || view_mode == PAT_INPLACE_MUT_ELEM) &&
+                      !mb_type_is_copy(view(*b), (TypeId { v: if p_ty.v != 0u32 { p_ty.v } else { s_ty.v } }))) || cap_holder {
+                // T588a: with `cap_holder` every binding (owned scrutinee, behind a `mut_view`,
+                // Copy payload) is read in the guard through a shared-view holder taken before
+                // the guard, exactly as an in-place binding behind a `view` already was.
                 let g_ty = TypeId { v: if p_ty.v != 0u32 { p_ty.v } else { s_ty.v } };
                 let g_pl = mb_hidden_binding_view(mut_view(*b), pat, g_ty, scrutinee, false, view(sp));
                 mb_register_guard_place(mut_view(*b), (SymbolId { v: sym.v }), (StrId { v: name.v }), view(g_pl));
@@ -2263,7 +2289,7 @@ pub fn mb_pat_register_guard_places_ex(
             return;
         }
         let g_base = b.guard_place_count;
-        mb_pat_register_guard_places_ex(mut_view(*b), first_alt, scrutinee, (TypeId { v: s_ty.v }), or_mark, view_mode);
+        mb_pat_register_guard_places_ex(mut_view(*b), first_alt, scrutinee, (TypeId { v: s_ty.v }), or_mark, view_mode, cap_holder);
         let bind_cnt = b.guard_place_count - g_base;
         if bind_cnt == 0 {
             return;
@@ -2276,6 +2302,18 @@ pub fn mb_pat_register_guard_places_ex(
             let ge = unsafe { mb_guard_place_at(b.guard_places, g_base + bi) };
             let bsym_v = unsafe { (*ge).sym.v };
             let bname_v = unsafe { (*ge).name.v };
+            // T588a: a `mut` binding registers an alias place and a holder entry under one
+            // name; the joined guard place is built from the alias entry only.
+            let mut dup_name = false;
+            let mut di: usize = 0;
+            while di < bind_names.len {
+                if small_u32_get(view(bind_names), di) == bname_v { dup_name = true; }
+                di = di + 1;
+            }
+            if dup_name {
+                bi = bi + 1;
+                continue;
+            }
             let bty = mb_sym_ty(mut_view(*b), (SymbolId { v: bsym_v }));
             let vty = unsafe { intern_view_ty(mut_view((*b.thir).interner), (TypeId { v: bty.v }), false) };
             let vloc = mb_new_temp(mut_view(*b), (TypeId { v: vty.v }), view(sp));
@@ -2321,7 +2359,7 @@ pub fn mb_pat_register_guard_places_ex(
             b.curr_bb.v = br_bb.v;
             b.is_diverged = false;
             let sub_mark = b.guard_place_count;
-            mb_pat_register_guard_places_ex(mut_view(*b), alt, scrutinee, (TypeId { v: s_ty.v }), or_mark, view_mode);
+            mb_pat_register_guard_places_ex(mut_view(*b), alt, scrutinee, (TypeId { v: s_ty.v }), or_mark, view_mode, cap_holder);
             let sub_end = b.guard_place_count;
             let mut k: usize = 0;
             while k < bind_cnt {
@@ -2402,7 +2440,7 @@ pub fn mb_pat_register_guard_places_ex(
                     let f_idx = mb_find_enum_variant_field_index(view(*b), def_item, v_idx, StrId { v: unsafe { (*pf).name.v } }, view(pf_sp));
                     let f_pl = mb_append_proj_field(mut_view(*b), view(down_pl), f_idx);
                     let f_ty = mb_pat_enum_field_ty(mut_view(*b), unsafe { (*pf).pat }, t, v_idx, f_idx);
-                    mb_pat_register_guard_places_ex(mut_view(*b), unsafe { (*pf).pat }, view(f_pl), f_ty, or_mark, eff_mode);
+                    mb_pat_register_guard_places_ex(mut_view(*b), unsafe { (*pf).pat }, view(f_pl), f_ty, or_mark, eff_mode, cap_holder);
                     pf = unsafe { (*pf).next };
                 }
             } else if pk == HIR_PAT_PATH {
@@ -2418,7 +2456,7 @@ pub fn mb_pat_register_guard_places_ex(
                     while (el as usize) != 0 {
                         let f_pl = mb_append_proj_field(mut_view(*b), view(down_pl), idx);
                         let f_ty = mb_pat_enum_field_ty(mut_view(*b), el, t, v_idx, idx);
-                        mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode);
+                        mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode, cap_holder);
                         idx = idx + 1u32;
                         el = unsafe { (*el).next };
                     }
@@ -2436,7 +2474,7 @@ pub fn mb_pat_register_guard_places_ex(
                     let f_idx = mb_find_struct_field_index(view(*b), def_item, StrId { v: unsafe { (*pf).name.v } }, view(pf_sp));
                     let f_pl = mb_append_proj_field(mut_view(*b), view(peeled_pl), f_idx);
                     let f_ty = mb_pat_agg_field_ty(mut_view(*b), unsafe { (*pf).pat }, t, f_idx);
-                    mb_pat_register_guard_places_ex(mut_view(*b), unsafe { (*pf).pat }, view(f_pl), f_ty, or_mark, eff_mode);
+                    mb_pat_register_guard_places_ex(mut_view(*b), unsafe { (*pf).pat }, view(f_pl), f_ty, or_mark, eff_mode, cap_holder);
                     pf = unsafe { (*pf).next };
                 }
             } else if pk == HIR_PAT_TUPLE {
@@ -2445,7 +2483,7 @@ pub fn mb_pat_register_guard_places_ex(
                 while (el as usize) != 0 {
                     let f_pl = mb_append_proj_field(mut_view(*b), view(peeled_pl), idx);
                     let f_ty = mb_pat_agg_field_ty(mut_view(*b), el, t, idx);
-                    mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode);
+                    mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode, cap_holder);
                     idx = idx + 1u32;
                     el = unsafe { (*el).next };
                 }
@@ -2456,11 +2494,84 @@ pub fn mb_pat_register_guard_places_ex(
             while (el as usize) != 0 {
                 let f_pl = mb_append_proj_field(mut_view(*b), view(peeled_pl), idx);
                 let f_ty = mb_pat_agg_field_ty(mut_view(*b), el, t, idx);
-                mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode);
+                mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode, cap_holder);
                 idx = idx + 1u32;
                 el = unsafe { (*el).next };
             }
         }
+    }
+}
+
+// T588a (SPEC-11 AXS-CAP-011, AXS-CAP-012 rule 4): a pattern binding is live from the start
+// of its guard to its last use in the arm. The guard places registered by
+// `mb_pat_register_guard_places_ex` hold a shared view of each binding's payload, taken
+// before the guard runs. On the guard-success edge, copy that holder once for every binding
+// the arm (or the `let ... else` rest) actually uses: the copy is the use that keeps the
+// holder's capability live across the guard, so a guard write to, or `mut_view` of, an
+// overlapping part of the matched place is `AX_CAP_CONFLICT_MUT`. A binding the arm does
+// not use gets no copy, so a guard that writes the matched place stays allowed and later
+// arms read the place as it is then.
+pub fn mb_emit_guard_holder_uses(
+    b: mut_view<MirBuilder>,
+    g_mark: usize,
+    g_end: usize,
+    arm_body: *const HirExpr,
+    rest: *const HirStmt,
+    sp: view<Span>
+) {
+    let mut i = g_mark;
+    while i < g_end {
+        let ent = unsafe { mb_guard_place_at(b.guard_places, i) };
+        let raw_sym_v = unsafe { (*ent).sym.v };
+        let sym_v = raw_sym_v & 2147483647u32;
+        let mut holder_loc_v: u32 = 0u32;
+        if (raw_sym_v & 2147483648u32) != 0u32 {
+            // Holder entry of a `mut` binding: the place is the holder local itself.
+            holder_loc_v = unsafe { (*ent).place.local.v };
+        } else if unsafe { (*ent).place.proj_count } == 1 &&
+                  (unsafe { (*mir_proj_at((*ent).place.projs, 0)).kind }) == MIR_PROJ_DEREF {
+            // Guard place is `(*holder)` for a hidden binding view or a joined OR view.
+            let loc_v = unsafe { (*ent).place.local.v };
+            if loc_v != 0u32 {
+                let decl = unsafe { mir_local_at((*b.body).locals, loc_v as usize) };
+                if (unsafe { (*decl).kind }) == MIR_LOCAL_TEMP {
+                    let lty = mb_resolve_ty(mut_view(*b), (TypeId { v: unsafe { (*decl).ty.v } }));
+                    let lk = mb_type_kind(view(*b), (TypeId { v: lty.v }));
+                    if lk == TY_VIEW || lk == TY_MUT_VIEW {
+                        holder_loc_v = loc_v;
+                    }
+                }
+            }
+        } else if unsafe { (*ent).place.proj_count } == 0 {
+            // Guard place is a view value held in a temporary (`match p { q if .. }`).
+            let loc_v = unsafe { (*ent).place.local.v };
+            if loc_v != 0u32 {
+                let decl = unsafe { mir_local_at((*b.body).locals, loc_v as usize) };
+                if (unsafe { (*decl).kind }) == MIR_LOCAL_TEMP {
+                    let lty = mb_resolve_ty(mut_view(*b), (TypeId { v: unsafe { (*decl).ty.v } }));
+                    let lk = mb_type_kind(view(*b), (TypeId { v: lty.v }));
+                    if lk == TY_VIEW || lk == TY_MUT_VIEW {
+                        holder_loc_v = loc_v;
+                    }
+                }
+            }
+        }
+        if holder_loc_v != 0u32 && sym_v != 0u32 {
+            let sv = sym_v;
+            let used = mb_expr_may_move_syms_ex(mut_view(*b), arm_body, unsafe { address_of(sv) }, 1, MOVE_SCAN_ANY) ||
+                       mb_stmts_may_move_syms_ex(mut_view(*b), rest, unsafe { address_of(sv) }, 1, MOVE_SCAN_ANY);
+            if used {
+                let decl = unsafe { mir_local_at((*b.body).locals, holder_loc_v as usize) };
+                let h_ty = TypeId { v: unsafe { (*decl).ty.v } };
+                let tmp = mb_new_temp(mut_view(*b), (TypeId { v: h_ty.v }), sp);
+                let tmp_pl = mir_local_place(tmp.v);
+                let holder_pl = mir_local_place(holder_loc_v);
+                let mut op = mb_zero_operand(MIR_OP_COPY);
+                mir_copy_place(mut_view(op.place), view(holder_pl));
+                mb_emit_assign_use(mut_view(*b), view(tmp_pl), view(op), sp);
+            }
+        }
+        i = i + 1;
     }
 }
 

@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T588]
 priority: 11
-status: todo
-attempts: 0
-paths: [compiler/own, compiler/types/check, compiler/mir/lower, std, tests/run/read_only_writes, tests/ui/read_only_writes, tests/ui/match_view]
+status: done
+attempts: 1
+paths: [compiler/own, compiler/types/check, compiler/mir/lower, std, tests/run/read_only_writes, tests/ui/read_only_writes, tests/ui/match_view, tests/mir/derive_bodies]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-03-core-semantics.md, spec/diagnostics.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CAP-024, REQ-OWNER-014]
+started: 2026-12-29 14:52:13
+finished: 2026-12-29 16:20:41
 ---
 # T588a — E14.6 — Safe code cannot write through a `view`, an immutable binding, or a matched place in a guard
 
@@ -42,3 +44,6 @@ Memory safety. Three programs that HEAD `df6737fc` accepts without a diagnostic 
 
 ## Log
 - 2026-12-28 created by architect (unblock-T559)
+- 2026-12-29 14:52:13 started (attempt 1) T588a-impl
+- 2026-12-29 architect: QA FAIL on derive_bodies MIR golden change; paths extended so impl can confirm the new MIR is intended and refresh the golden, or avoid the change.
+- 2026-12-29 16:20:41 accepted by QA -> done
