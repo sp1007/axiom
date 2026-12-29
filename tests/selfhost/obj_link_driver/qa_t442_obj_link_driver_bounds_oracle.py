@@ -142,9 +142,9 @@ def check_blobs_and_live_compiler(compiler, tmp, root):
     smoke_blobs = gen.drv.bc.extract_blobs_from_bundle(smoke_path, "BLOBS", "BLOB_OFFS", "BLOB_LENS")
     diff_blobs = gen.drv.bc.extract_blobs_from_bundle(diff_path, "BLOBS", "BLOB_OFFS", "BLOB_LENS")
 
-    if len(smoke_blobs) != 13 + 6 * len(gen.DIFF_CORPUS_SMOKE):
+    if len(smoke_blobs) != 14 + 6 * len(gen.DIFF_CORPUS_SMOKE):
         fail("unexpected smoke blob count: %d" % len(smoke_blobs))
-    if len(diff_blobs) != 13 + 6 * len(gen.DIFF_CORPUS_FULL):
+    if len(diff_blobs) != 14 + 6 * len(gen.DIFF_CORPUS_FULL):
         fail("unexpected diff blob count: %d" % len(diff_blobs))
 
     # Fixed blobs 0..12 and case 0 (main_42.ax, indices 13..18) must match identically between smoke and diff.
@@ -189,7 +189,7 @@ def check_blobs_and_live_compiler(compiler, tmp, root):
         if os.path.exists(out_path):
             os.remove(out_path)
         proc = subprocess.run(
-            [compiler, "build"] + flags + ["-o", out_path, rel_src],
+            [compiler, "build", "--target=x86_64-windows"] + flags + ["-o", out_path, rel_src],
             cwd=root,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -226,7 +226,7 @@ def main():
     check_bundle_headers_and_stdout(root)
     check_blobs_and_live_compiler(compiler, tmp, root)
     check_temp_cleanup(root)
-    print("T442-BOUNDS ok bundles=8 smoke_blobs=19 diff_blobs=55 main42_obj=336 main42_exe=2048")
+    print("T442-BOUNDS ok bundles=8 smoke_blobs=20 diff_blobs=56 main42_obj=336 main42_exe=2048")
     return 0
 
 

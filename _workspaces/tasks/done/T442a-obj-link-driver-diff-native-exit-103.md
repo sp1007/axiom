@@ -8,12 +8,14 @@ model: sonnet
 gate_model: sonnet
 depends: [T442]
 priority: 13
-status: todo
-attempts: 0
-paths: [tests/selfhost/obj_link_driver, compiler/obj_link_driver, compiler/link, compiler/obj]
+status: done
+attempts: 1
+paths: [tests/selfhost/obj_link_driver, compiler/obj_link_driver, compiler/link, compiler/obj, tests/selfhost/goldens/obj_link_driver, _workspaces/baseline-failures.txt]
 locks: [_workspaces/baseline-failures.txt]
 spec: [spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md, spec/SPEC-20-selfhost.md]
 covers: [REQ-TST-095, REQ-TST-046]
+started: 2026-12-29 08:21:08
+finished: 2026-12-29 08:57:03
 ---
 # T442a — Fix `selfhost/obj_link_driver/qa_obj_link_driver_diff.ax`: the native leg exits 103
 
@@ -46,3 +48,6 @@ known or deferred, so nothing checks the differential obj/link/driver corpus.
 ## Log
 - 2026-12-28 created by axiom-architect (full sweep 18, HEAD df6737fc; `_workspaces/reports/fullrun-18.md`)
 - 2026-12-28 architect (unblock-T066): added `qa_t442_obj_link_driver_bounds.test`
+- 2026-12-29 08:21:08 started (attempt 1) T442a-impl
+- 2026-12-29 architect: impl BLOCKED on golden fixtures outside paths; extended with goldens dir + baseline file.
+- 2026-12-29 08:57:03 accepted by QA -> done

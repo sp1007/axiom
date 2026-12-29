@@ -67,7 +67,7 @@ def reference_build(axiom0, flags, source, out_name):
         for _ in range(2):
             if os.path.exists(out_path):
                 os.remove(out_path)
-            drv.run_axiom0(axiom0, ["build"] + flags + ["-o", out_path, source], expect_rc=0)
+            drv.run_axiom0(axiom0, ["build", "--target=x86_64-windows"] + flags + ["-o", out_path, source], expect_rc=0)
             results.append(drv.read_bytes(out_path))
     finally:
         if os.path.exists(out_path):
@@ -131,6 +131,9 @@ const LITE: bool = %(lite)s;
 const CASE_COUNT: usize = %(case_count)d;
 const CASE_BASE: usize = 13;
 const CASE_STRIDE: usize = 6;
+// T442a: pin the Windows target explicitly; the driver default is the host, so on a Linux host
+// the in-process build emitted ELF objects that never match the COFF/PE golden blobs.
+const TARGET_BLOB: usize = %(target_blob)d;
 
 fn blob_sv(idx: usize) -> StrView {
     let off = BLOB_OFFS[idx];
@@ -212,12 +215,14 @@ fn build_into_buf(argv: *const StrView, argc: usize, bin: *mut CoffBuf) -> bool 
 
 // `axiomc build [--emit=obj] [-O1] [--stack-reserve=2097152] -o out <source>` against a reference blob.
 fn build_matches(k: usize, emit_obj: bool, o1: bool, stack_reserve: bool, expect_blob: usize) -> bool {
-    let argv = alloc_argv(8);
+    let argv = alloc_argv(9);
     let ap = argv as *const StrView;
     let mut n: usize = 0;
     set_arg_blob(argv, n, 0);
     n = n + 1;
     set_arg_blob(argv, n, 1);
+    n = n + 1;
+    set_arg_blob(argv, n, TARGET_BLOB);
     n = n + 1;
     if emit_obj {
         set_arg_blob(argv, n, 2);
@@ -299,12 +304,14 @@ fn coff_buf_matches_buf(a: view<CoffBuf>, b: view<CoffBuf>) -> bool {
 // (T508 ZST store elision on `unit`-returning functions): `axiomc --emit=obj` linked by the Axiom
 // PE linker must be byte-identical to `axiomc`'s one-step PE32+ build for the same flags.
 fn pipeline_self_consistent(k: usize, o1: bool, stack_reserve: bool) -> bool {
-    let argv_obj = alloc_argv(8);
+    let argv_obj = alloc_argv(9);
     let ap_obj = argv_obj as *const StrView;
     let mut no: usize = 0;
     set_arg_blob(argv_obj, no, 0);
     no = no + 1;
     set_arg_blob(argv_obj, no, 1);
+    no = no + 1;
+    set_arg_blob(argv_obj, no, TARGET_BLOB);
     no = no + 1;
     set_arg_blob(argv_obj, no, 2);
     no = no + 1;
@@ -339,12 +346,14 @@ fn pipeline_self_consistent(k: usize, o1: bool, stack_reserve: bool) -> bool {
         return false;
     }
 
-    let argv_exe = alloc_argv(8);
+    let argv_exe = alloc_argv(9);
     let ap_exe = argv_exe as *const StrView;
     let mut ne: usize = 0;
     set_arg_blob(argv_exe, ne, 0);
     ne = ne + 1;
     set_arg_blob(argv_exe, ne, 1);
+    ne = ne + 1;
+    set_arg_blob(argv_exe, ne, TARGET_BLOB);
     ne = ne + 1;
     if o1 {
         set_arg_blob(argv_exe, ne, 6);
@@ -373,17 +382,18 @@ fn pipeline_self_consistent(k: usize, o1: bool, stack_reserve: bool) -> bool {
 // Object -> linker hand-off inside the Axiom pipeline: the object the driver emits, linked by the
 // Axiom linker, must equal the image the driver builds in one step.
 fn pipeline_handoff_matches(k: usize) -> bool {
-    let argv = alloc_argv(8);
+    let argv = alloc_argv(9);
     let ap = argv as *const StrView;
     set_arg_blob(argv, 0, 0);
     set_arg_blob(argv, 1, 1);
-    set_arg_blob(argv, 2, 2);
-    set_arg_blob(argv, 3, 3);
-    set_arg_blob(argv, 4, 4);
-    set_arg_blob(argv, 5, case_blob(k, 0));
+    set_arg_blob(argv, 2, TARGET_BLOB);
+    set_arg_blob(argv, 3, 2);
+    set_arg_blob(argv, 4, 3);
+    set_arg_blob(argv, 5, 4);
+    set_arg_blob(argv, 6, case_blob(k, 0));
     let mut obj = coff_buf_with_capacity(1024);
     let obj_ptr = unsafe { ptr_from_mut(mut_view(obj)) };
-    let built = build_into_buf(ap, 6, obj_ptr);
+    let built = build_into_buf(ap, 7, obj_ptr);
     if !built {
         coff_buf_free(mut_view(obj));
         return false;
@@ -403,17 +413,18 @@ fn pipeline_handoff_matches(k: usize) -> bool {
 // must equal axiom0's object, and that very object, linked by the Axiom linker, must equal axiom0's image.
 // Returns 0 on success, 1 when the build fails, 2 when the object bytes differ, 3 when the image differs.
 fn pipeline_obj_and_image_status(k: usize) -> i32 {
-    let argv = alloc_argv(8);
+    let argv = alloc_argv(9);
     let ap = argv as *const StrView;
     set_arg_blob(argv, 0, 0);
     set_arg_blob(argv, 1, 1);
-    set_arg_blob(argv, 2, 2);
-    set_arg_blob(argv, 3, 3);
-    set_arg_blob(argv, 4, 4);
-    set_arg_blob(argv, 5, case_blob(k, 0));
+    set_arg_blob(argv, 2, TARGET_BLOB);
+    set_arg_blob(argv, 3, 2);
+    set_arg_blob(argv, 4, 3);
+    set_arg_blob(argv, 5, 4);
+    set_arg_blob(argv, 6, case_blob(k, 0));
     let mut obj = coff_buf_with_capacity(1024);
     let obj_ptr = unsafe { ptr_from_mut(mut_view(obj)) };
-    let built = build_into_buf(ap, 6, obj_ptr);
+    let built = build_into_buf(ap, 7, obj_ptr);
     if !built {
         coff_buf_free(mut_view(obj));
         return 1;
@@ -493,7 +504,7 @@ fn test_cases() -> i32 {
 }
 
 fn test_disk_output() -> i32 {
-    let argv = alloc_argv(8);
+    let argv = alloc_argv(9);
     let ap = argv as *const StrView;
     let mut path_buf = diag_buf_new();
     let pfx = blob_sv(8);
@@ -506,12 +517,13 @@ fn test_disk_output() -> i32 {
 
     set_arg_blob(argv, 0, 0);
     set_arg_blob(argv, 1, 1);
-    set_arg_blob(argv, 2, 3);
-    sv_slot_set(argv, 3, view(tmp_sv));
-    set_arg_blob(argv, 4, case_blob(0, 0));
+    set_arg_blob(argv, 2, TARGET_BLOB);
+    set_arg_blob(argv, 3, 3);
+    sv_slot_set(argv, 4, view(tmp_sv));
+    set_arg_blob(argv, 5, case_blob(0, 0));
     let mut out_d = diag_buf_new();
     let mut err_d = diag_buf_new();
-    let drc = driver_run_args(ap, 5, mut_view(out_d), mut_view(err_d));
+    let drc = driver_run_args(ap, 6, mut_view(out_d), mut_view(err_d));
     let mut ok = drc == AX_EXIT_OK && err_d.len == 0 && out_d.len == 0;
     if ok {
         ok = read_file_matches_blob(view(tmp_sv), case_blob(0, 2));
@@ -525,18 +537,19 @@ fn test_disk_output() -> i32 {
 }
 
 fn test_diagnostics() -> i32 {
-    let argv = alloc_argv(8);
+    let argv = alloc_argv(9);
     let ap = argv as *const StrView;
 
     // build -o out_mem.exe tests/nonexistent_t085.ax  -> axiom0's exit code and stderr bytes
     set_arg_blob(argv, 0, 0);
     set_arg_blob(argv, 1, 1);
-    set_arg_blob(argv, 2, 3);
-    set_arg_blob(argv, 3, 5);
-    set_arg_blob(argv, 4, 10);
+    set_arg_blob(argv, 2, TARGET_BLOB);
+    set_arg_blob(argv, 3, 3);
+    set_arg_blob(argv, 4, 5);
+    set_arg_blob(argv, 5, 10);
     let mut out_a = diag_buf_new();
     let mut err_a = diag_buf_new();
-    let rca = driver_run_args(ap, 5, mut_view(out_a), mut_view(err_a));
+    let rca = driver_run_args(ap, 6, mut_view(out_a), mut_view(err_a));
     let oka = rca == %(nonexistent_rc)d && out_a.len == 0 && bytes_match_blob(err_a.ptr as *const u8, err_a.len, 11);
     diag_buf_free(mut_view(out_a));
     diag_buf_free(mut_view(err_a));
@@ -545,9 +558,10 @@ fn test_diagnostics() -> i32 {
     // build  (no input) -> axiom0's exit code and stderr bytes
     set_arg_blob(argv, 0, 0);
     set_arg_blob(argv, 1, 1);
+    set_arg_blob(argv, 2, TARGET_BLOB);
     let mut out_b = diag_buf_new();
     let mut err_b = diag_buf_new();
-    let rcb = driver_run_args(ap, 2, mut_view(out_b), mut_view(err_b));
+    let rcb = driver_run_args(ap, 3, mut_view(out_b), mut_view(err_b));
     let okb = rcb == %(noinput_rc)d && out_b.len == 0 && bytes_match_blob(err_b.ptr as *const u8, err_b.len, 12);
     diag_buf_free(mut_view(out_b));
     diag_buf_free(mut_view(err_b));
@@ -578,8 +592,8 @@ def gen_diff_bundle(filename, modes, corpus, prelude, full_mods, axiom0, lite=Fa
         rc_a, rc_b = 1, 2
     else:
         nonexistent = "tests/nonexistent_t085.ax"
-        rc_a, _o_a, err_a = drv.run_axiom0(axiom0, ["build", "-o", "out_mem.exe", nonexistent])
-        rc_b, _o_b, err_b = drv.run_axiom0(axiom0, ["build"])
+        rc_a, _o_a, err_a = drv.run_axiom0(axiom0, ["build", "--target=x86_64-windows", "-o", "out_mem.exe", nonexistent])
+        rc_b, _o_b, err_b = drv.run_axiom0(axiom0, ["build", "--target=x86_64-windows"])
         blobs = [
             b"axiom0",
             b"build",
@@ -603,12 +617,16 @@ def gen_diff_bundle(filename, modes, corpus, prelude, full_mods, axiom0, lite=Fa
             blobs.append(reference_build(axiom0, ["-O1"], rel, "_gen_ref_o1.exe"))
             blobs.append(reference_build(axiom0, ["--stack-reserve=2097152"], rel, "_gen_ref_sr.exe"))
         blob_bytes, offs, lens = drv.pack_blobs(blobs)
+    # appended after the case blobs so case indices stay stable; bounds oracle counts it
+    blobs = blobs + [b"--target=x86_64-windows"]
+    blob_bytes, offs, lens = drv.pack_blobs(blobs)
     main_src = MAIN_TEMPLATE % {
         "blob_table": drv.byte_table("BLOBS", blob_bytes),
         "num_blobs": len(offs),
         "offs": ", ".join(str(x) for x in offs),
         "lens": ", ".join(str(x) for x in lens),
         "case_count": len(corpus),
+        "target_blob": len(blobs) - 1,
         "lite": "true" if lite else "false",
         "nonexistent_rc": rc_a,
         "noinput_rc": rc_b,
