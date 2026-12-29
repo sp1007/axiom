@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T588b]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/own/init.ax, tests]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-29 20:46:37
+finished: 2026-12-29 20:55:28
 ---
 # T588z — axiom0 field `<` parse
 CI #348 Windows bootstrap red: frozen axiom0 parses `place.proj_count < 2`
@@ -25,3 +27,5 @@ Lesson for impl briefs: no `field < expr` in compiler/std; use `<=` or parenthes
 - [ ] axiom0 builds reduced Windows bundle rc=0; pattern pinned; QA PASS; CI green.
 ## Log
 - 2026-12-30 created by architect from local triage.
+- 2026-12-29 20:46:37 started (attempt 1) T588z-impl
+- 2026-12-29 20:55:28 accepted by QA -> done
