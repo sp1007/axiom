@@ -71,7 +71,10 @@ def legs(compiler: Path, std_root: Path, tmp_dir: Path, program: Path):
     yield "run --interp", run([str(compiler), "run", "--interp", "--std-root", str(std_root), str(staged)], "run --interp")
     for flag, label in (([], "-O0"), (["-O1"], "-O1")):
         staged = stage(program, std_root, tmp_dir, label.strip("-"))
-        exe = tmp_dir / ("%s_%s%s" % (program.stem, label.strip("-"), exe_ext))
+        # `_bin` keeps the output file distinct from the staged package directory
+        # `<name>_<leg>`; without an extension (Linux) they would collide and the
+        # compiler would refuse to write over a directory (AX_IO_WRITE_FAILED).
+        exe = tmp_dir / ("%s_%s_bin%s" % (program.stem, label.strip("-"), exe_ext))
         build = run([str(compiler), "build"] + flag + ["--std-root", str(std_root), str(staged), "-o", str(exe)], "build " + label)
         if build.returncode != 0:
             yield "build " + label, build
