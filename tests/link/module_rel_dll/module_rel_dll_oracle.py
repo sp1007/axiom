@@ -236,7 +236,9 @@ pub fn main() -> i32 {
             return 12;
         }
         print("BAD_NULL\\n");
-        if v == 83 && HOST_STATE.gold == 41i32 && HOST_STATE.player_count == 3i32 {
+        // plugin_run(40) = host_add(40,2)=42 + gold(41 after increment)
+        // + self_ping(0)=1 -> 84.
+        if v == 84 && HOST_STATE.gold == 41i32 && HOST_STATE.player_count == 3i32 {
             42
         } else {
             13
@@ -395,7 +397,7 @@ def main():
         # Phase 2: plugin resolves host.exe + self at attach; bad DLL fails.
         res = run([str(host_exe)], cwd=str(tmp), expect_rc=42)
         out = res.stdout.decode("utf-8", "replace")
-        for marker in ("PLUGIN_RET 83", "GOLD 41", "BAD_NULL"):
+        for marker in ("PLUGIN_RET 84", "GOLD 41", "BAD_NULL"):
             if marker not in out:
                 raise ValidationError(f"phase-2 host output missing {marker!r}: {out!r}")
     else:
