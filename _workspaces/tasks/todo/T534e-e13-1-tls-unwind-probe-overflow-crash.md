@@ -34,3 +34,4 @@ Four of the 5 hosted-subset failures (9326 total, 9317 pass).
 
 ## Log
 - 2026-12-29 created by architect from CI hosted log.
+- 2026-12-29 later hosted run: 9322 total, only low_memory fails; tls_clobber crashes absent. Verify whether a recent push fixed it or it is flaky before closing.
