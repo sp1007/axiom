@@ -1795,16 +1795,21 @@ def assemble_merged_group(prelude_text, modules_text, members, modes=None, timeo
     )
 
 
-def assemble_template_bundle(template_path, seed_mods, include_std_sys=True, root=ROOT):
+def assemble_template_bundle(template_path, seed_mods, include_std_sys=True, root=ROOT, target=None):
     """Assembles a complete `.ax` bundle from `<bundle>.ax.in` (header + `module main`) and `compiler/` modules."""
     raw = read_bytes(template_path).decode("utf-8").replace("\r\n", "\n")
     header_lines, body = split_header_and_body(raw)
     header = "\n".join(header_lines) + "\n" if header_lines else ""
+    if target is None:
+        # The bundle runs on this host, so its provider set must be the host's:
+        # the Windows set carries @link("kernel32"), which a Linux target refuses.
+        target = "x86_64-linux" if sys.platform.startswith("linux") else "x86_64-windows"
     prelude = build_prelude_text(
         include_sym_pad=True,
         sym_pad_count=800,
         include_std_sys=include_std_sys,
         root=root,
+        target=target,
     )
     mods = resolve_compiler_module_deps(seed_mods, root=root)
     mods_txt = assemble_compiler_modules(mods, root=root)

@@ -1,7 +1,9 @@
 module std.sys.linux.io
 
-// Console and file I/O over descriptors (SPEC-80 AXS-ELFS-043; T651). Handles are the kernel's file descriptors:
-// 0, 1, 2 are the standard streams, opened files follow from 3. Bytes pass through unchanged (UTF-8 both ways).
+// Console and file I/O over descriptors (SPEC-80 AXS-ELFS-043; T651). Handles match the Windows provider's table
+// contract: 0, 1, 2 are the standard streams and opened files take slots 3..255 (253 files, then -9), each slot
+// holding the kernel descriptor. The table validates handles, so a double close is -4 and never closes a reused
+// descriptor. Bytes pass through unchanged (UTF-8 both ways).
 
 use std.sys.linux.syscall.syscall1
 use std.sys.linux.syscall.syscall2
@@ -11,8 +13,53 @@ use std.sys.linux.syscall.sys_is_error
 use std.sys.linux.syscall.sys_host_error
 use std.sys.linux.syscall.sys_interrupted
 use std.sys.linux.path.sys_c_path
+use std.sync.atomic.Atomic
+use std.sync.atomic.Ordering
 
 @intrinsic pub unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+// Open-file table, slots 3..255; FILE_FD[slot] is the descriptor or -1. Guarded by a 3-state futex mutex
+// (the heap provider's pattern): claiming and releasing a slot are atomic, I/O itself runs outside the lock.
+static mut FILE_LOCK: Atomic<u32> = Atomic { v: 0u32 };
+static mut FILE_FD: [256]i64 = [-1i64; 256];
+
+unsafe fn file_lock() {
+    let l = view(FILE_LOCK);
+    let mut spins: u32 = 0u32;
+    while spins < 32u32 {
+        if l.compare_exchange(0u32, 1u32, Ordering.Acquire, Ordering.Relaxed).ok {
+            return;
+        }
+        spins = spins + 1u32;
+    }
+    let addr = address_of(FILE_LOCK) as *const u32;
+    loop {
+        if l.swap(2u32, Ordering.Acquire) == 0u32 {
+            return;
+        }
+        syscall4(202i64, addr as usize as i64, 128i64, 2i64, 0i64);
+    }
+}
+
+unsafe fn file_unlock() {
+    let l = view(FILE_LOCK);
+    if l.swap(0u32, Ordering.Release) == 2u32 {
+        let addr = address_of(FILE_LOCK) as *const u32;
+        syscall3(202i64, addr as usize as i64, 129i64, 1i64);
+    }
+}
+
+// The descriptor of open file `h` (3..255), or -1 if `h` is not open.
+unsafe fn file_fd(h: i64) -> i64 {
+    if h < 3i64 || h > 255i64 {
+        return -1i64;
+    }
+    file_lock();
+    let fd = FILE_FD[h as usize];
+    file_unlock();
+    fd
+}
 
 static mut SIGPIPE_IGNORED: bool = false;
 
@@ -67,7 +114,20 @@ pub unsafe fn __ax_host_open(path: *const u8, path_len: usize, mode: u32) -> i64
         syscall1(3i64, result);
         return -4i64;
     }
-    result
+    file_lock();
+    let mut slot: usize = 3;
+    while slot < 256 && FILE_FD[slot] >= 0i64 {
+        slot = slot + 1;
+    }
+    if slot < 256 {
+        FILE_FD[slot] = result;
+    }
+    file_unlock();
+    if slot == 256 {
+        syscall1(3i64, result);
+        return -9i64;
+    }
+    slot as i64
 }
 
 // fstat into `status` (struct stat, 144 bytes). Returns the raw result.
@@ -89,12 +149,18 @@ pub unsafe fn __ax_host_read(h: i64, buf: *mut u8, cap: usize) -> i64 {
     if cap == 0 {
         return 0i64;
     }
-    if h < 0i64 || h == 1i64 || h == 2i64 {
+    let mut fd: i64 = h;
+    if h >= 3i64 {
+        fd = file_fd(h);
+        if fd < 0i64 {
+            return -4i64;
+        }
+    } else if h != 0i64 {
         return -4i64;
     }
     let mut result: i64 = 0i64;
     loop {
-        result = syscall3(0i64, h, buf as usize as i64, cap as i64);
+        result = syscall3(0i64, fd, buf as usize as i64, cap as i64);
         if !sys_interrupted(result) {
             break;
         }
@@ -110,13 +176,19 @@ pub unsafe fn __ax_host_write(h: i64, p: *const u8, count: usize) -> i64 {
     if count == 0 {
         return 0i64;
     }
-    if h < 0i64 {
+    let mut fd: i64 = h;
+    if h >= 3i64 {
+        fd = file_fd(h);
+        if fd < 0i64 {
+            return -4i64;
+        }
+    } else if h < 0i64 {
         return -4i64;
     }
     ignore_sigpipe();
     let mut result: i64 = 0i64;
     loop {
-        result = syscall3(1i64, h, p as usize as i64, count as i64);
+        result = syscall3(1i64, fd, p as usize as i64, count as i64);
         if !sys_interrupted(result) {
             break;
         }
@@ -132,11 +204,22 @@ pub fn __ax_host_close(h: i64) -> i64 {
     if h >= 0i64 && h <= 2i64 {
         return 0i64;
     }
-    if h < 0i64 || h > 0x7FFFFFFFi64 {
+    if h < 3i64 || h > 255i64 {
+        return -4i64;
+    }
+    // Release the slot first, under the lock: exactly one closer wins, the rest get -4.
+    let fd: i64 = unsafe {
+        file_lock();
+        let held = FILE_FD[h as usize];
+        FILE_FD[h as usize] = -1i64;
+        file_unlock();
+        held
+    };
+    if fd < 0i64 {
         return -4i64;
     }
     // Never repeated: Linux releases the descriptor even when close reports EINTR.
-    let result = unsafe { syscall1(3i64, h) };
+    let result = unsafe { syscall1(3i64, fd) };
     if sys_is_error(result) && !sys_interrupted(result) {
         return sys_host_error(result);
     }
@@ -144,12 +227,13 @@ pub fn __ax_host_close(h: i64) -> i64 {
 }
 
 pub fn __ax_host_file_size(h: i64) -> i64 {
-    if h < 3i64 || h > 0x7FFFFFFFi64 {
+    let fd = unsafe { file_fd(h) };
+    if fd < 0i64 {
         return -4i64;
     }
     let mut status: [18]u64 = [0u64; 18];
     let buffer = unsafe { address_of_mut(status[0]) };
-    let result = unsafe { file_status(h, buffer) };
+    let result = unsafe { file_status(fd, buffer) };
     if sys_is_error(result) {
         return sys_host_error(result);
     }
