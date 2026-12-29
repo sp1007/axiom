@@ -6317,6 +6317,75 @@ fn frame_mem_is_ymm_aligned(m: X64Mem, layout: view<X64FrameLayout>) -> bool {
     ra >= 32u32 && (m.disp & 31) == 0
 }
 
+// T534c (AXS-FRE-013): the machine instructions a `@naked` body may emit. A naked frame has no prologue,
+// parameter spill, register save or epilogue, so every other MI in the body is frame bookkeeping for a
+// compiler temporary (a spill, a return-place store, a condition temporary) and must not be emitted: it
+// would address `[rbp-...]` through the caller's RBP. That is only sound because the driver rejects a
+// naked body whose source meaning would live in such an instruction (a condition, a value, a call
+// argument, `panic`, ...; `pipe_validate_naked_bodies` in driver/stages/objemit.ax) and tells the author
+// what to write instead. What remains is exactly what the author wrote: inline asm, the jumps of a
+// `loop`/`break`/`continue`, a zero-argument call, and the return of a body that falls off its end.
+pub fn x64_naked_mi_is_emitted(opc: u32) -> bool {
+    opc == X64_MI_INLINE_ASM || opc == X64_MI_JMP || opc == X64_MI_JCC || opc == X64_MI_CALL ||
+        opc == X64_MI_ASSERT || opc == X64_MI_RET || opc == X64_MI_MFENCE || opc == X64_MI_SFENCE ||
+        opc == X64_MI_LFENCE || opc == X64_MI_PAUSE || opc == X64_MI_COMPILER_BARRIER ||
+        opc == X64_MI_ENDBR64
+}
+
+// T534c: basic blocks of a `@naked` body that control flow can reach, as a `bb_count`-byte 0/1 array in
+// the body arena. The unreachable return block after a `loop {}` is not emitted, so a divergent naked
+// body is exactly its jump and carries no trailing `ret`; a body that can fall off its end reaches its
+// return block and emits the `ret` instead of falling into the next function.
+pub fn x64_naked_reachable_bbs(body: view<X64MIBody>) -> *mut u8 {
+    let reach = unsafe {
+        arena_alloc_raw(mut_view(*body.arena), body.bb_count, 1)
+    };
+    if body.bb_count == 0 {
+        return reach;
+    }
+    let mut z: usize = 0;
+    while z < body.bb_count {
+        unsafe { *(reach + z) = 0u8; }
+        z = z + 1;
+    }
+    unsafe { *reach = 1u8; }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut b: usize = 0;
+        while b < body.bb_count {
+            if (unsafe { *(reach + b) }) != 0u8 {
+                let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
+                let mut inst = unsafe { (*mbb).first_inst };
+                let mut last_opc: u32 = X64_MI_COMPILER_BARRIER;
+                while (inst as usize) != 0 {
+                    let opc = unsafe { (*inst).opcode };
+                    last_opc = opc;
+                    let mut tgt: i64 = -1i64;
+                    if opc == X64_MI_JMP || opc == X64_MI_ASSERT {
+                        tgt = unsafe { (*inst).ops[0usize].imm };
+                    } else if opc == X64_MI_JCC {
+                        tgt = unsafe { (*inst).ops[1usize].imm };
+                    }
+                    if tgt >= 0i64 && (tgt as usize) < body.bb_count &&
+                       (unsafe { *(reach + (tgt as usize)) }) == 0u8 {
+                        unsafe { *(reach + (tgt as usize)) = 1u8; }
+                        changed = true;
+                    }
+                    inst = unsafe { (*inst).next };
+                }
+                if last_opc != X64_MI_JMP && last_opc != X64_MI_RET && b + 1 < body.bb_count &&
+                   (unsafe { *(reach + b + 1) }) == 0u8 {
+                    unsafe { *(reach + b + 1) = 1u8; }
+                    changed = true;
+                }
+            }
+            b = b + 1;
+        }
+    }
+    reach
+}
+
 pub fn x64_encode_mi_inst(
     sec: mut_view<Section>,
     inst: view<X64MI>,
@@ -6327,13 +6396,31 @@ pub fn x64_encode_mi_inst(
     let k0 = inst.ops[0usize].kind;
     let k1 = inst.ops[1usize].kind;
 
-    // `@naked` (AXS-FRE-013): no frame exists, no parameter spill, no register save, and no epilogue/return;
-    // the emitted body is exclusively the author's `unsafe asm(...)` code.
+    // `@naked` (AXS-FRE-013, T534c): emit only the instructions listed in `x64_naked_mi_is_emitted`.
     if x64_frame_kind(layout) == X64_FRAME_KIND_NAKED {
-        if opc == X64_MI_INLINE_ASM {
-            x64_encode_inline_asm(mut_view(*sec), inst.msg, inst.msg_len);
+        if !x64_naked_mi_is_emitted(opc) {
+            return;
         }
-        return;
+        if opc == X64_MI_RET {
+            // No epilogue exists to tear down; the return itself is the body's meaning (an empty
+            // `()` body, a bare `return;`, falling off the end after a `break`).
+            x64_ret(mut_view(*sec));
+            return;
+        }
+        if opc == X64_MI_CALL {
+            // The naked entry stack holds only the return address (`rsp % 16 == 8` after a normal
+            // call): reserve the 32-byte shadow space and restore 16-byte alignment for the callee,
+            // then give the space back. Argument registers are the author's (zero-argument calls
+            // only; see the driver validation above).
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RSP, 40);
+            if (inst.msg as usize) != 0 {
+                x64_call_sym(mut_view(*sec), SymbolId { v: 0u32 });
+            } else if inst.op_count > 0u8 && k0 == X64_OP_REG {
+                x64_call_r(mut_view(*sec), inst.ops[0usize].reg);
+            }
+            x64_add_ri(mut_view(*sec), 8u8, REG_RSP, 40);
+            return;
+        }
     }
 
     if opc == X64_MI_MOV && sz == 32u8 {
@@ -7373,11 +7460,22 @@ pub fn x64_encode_mi_inst_obj(
     obj: mut_view<ObjModel>
 ) {
     let opc = inst.opcode;
+    // `@naked` (AXS-FRE-013, T534c): see `x64_naked_mi_is_emitted`. A call still needs its shadow
+    // space and alignment, which the naked entry stack does not provide.
     if x64_frame_kind(layout) == X64_FRAME_KIND_NAKED {
-        if opc == X64_MI_INLINE_ASM {
-            x64_encode_inline_asm(mut_view(*sec), inst.msg, inst.msg_len);
+        if !x64_naked_mi_is_emitted(opc) {
+            return;
         }
-        return;
+        if opc == X64_MI_CALL {
+            x64_sub_ri(mut_view(*sec), 8u8, REG_RSP, 40);
+            if (inst.msg as usize) != 0 {
+                x64_call_extern(mut_view(*sec), mut_view(*obj), inst.msg);
+            } else if inst.op_count > 0u8 && inst.ops[0usize].kind == X64_OP_REG {
+                x64_call_r(mut_view(*sec), inst.ops[0usize].reg);
+            }
+            x64_add_ri(mut_view(*sec), 8u8, REG_RSP, 40);
+            return;
+        }
     }
     if opc == X64_MI_CALL {
         if (inst.msg as usize) != 0 {
@@ -7458,10 +7556,18 @@ pub fn x64_emit_mi_body_mc(
         let mut num_fixups: usize = 0;
         let mut num_panics: usize = 0;
 
+        // T534c: a `@naked` body emits only reachable blocks (see `x64_naked_reachable_bbs`).
+        let naked = x64_frame_kind(layout) == X64_FRAME_KIND_NAKED;
+        let reach = if naked { x64_naked_reachable_bbs(body) } else { 0 as *mut u8 };
+
         let mut b: usize = 0;
         while b < body.bb_count {
             unsafe {
                 *(((bb_offsets as usize) + (b << 2)) as *mut u32) = sec.bytes_len as u32;
+            }
+            if naked && (unsafe { *(reach + b) }) == 0u8 {
+                b = b + 1;
+                continue;
             }
             let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
             let mut inst = unsafe { (*mbb).first_inst };
@@ -7469,15 +7575,19 @@ pub fn x64_emit_mi_body_mc(
                 let opc = unsafe { (*inst).opcode };
                 if opc == X64_MI_JMP {
                     let tgt = unsafe { (*inst).ops[0usize].imm as u32 };
-                    let fx_off = (sec.bytes_len + 1) as u32;
-                    x64_jmp(mut_view(*sec), 0);
-                    if num_fixups < fixup_cap {
-                        let fp = ((fixups as usize) + (num_fixups << 3)) as *mut BranchFixupEntry;
-                        unsafe {
-                            (*fp).fixup = fx_off;
-                            (*fp).target = tgt;
+                    // T534c: a naked jump to the next block is a fallthrough (`loop {}` is one
+                    // self-jump, not a jump to a jump).
+                    if !(naked && (tgt as usize) == b + 1) {
+                        let fx_off = (sec.bytes_len + 1) as u32;
+                        x64_jmp(mut_view(*sec), 0);
+                        if num_fixups < fixup_cap {
+                            let fp = ((fixups as usize) + (num_fixups << 3)) as *mut BranchFixupEntry;
+                            unsafe {
+                                (*fp).fixup = fx_off;
+                                (*fp).target = tgt;
+                            }
+                            num_fixups = num_fixups + 1;
                         }
-                        num_fixups = num_fixups + 1;
                     }
                 } else if opc == X64_MI_JCC {
                     let cc = unsafe { (*inst).ops[0usize].imm as u8 };
@@ -7623,10 +7733,18 @@ pub fn x64_emit_mi_body_obj(
         };
         let mut num_fixups: usize = 0;
 
+        // T534c: a `@naked` body emits only reachable blocks (see `x64_naked_reachable_bbs`).
+        let naked = x64_frame_kind(layout) == X64_FRAME_KIND_NAKED;
+        let reach = if naked { x64_naked_reachable_bbs(body) } else { 0 as *mut u8 };
+
         let mut b: usize = 0;
         while b < body.bb_count {
             unsafe {
                 *(((bb_offsets as usize) + (b << 2)) as *mut u32) = sec.bytes_len as u32;
+            }
+            if naked && (unsafe { *(reach + b) }) == 0u8 {
+                b = b + 1;
+                continue;
             }
             let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
             let mut inst = unsafe { (*mbb).first_inst };
@@ -7634,15 +7752,17 @@ pub fn x64_emit_mi_body_obj(
                 let opc = unsafe { (*inst).opcode };
                 if opc == X64_MI_JMP {
                     let tgt = unsafe { (*inst).ops[0usize].imm as u32 };
-                    let fx_off = (sec.bytes_len + 1) as u32;
-                    x64_jmp(mut_view(*sec), 0);
-                    if num_fixups < fixup_cap {
-                        let fp = ((fixups as usize) + (num_fixups << 3)) as *mut BranchFixupEntry;
-                        unsafe {
-                            (*fp).fixup = fx_off;
-                            (*fp).target = tgt;
+                    if !(naked && (tgt as usize) == b + 1) {
+                        let fx_off = (sec.bytes_len + 1) as u32;
+                        x64_jmp(mut_view(*sec), 0);
+                        if num_fixups < fixup_cap {
+                            let fp = ((fixups as usize) + (num_fixups << 3)) as *mut BranchFixupEntry;
+                            unsafe {
+                                (*fp).fixup = fx_off;
+                                (*fp).target = tgt;
+                            }
+                            num_fixups = num_fixups + 1;
                         }
-                        num_fixups = num_fixups + 1;
                     }
                 } else if opc == X64_MI_JCC {
                     let cc = unsafe { (*inst).ops[0usize].imm as u8 };
