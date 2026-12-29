@@ -499,9 +499,31 @@ struct DropNeedsCache {
     expr_methods_len: usize,
     cap: usize,
     states: *mut u8,
+    // T799i: a `states` entry counts only while its epoch equals `epoch`; invalidating the cache
+    // (a key change, or `drop_needs_cache_reset`) bumps `epoch` instead of clearing `cap` bytes.
+    epochs: *mut u32,
+    epoch: u32,
     copy_cap: usize,
     copy_filled: usize,
     copy_states: *mut u8,
+}
+
+// T799i: invalidate every cached needs-drop answer in O(1). On epoch wrap the epoch array is
+// cleared once and counting restarts at 1 (0 never matches a live epoch).
+fn drop_cache_invalidate(c: *mut DropNeedsCache) {
+    let next = (unsafe { (*c).epoch }) + 1u32;
+    if next == 0u32 {
+        let cap = unsafe { (*c).cap };
+        let epochs: *mut u32 = unsafe { (*c).epochs };
+        let mut i: usize = 0;
+        while i < cap {
+            unsafe { *(((epochs as usize) + mir_mul_usize(i, size_of<u32>())) as *mut u32) = 0u32; }
+            i = i + 1;
+        }
+        unsafe { (*c).epoch = 1u32; }
+    } else {
+        unsafe { (*c).epoch = next; }
+    }
 }
 
 fn drop_zero_u8(ptr: *mut u8, n: usize) {
@@ -549,6 +571,8 @@ fn drop_get_needs_cache(
             (*c).expr_methods_len = thir.expr_methods.len;
             (*c).cap = 0;
             (*c).states = 0 as *mut u8;
+            (*c).epochs = 0 as *mut u32;
+            (*c).epoch = 1u32;
             (*c).copy_cap = 0;
             (*c).copy_filled = 0;
             (*c).copy_states = 0 as *mut u8;
@@ -561,10 +585,8 @@ fn drop_get_needs_cache(
             (*c).hir_head = hir_head;
             (*c).db = db;
             (*c).expr_methods_len = thir.expr_methods.len;
-            if (*c).cap > 0 {
-                drop_zero_u8((*c).states, (*c).cap);
-            }
         }
+        drop_cache_invalidate(c);
     }
     c
 }
@@ -578,8 +600,8 @@ pub fn drop_needs_cache_reset(thir: view<Thir>) {
     }
     let slot_ty = ((thir.interner.scratch as usize) + mir_mul_usize(2, size_of<AxType>())) as *mut AxType;
     let c = (unsafe { (*slot_ty).fields }) as *mut DropNeedsCache;
-    if (c as usize) != 0 && (unsafe { (*c).cap }) > 0 && (unsafe { (*c).states as usize }) != 0 {
-        unsafe { drop_zero_u8((*c).states, (*c).cap); }
+    if (c as usize) != 0 {
+        drop_cache_invalidate(c);
     }
 }
 
@@ -594,14 +616,24 @@ fn drop_cache_ensure(c: *mut DropNeedsCache, thir: view<Thir>, need: usize) {
     }
     let arena = unsafe { address_of(thir.interner.arena) as *mut Arena };
     let new_states = unsafe { arena_alloc_raw(mut_view(*arena), new_cap, 1) };
+    let new_epochs = unsafe {
+        arena_alloc_raw(mut_view(*arena), mir_mul_usize(new_cap, size_of<u32>()), align_of<u32>()) as *mut u32
+    };
     if cur_cap > 0 {
         unsafe {
             ptr_copy_nonoverlapping<u8>((*c).states as *const u8, new_states, cur_cap);
+            ptr_copy_nonoverlapping<u32>((*c).epochs as *const u32, new_epochs, cur_cap);
         }
     }
     drop_zero_u8(((new_states as usize) + cur_cap) as *mut u8, new_cap - cur_cap);
+    let mut zi = cur_cap;
+    while zi < new_cap {
+        unsafe { *(((new_epochs as usize) + mir_mul_usize(zi, size_of<u32>())) as *mut u32) = 0u32; }
+        zi = zi + 1;
+    }
     unsafe {
         (*c).states = new_states;
+        (*c).epochs = new_epochs;
         (*c).cap = new_cap;
     }
 }
@@ -695,15 +727,20 @@ fn mir_type_needs_drop_cached(
     if (cache as usize) != 0 {
         let idx = ty_v as usize;
         if idx < (unsafe { (*cache).cap }) {
-            let st = unsafe { *(((((*cache).states) as usize) + idx) as *mut u8) };
-            if st == 1u8 {
-                return false;
-            }
-            if st == 2u8 {
-                return true;
-            }
-            if st == 3u8 {
-                return false;
+            let ep = unsafe {
+                *(((((*cache).epochs) as usize) + mir_mul_usize(idx, size_of<u32>())) as *mut u32)
+            };
+            if ep == (unsafe { (*cache).epoch }) {
+                let st = unsafe { *(((((*cache).states) as usize) + idx) as *mut u8) };
+                if st == 1u8 {
+                    return false;
+                }
+                if st == 2u8 {
+                    return true;
+                }
+                if st == 3u8 {
+                    return false;
+                }
             }
         } else {
             if idx > thir.interner.len {
@@ -713,6 +750,7 @@ fn mir_type_needs_drop_cached(
         }
         unsafe {
             *(((((*cache).states) as usize) + idx) as *mut u8) = 3u8;
+            *(((((*cache).epochs) as usize) + mir_mul_usize(idx, size_of<u32>())) as *mut u32) = (*cache).epoch;
         }
     }
 

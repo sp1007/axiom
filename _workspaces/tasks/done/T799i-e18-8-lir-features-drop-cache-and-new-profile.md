@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T799f, T799h, T558a, T651b, T651e]
 priority: 10
-status: todo
-attempts: 0
-paths: [compiler/lir/builder.ax, compiler/backend/session.ax, compiler/mir/drop.ax, compiler/own/unsafe.ax]
+status: done
+attempts: 1
+paths: [compiler/lir/builder.ax, compiler/backend/session.ax, compiler/mir/drop.ax, compiler/own/unsafe.ax, compiler/mir/lower/calls.ax]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-29 02:07:32
+finished: 2026-12-29 03:45:12
 ---
 # T799i — E18.8 — Function lookup in LIR, clearing in the drop cache, then a new profile
 
@@ -40,3 +42,6 @@ the whole cache byte by byte whenever `expr_methods` has grown.
 
 ## Log
 - 2026-12-24 created by orchestrator (owner request)
+- 2026-12-29 02:07:32 started (attempt 1) T799i-impl
+- 2026-12-29 architect: QA round 0 FAIL on the >=10% measurement only (correctness green); paths extended with compiler/mir/lower/calls.ax for draft 1 (cache mb_ga_lookup, 6.0% self) so fix round 1 can clear the bar instead of waiving it.
+- 2026-12-29 03:45:12 accepted by QA -> done
