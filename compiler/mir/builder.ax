@@ -95,6 +95,7 @@ use compiler.types.types.thir_is_mono_prepared
 use compiler.types.types.thir_set_item_type
 use compiler.types.types.thir_set_mono_prepared
 use compiler.types.types.thir_set_param_type
+use compiler.types.types.sym_constmap_get
 use compiler.types.types.type_get
 use compiler.types.layout.type_size
 use compiler.types.types.type_is_copy
@@ -1210,6 +1211,57 @@ pub fn mb_build_drop_chain(
         mb_terminate_goto(mut_view(*b), (MirBbId {
             v: target_bb.v
         }), sp);
+    }
+}
+
+// T593 (SPEC-10 AXS-OWN-008): an explicit drop of `place`, as `drop(place)` builds it; used
+// for `[e; 0]`, which evaluates `e` and drops it once.
+fn mb_emit_explicit_drop(b: mut_view<MirBuilder>, place: view<MirPlace>, sp: view<Span>) {
+    if b.is_diverged {
+        return;
+    }
+    let next_bb = mb_new_bb(mut_view(*b), false);
+    let bb = unsafe {
+        mir_bb_at((*b.body).bbs, b.curr_bb.v as usize)
+    };
+    unsafe {
+        mir_term_zero(mut_view((*bb).terminator), MIR_TERM_DROP);
+        (*bb).terminator.span.file.v = sp.file.v;
+        (*bb).terminator.span.start = sp.start;
+        (*bb).terminator.span.end = sp.end;
+        mir_copy_place(mut_view((*bb).terminator.drop_place), place);
+        (*bb).terminator.drop_target.v = next_bb.v;
+        (*bb).terminator.drop_unwind.v = 0u32;
+        (*bb).terminator.drop_is_explicit = true;
+        (*bb).has_terminator = true;
+    }
+    b.curr_bb.v = next_bb.v;
+    b.is_diverged = false;
+}
+
+// T593: the known length of a repeat literal `[e; N]`, capped at 2, or -1 when `N` is a const
+// parameter (its array type then has length 0 until substitution, T598). A known 0 or 1 is
+// lowered to an aggregate in `mir_build_expr`, so a repeat rvalue always duplicates its element.
+fn mb_repeat_known_len(b: view<MirBuilder>, arr_ty: TypeId, count_expr: *mut HirExpr) -> i64 {
+    if arr_ty.v == 0u32 || (count_expr as usize) == 0 {
+        return -1i64;
+    }
+    let t: *mut AxType = unsafe { type_get(view((*b.thir).interner), TypeId { v: arr_ty.v }) };
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_ARRAY {
+        return -1i64;
+    }
+    let len = unsafe { (*t).array_len };
+    if len == 0u64 && (unsafe { (*count_expr).kind }) == HIR_EXPR_PATH {
+        let sym_v = unsafe { (*count_expr).path.symbol.v };
+        if sym_v == 0u32 ||
+           (unsafe { sym_constmap_get(view((*b.thir).symbol_consts), SymbolId { v: sym_v }) } as usize) == 0 {
+            return -1i64;
+        }
+    }
+    if len > 2u64 {
+        2i64
+    } else {
+        len as i64
     }
 }
 
@@ -2920,6 +2972,30 @@ pub fn mir_build_expr(
             unsafe {
                 mir_copy_operand(mut_view(*cnt_op_ptr), view(cnt_op));
             }
+            // T593 (SPEC-10 AXS-OWN-008): a known `[e; 1]` moves `e` into a one-element
+            // aggregate and a known `[e; 0]` evaluates `e`, drops it once and yields an empty
+            // aggregate, so neither duplicates an owner-like element nor leaves it undropped.
+            // A repeat rvalue therefore always duplicates its element (the own check then
+            // requires a `Copy` element type).
+            let known_len = mb_repeat_known_len(view(*b), TypeId { v: e_ty.v }, count_expr);
+            let mut agg_ops: *mut MirOperand = 0 as *mut MirOperand;
+            if known_len == 1i64 {
+                agg_ops = unsafe {
+                    arena_alloc_raw(mut_view(*b.arena), size_of<MirOperand>(), align_of<MirOperand>()) as *mut MirOperand
+                };
+                unsafe {
+                    mir_copy_operand(mut_view(*agg_ops), view(elem_op));
+                }
+            } else if known_len == 0i64 {
+                if elem_op.kind == MIR_OP_COPY || elem_op.kind == MIR_OP_MOVE {
+                    mb_emit_explicit_drop(mut_view(*b), view(elem_op.place), view(sp));
+                } else {
+                    let tmp = mb_new_temp(mut_view(*b), TypeId { v: rep_ety.v }, view(sp));
+                    let tmp_pl = mir_local_place(tmp.v);
+                    mb_emit_assign_use(mut_view(*b), view(tmp_pl), view(elem_op), view(sp));
+                    mb_emit_explicit_drop(mut_view(*b), view(tmp_pl), view(sp));
+                }
+            }
             let mut rv = MirRvalue {
         kind: MIR_RVALUE_USE,
         use_op: MirOperand {
@@ -2952,10 +3028,17 @@ pub fn mir_build_expr(
         operands: 0 as *mut MirOperand,
         operand_count: 0,
     };
-            rv.kind = MIR_RVALUE_REPEAT;
-            mir_copy_operand(mut_view(rv.use_op), view(elem_op));
-            rv.repeat_count = mb_eval_const_int_expr(view(*b), count_expr);
-            rv.repeat_count_op = cnt_op_ptr;
+            if known_len == 0i64 || known_len == 1i64 {
+                rv.kind = MIR_RVALUE_AGGREGATE;
+                rv.variant_idx = 0u32;
+                rv.operands = agg_ops;
+                rv.operand_count = known_len as usize;
+            } else {
+                rv.kind = MIR_RVALUE_REPEAT;
+                mir_copy_operand(mut_view(rv.use_op), view(elem_op));
+                rv.repeat_count = mb_eval_const_int_expr(view(*b), count_expr);
+                rv.repeat_count_op = cnt_op_ptr;
+            }
             mb_emit_assign(mut_view(*b), view(*dest), view(rv), view(sp));
         } else {
             let mut cnt: usize = 0;

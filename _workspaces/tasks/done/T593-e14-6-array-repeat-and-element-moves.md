@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T589, T590, T558l]
 priority: 12
-status: todo
-attempts: 0
-paths: [compiler/own, compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/types/check, std, tests/run/array_repeat_own, tests/ui/array_repeat_own]
+status: done
+attempts: 1
+paths: [compiler/own, compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/types/check, std, tests/run/array_repeat_own, tests/ui/array_repeat_own, tests/run/array_move]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-12-drop.md, spec/decisions/ADR-0067-move-out-of-views.md]
 covers: [REQ-CAP-018]
+started: 2026-12-29 22:00:40
+finished: 2026-12-29 22:28:01
 ---
 # T593 — E14.6 — `[e; N]` requires `Copy`; a value cannot be moved out of an array element
 
@@ -45,3 +47,6 @@ SPEC-10 AXS-OWN-008 for owner-like types (predicate of T589). At HEAD `ca4bba63`
 - 2026-12-22 created by architect (unblock-T558a, ADR-0067)
 - 2026-12-25 architect (arch-findings-1225): depends += T558l, which refuses the last row of the table for every element that needs a drop; here remain `[e; N]` and `mut_view` elements
 - 2026-12-26 architect (unblock-T558l): array destructuring patterns (`let [x, y] = a`) are implemented by T558s (not a prerequisite for T593; if T558s is not yet done, T593 only preserves whole-array moves and iteration by value)
+- 2026-12-29 22:00:40 started (attempt 1) T593-impl
+- 2026-12-30 architect unblock: paths extended for old array_move test; check stays.
+- 2026-12-29 22:28:01 accepted by QA -> done

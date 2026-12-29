@@ -15,6 +15,7 @@ use compiler.source.span.Span
 use compiler.diag.code.AX_INIT_USE_UNINIT
 use compiler.diag.code.AX_CAP_CONFLICT_MUT
 use compiler.diag.code.AX_MOVE_OUT_OF_PLACE
+use compiler.diag.code.AX_TRAIT_UNSATISFIED_BOUND
 use compiler.diag.code.AX_MOVE_USE_AFTER_MOVE
 use compiler.diag.code.AX_CAP_DMA_ACTIVE_CONFLICT
 use compiler.diag.code.DiagCode
@@ -546,8 +547,11 @@ fn own_operand_is_indexed_copy_read(
     unsafe { type_is_copy(TypeId { v: ty.v }, view(*thir), view(*str_in)) }
 }
 
-// T558l (SPEC-10 AXS-OWN-008): true when `place` moves a value that needs a drop out through an array index
-// (no deref in `place`; callers already returned early when `had_deref` is true).
+// T558l/T593 (SPEC-10 AXS-OWN-008): true when `place` moves an owner-like value (the T589
+// predicate: a destructor, a `mut_view`, a closure, a coroutine, an owned `dyn`, or a type
+// parameter without a `Copy` bound) out through an array index (no deref in `place`; callers
+// already returned early when `had_deref` is true). Moving it would duplicate the value while
+// the array still owns its element.
 fn own_is_indexed_drop_move(
     body: *const MirBody,
     thir: *const Thir,
@@ -561,11 +565,7 @@ fn own_is_indexed_drop_move(
         return false;
     }
     let ty = unsafe { own_place_type(view(*body), view(*thir), place) };
-    if ty.v == 0u32 {
-        return false;
-    }
-    let none = HirFile { items: 0 as *mut HirItem };
-    unsafe { mir_type_needs_drop(TypeId { v: ty.v }, view(*thir), view(none), view(*str_in)) }
+    ty.v != 0u32 && unsafe { own_type_owner_like(ty.v, view(*thir), view(*str_in)) }
 }
 
 // T589 (SPEC-11 AXS-CAP-012 rule 1, ADR-0067 D2): an owner-like type is a non-`Copy` type that, by value and
@@ -695,6 +695,66 @@ fn own_owner_facts(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>) -> Ow
 pub fn own_type_owner_like(ty_v: u32, thir: view<Thir>, str_in: view<StrInterner>) -> bool {
     let f = own_owner_facts(ty_v, thir, str_in);
     f.hard || (f.params & (~thir.interner.copy_scope)) != 0u32
+}
+
+// T593 (SPEC-10 AXS-OWN-008): the element type of a repeat rvalue `[e; N]` when it is
+// owner-like, else 0. The MIR builder lowers a known `N == 0` and `N == 1` to an aggregate,
+// so a repeat that reaches here repeats at least twice or has a const-parameter count; either
+// way the element would be duplicated, which requires a `Copy` element type.
+fn own_repeat_owner_like_ty(
+    body: *const MirBody,
+    thir: *const Thir,
+    str_in: *const StrInterner,
+    rv: view<MirRvalue>
+) -> u32 {
+    if (body as usize) == 0 || (thir as usize) == 0 || (str_in as usize) == 0 || rv.kind != MIR_RVALUE_REPEAT {
+        return 0u32;
+    }
+    let ty = if rv.use_op.kind == MIR_OP_CONST {
+        TypeId { v: rv.use_op.constant.ty.v }
+    } else {
+        unsafe { own_place_type(view(*body), view(*thir), view(rv.use_op.place)) }
+    };
+    if ty.v != 0u32 && unsafe { own_type_owner_like(ty.v, view(*thir), view(*str_in)) } {
+        ty.v
+    } else {
+        0u32
+    }
+}
+
+// T593: reports the repeat of an owner-like element at the element expression, naming the
+// element type and the forms that compile instead.
+fn own_report_repeat(v: mut_view<OwnVisitor>, rv: view<MirRvalue>, loc: Span) {
+    if (v.sink as usize) == 0 || (unsafe { (*v.sink).errors }) > 0 {
+        return;
+    }
+    let ty_v = own_repeat_owner_like_ty(v.body, v.thir, v.str_in, rv);
+    if ty_v == 0u32 {
+        return;
+    }
+    let mut mbuf = rfl_buf_new();
+    let mut hbuf = rfl_buf_new();
+    rfl_buf_push_lit(mut_view(mbuf), "the element type `");
+    unsafe { rfl_fmt_type(mut_view(mbuf), TypeId { v: ty_v }, view((*v.thir).interner), view(*v.str_in), 0u32); }
+    rfl_buf_push_lit(mut_view(mbuf), "` is not `Copy`, so it cannot be repeated into an array");
+    let tp: *mut AxType = unsafe { type_get(view((*v.thir).interner), TypeId { v: ty_v }) };
+    if (tp as usize) != 0 && (unsafe { (*tp).kind }) == TY_PARAM {
+        rfl_buf_push_lit(mut_view(hbuf), "add a `");
+        unsafe { rfl_fmt_type(mut_view(hbuf), TypeId { v: ty_v }, view((*v.thir).interner), view(*v.str_in), 0u32); }
+        rfl_buf_push_lit(mut_view(hbuf), ": Copy` bound, or write each element separately");
+    } else {
+        rfl_buf_push_lit(mut_view(hbuf), "write each element separately, or use a `Copy` element type");
+    }
+    let msg = unsafe { own_buf_sv(mut_view(*v.sink), view(mbuf)) };
+    let help = unsafe { own_buf_sv(mut_view(*v.sink), view(hbuf)) };
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    let zloc = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+    let op_loc = if rv.use_op.location.file.v != 0u32 {
+        Span { file: FileId { v: rv.use_op.location.file.v }, start: rv.use_op.location.start, end: rv.use_op.location.end }
+    } else {
+        loc
+    };
+    own_emit_once(unsafe { mut_view(*v.sink) }, AX_TRAIT_UNSATISFIED_BOUND, msg, op_loc, empty, zloc, help);
 }
 
 // The place a hidden in-place pattern binding was taken from (`q = &payload`), when the body has one.
@@ -1534,6 +1594,9 @@ pub fn own_visit_rvalue(v: mut_view<OwnVisitor>, rv: view<MirRvalue>, loc: Span)
     if k == MIR_RVALUE_USE {
         own_visit_operand(v, view(rv.use_op), loc);
     } else if k == MIR_RVALUE_REPEAT {
+        if v.report {
+            own_report_repeat(mut_view(*v), rv, own_span_copy(view(loc)));
+        }
         own_visit_operand(v, view(rv.use_op), loc);
     } else if k == MIR_RVALUE_REF {
         if v.report && rv.borrow_kind == MIR_BORROW_MUT && own_is_pat_payload(v.body, view(rv.place)) {
@@ -2888,6 +2951,11 @@ fn own_bits_visit_rvalue(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>
 
 fn own_bits_visit_rvalue_ex(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, rv: view<MirRvalue>, check_errors: bool, found_error: mut_view<bool>, no_move_out: bool) {
     let k = rv.kind;
+    if k == MIR_RVALUE_REPEAT && check_errors && !(*found_error) &&
+       own_repeat_owner_like_ty(env.body, env.thir, env.str_in, rv) != 0u32 {
+        *found_error = true;
+        return;
+    }
     if k == MIR_RVALUE_USE || k == MIR_RVALUE_REPEAT || k == MIR_RVALUE_CAST || k == MIR_RVALUE_UNARY_OP {
         own_bits_visit_operand_ex(bits, ctx, env, view(rv.use_op), check_errors, found_error, no_move_out);
     } else if k == MIR_RVALUE_REF || k == MIR_RVALUE_LEN || k == MIR_RVALUE_DISCRIMINANT {
