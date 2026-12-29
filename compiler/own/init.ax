@@ -865,9 +865,91 @@ fn own_report_pat_payload(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: S
     own_emit_once(unsafe { mut_view(*v.sink) }, if is_move { AX_MOVE_OUT_OF_PLACE } else { AX_CAP_CONFLICT_MUT }, msg, loc, empty, zloc, help);
 }
 
+// T588b (SPEC-12 AXS-DROP-008): `place` moves a non-Copy payload (or a part of one) out of an enum that has a
+// destructor, by a pattern or any other projection. The partial move would suppress the destructor, so it is
+// refused like moving a field out of a struct with a destructor. A payload behind a view, a raw pointer or an
+// index is not this case (the view and index rules report those), and a Copy payload leaves the enum whole.
+fn own_moves_payload_out_of_drop_enum(
+    body: *const MirBody,
+    thir: *const Thir,
+    str_in: *const StrInterner,
+    place: view<MirPlace>
+) -> bool {
+    if (body as usize) == 0 || (thir as usize) == 0 || (str_in as usize) == 0 || place.proj_count < 2 {
+        return false;
+    }
+    let moved_ty = unsafe { own_place_type(view(*body), view(*thir), place) };
+    let moved_is_copy = unsafe { type_is_copy(TypeId { v: moved_ty.v }, view(*thir), view(*str_in)) };
+    if moved_ty.v == 0u32 || moved_is_copy {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i + 1 < place.proj_count {
+        let pk = unsafe { (*mir_proj_at(place.projs, i)).kind };
+        if pk == MIR_PROJ_DEREF || pk == MIR_PROJ_INDEX {
+            return false;
+        }
+        if pk == MIR_PROJ_DOWNCAST &&
+           (unsafe { (*mir_proj_at(place.projs, i + 1)).kind }) == MIR_PROJ_FIELD {
+            let prefix = MirPlace {
+                local: MirLocalId { v: place.local.v },
+                region: 0u8,
+                view_kind: 0u8,
+                projs: place.projs,
+                proj_count: i,
+                drop_flag: MIR_DROP_FLAG_NONE
+            };
+            let mut lent = false;
+            let enum_ty = unsafe { own_place_type_via(view(*body), view(*thir), view(prefix), mut_view(lent)) };
+            if !lent && enum_ty.v != 0u32 && (enum_ty.v as usize) <= (unsafe { (*thir).interner.len }) {
+                let t: *mut AxType = unsafe { type_get(view((*thir).interner), TypeId { v: enum_ty.v }) };
+                if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_ENUM {
+                    let def: *const HirItem = unsafe { (*t).def };
+                    let none = HirFile { items: 0 as *mut HirItem };
+                    let drop_fn = unsafe {
+                        drop_find_impl_fn_with_thir(
+                            TypeId { v: enum_ty.v }, view(*thir), view(none), def,
+                            0 as *const SourceDatabase, view(*str_in)
+                        )
+                    };
+                    if (drop_fn as usize) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn own_report_payload_out_of_drop_enum(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
+    let mut mbuf = rfl_buf_new();
+    let mut hbuf = rfl_buf_new();
+    rfl_buf_push_lit(mut_view(mbuf), "cannot move the payload out of an enum with a destructor");
+    let name_v = unsafe { (*mir_local_at((*v.body).locals, place.local.v as usize)).name.v };
+    if name_v != 0u32 {
+        let name = unsafe { interner_get(view(*v.str_in), StrId { v: name_v }) };
+        rfl_buf_push_lit(mut_view(hbuf), "match `view(");
+        rfl_buf_push_sv(mut_view(hbuf), view(name));
+        rfl_buf_push_lit(mut_view(hbuf), ")` and only read the payload, or move the whole enum");
+    } else {
+        rfl_buf_push_lit(mut_view(hbuf), "match `view(e)` and only read the payload, or move the whole enum");
+    }
+    let msg = unsafe { own_buf_sv(mut_view(*v.sink), view(mbuf)) };
+    let help = unsafe { own_buf_sv(mut_view(*v.sink), view(hbuf)) };
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    let zloc = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+    own_emit_once(unsafe { mut_view(*v.sink) }, AX_MOVE_OUT_OF_PLACE, msg, loc, empty, zloc, help);
+}
+
 pub fn own_do_move(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
     if v.report && own_pat_payload_moved(v.body, v.thir, v.str_in, place) {
         own_report_pat_payload(v, place, loc, true);
+        return;
+    }
+    if v.report && own_moves_payload_out_of_drop_enum(v.body, v.thir, v.str_in, place) {
+        own_report_payload_out_of_drop_enum(v, place, loc);
         return;
     }
     let mut base = mir_place_local(MirLocalId { v: 0u32 });
@@ -2192,6 +2274,10 @@ fn own_bits_do_move(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, pla
         }
         return;
     }
+    if check_errors && !(*found_error) && own_moves_payload_out_of_drop_enum(env.body, env.thir, env.str_in, place) {
+        *found_error = true;
+        return;
+    }
     if check_errors && !(*found_error) && own_is_indexed_drop_move(env.body, env.thir, env.str_in, place) {
         *found_error = true;
         return;
@@ -2242,6 +2328,10 @@ fn own_bits_use_and_move(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>
         if check_errors && own_pat_payload_moved(env.body, env.thir, env.str_in, place) {
             *found_error = true;
         }
+        return;
+    }
+    if check_errors && !(*found_error) && own_moves_payload_out_of_drop_enum(env.body, env.thir, env.str_in, place) {
+        *found_error = true;
         return;
     }
     if check_errors && !(*found_error) && own_is_indexed_drop_move(env.body, env.thir, env.str_in, place) {
@@ -4342,13 +4432,13 @@ fn own_drop_arg_has_methods(t: *const AxType, idx: usize, impl_it: *const HirIte
     false
 }
 
-// The function of the user `Drop` impl of the struct `t`, or null.
+// The function of the user `Drop` impl of the struct or enum `t`, or null (T588b).
 fn own_struct_drop_fn(thir: view<Thir>, t: *const AxType, ty_v: u32, str_in: view<StrInterner>) -> *const HirItem {
     let none = HirFile { items: 0 as *mut HirItem };
     drop_find_impl_fn_with_thir(TypeId { v: ty_v }, thir, view(none), unsafe { (*t).def }, 0 as *const SourceDatabase, str_in)
 }
 
-// The body of the struct's own `Drop` impl can read a view: one in a field as declared, or one behind a type parameter
+// The body of the aggregate's own `Drop` impl can read a view: one in a field or payload as declared, or one behind a type parameter
 // with methods. A value of an unbounded `T` can only be moved or dropped there.
 fn own_drop_body_reads_view(thir: view<Thir>, t: *const AxType, str_in: view<StrInterner>) -> bool {
     let def: *const HirItem = unsafe { (*t).def };
@@ -4359,7 +4449,7 @@ fn own_drop_body_reads_view(thir: view<Thir>, t: *const AxType, str_in: view<Str
     let gp = thir_get_item_type(thir, def);
     if (gp as usize) != 0 {
         let gt = type_get(view(thir.interner), TypeId { v: unsafe { (*gp).v } });
-        if (gt as usize) != 0 && (unsafe { (*gt).kind }) == TY_STRUCT {
+        if (gt as usize) != 0 && ((unsafe { (*gt).kind }) == TY_STRUCT || (unsafe { (*gt).kind }) == TY_ENUM) {
             decl = gt as *const AxType;
         }
     }
@@ -4369,6 +4459,23 @@ fn own_drop_body_reads_view(thir: view<Thir>, t: *const AxType, str_in: view<Str
             return true;
         }
         i = i + 1;
+    }
+    // T588b: a view in a variant payload of an enum with a destructor.
+    if (unsafe { (*decl).kind }) == TY_ENUM && (unsafe { (*decl).variant_field_counts as usize }) != 0 &&
+       (unsafe { (*decl).variant_fields as usize }) != 0 {
+        let mut v: usize = 0;
+        while v < (unsafe { (*decl).variant_count }) {
+            let fc = unsafe { *usize_at((*decl).variant_field_counts, v) };
+            let vf = unsafe { *typeid_ptr_at((*decl).variant_fields, v) };
+            i = 0;
+            while i < fc {
+                if rv_type_has_view_ext(thir, unsafe { (*typeid_at(vf, i)).v }, false, true, 0) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            v = v + 1;
+        }
     }
     let mut impl_it = 0 as *const HirItem;
     i = 0;
@@ -4428,6 +4535,19 @@ fn own_drop_reads_view_in(thir: view<Thir>, str_in: view<StrInterner>, ty_v: u32
         return false;
     }
     if k == TY_ENUM {
+        // T588b: an enum destructor can read a view in the payload, like a struct destructor in a field.
+        if (own_struct_drop_fn(thir, t, ty_v, str_in) as usize) != 0 {
+            if own_drop_body_reads_view(thir, t, str_in) {
+                return true;
+            }
+            i = 0;
+            while i < (unsafe { (*t).arg_count }) {
+                if own_drop_reads_view_in(thir, str_in, unsafe { (*typeid_at((*t).args, i)).v }, mut_view(*seen)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+        }
         let mut v: usize = 0;
         while v < (unsafe { (*t).variant_count }) {
             let fc = unsafe { *usize_at((*t).variant_field_counts, v) };
@@ -4501,7 +4621,7 @@ fn own_guard_leaves(thir: view<Thir>, str_in: view<StrInterner>, ty_v: u32, out:
     }
     let t = type_get(view(thir.interner), TypeId { v: ty_v }) as *const AxType;
     let k = unsafe { (*t).kind };
-    let own_drop = k == TY_STRUCT && (own_struct_drop_fn(thir, t, ty_v, str_in) as usize) != 0;
+    let own_drop = (k == TY_STRUCT || k == TY_ENUM) && (own_struct_drop_fn(thir, t, ty_v, str_in) as usize) != 0;
     if out.path.depth + 2 <= CAP_GUARD_MAX_DEPTH && !own_drop {
         let mut i: usize = 0;
         if k == TY_STRUCT || k == TY_TUPLE {

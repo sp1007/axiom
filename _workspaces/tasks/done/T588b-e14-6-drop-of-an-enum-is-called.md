@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T588]
 priority: 11
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/mir, compiler/own, compiler/types, tests/run/enum_drop, tests/ui/enum_drop]
 spec: [spec/SPEC-12-drop.md, spec/SPEC-54-panic-unwinding.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-29 16:54:15
+finished: 2026-12-29 17:40:47
 ---
 # T588b — E14.6 — `impl Drop for` an enum is called
 
@@ -37,3 +39,5 @@ SPEC-12 AXS-DROP-008: `impl Drop for T` declares the destructor of `T`. For an `
 
 ## Log
 - 2026-12-28 created by architect (unblock-T559)
+- 2026-12-29 16:54:15 started (attempt 1) T588b-impl
+- 2026-12-29 17:40:47 accepted by QA -> done
