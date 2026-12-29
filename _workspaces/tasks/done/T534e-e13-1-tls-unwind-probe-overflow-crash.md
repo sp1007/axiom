@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T534d]
 priority: 5
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/target/x64, compiler/lir, tests/run/tls_clobber]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-29 13:10:36
+finished: 2026-12-29 13:20:14
 ---
 # T534e — E13.1 — tls_clobber unwind probe overflow crash
 
@@ -35,3 +37,5 @@ Four of the 5 hosted-subset failures (9326 total, 9317 pass).
 ## Log
 - 2026-12-29 created by architect from CI hosted log.
 - 2026-12-29 later hosted run: 9322 total, only low_memory fails; tls_clobber crashes absent. Verify whether a recent push fixed it or it is flaky before closing.
+- 2026-12-29 13:10:36 started (attempt 1) T534e-impl
+- 2026-12-29 13:20:14 accepted by QA -> done
