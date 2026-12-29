@@ -8,12 +8,14 @@ model: sonnet
 gate_model: opus
 depends: [T534c]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/driver/stages/objemit.ax, tests/encode/naked_body, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
+started: 2026-12-29 01:51:13
+finished: 2026-12-29 02:07:23
 ---
 # T534d — E13.1 — The @naked validator compiles under axiom0
 
@@ -50,3 +52,5 @@ are innocent. axiom0 is frozen after T087; do not edit it — fix the compiler c
 
 ## Log
 - 2026-12-29 created by architect from the CI 318 triage (reproduced locally, /tmp/axiom0-triage).
+- 2026-12-29 01:51:13 started (attempt 1) T534d-impl
+- 2026-12-29 02:07:23 accepted by QA -> done
