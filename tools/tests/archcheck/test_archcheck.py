@@ -455,6 +455,44 @@ class StripTests(unittest.TestCase):
             archcheck.strip_c(text, False)
 
 
+class MemberCastTests(unittest.TestCase):
+    """INV-LAYER-009 (T799o): member-address casts to a struct pointer."""
+
+    def casts(self, files):
+        files = dict(files)
+        files.setdefault(src("kernel/k.h"), "")
+        return sorted((p, i) for p, _l, i, _m in run_tree(files) if i == "INV-LAYER-009")
+
+    def test_member_cast_is_flagged(self):
+        files = {"compiler/x.ax":
+                 "fn f(thir: view<Thir>) -> *mut Thir { unsafe { address_of(thir.interner.arena.head) as *mut Thir } }\n"}
+        self.assertEqual(self.casts(files), [("compiler/x.ax", "INV-LAYER-009")])
+
+    def test_whole_value_address_is_allowed(self):
+        files = {"compiler/x.ax":
+                 "fn f(thir: view<Thir>) -> *const Thir { unsafe { address_of(*thir) as *const Thir } }\n"
+                 "fn g(a: mut_view<Arena>) -> *mut Arena { unsafe { address_of_mut(*a) as *mut Arena } }\n"}
+        self.assertEqual(self.casts(files), [])
+
+    def test_allow_listed_wanted_member_is_allowed(self):
+        files = {"std/sync/mutex.ax":
+                 "fn f(self: view<Mutex<T>>) -> *mut T { unsafe { address_of(self.data) as *mut T } }\n",
+                 "compiler/mir/drop.ax":
+                 "fn g(thir: view<Thir>) -> *mut Arena { unsafe { address_of(thir.interner.arena) as *mut Arena } }\n"}
+        self.assertEqual(self.casts(files), [])
+
+    def test_allow_list_does_not_cover_other_files(self):
+        files = {"compiler/x.ax":
+                 "fn f(self: view<Mutex<T>>) -> *mut T { unsafe { address_of(self.data) as *mut T } }\n"}
+        self.assertEqual(self.casts(files), [("compiler/x.ax", "INV-LAYER-009")])
+
+    def test_comment_and_string_do_not_flag(self):
+        files = {"compiler/x.ax":
+                 "// address_of(thir.interner.arena.head) as *mut Thir\n"
+                 "fn f() -> Str { \"address_of(a.b) as *mut Thir\" }\n"}
+        self.assertEqual(self.casts(files), [])
+
+
 class RealTreeTests(unittest.TestCase):
     def test_current_tree_is_clean(self):
         """The shipped axiom0 tree must pass (CI runs the same check)."""

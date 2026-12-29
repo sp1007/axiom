@@ -2044,6 +2044,11 @@ def main(argv=None):
                 print(e.name)
         return 0
 
+    # Tests run with cwd=root and several use build/ as their scratch directory (async-io file
+    # fixtures). A snapshot or fresh checkout has no build/ until a compiler build creates it,
+    # so the runner guarantees it instead of failing those tests on a missing directory (T651s).
+    (root / "build").mkdir(exist_ok=True)
+
     # -- result cache ----------------------------------------------------------------------
     plans = [Plan(g) for g in entry_groups]
     cache = None

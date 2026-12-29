@@ -38,6 +38,7 @@ count as new failures) and no WEAK-NATIVE test is among the task's own or change
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -55,6 +56,38 @@ import axtest_cache  # noqa: E402
 import hostenv  # noqa: E402
 
 FAIL_STATES = ("FAIL", "XPASS", "CRASH", "TIMEOUT")
+
+
+def platform_key():
+    """The gate platform of this host (T651r): `windows-x86_64` or `linux-x86_64` (else the host triple)."""
+    if hostenv.WINDOWS:
+        return "windows-x86_64"
+    return "linux-x86_64" if hostenv.HOST_TRIPLE.endswith("linux-gnu") else hostenv.HOST_TRIPLE
+
+
+def windows_only_excluded(root, ids, windows=None):
+    """Ids the gate must not select on a non-Windows host (T651r): whole-id patterns of
+    `tests/windows-only.list`. Mode patterns (`<id> [native]`) do not exclude the id: its other modes
+    (interp) still run and axtest reports the listed modes as SKIP. On Windows nothing is excluded."""
+    if hostenv.WINDOWS if windows is None else windows:
+        return []
+    listed = Path(root) / "tests" / "windows-only.list"
+    if not listed.is_file():
+        return []
+    patterns = [pat for pat, _reason in axtest.read_windows_only(str(listed)) if " [" not in pat]
+    return sorted(i for i in ids if any(fnmatch.fnmatchcase(i, pat) for pat in patterns))
+
+
+def platform_exclude_requires(given, windows=None):
+    """`--exclude-requires` values for this host (T651r): off Windows there is no axiom0 (ADR-0068), so
+    `axiom0-internal` tests (C-driver binaries of the axiom0 CMake build) are excluded by default, as the
+    QA gate command already does by hand on Windows. Returns (values, added-by-default)."""
+    values = list(given or [])
+    added = []
+    if not (hostenv.WINDOWS if windows is None else windows) and "axiom0-internal" not in values:
+        values.append("axiom0-internal")
+        added.append("axiom0-internal")
+    return values, added
 DERIVATION_LINES_MAX = 400
 
 
@@ -328,6 +361,15 @@ def gate(opts, root):
     seed = opts.seed if opts.seed is not None else axtest.change_seed(root, aff.changed)
     smoke = axtest_affected.smoke_select(root, tests, seed)
     parts = {"own": sorted(own), "affected": aff.ids, "smoke": smoke.ids}
+    # T651r: on Linux the gate scope never selects a whole-id windows-only test, and axiom0-internal
+    # tests are excluded by default (no axiom0 off Windows). Mode-specific windows-only entries stay
+    # selected: axtest skips those modes and runs the rest.
+    plat = platform_key()
+    excluded = windows_only_excluded(root, set().union(*[set(v) for v in parts.values()]))
+    if excluded:
+        drop = set(excluded)
+        parts = {pn: [i for i in ids if i not in drop] for pn, ids in parts.items()}
+    opts.exclude_requires, exclude_added = platform_exclude_requires(opts.exclude_requires)
     all_ids = sorted(set().union(*[set(v) for v in parts.values()]))
     baseline = Path(opts.baseline) if opts.baseline else root / "_workspaces" / "baseline-failures.txt"
     if not baseline.is_file():
@@ -483,6 +525,10 @@ def gate(opts, root):
         "schema": 1,
         "tool": "taskgate",
         "task": opts.task,
+        "platform": plat,
+        "windows_only_excluded": excluded,
+        "exclude_requires": opts.exclude_requires,
+        "exclude_requires_defaulted": exclude_added,
         "task_file": task_file_rel(tf, root),
         "root": root.as_posix(),
         "head": head.strip() if head else None,
@@ -655,6 +701,14 @@ def markdown(s):
     L.append("")
     L.append("- root `%s`, HEAD `%s`, compiler `%s`, `-j %s` (%s)" % (
         s["root"], (s["head"] or "?")[:12], s["compiler"], s["jobs"], s.get("jobs_source") or "explicit"))
+    L.append("- platform `%s`; baseline file `%s`; skipped %d result(s); windows-only ids not selected: %d%s; "
+             "exclude-requires %s%s" % (
+                 s.get("platform") or "?", s["baseline"]["file"], s["total"]["SKIP"],
+                 len(s.get("windows_only_excluded") or []),
+                 (" (" + ", ".join("`%s`" % i for i in s["windows_only_excluded"][:20]) + ")")
+                 if s.get("windows_only_excluded") else "",
+                 ", ".join(s.get("exclude_requires") or []) or "none",
+                 " (axiom0-internal defaulted off Windows)" if s.get("exclude_requires_defaulted") else ""))
     mem = s.get("memory")
     if mem and mem.get("budget_bytes") is not None:
         L.append("- memory budget %.1f GB (0.8 x %.1f GB available at start); peak reserved %.1f GB, max %d tests in "

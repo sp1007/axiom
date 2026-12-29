@@ -29,6 +29,15 @@ baseline has no entry for it, or the compile failed / printed no `mem: total` li
 differ between the `--runs` repetitions by more than 0.1 % (smaller differences, observed ~13 bytes of 47 MB, are absorbed by taking the
 maximum of the runs). Exit 0 = all pass, 1 = some workload fails, 2 = usage/environment error.
 
+Platform dimension (T651r): the shared `workloads` of baseline.json and the shared caps are the Windows x64
+reference of ADR-0064 D2. A non-Windows host records its own numbers under `platforms.<platform>.workloads`
+(first recording is not a raise of the Windows numbers; afterwards the same ratchet applies inside the platform
+section) and may override caps under `platforms.<platform>` in caps.json. The RSS metric itself is per platform:
+on Windows it is `max(ws_peak, commit_peak)` (ADR-0064 D1, commit is a real charge there); on Linux
+`commit_peak` is VmPeak, the peak *virtual* size, which counts the 64 MB stack reserve that is never resident,
+so Linux RSS is `ws_peak` (VmHWM, the true peak resident set). The milestone caps are the same numbers on both
+platforms; nothing is weakened to make Linux pass (REQ-OWNER-012).
+
 `--update-baseline` only LOWERS numbers (deterministic: any decrease; RSS: a decrease of more than 5 %, so noise
 does not ratchet the baseline to the luckiest run) and records numbers that have no baseline yet. Raising a number
 needs `--allow-raise ADR-NNNN` naming an existing `spec/decisions/ADR-NNNN-*.md`; every raise is logged in the
@@ -82,10 +91,22 @@ class MemgateError(Exception):
 # Parsing
 # ---------------------------------------------------------------------------------------------------------------
 
-def parse_mem_total(text):
+def platform_key():
+    """The baseline/caps platform of this host: `windows-x86_64`, `linux-x86_64`, else `<sys.platform>-<machine>`."""
+    if hostenv.WINDOWS:
+        return "windows-x86_64"
+    if sys.platform.startswith("linux"):
+        return "linux-x86_64"
+    return "%s-%s" % (sys.platform, (platform.machine() or "unknown").lower())
+
+
+def parse_mem_total(text, plat=None):
     """The numbers of the `mem: total ...` line of a `--mem-report` output, or None when there is no such line.
     Keys: arenas_bytes, rss_mb, ws_mb, commit_mb and, when the compiler prints them (T779), heap_peak_bytes /
-    heap_live_bytes."""
+    heap_live_bytes. `rss_mb` is the platform metric (T651r): Linux `ws_peak` (VmHWM; `commit_peak` there is
+    VmPeak virtual size incl. the never-resident 64 MB stack reserve), elsewhere the printed `peak_rss`, else
+    `max(ws_peak, commit_peak)`."""
+    plat = plat or platform_key()
     m = None
     for m in TOTAL_RE.finditer(text):
         pass
@@ -95,7 +116,9 @@ def parse_mem_total(text):
     if "arenas" not in fields:
         return None
     out = {"arenas_bytes": int(fields["arenas"])}
-    if "peak_rss" in fields:
+    if plat.startswith("linux") and "ws_peak" in fields:
+        out["rss_mb"] = float(fields["ws_peak"])
+    elif "peak_rss" in fields:
         out["rss_mb"] = float(fields["peak_rss"])
     elif "ws_peak" in fields and "commit_peak" in fields:
         out["rss_mb"] = max(float(fields["ws_peak"]), float(fields["commit_peak"]))
@@ -229,13 +252,27 @@ def select_workloads(corpus, tier, only=None):
     return wls
 
 
-def active_caps(caps, milestone):
-    """{workload id: {key: limit}} of the milestone (`always` caps first, the milestone's override them)."""
+def baseline_workloads(base, plat=None):
+    """The workload numbers a run on `plat` compares against: the shared (Windows reference) `workloads` with the
+    platform section `platforms.<plat>.workloads` overriding key by key (T651r)."""
+    plat = plat or platform_key()
+    out = {wid: dict(vals) for wid, vals in base.get("workloads", {}).items()}
+    for wid, vals in base.get("platforms", {}).get(plat, {}).get("workloads", {}).items():
+        out.setdefault(wid, {}).update(vals)
+    return out
+
+
+def active_caps(caps, milestone, plat=None):
+    """{workload id: {key: limit}} of the milestone (`always` caps first, the milestone's override them, then the
+    platform section `platforms.<plat>` of caps.json overrides both, T651r)."""
+    plat = plat or platform_key()
     ms = milestone or caps.get("active") or "M0"
     if ms not in caps.get("milestones", {}):
         raise MemgateError("milestone %s is not defined in caps.json (%s)" % (ms, ", ".join(sorted(caps.get("milestones", {})))))
+    pcaps = caps.get("platforms", {}).get(plat, {})
     out = {}
-    for src in (caps.get("always", {}), caps["milestones"][ms]):
+    for src in (caps.get("always", {}), caps["milestones"][ms],
+                pcaps.get("always", {}), pcaps.get("milestones", {}).get(ms, {})):
         for wid, lim in src.items():
             out.setdefault(wid, {}).update(lim)
     return ms, out
@@ -282,12 +319,22 @@ def pct(a, b):
     return 0.0 if not b else (a - b) * 100.0 / b
 
 
-def update_baseline(base, measured, allow_raise, adr_exists=None):
+def update_baseline(base, measured, allow_raise, adr_exists=None, plat=None):
     """Return (new baseline dict, changes[]). Lowers deterministic numbers, lowers RSS only below baseline x 0.95,
-    records numbers without baseline; a number that grew stays (raised only with `allow_raise` = an ADR id)."""
+    records numbers without baseline; a number that grew stays (raised only with `allow_raise` = an ADR id).
+    With `plat` naming a non-Windows platform (T651r) the numbers go to `platforms.<plat>.workloads`: a key the
+    platform section does not have yet is recorded from the real run even when it is above the shared Windows
+    number (that is a first recording, not a raise); afterwards the ratchet compares inside the section.
+    `plat=None` keeps the shared Windows section (the pre-T651r behaviour); `run` passes the host platform."""
+    plat = plat or "windows-x86_64"
     new = json.loads(json.dumps(base))
     new.setdefault("schema", 1)
-    wls = new.setdefault("workloads", {})
+    if plat == "windows-x86_64":
+        wls = new.setdefault("workloads", {})
+        section = None
+    else:
+        section = new.setdefault("platforms", {}).setdefault(plat, {})
+        wls = section.setdefault("workloads", {})
     changes = []
     if allow_raise is not None:
         if not ADR_RE.match(allow_raise):
@@ -305,14 +352,17 @@ def update_baseline(base, measured, allow_raise, adr_exists=None):
             old = e.get(k)
             if old is None:
                 e[k] = m[k]
-                changes.append((wid, k, None, m[k], "recorded"))
+                changes.append((wid, k, None, m[k], "recorded" if section is None else "recorded (%s)" % plat))
             elif (k == RSS_KEY and m[k] < old * RSS_LOWER_FACTOR) or (k != RSS_KEY and m[k] < old):
                 e[k] = m[k]
                 changes.append((wid, k, old, m[k], "lowered"))
             elif m[k] > old and allow_raise is not None:
                 e[k] = m[k]
-                new.setdefault("raised", []).append({"workload": wid, "key": k, "from": old, "to": m[k],
-                                                     "adr": allow_raise, "date": datetime.date.today().isoformat()})
+                rec = {"workload": wid, "key": k, "from": old, "to": m[k],
+                       "adr": allow_raise, "date": datetime.date.today().isoformat()}
+                if section is not None:
+                    rec["platform"] = plat
+                new.setdefault("raised", []).append(rec)
                 changes.append((wid, k, old, m[k], "RAISED (%s)" % allow_raise))
     return new, changes
 
@@ -440,8 +490,9 @@ def table(rows):
     return "\n".join(L)
 
 
-def report(rows, milestone, corpus_tier, extra_lines=()):
-    L = ["### memgate (`tools/memgate.py`, corpus %s, milestone %s)" % (corpus_tier, milestone), "", table(rows), ""]
+def report(rows, milestone, corpus_tier, extra_lines=(), plat=None):
+    L = ["### memgate (`tools/memgate.py`, corpus %s, milestone %s, platform %s)" % (
+        corpus_tier, milestone, plat or platform_key()), "", table(rows), ""]
     for r in rows:
         for p in r["problems"]:
             L.append("- MEMGATE FAIL %s: %s" % (r["id"], p))
@@ -476,6 +527,8 @@ def build_parser():
     ap.add_argument("--allow-raise", default=None, metavar="ADR-NNNN")
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--launcher", default=None, help=argparse.SUPPRESS)   # self-test hook: run `<launcher> <compiler> ...`
+    ap.add_argument("--platform", default=None, metavar="KEY",
+                    help="baseline/caps platform section (default: this host, e.g. linux-x86_64)")
     ap.add_argument("--fake", action="store_true", help="test hook: measurements = scaled baseline (see --help text)")
     return ap
 
@@ -493,7 +546,8 @@ def run(opts):
     else:
         raise MemgateError("baseline %s does not exist (record it with --update-baseline)" % bpath)
     wls = select_workloads(corpus, opts.corpus, opts.only)
-    ms, cap_map = active_caps(caps, opts.milestone)
+    plat = getattr(opts, "platform", None) or platform_key()
+    ms, cap_map = active_caps(caps, opts.milestone, plat)
     fake = opts.fake or os.environ.get("MEMGATE_FAKE") == "1"
     compiler = None
     records = []
@@ -525,7 +579,7 @@ def run(opts):
     with tempfile.TemporaryDirectory(prefix="memgate-") as tmp:
         for wl in wls:
             if fake:
-                m = measure_fake(wl, base.get("workloads", {}), det, rss)
+                m = measure_fake(wl, baseline_workloads(base, plat), det, rss)
             elif wl["kind"] == "compile":
                 m = measure_compile(compiler, wl, root, tmp, max(1, opts.runs), opts.timeout, opts.launcher)
             elif wl["kind"] == LOW_MEM_KIND and opts.build_log_low_memory:
@@ -556,12 +610,16 @@ def run(opts):
         def adr_exists(adr):
             return any((root / "spec" / "decisions").glob("%s-*.md" % adr))
 
-        base, changes = update_baseline(base, measured, opts.allow_raise, adr_exists)
+        base, changes = update_baseline(base, measured, opts.allow_raise, adr_exists, plat)
         if changes:
-            base["recorded"] = {"date": datetime.date.today().isoformat(), "machine": machine_info(),
-                                "compiler": compiler.name if compiler else None,
-                                "compiler_sha256": sha256_prefix(compiler) if compiler else None,
-                                "build_logs": [Path(p).name for p in opts.build_log + opts.build_log_low_memory]}
+            rec = {"date": datetime.date.today().isoformat(), "machine": machine_info(),
+                   "compiler": compiler.name if compiler else None,
+                   "compiler_sha256": sha256_prefix(compiler) if compiler else None,
+                   "build_logs": [Path(p).name for p in opts.build_log + opts.build_log_low_memory]}
+            if plat == "windows-x86_64":
+                base["recorded"] = rec
+            else:
+                base.setdefault("platforms", {}).setdefault(plat, {})["recorded"] = rec
             bpath.parent.mkdir(parents=True, exist_ok=True)
             bpath.write_text(json.dumps(base, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
         extra.append("baseline %s: %s" % (bpath, ("%d change(s)" % len(changes)) if changes else "unchanged (nothing lowered or recorded)"))
@@ -569,9 +627,10 @@ def run(opts):
             extra.append("- baseline %s %s.%s: %s -> %s" % (what, wid, k, "(none)" if old is None else old, new))
     extra += warnings_of(measured, caps.get("warn", {}))
     extra += b6_wall_note(measured, records, wls)
-    rows = compare(measured, base.get("workloads", {}), cap_map)
-    md = report(rows, ms, opts.corpus, extra)
-    result = {"schema": 1, "tool": "memgate", "corpus": opts.corpus, "milestone": ms, "fake": fake,
+    rows = compare(measured, baseline_workloads(base, plat), cap_map)
+    md = report(rows, ms, opts.corpus, extra, plat)
+    result = {"schema": 1, "tool": "memgate", "corpus": opts.corpus, "milestone": ms, "platform": plat,
+              "baseline": str(bpath), "fake": fake,
               "compiler": str(compiler) if compiler else None, "wall_s": round(time.time() - t0, 1),
               "machine": machine_info(), "rows": rows, "changes": [list(c) for c in changes],
               "exit": 1 if any(r["status"] == "FAIL" for r in rows) else 0, "markdown": md}

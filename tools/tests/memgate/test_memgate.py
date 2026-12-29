@@ -64,8 +64,15 @@ class Parsing(unittest.TestCase):
         self.assertEqual((n["heap_live_bytes"], n["heap_peak_bytes"]), (77, 99))
 
     def test_rss_falls_back_to_max_of_os_fields(self):
-        n = memgate.parse_mem_total("mem: total arenas=5 ws_peak=3.0 commit_peak=9.5")
+        n = memgate.parse_mem_total("mem: total arenas=5 ws_peak=3.0 commit_peak=9.5", "windows-x86_64")
         self.assertEqual(n["rss_mb"], 9.5)
+
+    def test_linux_rss_is_peak_resident_not_virtual_size(self):
+        # T651r: on Linux commit_peak is VmPeak (virtual size incl. the 64 MB stack reserve that is
+        # never resident); the RSS metric is ws_peak (VmHWM). Windows keeps max(ws, commit).
+        line = "mem: total arenas=5 ws_peak=6.6 commit_peak=74.3 peak_rss=74.3"
+        self.assertEqual(memgate.parse_mem_total(line, "linux-x86_64")["rss_mb"], 6.6)
+        self.assertEqual(memgate.parse_mem_total(line, "windows-x86_64")["rss_mb"], 74.3)
 
     def test_no_total_line(self):
         self.assertIsNone(memgate.parse_mem_total("mem: build arenas=1\n"))
@@ -253,8 +260,9 @@ class Fixture(unittest.TestCase):
         self.stub_cfg.write_text(json.dumps(cfg), encoding="utf-8")
 
     def go(self, *args, env=None):
+        # The fixture numbers are the Windows reference; platform tests pass --platform explicitly.
         return run_main(["--root", str(self.tmp), "--launcher", sys.executable, "--compiler", str(self.stub),
-                         "--runs", "2", *args], env)
+                         "--runs", "2", "--platform", "windows-x86_64", *args], env)
 
 
 STUB = '''
@@ -450,6 +458,53 @@ class StubCompiler(Fixture):
         self.assertEqual(w["b3_x"]["heap_peak_bytes"], 500000)
         self.assertEqual(w["b1_hello_O1"]["arenas_bytes"], 1000000)
 
+
+
+class PlatformBaseline(unittest.TestCase):
+    """T651r: per-platform baseline/caps; first recording is not a raise, then the ratchet applies."""
+
+    def test_baseline_workloads_platform_overrides_shared(self):
+        base = {"workloads": BASE, "platforms": {"linux-x86_64": {"workloads": {"b1_hello_O1": {"rss_mb": 6.6}}}}}
+        w = memgate.baseline_workloads(base, "linux-x86_64")
+        self.assertEqual(w["b1_hello_O1"], {"arenas_bytes": 1000000, "rss_mb": 6.6})
+        self.assertEqual(memgate.baseline_workloads(base, "windows-x86_64")["b1_hello_O1"]["rss_mb"], 100.0)
+        self.assertEqual(BASE["b1_hello_O1"]["rss_mb"], 100.0)     # input not mutated
+
+    def test_first_linux_recording_above_windows_number_is_not_a_raise(self):
+        m = {"b1_hello_O1": {"arenas_bytes": 1040000, "rss_mb": 6.6}}
+        new, ch = memgate.update_baseline({"workloads": BASE}, m, None, plat="linux-x86_64")
+        self.assertEqual(new["platforms"]["linux-x86_64"]["workloads"]["b1_hello_O1"]["arenas_bytes"], 1040000)
+        self.assertEqual(new["workloads"]["b1_hello_O1"]["arenas_bytes"], 1000000)   # Windows untouched
+        self.assertNotIn("raised", new)
+        self.assertTrue(all(c[4].startswith("recorded") for c in ch))
+
+    def test_linux_ratchet_refuses_growth_without_adr(self):
+        base = {"workloads": BASE,
+                "platforms": {"linux-x86_64": {"workloads": {"b1_hello_O1": {"arenas_bytes": 1040000, "rss_mb": 6.6}}}}}
+        m = {"b1_hello_O1": {"arenas_bytes": 1100000, "rss_mb": 6.6}}
+        new, ch = memgate.update_baseline(base, m, None, plat="linux-x86_64")
+        self.assertEqual(new["platforms"]["linux-x86_64"]["workloads"]["b1_hello_O1"]["arenas_bytes"], 1040000)
+        self.assertEqual(ch, [])
+        new, ch = memgate.update_baseline(base, m, "ADR-0064", lambda adr: True, plat="linux-x86_64")
+        self.assertEqual(new["platforms"]["linux-x86_64"]["workloads"]["b1_hello_O1"]["arenas_bytes"], 1100000)
+        self.assertEqual(new["raised"][0]["platform"], "linux-x86_64")
+        with self.assertRaises(memgate.MemgateError):
+            memgate.update_baseline(base, m, "ADR-4242", lambda adr: False, plat="linux-x86_64")
+
+    def test_platform_caps_override_and_shipped_linux_caps_equal_windows(self):
+        caps = dict(CAPS, platforms={"linux-x86_64": {"milestones": {"M2": {"b3_x": {"rss_mb": 999}}}}})
+        _ms, m = memgate.active_caps(caps, "M2", "linux-x86_64")
+        self.assertEqual(m["b3_x"], {"rss_mb": 999})
+        _ms, m = memgate.active_caps(caps, "M2", "windows-x86_64")
+        self.assertEqual(m["b3_x"], {"rss_mb": 128})
+        shipped = json.loads((TOOLS.parent / "tests/perf/memory/caps.json").read_text(encoding="utf-8"))
+        self.assertEqual(shipped["platforms"]["linux-x86_64"]["milestones"]["M2"], shipped["milestones"]["M2"])
+        base = json.loads((TOOLS.parent / "tests/perf/memory/baseline.json").read_text(encoding="utf-8"))
+        linux = base["platforms"]["linux-x86_64"]["workloads"]
+        self.assertEqual(sorted(linux), ["b1_hello_O0", "b1_hello_O1", "b2_json_fmt_O1",
+                                         "b3_intrinsic_ops_O1", "b4_gen_large_O1"])
+        for wid, vals in linux.items():     # recorded Linux RSS passes the unchanged milestone caps
+            self.assertLessEqual(vals["rss_mb"], shipped["milestones"]["M2"][wid]["rss_mb"], wid)
 
 if __name__ == "__main__":
     unittest.main()

@@ -742,6 +742,28 @@ class TaskgateTests(Fixture):
         self.assertEqual(self.err.splitlines()[0], "taskgate T900: compiler %s" % self.compiler)
         self.assertEqual(Path(self.json["compiler"]).name, "stubcc.py")
 
+
+    def test_windows_only_excluded_whole_id_only_off_windows(self):
+        # T651r: whole-id windows-only patterns are not selected off Windows; mode patterns keep the
+        # id (interp still runs, axtest skips the listed modes); Windows excludes nothing.
+        import taskgate
+        self.write("tests/windows-only.list",
+                   "run/basic/hello.ax | needs Windows\n"
+                   "run/io/uses_io.ax [[]native] | native needs Windows\n"
+                   "ui/*.ax | ui needs Windows\n")
+        ids = ["run/basic/hello.ax", "run/io/uses_io.ax", "ui/err.ax", "diff/d.ax"]
+        self.assertEqual(taskgate.windows_only_excluded(self.root, ids, windows=False),
+                         ["run/basic/hello.ax", "ui/err.ax"])
+        self.assertEqual(taskgate.windows_only_excluded(self.root, ids, windows=True), [])
+
+    def test_platform_exclude_requires_defaults_axiom0_internal_off_windows(self):
+        import taskgate
+        self.assertEqual(taskgate.platform_exclude_requires([], windows=False),
+                         (["axiom0-internal"], ["axiom0-internal"]))
+        self.assertEqual(taskgate.platform_exclude_requires(["axiom0-internal"], windows=False),
+                         (["axiom0-internal"], []))
+        self.assertEqual(taskgate.platform_exclude_requires([], windows=True), ([], []))
+
     def test_unknown_task_is_a_usage_error(self):
         rc = self.tool("taskgate.py", "--task", "T000", "--compiler", str(STUB))
         self.assertEqual(rc, 2)

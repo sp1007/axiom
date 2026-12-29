@@ -158,6 +158,15 @@ class PureTests(unittest.TestCase):
 # ----------------------------------------------------------------------------------------------
 
 class RunTests(Case):
+    def test_build_scratch_dir_is_created(self):
+        # T651s: async-io fixtures write build/<name>.bin relative to the root; a snapshot or
+        # fresh checkout has no build/ yet, so the runner must create it before running tests.
+        self.assertFalse((self.root / "build").exists())
+        self.put("run/greet.ax", hdr("test: run", "stdout: " + GREETING_ESC) + "//@ out " + GREETING_ESC + "\n")
+        res = self.run_axtest()
+        self.assertEqual(self.state(res, "run/greet.ax [interp]"), "PASS")
+        self.assertTrue((self.root / "build").is_dir())
+
     def test_greeting_exact_both_modes(self):
         self.put("run/greet.ax", hdr("test: run", "stdout: " + GREETING_ESC) + "//@ out " + GREETING_ESC + "\n")
         res = self.run_axtest()
