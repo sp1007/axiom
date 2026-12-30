@@ -7,13 +7,17 @@ Khi chạy trong Codex, đọc thêm [CODEX.md](CODEX.md) để chọn model và
 Muse viết code, Claude là người gác cổng: chỉ Claude (hoặc chủ dự án) nhập code vào `main`. Quy trình đầy đủ: CLAUDE.md, mục "Người gác cổng".
 
 1. **Chỉ làm trên nhánh `muse`.** Không commit, push hay merge vào `main`. Đầu mỗi đợt, khi đợt trước đã được nhập: `git fetch origin`, `git switch muse` (lần đầu: `git switch -c muse origin/main`), `git merge --ff-only origin/main`, rồi `git push -u origin muse`.
-2. **Mỗi đợt 3–5 task cùng chủ đề, một pull request `muse` → `main`.** Mở dạng nháp ngay sau commit đầu tiên của đợt, để CI chạy cả Windows lẫn Linux sau mỗi lần push.
+2. **Mỗi đợt 3–5 task cùng chủ đề.** Push sau mỗi `accept`: CI chạy cả Windows lẫn Linux trên nhánh `muse`. Không cần pull request.
 3. **CI đỏ thì dừng nhận task mới và sửa trước.** `taskctl accept` từ chối khi CI đỏ; không đặt `ci_fix: true` cho task không phải để sửa CI.
 4. **Không để code dở lọt vào commit.** Code của task chỉ vào lịch sử qua `taskctl accept`. Cấm `git add -A`, `git add .`, `git commit -a`, `--no-verify`. Commit mở task (`arch: …`) chỉ có file trong `_workspaces/`, `spec/`, `.claude/`.
 5. **Sửa `compiler/` hoặc `std/`:** chạy `python3 tools/axiom0_parse_check.py --root build-snap-<ID>` trước khi báo xong (cần `clang` hoặc `gcc`).
-6. **Ghi rõ phần chưa kiểm được.** Test bị bỏ qua trên Linux không phải là PASS. Test cũ bị sửa, mục mới trong `tests/windows-only.list`, golden, baseline hay ngưỡng bị đổi: liệt kê từng cái kèm lý do trong mô tả pull request.
+6. **Ghi rõ phần chưa kiểm được.** Test bị bỏ qua trên Linux không phải là PASS. Test cũ bị sửa, mục mới trong `tests/windows-only.list`, golden, baseline hay ngưỡng bị đổi: liệt kê từng cái kèm lý do trong báo cáo của task.
 7. **Không tự đóng gate phase (T3NN).**
-8. **Hết đợt thì dừng:** bỏ trạng thái nháp, báo chủ dự án gọi Claude duyệt, không bắt đầu đợt mới. Bị trả lại thì sửa trên cùng nhánh trước khi nhận task mới.
+8. **Hết đợt thì tự bàn giao rồi tự chờ, không cần chủ dự án.** `python3 .claude/skills/axiom-tasks/scripts/muse_batch.py ready <ID> <ID> …`, rồi `… muse_batch.py wait`:
+   - mã 0: đã nhập vào `main` → làm quy tắc 1 rồi bắt đầu đợt mới;
+   - mã 10: bị trả lại → đọc file duyệt được in ra, sửa hết trên cùng nhánh kèm test hồi quy, `ready` lại;
+   - mã 3: chưa có kết quả → chạy `wait` lại. Trong lúc chờ không nhận task mới.
+9. **Hook commit phải hoạt động.** `git config --show-origin core.hooksPath` phải ra `.githooks`. Nếu môi trường ép thành `/dev/null`, trước mỗi `git commit` tự kiểm danh sách file bằng `git diff --cached --name-only` theo quy tắc 4; Claude kiểm lại từng commit khi duyệt.
 
 ## Quy tắc chọn model khi chạy trong Antigravity
 
