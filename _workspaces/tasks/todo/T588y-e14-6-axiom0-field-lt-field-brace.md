@@ -10,7 +10,7 @@ depends: [T588z]
 priority: 0
 status: todo
 attempts: 0
-paths: [compiler/own/init.ax, tests/selfhost]
+paths: [compiler/own/init.ax, tests/selfhost/axiom0_field_lt_check.py, tests/selfhost/axiom0_field_lt_check.test]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-015]
 timeout_min: 300
@@ -27,3 +27,4 @@ checker to catch it, never edit frozen axiom0.
 - 2026-12-30 direct CI fix (not a QA verdict): line parenthesised, checker no longer lets a later `> (` hide a comparison.
   Real axiom0 `inspect --emit=ast` on the Windows bundle: old line AX_PARSE_EXPECTED_TOKEN, fixed bundle rc=0.
   Close this task when the Windows CI bootstrap is green.
+- 2026-12-30 CI GREEN for 05b0bcf2 (Windows, Linux, equal Linux hash). Left for this task: the QA verdict only.
