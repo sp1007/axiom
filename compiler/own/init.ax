@@ -86,6 +86,8 @@ use compiler.types.types.typeid_ptr_at
 use compiler.types.types.usize_at
 use compiler.mir.mir.MIR_DROP_FLAG_NONE
 use compiler.mir.drop.MIR_SCRUTINEE_TEMP
+use compiler.mir.drop.mir_proj_const_index
+use compiler.mir.drop.mir_proj_is_pat_index
 use compiler.mir.drop.drop_find_impl_fn_with_thir
 use compiler.mir.drop.mir_type_needs_drop
 use compiler.source.manager.SourceDatabase
@@ -185,6 +187,7 @@ use compiler.own.move.path_ctx_expand_enum_variants
 use compiler.own.move.path_ctx_expand_variant_fields
 use compiler.own.move.path_child
 use compiler.own.move.path_node_at
+use compiler.own.move.path_node_at_mut
 use compiler.own.move.ptr_copy_nonoverlapping
 use compiler.own.move.own_copy_scope_of
 use compiler.own.move.own_set_copy_assoc_scope
@@ -388,10 +391,78 @@ fn emit_own_diag_dma(sink: mut_view<DiagSink>, is_uninit: bool, is_dma: bool, lo
     diag_sink_report(sink, view(d));
 }
 
-// T498b: the path-tree node of `place`. Resolution stops at the first INDEX/SUB_SLICE projection:
-// array elements are not tracked separately (element-level tracking is post-v1, REQ-OWN-049), so
-// `hs[i].f` resolves to the node of `hs` and never to a field node of `hs` (`hs.f`).
-fn own_resolve_node(ctx: view<PathCtx>, place: view<MirPlace>) -> u32 {
+// T558s: the element index of projection `i` of `place` when it is an array-pattern element
+// step: a marked constant index (`MIR_PAT_INDEX_TEMP`, compiler/mir/drop.ax) into a fixed-size
+// array, in range. This is what tells a destructuring move (`let [x, ..] = a`) from a user
+// indexed move (`let x = a[0]`), which stays `AX_MOVE_OUT_OF_PLACE`.
+fn own_pat_index_at(body: view<MirBody>, thir: view<Thir>, place: view<MirPlace>, i: usize, out_idx: mut_view<u64>) -> bool {
+    let pr: *mut MirProjection = unsafe { mir_proj_at(place.projs, i) };
+    if (unsafe { (*pr).kind }) != MIR_PROJ_INDEX || !mir_proj_is_pat_index(body, unsafe { view(*pr) }) {
+        return false;
+    }
+    let prefix = MirPlace {
+        local: MirLocalId { v: place.local.v },
+        region: 0u8,
+        view_kind: 0u8,
+        projs: place.projs,
+        proj_count: i,
+        drop_flag: MIR_DROP_FLAG_NONE,
+    };
+    let pty = own_place_type(body, thir, view(prefix));
+    if pty.v == 0u32 || (pty.v as usize) > thir.interner.len {
+        return false;
+    }
+    let t: *mut AxType = type_get(view(thir.interner), TypeId { v: pty.v });
+    if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_ARRAY {
+        return false;
+    }
+    let mut idx_val: u64 = 0u64;
+    if !mir_proj_const_index(body, unsafe { view(*pr) }, mut_view(idx_val)) ||
+       idx_val >= (unsafe { (*t).array_len }) {
+        return false;
+    }
+    *out_idx = idx_val;
+    true
+}
+
+// T558s: true when every INDEX before any DEREF in `place` is an array-pattern element step and
+// there is at least one: the place is (part of) an element a pattern binds, tracked per element
+// in the path tree and in drop elaboration. A user index, a dynamic index, a sub-slice, or an
+// index into a slice makes it false.
+fn own_place_pat_indexed(body: *const MirBody, thir: *const Thir, place: view<MirPlace>) -> bool {
+    if (body as usize) == 0 || (thir as usize) == 0 {
+        return false;
+    }
+    let mut seen = false;
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        let pr = unsafe { mir_proj_at(place.projs, i) };
+        let pk = unsafe { (*pr).kind };
+        if pk == MIR_PROJ_DEREF {
+            break;
+        }
+        if pk == MIR_PROJ_SUB_SLICE {
+            return false;
+        }
+        if pk == MIR_PROJ_INDEX {
+            let mut idx_val: u64 = 0u64;
+            if !unsafe { own_pat_index_at(view(*body), view(*thir), place, i, mut_view(idx_val)) } {
+                return false;
+            }
+            seen = true;
+        }
+        i = i + 1;
+    }
+    seen
+}
+
+// T498b/T558s: the path-tree node of `place`. Resolution stops at a user/dynamic INDEX or a
+// SUB_SLICE projection: those elements are not tracked separately (REQ-OWN-049), so `hs[i].f`
+// resolves to the node of `hs` and never to a field node of `hs` (`hs.f`). An array-pattern
+// element step resolves to that element's child node (`path_ctx_ensure_place` expands one child
+// per element), and resolution continues below it, so `let [[x, _], _] = m` moves `m[0][0]` and
+// leaves `m` partial, exactly like a tuple field.
+fn own_resolve_node(body: *const MirBody, thir: *const Thir, ctx: view<PathCtx>, place: view<MirPlace>) -> u32 {
     let lv = place.local.v as usize;
     if lv >= ctx.local_count {
         return 0u32;
@@ -401,10 +472,17 @@ fn own_resolve_node(ctx: view<PathCtx>, place: view<MirPlace>) -> u32 {
     while i < place.proj_count {
         let pr = unsafe { mir_proj_at(place.projs, i) };
         let pk = unsafe { (*pr).kind };
-        if pk == MIR_PROJ_INDEX || pk == MIR_PROJ_SUB_SLICE || pk == MIR_PROJ_DEREF {
+        if pk == MIR_PROJ_SUB_SLICE || pk == MIR_PROJ_DEREF {
             return node;
         }
-        if pk == MIR_PROJ_FIELD || pk == MIR_PROJ_DOWNCAST {
+        if pk == MIR_PROJ_INDEX {
+            let mut idx_val: u64 = 0u64;
+            if (body as usize) == 0 || (thir as usize) == 0 ||
+               !unsafe { own_pat_index_at(view(*body), view(*thir), place, i, mut_view(idx_val)) } {
+                return node;
+            }
+            node = path_child(ctx, node, pk, idx_val as u32);
+        } else if pk == MIR_PROJ_FIELD || pk == MIR_PROJ_DOWNCAST {
             let f = if pk == MIR_PROJ_DOWNCAST { unsafe { (*pr).variant_idx } } else { unsafe { (*pr).field_idx } };
             node = path_child(ctx, node, pk, f);
         }
@@ -563,6 +641,12 @@ fn own_is_indexed_drop_move(
         return false;
     }
     if !own_place_indexed(place) {
+        return false;
+    }
+    // T558s: an element a pattern binds is tracked per element, so moving it (or a part of it)
+    // out is the destructuring itself, not a move out of place. Every other indexed move of an
+    // owner-like value, constant index included, is still refused.
+    if own_place_pat_indexed(body, thir, place) {
         return false;
     }
     let ty = unsafe { own_place_type(view(*body), view(*thir), place) };
@@ -1063,7 +1147,7 @@ fn own_report_move_out_of_view(v: mut_view<OwnVisitor>, place: view<MirPlace>, l
         rfl_buf_push_lit(mut_view(mbuf), "cannot move `");
         rfl_buf_push_sv(mut_view(mbuf), view(psv));
         rfl_buf_push_lit(mut_view(mbuf), "` out of a `view`");
-        rfl_buf_push_lit(mut_view(hbuf), "read it through `view(");
+        rfl_buf_push_lit(mut_view(hbuf), "take the array apart with `let [x, y] = a`, read it through `view(");
         rfl_buf_push_sv(mut_view(hbuf), view(psv));
         rfl_buf_push_lit(mut_view(hbuf), ")` or copy it with `");
         let starred = psv.len > 0 && (unsafe { *psv.ptr }) == 42u8;
@@ -1245,7 +1329,7 @@ fn own_format_place(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInter
 }
 
 // T558l (SPEC-10 AXS-OWN-008, REQ-OWNER-014): reports `AX_MOVE_OUT_OF_PLACE` for an indexed move of a droppable
-// array element, naming the place and suggesting only forms that compile today (`view(...)` or `.clone()`).
+// array element, naming the place and suggesting forms that compile (`let [x, y] = a`, `view(...)`, `.clone()`).
 fn own_report_move_out_of_array(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
     if (v.sink as usize) == 0 || (unsafe { (*v.sink).errors }) > 0 {
         return;
@@ -1260,14 +1344,14 @@ fn own_report_move_out_of_array(v: mut_view<OwnVisitor>, place: view<MirPlace>, 
         rfl_buf_push_lit(mut_view(mbuf), "cannot move out of `");
         rfl_buf_push_sv(mut_view(mbuf), view(psv));
         rfl_buf_push_lit(mut_view(mbuf), "`, which is behind an array index");
-        rfl_buf_push_lit(mut_view(hbuf), "read it through `view(");
+        rfl_buf_push_lit(mut_view(hbuf), "take the array apart with `let [x, y] = a`, read it through `view(");
         rfl_buf_push_sv(mut_view(hbuf), view(psv));
         rfl_buf_push_lit(mut_view(hbuf), ")` or copy it with `");
         rfl_buf_push_sv(mut_view(hbuf), view(psv));
         rfl_buf_push_lit(mut_view(hbuf), ".clone()`");
     } else {
         rfl_buf_push_lit(mut_view(mbuf), "cannot move out of an array element");
-        rfl_buf_push_lit(mut_view(hbuf), "read the element through `view(...)` or copy it with `.clone()`");
+        rfl_buf_push_lit(mut_view(hbuf), "take the array apart with `let [x, y] = a`, read the element through `view(...)`, or copy it with `.clone()`");
     }
     let msg = unsafe { own_buf_sv(mut_view(*v.sink), view(mbuf)) };
     let help = unsafe { own_buf_sv(mut_view(*v.sink), view(hbuf)) };
@@ -1280,7 +1364,7 @@ pub fn own_check_use(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) 
     own_note_capture_use(mut_view(*v), place);
     let mut base = mir_place_local(MirLocalId { v: 0u32 });
     truncate_at_deref(place, mut_view(base));
-    let node = unsafe { own_resolve_node(view(*v.ctx), view(base)) };
+    let node = unsafe { own_resolve_node(v.body, v.thir, view(*v.ctx), view(base)) };
     let st_p = unsafe { own_state_at(v.state as *const OwnStateInfo, node as usize) };
     let st = unsafe { (*st_p).state };
     if st != OWN_OWNED && v.report {
@@ -1414,8 +1498,9 @@ fn own_report_pat_payload(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: S
 
 // T588b (SPEC-12 AXS-DROP-008): `place` moves a non-Copy payload (or a part of one) out of an enum that has a
 // destructor, by a pattern or any other projection. The partial move would suppress the destructor, so it is
-// refused like moving a field out of a struct with a destructor. A payload behind a view, a raw pointer or an
-// index is not this case (the view and index rules report those), and a Copy payload leaves the enum whole.
+// refused like moving a field out of a struct with a destructor. A payload behind a view, a raw pointer or a
+// user index is not this case (the view and index rules report those), and a Copy payload leaves the enum whole.
+// T558s: an enum element of an array pattern is this case, like a tuple element.
 fn own_moves_payload_out_of_drop_enum(
     body: *const MirBody,
     thir: *const Thir,
@@ -1434,8 +1519,14 @@ fn own_moves_payload_out_of_drop_enum(
     let mut i: usize = 0;
     while i + 1 < place.proj_count {
         let pk = unsafe { (*mir_proj_at(place.projs, i)).kind };
-        if pk == MIR_PROJ_DEREF || pk == MIR_PROJ_INDEX {
+        if pk == MIR_PROJ_DEREF {
             return false;
+        }
+        if pk == MIR_PROJ_INDEX {
+            let mut idx_val: u64 = 0u64;
+            if !unsafe { own_pat_index_at(view(*body), view(*thir), place, i, mut_view(idx_val)) } {
+                return false;
+            }
         }
         if pk == MIR_PROJ_DOWNCAST &&
            (unsafe { (*mir_proj_at(place.projs, i + 1)).kind }) == MIR_PROJ_FIELD {
@@ -1520,7 +1611,7 @@ pub fn own_do_move(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) {
         }
         return;
     }
-    let node = unsafe { own_resolve_node(view(*v.ctx), place) };
+    let node = unsafe { own_resolve_node(v.body, v.thir, view(*v.ctx), place) };
     let np = unsafe { path_node_at((*v.ctx).nodes as *const PathNode, node as usize) };
     let is_cp = unsafe { (*np).is_copy };
     if !is_cp {
@@ -1563,11 +1654,13 @@ pub fn own_do_assign(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) 
         own_note_capture_store(v, place);
         return;
     }
-    if had_deref || own_place_indexed(place) {
+    // T558s: a store into an array-pattern element place reinitialises that element node; a
+    // store through any other index still only reads the array (above).
+    if had_deref || (own_place_indexed(place) && !own_place_pat_indexed(v.body, v.thir, place)) {
         own_check_use(v, view(base), loc);
         return;
     }
-    let node = unsafe { own_resolve_node(view(*v.ctx), place) };
+    let node = unsafe { own_resolve_node(v.body, v.thir, view(*v.ctx), place) };
     unsafe {
         mark_state(v.state, view(*v.ctx), node, OWN_OWNED, loc);
         update_parent(v.state, view(*v.ctx), node);
@@ -1578,8 +1671,11 @@ pub fn own_do_assign(v: mut_view<OwnVisitor>, place: view<MirPlace>, loc: Span) 
 // elaboration the MIR builder emits it only for an assignment `a[i] = v` of a type that needs drop
 // (SPEC-03 AXS-SEM-043: drop the old value, then store); an explicit `drop(a[i])` still moves the
 // element out (and with it the whole array, REQ-OWN-049).
-fn own_drop_replaces_element(t: view<MirTerminator>) -> bool {
-    !t.drop_is_explicit && own_place_indexed(view(t.drop_place))
+fn own_drop_replaces_element(body: *const MirBody, thir: *const Thir, t: view<MirTerminator>) -> bool {
+    // T558s: a drop of an array-pattern element is a tracked partial move of that element, not
+    // the old-element drop of a user indexed store.
+    !t.drop_is_explicit && own_place_indexed(view(t.drop_place)) &&
+        !own_place_pat_indexed(body, thir, view(t.drop_place))
 }
 
 fn own_span_copy(s: view<Span>) -> Span {
@@ -1708,7 +1804,7 @@ pub fn own_visit_bb(v: mut_view<OwnVisitor>, bb: view<MirBb>) {
         if !own_drop_finds_nothing(view(*v), bb, view(bb.terminator.drop_place)) {
             own_note_capture_unwind(view(*v));
         }
-        if own_drop_replaces_element(view(bb.terminator)) {
+        if own_drop_replaces_element(v.body, v.thir, view(bb.terminator)) {
             // T498e: the drop of the old element before `a[i] = v` replaces it in place; the array
             // must be OWNED and stays OWNED (AXS-OWN-006).
             own_check_use(v, view(bb.terminator.drop_place), loc);
@@ -2174,10 +2270,64 @@ fn own_note_capture_store(v: mut_view<OwnVisitor>, place: view<MirPlace>) {
     own_note_capture_use(v, place);
 }
 
-// Which of the first `count` parameters of the closure body `body` (its captures) are given away through their view?
-// `moved[k]` is set for them. A value that is moved out and replaced on every way to the end of the body
-// (`let old = x; x = new;`) is not. Every block counts, whatever leads to it. `once_params`: see `own_callee_use`. The
-// visitor is the one of the ownership check, so both agree on what a move is.
+// T558s: one path-tree child per element of the fixed-size array type `ty`, in index order,
+// mirroring `path_ctx_expand_struct_fields` (compiler/own/move.ax) for fields. The complete
+// sibling set is what lets `update_parent` tell a partial destructuring from a whole move.
+// Only expanded for a node an array pattern actually projects into (`path_ctx_ensure_place`).
+fn path_ctx_expand_array_elems(
+    ctx: mut_view<PathCtx>,
+    node_idx: u32,
+    ty: *mut AxType,
+    thir: view<Thir>,
+    str_in: view<StrInterner>
+) {
+    let alen = unsafe { (*ty).array_len };
+    if alen == 0u64 || alen > 4294967295u64 {
+        return;
+    }
+    let elem_ty_v = unsafe { (*ty).elem.v };
+    let count = alen as usize;
+    let first_child = ctx.count as u32;
+    let new_count = ctx.count + count;
+    if new_count > ctx.cap {
+        let mut new_cap = if ctx.cap == 0 { 64 } else { ctx.cap };
+        while new_cap < new_count {
+            new_cap = mul_usize(new_cap, 2);
+        }
+        let new_bytes = mul_usize(new_cap, size_of<PathNode>());
+        let new_nodes = unsafe { heap_alloc(new_bytes, align_of<PathNode>()) } as *mut PathNode;
+        if ctx.count > 0 && (ctx.nodes as usize) != 0 {
+            let old_bytes = mul_usize(ctx.count, size_of<PathNode>());
+            let cap_bytes = mul_usize(ctx.cap, size_of<PathNode>());
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(ctx.nodes as *const u8, new_nodes as *mut u8, old_bytes);
+                heap_free(ctx.nodes as *mut u8, cap_bytes, align_of<PathNode>());
+            }
+        }
+        ctx.nodes = new_nodes;
+        ctx.cap = new_cap;
+    }
+    ctx.count = new_count;
+    let parent_np: *mut PathNode = unsafe { path_node_at_mut(ctx.nodes, node_idx as usize) };
+    unsafe {
+        (*parent_np).first_child = first_child;
+        (*parent_np).num_children = count as u32;
+    }
+    let is_cp = type_is_copy(TypeId { v: elem_ty_v }, thir, str_in);
+    let mut i: usize = 0;
+    while i < count {
+        let child_np: *mut PathNode = unsafe { path_node_at_mut(ctx.nodes, (first_child as usize) + i) };
+        unsafe {
+            (*child_np).parent = node_idx;
+            (*child_np).first_child = 0u32;
+            (*child_np).num_children = 0u32;
+            (*child_np).is_copy = is_cp;
+            (*child_np).is_enum = false;
+        }
+        i = i + 1;
+    }
+}
+
 // T595: projection-guided lazy path tree builder.
 // Only nodes whose direct fields/variants are projected in `body` are expanded,
 // avoiding O(2^depth) PathNode blow-up on deeply nested generic structs/enums while
@@ -2203,7 +2353,7 @@ fn path_ctx_ensure_place(
     while i < place.proj_count {
         let pr = unsafe { mir_proj_at(place.projs, i) };
         let pk = unsafe { (*pr).kind };
-        if pk == MIR_PROJ_INDEX || pk == MIR_PROJ_SUB_SLICE || pk == MIR_PROJ_DEREF {
+        if pk == MIR_PROJ_SUB_SLICE || pk == MIR_PROJ_DEREF {
             return;
         }
         if cur_ty_v == 0u32 || cur_ty_v == 0xFFFFFFFFu32 {
@@ -2214,7 +2364,25 @@ fn path_ctx_ensure_place(
             return;
         }
         let tk = unsafe { (*ty).kind };
-        if pk == MIR_PROJ_FIELD {
+        if pk == MIR_PROJ_INDEX {
+            // T558s: only an array-pattern element step expands element children; a user or
+            // dynamic index leaves the array node whole, as before.
+            let mut idx_val: u64 = 0u64;
+            if tk != TY_ARRAY || !own_pat_index_at(body, thir, place, i, mut_view(idx_val)) {
+                return;
+            }
+            let nchild = unsafe { (*path_node_at(ctx.nodes as *const PathNode, node as usize)).num_children };
+            if nchild == 0u32 {
+                path_ctx_expand_array_elems(mut_view(*ctx), node, ty, thir, str_in);
+            }
+            let np = unsafe { path_node_at(ctx.nodes as *const PathNode, node as usize) };
+            let nc = unsafe { (*np).num_children } as usize;
+            if (idx_val as usize) >= nc {
+                return;
+            }
+            node = (unsafe { (*np).first_child }) + (idx_val as u32);
+            cur_ty_v = unsafe { (*ty).elem.v };
+        } else if pk == MIR_PROJ_FIELD {
             if tk != TY_TUPLE && !(tk == TY_STRUCT && !(unsafe { (*ty).is_union })) {
                 return;
             }
@@ -2380,6 +2548,10 @@ fn path_ctx_init_lazy(
     }
 }
 
+// Which of the first `count` parameters of the closure body `body` (its captures) are given away through their view?
+// `moved[k]` is set for them. A value that is moved out and replaced on every way to the end of the body
+// (`let old = x; x = new;`) is not. Every block counts, whatever leads to it. `once_params`: see `own_callee_use`. The
+// visitor is the one of the ownership check, so both agree on what a move is.
 pub fn own_capture_moves(body: view<MirBody>, thir: view<Thir>, str_in: view<StrInterner>, count: usize, once_params: u32, moved: *mut u8) {
     let mut ctx = PathCtx {
         nodes: 0 as *mut PathNode,
@@ -2790,7 +2962,7 @@ fn own_bits_update_parent(bits: *mut u64, ctx: view<PathCtx>, node: u32) {
     }
 }
 
-fn own_bits_resolve(ctx: view<PathCtx>, place: view<MirPlace>, out_had_deref: mut_view<bool>) -> u32 {
+fn own_bits_resolve(env: view<OwnTyEnv>, ctx: view<PathCtx>, place: view<MirPlace>, out_had_deref: mut_view<bool>) -> u32 {
     *out_had_deref = false;
     let lv = place.local.v as usize;
     if lv >= ctx.local_count {
@@ -2800,8 +2972,10 @@ fn own_bits_resolve(ctx: view<PathCtx>, place: view<MirPlace>, out_had_deref: mu
     if place.proj_count == 0 {
         return node;
     }
-    // T498b: after an INDEX/SUB_SLICE the node stays the array's (REQ-OWN-049: no element-level
-    // tracking); a later DEREF is still reported through `out_had_deref`.
+    // T498b: after a user/dynamic INDEX or a SUB_SLICE the node stays the array's (REQ-OWN-049:
+    // no element-level tracking there); a later DEREF is still reported through `out_had_deref`.
+    // T558s: an array-pattern element step descends to the element child and tracking continues
+    // below it, as in `own_resolve_node`.
     let mut indexed = false;
     let mut i: usize = 0;
     while i < place.proj_count {
@@ -2811,10 +2985,17 @@ fn own_bits_resolve(ctx: view<PathCtx>, place: view<MirPlace>, out_had_deref: mu
             *out_had_deref = true;
             return node;
         }
-        if pk == MIR_PROJ_INDEX || pk == MIR_PROJ_SUB_SLICE {
+        if pk == MIR_PROJ_SUB_SLICE {
             indexed = true;
-        }
-        if !indexed && (pk == MIR_PROJ_FIELD || pk == MIR_PROJ_DOWNCAST) {
+        } else if pk == MIR_PROJ_INDEX && !indexed {
+            let mut idx_val: u64 = 0u64;
+            if (env.body as usize) != 0 && (env.thir as usize) != 0 &&
+               unsafe { own_pat_index_at(view(*env.body), view(*env.thir), place, i, mut_view(idx_val)) } {
+                node = path_child(ctx, node, pk, idx_val as u32);
+            } else {
+                indexed = true;
+            }
+        } else if !indexed && (pk == MIR_PROJ_FIELD || pk == MIR_PROJ_DOWNCAST) {
             let f = if pk == MIR_PROJ_DOWNCAST { unsafe { (*pr).variant_idx } } else { unsafe { (*pr).field_idx } };
             node = path_child(ctx, node, pk, f);
         }
@@ -2823,12 +3004,12 @@ fn own_bits_resolve(ctx: view<PathCtx>, place: view<MirPlace>, out_had_deref: mu
     node
 }
 
-fn own_bits_check_use(bits: *const u64, ctx: view<PathCtx>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
+fn own_bits_check_use(bits: *const u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
     if !check_errors || (*found_error) {
         return;
     }
     let mut had_deref = false;
-    let node = own_bits_resolve(ctx, place, mut_view(had_deref));
+    let node = own_bits_resolve(env, ctx, place, mut_view(had_deref));
     if !own_bit_test(bits, node as usize) {
         *found_error = true;
     }
@@ -2840,7 +3021,7 @@ fn own_bits_do_move(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, pla
 
 fn own_bits_do_move_ex(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>, no_move_out: bool) {
     let mut had_deref = false;
-    let node = own_bits_resolve(ctx, place, mut_view(had_deref));
+    let node = own_bits_resolve(env, ctx, place, mut_view(had_deref));
     if check_errors && !no_move_out && !(*found_error) && own_move_out_of_view(env.body, env.thir, env.str_in, place) {
         *found_error = true;
         return;
@@ -2874,11 +3055,12 @@ fn own_bits_do_move_ex(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, 
     }
 }
 
-fn own_bits_do_assign(bits: *mut u64, ctx: view<PathCtx>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
+fn own_bits_do_assign(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>) {
     let mut had_deref = false;
-    let node = own_bits_resolve(ctx, place, mut_view(had_deref));
-    // T498e: an indexed write only reads the array (AXS-OWN-006), as `own_do_assign`.
-    if had_deref || own_place_indexed(place) {
+    let node = own_bits_resolve(env, ctx, place, mut_view(had_deref));
+    // T498e: an indexed write only reads the array (AXS-OWN-006), as `own_do_assign`; T558s: a
+    // store into an array-pattern element reinitialises that element node.
+    if had_deref || (own_place_indexed(place) && !own_place_pat_indexed(env.body, env.thir, place)) {
         if check_errors && !(*found_error) && !own_bit_test(bits as *const u64, node as usize) {
             *found_error = true;
         }
@@ -2901,7 +3083,7 @@ fn own_bits_use_and_move(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>
 
 fn own_bits_use_and_move_ex(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, place: view<MirPlace>, check_errors: bool, found_error: mut_view<bool>, no_move_out: bool) {
     let mut had_deref = false;
-    let node = own_bits_resolve(ctx, place, mut_view(had_deref));
+    let node = own_bits_resolve(env, ctx, place, mut_view(had_deref));
     if check_errors && !(*found_error) && !own_bit_test(bits as *const u64, node as usize) {
         *found_error = true;
     }
@@ -2952,7 +3134,7 @@ fn own_bits_visit_operand(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv
 fn own_bits_visit_operand_ex(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyEnv>, op: view<MirOperand>, check_errors: bool, found_error: mut_view<bool>, no_move_out: bool) {
     if op.kind == MIR_OP_COPY || op.kind == MIR_OP_MOVE {
         if own_operand_is_indexed_copy_read(env.body, env.thir, env.str_in, op) {
-            own_bits_check_use(bits as *const u64, ctx, view(op.place), check_errors, found_error);
+            own_bits_check_use(bits as *const u64, ctx, env, view(op.place), check_errors, found_error);
             return;
         }
         own_bits_use_and_move_ex(bits, ctx, env, view(op.place), check_errors, found_error, no_move_out);
@@ -2974,7 +3156,7 @@ fn own_bits_visit_rvalue_ex(bits: *mut u64, ctx: view<PathCtx>, env: view<OwnTyE
         own_bits_visit_operand_ex(bits, ctx, env, view(rv.use_op), check_errors, found_error, no_move_out);
     } else if k == MIR_RVALUE_REF || k == MIR_RVALUE_LEN || k == MIR_RVALUE_DISCRIMINANT {
         if check_errors && !own_is_temp_mut_ref(env.body, rv) {
-            own_bits_check_use(bits as *const u64, ctx, view(rv.place), true, mut_view(*found_error));
+            own_bits_check_use(bits as *const u64, ctx, env, view(rv.place), true, mut_view(*found_error));
         }
         if check_errors && k == MIR_RVALUE_REF && rv.borrow_kind == MIR_BORROW_MUT && own_is_pat_payload(env.body, view(rv.place)) {
             *found_error = true;
@@ -3018,12 +3200,12 @@ fn own_bits_visit_bb(
                own_is_scrutinee_holder(body, unsafe { (*st).place.local.v }) {
                 unsafe {
                     own_bits_visit_rvalue_ex(bits, ctx, env, view((*st).rvalue), check_errors, mut_view(*found_error), true);
-                    own_bits_do_assign(bits, ctx, view((*st).place), check_errors, mut_view(*found_error));
+                    own_bits_do_assign(bits, ctx, env, view((*st).place), check_errors, mut_view(*found_error));
                 }
             } else {
                 unsafe {
                     own_bits_visit_rvalue(bits, ctx, env, view((*st).rvalue), check_errors, mut_view(*found_error));
-                    own_bits_do_assign(bits, ctx, view((*st).place), check_errors, mut_view(*found_error));
+                    own_bits_do_assign(bits, ctx, env, view((*st).place), check_errors, mut_view(*found_error));
                 }
             }
         } else if sk == MIR_STMT_DROP {
@@ -3040,8 +3222,8 @@ fn own_bits_visit_bb(
     if tk == MIR_TERM_SWITCH_INT {
         own_bits_visit_operand(bits, ctx, env, view(bb.terminator.discr), check_errors, found_error);
     } else if tk == MIR_TERM_DROP {
-        if own_drop_replaces_element(view(bb.terminator)) {
-            own_bits_check_use(bits as *const u64, ctx, view(bb.terminator.drop_place), check_errors, found_error);
+        if own_drop_replaces_element(env.body, env.thir, view(bb.terminator)) {
+            own_bits_check_use(bits as *const u64, ctx, env, view(bb.terminator.drop_place), check_errors, found_error);
         } else if bb.terminator.expected {
             own_bits_use_and_move(bits, ctx, env, view(bb.terminator.drop_place), check_errors, found_error);
         } else {
@@ -3050,7 +3232,7 @@ fn own_bits_visit_bb(
     } else if tk == MIR_TERM_CALL {
         let use_k = own_callee_use(env.body, env.thir, view(bb.terminator.func), unsafe { (*env.thir).once_params });
         if use_k == CALLEE_READ {
-            own_bits_check_use(bits as *const u64, ctx, view(bb.terminator.func.place), check_errors, mut_view(*found_error));
+            own_bits_check_use(bits as *const u64, ctx, env, view(bb.terminator.func.place), check_errors, mut_view(*found_error));
         } else {
             own_bits_visit_operand_ex(bits, ctx, env, view(bb.terminator.func), check_errors, mut_view(*found_error), true);
             if use_k == CALLEE_LENT && check_errors {
@@ -3065,10 +3247,10 @@ fn own_bits_visit_bb(
             }
             a = a + 1;
         }
-        own_bits_do_assign(bits, ctx, view(bb.terminator.destination), check_errors, found_error);
+        own_bits_do_assign(bits, ctx, env, view(bb.terminator.destination), check_errors, found_error);
     } else if tk == MIR_TERM_SUSPEND {
         own_bits_use_and_move(bits, ctx, env, view(bb.terminator.drop_place), check_errors, mut_view(*found_error));
-        own_bits_do_assign(bits, ctx, view(bb.terminator.destination), check_errors, found_error);
+        own_bits_do_assign(bits, ctx, env, view(bb.terminator.destination), check_errors, found_error);
     } else if tk == MIR_TERM_YIELD {
         own_bits_visit_operand(bits, ctx, env, view(bb.terminator.cond), check_errors, found_error);
     } else if tk == MIR_TERM_ASSERT {
@@ -6201,7 +6383,7 @@ fn own_body_has_indexed_drop_move(body: view<MirBody>, thir: view<Thir>, str_in:
                     a = a + 1;
                 }
             } else if tk == MIR_TERM_DROP {
-                if !(unsafe { own_drop_replaces_element(view((*bb).terminator)) }) {
+                if !(unsafe { own_drop_replaces_element(unsafe { address_of(*body) }, unsafe { address_of(*thir) }, view((*bb).terminator)) }) {
                     if !(unsafe { own_place_has_deref_any(view((*bb).terminator.drop_place)) }) &&
                        own_is_indexed_drop_move(unsafe { address_of(*body) }, unsafe { address_of(*thir) }, unsafe { address_of(*str_in) }, unsafe { view((*bb).terminator.drop_place) }) {
                         return true;

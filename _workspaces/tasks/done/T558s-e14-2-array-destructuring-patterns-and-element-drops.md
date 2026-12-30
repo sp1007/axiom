@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T558l]
 priority: 14
-status: todo
-attempts: 0
-paths: [compiler/syntax, compiler/hir, compiler/resolve, compiler/types, compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/own, tests/run/array_pattern, tests/ui/array_pattern, tests/ui/array_move]
+status: done
+attempts: 1
+paths: [compiler/syntax, compiler/hir, compiler/resolve, compiler/types, compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/own, tests/run/array_pattern, tests/ui/array_pattern, tests/ui/array_move, compiler/mir/lower/patterns.ax, compiler/mir/lower/control.ax, compiler/mir/lower/places.ax, compiler/fmt/printer/mod.ax, compiler/fmt/verify/mod.ax, tests/windows-only.list]
 spec: [spec/SPEC-02-grammar.md, spec/SPEC-10-ownership.md, spec/SPEC-12-drop.md]
 covers: [REQ-OWNER-014]
 timeout_min: 300
+started: 2026-12-30 06:42:11
+finished: 2026-12-30 07:26:04
 ---
 # T558s — E14.2 — Array destructuring patterns (`let [x, y] = a`) with per-element move and drop
 
@@ -42,3 +44,7 @@ Programmers can take a fixed-size array apart by value with array patterns (`let
 
 ## Log
 - 2026-12-26 created by architect (unblock-T558l): split array destructuring patterns (`let [x, y] = a`) and their drop-count acceptance out of T558l
+- 2026-12-30 06:42:11 started (attempt 1) T558s-impl
+
+- 2026-12-30 architect unblock: paths extended with MIR pattern lowering, fmt printer/verify, windows-only list per impl BLOCKED.
+- 2026-12-30 07:26:04 accepted by QA -> done
