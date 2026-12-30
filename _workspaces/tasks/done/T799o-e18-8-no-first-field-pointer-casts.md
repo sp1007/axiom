@@ -51,3 +51,4 @@ member itself and are right. The other 70 lines of the older count take the addr
 - 2026-12-28 22:26:37 started (attempt 1) T799o-impl
 - 2026-12-29 architect unblock: impl proved the remaining 15 first-field casts sit in 5 files split out after this task was written, and that they are live bugs (padding Thir/HirFile/StrInterner/Arena/DiagSink by 8 bytes miscompiles the self-build). paths extended with those 5 files plus spec/invariants.md for the INV-LAYER-009 entry; re-run impl round 1.
 - 2026-12-29 00:00:05 accepted by QA -> done
+- 2026-12-30 10:14:57 reconciled: nothing to commit (already in history under another subject)
