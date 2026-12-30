@@ -8,11 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T559a, T799g, T558i, T558e, T559e]
 priority: 14
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/traits, compiler/types/check, compiler/types/typeck.ax, compiler/resolve, compiler/hir/hir.ax, tests/ui/method_lookup, tests/run/method_lookup, tests/ui/derive_trait_method, tests/perf/typeck_scaling, tests/ui/trait]
 spec: [spec/SPEC-03-core-semantics.md, spec/decisions/ADR-0069-method-lookup-visible-traits.md, spec/SPEC-61-reflection-derive.md]
 covers: [REQ-OWNER-014, REQ-RES-045, REQ-RES-046, REQ-RES-054]
+started: 2026-12-30 07:26:13
+finished: 2026-12-30 08:12:19
 ---
 # T599e — E14.6 — Method lookup: inherent methods, then traits the module can name, then all others
 
@@ -51,3 +53,5 @@ fn main() -> i32 { let w = W<i32> { v: 1 }; w.go() }        // the receiver type
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225, ADR-0069; found by the check of T559a and by the orchestrator)
 - 2026-12-28 architect: depends += T559e (derived `Debug`/`Default`/`Serialize`/`Deserialize` still use ordinary lookup; inherent-first would silently change what they call)
+- 2026-12-30 07:26:13 started (attempt 1) T599e-impl
+- 2026-12-30 08:12:19 accepted by QA -> done
