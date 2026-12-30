@@ -33,7 +33,7 @@ Tài liệu `SPEC-52` chuẩn hóa mô hình hợp thành runtime theo mô-đun 
 
 ### AXS-FRE-002 — Compilation Profiles (`--profile hosted|freestanding|kernel|system`, `SPEC-04 AXS-EXT-062`, `T512`)
 
-The compilation session carries an explicit `Profile` selected via `--profile <name>` on the CLI or `profile = "<name>"` under `[package]` / `[target]` in `axiom.toml` (defaulting to `hosted`). Any unknown profile name is rejected with `AX_DRIVER_INVALID_PROFILE` (exit code `2`):
+The compilation session carries an explicit `Profile` selected via `--profile <name>` on the CLI or `profile = "<name>"` under `[package]` / `[target]` in `axiom.toml` (defaulting to `hosted`). Any unknown profile name is rejected with `AX_DRIVER_INVALID_PROFILE` (exit code `2`); the same code also covers a known profile incompatible with the selected target (extension stated in `SPEC-92 AXS-BOOT-001`/`AXS-BOOT-021`, e.g. `hosted`/`system` on `x86_64-uefi`):
 
 | Profile | Entry Convention | Default OS / CRT Imports | Allowed `std` Layers | Primary Target Domains |
 |---|---|---|---|---|
@@ -105,6 +105,7 @@ To guarantee that freestanding and kernel programs never pull in hidden OS or he
        - `fn(arg0: usize) -> never` or `fn(arg0: *const u8, arg1: *const u8) -> usize` (bootloader / kernel handoff or UEFI `efi_main` signature).
        Any other signature is rejected with `AX_TYPE_ENTRY_SIGNATURE`.
    - **Direct Linker Lowering (`T513`)**: The linker sets the image entry point (`PE32+ OptionalHeader.AddressOfEntryPoint`) directly to the `@entry` function symbol and suppresses the hosted `axiom_start` stub. When `@entry` returns `i32` / `u32` on x86-64 Windows (`T513`, `T515`), `RET` returns `EAX` directly to the OS loader thread thunk without importing `kernel32.dll`.
+   - **`x86_64-uefi` note (T699a)**: on `--target x86_64-uefi` the `@entry` function is the UEFI image entry (`efi_main`, signature `fn(*const u8, *const u8) -> usize`); the target implies `--profile freestanding`, firmware function pointers use `extern "efiapi"`, and the image fields are pinned by `SPEC-92 AXS-BOOT-001, AXS-BOOT-004, AXS-BOOT-005`.
 [0097 AOS-09..11; 0143 §5–8, ARUNTIME-26..28; tasks/0358 AINIT-51..54; tasks/0455 ART-26..27; tasks/0471 §212.3–5, AKERNEL-25..26; SPEC-03 AXS-SEM-080; SPEC-04 AXS-EXT-032, AXS-EXT-091]
 
 ### AXS-FRE-011 — Pluggable `@panic_handler` Contract (`0143 §36–41`, `ARUNTIME-41..47`, `T512`, `T514`)
@@ -202,6 +203,7 @@ To guarantee that freestanding and kernel programs never pull in hidden OS or he
 2. **Data-Driven Register Preservation & `IRETQ` Epilogue (`0163 §6`, `REQ-ABI-078`, `T513`, `T514`)**:
    - Caller-saved and callee-saved register sets are defined strictly as target metadata in `CallingConventionDescription` inside `TargetDesc` (`0163 §6`, `REQ-ABI-078`), never hard-coded inside the register allocator.
    - For `CallConv.Interrupt` on `x86_64`, **all** general-purpose registers (`RAX`, `RCX`, `RDX`, `RBX`, `RBP`, `RSI`, `RDI`, `R8`–`R15`) belong to the preserved set: `compiler/target/x64/frame.ax` saves every GPR modified by the handler (or clobbered by a call inside the handler), aligns `RSP` to 16 bytes before any inner call, restores all saved GPRs in reverse order, and terminates the epilogue with `IRETQ` (`48 CF`) instead of `RET`.
+3. **`@save_simd` (T699a, `SPEC-92 AXS-BOOT-015`)**: an `extern "interrupt"` handler annotated `@save_simd` additionally saves/restores the full SSE state with `FXSAVE64`/`FXRSTOR64` into a 16-byte-aligned 512-byte frame area; in a SIMD-enabled image a handler without `@save_simd` gets the warning `AX_FRE_INTERRUPT_SIMD_UNSAVED`.
 [0097 AOS-27; 0163 §6; tasks/0471 §212.9–14, AKERNEL-28, AKERNEL-30, AKERNEL-47; SPEC-04 AXS-EXT-022, AXS-EXT-052; REQ-ABI-078, REQ-ABI-102]
 
 ### AXS-FRE-016 — Interrupt Execution Domain Restrictions: Prohibition of Allocation, Blocking & `await` (`REQ-ABI-102`, `AKERNEL-28..29`, `T512`)
@@ -293,7 +295,7 @@ If any function $r \in \text{Roots}$ in `--profile freestanding` or `--profile k
 
 | Code | Area | Sev | Delivering Task | Condition & Normative Rule |
 |---|---|---|---|---|
-| `AX_DRIVER_INVALID_PROFILE` | `DRIVER` | `error` | `T512` | Unknown `--profile <name>` or `axiom.toml` `profile` value outside `{hosted, freestanding, kernel, system}` (exit code `2`; `AXS-FRE-002`). |
+| `AX_DRIVER_INVALID_PROFILE` | `DRIVER` | `error` | `T512` | Unknown `--profile <name>` or `axiom.toml` `profile` value outside `{hosted, freestanding, kernel, system}`, or a known profile incompatible with the selected target (`SPEC-92 AXS-BOOT-001`/`AXS-BOOT-021` extension) (exit code `2`; `AXS-FRE-002`). |
 | `AX_DRIVER_PROFILE_FORBIDDEN_CAP` | `DRIVER` | `error` | `T512` | A reachable function in `--profile freestanding` or `--profile kernel` transitively requires a forbidden runtime capability (`os_io`, `os_env_process`, `thread`, `blocking`, `async_reactor`, `tls`, `unwind`, or `heap_alloc` without `@global_allocator`) (`AXS-FRE-022`). |
 | `AX_NAME_FREESTANDING_FORBIDDEN_IMPORT` | `NAME` | `error` | `T512` | Importing a hosted Layer-3 OS module (`std.os`, `std.io`, `std.fs`, `std.net`, `std.process`, `std.thread`, `std.env`, `std.time`) under `--profile freestanding` or `--profile kernel` (`AXS-FRE-003`). |
 | `AX_TYPE_ENTRY_MISSING` | `TYPE` | `error` | `T512` | Executable compiled under `--profile freestanding` or `--profile kernel` defines no `@entry` function (`AXS-FRE-010`). |

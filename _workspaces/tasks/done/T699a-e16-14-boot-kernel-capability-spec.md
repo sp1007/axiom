@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T313, T513, T528, T528a, T534]
 priority: 140
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [spec/SPEC-92-boot-kernel-capability.md, spec/SPEC-52-freestanding-runtime-composition.md, spec/SPEC-88-cross-compilation-platform-layer.md, spec/SPEC-89-artifact-library-matrix.md, spec/INDEX.md]
 spec: [spec/decisions/ADR-0057-boot-kernel-capability-primitives.md, spec/SPEC-52-freestanding-runtime-composition.md, spec/SPEC-55-fixed-address-declarations.md, spec/SPEC-88-cross-compilation-platform-layer.md, spec/SPEC-89-artifact-library-matrix.md, spec/SPEC-44-cpu-features-multiversioning.md, spec/SPEC-50-unsafe-ub-ffi.md, 0097, 0220, 0143]
 covers: [REQ-OWNER-011]
+started: 2026-12-30 19:58:53
+finished: 2026-12-30 20:38:03
 ---
 # T699a — E16.14 — Boot & OS-kernel capability primitives specification (SPEC-92)
 
@@ -65,3 +67,5 @@ Turn ADR-0057 into a canonical, testable spec `spec/SPEC-92-boot-kernel-capabili
 ## Log
 - 2026-12-08 created by architect (plan-bootloader, ADR-0057)
 - 2026-12-22 depends += T528a: read its report and code together with T528 for D7 (architect, unblock-T528; ADR-0065)
+- 2026-12-30 19:58:53 started (attempt 1) T699a-impl
+- 2026-12-30 20:38:03 accepted by QA -> done
