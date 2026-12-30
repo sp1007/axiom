@@ -24,3 +24,6 @@ checker to catch it, never edit frozen axiom0.
 - [ ] Checker catches original line; fixed line passes; QA PASS; CI bootstrap green.
 ## Log
 - 2026-12-30 created by architect from CI log.
+- 2026-12-30 direct CI fix (not a QA verdict): line parenthesised, checker no longer lets a later `> (` hide a comparison.
+  Real axiom0 `inspect --emit=ast` on the Windows bundle: old line AX_PARSE_EXPECTED_TOKEN, fixed bundle rc=0.
+  Close this task when the Windows CI bootstrap is green.

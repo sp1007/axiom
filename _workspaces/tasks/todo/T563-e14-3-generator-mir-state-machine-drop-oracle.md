@@ -68,3 +68,6 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - 2026-12-20 13:16:57 parked: unblock cap reached (unblocks=2, failed unblock agents=0); needs the owner
 - 2026-12-22 architect (unblock-T558 cycle 2, ADR-0066): depends += T558, whose uncommitted edits are in files this task also owns or locks
 - 2026-12-22 14:05:05 unblocked (owner-approved cycle 0) owner 2026-12-22: retry on opus, effort high; paths widened
+- 2026-12-30 commit e490493d ("arch: open T588y") had committed 12 files of this task's unfinished work without
+  `compiler/mir/gen_lower.ax`, which broke both CI bootstraps (KeyError compiler.mir.gen_lower). They were taken out
+  again; that version stays readable with `git show e490493d -- compiler tests/selfhost`.

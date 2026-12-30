@@ -23,7 +23,7 @@ sys.dont_write_bytecode = True
 import gen_obj_link_driver_tests as gen  # noqa: E402
 
 FIELD_LT = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)[ \t]*<(?![<=])")
-GENERIC_CALL = re.compile(r"\.[A-Za-z_][A-Za-z0-9_]*[ \t]*<[^<>]*>[ \t]*\(")
+GENERIC_CALL = re.compile(r"\.[A-Za-z_][A-Za-z0-9_]*[ \t]*<[^<>{};\n]*>[ \t]*\(")
 
 
 def blank_comments_and_literals(src):
@@ -78,6 +78,9 @@ def violations(bundle):
 def main():
     # Self-check: the checker must catch the original bug and spare legal forms.
     assert violations("if place.proj_count < 2 { }"), "checker missed field <"
+    # T588y: a later `> (` must not make the comparison look like a generic call.
+    assert violations("let n = if a.proj_count < b.proj_count { a.x } else { b.x };\nif n > (m) { }"), (
+        "checker missed field < field {")
     assert not violations("if (place.proj_count) < 2 { }")
     assert not violations("if place.proj_count <= 1 { }")
     assert not violations("x = a.b << 2; y = s.read_value<A>();")
