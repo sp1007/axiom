@@ -61,3 +61,56 @@ Resumed T563 from existing disk state after the prior agent hit HTTP 429:
 none
 
 STATUS: BLOCKED compiler/types/* missing Iterator.next / for-loop resolution on TY_COROUTINE (AX_TYPE_UNKNOWN_FIELD) outside T563 paths
+
+## Round 0 (2026-12-30, branch muse)
+Restored stashed WIP plus wiring removed from main after e490493d; added
+gen_lower registration to tests/selfhost/mir/gen_mir_tests.py.
+Snapshot seed-A compiler: generators 34/34 PASS WEAK-NATIVE 0; smoke
+52 pass 0 fail; affected async/mir/own 1160 pass, 1 fail
+(mir/build/ice_unhandled C-driver binary missing beside seed-A path);
+archcheck 512 files clean; axiom0_parse_check OK. Stage-3 fixed-point
+timed out waiting for RAM (QA to confirm).
+
+## Files changed
+compiler/mir/async_lower.ax
+compiler/mir/builder.ax
+compiler/mir/drop.ax
+compiler/mir/gen_lower.ax
+compiler/mir/lower/control.ax
+compiler/mir/mir.ax
+compiler/mir/mod.ax
+compiler/own/cap.ax
+compiler/own/init.ax
+compiler/own_mir_verify/session.ax
+compiler/traits/solver.ax
+compiler/verify/verifier.ax
+tests/mir/generators/gen_caller_drop_glue.ax
+tests/mir/generators/gen_caller_drop_glue.test
+tests/mir/generators/gen_lower_basic.ax
+tests/mir/generators/gen_lower_basic.test
+tests/mir/generators/gen_lower_drop.ax
+tests/mir/generators/gen_lower_drop.test
+tests/mir/generators/gen_lower_two_yields.ax
+tests/mir/generators/gen_lower_two_yields.test
+tests/run/generators/gen_drop_unstarted_and_completed.ax
+tests/run/generators/gen_early_drop.ax
+tests/run/generators/gen_for_loop.ax
+tests/run/generators/gen_lazy_and_terminal_none.ax
+tests/run/generators/gen_multi_yield_loop.ax
+tests/run/generators/gen_two_drop_locals.ax
+tests/selfhost/backend/gen_backend_tests.py
+tests/selfhost/driver/gen_driver_tests.py
+tests/selfhost/drop/gen_drop_tests.py
+tests/selfhost/interp/gen_interp_tests.py
+tests/selfhost/interp_opt/gen_interp_opt_tests.py
+tests/selfhost/lir/gen_lir_tests.py
+tests/selfhost/mir/gen_mir_tests.py
+tests/selfhost/opt/gen_opt_tests.py
+tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py
+tests/selfhost/verify/gen_verify_tests.py
+- compiler/mir/async_lower.ax
+- compiler/mir/lower/control.ax
+- compiler/traits/solver.ax
+- tests/run/generators/gen_for_loop.ax
+- tests/run/generators/gen_two_drop_locals.ax
+STATUS: COMPLETE round=0

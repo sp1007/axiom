@@ -10,14 +10,15 @@ gate_model: opus
 depends: [T562, T558, T558a, T558b]
 priority: 13
 timeout_min: 300
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/mir, compiler/types, compiler/traits, compiler/hir, compiler/driver/pipeline.ax, compiler/own_mir_verify/session.ax, compiler/own, compiler/verify, compiler/interp, tests/mir/generators, tests/run/generators, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/drop/gen_drop_tests.py, tests/selfhost/interp/gen_interp_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/lir/gen_lir_tests.py, tests/selfhost/mir/gen_mir_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/selfhost/own_mir_verify/gen_own_mir_verify_tests.py, tests/selfhost/verify/gen_verify_tests.py]
 spec: [spec/SPEC-62-generators.md, tasks/0512, tasks/0539]
 covers: [REQ-CORE-3008, REQ-CORE-3009, REQ-CORE-3010, REQ-CORE-3011, REQ-CORE-3012, REQ-CORE-3013, REQ-CORE-3014, REQ-CORE-3015, REQ-CORE-3016, REQ-CORE-3017, REQ-CORE-3018]
-started: 2026-12-20 11:32:54
+started: 2026-12-30 05:25:15
 unblocks: 0
 unblock_failures: 0
+finished: 2026-12-30 06:17:30
 ---
 # T563 — E14.3 — Generator MIR state-machine lowering, per-state Drop cleanup & oracle (--interp) execution
 
@@ -71,3 +72,5 @@ Implement `compiler/mir/gen_lower.ax` to lower `gen fn` MIR bodies (`MirTerminat
 - 2026-12-30 commit e490493d ("arch: open T588y") had committed 12 files of this task's unfinished work without
   `compiler/mir/gen_lower.ax`, which broke both CI bootstraps (KeyError compiler.mir.gen_lower). They were taken out
   again; that version stays readable with `git show e490493d -- compiler tests/selfhost`.
+- 2026-12-30 05:25:15 started (attempt 1) T563-impl
+- 2026-12-30 06:17:30 accepted by QA -> done
