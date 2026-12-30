@@ -70,7 +70,6 @@ use compiler.mir.mir.MIR_OP_COPY
 use compiler.mir.mir.MIR_OP_MOVE
 use compiler.mir.mir.MIR_OP_CONST
 use compiler.mir.mir.MIR_CONST_INT
-use compiler.mir.mir.MIR_CONST_BOOL
 use compiler.mir.mir.MIR_RVALUE_USE
 use compiler.mir.mir.MIR_RVALUE_REPEAT
 use compiler.mir.mir.MIR_RVALUE_REF
@@ -119,6 +118,8 @@ use compiler.mir.async_lower.intern_mut_view_type
 use compiler.mir.async_lower.mir_prebuilt_set
 use compiler.mir.async_lower.async_local_maybe_init_at
 use compiler.mir.async_lower.async_local_must_init_at
+use compiler.mir.async_lower.async_emit_flag_marker
+use compiler.mir.async_lower.async_flag_layout
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -417,23 +418,6 @@ fn gl_emit_state_tag_store(a: mut_view<Arena>, dst: *mut MirStmt, t_u32_v: u32, 
         (*dst).rvalue.use_op.constant.kind = MIR_CONST_INT;
         (*dst).rvalue.use_op.constant.ty.v = t_u32_v;
         (*dst).rvalue.use_op.constant.val = tag_val as u64;
-    }
-}
-
-fn gl_emit_flag_store(a: mut_view<Arena>, dst: *mut MirStmt, t_bool_v: u32, field_idx: u32, val: bool) {
-    unsafe { mir_stmt_zero(mut_view(*dst), MIR_STMT_ASSIGN); }
-    let pr = gl_alloc_z(mut_view(*a), mul_usize(2, size_of<MirProjection>()), align_of<MirProjection>()) as *mut MirProjection;
-    unsafe {
-        (*pr).kind = MIR_PROJ_DEREF;
-        let pr1 = mir_proj_at(pr, 1);
-        (*pr1).kind = MIR_PROJ_FIELD;
-        (*pr1).field_idx = field_idx;
-        gl_init_place(mut_view((*dst).place), 1u32, pr, 2);
-        (*dst).rvalue.kind = MIR_RVALUE_USE;
-        mir_operand_zero(mut_view((*dst).rvalue.use_op), MIR_OP_CONST);
-        (*dst).rvalue.use_op.constant.kind = MIR_CONST_BOOL;
-        (*dst).rvalue.use_op.constant.ty.v = t_bool_v;
-        (*dst).rvalue.use_op.constant.val = if val { 1u64 } else { 0u64 };
     }
 }
 
@@ -868,24 +852,35 @@ pub fn mir_lower_gen_body(
                 if is_live {
                     unsafe { *u32_at(yp_live, yp_live_cnt) = l; }
                     yp_live_cnt = yp_live_cnt + 1;
-                    if needs_drop && !async_local_must_init_at(unsafe { view(*body) }, yp_bb, l, (l as usize) <= param_m, needs_drop) {
+                    // The drop flag of `l` must be kept in the state (T563a, `async_flag_layout`) when
+                    // `l` is not definitely initialized at this yield, or when the yielded value itself
+                    // moves out of `l` (the builder yields a temp, so `yield p` moves the temp): after
+                    // the save, `_0 = Option.Some(move temp)` clears the flag, and the suspended
+                    // state's drop glue must observe that instead of dropping the value a second time.
+                    let val_op = unsafe { (*ypi).val_op };
+                    let yield_moves = (val_op.kind == MIR_OP_MOVE || val_op.kind == MIR_OP_COPY) &&
+                        val_op.place.local.v == l;
+                    if needs_drop && (yield_moves ||
+                        !async_local_must_init_at(unsafe { view(*body) }, yp_bb, l, (l as usize) <= param_m, needs_drop)) {
                         unsafe { *gl_u8_at(maybe_uninit, l as usize) = 1u8; }
                     }
-                    // Parameters always occupy fields 1..param_m.
-                    if (l as usize) > param_m {
-                        let mut found = false;
-                        let mut ui: usize = 0;
-                        while ui < unique_live_count {
-                            if (unsafe { *u32_at(unique_live_buf, ui) }) == l {
-                                found = true;
-                                break;
-                            }
-                            ui = ui + 1;
+                    // Like `async_lower.ax`, parameters that are live across a yield also get a live
+                    // field of their own, separate from the captured-parameter field the constructor
+                    // fills: the first `next` loads the parameter out of its capture field (arming its
+                    // drop flag), and save/restore then move it through the live field without
+                    // touching the flag.
+                    let mut found = false;
+                    let mut ui: usize = 0;
+                    while ui < unique_live_count {
+                        if (unsafe { *u32_at(unique_live_buf, ui) }) == l {
+                            found = true;
+                            break;
                         }
-                        if !found {
-                            unsafe { *u32_at(unique_live_buf, unique_live_count) = l; }
-                            unique_live_count = unique_live_count + 1;
-                        }
+                        ui = ui + 1;
+                    }
+                    if !found {
+                        unsafe { *u32_at(unique_live_buf, unique_live_count) = l; }
+                        unique_live_count = unique_live_count + 1;
                     }
                 }
             }
@@ -898,26 +893,38 @@ pub fn mir_lower_gen_body(
         k = k + 1;
     }
 
-    // 3. Build state-machine struct fields on `TY_COROUTINE`:
+    // 3. Build state-machine struct fields on `TY_COROUTINE`, mirroring `async_lower.ax`:
     //    field 0: state_tag: u32
-    //    fields 1..param_m: captured parameters
-    //    fields (1 + param_m)..(param_m + unique_live_count): minimal live locals across yield
-    //    optional bool drop-flag fields for conditionally-initialized live locals needing drop.
+    //    fields 1..param_m: captured parameters (filled by the constructor, read by the first `next`)
+    //    fields (1 + param_m)..(param_m + unique_live_count): live locals across yield (save/restore)
+    //    then the state-kept drop-flag fields of `async_flag_layout` (T428h/T563a): per live local
+    //    that is conditionally moved/initialized or partially moved, a whole-local `bool` flag and,
+    //    for partial moves, an init flag plus one `u8` flag per leaf. `mir_drop_elaborate` keeps
+    //    those flags in these fields (dispatch-block markers below) and `drop_expand_coroutine`
+    //    reads them, so a value moved before a yield is not dropped again from the state.
     let t_u32_v = unsafe { (*thir).interner.t_u32.v };
     let t_bool_v = unsafe { (*thir).interner.t_bool.v };
+    let t_u8_v = unsafe { (*thir).interner.t_u8.v };
     let local_to_field = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
-    let flag_field_of = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
-
-    let mut flag_count: usize = 0;
-    let mut fi: u32 = 1u32;
-    while (fi as usize) < orig_lc {
-        if (unsafe { *gl_u8_at(maybe_uninit, fi as usize) }) != 0u8 {
-            flag_count = flag_count + 1;
+    let flag_base: *mut u32 = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let flag_leaves: *mut u32 = gl_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
+    let flag_first = 1 + param_m + unique_live_count;
+    let flag_total = async_flag_layout(
+        unsafe { view(*body) }, unsafe { view(*thir) }, unsafe { view(*hir) }, unsafe { view(*str_in) },
+        mut_view(*arena), unique_live_buf as *const u32, unique_live_count, maybe_uninit as *const u8,
+        flag_first, flag_base, flag_leaves
+    );
+    let mut persist_count: usize = 0;
+    let mut fu: usize = 0;
+    while fu < unique_live_count {
+        let l = unsafe { *u32_at(unique_live_buf, fu) };
+        if (unsafe { *u32_at(flag_base, l as usize) }) != 0u32 {
+            persist_count = persist_count + 1;
         }
-        fi = fi + 1u32;
+        fu = fu + 1;
     }
 
-    let total_fields = 1 + param_m + unique_live_count + flag_count;
+    let total_fields = flag_first + flag_total;
     let fields = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(total_fields, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId;
     unsafe { (*typeid_at(fields, 0)).v = t_u32_v; }
 
@@ -926,7 +933,6 @@ pub fn mir_lower_gen_body(
         let p_decl = unsafe { mir_local_at((*body).locals, 1 + p) };
         unsafe {
             (*typeid_at(fields, 1 + p)).v = (*p_decl).ty.v;
-            *u32_at(local_to_field, 1 + p) = (1 + p) as u32;
         }
         p = p + 1;
     }
@@ -943,22 +949,27 @@ pub fn mir_lower_gen_body(
         ui = ui + 1;
     }
 
-    let mut next_flag_field = 1 + param_m + unique_live_count;
-    let mut fl: u32 = 1u32;
-    while (fl as usize) < orig_lc {
-        if (unsafe { *gl_u8_at(maybe_uninit, fl as usize) }) != 0u8 {
-            unsafe {
-                (*typeid_at(fields, next_flag_field)).v = t_bool_v;
-                *u32_at(flag_field_of, fl as usize) = next_flag_field as u32;
+    let mut fl: usize = 1;
+    while fl < orig_lc {
+        let fb = (unsafe { *u32_at(flag_base, fl) }) as usize;
+        if fb != 0 {
+            unsafe { (*typeid_at(fields, fb)).v = t_bool_v; }
+            let lv = (unsafe { *u32_at(flag_leaves, fl) }) as usize;
+            if lv != 0 {
+                let mut fj: usize = 0;
+                while fj <= lv {
+                    unsafe { (*typeid_at(fields, fb + 1 + fj)).v = t_u8_v; }
+                    fj = fj + 1;
+                }
             }
-            next_flag_field = next_flag_field + 1;
         }
-        fl = fl + 1u32;
+        fl = fl + 1;
     }
 
     // 4. Populate per-state `Drop` metadata matching `drop_expand_coroutine` contract:
     //    state 0 (INITIAL): parameter fields 1..=param_m
-    //    state k (1..=K): [0u32 (no subfuture), live_field_1..live_field_r, (flag_i, 0u32) * r]
+    //    state k (1..=K): [0u32 (no subfuture), live_field_1..live_field_r,
+    //                      (flag_base_i, leaf_count_i) * r]  (flag_base 0 = drop unconditionally)
     let state_count = 1 + yp_count;
     let state_counts = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(state_count, size_of<usize>()), align_of<usize>()) as *mut usize;
     let state_fields = gl_alloc_z(unsafe { mut_view((*thir).interner.arena) }, mul_usize(state_count, size_of<*mut u32>()), align_of<*mut u32>()) as *mut *mut u32;
@@ -987,11 +998,12 @@ pub fn mir_lower_gen_body(
         while li < lcnt {
             let l_orig = unsafe { *u32_at((*ypi).live_locals, li) };
             let f_idx = unsafe { *u32_at(local_to_field, l_orig as usize) };
-            let fl_idx = unsafe { *u32_at(flag_field_of, l_orig as usize) };
+            let fl_idx = unsafe { *u32_at(flag_base, l_orig as usize) };
+            let leaf_cnt = unsafe { *u32_at(flag_leaves, l_orig as usize) };
             unsafe {
                 *u32_at(f_arr, 1 + li) = f_idx;
                 *u32_at(f_arr, total_k + 2 * li) = fl_idx;
-                *u32_at(f_arr, total_k + 2 * li + 1) = 0u32; // whole-local drop flag
+                *u32_at(f_arr, total_k + 2 * li + 1) = leaf_cnt;
             }
             li = li + 1;
         }
@@ -1146,10 +1158,12 @@ pub fn mir_lower_gen_body(
     }
 
     // Basic block layout in `next_body`:
-    //   bb0: dispatch (`_2 = (*_1).0; switchInt(_2) -> [0: bb_start, 1..K: bb_resume_k, otherwise: bb_complete]`)
-    //   bb1: bb_start (load params 1..m, goto bb_orig_base)
+    //   bb0: dispatch (`_2 = (*_1).0; switchInt(_2) -> [0: bb_start, 1..K: bb_resume_k, otherwise: bb_complete]`,
+    //        plus one state-kept drop-flag marker per persisted local, as in a lowered `poll` body)
+    //   bb1: bb_start (load params 1..m, `(*_1).0 = STATE_COMPLETE`, goto bb_orig_base)
     //   bb2: bb_complete (`_0 = Option.None; return;`)
-    //   bb3 .. bb(3+yp_count-1): bb_resume_k (restore live locals for yield k, goto orig resume_bb)
+    //   bb3 .. bb(3+yp_count-1): bb_resume_k (restore live locals for yield k,
+    //        `(*_1).0 = STATE_COMPLETE`, goto orig resume_bb)
     //   bb(orig_base) .. bb(orig_base+orig_bc-1): cloned original blocks with remapped IDs
     let bb_start_v: u32 = 1u32;
     let bb_complete_v: u32 = 2u32;
@@ -1164,10 +1178,25 @@ pub fn mir_lower_gen_body(
         init_bi = init_bi + 1;
     }
 
-    // bb0: SwitchInt dispatch
+    // bb0: SwitchInt dispatch. The flag markers tell `mir_drop_elaborate` which slots keep their
+    // drop flags in the state (T428h mechanism, shared with `async_lower.ax`); it removes them.
     let d_bb0 = unsafe { mir_bb_at(next_bbs, 0) };
-    let d_st0 = gl_alloc_z(mut_view(*arena), size_of<MirStmt>(), align_of<MirStmt>()) as *mut MirStmt;
+    let d_st0: *mut MirStmt = gl_alloc_z(mut_view(*arena), mul_usize(1 + persist_count, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
     gl_emit_deref_field_load_to_local(mut_view(*arena), d_st0, 2u32, 0u32);
+    let mut dn: usize = 1;
+    let mut du: usize = 0;
+    while du < unique_live_count {
+        let l = unsafe { *u32_at(unique_live_buf, du) };
+        let fb = unsafe { *u32_at(flag_base, l as usize) };
+        if fb != 0u32 {
+            let slot = unsafe { *u32_at(local_map, l as usize) };
+            let value_field = unsafe { *u32_at(local_to_field, l as usize) };
+            let leaves = unsafe { *u32_at(flag_leaves, l as usize) };
+            async_emit_flag_marker(mut_view(*arena), unsafe { mir_stmt_at(d_st0, dn) }, slot, value_field, fb, leaves);
+            dn = dn + 1;
+        }
+        du = du + 1;
+    }
     let sw_count = 1 + yp_count;
     let sw_vals = gl_alloc_z(mut_view(*arena), mul_usize(sw_count, size_of<u64>()), align_of<u64>()) as *mut u64;
     let sw_tgts = gl_alloc_z(mut_view(*arena), mul_usize(sw_count, size_of<MirBbId>()), align_of<MirBbId>()) as *mut MirBbId;
@@ -1185,8 +1214,8 @@ pub fn mir_lower_gen_body(
     }
     unsafe {
         (*d_bb0).stmts = d_st0;
-        (*d_bb0).stmt_count = 1;
-        (*d_bb0).stmt_cap = 1;
+        (*d_bb0).stmt_count = dn;
+        (*d_bb0).stmt_cap = dn;
         mir_term_zero(mut_view((*d_bb0).terminator), MIR_TERM_SWITCH_INT);
         mir_operand_zero(mut_view((*d_bb0).terminator.discr), MIR_OP_MOVE);
         gl_init_place(mut_view((*d_bb0).terminator.discr.place), 2u32, 0 as *mut MirProjection, 0);
@@ -1198,21 +1227,25 @@ pub fn mir_lower_gen_body(
         (*d_bb0).has_terminator = true;
     }
 
-    // bb1: bb_start — load captured parameters from `(*_1).1..m`
+    // bb1: bb_start — load captured parameters from `(*_1).1..m`, then poison the state tag.
+    // SPEC-62 AXS-GEN-004 (2): while the body runs the tag reads STATE_COMPLETE, so a panic during
+    // `next()` leaves the generator completed (a later `next()` returns `Option.None`, and the drop
+    // glue drops nothing from the state) while the frame cleanup chain drops the live locals.
+    // Reaching a yield overwrites the tag with that yield's state. `async_lower.ax` does the same
+    // with STATE_PANICKED on unpack/resume.
     let b_start = unsafe { mir_bb_at(next_bbs, bb_start_v as usize) };
-    if param_m > 0 {
-        let start_st = gl_alloc_z(mut_view(*arena), mul_usize(param_m, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
-        p = 0;
-        while p < param_m {
-            let dst_l = unsafe { *u32_at(local_map, 1 + p) };
-            gl_emit_deref_field_load_to_local(mut_view(*arena), unsafe { mir_stmt_at(start_st, p) }, dst_l, (1 + p) as u32);
-            p = p + 1;
-        }
-        unsafe {
-            (*b_start).stmts = start_st;
-            (*b_start).stmt_count = param_m;
-            (*b_start).stmt_cap = param_m;
-        }
+    let start_st: *mut MirStmt = gl_alloc_z(mut_view(*arena), mul_usize(param_m + 1, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+    p = 0;
+    while p < param_m {
+        let dst_l = unsafe { *u32_at(local_map, 1 + p) };
+        gl_emit_deref_field_load_to_local(mut_view(*arena), unsafe { mir_stmt_at(start_st, p) }, dst_l, (1 + p) as u32);
+        p = p + 1;
+    }
+    gl_emit_state_tag_store(mut_view(*arena), unsafe { mir_stmt_at(start_st, param_m) }, t_u32_v, GEN_STATE_COMPLETE);
+    unsafe {
+        (*b_start).stmts = start_st;
+        (*b_start).stmt_count = param_m + 1;
+        (*b_start).stmt_cap = param_m + 1;
     }
     unsafe {
         mir_term_zero(mut_view((*b_start).terminator), MIR_TERM_GOTO);
@@ -1232,27 +1265,26 @@ pub fn mir_lower_gen_body(
         (*b_comp).has_terminator = true;
     }
 
-    // bb_resume_k: restore live locals for yield point k
+    // bb_resume_k: restore live locals for yield point k, then poison the state tag (above).
     k = 0;
     while k < yp_count {
         let ypi = unsafe { ((yp_info as usize) + k * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
         let lcnt = unsafe { (*ypi).live_count };
         let rbb = unsafe { mir_bb_at(next_bbs, bb_resume_base + k) };
-        if lcnt > 0 {
-            let r_st = gl_alloc_z(mut_view(*arena), mul_usize(lcnt, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
-            let mut li: usize = 0;
-            while li < lcnt {
-                let l_orig = unsafe { *u32_at((*ypi).live_locals, li) };
-                let f_idx = unsafe { *u32_at(local_to_field, l_orig as usize) };
-                let dst_l = unsafe { *u32_at(local_map, l_orig as usize) };
-                gl_emit_deref_field_load_to_local(mut_view(*arena), unsafe { mir_stmt_at(r_st, li) }, dst_l, f_idx);
-                li = li + 1;
-            }
-            unsafe {
-                (*rbb).stmts = r_st;
-                (*rbb).stmt_count = lcnt;
-                (*rbb).stmt_cap = lcnt;
-            }
+        let r_st: *mut MirStmt = gl_alloc_z(mut_view(*arena), mul_usize(lcnt + 1, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+        let mut li: usize = 0;
+        while li < lcnt {
+            let l_orig = unsafe { *u32_at((*ypi).live_locals, li) };
+            let f_idx = unsafe { *u32_at(local_to_field, l_orig as usize) };
+            let dst_l = unsafe { *u32_at(local_map, l_orig as usize) };
+            gl_emit_deref_field_load_to_local(mut_view(*arena), unsafe { mir_stmt_at(r_st, li) }, dst_l, f_idx);
+            li = li + 1;
+        }
+        gl_emit_state_tag_store(mut_view(*arena), unsafe { mir_stmt_at(r_st, lcnt) }, t_u32_v, GEN_STATE_COMPLETE);
+        unsafe {
+            (*rbb).stmts = r_st;
+            (*rbb).stmt_count = lcnt + 1;
+            (*rbb).stmt_cap = lcnt + 1;
         }
         unsafe {
             mir_term_zero(mut_view((*rbb).terminator), MIR_TERM_GOTO);
@@ -1309,18 +1341,11 @@ pub fn mir_lower_gen_body(
                 if found_yp {
                     let ypi = unsafe { ((yp_info as usize) + yp_idx * size_of<YieldPointInfo>()) as *mut YieldPointInfo };
                     let lcnt = unsafe { (*ypi).live_count };
-                    // Count drop flags that must be set to true on save for this yield point.
-                    let mut fl_saves: usize = 0;
-                    let mut fl_ci: usize = 0;
-                    while fl_ci < lcnt {
-                        let l_orig_c = unsafe { *u32_at((*ypi).live_locals, fl_ci) };
-                        if (unsafe { *u32_at(flag_field_of, l_orig_c as usize) }) != 0u32 {
-                            fl_saves = fl_saves + 1;
-                        }
-                        fl_ci = fl_ci + 1;
-                    }
-                    // Extra statements: live locals save + flag stores + state_tag store + `_0 = Option.Some(val)`
-                    let extra = lcnt + fl_saves + 2;
+                    // Extra statements: live locals save + state_tag store + `_0 = Option.Some(val)`.
+                    // The save moves leave state-kept drop flags alone (`mir_drop_elaborate` exempts
+                    // save/restore of a marked slot), and the `Some` move clears the yielded temp's
+                    // flag, so the suspended state drops exactly the values still owned (T563a).
+                    let extra = lcnt + 2;
                     let total_st = sc + extra;
                     let new_st = gl_alloc_z(mut_view(*arena), mul_usize(total_st, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
                     let mut csi: usize = 0;
@@ -1333,14 +1358,9 @@ pub fn mir_lower_gen_body(
                     while li < lcnt {
                         let l_orig = unsafe { *u32_at((*ypi).live_locals, li) };
                         let f_idx = unsafe { *u32_at(local_to_field, l_orig as usize) };
-                        let fl_idx = unsafe { *u32_at(flag_field_of, l_orig as usize) };
                         let src_l = unsafe { *u32_at(local_map, l_orig as usize) };
                         gl_emit_deref_field_assign_from_local(mut_view(*arena), unsafe { mir_stmt_at(new_st, w_off) }, f_idx, src_l);
                         w_off = w_off + 1;
-                        if fl_idx != 0u32 {
-                            gl_emit_flag_store(mut_view(*arena), unsafe { mir_stmt_at(new_st, w_off) }, t_bool_v, fl_idx, true);
-                            w_off = w_off + 1;
-                        }
                         li = li + 1;
                     }
                     gl_emit_state_tag_store(mut_view(*arena), unsafe { mir_stmt_at(new_st, w_off) }, t_u32_v, (1 + yp_idx) as u32);
@@ -1431,7 +1451,11 @@ pub fn mir_lower_gen_body(
                     if (*sbb).terminator.call_target.v != 0xFFFFFFFFu32 {
                         (*dbb).terminator.call_target.v = (bb_orig_base as u32) + (*sbb).terminator.call_target.v;
                     }
-                    if (*sbb).terminator.call_unwind.v != 0xFFFFFFFFu32 {
+                    // An unwind edge of 0 means "none": keep it 0 so `mir_drop_elaborate` (step 4b)
+                    // routes a panic through the frame cleanup chain under `--panic unwind`, as
+                    // `async_lower.ax` does. Remapping 0 to the first original block hid the chain
+                    // and leaked locals created after a yield (T563a).
+                    if (*sbb).terminator.call_unwind.v > 0u32 && (*sbb).terminator.call_unwind.v != 0xFFFFFFFFu32 {
                         (*dbb).terminator.call_unwind.v = (bb_orig_base as u32) + (*sbb).terminator.call_unwind.v;
                     }
                 }
@@ -1441,7 +1465,7 @@ pub fn mir_lower_gen_body(
                     if (*sbb).terminator.drop_target.v != 0xFFFFFFFFu32 {
                         (*dbb).terminator.drop_target.v = (bb_orig_base as u32) + (*sbb).terminator.drop_target.v;
                     }
-                    if (*sbb).terminator.drop_unwind.v != 0xFFFFFFFFu32 {
+                    if (*sbb).terminator.drop_unwind.v > 0u32 && (*sbb).terminator.drop_unwind.v != 0xFFFFFFFFu32 {
                         (*dbb).terminator.drop_unwind.v = (bb_orig_base as u32) + (*sbb).terminator.drop_unwind.v;
                     }
                 }
@@ -1451,7 +1475,7 @@ pub fn mir_lower_gen_body(
                     if (*sbb).terminator.assert_target.v != 0xFFFFFFFFu32 {
                         (*dbb).terminator.assert_target.v = (bb_orig_base as u32) + (*sbb).terminator.assert_target.v;
                     }
-                    if (*sbb).terminator.assert_unwind.v != 0xFFFFFFFFu32 {
+                    if (*sbb).terminator.assert_unwind.v > 0u32 && (*sbb).terminator.assert_unwind.v != 0xFFFFFFFFu32 {
                         (*dbb).terminator.assert_unwind.v = (bb_orig_base as u32) + (*sbb).terminator.assert_unwind.v;
                     }
                 }

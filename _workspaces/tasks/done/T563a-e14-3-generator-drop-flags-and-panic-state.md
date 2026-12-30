@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T563]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/mir/gen_lower.ax, compiler/mir/async_lower.ax, compiler/mir/drop.ax, compiler/own_mir_verify, compiler/verify/verifier.ax, tests/run/generators, tests/mir/generators, tests/windows-only.list]
 spec: [spec/SPEC-62-generators.md, spec/SPEC-12-drop.md, spec/SPEC-54-panic-unwinding.md]
 covers: []
+started: 2026-12-30 10:19:03
+finished: 2026-12-30 10:57:58
 ---
 # T563a — E14.3 — Generator drop flags and panic state
 
@@ -46,3 +48,5 @@ Interpreter, `-O0` and `-O1` agree on the wrong result; the same code outside a 
 
 ## Log
 - 2026-12-30 created by the review of the first Muse batch
+- 2026-12-30 10:19:03 started (attempt 1) T563a-impl
+- 2026-12-30 10:57:58 accepted by QA -> done
