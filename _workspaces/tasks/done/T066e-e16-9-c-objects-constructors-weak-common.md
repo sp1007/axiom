@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T066]
 priority: 96
-status: todo
-attempts: 0
-paths: [compiler/elf/object.ax, compiler/driver/target_linux.ax, compiler/driver/stages/build.ax, compiler/link/linker.ax, tests/run/linux_c_abi, tests/ui/linux_c_abi, tests/link/c_constructors]
+status: done
+attempts: 1
+paths: [compiler/elf/object.ax, compiler/driver/target_linux.ax, compiler/driver/stages/build.ax, compiler/link/linker.ax, tests/run/linux_c_abi, tests/ui/linux_c_abi, tests/link/c_constructors, compiler/driver/opts.ax]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/SPEC-27-separate-compilation-linker-v2.md]
 covers: [REQ-TGT-101]
+started: 2026-12-30 10:58:09
+finished: 2026-12-30 11:45:13
 ---
 # T066e — E16.9 — C objects: weak and common symbols on Linux, constructors on Windows, output names
 
@@ -43,3 +45,7 @@ Ordinary C objects link the way SPEC-80 says, and no C feature is ignored withou
 ## Log
 - 2026-12-28 created by axiom-architect (unblock-T066; notes of T066-qa.md, rounds 1 and 2)
 - 2026-12-28 architect: scope += the two link diagnostics of T066-qa.md, Round 3
+- 2026-12-30 10:58:09 started (attempt 1) T066e-impl
+
+- 2026-12-30 architect unblock: paths extended with compiler/driver/opts.ax per QA FAIL (explicit -o renamed).
+- 2026-12-30 11:45:13 accepted by QA -> done

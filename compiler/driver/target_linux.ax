@@ -92,6 +92,16 @@ use compiler.link.pe.linker_add_reloc_str
 use compiler.link.pe.linker_find_global
 use compiler.backend.session.backend_format_static_sym_name
 use compiler.link.linker.linker_load_objmodel_consume
+use compiler.link.linker.linker_load_objmodel_linux
+use compiler.link.linker.LxLinkState
+use compiler.link.linker.LxForeignSyms
+use compiler.link.linker.lx_link_state_new
+use compiler.link.linker.lx_link_state_free
+use compiler.link.linker.lx_link_state_note_undef_strong
+use compiler.link.linker.lx_link_state_archive_needed
+use compiler.link.linker.lx_link_state_finalize
+use compiler.link.linker.lx_link_state_clear_runtime_weak
+use compiler.link.linker.lx_link_state_mark_strong
 use compiler.elf.image.elf_link_options_default
 use compiler.elf.image.elf_link_to_buf
 use compiler.elf.start.elf_add_sysv_runtime_stubs
@@ -101,12 +111,16 @@ use compiler.elf.object.ElfReadInfo
 use compiler.elf.object.elf_read_info_new
 use compiler.elf.object.elf_read_info_free
 use compiler.elf.object.elf_read_info_nobits_size
+use compiler.elf.object.elf_read_info_common_at
+use compiler.elf.object.elf_obj_symbol_def_kind
 use compiler.elf.object.elf_obj_read_from_buf_ext
 use compiler.elf.object.ELF_UNSUP_NONE
 use compiler.elf.object.ELF_UNSUP_CONSTRUCTOR
 use compiler.elf.object.ELF_UNSUP_SECTION_TYPE
 use compiler.elf.object.ELF_UNSUP_ALIGNMENT
 use compiler.elf.object.ELF_UNSUP_NOBITS_SIZE
+use compiler.elf.object.ELF_UNSUP_NOTE_SYMBOL
+use compiler.elf.object.ELF_UNSUP_NOTE_SECTION
 use compiler.elf.object.elf_obj_find_unsupported
 use compiler.elf.object.ELF_RELOC_X86_64_32S
 use compiler.elf.object.ELF_RELOC_X86_64_GOTPCREL
@@ -1575,7 +1589,9 @@ fn lx_lower_elf_relocs(m: mut_view<ObjModel>, path: view<StrView>, sink: *mut Di
                     lx_push(mut_view(msg), path);
                     lx_push_lit(mut_view(msg), "` uses ELF relocation type ");
                     lx_push_u32(mut_view(msg), rtype);
-                    if is_tls {
+                    if rtype == 24u32 {
+                        lx_push_lit(mut_view(msg), " (R_X86_64_PC64), which this linker does not support; remove -fprofile-instr-generate or -fxray-instrument");
+                    } else if is_tls {
                         lx_push_lit(mut_view(msg), ": thread-local variables of C code are not supported yet; remove `_Thread_local` or `__thread`");
                     } else {
                         lx_push_lit(mut_view(msg), ", which this linker does not support; compile the file with -mcmodel=small");
@@ -1662,6 +1678,15 @@ fn lx_push_u32(msg: mut_view<DiagBuffer>, v: u32) {
     lx_push(mut_view(*msg), view(sv));
 }
 
+fn lx_push_u64(msg: mut_view<DiagBuffer>, v: u64) {
+    if v >= 10u64 {
+        lx_push_u64(mut_view(*msg), v / 10u64);
+    }
+    let d: [1]u8 = [48u8 + ((v % 10u64) as u8)];
+    let sv = StrView { ptr: unsafe { address_of(d[0]) }, len: 1 };
+    lx_push(mut_view(*msg), view(sv));
+}
+
 // Refuses an object with something that the link would drop or get wrong without a sign (AXS-ELFS-058).
 fn lx_check_elf_obj(data: *const u8, data_len: usize, path: view<StrView>, sink: *mut DiagSink) -> bool {
     let u = elf_obj_find_unsupported(data, data_len);
@@ -1675,6 +1700,23 @@ fn lx_check_elf_obj(data: *const u8, data_len: usize, path: view<StrView>, sink:
     lx_push_lit(mut_view(msg), "object file `");
     lx_push(mut_view(msg), path);
     let nm = StrView { ptr: u.name, len: u.name_len };
+    if u.what == ELF_UNSUP_NOTE_SYMBOL || u.what == ELF_UNSUP_NOTE_SECTION {
+        if u.what == ELF_UNSUP_NOTE_SYMBOL {
+            lx_push_lit(mut_view(msg), "` references the symbol `");
+            lx_push(mut_view(msg), view(nm));
+            lx_push_lit(mut_view(msg), "` in a loaded SHT_NOTE section");
+        } else {
+            lx_push_lit(mut_view(msg), "` references the section `");
+            lx_push(mut_view(msg), view(nm));
+            lx_push_lit(mut_view(msg), "` (symbol index ");
+            lx_push_u32(mut_view(msg), u.value);
+            lx_push_lit(mut_view(msg), ") in a loaded SHT_NOTE section");
+        }
+        lx_push_lit(mut_view(msg), ", which this linker does not support; move the data to `.rodata` or remove the reference");
+        lx_report(unsafe { mut_view(*sink) }, AX_LINK_BAD_OBJECT, lx_no_span(), view(msg));
+        diag_buf_free(mut_view(msg));
+        return false;
+    }
     let is_section = u.what == ELF_UNSUP_CONSTRUCTOR || u.what == ELF_UNSUP_SECTION_TYPE || u.what == ELF_UNSUP_ALIGNMENT || u.what == ELF_UNSUP_NOBITS_SIZE;
     lx_push_lit(mut_view(msg), if is_section { "` has the section `" } else { "` defines the ifunc `" });
     lx_push(mut_view(msg), view(nm));
@@ -1713,6 +1755,8 @@ fn lx_add_nobits_sizes(m: mut_view<ObjModel>, info: view<ElfReadInfo>) {
 
 fn lx_load_elf_obj_into_ctx(
     ctx: mut_view<LinkerContext>,
+    arena: mut_view<Arena>,
+    state: mut_view<LxLinkState>,
     data: *const u8,
     data_len: usize,
     path: view<StrView>,
@@ -1723,6 +1767,84 @@ fn lx_load_elf_obj_into_ctx(
     let rc = elf_obj_read_from_buf_ext(data, data_len, mut_view(sub), mut_view(info));
     if rc == ELF_OBJ_OK {
         lx_add_nobits_sizes(mut_view(sub), view(info));
+    }
+    // Validate the common symbols and copy the weak/common lists out before `info` is freed (T066e).
+    let mut foreign = LxForeignSyms {
+        weak_ids: 0 as *const u32,
+        weak_len: 0,
+        common_ids: 0 as *const u32,
+        common_sizes: 0 as *const u64,
+        common_aligns: 0 as *const u64,
+        common_len: 0,
+    };
+    if rc == ELF_OBJ_OK {
+        let mut ci: usize = 0;
+        while ci < info.commons_len {
+            let c = elf_read_info_common_at(view(info), ci);
+            ci = ci + 1;
+            let bad_local = c.bind == 0u8;
+            let bad_align = c.align == 0u64 || c.align > 8192u64 || (c.align & (c.align - 1u64)) != 0u64;
+            let bad_size = c.size == 0u64 || c.size > 0xFFFFFFFFu64;
+            if bad_local || bad_align || bad_size {
+                if (sink as usize) != 0 {
+                    let sym = objmodel_get_symbol(view(sub), c.sym_id);
+                    let mut msg = diag_buf_new();
+                    lx_push_lit(mut_view(msg), "object file `");
+                    lx_push(mut_view(msg), path);
+                    lx_push_lit(mut_view(msg), "` has the common symbol `");
+                    if (sym as usize) != 0 {
+                        let nm = StrView { ptr: unsafe { (*sym).name }, len: unsafe { (*sym).name_len } };
+                        lx_push(mut_view(msg), view(nm));
+                    }
+                    if bad_local {
+                        lx_push_lit(mut_view(msg), "`, which is local; a common symbol must be global or weak");
+                    } else if bad_align {
+                        lx_push_lit(mut_view(msg), "` with alignment ");
+                        lx_push_u64(mut_view(msg), c.align);
+                        lx_push_lit(mut_view(msg), "; use a power of two up to 8192");
+                    } else {
+                        lx_push_lit(mut_view(msg), "` with size ");
+                        lx_push_u64(mut_view(msg), c.size);
+                        lx_push_lit(mut_view(msg), "; a common symbol needs a size from 1 to 4294967295 bytes");
+                    }
+                    lx_report(unsafe { mut_view(*sink) }, AX_LINK_BAD_OBJECT, lx_no_span(), view(msg));
+                    diag_buf_free(mut_view(msg));
+                }
+                elf_read_info_free(mut_view(info));
+                objmodel_free(mut_view(sub));
+                return false;
+            }
+        }
+        if info.weak_len > 0 {
+            let buf: *mut u8 = arena_alloc_raw(mut_view(*arena), info.weak_len * 4, 4);
+            let mut wi: usize = 0;
+            while wi < info.weak_len {
+                let sid = unsafe { *(((info.weak_syms as usize) + wi * size_of<SymbolId>()) as *const SymbolId) };
+                unsafe { *(((buf as usize) + wi * 4) as *mut u32) = sid.v; }
+                wi = wi + 1;
+            }
+            foreign.weak_ids = buf as *const u32;
+            foreign.weak_len = info.weak_len;
+        }
+        if info.commons_len > 0 {
+            let ids: *mut u8 = arena_alloc_raw(mut_view(*arena), info.commons_len * 4, 4);
+            let sizes: *mut u8 = arena_alloc_raw(mut_view(*arena), info.commons_len * 8, 8);
+            let aligns: *mut u8 = arena_alloc_raw(mut_view(*arena), info.commons_len * 8, 8);
+            let mut cj: usize = 0;
+            while cj < info.commons_len {
+                let c = elf_read_info_common_at(view(info), cj);
+                unsafe {
+                    *(((ids as usize) + cj * 4) as *mut u32) = c.sym_id.v;
+                    *(((sizes as usize) + cj * 8) as *mut u64) = c.size;
+                    *(((aligns as usize) + cj * 8) as *mut u64) = c.align;
+                }
+                cj = cj + 1;
+            }
+            foreign.common_ids = ids as *const u32;
+            foreign.common_sizes = sizes as *const u64;
+            foreign.common_aligns = aligns as *const u64;
+            foreign.common_len = info.commons_len;
+        }
     }
     elf_read_info_free(mut_view(info));
     if rc != ELF_OBJ_OK {
@@ -1742,7 +1864,7 @@ fn lx_load_elf_obj_into_ctx(
         return false;
     }
     let first_reloc = ctx.num_relocs;
-    let ok = linker_load_objmodel_consume(mut_view(*ctx), mut_view(sub), sink);
+    let ok = linker_load_objmodel_linux(mut_view(*ctx), mut_view(sub), mut_view(*state), view(foreign), sink);
     objmodel_free(mut_view(sub));
     // R_X86_64_32 is an address. The loader reads the kind as its COFF meaning, an offset from the image base.
     let mut ri = first_reloc;
@@ -1789,6 +1911,7 @@ fn lx_has_undef_reloc_named(ctx: view<LinkerContext>, name: *const u8, name_len:
 fn lx_load_gnu_ar_into_ctx(
     ctx: mut_view<LinkerContext>,
     arena: mut_view<Arena>,
+    state: mut_view<LxLinkState>,
     data: *const u8,
     data_len: usize,
     path: view<StrView>,
@@ -1843,18 +1966,26 @@ fn lx_load_gnu_ar_into_ctx(
                         ni = ni + 1;
                     }
                     unsafe { *(nbuf + slen) = 0u8; }
+                    let mem = gnu_ar_member_at(view(ar), mi);
+                    let mdata: *const u8 = if (mem as usize) != 0 { unsafe { (*mem).data } } else { 0 as *const u8 };
+                    let mlen: usize = if (mem as usize) != 0 { unsafe { (*mem).data_len } } else { 0 };
+                    // Weak/common extraction rules (T066e): an undefined weak reference pulls nothing, a
+                    // common pulls only a strong definition.
+                    let verdict = lx_link_state_archive_needed(
+                        view(*state), sname, slen, elf_obj_symbol_def_kind(mdata, mlen, sname, slen)
+                    );
                     let g = linker_find_global(view(*ctx), nbuf as *const u8);
-                    let mut needed = (g as usize) != 0 && !(unsafe { (*g).defined });
-                    if !needed && (g as usize) == 0 {
-                        needed = lx_has_undef_reloc_named(view(*ctx), sname, slen);
+                    let mut needed = verdict == 1i32;
+                    if verdict < 0i32 {
+                        needed = (g as usize) != 0 && !(unsafe { (*g).defined });
+                        if !needed && (g as usize) == 0 {
+                            needed = lx_has_undef_reloc_named(view(*ctx), sname, slen);
+                        }
                     }
                     if needed {
-                        let mem = gnu_ar_member_at(view(ar), mi);
                         if (mem as usize) != 0 {
-                            let mdata = unsafe { (*mem).data };
-                            let mlen = unsafe { (*mem).data_len };
                             let msv = StrView { ptr: unsafe { (*mem).name }, len: unsafe { (*mem).name_len } };
-                            if !lx_load_elf_obj_into_ctx(mut_view(*ctx), mdata, mlen, view(msv), sink) {
+                            if !lx_load_elf_obj_into_ctx(mut_view(*ctx), mut_view(*arena), mut_view(*state), mdata, mlen, view(msv), sink) {
                                 ok = false;
                             } else {
                                 unsafe { *(loaded + mi) = 1u8; }
@@ -1928,6 +2059,44 @@ fn lx_add_panic_trap(ctx: mut_view<LinkerContext>) {
     }
 }
 
+// Records the Axiom object's undefined by-name relocations as strong references, so archive extraction and
+// weak/common resolution see them (T066e). A hosted image without `ax_main` also needs `main` from C.
+fn lx_seed_undef_strong(ctx: mut_view<LinkerContext>, state: mut_view<LxLinkState>, hosted: bool) {
+    let mut ri: usize = 0;
+    while ri < ctx.num_relocs {
+        let rel = ((ctx.relocs as usize) + opts_mul_usize(ri, size_of<PeReloc>())) as *const PeReloc;
+        ri = ri + 1;
+        let dsec = unsafe { (*rel).dsec };
+        let sym: *const u8 = unsafe { (*rel).sym_name };
+        if (dsec as usize) == 0 && (sym as usize) != 0 {
+            let g = linker_find_global(view(*ctx), sym);
+            if (g as usize) == 0 || !(unsafe { (*g).defined }) {
+                lx_link_state_note_undef_strong(mut_view(*ctx), mut_view(*state), sym);
+            }
+        }
+    }
+    if hosted {
+        let ax_main_name: [8]u8 = [97u8, 120u8, 95u8, 109u8, 97u8, 105u8, 110u8, 0u8];
+        let main_name: [5]u8 = [109u8, 97u8, 105u8, 110u8, 0u8];
+        let p_ax_main: *const u8 = unsafe { address_of(ax_main_name[0]) };
+        let p_main: *const u8 = unsafe { address_of(main_name[0]) };
+        let g_ax = linker_find_global(view(*ctx), p_ax_main);
+        let g_main = linker_find_global(view(*ctx), p_main);
+        let ax_defined = (g_ax as usize) != 0 && (unsafe { (*g_ax).defined });
+        let main_defined = (g_main as usize) != 0 && (unsafe { (*g_main).defined });
+        if !ax_defined && !main_defined {
+            lx_link_state_note_undef_strong(mut_view(*ctx), mut_view(*state), p_main);
+        }
+    }
+}
+
+fn lx_mark_stub_strong(ctx: view<LinkerContext>, state: mut_view<LxLinkState>, name: *const u8) {
+    let g = linker_find_global(ctx, name);
+    if (g as usize) != 0 && (unsafe { (*g).defined }) {
+        lx_link_state_mark_strong(mut_view(*state), name);
+    }
+}
+
 // Links `obj` (consumed) together with optional ELF `.o` / GNU `.a` inputs and `-L`/`-l` archives
 // into a static Linux x86-64 executable in `out`. A null `entry_name` is a hosted image with `_start` and the runtime
 // stubs; otherwise the image starts at that symbol (`@entry`), through a stub when `entry_stub`.
@@ -1963,7 +2132,12 @@ pub fn linux_link_with_inputs(
         entry_name: 0 as *const u8,
     };
     linker_context_init(mut_view(ctx));
+    let mut lx_state = lx_link_state_new();
+    let hosted = (entry_name as usize) == 0;
     let mut ok = linker_load_objmodel_consume(mut_view(ctx), mut_view(*obj), sink);
+    if ok {
+        lx_seed_undef_strong(mut_view(ctx), mut_view(lx_state), hosted);
+    }
 
     let mut ei: usize = 0;
     while ei < extra_count && ok {
@@ -1981,9 +2155,9 @@ pub fn linux_link_with_inputs(
             }
             ok = false;
         } else if lx_sv_ends_nocase(view(path), ".a") {
-            ok = lx_load_gnu_ar_into_ctx(mut_view(ctx), mut_view(*arena), data.ptr, data.len, view(path), sink);
+            ok = lx_load_gnu_ar_into_ctx(mut_view(ctx), mut_view(*arena), mut_view(lx_state), data.ptr, data.len, view(path), sink);
         } else {
-            ok = lx_load_elf_obj_into_ctx(mut_view(ctx), data.ptr, data.len, view(path), sink);
+            ok = lx_load_elf_obj_into_ctx(mut_view(ctx), mut_view(*arena), mut_view(lx_state), data.ptr, data.len, view(path), sink);
         }
         ei = ei + 1;
     }
@@ -2000,14 +2174,14 @@ pub fn linux_link_with_inputs(
             let d1 = host_read_file_in_arena(view(p1), mut_view(*arena), unsafe { address_of(ok1) as *mut bool });
             if ok1 {
                 found = true;
-                ok = lx_load_gnu_ar_into_ctx(mut_view(ctx), mut_view(*arena), d1.ptr, d1.len, view(p1), sink);
+                ok = lx_load_gnu_ar_into_ctx(mut_view(ctx), mut_view(*arena), mut_view(lx_state), d1.ptr, d1.len, view(p1), sink);
             } else {
                 let p2 = lx_join_lib_path(mut_view(*arena), view(ldir), view(lname), false);
                 let mut ok2 = false;
                 let d2 = host_read_file_in_arena(view(p2), mut_view(*arena), unsafe { address_of(ok2) as *mut bool });
                 if ok2 {
                     found = true;
-                    ok = lx_load_gnu_ar_into_ctx(mut_view(ctx), mut_view(*arena), d2.ptr, d2.len, view(p2), sink);
+                    ok = lx_load_gnu_ar_into_ctx(mut_view(ctx), mut_view(*arena), mut_view(lx_state), d2.ptr, d2.len, view(p2), sink);
                 }
             }
             di = di + 1;
@@ -2031,15 +2205,25 @@ pub fn linux_link_with_inputs(
         if entry_stub {
             ctx.entry_name = lx_add_entry_stub(mut_view(ctx), entry_name);
         }
-        if (entry_name as usize) == 0 {
+        lx_link_state_clear_runtime_weak(mut_view(ctx), view(lx_state));
+        if hosted {
             elf_add_sysv_runtime_stubs(mut_view(ctx));
         } else {
             lx_add_panic_trap(mut_view(ctx));
         }
+        let panic_name: [12]u8 = [97u8, 120u8, 105u8, 111u8, 109u8, 95u8, 112u8, 97u8, 110u8, 105u8, 99u8, 0u8];
+        let hook_name: [20]u8 = [
+            95u8, 95u8, 97u8, 120u8, 95u8, 112u8, 97u8, 110u8, 105u8, 99u8,
+            95u8, 104u8, 111u8, 111u8, 107u8, 95u8, 115u8, 101u8, 116u8, 0u8,
+        ];
+        lx_mark_stub_strong(view(ctx), mut_view(lx_state), unsafe { address_of(panic_name[0]) });
+        lx_mark_stub_strong(view(ctx), mut_view(lx_state), unsafe { address_of(hook_name[0]) });
+        lx_link_state_finalize(mut_view(ctx), view(lx_state), hosted);
         let mut opts = elf_link_options_default();
         opts.stack_reserve = stack_reserve;
         ok = elf_link_to_buf(mut_view(ctx), view(opts), mut_view(*out), sink);
     }
+    lx_link_state_free(mut_view(lx_state));
     linker_context_free(mut_view(ctx));
     ok
 }

@@ -209,6 +209,14 @@ pub struct ElfNobitsSize {
     pub size: u64,
 }
 
+// A `SHN_COMMON` symbol (`-fcommon`, T066e): `size` is `st_size`, `align` is `st_value`, `bind` is `STB_*`.
+pub struct ElfCommonSym {
+    pub sym_id: SymbolId,
+    pub size: u64,
+    pub align: u64,
+    pub bind: u8,
+}
+
 pub struct ElfReadInfo {
     pub e_class: u8,
     pub e_data: u8,
@@ -223,6 +231,9 @@ pub struct ElfReadInfo {
     pub nobits_sizes: *mut ElfNobitsSize,
     pub nobits_len: usize,
     pub nobits_cap: usize,
+    pub commons: *mut ElfCommonSym,
+    pub commons_len: usize,
+    pub commons_cap: usize,
     pub has_axmeta: bool,
     pub axmeta_sec_id: SectionId,
 }
@@ -242,6 +253,9 @@ pub fn elf_read_info_new() -> ElfReadInfo {
         nobits_sizes: 0 as *mut ElfNobitsSize,
         nobits_len: 0,
         nobits_cap: 0,
+        commons: 0 as *mut ElfCommonSym,
+        commons_len: 0,
+        commons_cap: 0,
         has_axmeta: false,
         axmeta_sec_id: ax_section_id_none(),
     }
@@ -301,6 +315,18 @@ pub fn elf_read_info_free(info: mut_view<ElfReadInfo>) {
     info.nobits_sizes = 0 as *mut ElfNobitsSize;
     info.nobits_len = 0;
     info.nobits_cap = 0;
+    if info.commons_cap > 0 && (info.commons as usize) != 0 {
+        unsafe {
+            heap_free(
+                info.commons as *mut u8,
+                coff_mul_usize(info.commons_cap, size_of<ElfCommonSym>()),
+                align_of<ElfCommonSym>()
+            );
+        }
+    }
+    info.commons = 0 as *mut ElfCommonSym;
+    info.commons_len = 0;
+    info.commons_cap = 0;
     info.has_axmeta = false;
     info.axmeta_sec_id = ax_section_id_none();
 }
@@ -479,6 +505,50 @@ pub fn elf_read_info_is_weak(info: view<ElfReadInfo>, sym_id: SymbolId) -> bool 
         i = i + 1;
     }
     false
+}
+
+unsafe fn elf_common_slot(base: *mut ElfCommonSym, idx: usize) -> *mut ElfCommonSym {
+    ((base as usize) + coff_mul_usize(idx, size_of<ElfCommonSym>())) as *mut ElfCommonSym
+}
+
+fn elf_read_info_push_common(info: mut_view<ElfReadInfo>, sym_id: SymbolId, size: u64, align: u64, bind: u8) {
+    if info.commons_len == info.commons_cap {
+        let new_cap = if info.commons_cap == 0 { 4 } else { info.commons_cap + info.commons_cap };
+        let new_buf: *mut ElfCommonSym = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<ElfCommonSym>()), align_of<ElfCommonSym>()) as *mut ElfCommonSym
+        };
+        let mut i: usize = 0;
+        while i < info.commons_len {
+            unsafe { *elf_common_slot(new_buf, i) = *elf_common_slot(info.commons, i); }
+            i = i + 1;
+        }
+        if info.commons_cap > 0 && (info.commons as usize) != 0 {
+            unsafe {
+                heap_free(
+                    info.commons as *mut u8,
+                    coff_mul_usize(info.commons_cap, size_of<ElfCommonSym>()),
+                    align_of<ElfCommonSym>()
+                );
+            }
+        }
+        info.commons = new_buf;
+        info.commons_cap = new_cap;
+    }
+    let slot: *mut ElfCommonSym = unsafe { elf_common_slot(info.commons, info.commons_len) };
+    unsafe {
+        (*slot).sym_id = sym_id;
+        (*slot).size = size;
+        (*slot).align = align;
+        (*slot).bind = bind;
+    }
+    info.commons_len = info.commons_len + 1;
+}
+
+pub fn elf_read_info_common_at(info: view<ElfReadInfo>, idx: usize) -> ElfCommonSym {
+    if idx >= info.commons_len {
+        return ElfCommonSym { sym_id: SymbolId.none(), size: 0u64, align: 0u64, bind: 0u8 };
+    }
+    unsafe { *elf_common_slot(info.commons, idx) }
 }
 
 // --- Shared Helpers ---
@@ -1652,6 +1722,10 @@ pub fn elf_obj_read_from_buf_ext(
             if bind == STB_WEAK {
                 elf_read_info_push_weak(mut_view(*out_info), sid);
             }
+            if st_shndx == SHN_COMMON {
+                // `st_value` is the alignment and `st_size` the size of the zeroed storage (T066e).
+                elf_read_info_push_common(mut_view(*out_info), sid, st_size, st_value, bind);
+            }
             s_idx = s_idx + 1;
         }
     }
@@ -1828,6 +1902,8 @@ pub const ELF_UNSUP_SECTION_TYPE: u32 = 2u32;  // name = section, value = sh_typ
 pub const ELF_UNSUP_ALIGNMENT: u32 = 3u32;     // name = section
 pub const ELF_UNSUP_NOBITS_SIZE: u32 = 4u32;   // name = section
 pub const ELF_UNSUP_IFUNC: u32 = 5u32;         // name = symbol
+pub const ELF_UNSUP_NOTE_SYMBOL: u32 = 6u32;   // name = symbol in a loaded SHT_NOTE, value = symbol index
+pub const ELF_UNSUP_NOTE_SECTION: u32 = 7u32;  // name = loaded SHT_NOTE section, value = symbol index
 
 pub const ELF_MAX_SECTION_ALIGN: u64 = 8192u64;
 
@@ -1937,7 +2013,202 @@ pub fn elf_obj_find_unsupported(data: *const u8, data_len: usize) -> ElfUnsuppor
         }
         si = si + 1;
     }
+    // A symbol in a loaded `SHT_NOTE` section is not materialized by the reader, so a relocation against it from a
+    // loaded section would lose its target without a name (T066e). Only relocation-referenced symbols are refused:
+    // the `STT_SECTION` symbol of `.note.gnu.property`, which nothing references, stays accepted.
+    let mut symtab_h: usize = 0;
+    si = 1;
+    while si < e_shnum {
+        let h = elf_shdr_off(e_shoff, si);
+        if coff_read_u32_le(data, h + 4) == SHT_SYMTAB {
+            symtab_h = h;
+            break;
+        }
+        si = si + 1;
+    }
+    if symtab_h == 0 {
+        return out;
+    }
+    let sym_off = coff_read_u64_le(data, symtab_h + 24) as usize;
+    let sym_count = (coff_read_u64_le(data, symtab_h + 32) as usize) / ELF_SYM_SIZE;
+    let symstr_h = elf_shdr_off(e_shoff, coff_read_u32_le(data, symtab_h + 40) as usize);
+    let symstr_off = coff_read_u64_le(data, symstr_h + 24) as usize;
+    let symstr_size = coff_read_u64_le(data, symstr_h + 32) as usize;
+    si = 1;
+    while si < e_shnum {
+        let h = elf_shdr_off(e_shoff, si);
+        si = si + 1;
+        if coff_read_u32_le(data, h + 4) != SHT_RELA {
+            continue;
+        }
+        let target_idx = coff_read_u32_le(data, h + 44) as usize;
+        if target_idx >= e_shnum {
+            continue;
+        }
+        let th = elf_shdr_off(e_shoff, target_idx);
+        let target_type = coff_read_u32_le(data, th + 4);
+        let target_flags = coff_read_u64_le(data, th + 8);
+        let target_size = coff_read_u64_le(data, th + 32);
+        let target_loaded = (target_type == SHT_PROGBITS || target_type == SHT_NOBITS) &&
+            (target_flags & SHF_ALLOC) != 0u64 && target_size > 0u64;
+        if !target_loaded {
+            continue;
+        }
+        let rela_off = coff_read_u64_le(data, h + 24) as usize;
+        let rela_count = (coff_read_u64_le(data, h + 32) as usize) / ELF_RELA_SIZE;
+        let mut ri: usize = 0;
+        while ri < rela_count {
+            let ro = rela_off + coff_mul_usize(ri, ELF_RELA_SIZE);
+            ri = ri + 1;
+            let sym_idx = (coff_read_u64_le(data, ro + 8) >> 32) as usize;
+            if sym_idx == 0 || sym_idx >= sym_count {
+                continue;
+            }
+            let so = sym_off + coff_mul_usize(sym_idx, ELF_SYM_SIZE);
+            let st_shndx = coff_read_u16_le(data, so + 6) as usize;
+            if st_shndx == 0 || st_shndx >= e_shnum {
+                continue;
+            }
+            let nh = elf_shdr_off(e_shoff, st_shndx);
+            let note_type = coff_read_u32_le(data, nh + 4);
+            let note_flags = coff_read_u64_le(data, nh + 8);
+            let note_size = coff_read_u64_le(data, nh + 32);
+            if note_type != SHT_NOTE || (note_flags & SHF_ALLOC) == 0u64 || note_size == 0u64 {
+                continue;
+            }
+            let st_type = (unsafe { *(data + so + 4) }) & 0xFu8;
+            let mut name: *const u8 = 0 as *const u8;
+            let mut name_len: usize = 0;
+            if st_type != STT_SECTION {
+                let _ = elf_read_cstr_checked(
+                    data,
+                    symstr_off,
+                    symstr_size,
+                    coff_read_u32_le(data, so),
+                    unsafe { address_of(name) as *mut *const u8 },
+                    unsafe { address_of(name_len) as *mut usize }
+                );
+            }
+            if name_len > 0 {
+                out.what = ELF_UNSUP_NOTE_SYMBOL;
+            } else {
+                let _ = elf_read_cstr_checked(
+                    data,
+                    str_off,
+                    str_size,
+                    coff_read_u32_le(data, nh),
+                    unsafe { address_of(name) as *mut *const u8 },
+                    unsafe { address_of(name_len) as *mut usize }
+                );
+                out.what = ELF_UNSUP_NOTE_SECTION;
+            }
+            out.value = sym_idx as u32;
+            out.name = name;
+            out.name_len = name_len;
+            return out;
+        }
+    }
     out
+}
+
+// How an object defines `name`, for archive extraction (T066e): a common symbol pulls only a strong definition
+// out of an archive, an undefined strong reference pulls any definition.
+pub const ELF_SYMDEF_NONE: u32 = 0u32;
+pub const ELF_SYMDEF_STRONG: u32 = 1u32;
+pub const ELF_SYMDEF_WEAK: u32 = 2u32;
+pub const ELF_SYMDEF_COMMON: u32 = 3u32;
+
+pub fn elf_obj_symbol_def_kind(data: *const u8, data_len: usize, name: *const u8, name_len: usize) -> u32 {
+    if (data as usize) == 0 || data_len < ELF_EHDR_SIZE || (name as usize) == 0 || name_len == 0 {
+        return ELF_SYMDEF_NONE;
+    }
+    if (unsafe { *data }) != 0x7Fu8 || (unsafe { *(data + 1) }) != 0x45u8 ||
+       (unsafe { *(data + 2) }) != 0x4Cu8 || (unsafe { *(data + 3) }) != 0x46u8 {
+        return ELF_SYMDEF_NONE;
+    }
+    let e_shoff_u64 = coff_read_u64_le(data, 40);
+    let e_shnum = coff_read_u16_le(data, 60) as usize;
+    if e_shnum == 0 || !elf_checked_range(e_shoff_u64, coff_mul_usize(e_shnum, ELF_SHDR_SIZE) as u64, data_len) {
+        return ELF_SYMDEF_NONE;
+    }
+    let e_shoff = e_shoff_u64 as usize;
+    let mut result: u32 = ELF_SYMDEF_NONE;
+    let mut si: usize = 1;
+    while si < e_shnum {
+        let h = elf_shdr_off(e_shoff, si);
+        si = si + 1;
+        if coff_read_u32_le(data, h + 4) != SHT_SYMTAB {
+            continue;
+        }
+        let sym_off_u64 = coff_read_u64_le(data, h + 24);
+        let sym_size_u64 = coff_read_u64_le(data, h + 32);
+        let str_idx = coff_read_u32_le(data, h + 40) as usize;
+        if str_idx >= e_shnum || !elf_checked_range(sym_off_u64, sym_size_u64, data_len) {
+            return result;
+        }
+        let sh = elf_shdr_off(e_shoff, str_idx);
+        let str_off_u64 = coff_read_u64_le(data, sh + 24);
+        let str_size_u64 = coff_read_u64_le(data, sh + 32);
+        if !elf_checked_range(str_off_u64, str_size_u64, data_len) {
+            return result;
+        }
+        let sym_off = sym_off_u64 as usize;
+        let sym_count = (sym_size_u64 as usize) / ELF_SYM_SIZE;
+        let str_off = str_off_u64 as usize;
+        let str_size = str_size_u64 as usize;
+        let mut i: usize = 1;
+        while i < sym_count {
+            let so = sym_off + coff_mul_usize(i, ELF_SYM_SIZE);
+            i = i + 1;
+            let bind = ((unsafe { *(data + so + 4) }) >> 4) & 0xFu8;
+            if bind == STB_LOCAL {
+                continue;
+            }
+            let st_shndx = coff_read_u16_le(data, so + 6);
+            if st_shndx == SHN_UNDEF {
+                continue;
+            }
+            let mut sname: *const u8 = 0 as *const u8;
+            let mut sname_len: usize = 0;
+            if !elf_read_cstr_checked(
+                data,
+                str_off,
+                str_size,
+                coff_read_u32_le(data, so),
+                unsafe { address_of(sname) as *mut *const u8 },
+                unsafe { address_of(sname_len) as *mut usize }
+            ) {
+                continue;
+            }
+            if sname_len != name_len {
+                continue;
+            }
+            let mut same = true;
+            let mut k: usize = 0;
+            while k < name_len {
+                if (unsafe { *(sname + k) }) != (unsafe { *(name + k) }) {
+                    same = false;
+                    break;
+                }
+                k = k + 1;
+            }
+            if !same {
+                continue;
+            }
+            if st_shndx == SHN_COMMON {
+                if result != ELF_SYMDEF_STRONG {
+                    result = ELF_SYMDEF_COMMON;
+                }
+            } else if bind == STB_WEAK {
+                if result == ELF_SYMDEF_NONE {
+                    result = ELF_SYMDEF_WEAK;
+                }
+            } else {
+                return ELF_SYMDEF_STRONG;
+            }
+        }
+    }
+    result
 }
 
 pub fn elf_obj_read_from_buf(data: *const u8, data_len: usize, out_model: mut_view<ObjModel>) -> u32 {
