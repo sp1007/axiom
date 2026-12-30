@@ -1,0 +1,517 @@
+// Axiom Compiler — Pre-encoding Machine IR verifier
+// (compiler/backend/verify_mc/mod.ax, T655 / E16.1).
+//
+// Implements SPEC-81 AXS-TGTD-036..038 (REQ-TGT-057, REQ-TGT-058,
+// REQ-TGT-108, REQ-TGT-109): the mandatory gate immediately before binary
+// encoding on every target. verify_mc checks a MachineFunction against the
+// declarative IsaTable (compiler.target.isa), TargetDesc/RegisterFile
+// (compiler.target.desc) and the call convention clobber mask, and rejects
+// malformed Machine IR with a deterministic first-error diagnostic
+// (AX_VERIFY_MC_ILLEGAL rule/opcode/detail for hand-written IR; the driver
+// maps a failure on compiler-generated IR to AX_ICE_INTERNAL stage=mc_verify
+// and writes no output artifact). Invalid Machine IR never reaches the
+// encoder: callers must run verify_mc and stop on a non-zero error.
+
+module compiler.backend.verify_mc
+
+use compiler.target.desc.ARCH_X86_64
+use compiler.target.desc.ARCH_AARCH64
+use compiler.target.desc.REG_ROLE_RESERVED
+use compiler.target.desc.REG_ROLE_ZERO
+use compiler.target.desc.REG_ROLE_FLAGS
+use compiler.target.desc.reg_at
+use compiler.target.desc.reg_count
+use compiler.target.isa.OperandConstraint
+use compiler.target.isa.InstrDesc
+use compiler.target.isa.OPK_NONE
+use compiler.target.isa.OPK_REG_CLASS
+use compiler.target.isa.OPK_FIXED_REG
+use compiler.target.isa.OPK_IMM_SIGNED
+use compiler.target.isa.OPK_IMM_UNSIGNED
+use compiler.target.isa.OPK_IMM_SHIFTED
+use compiler.target.isa.OPK_A64_LOGICAL_IMM
+use compiler.target.isa.OPK_MEM
+use compiler.target.isa.OPK_LABEL
+use compiler.target.isa.OPK_COND
+use compiler.target.isa.OPK_RELOC_SYM
+use compiler.target.isa.DIR_DEF
+use compiler.target.isa.DIR_USEDEF
+use compiler.target.isa.ADDR_ANY
+use compiler.target.isa.ADDR_A64_SP_REL
+use compiler.target.isa.EFF_READ_FLAGS
+use compiler.target.isa.EFF_WRITE_FLAGS
+use compiler.target.isa.EFF_CALL
+use compiler.target.isa.EFF_RETURN
+use compiler.target.isa.EFF_BRANCH
+use compiler.target.isa.EFF_STACK
+use compiler.target.isa.EFF_KILL_FLAGS
+use compiler.target.isa.isa_lookup
+use compiler.target.isa.isa_regfile_of_arch
+use compiler.target.isa.isa_flags_mask
+use compiler.target.isa.imm_signed_fits
+use compiler.target.isa.imm_unsigned_fits
+use compiler.target.isa.imm_shifted_fits
+use compiler.target.isa.a64_logical_imm_fits
+
+// --- Machine IR operand / instruction model ---
+
+pub const MOP_NONE: u8 = 0u8
+pub const MOP_REG: u8 = 1u8
+pub const MOP_IMM: u8 = 2u8
+pub const MOP_MEM: u8 = 3u8
+pub const MOP_LABEL: u8 = 4u8
+pub const MOP_COND: u8 = 5u8
+
+@derive(Copy)
+pub struct MachineOperand {
+    pub kind: u8,
+    pub reg: i32,
+    pub is_virtual: bool,
+    pub imm: i64,
+    pub mem_base: i32,
+    pub mem_base_virtual: bool,
+    pub mem_index: i32,
+    pub mem_index_virtual: bool,
+    pub mem_scale: u8,
+    pub mem_disp: i64,
+    pub addr_mode: u8,
+    pub cond: u8,
+}
+
+@derive(Copy)
+pub struct MachineInstr {
+    pub opcode: u16,
+    pub operand_count: u8,
+    pub operands: [4]MachineOperand,
+    pub clobber_mask: u128,
+    pub stack_delta: i32,
+    pub block_id: u16,
+    pub target_block: i32,
+}
+
+@derive(Copy)
+pub struct VerifyContext {
+    pub arch: u8,
+    pub enabled_features: u64,
+    pub stack_align: u16,
+    pub frame_size: u32,
+    pub has_stack_probe: bool,
+    pub caller_saved_mask: u128,
+    pub callee_saved_modified_mask: u128,
+    pub callee_saved_saved_mask: u128,
+    pub initial_defined_mask: u128,
+    pub block_count: u16,
+    // Liveness state on entry, for verifying one basic block (or one chunk of
+    // a block) of a larger function: flags may be defined by a predecessor
+    // block, and a chunk need not end with a terminator.
+    pub initial_flags_live: bool,
+    pub require_terminator: bool,
+    // Registers defined by a call's return value (RAX/XMM0, RDX/XMM1 for
+    // SysV aggregates); every other caller-saved register is undefined after
+    // a call, so an implicit use of one is malformed.
+    pub return_mask: u128,
+}
+
+pub fn mc_operand_none() -> MachineOperand {
+    MachineOperand { kind: MOP_NONE, reg: -1, is_virtual: false, imm: 0, mem_base: -1, mem_base_virtual: false, mem_index: -1, mem_index_virtual: false, mem_scale: 1u8, mem_disp: 0, addr_mode: ADDR_ANY, cond: 0u8 }
+}
+
+pub fn mc_reg(reg: i32) -> MachineOperand {
+    MachineOperand { kind: MOP_REG, reg: reg, is_virtual: false, imm: 0, mem_base: -1, mem_base_virtual: false, mem_index: -1, mem_index_virtual: false, mem_scale: 1u8, mem_disp: 0, addr_mode: ADDR_ANY, cond: 0u8 }
+}
+
+pub fn mc_vreg(id: i32) -> MachineOperand {
+    MachineOperand { kind: MOP_REG, reg: id, is_virtual: true, imm: 0, mem_base: -1, mem_base_virtual: false, mem_index: -1, mem_index_virtual: false, mem_scale: 1u8, mem_disp: 0, addr_mode: ADDR_ANY, cond: 0u8 }
+}
+
+pub fn mc_imm(value: i64) -> MachineOperand {
+    MachineOperand { kind: MOP_IMM, reg: -1, is_virtual: false, imm: value, mem_base: -1, mem_base_virtual: false, mem_index: -1, mem_index_virtual: false, mem_scale: 1u8, mem_disp: 0, addr_mode: ADDR_ANY, cond: 0u8 }
+}
+
+pub fn mc_mem(base: i32, index: i32, scale: u8, disp: i64, addr_mode: u8) -> MachineOperand {
+    MachineOperand { kind: MOP_MEM, reg: -1, is_virtual: false, imm: 0, mem_base: base, mem_base_virtual: false, mem_index: index, mem_index_virtual: false, mem_scale: scale, mem_disp: disp, addr_mode: addr_mode, cond: 0u8 }
+}
+
+pub fn mc_label(block: i32) -> MachineOperand {
+    MachineOperand { kind: MOP_LABEL, reg: -1, is_virtual: false, imm: block as i64, mem_base: -1, mem_base_virtual: false, mem_index: -1, mem_index_virtual: false, mem_scale: 1u8, mem_disp: 0, addr_mode: ADDR_ANY, cond: 0u8 }
+}
+
+pub fn mc_cond(cond: u8) -> MachineOperand {
+    MachineOperand { kind: MOP_COND, reg: -1, is_virtual: false, imm: 0, mem_base: -1, mem_base_virtual: false, mem_index: -1, mem_index_virtual: false, mem_scale: 1u8, mem_disp: 0, addr_mode: ADDR_ANY, cond: cond }
+}
+
+pub fn mc_instr(opcode: u16, operand_count: u8, a: MachineOperand, b: MachineOperand, c: MachineOperand, d: MachineOperand) -> MachineInstr {
+    MachineInstr { opcode: opcode, operand_count: operand_count, operands: [a, b, c, d], clobber_mask: (0u64 as u128), stack_delta: 0, block_id: 0u16, target_block: -1 }
+}
+
+pub fn mc_instr0(opcode: u16) -> MachineInstr {
+    mc_instr(opcode, 0u8, mc_operand_none(), mc_operand_none(), mc_operand_none(), mc_operand_none())
+}
+
+pub fn mc_instr1(opcode: u16, a: MachineOperand) -> MachineInstr {
+    mc_instr(opcode, 1u8, a, mc_operand_none(), mc_operand_none(), mc_operand_none())
+}
+
+pub fn mc_instr2(opcode: u16, a: MachineOperand, b: MachineOperand) -> MachineInstr {
+    mc_instr(opcode, 2u8, a, b, mc_operand_none(), mc_operand_none())
+}
+
+pub fn mc_instr3(opcode: u16, a: MachineOperand, b: MachineOperand, c: MachineOperand) -> MachineInstr {
+    mc_instr(opcode, 3u8, a, b, c, mc_operand_none())
+}
+
+pub fn mc_instr4(opcode: u16, a: MachineOperand, b: MachineOperand, c: MachineOperand, d: MachineOperand) -> MachineInstr {
+    mc_instr(opcode, 4u8, a, b, c, d)
+}
+
+pub fn verify_context_default(arch: u8, enabled_features: u64) -> VerifyContext {
+    VerifyContext {
+        arch: arch,
+        enabled_features: enabled_features,
+        stack_align: 16u16,
+        frame_size: 0u32,
+        has_stack_probe: false,
+        caller_saved_mask: (0u64 as u128),
+        callee_saved_modified_mask: (0u64 as u128),
+        callee_saved_saved_mask: (0u64 as u128),
+        initial_defined_mask: (0u64 as u128),
+        block_count: 1u16,
+        initial_flags_live: false,
+        require_terminator: true,
+        return_mask: (0u64 as u128),
+    }
+}
+
+// --- Deterministic diagnostics (AX_VERIFY_MC_ILLEGAL) ---
+
+pub const VERIFY_OK: u32 = 0u32
+pub const VERIFY_ERR_UNALLOCATED_VREG: u32 = 1u32
+pub const VERIFY_ERR_UNKNOWN_OPCODE: u32 = 2u32
+pub const VERIFY_ERR_ARITY: u32 = 3u32
+pub const VERIFY_ERR_REG_CLASS: u32 = 4u32
+pub const VERIFY_ERR_FIXED_REG: u32 = 5u32
+pub const VERIFY_ERR_TIED_OPERAND: u32 = 6u32
+pub const VERIFY_ERR_RESERVED_REG: u32 = 7u32
+pub const VERIFY_ERR_IMMEDIATE: u32 = 8u32
+pub const VERIFY_ERR_ADDR_MODE: u32 = 9u32
+pub const VERIFY_ERR_MISSING_FEATURE: u32 = 10u32
+pub const VERIFY_ERR_PSEUDO_OP: u32 = 11u32
+pub const VERIFY_ERR_IMPLICIT_LIVENESS: u32 = 12u32
+pub const VERIFY_ERR_FLAGS_LIVENESS: u32 = 13u32
+pub const VERIFY_ERR_CALL_ALIGNMENT: u32 = 14u32
+pub const VERIFY_ERR_CALLEE_SAVED: u32 = 15u32
+pub const VERIFY_ERR_CFG: u32 = 16u32
+pub const VERIFY_ERR_STACK_PROBE: u32 = 17u32
+pub const VERIFY_ERR_CALL_CLOBBER: u32 = 18u32
+pub const VERIFY_ERR_OPERAND_KIND: u32 = 19u32
+
+@derive(Copy)
+pub struct VerifyResult {
+    pub error: u32,
+    pub rule: u8,
+    pub instr_index: i32,
+    pub opcode: u16,
+    pub detail: i32,
+    // Liveness state after the verified chunk (at the error, on failure), so
+    // a caller can verify a long basic block in chunks without losing the
+    // implicit-register / flags state between chunks.
+    pub defined_mask: u128,
+    pub flags_live: bool,
+}
+
+fn verify_fail(error: u32, rule: u8, index: usize, opcode: u16, detail: i32) -> VerifyResult {
+    VerifyResult { error: error, rule: rule, instr_index: index as i32, opcode: opcode, detail: detail, defined_mask: (0u64 as u128), flags_live: false }
+}
+
+fn verify_ok_result() -> VerifyResult {
+    VerifyResult { error: VERIFY_OK, rule: 0u8, instr_index: -1, opcode: 0u16, detail: 0, defined_mask: (0u64 as u128), flags_live: false }
+}
+
+fn verify_with_state(r: VerifyResult, defined: u128, flags_live: bool) -> VerifyResult {
+    let mut out = r
+    out.defined_mask = defined
+    out.flags_live = flags_live
+    out
+}
+
+fn reg_in_range(file: u8, reg: i32) -> bool {
+    if reg <= -1 { return false }
+    (reg as usize) <= reg_count(file) && (reg as usize) != reg_count(file)
+}
+
+fn operand_kind_matches(constraint_kind: u8, operand_kind: u8) -> bool {
+    if constraint_kind == OPK_REG_CLASS || constraint_kind == OPK_FIXED_REG {
+        return operand_kind == MOP_REG
+    }
+    if constraint_kind == OPK_IMM_SIGNED || constraint_kind == OPK_IMM_UNSIGNED || constraint_kind == OPK_IMM_SHIFTED || constraint_kind == OPK_A64_LOGICAL_IMM {
+        return operand_kind == MOP_IMM
+    }
+    if constraint_kind == OPK_MEM { return operand_kind == MOP_MEM }
+    if constraint_kind == OPK_LABEL || constraint_kind == OPK_RELOC_SYM {
+        return operand_kind == MOP_LABEL
+    }
+    if constraint_kind == OPK_COND { return operand_kind == MOP_COND }
+    operand_kind == MOP_NONE
+}
+
+fn check_operand(ctx: VerifyContext, file: u8, desc: InstrDesc, instr: MachineInstr, index: usize, pos: usize) -> VerifyResult {
+    let oc = desc.operands[pos]
+    let op = instr.operands[pos]
+    if !operand_kind_matches(oc.kind, op.kind) {
+        return verify_fail(VERIFY_ERR_OPERAND_KIND, 2u8, index, instr.opcode, pos as i32)
+    }
+    if op.kind == MOP_REG {
+        if op.is_virtual {
+            return verify_fail(VERIFY_ERR_UNALLOCATED_VREG, 1u8, index, instr.opcode, pos as i32)
+        }
+        if !reg_in_range(file, op.reg) {
+            return verify_fail(VERIFY_ERR_REG_CLASS, 3u8, index, instr.opcode, pos as i32)
+        }
+        let rd = reg_at(file, op.reg)
+        if oc.kind == OPK_REG_CLASS && rd.reg_class != oc.reg_class {
+            return verify_fail(VERIFY_ERR_REG_CLASS, 3u8, index, instr.opcode, pos as i32)
+        }
+        if oc.kind == OPK_FIXED_REG && op.reg != oc.fixed_reg {
+            return verify_fail(VERIFY_ERR_FIXED_REG, 3u8, index, instr.opcode, pos as i32)
+        }
+        if oc.tied_to != -1 {
+            let tied = instr.operands[oc.tied_to as usize]
+            // A tied use/def pair must name the same physical register. For a
+            // 1-operand form (shift by CL) the tie is to the operand itself.
+            if tied.kind == MOP_REG && !tied.is_virtual && tied.reg != op.reg {
+                return verify_fail(VERIFY_ERR_TIED_OPERAND, 3u8, index, instr.opcode, pos as i32)
+            }
+        }
+        let writes = oc.dir == DIR_DEF || oc.dir == DIR_USEDEF
+        if writes && rd.role == REG_ROLE_RESERVED {
+            let stack_ok = (desc.effect_flags & EFF_STACK) != 0u32
+            if !stack_ok {
+                return verify_fail(VERIFY_ERR_RESERVED_REG, 4u8, index, instr.opcode, pos as i32)
+            }
+        }
+        if writes && rd.role == REG_ROLE_FLAGS {
+            return verify_fail(VERIFY_ERR_RESERVED_REG, 4u8, index, instr.opcode, pos as i32)
+        }
+    }
+    if op.kind == MOP_IMM {
+        if oc.kind == OPK_IMM_SIGNED && !imm_signed_fits(op.imm, oc.imm_bits) {
+            return verify_fail(VERIFY_ERR_IMMEDIATE, 5u8, index, instr.opcode, pos as i32)
+        }
+        if oc.kind == OPK_IMM_UNSIGNED && !imm_unsigned_fits(op.imm, oc.imm_bits) {
+            return verify_fail(VERIFY_ERR_IMMEDIATE, 5u8, index, instr.opcode, pos as i32)
+        }
+        if oc.kind == OPK_IMM_SHIFTED && !imm_shifted_fits(op.imm, oc.imm_bits, oc.imm_shift) {
+            return verify_fail(VERIFY_ERR_IMMEDIATE, 5u8, index, instr.opcode, pos as i32)
+        }
+        if oc.kind == OPK_A64_LOGICAL_IMM && !a64_logical_imm_fits(op.imm as u64) {
+            return verify_fail(VERIFY_ERR_IMMEDIATE, 5u8, index, instr.opcode, pos as i32)
+        }
+    }
+    if op.kind == MOP_COND {
+        if 16u8 <= op.cond {
+            return verify_fail(VERIFY_ERR_IMMEDIATE, 5u8, index, instr.opcode, pos as i32)
+        }
+    }
+    if op.kind == MOP_MEM {
+        if op.mem_base_virtual || op.mem_index_virtual {
+            return verify_fail(VERIFY_ERR_UNALLOCATED_VREG, 1u8, index, instr.opcode, pos as i32)
+        }
+        if oc.addr_mode != ADDR_ANY && op.addr_mode != ADDR_ANY && op.addr_mode != oc.addr_mode {
+            return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+        }
+        if op.mem_scale != 1u8 && op.mem_scale != 2u8 && op.mem_scale != 4u8 && op.mem_scale != 8u8 {
+            return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+        }
+        if op.mem_base != -1 && !reg_in_range(file, op.mem_base) {
+            return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+        }
+        if op.mem_index != -1 {
+            if !reg_in_range(file, op.mem_index) {
+                return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+            }
+            // x86-64 cannot encode RSP as an index register.
+            if ctx.arch == ARCH_X86_64 {
+                let idx = reg_at(file, op.mem_index)
+                if idx.role == REG_ROLE_RESERVED {
+                    return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+                }
+            }
+        }
+        if oc.addr_mode == ADDR_A64_SP_REL {
+            if op.mem_base == -1 {
+                return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+            }
+            let base = reg_at(file, op.mem_base)
+            if base.role == REG_ROLE_ZERO {
+                return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+            }
+        }
+        if !imm_signed_fits(op.mem_disp, 32u8) {
+            return verify_fail(VERIFY_ERR_ADDR_MODE, 5u8, index, instr.opcode, pos as i32)
+        }
+    }
+    if op.kind == MOP_LABEL {
+        if op.imm <= -1 || (ctx.block_count as i64) <= op.imm {
+            // External symbols are encoded with target_block on the instr;
+            // a label operand must name an in-range block when block_count
+            // is known. Call targets use imm = -2 for an external symbol.
+            if op.imm != -2 {
+                return verify_fail(VERIFY_ERR_CFG, 10u8, index, instr.opcode, pos as i32)
+            }
+        }
+    }
+    verify_ok_result()
+}
+
+// Verify a whole MachineFunction (up to 64 instructions in one call; larger
+// functions verify block-by-block with the same context). Returns the first
+// violation in program order, deterministically.
+pub fn verify_mc(ctx: VerifyContext, instrs: [64]MachineInstr, count: usize) -> VerifyResult {
+    let file = isa_regfile_of_arch(ctx.arch)
+    let flags_mask = isa_flags_mask(ctx.arch)
+    let mut flags_live: bool = ctx.initial_flags_live
+    // Rule 9 (frame part): every modified callee-saved register is saved.
+    if (ctx.callee_saved_modified_mask & ~ctx.callee_saved_saved_mask) != (0u64 as u128) {
+        return verify_with_state(verify_fail(VERIFY_ERR_CALLEE_SAVED, 9u8, 0, 0u16, 0), ctx.initial_defined_mask, flags_live)
+    }
+    // Rule 10 (probe part): frames >= 4096 bytes need a stack probe.
+    if 4096u32 <= ctx.frame_size && !ctx.has_stack_probe {
+        return verify_with_state(verify_fail(VERIFY_ERR_STACK_PROBE, 10u8, 0, 0u16, 0), ctx.initial_defined_mask, flags_live)
+    }
+    if count == 0 {
+        return verify_with_state(verify_fail(VERIFY_ERR_CFG, 10u8, 0, 0u16, 0), ctx.initial_defined_mask, flags_live)
+    }
+    let mut defined: u128 = ctx.initial_defined_mask
+    // The stack pointer is defined by the frame on entry.
+    if ctx.arch == ARCH_X86_64 {
+        defined = defined | (0x300u64 as u128)
+    }
+    if ctx.arch == ARCH_AARCH64 {
+        defined = defined | (0x80000000u64 as u128)
+    }
+    let mut i: usize = 0
+    while i <= count - 1 {
+        let instr = instrs[i]
+        let desc = isa_lookup(ctx.arch, instr.opcode)
+        // Rule 2: opcode exists with exact arity.
+        if desc.opcode == 0u16 {
+            return verify_with_state(verify_fail(VERIFY_ERR_UNKNOWN_OPCODE, 2u8, i, instr.opcode, 0), defined, flags_live)
+        }
+        // Rule 7: no unexpanded pseudo-ops at the encoding boundary.
+        if desc.is_pseudo {
+            return verify_with_state(verify_fail(VERIFY_ERR_PSEUDO_OP, 7u8, i, instr.opcode, 0), defined, flags_live)
+        }
+        if instr.operand_count != desc.operand_count {
+            return verify_with_state(verify_fail(VERIFY_ERR_ARITY, 2u8, i, instr.opcode, 0), defined, flags_live)
+        }
+        // Rule 6: required target features are enabled.
+        if (desc.required_features & ~ctx.enabled_features) != 0u64 {
+            return verify_with_state(verify_fail(VERIFY_ERR_MISSING_FEATURE, 6u8, i, instr.opcode, 0), defined, flags_live)
+        }
+        // Rules 1, 3, 4, 5 per operand.
+        let mut p: usize = 0
+        while p <= 3 {
+            if p <= (desc.operand_count as usize) && p != (desc.operand_count as usize) {
+                let r = check_operand(ctx, file, desc, instr, i, p)
+                if r.error != VERIFY_OK {
+                    return verify_with_state(r, defined, flags_live)
+                }
+            }
+            p = p + 1
+        }
+        // Rule 8: implicit-register and condition-code liveness.
+        let implicit_uses = desc.implicit_uses_mask & ~flags_mask
+        if (implicit_uses & ~defined) != (0u64 as u128) {
+            return verify_with_state(verify_fail(VERIFY_ERR_IMPLICIT_LIVENESS, 8u8, i, instr.opcode, 0), defined, flags_live)
+        }
+        if (desc.effect_flags & EFF_READ_FLAGS) != 0u32 && !flags_live {
+            return verify_with_state(verify_fail(VERIFY_ERR_FLAGS_LIVENESS, 8u8, i, instr.opcode, 0), defined, flags_live)
+        }
+        // Rule 9 (call part): stack alignment and explicit clobber mask.
+        if (desc.effect_flags & EFF_CALL) != 0u32 {
+            if ctx.stack_align != 0u16 {
+                let align = ctx.stack_align as i32
+                if instr.stack_delta % align != 0 {
+                    return verify_with_state(verify_fail(VERIFY_ERR_CALL_ALIGNMENT, 9u8, i, instr.opcode, instr.stack_delta), defined, flags_live)
+                }
+            }
+            if instr.clobber_mask != ctx.caller_saved_mask {
+                return verify_with_state(verify_fail(VERIFY_ERR_CALL_CLOBBER, 9u8, i, instr.opcode, 0), defined, flags_live)
+            }
+        }
+        // Rule 10 (CFG part): branch target in range.
+        if instr.target_block != -1 {
+            if instr.target_block <= -1 || (ctx.block_count as i32) <= instr.target_block {
+                return verify_with_state(verify_fail(VERIFY_ERR_CFG, 10u8, i, instr.opcode, instr.target_block), defined, flags_live)
+            }
+        }
+        // Update liveness state.
+        let mut q: usize = 0
+        while q <= 3 {
+            if q <= (desc.operand_count as usize) && q != (desc.operand_count as usize) {
+                let oc = desc.operands[q]
+                let op = instr.operands[q]
+                if op.kind == MOP_REG && (oc.dir == DIR_DEF || oc.dir == DIR_USEDEF) {
+                    defined = defined | reg_at(file, op.reg).reg_unit_mask
+                }
+            }
+            q = q + 1
+        }
+        defined = defined | desc.implicit_defs_mask
+        if (desc.effect_flags & EFF_WRITE_FLAGS) != 0u32 {
+            flags_live = true
+        }
+        if (desc.effect_flags & EFF_KILL_FLAGS) != 0u32 {
+            // The instruction leaves the condition codes undefined.
+            flags_live = false
+        }
+        if (desc.effect_flags & EFF_CALL) != 0u32 {
+            // A call clobbers caller-saved registers and the flags; only the
+            // return registers are defined after it.
+            defined = defined & ~ctx.caller_saved_mask
+            defined = defined | ctx.return_mask
+            flags_live = false
+        }
+        i = i + 1
+    }
+    // Rule 10: the function ends with a terminator (branch or return). A
+    // single basic block of a larger function may fall through instead.
+    if ctx.require_terminator {
+        let last = instrs[count - 1]
+        let last_desc = isa_lookup(ctx.arch, last.opcode)
+        let is_term = (last_desc.effect_flags & EFF_BRANCH) != 0u32 || (last_desc.effect_flags & EFF_RETURN) != 0u32
+        if !is_term {
+            return verify_with_state(verify_fail(VERIFY_ERR_CFG, 10u8, count - 1, last.opcode, 0), defined, flags_live)
+        }
+    }
+    verify_with_state(verify_ok_result(), defined, flags_live)
+}
+
+// Convenience gate for the encoding seam: true iff encoding may proceed.
+pub fn verify_mc_may_encode(ctx: VerifyContext, instrs: [64]MachineInstr, count: usize) -> bool {
+    verify_mc(ctx, instrs, count).error == VERIFY_OK
+}
+
+pub fn verify_mc_error_name(error: u32) -> Str {
+    if error == VERIFY_OK { return "ok" }
+    if error == VERIFY_ERR_UNALLOCATED_VREG { return "unallocated virtual register" }
+    if error == VERIFY_ERR_UNKNOWN_OPCODE { return "unknown opcode" }
+    if error == VERIFY_ERR_ARITY { return "operand arity mismatch" }
+    if error == VERIFY_ERR_REG_CLASS { return "wrong register class" }
+    if error == VERIFY_ERR_FIXED_REG { return "fixed register mismatch" }
+    if error == VERIFY_ERR_TIED_OPERAND { return "tied operand mismatch" }
+    if error == VERIFY_ERR_RESERVED_REG { return "reserved register clobbered" }
+    if error == VERIFY_ERR_IMMEDIATE { return "immediate out of range" }
+    if error == VERIFY_ERR_ADDR_MODE { return "illegal addressing mode" }
+    if error == VERIFY_ERR_MISSING_FEATURE { return "missing target feature" }
+    if error == VERIFY_ERR_PSEUDO_OP { return "unexpanded pseudo-op" }
+    if error == VERIFY_ERR_IMPLICIT_LIVENESS { return "implicit register not defined" }
+    if error == VERIFY_ERR_FLAGS_LIVENESS { return "condition codes not live" }
+    if error == VERIFY_ERR_CALL_ALIGNMENT { return "misaligned call frame" }
+    if error == VERIFY_ERR_CALLEE_SAVED { return "callee-saved register not saved" }
+    if error == VERIFY_ERR_CFG { return "invalid CFG terminator or target" }
+    if error == VERIFY_ERR_STACK_PROBE { return "missing stack probe" }
+    if error == VERIFY_ERR_CALL_CLOBBER { return "call clobber mask mismatch" }
+    if error == VERIFY_ERR_OPERAND_KIND { return "operand kind mismatch" }
+    "unknown verify_mc error"
+}

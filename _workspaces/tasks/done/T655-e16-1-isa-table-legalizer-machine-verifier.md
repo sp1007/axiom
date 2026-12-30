@@ -8,13 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T313, T654]
 priority: 98
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/isa, compiler/backend/verify_mc, compiler/backend/session.ax, tests/mc/isa_table, tests/selfhost/backend, tests/selfhost/isel, tests/selfhost/driver, compiler/target/desc]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md, 0162, 0163, tasks/0518, tasks/0520, tasks/0524, tasks/0784]
 covers: [REQ-TGT-022, REQ-TGT-023, REQ-TGT-024, REQ-TGT-025, REQ-TGT-026, REQ-TGT-027, REQ-TGT-028, REQ-TGT-029, REQ-TGT-030, REQ-TGT-031, REQ-TGT-032, REQ-TGT-033, REQ-TGT-034, REQ-TGT-035, REQ-TGT-036, REQ-TGT-044, REQ-TGT-045, REQ-TGT-046, REQ-TGT-047, REQ-TGT-048, REQ-TGT-049, REQ-TGT-050, REQ-TGT-051, REQ-TGT-052, REQ-TGT-053, REQ-TGT-057, REQ-TGT-058, REQ-TGT-108, REQ-TGT-109]
 started: 2026-12-30 16:04:00
-agent: T655-impl
+finished: 2026-12-30 20:40:17
 ---
 # T655 — E16.1 — Table-driven ISA instruction descriptors, legalizer hooks & pre-encoding Machine IR verifier
 
@@ -45,3 +45,4 @@ Implement declarative `IsaTable` instruction descriptors, semantic-preserving ta
 - 2026-11-03 08:36:00 created by T216 (P16 phase planning)
 - 2026-12-30 16:04:00 started (attempt 1) T655-impl
 - 2026-12-31 00:41:00 architect: impl round 0 COMPLETE nhưng acceptance "verify_mc runs before encoding" cần wiring tại call site compiler/backend/session.ax (x64_verify_checked trước encoder) nằm ngoài paths gốc; mở paths thêm compiler/backend/session.ax, impl vòng 1 wire verify_mc_may_encode, không hạ bar.
+- 2026-12-30 20:40:17 accepted by QA -> done
