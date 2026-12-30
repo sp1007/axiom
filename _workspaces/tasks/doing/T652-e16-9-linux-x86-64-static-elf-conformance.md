@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T066, T066e, T651i, T651k]
 priority: 95
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/conformance/p16/e16_9_linux_x64_static]
 spec: [spec/SPEC-80-linux-x86-64-elf-static.md, spec/decisions/ADR-0068-linux-host-first.md]
 covers: [REQ-TGT-102, REQ-TGT-105, REQ-TGT-106, REQ-TGT-111, REQ-TGT-112, REQ-OWNER-010, REQ-OWNER-015]
+started: 2026-12-30 15:09:27
+agent: T652-impl
 ---
 # T652 — E16.9 — Linux x86-64 conformance suite (static ELF, C boundary, host independence)
 
@@ -43,3 +45,4 @@ Certify epic E16.9 against SPEC-80 as amended by ADR-0068.
 - 2026-11-03 08:35:00 created by T216 (P16 phase planning)
 - 2026-12-08 17:02:16 covers += REQ-OWNER-010 (metadata only)
 - 2026-12-23 rescoped (T313 removed; depends on the split tasks; host independence added) by architect (plan-linux-host-1223, ADR-0068)
+- 2026-12-30 15:09:27 started (attempt 1) T652-impl

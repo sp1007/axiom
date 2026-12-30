@@ -1,0 +1,585 @@
+// Axiom Compiler — `@cfg(...)` predicate evaluator and pre-resolution pruning
+// (compiler/hir/cfg/mod.ax, T682 / E16.8, SPEC-88 AXS-XCMP-011..020).
+//
+// Three phases, in order: the parser has already parsed every branch in full
+// (syntax errors inside an inactive arm are reported by the parser); this
+// module then validates EVERY `@cfg` predicate in the AST — including ones
+// nested inside an arm that evaluates to false — against the closed key/value
+// sets of AXS-XCMP-013, and finally prunes the items, members, struct fields,
+// enum variants and statements whose predicate is false, before name
+// resolution ever sees them. Mutually exclusive definitions of one name
+// therefore leave exactly one survivor and no `AX_NAME_DUPLICATE`.
+module compiler.hir.cfg
+
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.FileId
+use compiler.kernel.id.StrId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.source.span.Span
+use compiler.diag.code.AX_NAME_INVALID_CFG_PREDICATE
+use compiler.diag.code.DiagCode
+use compiler.diag.code.diag_code_default_message
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.diag_sink_report
+use compiler.lex.token.TOK_STR
+use compiler.syntax.ast.AstAttr
+use compiler.syntax.ast.AstAttrArg
+use compiler.syntax.ast.AstBlock
+use compiler.syntax.ast.AstExpr
+use compiler.syntax.ast.AstFieldDecl
+use compiler.syntax.ast.AstItem
+use compiler.syntax.ast.AstMatchArm
+use compiler.syntax.ast.AstPostfixSeg
+use compiler.syntax.ast.AstStmt
+use compiler.syntax.ast.AstVariantDecl
+use compiler.syntax.ast.EXPR_LITERAL
+use compiler.syntax.ast.EXPR_PATH
+use compiler.hir.hir.x64_feature_bit_from_sv
+
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) { }
+
+// The active compilation environment a `@cfg` predicate is evaluated against
+// (AXS-XCMP-013/014). String fields hold the canonical value for the target;
+// `family` is the single active family ("" when the target has none).
+pub struct CfgEnv {
+    pub arch: str,
+    pub os: str,
+    pub env: str,
+    pub abi: str,
+    pub vendor: str,
+    pub family: str,
+    pub endian: str,
+    pub pointer_width: str,
+    pub profile: str,
+    pub safety_profile: str,
+    pub panic: str,
+    pub debug_assertions: bool,
+    pub test: bool,
+    // Active x86-64 target-feature mask (X64_FEAT_* bits); 0 on other arches.
+    pub features_mask: u64,
+    // Comma-separated declared package feature names (`feature = "x"`); a name
+    // outside this list is invalid (AXS-XCMP-013), never silently false.
+    pub pkg_features: str,
+}
+
+pub fn cfg_env_host_default() -> CfgEnv {
+    CfgEnv {
+        arch: "x86_64",
+        os: "linux",
+        env: "gnu",
+        abi: "sysv64",
+        vendor: "unknown",
+        family: "unix",
+        endian: "little",
+        pointer_width: "64",
+        profile: "hosted",
+        safety_profile: "system",
+        panic: "abort",
+        debug_assertions: false,
+        test: false,
+        features_mask: 3u64,
+        pkg_features: "",
+    }
+}
+
+fn sv_of(s: str) -> StrView {
+    let raw: StrView = unsafe { *(address_of(s) as *const StrView) };
+    raw
+}
+
+fn sv_eq(sv: StrView, s: str) -> bool {
+    let want = sv_of(s);
+    if sv.len != want.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < want.len {
+        if (unsafe { *(sv.ptr + i) }) != (unsafe { *(want.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn name_sv(interner: view<StrInterner>, id_v: u32) -> StrView {
+    interner_get(interner, StrId { v: id_v })
+}
+
+fn emit_invalid(sink: mut_view<DiagSink>, sp: Span) {
+    let code = DiagCode { v: AX_NAME_INVALID_CFG_PREDICATE };
+    let msg: str = diag_code_default_message(code);
+    let raw = sv_of(msg);
+    let buf = arena_alloc_raw(mut_view(sink.arena), raw.len + 1, 1);
+    unsafe {
+        ptr_copy_nonoverlapping<u8>(raw.ptr, buf, raw.len);
+        *(buf + raw.len) = 0u8;
+    }
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: StrView { ptr: buf as *const u8, len: raw.len },
+        primary: sp,
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(mut_view(*sink), view(d));
+}
+
+// Closed value set of a single-valued key; false when `key` is not one.
+fn single_key_value(env: view<CfgEnv>, key: StrView, val: StrView, known: mut_view<bool>) -> bool {
+    *known = true;
+    if sv_eq(key, "target_arch") {
+        if !(sv_eq(val, "x86_64") || sv_eq(val, "aarch64") || sv_eq(val, "wasm32") || sv_eq(val, "riscv64")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.arch);
+    }
+    if sv_eq(key, "target_os") {
+        if !(sv_eq(val, "windows") || sv_eq(val, "linux") || sv_eq(val, "macos") || sv_eq(val, "android") ||
+             sv_eq(val, "wasi") || sv_eq(val, "uefi") || sv_eq(val, "ios") || sv_eq(val, "none")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.os);
+    }
+    if sv_eq(key, "target_env") {
+        if !(sv_eq(val, "msvc") || sv_eq(val, "gnu") || sv_eq(val, "musl") || sv_eq(val, "bionic") ||
+             sv_eq(val, "darwin") || sv_eq(val, "wasi") || sv_eq(val, "")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.env);
+    }
+    if sv_eq(key, "target_abi") {
+        if !(sv_eq(val, "win64") || sv_eq(val, "win_arm64") || sv_eq(val, "sysv64") || sv_eq(val, "aapcs64") ||
+             sv_eq(val, "apple_arm64") || sv_eq(val, "wasm") || sv_eq(val, "lp64d") || sv_eq(val, "efiapi")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.abi);
+    }
+    if sv_eq(key, "target_endian") {
+        if !(sv_eq(val, "little") || sv_eq(val, "big")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.endian);
+    }
+    if sv_eq(key, "target_pointer_width") {
+        if !(sv_eq(val, "32") || sv_eq(val, "64")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.pointer_width);
+    }
+    if sv_eq(key, "target_vendor") {
+        if !(sv_eq(val, "pc") || sv_eq(val, "apple") || sv_eq(val, "unknown")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.vendor);
+    }
+    if sv_eq(key, "profile") {
+        if !(sv_eq(val, "hosted") || sv_eq(val, "freestanding") || sv_eq(val, "kernel") || sv_eq(val, "system")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.profile);
+    }
+    if sv_eq(key, "safety_profile") {
+        if !(sv_eq(val, "safe") || sv_eq(val, "sandbox") || sv_eq(val, "system")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.safety_profile);
+    }
+    if sv_eq(key, "panic") {
+        if !(sv_eq(val, "unwind") || sv_eq(val, "abort")) {
+            *known = false;
+            return false;
+        }
+        return sv_eq(val, env.panic);
+    }
+    *known = false;
+    false
+}
+
+fn feature_known_other_arch(val: StrView) -> bool {
+    // Canonical feature names of the other registered ISAs (AXS-XCMP-013): a
+    // valid feature of another ISA evaluates to false, an unregistered string
+    // is invalid.
+    sv_eq(val, "neon") || sv_eq(val, "aes") || sv_eq(val, "sha2") || sv_eq(val, "crc") ||
+    sv_eq(val, "lse") || sv_eq(val, "fp16") || sv_eq(val, "dotprod") || sv_eq(val, "sve") ||
+    sv_eq(val, "simd128") || sv_eq(val, "bulk_memory") || sv_eq(val, "atomics") ||
+    sv_eq(val, "mutable_globals") || sv_eq(val, "sign_ext") || sv_eq(val, "nontrapping_fptoint") ||
+    sv_eq(val, "m") || sv_eq(val, "a") || sv_eq(val, "f") || sv_eq(val, "d") ||
+    sv_eq(val, "c") || sv_eq(val, "v") || sv_eq(val, "zba") || sv_eq(val, "zbb") ||
+    sv_eq(val, "zbc") || sv_eq(val, "zbs") || sv_eq(val, "zicond") || sv_eq(val, "zacas")
+}
+
+fn pkg_feature_declared(env: view<CfgEnv>, val: StrView) -> bool {
+    let list = sv_of(env.pkg_features);
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= list.len {
+        if i == list.len || (unsafe { *(list.ptr + i) }) == 44u8 {
+            let item = StrView { ptr: unsafe { list.ptr + start }, len: i - start };
+            if item.len > 0 && item.len == val.len {
+                let mut j: usize = 0;
+                let mut same = true;
+                while j < item.len {
+                    if (unsafe { *(item.ptr + j) }) != (unsafe { *(val.ptr + j) }) {
+                        same = false;
+                    }
+                    j = j + 1;
+                }
+                if same {
+                    return true;
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Evaluates one predicate argument. Returns 1 (true), 0 (false) or -1
+// (invalid; a diagnostic has been emitted). Every nested argument is always
+// visited, so an invalid predicate inside an inactive arm is still reported.
+fn eval_arg(interner: view<StrInterner>, sink: mut_view<DiagSink>, env: view<CfgEnv>, arg: *const AstAttrArg) -> i32 {
+    let sp = unsafe { (*arg).span };
+    let name_v = unsafe { (*arg).name.v };
+    let nested: *mut AstAttrArg = unsafe { (*arg).args };
+    let expr: *mut AstExpr = unsafe { (*arg).expr };
+
+    if (nested as usize) != 0 || (name_v != 0u32 && (expr as usize) == 0) {
+        // Combinator form `name(...)`; an empty list also lands here through
+        // the name-without-expr shape the parser produces for `all()`.
+        let cname = name_sv(interner, name_v);
+        let is_all = sv_eq(cname, "all");
+        let is_any = sv_eq(cname, "any");
+        let is_not = sv_eq(cname, "not");
+        if !is_all && !is_any && !is_not {
+            emit_invalid(mut_view(*sink), sp);
+            // Still validate the nested predicates.
+            let mut cur: *mut AstAttrArg = nested;
+            while (cur as usize) != 0 {
+                let _ = eval_arg(interner, mut_view(*sink), env, cur as *const AstAttrArg);
+                cur = unsafe { (*cur).next };
+            }
+            return -1;
+        }
+        let mut count: usize = 0;
+        let mut result = is_all;
+        let mut bad = false;
+        let mut cur2: *mut AstAttrArg = nested;
+        while (cur2 as usize) != 0 {
+            let r = eval_arg(interner, mut_view(*sink), env, cur2 as *const AstAttrArg);
+            count = count + 1;
+            if r < 0 {
+                bad = true;
+            } else if is_all && r == 0 {
+                result = false;
+            } else if is_any && r == 1 {
+                result = true;
+            } else if is_not {
+                result = r == 0;
+            }
+            cur2 = unsafe { (*cur2).next };
+        }
+        if is_not && count != 1 {
+            emit_invalid(mut_view(*sink), sp);
+            return -1;
+        }
+        if bad {
+            return -1;
+        }
+        if result {
+            return 1;
+        }
+        return 0;
+    }
+
+    if name_v != 0u32 {
+        // `key = expr`: the value must be a string literal.
+        let key = name_sv(interner, name_v);
+        if (expr as usize) == 0 || (unsafe { (*expr).kind }) != EXPR_LITERAL ||
+           (unsafe { (*expr).literal.kind }) != TOK_STR {
+            emit_invalid(mut_view(*sink), sp);
+            return -1;
+        }
+        let val = StrView {
+            ptr: unsafe { (*expr).literal.str_ptr },
+            len: unsafe { (*expr).literal.str_len },
+        };
+        if sv_eq(key, "target_family") {
+            if !(sv_eq(val, "windows") || sv_eq(val, "unix") || sv_eq(val, "wasm")) {
+                emit_invalid(mut_view(*sink), sp);
+                return -1;
+            }
+            if sv_eq(val, env.family) {
+                return 1;
+            }
+            return 0;
+        }
+        if sv_eq(key, "target_feature") {
+            let bit = x64_feature_bit_from_sv(view(val));
+            if bit != 0u64 {
+                if sv_eq(sv_of(env.arch), "x86_64") && (env.features_mask & bit) != 0u64 {
+                    return 1;
+                }
+                return 0;
+            }
+            if feature_known_other_arch(val) {
+                return 0;
+            }
+            emit_invalid(mut_view(*sink), sp);
+            return -1;
+        }
+        if sv_eq(key, "feature") {
+            if pkg_feature_declared(env, val) {
+                return 1;
+            }
+            emit_invalid(mut_view(*sink), sp);
+            return -1;
+        }
+        let mut known = false;
+        let hit = single_key_value(env, key, val, mut_view(known));
+        if !known {
+            emit_invalid(mut_view(*sink), sp);
+            return -1;
+        }
+        if hit {
+            return 1;
+        }
+        return 0;
+    }
+
+    // Bare form: a single identifier path (`debug_assertions`, `test`).
+    if (expr as usize) != 0 && (unsafe { (*expr).kind }) == EXPR_PATH {
+        let segs = unsafe { (*expr).segments };
+        if (segs as usize) != 0 && (unsafe { (*segs).next } as usize) == 0 {
+            let key = name_sv(interner, unsafe { (*segs).name.v });
+            if sv_eq(key, "debug_assertions") {
+                if env.debug_assertions {
+                    return 1;
+                }
+                return 0;
+            }
+            if sv_eq(key, "test") {
+                if env.test {
+                    return 1;
+                }
+                return 0;
+            }
+        }
+    }
+    emit_invalid(mut_view(*sink), sp);
+    -1
+}
+
+// True when every `@cfg` on the construct holds (multiple `@cfg` = `all(...)`).
+// All predicates are evaluated even after a false or invalid one.
+pub fn cfg_attrs_keep(interner: view<StrInterner>, sink: mut_view<DiagSink>, env: view<CfgEnv>, attrs: *mut AstAttr) -> bool {
+    let mut keep = true;
+    let mut cur: *mut AstAttr = attrs;
+    while (cur as usize) != 0 {
+        let aname = name_sv(interner, unsafe { (*cur).name.v });
+        if sv_eq(aname, "cfg") {
+            let args: *mut AstAttrArg = unsafe { (*cur).args };
+            if (args as usize) == 0 || (unsafe { (*args).next } as usize) != 0 {
+                // `@cfg` without parentheses, `@cfg()`, or several top-level
+                // predicates outside `all(...)` / `any(...)`.
+                emit_invalid(mut_view(*sink), unsafe { (*cur).span });
+                let mut a: *mut AstAttrArg = args;
+                while (a as usize) != 0 {
+                    let _ = eval_arg(interner, mut_view(*sink), env, a as *const AstAttrArg);
+                    a = unsafe { (*a).next };
+                }
+                keep = false;
+            } else {
+                let r = eval_arg(interner, mut_view(*sink), env, args as *const AstAttrArg);
+                if r != 1 {
+                    keep = false;
+                }
+            }
+        }
+        cur = unsafe { (*cur).next };
+    }
+    keep
+}
+
+fn prune_fields(interner: view<StrInterner>, sink: mut_view<DiagSink>, env: view<CfgEnv>, head: *mut AstFieldDecl) -> *mut AstFieldDecl {
+    let mut out: *mut AstFieldDecl = 0 as *mut AstFieldDecl;
+    let mut tail: *mut AstFieldDecl = 0 as *mut AstFieldDecl;
+    let mut cur: *mut AstFieldDecl = head;
+    while (cur as usize) != 0 {
+        let next: *mut AstFieldDecl = unsafe { (*cur).next };
+        let keep = cfg_attrs_keep(interner, mut_view(*sink), env, unsafe { (*cur).attrs });
+        unsafe { (*cur).next = 0 as *mut AstFieldDecl; }
+        if keep {
+            if (tail as usize) == 0 {
+                out = cur;
+            } else {
+                unsafe { (*tail).next = cur; }
+            }
+            tail = cur;
+        }
+        cur = next;
+    }
+    out
+}
+
+fn prune_variants(interner: view<StrInterner>, sink: mut_view<DiagSink>, env: view<CfgEnv>, head: *mut AstVariantDecl) -> *mut AstVariantDecl {
+    let mut out: *mut AstVariantDecl = 0 as *mut AstVariantDecl;
+    let mut tail: *mut AstVariantDecl = 0 as *mut AstVariantDecl;
+    let mut cur: *mut AstVariantDecl = head;
+    while (cur as usize) != 0 {
+        let next: *mut AstVariantDecl = unsafe { (*cur).next };
+        let keep = cfg_attrs_keep(interner, mut_view(*sink), env, unsafe { (*cur).attrs });
+        let fields = prune_fields(interner, mut_view(*sink), env, unsafe { (*cur).struct_fields });
+        unsafe {
+            (*cur).struct_fields = fields;
+            (*cur).next = 0 as *mut AstVariantDecl;
+        }
+        if keep {
+            if (tail as usize) == 0 {
+                out = cur;
+            } else {
+                unsafe { (*tail).next = cur; }
+            }
+            tail = cur;
+        }
+        cur = next;
+    }
+    out
+}
+
+fn walk_expr(interner: view<StrInterner>, sink: mut_view<DiagSink>, env: view<CfgEnv>, expr: *mut AstExpr) {
+    if (expr as usize) == 0 {
+        return;
+    }
+    let block: *mut AstBlock = unsafe { (*expr).block };
+    if (block as usize) != 0 {
+        prune_block(interner, mut_view(*sink), env, block);
+    }
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).inner });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).cond });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).else_branch });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).iter });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).body });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).left });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).right });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).head });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).start_expr });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).end_expr });
+    walk_expr(interner, mut_view(*sink), env, unsafe { (*expr).count_expr });
+    let mut elem: *mut AstExpr = unsafe { (*expr).elems };
+    while (elem as usize) != 0 {
+        walk_expr(interner, mut_view(*sink), env, elem);
+        elem = unsafe { (*elem).next };
+    }
+    let mut arm: *mut AstMatchArm = unsafe { (*expr).arms };
+    while (arm as usize) != 0 {
+        walk_expr(interner, mut_view(*sink), env, unsafe { (*arm).guard });
+        walk_expr(interner, mut_view(*sink), env, unsafe { (*arm).body });
+        arm = unsafe { (*arm).next };
+    }
+    let mut seg: *mut AstPostfixSeg = unsafe { (*expr).postfix_segs };
+    while (seg as usize) != 0 {
+        let mut a: *mut AstExpr = unsafe { (*seg).args };
+        while (a as usize) != 0 {
+            walk_expr(interner, mut_view(*sink), env, a);
+            a = unsafe { (*a).next };
+        }
+        walk_expr(interner, mut_view(*sink), env, unsafe { (*seg).index_arg });
+        seg = unsafe { (*seg).next };
+    }
+}
+
+fn prune_block(interner: view<StrInterner>, sink: mut_view<DiagSink>, env: view<CfgEnv>, block: *mut AstBlock) {
+    if (block as usize) == 0 {
+        return;
+    }
+    let mut out: *mut AstStmt = 0 as *mut AstStmt;
+    let mut tail: *mut AstStmt = 0 as *mut AstStmt;
+    let mut cur: *mut AstStmt = unsafe { (*block).stmts };
+    while (cur as usize) != 0 {
+        let next: *mut AstStmt = unsafe { (*cur).next };
+        let keep = cfg_attrs_keep(interner, mut_view(*sink), env, unsafe { (*cur).attrs });
+        walk_expr(interner, mut_view(*sink), env, unsafe { (*cur).expr });
+        walk_expr(interner, mut_view(*sink), env, unsafe { (*cur).left });
+        walk_expr(interner, mut_view(*sink), env, unsafe { (*cur).right });
+        let else_block: *mut AstBlock = unsafe { (*cur).else_block };
+        if (else_block as usize) != 0 {
+            prune_block(interner, mut_view(*sink), env, else_block);
+        }
+        unsafe { (*cur).next = 0 as *mut AstStmt; }
+        if keep {
+            if (tail as usize) == 0 {
+                out = cur;
+            } else {
+                unsafe { (*tail).next = cur; }
+            }
+            tail = cur;
+        }
+        cur = next;
+    }
+    unsafe { (*block).stmts = out; }
+}
+
+// Validates every `@cfg` in the item list (pruned subtrees included) and
+// returns the surviving list. Children of a pruned item are still walked, so
+// an invalid predicate inside an inactive arm is reported.
+pub fn cfg_prune_items(interner: view<StrInterner>, sink: mut_view<DiagSink>, env: view<CfgEnv>, head: *mut AstItem) -> *mut AstItem {
+    let mut out: *mut AstItem = 0 as *mut AstItem;
+    let mut tail: *mut AstItem = 0 as *mut AstItem;
+    let mut cur: *mut AstItem = head;
+    while (cur as usize) != 0 {
+        let next: *mut AstItem = unsafe { (*cur).next };
+        let keep = cfg_attrs_keep(interner, mut_view(*sink), env, unsafe { (*cur).attrs });
+        let members = cfg_prune_items(interner, mut_view(*sink), env, unsafe { (*cur).members });
+        let fields = prune_fields(interner, mut_view(*sink), env, unsafe { (*cur).struct_fields });
+        let variants = prune_variants(interner, mut_view(*sink), env, unsafe { (*cur).variants });
+        let body: *mut AstBlock = unsafe { (*cur).body };
+        if (body as usize) != 0 {
+            prune_block(interner, mut_view(*sink), env, body);
+        }
+        walk_expr(interner, mut_view(*sink), env, unsafe { (*cur).expr });
+        unsafe {
+            (*cur).members = members;
+            (*cur).struct_fields = fields;
+            (*cur).variants = variants;
+            (*cur).next = 0 as *mut AstItem;
+        }
+        if keep {
+            if (tail as usize) == 0 {
+                out = cur;
+            } else {
+                unsafe { (*tail).next = cur; }
+            }
+            tail = cur;
+        }
+        cur = next;
+    }
+    out
+}

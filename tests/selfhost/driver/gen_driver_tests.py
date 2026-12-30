@@ -89,6 +89,8 @@ FULL_MODULES = [
     ("compiler.hir.hir", "compiler"),
     ("compiler.hir.derive", "compiler"),
     ("compiler.hir.lower", "compiler"),
+    ("compiler.hir.cfg", "compiler"),
+    ("compiler.driver.cross", "compiler"),
     ("compiler.resolve_hir.session", "compiler"),
     ("compiler.types.types", "compiler"),
     ("compiler.types.layout", "compiler"),
@@ -338,6 +340,10 @@ def gen_cli_and_project_member(axiom0, merged_path):
             b"tokens",                       # 88
         ]
         blob_bytes, offs, lens = pack_blobs(blobs)
+    # T682: aarch64-unknown-linux-gnu is a registered alias of aarch64-linux
+    # now, so the unsupported-target case uses a target that is not registered.
+    blobs[44] = b"--target=sparc64-unknown-linux-gnu"
+    blob_bytes, offs, lens = pack_blobs(blobs)
 
     main_src = """\
 module selfhost_driver_cli_and_project_test
@@ -1784,11 +1790,13 @@ def gen_boundary_edges_member(axiom0, merged_path):
             b"tests/modules/hello",                                        # 28
             b"hello",                                                      # 29
         ]
-    # T651b: Linux is a target now, so the unknown-target case uses another name. The expected text is this compiler's
-    # (AXS-ELFS-059), not axiom0's, and replaces the cached one.
-    blobs[4] = (b"axiom0: unknown target 'aarch64-unknown-linux-gnu' (supported: x86_64-windows, x86_64-linux)"
+    # T651b/T682: Linux and aarch64-linux (alias aarch64-unknown-linux-gnu) are
+    # registered targets now, so the unknown-target case uses another name.
+    # The expected text is this compiler's, not axiom0's, and replaces the cached one.
+    blobs[4] = (b"axiom0: unknown target 'sparc64-unknown-linux-gnu' (supported: x86_64-windows, x86_64-linux, "
+                b"aarch64-linux, aarch64-macos, aarch64-android, aarch64-windows, wasm32, riscv64-linux)"
                 b" [AX_DRIVER_UNKNOWN_TARGET]\n")
-    blobs[16] = b"--target=aarch64-unknown-linux-gnu"
+    blobs[16] = b"--target=sparc64-unknown-linux-gnu"
     blob_bytes, offs, lens = pack_blobs(blobs)
 
     main_src = """\
@@ -1951,7 +1959,7 @@ fn test_cli_edge_cases() -> i32 {
     set_arg_blob(a, 4, 14);
     if !check_err_case(ap, 5, AX_EXIT_USAGE, 3) { return 13; }
 
-    // 5. `axiom0 check --target=aarch64-unknown-linux-gnu tests/driver/test.ax` -> exact target error
+    // 5. `axiom0 check --target=sparc64-unknown-linux-gnu tests/driver/test.ax` -> exact target error
     set_arg_blob(a, 1, 15);
     set_arg_blob(a, 2, 16);
     set_arg_blob(a, 3, 13);

@@ -222,6 +222,8 @@ use compiler.driver.opts.PROFILE_HOSTED
 use compiler.driver.opts.PROFILE_FREESTANDING
 use compiler.driver.opts.PROFILE_KERNEL
 use compiler.driver.opts.SAFETY_PROFILE_SYSTEM
+use compiler.driver.opts.SAFETY_PROFILE_SANDBOX
+use compiler.driver.opts.PROFILE_SYSTEM
 use compiler.driver.opts.PANIC_STRATEGY_ABORT
 use compiler.driver.opts.driver_hardening_flags
 use compiler.driver.opts.AX_DRIVER_INVALID_ARTIFACT_KIND
@@ -245,6 +247,12 @@ use compiler.driver.opts.driver_parse_safety_profile
 use compiler.driver.opts.driver_parse_panic_strategy
 use compiler.driver.opts.DriverTarget
 use compiler.driver.opts.TARGET_OS_LINUX
+use compiler.driver.opts.driver_target_id
+use compiler.driver.opts.driver_target_pointer_bits
+use compiler.driver.cross.cross_cfg_env
+use compiler.driver.cross.cross_canonical_triple
+use compiler.driver.cross.cross_fingerprint_lo
+use compiler.hir.cfg.cfg_prune_items
 use compiler.driver.opts.emit_driver_diag
 use compiler.driver.opts.host_read_file_in_arena
 use compiler.driver.opts.project_file_at
@@ -1887,9 +1895,18 @@ pub fn pipeline_stage_source(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptio
         return true;
     }
 
+    // T682: `--sysroot` / `--target-sdk` route into std discovery when no
+    // explicit `--std-root` was given (hermetic contents are T683).
+    let eff_std_root = if dopts.std_root.len > 0 {
+        dopts.std_root
+    } else if dopts.sysroot.len > 0 {
+        dopts.sysroot
+    } else {
+        dopts.target_sdk
+    };
     if !project_discover(
         view(dopts.input_file),
-        view(dopts.std_root),
+        view(eff_std_root),
         mut_view(ctx.proj),
         mut_view(ctx.sess.diag_sink)
     ) {
@@ -2167,6 +2184,7 @@ pub fn pipeline_stage_parse(ctx: mut_view<PipelineCtx>) {
             ctx.lex_res.token_count
         );
         ctx.ast.items = pres.ast.items;
+        pipe_cfg_prune(mut_view(*ctx));
         return;
     }
 
@@ -2228,6 +2246,48 @@ pub fn pipeline_stage_parse(ctx: mut_view<PipelineCtx>) {
     }
 
     ctx.ast.items = head_items;
+    pipe_cfg_prune(mut_view(*ctx));
+}
+
+// T682 (SPEC-88 AXS-XCMP-017): validate every `@cfg` predicate and prune the
+// inactive items/fields/variants/statements before name resolution.
+fn pipe_cfg_prune(ctx: mut_view<PipelineCtx>) {
+    let profile_name: str = if ctx.eff_profile == PROFILE_FREESTANDING {
+        "freestanding"
+    } else if ctx.eff_profile == PROFILE_KERNEL {
+        "kernel"
+    } else if ctx.eff_profile == PROFILE_SYSTEM {
+        "system"
+    } else {
+        "hosted"
+    };
+    let safety_name: str = if ctx.eff_safety_profile == SAFETY_PROFILE_SYSTEM {
+        "system"
+    } else if ctx.eff_safety_profile == SAFETY_PROFILE_SANDBOX {
+        "sandbox"
+    } else {
+        "safe"
+    };
+    let panic_name: str = if ctx.eff_panic_strategy == PANIC_STRATEGY_ABORT {
+        "abort"
+    } else {
+        "unwind"
+    };
+    let env = cross_cfg_env(
+        view(ctx.target_name),
+        profile_name,
+        safety_name,
+        panic_name,
+        ctx.cfg_debug_assertions,
+        ctx.cfg_test,
+        ctx.eff_target_features
+    );
+    ctx.ast.items = cfg_prune_items(
+        view(ctx.sess.interner),
+        mut_view(ctx.sess.diag_sink),
+        view(env),
+        ctx.ast.items
+    );
 }
 
 fn pipe_fid_is_std_file(ctx: view<PipelineCtx>, fid_v: u32) -> bool {
@@ -2483,6 +2543,7 @@ fn pipeline_unmask_tls_statics(items: *mut HirItem) {
 // T504: freestanding/kernel profiles get plain direct `@addr` accesses (no hosted VirtualAlloc backing, see the
 // LIR builder). `thir_init` (run again by typeck) resets the flag, so it is re-derived from the profile here.
 pub fn pipe_sync_fixed_unhosted(ctx: mut_view<PipelineCtx>) {
+    ctx.thir.interner.pointer_width_bits = driver_target_pointer_bits(driver_target_id(view(ctx.target_name)));
     ctx.thir.interner.fixed_unhosted = ctx.eff_profile == PROFILE_FREESTANDING || ctx.eff_profile == PROFILE_KERNEL;
     ctx.thir.interner.source_db = unsafe { ptr_from_mut(mut_view(ctx.sess.source_db)) as *const u8 };
     ctx.thir.interner.panic_strategy = ctx.eff_panic_strategy;
@@ -2492,6 +2553,7 @@ pub fn pipeline_stage_typeck(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptio
     if ctx.is_mir_input || session_has_errors(view(ctx.sess)) {
         return;
     }
+    pipe_sync_fixed_unhosted(mut_view(*ctx));
     let _ = session_typeck_and_seed_mono(
         mut_view(ctx.sess),
         view(ctx.hir),
@@ -2652,9 +2714,11 @@ pub fn pipeline_stage_typeck(ctx: mut_view<PipelineCtx>, dopts: view<DriverOptio
         ctm_cfg.cache = unsafe { address_of_mut(ctm_cache) as *mut CtmCache };
         ctm_cfg.cache_arena = unsafe { address_of_mut(ctm_arena) as *mut Arena };
     }
-    let tt_str: str = if ctx.target.os == TARGET_OS_LINUX { "x86_64-unknown-linux-gnu" } else { "x86_64-pc-windows-msvc" };
+    // T682: cache keys carry the canonical target triple and fingerprint, so
+    // a comptime result is never reused across targets (ABACKEND-94).
+    let tt_str: str = cross_canonical_triple(view(ctx.target_name));
     ctm_cfg.target_triple = unsafe { *(address_of(tt_str) as *const StrView) };
-    ctm_cfg.target_features = ctx.eff_target_features;
+    ctm_cfg.target_features = ctx.eff_target_features ^ cross_fingerprint_lo(view(ctx.target_name), ctx.eff_target_features);
     ctm_cfg.safety_profile = ctx.eff_safety_profile;
     if ctx.ctm_cap_policy_str.len > 0 {
         ctm_cfg.cap_policy = ctm_digest_of_bytes(ctx.ctm_cap_policy_str.ptr, ctx.ctm_cap_policy_str.len).a;

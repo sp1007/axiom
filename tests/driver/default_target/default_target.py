@@ -128,8 +128,11 @@ def main():
         die("run of a broken program wrote a file")
     cases += 1
 
+    # aarch64-linux is a registered target (T682), but native code generation
+    # for it does not exist yet, so `run` refuses loudly instead of emitting
+    # x86-64 code or starting the program.
     code, out, err = compile_(["run", std, "--target", "aarch64-linux", "hello.ax"])
-    if code != 2 or b"AX_DRIVER_UNKNOWN_TARGET" not in out + err:
+    if code != 2 or b"AX_TARGET_UNSUPPORTED_OP" not in out + err or GREETING in out + err:
         die("run --target aarch64-linux: exit %s, %r" % (code, (out + err)[-2000:]))
     cases += 1
 
