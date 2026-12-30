@@ -31,6 +31,11 @@ with open(out, "w", encoding="utf-8", newline="\\n") as f:
 """
 
 
+# The host calls of axiom0's interpreter need windows.h. Parsing never reaches them, so a POSIX build leaves the file out and
+# its symbols unresolved (axiom0 is frozen, the file itself cannot be changed).
+WINDOWS_ONLY = os.path.join("interp", "host.c")
+
+
 class CannotRun(Exception):
     pass
 
@@ -55,7 +60,7 @@ def build_axiom0(root):
     ax0 = os.path.join(root, "bootstrap", "axiom0")
     src = os.path.join(ax0, "src")
     reg = registry(ax0)
-    h = hashlib.sha256((sys.platform + reg).encode())
+    h = hashlib.sha256((sys.platform + "2" + reg).encode())
     for p in c_files(src):
         with open(p, "rb") as f:
             h.update(os.path.relpath(p, src).replace("\\", "/").encode() + b"\0" + f.read())
@@ -72,12 +77,12 @@ def build_axiom0(root):
         with open(gen, "w", encoding="utf-8") as f:
             f.write(reg)
         out = os.path.join(tmp, os.path.basename(exe))
-        args = ["-std=c11", "-O1", "-w", "-I" + src, '-DAX_VERSION_STRING="parse-check"', "-o", out, gen]
-        args += [p for p in c_files(src) if p.endswith(".c")]
+        args = ["-std=c11", "-D_GNU_SOURCE", "-O1", "-w", "-I" + src, '-DAX_VERSION_STRING="parse-check"', "-o", out, gen]
+        args += [p for p in c_files(src) if p.endswith(".c") and (os.name == "nt" or not p.endswith(WINDOWS_ONLY))]
         rsp = os.path.join(tmp, "args.rsp")
         with open(rsp, "w", encoding="utf-8") as f:
             f.write("\n".join('"%s"' % a.replace("\\", "/").replace('"', '\\"') for a in args))
-        r = subprocess.run([cc, "@" + rsp] + ([] if os.name == "nt" else ["-lm"]), capture_output=True, text=True, errors="replace")
+        r = subprocess.run([cc, "@" + rsp] + ([] if os.name == "nt" else ["-lm", "-Wl,--unresolved-symbols=ignore-all"]), capture_output=True, text=True, errors="replace")
         if r.returncode != 0:
             raise CannotRun("%s cannot build axiom0:\n%s" % (cc, r.stderr[-2000:]))
         os.replace(out, exe)
