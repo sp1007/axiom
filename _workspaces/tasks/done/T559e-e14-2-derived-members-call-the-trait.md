@@ -8,11 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T559, T558e]
 priority: 13
-status: todo
-attempts: 0
-paths: [compiler/syntax/derive.ax, compiler/hir/derive.ax, compiler/resolve, compiler/types/check, compiler/diag, std/derive, tests/run/derive_trait_method, tests/ui/derive_trait_method]
+status: done
+attempts: 1
+paths: [compiler/syntax/derive.ax, compiler/hir/derive.ax, compiler/resolve, compiler/types/check, compiler/diag, std/derive, tests/run/derive_trait_method, tests/ui/derive_trait_method, compiler/types/derive_check.ax]
 spec: [spec/SPEC-61-reflection-derive.md, spec/decisions/ADR-0069-method-lookup-visible-traits.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-29 23:55:05
+finished: 2026-12-30 00:27:49
 ---
 # T559e — E14.2 — Derived members call the trait; two derive messages say the real reason
 
@@ -45,3 +47,6 @@ method named `default`, `serialize` or `debug_fmt` gives `AX_TRAIT_AMBIGUOUS_MET
 
 ## Log
 - 2026-12-28 created by axiom-architect (T559-qa.md round 3, follow-ups 1-3; T559-report.md follow-up 8)
+- 2026-12-29 23:55:05 started (attempt 1) T559e-impl
+- 2026-12-30 architect unblock: paths extended with derive_check.ax.
+- 2026-12-30 00:27:49 accepted by QA -> done
