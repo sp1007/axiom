@@ -31,8 +31,8 @@ with open(out, "w", encoding="utf-8", newline="\\n") as f:
 """
 
 
-# The host calls of axiom0's interpreter need windows.h. Parsing never reaches them, so a POSIX build leaves the file out and
-# its symbols unresolved (axiom0 is frozen, the file itself cannot be changed).
+# The host calls of axiom0's interpreter need windows.h. Parsing never reaches them, so a POSIX build
+# replaces the file by functions that abort (axiom0 is frozen, the file itself cannot be changed).
 WINDOWS_ONLY = os.path.join("interp", "host.c")
 
 
@@ -56,11 +56,18 @@ def registry(ax0):
     return text
 
 
+def host_stubs(src):
+    """C text with an aborting function for every external function of WINDOWS_ONLY."""
+    with open(os.path.join(src, WINDOWS_ONLY), encoding="utf-8") as f:
+        names = re.findall(r"^(?!static\b)[A-Za-z_][\w \t*]*?\b(ax_\w+)\([^;]*?\)\s*\{", f.read(), re.M)
+    return "#include <stdlib.h>\n" + "".join("void %s(void) { abort(); }\n" % n for n in sorted(set(names)))
+
+
 def build_axiom0(root):
     ax0 = os.path.join(root, "bootstrap", "axiom0")
     src = os.path.join(ax0, "src")
     reg = registry(ax0)
-    h = hashlib.sha256((sys.platform + "2" + reg).encode())
+    h = hashlib.sha256((sys.platform + "3" + reg).encode())
     for p in c_files(src):
         with open(p, "rb") as f:
             h.update(os.path.relpath(p, src).replace("\\", "/").encode() + b"\0" + f.read())
@@ -79,12 +86,19 @@ def build_axiom0(root):
         out = os.path.join(tmp, os.path.basename(exe))
         args = ["-std=c11", "-D_GNU_SOURCE", "-O1", "-w", "-I" + src, '-DAX_VERSION_STRING="parse-check"', "-o", out, gen]
         args += [p for p in c_files(src) if p.endswith(".c") and (os.name == "nt" or not p.endswith(WINDOWS_ONLY))]
+        if os.name != "nt":
+            args.append(os.path.join(tmp, "host_stubs.c"))
+            with open(args[-1], "w", encoding="utf-8") as f:
+                f.write(host_stubs(src))
         rsp = os.path.join(tmp, "args.rsp")
         with open(rsp, "w", encoding="utf-8") as f:
             f.write("\n".join('"%s"' % a.replace("\\", "/").replace('"', '\\"') for a in args))
-        r = subprocess.run([cc, "@" + rsp] + ([] if os.name == "nt" else ["-lm", "-Wl,--unresolved-symbols=ignore-all"]), capture_output=True, text=True, errors="replace")
+        r = subprocess.run([cc, "@" + rsp] + ([] if os.name == "nt" else ["-lm"]), capture_output=True, text=True, errors="replace")
         if r.returncode != 0:
             raise CannotRun("%s cannot build axiom0:\n%s" % (cc, r.stderr[-2000:]))
+        r = subprocess.run([out, "version"], capture_output=True, text=True, errors="replace")
+        if r.returncode != 0:
+            raise CannotRun("the axiom0 built with %s does not start (exit %d): %s" % (cc, r.returncode, r.stderr[-500:]))
         os.replace(out, exe)
     return exe
 
@@ -108,6 +122,10 @@ def main(argv=None):
             return 1
         r = subprocess.run([exe, "inspect", "--emit=ast", "--std-root", os.path.join(root, "std"), bundle],
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if r.returncode != 0 and b"error[" not in r.stderr:
+        print("AXIOM0-PARSE CANNOT RUN: axiom0 ended with exit %d and no diagnostic\n%s"
+              % (r.returncode, r.stderr.decode("utf-8", "replace")[-1000:]))
+        return 2
     if r.returncode != 0:
         print("AXIOM0-PARSE FAIL: frozen axiom0 cannot read the compiler (exit %d); write the line in a form it knows, e.g. "
               "`(a.x) < b.x`\n%s" % (r.returncode, r.stderr.decode("utf-8", "replace")[:3000]))
