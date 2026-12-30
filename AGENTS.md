@@ -13,7 +13,7 @@ Muse viết code, Claude là người gác cổng: chỉ Claude (hoặc chủ d�
 5. **Sửa `compiler/` hoặc `std/`:** chạy `python3 tools/axiom0_parse_check.py --root build-snap-<ID>` trước khi báo xong (cần `clang` hoặc `gcc`).
 6. **Ghi rõ phần chưa kiểm được.** Test bị bỏ qua trên Linux không phải là PASS. Test cũ bị sửa, mục mới trong `tests/windows-only.list`, golden, baseline hay ngưỡng bị đổi: liệt kê từng cái kèm lý do trong báo cáo của task.
 7. **Không tự đóng gate phase (T3NN).**
-8. **Hết đợt thì tự bàn giao rồi tự chờ, không cần chủ dự án.** `python3 .claude/skills/axiom-tasks/scripts/muse_batch.py ready <ID> <ID> …`, rồi `… muse_batch.py wait`:
+8. **Hết đợt thì tự bàn giao rồi tự chờ, không cần chủ dự án.** `python3 .claude/skills/axiom-tasks/scripts/muse_batch.py ready <ID> <ID> …` (lệnh tự chờ CI của commit cuối; mã 1 = CI đỏ, sửa trước; mã 3 = chưa có kết quả, chạy lại), rồi `… muse_batch.py wait`:
    - mã 0: đã nhập vào `main` → làm quy tắc 1 rồi bắt đầu đợt mới;
    - mã 10: bị trả lại → đọc file duyệt được in ra, sửa hết trên cùng nhánh kèm test hồi quy, `ready` lại;
    - mã 3: chưa có kết quả → chạy `wait` lại. Trong lúc chờ không nhận task mới.
