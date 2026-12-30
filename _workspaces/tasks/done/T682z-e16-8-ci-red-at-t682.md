@@ -9,11 +9,13 @@ gate_model: sonnet
 depends: [T682]
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
-paths: [compiler/hir/cfg, compiler/syntax, compiler/driver, compiler/types, compiler/diag/code.ax, tests/run/cfg_target, tests/ui/cfg, tests/driver/default_target, tests/selfhost/driver, tests/selfhost/hir, tests/windows-only.list]
+status: done
+attempts: 1
+paths: [tests/driver/default_target, tests/ui/linux_target]
 spec: []
 covers: []
+started: 2026-12-30 19:11:41
+finished: 2026-12-30 19:58:24
 ---
 # T682z — CI red at T682
 
@@ -35,3 +37,8 @@ class fails locally. Do not weaken tests, baselines or CI.
 - [ ] Failing CI step/job identified (or reproduced locally) and root cause fixed without weakening tests.
 - [ ] Targeted + smoke + archcheck green; axiom0 parse check OK.
 - [ ] Guard added for the failure class where feasible.
+
+## Log
+- 2026-12-30 19:11:41 started (attempt 1) T682z-impl
+- 2026-12-31 architect: paths narrowed to the two test dirs actually changed (root cause was a stale windows-only test expectation; broad paths swept in dirty T599f/T655 files and broke the accept snapshot bundle regen).
+- 2026-12-30 19:58:24 accepted by QA -> done

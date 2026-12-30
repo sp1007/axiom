@@ -120,9 +120,21 @@ def main():
             die("build --emit=obj: output is not ELF64")
     cases += 3
 
-    # AXS-ELFS-059: an unknown target lists the short names.
+    # T682: aarch64-linux is a registered target, but native code generation
+    # for it does not exist yet, so `build` refuses loudly (exit 2) instead
+    # of emitting x86-64 code, and writes no output file.
     code, out = compile_(["build", std, "--target", "aarch64-linux", src, "-o", "out"], d)
-    want = b"unknown target 'aarch64-linux' (supported: x86_64-windows, x86_64-linux) [AX_DRIVER_UNKNOWN_TARGET]"
+    want = b"native code generation is not available for target 'aarch64-linux' yet"
+    if code != 2 or want not in out or UNSUPPORTED not in out:
+        die("aarch64-linux build: exit %s, output %r" % (code, out))
+    if os.path.exists(os.path.join(d, "out")) or os.path.exists(os.path.join(d, "out.exe")):
+        die("aarch64-linux build: an output file was written")
+    cases += 1
+    # AXS-ELFS-059: an unknown target lists the registered short names.
+    code, out = compile_(["build", std, "--target", "sparc64-unknown-linux-gnu", src, "-o", "out"], d)
+    want = (b"unknown target 'sparc64-unknown-linux-gnu' (supported: x86_64-windows, x86_64-linux, "
+            b"aarch64-linux, aarch64-macos, aarch64-android, aarch64-windows, wasm32, riscv64-linux) "
+            b"[AX_DRIVER_UNKNOWN_TARGET]")
     if code != 2 or want not in out:
         die("unknown target: exit %s, output %r" % (code, out))
     # Every name of the list is accepted; the two Linux aliases give the same file as the short name.

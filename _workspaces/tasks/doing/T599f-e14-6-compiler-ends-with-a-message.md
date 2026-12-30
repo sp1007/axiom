@@ -10,7 +10,7 @@ depends: [T558i, T651f, T558n]
 priority: 14
 status: doing
 attempts: 1
-paths: [compiler/types, compiler/traits, compiler/kernel/arena.ax, compiler/driver/pipeline.ax, compiler/diag, spec/diagnostics.md, tests/ui/compiler_ends, tests/build/out_of_memory]
+paths: [compiler/types, compiler/traits, compiler/kernel/arena.ax, compiler/driver/pipeline.ax, compiler/diag, spec/diagnostics.md, tests/ui/compiler_ends, tests/build/out_of_memory, tests/selfhost/traits]
 spec: [spec/SPEC-04-core-extensibility.md, spec/SPEC-76-performance-contract.md]
 covers: [REQ-OWNER-014, REQ-OWNER-012]
 started: 2026-12-30 15:38:38
@@ -49,3 +49,5 @@ agent: T599f-impl
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the checks of T799g, T558a, T558b)
 - 2026-12-30 15:38:38 started (attempt 1) T599f-impl
+
+- 2026-12-31 architect: paths extended tests/selfhost/traits per QA FAIL; memgate regression must be fixed or proven pre-existing.
