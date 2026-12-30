@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T558a, T528b]
 priority: 13
-status: todo
-attempts: 0
-paths: [compiler/types/types.ax, compiler/types/check, compiler/types/typeck.ax, compiler/mir/builder.ax, tests/run/enum_many_variants]
+status: done
+attempts: 1
+paths: [compiler/types/types.ax, compiler/types/mod.ax, compiler/types/check, compiler/types/typeck.ax, compiler/mir/builder.ax, compiler/mir/lower/places.ax, compiler/mir/lower/rvalues.ax, compiler/mir/lower/control.ax, compiler/mir/lower/calls.ax, tests/run/enum_many_variants]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-04-core-extensibility.md]
 covers: []
+started: 2026-12-30 06:17:41
+finished: 2026-12-30 06:42:01
 ---
 # T599a — E14.6 — Enums with more than 256 variants: the variant index is not an intrinsic code (compiler stack overflow)
 
@@ -46,3 +48,7 @@ separates them with `< 256u32` (about ten places).
 
 ## Log
 - 2026-12-23 created by architect (T558b-qa follow-ups)
+- 2026-12-30 06:17:41 started (attempt 1) T599a-impl
+
+- 2026-12-30 architect unblock: paths extended with mir/lower readers + types/mod.ax per impl BLOCKED (builder split after task filed).
+- 2026-12-30 06:42:01 accepted by QA -> done
