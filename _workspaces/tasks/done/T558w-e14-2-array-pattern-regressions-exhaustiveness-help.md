@@ -9,11 +9,13 @@ gate_model: sonnet
 depends: [T558s]
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/types/exhaust.ax, compiler/own/init.ax, tests/run/array_pattern, tests/ui/array_pattern, tests/ui/move_out_view]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-11-capability.md]
 covers: []
+started: 2026-12-30 09:12:19
+finished: 2026-12-30 09:51:15
 ---
 # T558w — E14.2 — Regressions of T558s
 
@@ -38,3 +40,5 @@ CI is green again. Both faults are in commit 4dfc7b80 and fail on Linux and Wind
 
 ## Log
 - 2026-12-30 created by the review of the first Muse batch
+- 2026-12-30 09:12:19 started (attempt 1) T558w-impl
+- 2026-12-30 09:51:15 accepted by QA -> done
