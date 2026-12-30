@@ -61,3 +61,4 @@ Gate planned 506 ids, memgate PASS, archcheck clean, axtest 1141 total / 787 pas
 - 2026-12-29 created by architect from the T799w QA follow-ups.
 - 2026-12-28 21:12:34 started (attempt 1) T651s-impl
 - 2026-12-28 21:41:45 accepted by QA -> done
+- 2026-12-30 10:12:29 reconciled: nothing to commit (already in history under another subject)
