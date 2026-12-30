@@ -71,14 +71,14 @@ def main() -> int:
             encoding="utf-8",
         )
 
-        r = run_cmd([str(axiomc), "run", "--interp", str(bundle_path)], tmp_path)
+        r = run_cmd([str(axiomc), "run", "--interp", "--std-root", str(ROOT / "std"), str(bundle_path)], tmp_path)
         if r.returncode != 0 or r.stdout.replace("\r\n", "\n") != EXPECTED_STDOUT:
             errors.append(f"[interp] rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr}")
         else:
             for label, flags in [("O0", ["-O0", "--verify-each"]), ("O1", ["-O1", "--verify-each"])]:
                 exe_path = tmp_path / f"target_desc_probe_{label}"
                 rb = run_cmd(
-                    [str(axiomc), "build", "--stack-reserve=67108864", *flags,
+                    [str(axiomc), "build", "--std-root", str(ROOT / "std"), "--stack-reserve=67108864", *flags,
                      str(bundle_path), "-o", str(exe_path)],
                     tmp_path,
                 )
