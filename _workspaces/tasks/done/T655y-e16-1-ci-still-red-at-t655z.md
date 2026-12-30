@@ -9,12 +9,13 @@ gate_model: sonnet
 depends: [T655z]
 priority: 0
 ci_fix: true
-status: doing
+status: done
 attempts: 1
 paths: [compiler/backend/session.ax, compiler/backend/verify_mc, compiler/target/isa, compiler/target/desc, tests/mc/isa_table, tests/selfhost/backend, tests/selfhost/isel, tests/run/derive_bodies, tests/perf/memory/stage1_stubs.txt, compiler/abi/table, tests/run/target_desc]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
 started: 2026-12-30 22:10:00
+finished: 2026-12-30 23:25:22
 ---
 
 # T655y — CI still red at T655z
@@ -70,3 +71,4 @@ tree — do not touch, stage or revert them; work in the snapshot.
 - 2026-12-31 architect: opened from CI still red at 5de23238 (T655z); T559d/T599f accept blocked until this lands.
 - 2026-12-31 architect: impl round 0 root-caused it — frozen axiom0 has no i128/u128 type, T655 put u128 masks into the Windows bundle; fix converts masks to Mask128 {lo,hi}. Paths extended with compiler/abi/table + tests/run/target_desc: impl proved run/target_desc fails (AX_TYPE_MISMATCH) until validate_saved_masks callers there convert too. Acceptance bar unchanged.
 - 2026-12-30 22:10:00 started (attempt 1) 
+- 2026-12-30 23:25:22 accepted by QA -> done
