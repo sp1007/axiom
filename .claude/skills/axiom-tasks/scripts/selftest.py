@@ -1276,6 +1276,15 @@ def test_g():
     rc, out = commit("ci: fix", "compiler/w.ax")
     check("G a ci: commit of other files passes", rc == 0, out)
 
+    write(g, "done/T020-x.md", "---\nid: T020\nci_fix: true\n---\n")
+    write(g, "done/T021-x.md", "---\nid: T021\n---\nci_fix: true\n")
+    code = ("import sys; sys.path.insert(0, %r); import ci_status as c; print([c.is_fix(s, 'done') for s in "
+            "('T020: x', 'T021: x', 'T022: x', 'ci: x', 'board: x')])" % os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, "-c", code], cwd=g, capture_output=True, text=True).stdout
+    shutil.rmtree(os.path.join(g, "done"))
+    check("G only a ci: commit or an accepted ci_fix task counts as the pushed fix of a red CI",
+          out.strip() == "[True, False, False, True, False]", out)
+
     pass_gate(g, "T010", ["compiler/a.ax"])
     stub = os.path.join(SCRIPTS, "ci_status.py")
     for code, word in ((1, "is red"), (4, "cannot be read")):

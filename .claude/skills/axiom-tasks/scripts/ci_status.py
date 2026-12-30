@@ -10,11 +10,16 @@ A branch without a finished run (new, or no pull request open yet) is judged by 
 Reads the public API without a login (60 requests an hour per address; one call here costs 1, a red run 1 more). It sends
 nothing but the repository name of `origin`.
 
-Exit codes: 0 green, 1 red, 3 no result yet (still running, cancelled by a newer push), 4 GitHub cannot be read,
+Nobody waits for a running CI: a red run whose fix is pushed (a `ci:` commit or an accepted task with `ci_fix: true`) and
+still runs counts as "no result yet", and a running CI is red as soon as one of its jobs failed.
+
+Exit codes: 0 green, 1 red, 3 no result yet (still running, cancelled by a newer push, fix on its way), 4 GitHub cannot be read,
 5 `origin` is no GitHub repository (there is no CI). `taskctl accept` refuses on 1 and 4.
 """
 import argparse
+import glob
 import json
+import os
 import re
 import subprocess
 import sys
@@ -52,6 +57,26 @@ def judge(runs):
     return "red", done[0], first_red, green, pending
 
 
+def is_fix(subject, done_dir):
+    """A commit that repairs CI: subject `ci: ...`, or the accept commit of a task with `ci_fix: true`."""
+    if subject.startswith("ci:"):
+        return True
+    m = re.match(r"(T\d+\w*): ", subject)
+    for p in glob.glob(os.path.join(done_dir, m.group(1) + "-*.md")) if m else []:
+        with open(p, encoding="utf-8") as f:
+            if re.search(r"^ci_fix:\s*true\s*$", f.read().split("\n---", 1)[0], re.M | re.I):
+                return True
+    return False
+
+
+def fix_pushed(red_sha, new_sha):
+    root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".."))
+    r = subprocess.run(["git", "log", "--format=%s", "%s..%s" % (red_sha, new_sha)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    done = os.path.join(root, "_workspaces", "tasks", "done")
+    return r.returncode == 0 and any(is_fix(s, done) for s in r.stdout.splitlines())
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="State of the GitHub CI")
     ap.add_argument("--branch", help="default: the current branch")
@@ -73,6 +98,16 @@ def main(argv=None):
                 break
         if b != "main":
             print("branch " + b)
+        if pending and last and pending["id"] < last["id"]:
+            pending = None
+        failed_jobs = [j["name"] for j in get(m.group(1), "actions/runs/%d/jobs" % pending["id"])["jobs"]
+                       if j["conclusion"] == "failure"] if pending else []
+        if failed_jobs:
+            state, last, pending = "red", pending, None
+            first_red = first_red or last
+        elif state == "red" and pending and fix_pushed(last["head_sha"], pending["head_sha"]):
+            print("CI was red at %s; its fix is pushed and runs" % last["head_sha"][:8])
+            state = "none"
         if state == "red":
             print("CI RED: " + line(last))
             print("  first red:  " + line(first_red))
@@ -85,7 +120,7 @@ def main(argv=None):
             print("CI GREEN: " + line(last))
         if pending:
             print("CI RUNNING: " + line(pending))
-        elif state == "none":
+        if state == "none" and not pending:
             print("CI: no finished run")
     except (OSError, ValueError, KeyError) as e:
         print("CI UNKNOWN: %s" % e)
