@@ -52,3 +52,4 @@ No other task does this: T799b is about small programs (`b2`), T799f and T799i a
 - 2026-12-28 19:59:59 started (attempt 1) T799w-impl
 - 2026-12-29 architect unblock: impl proved the leak is the InterpCtx arena in compiler/interp/value.ax (heap_peak 1068.8 -> 870.1 MB in snapshot, output byte-identical); paths extended with compiler/interp and compiler/interp_opt, re-run impl. QA must also cover const str computed by a comptime fn (str_bytes may point into the eval arena).
 - 2026-12-28 21:11:02 accepted by QA -> done
+- 2026-12-30 10:15:45 reconciled: nothing to commit (already in history under another subject)
