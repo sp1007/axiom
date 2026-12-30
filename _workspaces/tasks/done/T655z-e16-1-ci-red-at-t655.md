@@ -9,13 +9,13 @@ gate_model: sonnet
 depends: [T655]
 priority: 0
 ci_fix: true
-status: doing
+status: done
 attempts: 1
 paths: [compiler/backend/session.ax, compiler/backend/verify_mc, compiler/target/isa, compiler/target/desc, tests/mc/isa_table, tests/selfhost/backend, tests/selfhost/isel, tests/run/derive_bodies]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
 started: 2026-12-30 21:10:55
-agent: T655z-impl
+finished: 2026-12-30 22:00:25
 ---
 # T655z — CI red at T655
 
@@ -56,3 +56,4 @@ vector ops) fails locally next time.
 ## Log
 - 2026-12-31 architect: opened from CI red at f8bd9288 (T655); T599f accept is blocked until this lands.
 - 2026-12-30 21:10:55 started (attempt 1) T655z-impl
+- 2026-12-30 22:00:25 accepted by QA -> done
