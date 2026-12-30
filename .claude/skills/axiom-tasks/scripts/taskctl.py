@@ -23,7 +23,7 @@ per line, lists in `[a, b]`; a ` # comment` after a value is ignored; full-line 
     attempts: 0
     paths: [bootstrap/axiom0/src/lexer, tests/lex]
     ---
-Optional keys: locks (shared files, honoured like paths), needs (requirement ids consumed, see
+Optional keys: ci_fix (`true`: this priority-0 task repairs the red CI, so accept lets it through), locks (shared files, honoured like paths), needs (requirement ids consumed, see
 reqcov), timeout_min (hang limit for impl/fix, see overdue.py), unblocks, unblock_failures,
 superseded_by.
 
@@ -46,7 +46,10 @@ Commands (exit 0 ok, 1 refused/check failed, 2 usage or board error, 3 wait, 4 p
     show ID                    print the task file
     start ID [--agent NAME] [--force]  todo -> doing (refuses unfinished deps without --force)
     accept ID [--include-unlisted|--allow-unlisted]
-                               the ONLY way to close a task: checks that the last VERDICT line of
+                               the ONLY way to close a task: refuses while the CI of main is red or
+                               cannot be read (a `ci_fix: true` task with priority 0 passes) and when
+                               frozen axiom0 cannot parse the compiler with the change set
+                               (tools/axiom0_parse_check.py); checks that the last VERDICT line of
                                <ID>-qa.md is PASS, checks the change set (see commit), moves the
                                task to done and commits code + reports + board in ONE commit; if
                                the commit fails the task goes back to doing. Generated bundles are
@@ -172,6 +175,7 @@ STATES = ["todo", "doing", "done"]
 STATUSES = {"todo", "doing", "done", "blocked", "deferred", "parked"}
 DIR_STATUSES = {"todo": {"todo", "blocked", "deferred", "parked"}, "doing": {"doing"}, "done": {"done"}}
 LIST_KEYS = ("depends", "paths", "spec", "covers", "needs", "locks")
+CI_STATUS = os.path.join(HERE, "ci_status.py")
 INT_KEYS = ("priority", "attempts", "timeout_min", "unblocks", "unblock_failures")
 NO_COMMENT_KEYS = ("title",)  # prose: a '#' there is text, not a comment
 REPORTS = os.path.join(ROOT, "_workspaces", "reports")
@@ -892,7 +896,7 @@ def commit_files(files, msg, label, prestaged=()):
         print("nothing to commit")
         return None
     r = subprocess.run(["git", "commit", "-q", "-F", "-"], cwd=ROOT, input=msg, text=True,
-                       capture_output=True, encoding="utf-8")
+                       capture_output=True, encoding="utf-8", env=dict(os.environ, AXIOM_COMMIT_VIA_TASKCTL="1"))
     if r.returncode != 0:
         print(r.stdout, r.stderr)
         return False
@@ -968,8 +972,48 @@ def print_plan(files, problems, notes):
         print("REFUSED", p)
 
 
+def ci_gate(t):
+    """Owner decision 2026-12-30: nothing is accepted onto a red main; a CI that cannot be read is not green."""
+    if not os.path.isfile(CI_STATUS):
+        return
+    i, m = t["meta"]["id"], t["meta"]
+    r = subprocess.run([sys.executable, CI_STATUS], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode in (0, 3, 5):
+        return
+    out = (r.stdout + r.stderr).strip()
+    if str(m.get("ci_fix", "")).lower() == "true" and ival(m, "priority", 99) == 0:
+        print(f"{i}: CI is not green, accepted as its fix (ci_fix: true)\n{out}")
+        return
+    if r.returncode == 1:
+        die(f"{i}: accept refused: the CI of main is red; repair it first (axiom-compiler, 'CI is red'). The repair task has "
+            f"`ci_fix: true` and `priority: 0`.\n{out}", 1)
+    die(f"{i}: accept refused: the CI of main cannot be read; try again at the next tick\n{out}", 1)
+
+
+def axiom0_gate(i, files):
+    """Frozen axiom0 must still parse the compiler: checked in the snapshot (HEAD + the change set)."""
+    tool = os.path.join(ROOT, "tools", "axiom0_parse_check.py")
+    if not os.path.isfile(tool) or not any(f.startswith(("compiler/", "std/", "tests/selfhost/")) for f in files):
+        return
+    r = subprocess.run([sys.executable, tool, "--root", snap_dir(i)], cwd=ROOT, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    print((r.stdout + r.stderr).strip())
+    if r.returncode != 0:
+        die(f"{i}: accept refused: axiom0 cannot read the compiler with this change set (or the check cannot run); the "
+            "Windows bootstrap would fail. Task left in doing, nothing staged", 1)
+
+
+def ensure_hooks():
+    """Switch the repository's hooks on in this clone (.githooks/commit-msg -> commit_guard.py)."""
+    if os.path.isfile(os.path.join(ROOT, ".githooks", "commit-msg")) and \
+            not git("config", "core.hooksPath", check=False).stdout.strip():
+        git("config", "core.hooksPath", ".githooks")
+        print("git hooks of .githooks/ switched on in this clone", file=sys.stderr)
+
+
 def cmd_commit(tasks, tid, flags):
     t = get(tasks, tid)
+    ci_gate(t)
     if "--all" in flags:
         others = [i for i, x in tasks.items() if x["dir"] == "doing" and i != t["meta"]["id"]]
         if others or unblock_lock():
@@ -1002,6 +1046,7 @@ def cmd_accept(tasks, tid, flags):
     v = last_verdict(i)
     if v != "PASS":
         die(f"{i}: last VERDICT line of _workspaces/reports/{i}-qa.md is {v or 'missing'}, not PASS", 1)
+    ci_gate(t)
     st, rnd = report_status(i)
     files, problems, notes = changeset(tasks, t, "--include-unlisted" in flags, "--allow-unlisted" in flags)
     if st != "COMPLETE":
@@ -1013,6 +1058,7 @@ def cmd_accept(tasks, tid, flags):
     if touches_bundle_inputs(files):
         files, extra_pre = bundles_for_commit(tasks, t, files)
         prestaged = sorted(set(prestaged) | set(extra_pre))
+        axiom0_gate(i, files)
     else:
         print("bundles: change set cannot affect a generated bundle (spec/board/harness/Markdown only)")
     t["meta"]["status"] = "done"
@@ -1572,6 +1618,8 @@ def main(argv):
     if cmd in MUTATING and is_linked_worktree() and not os.environ.get("AXIOM_ROOT"):
         die(f"taskctl {cmd}: {ROOT} is a linked git worktree (e.g. a QA snapshot); the board is changed "
             "only from the main working tree")
+    if cmd in MUTATING:
+        ensure_hooks()
     errors = []
     tasks = load_all(errors) if cmd in ("validate", "lint") else load_all()
 

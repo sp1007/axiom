@@ -116,7 +116,8 @@ them from any directory.
      Write _workspaces/reports/<ID>-report.md (format in the axiom-tasks skill) with an exact
      "## Files changed" list (`- path` per line, every created/modified/deleted file) and, as its
      LAST line, "STATUS: COMPLETE round=0" (or "STATUS: BLOCKED <reason>"). Do not commit or push; do not
-     move task files; never edit docs/. Open questions: decide, record the rationale in the report
+     move task files; never edit docs/. Changed compiler/ or std/: run
+     `python tools/axiom0_parse_check.py --root build-snap-<ID>` before you report COMPLETE. Open questions: decide, record the rationale in the report
      (the architect turns design decisions into ADRs) — do not ask.
      Finish with "<ID> COMPLETE" or "<ID> BLOCKED: <reason>".
      ```
@@ -158,6 +159,7 @@ them from any directory.
      unlisted changed file under the task's paths → if it clearly belongs to the task, rerun with
      `--include-unlisted`; otherwise send it back to the owner agent. A failed git commit (hook) rolls
      the task back to `doing/`: fix the cause, rerun `accept`; never `--no-verify`.
+     Muse works on branch `muse` only and never pushes `main` (CLAUDE.md, "Người gác cổng").
      Then push (owner decision 2026-10-29): `git push origin $(git rev-parse --abbrev-ref HEAD)` —
      plain fast-forward only, never `--force`/`-f`/`--delete`. A rejected push (remote ahead) or a
      network/auth error is logged (`<ID> push-failed <reason>`) and retried after the next accept or
@@ -193,7 +195,8 @@ red again after it):
 3. Cause in the repository → fix it before new tasks start: a priority-0 task, or, when a running task holds the file, a
    small direct fix checked with the same steps. Add a test or guard that fails locally next time. Cause outside the
    repository (runner, network, package mirror) → log it; the next push runs CI again.
-4. Hold back `accept` of other tasks while the cause is unknown, so faults do not pile up. A test is never removed from
+4. `taskctl accept` refuses every task while CI is red or cannot be read; only the repair passes: the architect files it with
+   `ci_fix: true` and `priority: 0`. Never set `ci_fix` on another task to get it through. A test is never removed from
    the CI list and no step is weakened to get green.
 5. The incident is closed when `ci_status.py` prints `CI GREEN` for a commit that has the fix: log `ci-green <commit>`.
 
@@ -284,6 +287,11 @@ One unblock at a time, never beside a critical task, at most 2 cycles per task:
   `--full-stage1-bundle`): one stage 1 at a time, the lock is free again as soon as stage 1 is over. Put this line into
   each agent prompt; no lock by hand around a complete build, a Linux cross build or tests. The orchestrator's own checks
   come after the builds of the tasks.
+- **Never `git commit` by hand while tasks run.** Task code enters history only through `taskctl accept`; plans through
+  `taskctl commit-report`, or `git add <the named files>` and a commit that holds only `_workspaces/`, `spec/`, `.claude/`.
+  Never `git add -A`, `git add .` or `git commit -a`: they take the unfinished work of the other tasks along (e490493d). The hook
+  `.githooks/commit-msg` refuses such a commit; never bypass it with `--no-verify`. A small direct fix has the subject
+  `ci: …` or `harness: …`.
 - A charged `requeue` blocks a task at its 3rd attempt (crash loops go to the architect); `unblock`
   resets the attempt budget and is itself capped at 2 cycles per task. `start` refuses a task whose
   dependencies are not done.
@@ -299,6 +307,7 @@ One unblock at a time, never beside a critical task, at most 2 cycles per task:
 | `accept` refused | read the REFUSED lines: fix the report's Files changed, or `--include-unlisted`; never bypass |
 | Git commit fails (hook, conflict) | task is rolled back to doing; fix the cause, rerun `accept`; never `--no-verify` |
 | Done task without a commit (crash) | `taskctl.py reconcile --commit` |
+| `COMMIT REFUSED` from the hook | unstage the named files; finished task → `taskctl accept`; never `--no-verify` |
 | CI is red after a push | "CI is red": reproduce without seed and cache, fix first, add a local guard |
 | Build broken on main by a committed task | architect creates a P0 fix task (priority 0, owner = module owner); it runs alone before anything else |
 | Task parked (unblock cap) | stays parked, listed in `_workspaces/STUCK.md`; other work continues |

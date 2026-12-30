@@ -10,6 +10,7 @@ throw-away repositories under the system temp directory and drives them there:
     C  tiny boards              — wrong root, empty board, stuck, finished, guard hook
     D  generated selfhost bundles — snapshot regeneration, accept staging, REGATE, legacy
     E  fullrun — memgate bookkeeping
+    G  guards                   — commit hook, red CI, axiom0 parse check
     F  a board made on the other system (Windows <-> Linux) — foreign worktrees, lock time zones
 Run it after every change to taskctl.py, bundles.py, autopilot.py, overdue.py, reqcov.py, harness_check.py or
 .claude/hooks/guard.py. --keep leaves the temporary repositories for inspection.
@@ -1239,6 +1240,66 @@ def test_f():
         check("ci.sh converts the root for the Windows cmake", "W:/converted/bootstrap/axiom0" in out, out)
 
 
+def test_g():
+    """Guards of 2026-12-30: commit hook, red CI, axiom0 cannot read the compiler."""
+    g = new_repo("G")
+    shutil.copytree(os.path.join(REAL, ".githooks"), os.path.join(g, ".githooks"))
+    os.chmod(os.path.join(g, ".githooks", "commit-msg"), 0o755)
+    T = "_workspaces/tasks/todo/"
+    write(g, "compiler/a.ax", "a0\n")
+    write(g, "compiler/w.ax", "w0\n")
+    write(g, "tests/selfhost/demo/gen_demo_tests.py", GEN_SRC % (["a.ax"], "tests/selfhost/demo/bundle.ax"))
+    write(g, T + "T010-a.md", task("T010", 20, [], ["compiler/a.ax"]))
+    write(g, T + "T011-w.md", task("T011", 21, [], ["compiler/w.ax"]))
+    commit_all(g)
+    rc, out = tc(g, "start", "T010", "--agent", "T010-impl")
+    check("G taskctl switches the hooks of the repository on",
+          rc == 0 and sh(["git", "config", "core.hooksPath"], g)[1] == ".githooks", out)
+
+    def commit(subject, *files):
+        sh(["git", "add", "--", *files], g)
+        r = sh(["git", "commit", "-q", "-m", subject], g)
+        sh(["git", "reset", "-q"], g)
+        return r
+    write(g, "compiler/a.ax", "a1\n")
+    write(g, "compiler/w.ax", "unfinished\n")
+    write(g, T + "T012-new.md", task("T012", 22, [], ["spec/x"]))
+    rc, out = commit("arch: open T012", T + "T012-new.md", "compiler/w.ax")
+    check("G an arch: commit that takes product files along is refused and names them (e490493d)",
+          rc != 0 and "compiler/w.ax" in out and "COMMIT REFUSED" in out, out)
+    rc, out = commit("arch: open T012", T + "T012-new.md")
+    check("G an arch: commit of planning files passes", rc == 0, out)
+    rc, out = commit("T011: by hand", "compiler/w.ax")
+    check("G a task commit without taskctl is refused", rc != 0 and "compiler/w.ax" in out, out)
+    rc, out = commit("ci: fix", "compiler/a.ax")
+    check("G a ci: commit may not take files of a running task", rc != 0 and "running task T010" in out, out)
+    rc, out = commit("ci: fix", "compiler/w.ax")
+    check("G a ci: commit of other files passes", rc == 0, out)
+
+    pass_gate(g, "T010", ["compiler/a.ax"])
+    stub = os.path.join(SCRIPTS, "ci_status.py")
+    for code, word in ((1, "is red"), (4, "cannot be read")):
+        write(g, stub, "print('CI STUB')\nraise SystemExit(%d)\n" % code)
+        rc, out = tc(g, "accept", "T010")
+        check(f"G accept is refused when ci_status exits {code}",
+              rc == 1 and word in out and where(g, "T010")[0] == "doing", out)
+    p10 = os.path.join(g, "_workspaces", "tasks", "doing", "T010-a.md")
+    text = open(p10, encoding="utf-8").read()
+    write(g, os.path.relpath(p10, g), text.replace("priority: 20", "priority: 20\nci_fix: true"))
+    rc, out = tc(g, "accept", "T010")
+    check("G ci_fix without priority 0 does not pass a red CI", rc == 1, out)
+    write(g, os.path.relpath(p10, g), text.replace("priority: 20", "priority: 0\nci_fix: true"))
+    write(g, "tools/axiom0_parse_check.py", "import sys\nprint('AXIOM0-PARSE FAIL', sys.argv[2])\nsys.exit(1)\n")
+    rc, out = tc(g, "accept", "T010")
+    check("G accept is refused when axiom0 cannot read the snapshot",
+          rc == 1 and "accept refused: axiom0" in out and "build-snap-T010" in out and where(g, "T010")[0] == "doing"
+          and sh(["git", "diff", "--cached", "--name-only"], g)[1] == "", out)
+    write(g, "tools/axiom0_parse_check.py", "print('AXIOM0-PARSE OK')\n")
+    rc, out = tc(g, "accept", "T010")
+    check("G the ci_fix task is accepted on a red CI, through the commit hook",
+          rc == 0 and where(g, "T010")[0] == "done" and "compiler/a.ax" in head_files(g), out)
+
+
 def main():
     rmtree(TR)
     os.makedirs(TR)
@@ -1249,6 +1310,7 @@ def main():
     test_d()
     test_e()
     test_f()
+    test_g()
     bad = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(bad)}/{len(results)} checks passed")
     for n in bad:
@@ -1256,7 +1318,7 @@ def main():
     if "--keep" in sys.argv:
         print("kept:", TR)
     else:
-        for name in ("A", "B", "C", "D", "E", "F"):  # drop snapshot worktrees cleanly before deleting
+        for name in ("A", "B", "C", "D", "E", "F", "G"):  # drop snapshot worktrees cleanly before deleting
             sh(["git", "worktree", "prune"], os.path.join(TR, name))
         rmtree(TR)
     return 1 if bad else 0

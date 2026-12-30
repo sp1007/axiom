@@ -2,6 +2,19 @@ Xem CLAUDE.md
 
 Khi chạy trong Codex, đọc thêm [CODEX.md](CODEX.md) để chọn model và điều phối agent.
 
+## Quy tắc bắt buộc cho Muse
+
+Muse viết code, Claude là người gác cổng: chỉ Claude (hoặc chủ dự án) nhập code vào `main`. Quy trình đầy đủ: CLAUDE.md, mục "Người gác cổng".
+
+1. **Chỉ làm trên nhánh `muse`.** Không commit, push hay merge vào `main`. Đầu mỗi đợt, khi đợt trước đã được nhập: `git fetch origin`, `git switch muse` (lần đầu: `git switch -c muse origin/main`), `git merge --ff-only origin/main`, rồi `git push -u origin muse`.
+2. **Mỗi đợt 3–5 task cùng chủ đề, một pull request `muse` → `main`.** Mở dạng nháp ngay sau commit đầu tiên của đợt, để CI chạy cả Windows lẫn Linux sau mỗi lần push.
+3. **CI đỏ thì dừng nhận task mới và sửa trước.** `taskctl accept` từ chối khi CI đỏ; không đặt `ci_fix: true` cho task không phải để sửa CI.
+4. **Không để code dở lọt vào commit.** Code của task chỉ vào lịch sử qua `taskctl accept`. Cấm `git add -A`, `git add .`, `git commit -a`, `--no-verify`. Commit mở task (`arch: …`) chỉ có file trong `_workspaces/`, `spec/`, `.claude/`.
+5. **Sửa `compiler/` hoặc `std/`:** chạy `python3 tools/axiom0_parse_check.py --root build-snap-<ID>` trước khi báo xong (cần `clang` hoặc `gcc`).
+6. **Ghi rõ phần chưa kiểm được.** Test bị bỏ qua trên Linux không phải là PASS. Test cũ bị sửa, mục mới trong `tests/windows-only.list`, golden, baseline hay ngưỡng bị đổi: liệt kê từng cái kèm lý do trong mô tả pull request.
+7. **Không tự đóng gate phase (T3NN).**
+8. **Hết đợt thì dừng:** bỏ trạng thái nháp, báo chủ dự án gọi Claude duyệt, không bắt đầu đợt mới. Bị trả lại thì sửa trên cùng nhánh trước khi nhận task mới.
+
 ## Quy tắc chọn model khi chạy trong Antigravity
 
 Do các model Gemini 4 dùng chung bể quota trong khi dự án đã có đặc tả (`SPEC-*`/`ADR-*`), oracle và bộ kiểm định tự động chặt chẽ, áp dụng phân tầng 3 mức để tối ưu chất lượng/quota:

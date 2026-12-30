@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""State of the public GitHub CI of `main` (owner rule 2026-12-25: look at CI after every push).
+"""State of the public GitHub CI of the current branch (owner rule 2026-12-25: look at CI after every push).
 
     python ci_status.py            one summary line, then the failed step of a red run
     python ci_status.py --sha X    the run of commit X only
+    python ci_status.py --branch B another branch than the current one
+
+A branch without a finished run (new, or no pull request open yet) is judged by `main`.
 
 Reads the public API without a login (60 requests an hour per address; one call here costs 1, a red run 1 more). It sends
 nothing but the repository name of `origin`.
 
-Exit codes: 0 green, 1 red, 3 no result yet (still running, cancelled by a newer push), 4 GitHub cannot be read.
+Exit codes: 0 green, 1 red, 3 no result yet (still running, cancelled by a newer push), 4 GitHub cannot be read,
+5 `origin` is no GitHub repository (there is no CI). `taskctl accept` refuses on 1 and 4.
 """
 import argparse
 import json
 import re
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 
 API = "https://api.github.com/repos/%s/%s"
@@ -48,18 +53,26 @@ def judge(runs):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="State of the GitHub CI of main")
+    ap = argparse.ArgumentParser(description="State of the GitHub CI")
+    ap.add_argument("--branch", help="default: the current branch")
     ap.add_argument("--sha", help="only the run of this commit (a prefix is enough)")
     args = ap.parse_args(argv)
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     m = re.search(r"github\.com[:/](.+?)(?:\.git)?/?$", url)
     if not m:
         print("CI UNKNOWN: origin is not a GitHub repository")
-        return 4
+        return 5
     try:
-        runs = get(m.group(1), "actions/runs?branch=main&per_page=50")["workflow_runs"]
-        runs = [r for r in runs if r["name"] == "CI" and (not args.sha or r["head_sha"].startswith(args.sha))]
-        state, last, first_red, green, pending = judge(runs)
+        here = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+        branch = args.branch or (here if here not in ("", "HEAD") else "main")
+        for b in dict.fromkeys((branch, "main")):
+            runs = get(m.group(1), "actions/runs?branch=%s&per_page=50" % urllib.parse.quote(b, safe=""))["workflow_runs"]
+            runs = [r for r in runs if r["name"] == "CI" and (not args.sha or r["head_sha"].startswith(args.sha))]
+            state, last, first_red, green, pending = judge(runs)
+            if state != "none" or pending and args.sha:
+                break
+        if b != "main":
+            print("branch " + b)
         if state == "red":
             print("CI RED: " + line(last))
             print("  first red:  " + line(first_red))

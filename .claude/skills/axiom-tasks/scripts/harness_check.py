@@ -334,6 +334,8 @@ for pat in ("_workspaces/locks/", "_workspaces/autopilot.json", "build-*/"):
 # --- stray _workspaces trees (a script run from the wrong cwd) --------------------
 for d, dirs, _ in os.walk(ROOT):
     dirs[:] = sorted(x for x in dirs if x not in (".git", "docs", "node_modules") and not x.startswith("build"))
+    if os.path.normpath(d) == os.path.normpath(os.path.join(ROOT, "_workspaces")):
+        dirs[:] = [x for x in dirs if x != "artifacts"]  # git-ignored caches, more than 100 000 directories
     if d.count(os.sep) - ROOT.count(os.sep) > 5:
         dirs[:] = []
         continue
@@ -389,6 +391,14 @@ for d, _, fs in sorted(os.walk(os.path.join(ROOT, "_workspaces", "tasks"))):
     for f in sorted(fs):
         if re.search(r"hello world", open(os.path.join(d, f), encoding="utf-8").read(), re.I):
             p(f"'hello world' in task {f} — use 'Xin chào thế giới'")
+
+# owner decision 2026-12-30: unfinished task work is refused at `git commit`
+hook = subprocess.run(["git", "ls-files", "-s", ".githooks/commit-msg"], cwd=ROOT, capture_output=True, text=True).stdout
+if hook and not hook.startswith("100755"):
+    p(".githooks/commit-msg is not executable in git (Linux ignores it): git update-index --chmod=+x .githooks/commit-msg")
+hooks_path = subprocess.run(["git", "config", "core.hooksPath"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+if hook and not os.environ.get("CI") and hooks_path != ".githooks":
+    p(f"core.hooksPath is {hooks_path!r}: run `git config core.hooksPath .githooks`")
 
 for x in warns:
     print("WARN", x)
