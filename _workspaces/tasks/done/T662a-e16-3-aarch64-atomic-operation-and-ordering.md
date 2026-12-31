@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T662]
 priority: 105
-status: todo
-attempts: 0
-paths: [compiler/target/aarch64/isel, compiler/target/isa, tests/mc/aarch64_isel]
+status: done
+attempts: 1
+paths: [compiler/target/aarch64/isel, compiler/target/isa, tests/mc/aarch64_isel, tests/mc/isa_table]
 spec: [spec/SPEC-83-aarch64-linux.md]
 covers: []
+started: 2026-12-31 20:04:48
+finished: 2026-12-31 20:30:06
 ---
 # T662a — E16.3 — AArch64 atomic selection carries the operation and the memory ordering
 
@@ -43,3 +45,7 @@ too; the review changed that to `A64_SEL_NO_OPCODE`.
 
 ## Log
 - 2026-12-31 created by the review of T662
+- 2026-12-31 20:04:48 started (attempt 1) T662a-impl
+
+- 2027-01-01 architect: paths extended tests/mc/isa_table per BLOCKED round 0.
+- 2026-12-31 20:30:06 accepted by QA -> done

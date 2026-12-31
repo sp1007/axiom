@@ -42,6 +42,7 @@ EXPECTED_STDOUT = (
     "probe[a64-plans] ok\n"
     "probe[a64-frames] ok\n"
     "probe[a64-select] ok\n"
+    "probe[a64-atomic] ok\n"
     "probe[a64-verify] ok\n"
     "AARCH64-ISEL-PROBE-PASS\n"
 )
