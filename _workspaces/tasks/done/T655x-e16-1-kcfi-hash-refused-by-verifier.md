@@ -9,11 +9,13 @@ gate_model: sonnet
 depends: [T655]
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/target/x64/isel.ax, compiler/target/isa/mod.ax, compiler/backend/verify_mc, compiler/backend/session.ax, tests/run/hardened, tests/ci-hosted-linux.list]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
+started: 2026-12-31 03:19:19
+finished: 2026-12-31 03:41:05
 ---
 # T655x — E16.1 — CI red on Windows since T655: the Machine IR verifier refuses a KCFI hash of 0x80000000 or more
 
@@ -43,3 +45,5 @@ Cause: the hash is a `u32`; `compiler/target/x64/isel.ax` stores it with `kh as 
 
 ## Log
 - 2026-12-31 created by the review of branch `muse`
+- 2026-12-31 03:19:19 started (attempt 1) T655x-impl
+- 2026-12-31 03:41:05 accepted by QA -> done
