@@ -96,6 +96,10 @@ pub const LOC_STACK: u8 = 1u8
 pub const LOC_INDIRECT: u8 = 2u8
 pub const LOC_PAIR: u8 = 3u8
 pub const LOC_NONE: u8 = 4u8
+// Split between one register (reg, first 8 bytes) and the stack
+// (stack_offset, remaining bytes): RISC-V LP64D 16-byte value with one
+// argument register left.
+pub const LOC_SPLIT: u8 = 5u8
 
 pub const ABI_OK: u8 = 0u8
 pub const ABI_UNKNOWN_CONV: u8 = 1u8
@@ -200,6 +204,10 @@ fn loc_stack(offset: u32, size: u16) -> AbiLoc {
 
 fn loc_indirect(reg: i32, size: u16) -> AbiLoc {
     AbiLoc { kind: LOC_INDIRECT, reg: reg, reg2: ABI_REG_NONE, stack_offset: 0u32, size: size }
+}
+
+fn loc_split(reg: i32, offset: u32, size: u16) -> AbiLoc {
+    AbiLoc { kind: LOC_SPLIT, reg: reg, reg2: ABI_REG_NONE, stack_offset: offset, size: size }
 }
 
 // The declarative table. Register ids are RegisterFile ids from
@@ -370,7 +378,11 @@ pub fn call_conv_classify(conv_id: u8, params: [16]ParamDesc, count: usize, sret
             // Win64: position decides the register; floats use the XMM of the
             // same position, aggregates travel by pointer unless 1/2/4/8.
             if (slot) < 4 {
-                if p.kind == PARAM_FLOAT || p.kind == PARAM_VECTOR {
+                if p.kind == PARAM_VECTOR && (p.size) > 8u16 {
+                    // Win64 C ABI: a 16-byte vector travels by reference
+                    // (pointer in the position's GPR), unlike __vectorcall.
+                    loc = loc_indirect(desc.gpr_args[slot], p.size)
+                } else if p.kind == PARAM_FLOAT || p.kind == PARAM_VECTOR {
                     loc = loc_reg(desc.fpr_args[slot], p.size)
                 } else if p.kind == PARAM_AGGREGATE && !is_power_of_two(p.size) {
                     loc = loc_indirect(desc.gpr_args[slot], p.size)
@@ -379,7 +391,7 @@ pub fn call_conv_classify(conv_id: u8, params: [16]ParamDesc, count: usize, sret
                 }
             } else {
                 let off = align_up(stack, 8u32)
-                if p.kind == PARAM_AGGREGATE && !is_power_of_two(p.size) {
+                if (p.kind == PARAM_AGGREGATE && !is_power_of_two(p.size)) || (p.kind == PARAM_VECTOR && (p.size) > 8u16) {
                     loc = AbiLoc { kind: LOC_INDIRECT, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: off, size: p.size }
                 } else {
                     loc = loc_stack(off, p.size)
@@ -402,28 +414,50 @@ pub fn call_conv_classify(conv_id: u8, params: [16]ParamDesc, count: usize, sret
                 loc = loc_reg(desc.fpr_args[fpr_next], p.size)
                 fpr_next = fpr_next + 1
             } else {
-                let off = align_up(stack, 8u32)
+                // A 16-byte vector on the stack keeps its natural size and
+                // alignment (SysV/AAPCS64); Darwin packs small stack
+                // arguments at natural alignment, the rest use 8-byte slots.
+                let slot_align = if desc.id == CALL_CONV_AAPCS64_DARWIN { p.align as u32 } else if (p.align) > 8u16 { p.align as u32 } else { 8u32 }
+                let off = align_up(stack, slot_align)
                 loc = loc_stack(off, p.size)
-                stack = off + 8u32
+                stack = off + align_up(p.size as u32, slot_align)
+                if desc.aggregate_strategy == AGG_AAPCS64_HFA_2REG {
+                    // AAPCS64 stage C: NSRN = 8 once an argument is stacked.
+                    fpr_next = desc.fpr_arg_count as usize
+                }
             }
         } else if p.kind == PARAM_INT {
+            // A 16-byte aligned integer pair starts at an even register on
+            // AAPCS64 (not on Darwin).
+            if (p.size) > 8u16 && (p.align) >= 16u16 && desc.aggregate_strategy == AGG_AAPCS64_HFA_2REG && desc.id != CALL_CONV_AAPCS64_DARWIN && (gpr_next % 2) == 1 {
+                gpr_next = gpr_next + 1
+            }
             if (p.size) > 8u16 && (gpr_next + 1) < (desc.gpr_arg_count as usize) {
                 loc = loc_pair(desc.gpr_args[gpr_next], desc.gpr_args[gpr_next + 1], p.size)
                 gpr_next = gpr_next + 2
+            } else if (p.size) > 8u16 && (p.size) <= 16u16 && desc.aggregate_strategy == AGG_RISCV_TWO_XLEN && (gpr_next + 1) == (desc.gpr_arg_count as usize) {
+                let off = align_up(stack, 8u32)
+                loc = loc_split(desc.gpr_args[gpr_next], off, p.size)
+                gpr_next = gpr_next + 1
+                stack = off + 8u32
             } else if (gpr_next) < (desc.gpr_arg_count as usize) && (p.size) <= 8u16 {
                 loc = loc_reg(desc.gpr_args[gpr_next], p.size)
                 gpr_next = gpr_next + 1
             } else {
-                let off = align_up(stack, 8u32)
+                let slot_align = if desc.id == CALL_CONV_AAPCS64_DARWIN { p.align as u32 } else if (p.align) > 8u16 { p.align as u32 } else { 8u32 }
+                let off = align_up(stack, slot_align)
                 loc = loc_stack(off, p.size)
-                stack = off + align_up(p.size as u32, 8u32)
+                stack = off + align_up(p.size as u32, slot_align)
+                if desc.aggregate_strategy == AGG_AAPCS64_HFA_2REG {
+                    gpr_next = desc.gpr_arg_count as usize
+                }
             }
         } else {
             // Aggregate, per strategy.
             if desc.aggregate_strategy == AGG_SYSV64_EIGHTBYTE {
                 let memory = (p.size) > 16u16 || p.class0 == EIGHTBYTE_MEMORY || p.class1 == EIGHTBYTE_MEMORY
                 if memory {
-                    let off = align_up(stack, 8u32)
+                    let off = align_up(stack, if (p.align) > 8u16 { p.align as u32 } else { 8u32 })
                     loc = loc_stack(off, p.size)
                     stack = off + align_up(p.size as u32, 8u32)
                 } else {
@@ -452,7 +486,7 @@ pub fn call_conv_classify(conv_id: u8, params: [16]ParamDesc, count: usize, sret
                             loc = loc_reg(first, p.size)
                         }
                     } else {
-                        let off = align_up(stack, 8u32)
+                        let off = align_up(stack, if (p.align) > 8u16 { p.align as u32 } else { 8u32 })
                         loc = loc_stack(off, p.size)
                         stack = off + align_up(p.size as u32, 8u32)
                     }
@@ -467,7 +501,12 @@ pub fn call_conv_classify(conv_id: u8, params: [16]ParamDesc, count: usize, sret
                     } else {
                         loc = loc_pair(first, second, p.size)
                     }
-                } else if p.hfa_count == 0u8 && (p.size) <= 16u16 && (gpr_next + 1) < (desc.gpr_arg_count as usize) {
+                } else if p.hfa_count == 0u8 && (p.size) <= 16u16 && (gpr_next + (if (p.size) <= 8u16 { 1usize } else { 2usize })) <= (desc.gpr_arg_count as usize) && !((p.size) > 8u16 && (p.align) >= 16u16 && desc.id != CALL_CONV_AAPCS64_DARWIN && (gpr_next % 2) == 1 && (gpr_next + 3) > (desc.gpr_arg_count as usize)) {
+                    // An aggregate of at most 8 bytes takes the last free
+                    // register (X7) too; a 16-byte aligned pair starts even.
+                    if (p.size) > 8u16 && (p.align) >= 16u16 && desc.id != CALL_CONV_AAPCS64_DARWIN && (gpr_next % 2) == 1 {
+                        gpr_next = gpr_next + 1
+                    }
                     if (p.size) <= 8u16 {
                         loc = loc_reg(desc.gpr_args[gpr_next], p.size)
                         gpr_next = gpr_next + 1
@@ -487,28 +526,79 @@ pub fn call_conv_classify(conv_id: u8, params: [16]ParamDesc, count: usize, sret
                         stack = off + 8u32
                     }
                 } else {
-                    let slot_align = if desc.id == CALL_CONV_AAPCS64_DARWIN { p.align as u32 } else { 8u32 }
+                    let slot_align = if desc.id == CALL_CONV_AAPCS64_DARWIN { p.align as u32 } else if (p.align) > 8u16 { p.align as u32 } else { 8u32 }
                     let off = align_up(stack, slot_align)
                     loc = loc_stack(off, p.size)
                     stack = off + align_up(p.size as u32, slot_align)
+                    // Stage C closes the register file the argument
+                    // belonged to: NGRN = 8 or NSRN = 8.
+                    if p.hfa_count >= 1u8 {
+                        fpr_next = desc.fpr_arg_count as usize
+                    } else {
+                        gpr_next = desc.gpr_arg_count as usize
+                    }
                 }
             } else {
-                // RISC-V two-XLEN: aggregates up to 16 bytes in one/two GPRs
-                // (a float member may use an FPR, simplified to GPR pair),
-                // larger by reference.
-                if (p.size) <= 8u16 && (gpr_next) < (desc.gpr_arg_count as usize) {
+                // RISC-V LP64D: aggregates up to 16 bytes in registers,
+                // larger by reference. class0/class1 mark float members:
+                // EIGHTBYTE_SSE in class0 (and class1 for a second member
+                // or a second 8-byte half) travels in FPRs when every
+                // needed register is free, else the value is passed as
+                // integer bits in GPRs / on the stack. A 16-byte integer
+                // value with one GPR left splits between it and the stack.
+                let want_fpr0 = p.class0 == EIGHTBYTE_SSE
+                let want_fpr1 = p.class1 == EIGHTBYTE_SSE
+                if (p.size) <= 8u16 && want_fpr0 && want_fpr1 && (fpr_next + 2) <= (desc.fpr_arg_count as usize) {
+                    loc = loc_pair(desc.fpr_args[fpr_next], desc.fpr_args[fpr_next + 1], p.size)
+                    fpr_next = fpr_next + 2
+                } else if (p.size) <= 8u16 && want_fpr0 && p.class1 == EIGHTBYTE_INTEGER && (fpr_next) < (desc.fpr_arg_count as usize) && (gpr_next) < (desc.gpr_arg_count as usize) {
+                    // {float,int}: float member in an FPR, int member in a
+                    // GPR, in member order (clang riscv64-linux-gnu).
+                    loc = loc_pair(desc.fpr_args[fpr_next], desc.gpr_args[gpr_next], p.size)
+                    fpr_next = fpr_next + 1
+                    gpr_next = gpr_next + 1
+                } else if (p.size) <= 8u16 && p.class0 == EIGHTBYTE_INTEGER && want_fpr1 && (gpr_next) < (desc.gpr_arg_count as usize) && (fpr_next) < (desc.fpr_arg_count as usize) {
+                    // {int,float}: int member in a GPR, float member in an
+                    // FPR, in member order.
+                    loc = loc_pair(desc.gpr_args[gpr_next], desc.fpr_args[fpr_next], p.size)
+                    gpr_next = gpr_next + 1
+                    fpr_next = fpr_next + 1
+                } else if (p.size) <= 8u16 && want_fpr0 && !want_fpr1 && (fpr_next) < (desc.fpr_arg_count as usize) && p.class1 == EIGHTBYTE_NONE {
+                    loc = loc_reg(desc.fpr_args[fpr_next], p.size)
+                    fpr_next = fpr_next + 1
+                } else if (p.size) > 8u16 && (p.size) <= 16u16 && want_fpr0 && want_fpr1 && (fpr_next + 2) <= (desc.fpr_arg_count as usize) {
+                    loc = loc_pair(desc.fpr_args[fpr_next], desc.fpr_args[fpr_next + 1], p.size)
+                    fpr_next = fpr_next + 2
+                } else if (p.size) > 8u16 && (p.size) <= 16u16 && want_fpr0 && !want_fpr1 && (fpr_next) < (desc.fpr_arg_count as usize) && (gpr_next) < (desc.gpr_arg_count as usize) {
+                    loc = loc_pair(desc.fpr_args[fpr_next], desc.gpr_args[gpr_next], p.size)
+                    fpr_next = fpr_next + 1
+                    gpr_next = gpr_next + 1
+                } else if (p.size) > 8u16 && (p.size) <= 16u16 && !want_fpr0 && want_fpr1 && (gpr_next) < (desc.gpr_arg_count as usize) && (fpr_next) < (desc.fpr_arg_count as usize) {
+                    loc = loc_pair(desc.gpr_args[gpr_next], desc.fpr_args[fpr_next], p.size)
+                    gpr_next = gpr_next + 1
+                    fpr_next = fpr_next + 1
+                } else if (p.size) <= 8u16 && (gpr_next) < (desc.gpr_arg_count as usize) {
                     loc = loc_reg(desc.gpr_args[gpr_next], p.size)
                     gpr_next = gpr_next + 1
                 } else if (p.size) <= 16u16 && (gpr_next + 1) < (desc.gpr_arg_count as usize) {
                     loc = loc_pair(desc.gpr_args[gpr_next], desc.gpr_args[gpr_next + 1], p.size)
                     gpr_next = gpr_next + 2
-                } else if (gpr_next) < (desc.gpr_arg_count as usize) {
+                } else if (p.size) <= 16u16 && (gpr_next + 1) == (desc.gpr_arg_count as usize) {
+                    let off = align_up(stack, 8u32)
+                    loc = loc_split(desc.gpr_args[gpr_next], off, p.size)
+                    gpr_next = gpr_next + 1
+                    stack = off + 8u32
+                } else if (p.size) > 16u16 && (gpr_next) < (desc.gpr_arg_count as usize) {
                     loc = loc_indirect(desc.gpr_args[gpr_next], p.size)
                     gpr_next = gpr_next + 1
-                } else {
+                } else if (p.size) > 16u16 {
                     let off = align_up(stack, 8u32)
                     loc = AbiLoc { kind: LOC_INDIRECT, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: off, size: p.size }
                     stack = off + 8u32
+                } else {
+                    let off = align_up(stack, 8u32)
+                    loc = loc_stack(off, p.size)
+                    stack = off + align_up(p.size as u32, 8u32)
                 }
             }
         }
