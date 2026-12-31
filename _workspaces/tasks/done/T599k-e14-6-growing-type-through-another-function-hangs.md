@@ -8,13 +8,13 @@ model: opus
 gate_model: opus
 depends: [T599j]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [compiler/traits, compiler/types/check, compiler/typeck_traits, tests/ui/compiler_ends, tests/run/checker_limits]
 spec: [spec/diagnostics.md]
 covers: []
 started: 2026-12-31 21:55:13
-agent: T599k-impl
+finished: 2026-12-31 23:04:30
 ---
 # T599k — E14.6 — A type that grows through an associated type hangs when another generic function stands between
 
@@ -41,3 +41,4 @@ known only for the impl that is really selected.
 
 ## Log
 - 2026-12-31 21:55:13 started (attempt 1) T599k-impl
+- 2026-12-31 23:04:30 accepted by QA -> done
