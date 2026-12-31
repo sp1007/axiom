@@ -31,6 +31,17 @@ use compiler.target.isa.OP_A64_CSEL
 use compiler.target.isa.OP_A64_LDR_R_M
 use compiler.target.isa.OP_A64_STR_M_R
 use compiler.target.isa.OP_A64_LDADD
+use compiler.target.isa.OP_A64_LDCLR
+use compiler.target.isa.OP_A64_LDSET
+use compiler.target.isa.OP_A64_LDEOR
+use compiler.target.isa.OP_A64_SWP
+use compiler.target.isa.OP_A64_LDSMAX
+use compiler.target.isa.OP_A64_LDUMAX
+use compiler.target.isa.OP_A64_LDSMIN
+use compiler.target.isa.OP_A64_LDUMIN
+use compiler.target.isa.OP_A64_CAS
+use compiler.target.isa.OP_A64_LDXR
+use compiler.target.isa.OP_A64_STXR
 use compiler.target.isa.OP_A64_LDAXR
 use compiler.target.isa.OP_A64_STLXR
 use compiler.target.isa.OP_A64_DMB
@@ -606,6 +617,61 @@ pub fn a64_neon_split_count(vector_bits: u16) -> usize {
     ((vector_bits + 127u16) / 128u16) as usize
 }
 
+// RMW operation kind carried by the query (AXS-A64-034/035): selection
+// must never answer one operation with another operation's instruction.
+pub const A64_RMW_NONE: u8 = 0u8
+pub const A64_RMW_ADD: u8 = 1u8
+pub const A64_RMW_SUB: u8 = 2u8
+pub const A64_RMW_AND: u8 = 3u8
+pub const A64_RMW_OR: u8 = 4u8
+pub const A64_RMW_XOR: u8 = 5u8
+pub const A64_RMW_SWAP: u8 = 6u8
+pub const A64_RMW_SMAX: u8 = 7u8
+pub const A64_RMW_UMAX: u8 = 8u8
+pub const A64_RMW_SMIN: u8 = 9u8
+pub const A64_RMW_UMIN: u8 = 10u8
+
+// Operand preparation the caller applies before the selected instruction:
+// fetch_sub negates into LDADD, fetch_and inverts (MVN) into LDCLR.
+pub const A64_OPERAND_AS_IS: u8 = 0u8
+pub const A64_OPERAND_NEGATE: u8 = 1u8
+pub const A64_OPERAND_INVERT: u8 = 2u8
+
+// Acquire/release parts of an ordering (LSE A/L suffixes; LDAXR/STLXR
+// selection in the LL/SC loop). Unknown orderings return 2 (cannot
+// decide) so callers reject instead of silently relaxing.
+pub fn a64_ordering_acquire(ordering: u8) -> u8 {
+    if ordering == ORDER_ACQUIRE || ordering == ORDER_ACQ_REL || ordering == ORDER_SEQ_CST { return 1u8 }
+    if ordering == ORDER_RELAXED || ordering == ORDER_RELEASE { return 0u8 }
+    2u8
+}
+
+pub fn a64_ordering_release(ordering: u8) -> u8 {
+    if ordering == ORDER_RELEASE || ordering == ORDER_ACQ_REL || ordering == ORDER_SEQ_CST { return 1u8 }
+    if ordering == ORDER_RELAXED || ordering == ORDER_ACQUIRE { return 0u8 }
+    2u8
+}
+
+// LSE opcode for an RMW kind, 0 when the kind is not an RMW operation.
+pub fn a64_lse_opcode(rmw_kind: u8) -> u16 {
+    if rmw_kind == A64_RMW_ADD || rmw_kind == A64_RMW_SUB { return OP_A64_LDADD }
+    if rmw_kind == A64_RMW_AND { return OP_A64_LDCLR }
+    if rmw_kind == A64_RMW_OR { return OP_A64_LDSET }
+    if rmw_kind == A64_RMW_XOR { return OP_A64_LDEOR }
+    if rmw_kind == A64_RMW_SWAP { return OP_A64_SWP }
+    if rmw_kind == A64_RMW_SMAX { return OP_A64_LDSMAX }
+    if rmw_kind == A64_RMW_UMAX { return OP_A64_LDUMAX }
+    if rmw_kind == A64_RMW_SMIN { return OP_A64_LDSMIN }
+    if rmw_kind == A64_RMW_UMIN { return OP_A64_LDUMIN }
+    0u16
+}
+
+pub fn a64_rmw_operand_transform(rmw_kind: u8) -> u8 {
+    if rmw_kind == A64_RMW_SUB { return A64_OPERAND_NEGATE }
+    if rmw_kind == A64_RMW_AND { return A64_OPERAND_INVERT }
+    A64_OPERAND_AS_IS
+}
+
 // --- Instruction selection over the IsaTable ---
 
 pub const A64_SEL_OK: u8 = 0u8
@@ -622,6 +688,7 @@ pub struct A64SelectQuery {
     pub is_atomic: bool,
     pub is_volatile: bool,
     pub ordering: u8,
+    pub rmw_kind: u8,
     pub overflow_checked: bool,
     pub enabled_features: u64,
     pub explicit_fma: bool,
@@ -637,6 +704,12 @@ pub struct A64SelectResult {
     pub opcode: u16,
     pub expansion_rule: u8,
     pub atomic_form: u8,
+    // Ordering parts actually selected: LSE A/L suffixes, or the
+    // LDAXR/STLXR halves of an LL/SC loop (store_opcode). 0/0 relaxed.
+    pub acquire: bool,
+    pub release: bool,
+    pub operand_transform: u8,
+    pub store_opcode: u16,
 }
 
 pub fn a64_select_query(semantic_op: u16) -> A64SelectQuery {
@@ -648,6 +721,7 @@ pub fn a64_select_query(semantic_op: u16) -> A64SelectQuery {
         is_atomic: false,
         is_volatile: false,
         ordering: ORDER_SEQ_CST,
+        rmw_kind: A64_RMW_NONE,
         overflow_checked: false,
         enabled_features: FEAT_A64_NEON | FEAT_A64_FP,
         explicit_fma: false,
@@ -656,7 +730,7 @@ pub fn a64_select_query(semantic_op: u16) -> A64SelectQuery {
 }
 
 fn sel_result(status: u8, opcode: u16, expansion: u8, form: u8) -> A64SelectResult {
-    A64SelectResult { status: status, opcode: opcode, expansion_rule: expansion, atomic_form: form }
+    A64SelectResult { status: status, opcode: opcode, expansion_rule: expansion, atomic_form: form, acquire: false, release: false, operand_transform: A64_OPERAND_AS_IS, store_opcode: 0u16 }
 }
 
 // Select one LIR operation. The legalizer decides legality/expansion
@@ -688,16 +762,39 @@ pub fn a64_select(q: A64SelectQuery) -> A64SelectResult {
         if form == A64_ATOMIC_REJECT {
             return sel_result(A64_SEL_REJECT, 0u16, lr.expansion_rule, form)
         }
-        if form == A64_ATOMIC_LSE && q.semantic_op == LIR_OP_ATOMIC_CAS {
-            // CAS* has no IsaTable row yet; LDADD would add instead of compare.
-            return sel_result(A64_SEL_NO_OPCODE, 0u16, lr.expansion_rule, form)
+        let acq = a64_ordering_acquire(q.ordering)
+        let rel = a64_ordering_release(q.ordering)
+        if acq == 2u8 || rel == 2u8 {
+            return sel_result(A64_SEL_REJECT, 0u16, lr.expansion_rule, A64_ATOMIC_REJECT)
         }
-        if form == A64_ATOMIC_LSE {
-            return sel_result(A64_SEL_OK, OP_A64_LDADD, lr.expansion_rule, form)
-        }
-        if form == A64_ATOMIC_LL_SC {
-            // LDAXR/STLXR pair; the loop shape is the caller's expansion.
-            return sel_result(A64_SEL_EXPAND, OP_A64_LDAXR, lr.expansion_rule, form)
+        if is_rmw {
+            // The operation kind must be known and match the semantic op;
+            // guessing LDADD would silently change the operation.
+            if q.semantic_op == LIR_OP_ATOMIC_RMW && a64_lse_opcode(q.rmw_kind) == 0u16 {
+                return sel_result(A64_SEL_REJECT, 0u16, lr.expansion_rule, A64_ATOMIC_REJECT)
+            }
+            if q.semantic_op == LIR_OP_ATOMIC_CAS && q.rmw_kind != A64_RMW_NONE {
+                return sel_result(A64_SEL_REJECT, 0u16, lr.expansion_rule, A64_ATOMIC_REJECT)
+            }
+            let mut r = sel_result(A64_SEL_OK, 0u16, lr.expansion_rule, form)
+            r.acquire = acq == 1u8
+            r.release = rel == 1u8
+            r.operand_transform = a64_rmw_operand_transform(q.rmw_kind)
+            if form == A64_ATOMIC_LSE {
+                if q.semantic_op == LIR_OP_ATOMIC_CAS {
+                    r.opcode = OP_A64_CAS
+                } else {
+                    r.opcode = a64_lse_opcode(q.rmw_kind)
+                }
+                return r
+            }
+            // LL/SC loop (AXS-A64-034): plain or acquire load-exclusive,
+            // plain or release store-exclusive, per the ordering parts.
+            r.status = A64_SEL_EXPAND
+            r.opcode = if r.acquire { OP_A64_LDAXR } else { OP_A64_LDXR }
+            r.store_opcode = if r.release { OP_A64_STLXR } else { OP_A64_STXR }
+            r.operand_transform = A64_OPERAND_AS_IS
+            return r
         }
         // Plain/LDAR/STLR/LDAPR load-store forms have no IsaTable row yet.
         return sel_result(A64_SEL_NO_OPCODE, 0u16, lr.expansion_rule, form)
@@ -805,6 +902,20 @@ pub fn a64_emit_stlxr(status_w: i32, src: i32, base: i32) -> MachineInstr {
 
 pub fn a64_emit_ldadd(src: i32, dst: i32, base: i32) -> MachineInstr {
     mc_instr3(OP_A64_LDADD, mc_reg(src), mc_reg(dst), mc_mem(base, -1, 1u8, 0, ADDR_A64_BASE_DISP))
+}
+
+pub fn a64_emit_ldxr(dst: i32, base: i32) -> MachineInstr {
+    mc_instr2(OP_A64_LDXR, mc_reg(dst), mc_mem(base, -1, 1u8, 0, ADDR_A64_BASE_DISP))
+}
+
+pub fn a64_emit_stxr(status_w: i32, src: i32, base: i32) -> MachineInstr {
+    mc_instr3(OP_A64_STXR, mc_reg(status_w), mc_reg(src), mc_mem(base, -1, 1u8, 0, ADDR_A64_BASE_DISP))
+}
+
+// Any LSE RMW/CAS opcode from a64_select; the A/L ordering suffixes are
+// encoding bits the T663 encoder takes from the select result.
+pub fn a64_emit_lse(opcode: u16, src: i32, dst: i32, base: i32) -> MachineInstr {
+    mc_instr3(opcode, mc_reg(src), mc_reg(dst), mc_mem(base, -1, 1u8, 0, ADDR_A64_BASE_DISP))
 }
 
 // Division guard plan (AXS-A64-027): hardware SDIV/UDIV never trap, so a

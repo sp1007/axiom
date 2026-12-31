@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T066, T313, T655, T657]
 priority: 101
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/x64/pic, compiler/obj/elf_dyn, tests/obj/elf_dyn, tests/selfhost/encode, tests/selfhost/obj, .gitignore, tests/selfhost/generated-files.txt]
 spec: [spec/SPEC-82-linux-elf-dynamic.md, 0192, 0197, tasks/0563]
 covers: [REQ-TGT-066, REQ-TGT-067, REQ-TGT-068, REQ-TGT-145, REQ-TGT-146]
 started: 2026-12-31 13:47:27
-agent: T658-impl
+finished: 2026-12-31 19:10:27
 ---
 # T658 — E16.2 — PIC/PIE codegen, GOT/PLT lowering, ELF dynamic sections (.dynsym/.gnu.hash/.dynamic) & RELRO
 
@@ -45,3 +45,4 @@ Implement position-independent (`PIC`/`PIE`) x86-64 code generation, `GOT`/`PLT`
 - 2026-12-31 13:47:27 started (attempt 1) T658-impl
 
 - 2026-12-31 architect: paths extended .gitignore/generated-files.txt per QA FAIL round 0.
+- 2026-12-31 19:10:27 accepted by QA -> done

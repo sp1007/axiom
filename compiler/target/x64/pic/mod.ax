@@ -1,0 +1,184 @@
+// Axiom Compiler — x86-64 PIC/PIE lowering (compiler/target/x64/pic, T658)
+// SPEC-82 AXS-ELFD-011..015, -020, -021: RIP-relative local addressing,
+// GOTPCREL indirect loads for external/preemptible symbols (function
+// addresses included, so identity is preserved), PLT32 calls, TLS
+// Initial-Exec/General-Dynamic sequences, and mov->lea GOT relaxation.
+// Emits instruction bytes plus a symbolic relocation descriptor; ELF
+// serialization lives in compiler/obj/elf_dyn.
+module compiler.target.x64.pic
+
+use compiler.obj.coff.CoffBuf
+use compiler.obj.coff.coff_buf_put_u8
+use compiler.obj.coff.coff_buf_put_u32
+
+pub const PIC_OK: u32 = 0u32;
+pub const PIC_ERR_BAD_REG: u32 = 1u32;
+pub const PIC_ERR_OUT_OF_RANGE: u32 = 2u32;
+pub const PIC_ERR_NOT_RELAXABLE: u32 = 3u32;
+
+pub const PIC_RELOC_PC32: u32 = 2u32;
+pub const PIC_RELOC_PLT32: u32 = 4u32;
+pub const PIC_RELOC_GOTPCREL: u32 = 9u32;
+pub const PIC_RELOC_TLSGD: u32 = 19u32;
+pub const PIC_RELOC_GOTTPOFF: u32 = 22u32;
+pub const PIC_RELOC_GOTPCRELX: u32 = 41u32;
+pub const PIC_RELOC_REX_GOTPCRELX: u32 = 42u32;
+
+pub const PIC_SYM_LOCAL: u32 = 0u32;
+pub const PIC_SYM_HIDDEN: u32 = 1u32;
+pub const PIC_SYM_EXTERNAL: u32 = 2u32;
+pub const PIC_SYM_PREEMPTIBLE: u32 = 3u32;
+
+pub struct PicReloc {
+    pub reloc_type: u32,
+    pub offset: usize,
+    pub addend: i64,
+}
+
+pub fn pic_reloc_none() -> PicReloc {
+    return PicReloc { reloc_type: 0u32, offset: 0, addend: 0i64 };
+}
+
+// AXS-ELFD-012/013/020: local and hidden symbols are RIP-relative;
+// external and preemptible symbols (data and function addresses alike)
+// go through .got so every module observes one canonical address.
+pub fn pic_address_reloc(sym_kind: u32) -> u32 {
+    if sym_kind == PIC_SYM_LOCAL || sym_kind == PIC_SYM_HIDDEN {
+        return PIC_RELOC_PC32;
+    }
+    return PIC_RELOC_REX_GOTPCRELX;
+}
+
+pub fn pic_call_reloc(sym_kind: u32) -> u32 {
+    if sym_kind == PIC_SYM_LOCAL || sym_kind == PIC_SYM_HIDDEN {
+        return PIC_RELOC_PC32;
+    }
+    return PIC_RELOC_PLT32;
+}
+
+fn rex_w_reg(reg: u32) -> u8 {
+    let mut rex: u8 = 0x48u8;
+    if reg >= 8u32 {
+        rex = rex | 0x04u8;
+    }
+    return rex;
+}
+
+fn put_rip_relative(b: mut_view<CoffBuf>, reg: u32, opcode: u8) -> PicReloc {
+    coff_buf_put_u8(mut_view(*b), rex_w_reg(reg));
+    coff_buf_put_u8(mut_view(*b), opcode);
+    coff_buf_put_u8(mut_view(*b), ((reg & 7u32) << 3) as u8 | 0x05u8);
+    let mut off: usize = b.len;
+    coff_buf_put_u32(mut_view(*b), 0u32);
+    return PicReloc { reloc_type: 0u32, offset: off, addend: -4i64 };
+}
+
+// lea r64, [rip + disp32] with R_X86_64_PC32 (local/hidden symbol).
+pub fn pic_emit_lea_local(b: mut_view<CoffBuf>, reg: u32, out: mut_view<PicReloc>) -> u32 {
+    if reg > 15u32 {
+        return PIC_ERR_BAD_REG;
+    }
+    let mut r: PicReloc = put_rip_relative(mut_view(*b), reg, 0x8du8);
+    r.reloc_type = PIC_RELOC_PC32;
+    *out = r;
+    return PIC_OK;
+}
+
+// mov r64, [rip + disp32] with R_X86_64_REX_GOTPCRELX (external symbol).
+pub fn pic_emit_got_load(b: mut_view<CoffBuf>, reg: u32, out: mut_view<PicReloc>) -> u32 {
+    if reg > 15u32 {
+        return PIC_ERR_BAD_REG;
+    }
+    let mut r: PicReloc = put_rip_relative(mut_view(*b), reg, 0x8bu8);
+    r.reloc_type = PIC_RELOC_REX_GOTPCRELX;
+    *out = r;
+    return PIC_OK;
+}
+
+// call rel32 with R_X86_64_PLT32 (external) or PC32 (local/hidden).
+pub fn pic_emit_call(b: mut_view<CoffBuf>, sym_kind: u32, out: mut_view<PicReloc>) -> u32 {
+    coff_buf_put_u8(mut_view(*b), 0xe8u8);
+    let mut off: usize = b.len;
+    coff_buf_put_u32(mut_view(*b), 0u32);
+    *out = PicReloc { reloc_type: pic_call_reloc(sym_kind), offset: off, addend: -4i64 };
+    return PIC_OK;
+}
+
+// jmp rel32 (tail call), same relocation choice as pic_emit_call.
+pub fn pic_emit_tail_jmp(b: mut_view<CoffBuf>, sym_kind: u32, out: mut_view<PicReloc>) -> u32 {
+    coff_buf_put_u8(mut_view(*b), 0xe9u8);
+    let mut off: usize = b.len;
+    coff_buf_put_u32(mut_view(*b), 0u32);
+    *out = PicReloc { reloc_type: pic_call_reloc(sym_kind), offset: off, addend: -4i64 };
+    return PIC_OK;
+}
+
+// Initial-Exec TLS (AXS-ELFD-021): mov rax, fs:[0]; add rax, [rip+disp32]
+// with R_X86_64_GOTTPOFF on the addend field.
+pub fn pic_emit_tls_ie(b: mut_view<CoffBuf>, out: mut_view<PicReloc>) -> u32 {
+    coff_buf_put_u8(mut_view(*b), 0x64u8);
+    coff_buf_put_u8(mut_view(*b), 0x48u8);
+    coff_buf_put_u8(mut_view(*b), 0x8bu8);
+    coff_buf_put_u8(mut_view(*b), 0x04u8);
+    coff_buf_put_u8(mut_view(*b), 0x25u8);
+    coff_buf_put_u32(mut_view(*b), 0u32);
+    coff_buf_put_u8(mut_view(*b), 0x48u8);
+    coff_buf_put_u8(mut_view(*b), 0x03u8);
+    coff_buf_put_u8(mut_view(*b), 0x05u8);
+    let mut off: usize = b.len;
+    coff_buf_put_u32(mut_view(*b), 0u32);
+    *out = PicReloc { reloc_type: PIC_RELOC_GOTTPOFF, offset: off, addend: -4i64 };
+    return PIC_OK;
+}
+
+// General-Dynamic TLS (AXS-ELFD-021), canonical 16-byte sequence:
+// .byte 0x66; lea rdi, [rip+disp32]; .word 0x6666; rex64; call __tls_get_addr
+// R_X86_64_TLSGD on the lea disp32; the call is patched to the PLT stub.
+pub fn pic_emit_tls_gd(b: mut_view<CoffBuf>, out: mut_view<PicReloc>) -> u32 {
+    coff_buf_put_u8(mut_view(*b), 0x66u8);
+    coff_buf_put_u8(mut_view(*b), 0x48u8);
+    coff_buf_put_u8(mut_view(*b), 0x8du8);
+    coff_buf_put_u8(mut_view(*b), 0x3du8);
+    let mut off: usize = b.len;
+    coff_buf_put_u32(mut_view(*b), 0u32);
+    coff_buf_put_u8(mut_view(*b), 0x66u8);
+    coff_buf_put_u8(mut_view(*b), 0x66u8);
+    coff_buf_put_u8(mut_view(*b), 0x48u8);
+    coff_buf_put_u8(mut_view(*b), 0xe8u8);
+    coff_buf_put_u32(mut_view(*b), 0u32);
+    *out = PicReloc { reloc_type: PIC_RELOC_TLSGD, offset: off, addend: -4i64 };
+    return PIC_OK;
+}
+
+// AXS-ELFD-014: relax mov r64,[rip+disp32] (REX 8B /r, mod=00 rm=101)
+// to lea r64,[rip+disp32] in place when the symbol resolved locally.
+// Anything else is an error, never a silent no-op.
+pub fn pic_relax_got_load_to_lea(code: *mut u8, code_len: usize) -> u32 {
+    // The emitted GOT load is 7 bytes (REX+8B+modrm+disp32); a shorter
+    // window is a truncated instruction, never relaxable.
+    if code_len < 7 {
+        return PIC_ERR_NOT_RELAXABLE;
+    }
+    let mut rex: u8 = unsafe { *code };
+    let opcode: u8 = unsafe { *(code + 1) };
+    let modrm: u8 = unsafe { *(code + 2) };
+    if (rex & 0xf0u8) != 0x40u8 || (rex & 0x08u8) == 0u8 {
+        return PIC_ERR_NOT_RELAXABLE;
+    }
+    if opcode != 0x8bu8 || (modrm & 0xc7u8) != 0x05u8 {
+        return PIC_ERR_NOT_RELAXABLE;
+    }
+    unsafe {
+        *(code + 1) = 0x8du8;
+    }
+    return PIC_OK;
+}
+
+pub fn pic_disp32(target: u64, next_insn: u64, out: mut_view<i32>) -> u32 {
+    let mut d: i64 = (target as i64) - (next_insn as i64);
+    if d < -2147483648i64 || d > 2147483647i64 {
+        return PIC_ERR_OUT_OF_RANGE;
+    }
+    *out = d as i32;
+    return PIC_OK;
+}

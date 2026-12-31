@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T313, T654, T655, T673]
 priority: 117
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/wasm32/isel, compiler/abi/wasm32, tests/mc/wasm32_stackify, tests/selfhost/abi, tests/selfhost/isel]
 spec: [spec/SPEC-86-wasm32-backend.md, tasks/0523, tasks/0784]
 covers: [REQ-TGT-231, REQ-TGT-232, REQ-TGT-233, REQ-TGT-234, REQ-TGT-235, REQ-TGT-236, REQ-TGT-237, REQ-TGT-238, REQ-TGT-239, REQ-TGT-240, REQ-TGT-241, REQ-TGT-242, REQ-TGT-243, REQ-TGT-244, REQ-TGT-254, REQ-TGT-255, REQ-TGT-256, REQ-TGT-257, REQ-TGT-258, REQ-TGT-259, REQ-TGT-304]
 started: 2026-12-31 13:49:47
-agent: T674-impl
+finished: 2026-12-31 18:09:30
 ---
 # T674 — E16.6 — WASM32 TargetDesc, CFG structuring (block/loop/if/br_table), SSA stackification & shadow stack
 
@@ -46,3 +46,4 @@ Implement the `wasm32` `TargetDesc`, `CallConv.Wasm` shadow-stack and ABI pass, 
 ## Log
 - 2026-11-03 08:41:00 created by T216 (P16 phase planning)
 - 2026-12-31 13:49:47 started (attempt 1) T674-impl
+- 2026-12-31 18:09:30 accepted by QA -> done

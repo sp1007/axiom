@@ -17,6 +17,7 @@ BUNDLES = [
         ['compiler.kernel.id', 'compiler.kernel.arena', 'compiler.obj.coff', 'compiler.target.x64.encode'],
     ),
     ('qa_encode_relocs_and_frames.ax', ['compiler.kernel.id', 'compiler.kernel.arena', 'compiler.obj.coff', 'compiler.obj.writer', 'compiler.target.x64.encode']),
+    ('qa_pic_encode.ax', ['compiler.kernel.id', 'compiler.kernel.arena', 'compiler.obj.coff', 'compiler.target.x64.pic']),
 ]
 
 

@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T558i, T558n, T558r]
 priority: 15
-status: todo
-attempts: 0
-paths: [compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/own, compiler/traits/solver.ax, compiler/types/check/exprs.ax, tests/run/closure_refill, tests/ui/closure_capture, tests/run/closure_capture]
+status: doing
+attempts: 1
+paths: [compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/own, compiler/traits/solver.ax, compiler/types/check/exprs.ax, tests/run/closure_refill, tests/ui/closure_capture, tests/run/closure_capture, compiler/mir/lower/control.ax, compiler/mir/gen_lower.ax, compiler/mir/lower/mono.ax, compiler/traits/mono.ax]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-12-drop.md, spec/SPEC-54-panic-unwinding.md]
 covers: [REQ-OWNER-014]
+started: 2026-12-31 14:41:38
+agent: T558o-impl
 ---
 # T558o — E14.2 — `w = step(w)` on a captured variable with `--panic unwind`: a hidden drop flag instead of a refusal
 
@@ -43,3 +45,6 @@ with a moved value that the owner drops again.
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; T558i round 1). Not a safety hole: the compiler refuses today, hence after the Linux tasks
 - 2026-12-26 architect (unblock-T558i, ADR-0070): depends += T558r, which accepts the form under `--panic abort`
+- 2026-12-31 14:41:38 started (attempt 1) T558o-impl
+
+- 2026-12-31 architect: paths extended control/gen_lower/mono per BLOCKED round 0 design.

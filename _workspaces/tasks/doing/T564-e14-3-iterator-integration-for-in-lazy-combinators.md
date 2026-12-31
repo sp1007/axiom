@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T563, T563a, T563b]
 priority: 184
-status: todo
-attempts: 0
-paths: [std/iter, compiler/lowering, tests/run/iter_gen]
+status: doing
+attempts: 1
+paths: [std/iter, compiler/lowering, tests/run/iter_gen, compiler/mir, compiler/hir, compiler/types, compiler/typeck_traits, compiler/interp, compiler/own, compiler/traits, compiler/syntax, compiler/resolve, compiler/verify, compiler/const_eval, compiler/comptime]
 spec: [spec/SPEC-62-generators.md, tasks/0512]
 covers: [REQ-CORE-3019, REQ-CORE-3020, REQ-CORE-3021, REQ-CORE-3022, REQ-CORE-3023, REQ-CORE-3024, REQ-CORE-3025]
+started: 2026-12-31 15:01:39
+agent: T564-impl
 ---
 # T564 — E14.3 — Iterator state-machine integration, for-in generator loops & lazy std.iter combinators
 
@@ -39,3 +41,10 @@ Integrate generator state machines seamlessly with `for x in gen(...)` loops and
 
 ## Log
 - 2026-11-03 02:22:30 created by T214 (P14 phase planning)
+- 2026-12-31 15:01:39 started (attempt 1) T564-impl
+
+- 2026-12-31 architect: paths extended compiler mir/hir/types/typeck_traits/interp/own per BLOCKED round 0 (compiler/lowering does not exist).
+
+- 2026-12-31 architect: paths extended compiler/traits/syntax/resolve per BLOCKED round 1.
+
+- 2027-01-01 architect: paths extended compiler/verify/const_eval/comptime per BLOCKED round 2.

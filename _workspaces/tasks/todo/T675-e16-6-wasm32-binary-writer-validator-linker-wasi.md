@@ -10,7 +10,7 @@ depends: [T313, T674, T674a]
 priority: 118
 status: todo
 attempts: 0
-paths: [compiler/target/wasm32/encode, compiler/obj/wasm, compiler/link/wasm, std/sys/wasi, tests/obj/wasm, tests/selfhost/encode, tests/selfhost/obj, tests/selfhost/link]
+paths: [compiler/target/wasm32/encode, compiler/obj/wasm, compiler/link/wasm, std/sys/wasi, tests/obj/wasm, tests/selfhost/encode, tests/selfhost/obj, tests/selfhost/link, compiler/target/wasm32/isel, tests/mc/wasm32_stackify]
 spec: [spec/SPEC-86-wasm32-backend.md, 0220, tasks/0523, tasks/0784]
 covers: [REQ-TGT-226, REQ-TGT-227, REQ-TGT-228, REQ-TGT-229, REQ-TGT-245, REQ-TGT-246, REQ-TGT-247, REQ-TGT-248, REQ-TGT-249, REQ-TGT-250, REQ-TGT-251, REQ-TGT-252, REQ-TGT-253, REQ-TGT-260, REQ-TGT-261, REQ-TGT-262, REQ-TGT-263, REQ-TGT-266, REQ-TGT-267, REQ-TGT-268, REQ-TGT-269, REQ-TGT-271]
 ---
@@ -29,6 +29,8 @@ Implement the binary `.wasm` encoder, internal WASM stack-type/control-flow byte
 - Add tests in `tests/obj/wasm`, `tests/selfhost/encode`, `tests/selfhost/obj`, and `tests/selfhost/link`.
 
 ## Acceptance
+- [ ] From the review of T674a: unreachable blocks are dropped before `wasm_structure` (it refuses them), and functions of
+      more than 32 blocks compile (growing storage instead of the fixed limits), tested with a function of 200 blocks.
 - [ ] `axiomc build --target wasm32` emits deterministic, internally validated `.wasm` modules and object archives that pass the internal WASM validator and execute on WASI runtimes (`wasmtime` / `wasmer` / built-in test runner when available).
 - [ ] Positive and negative tests in `tests/obj/wasm`, `tests/selfhost/encode`, `tests/selfhost/obj`, and `tests/selfhost/link` pass.
 - [ ] Full test suite passes in the snapshot (`axiomc2.exe`).
