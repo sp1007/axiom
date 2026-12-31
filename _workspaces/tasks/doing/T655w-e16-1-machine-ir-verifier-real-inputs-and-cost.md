@@ -10,7 +10,7 @@ depends: [T655]
 priority: 12
 status: doing
 attempts: 1
-paths: [compiler/backend/verify_mc, compiler/backend/session.ax, compiler/target/isa, tests/selfhost/backend, tests/mc]
+paths: [compiler/backend/verify_mc, compiler/backend/session.ax, compiler/target/isa, tests/selfhost/backend, tests/mc, compiler/target/x64/encode.ax, compiler/target/x64/frame.ax]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
 started: 2026-12-31 09:19:20
@@ -39,3 +39,5 @@ Found by the review of T655 (2026-12-31):
 ## Log
 - 2026-12-31 created by the review of branch `muse`
 - 2026-12-31 09:19:20 started (attempt 1) T655w-impl
+
+- 2026-12-31 architect: paths extended encode.ax/frame.ax per BLOCKED round 0 (probe threshold >=4096 per SPEC-81).

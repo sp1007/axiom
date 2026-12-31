@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T796]
 priority: 14
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [tools/bootstrap.py, tools/build_axiomc.py, tests/perf/memory, tests/build/stage1_bundle]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: []
+started: 2026-12-31 10:46:48
+finished: 2026-12-31 11:31:00
 ---
 # T799z — E18.8 — Stage 1 (axiom0) needs 3.9 GB, over the memory limit
 
@@ -35,3 +37,5 @@ axiom0 is frozen, so the way out is a smaller stage-1 bundle.
 
 ## Log
 - 2026-12-31 created by full run 19
+- 2026-12-31 10:46:48 started (attempt 1) T799z-impl
+- 2026-12-31 11:31:00 accepted by QA -> done
