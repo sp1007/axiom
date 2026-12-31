@@ -9,11 +9,13 @@ gate_model: sonnet
 depends: [T559d]
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/diag, compiler/driver, compiler/resolve, compiler/kernel/arena.ax, tests/ui/compiler_ends, tests/ui/derive_imports, tests/run/derive_imports, tests/build/out_of_memory, tests/ci-hosted.list, tests/ci-hosted-linux.list, tools/ci_hosted.py]
 spec: []
 covers: []
+started: 2026-12-31 04:55:59
+finished: 2026-12-31 05:35:07
 ---
 
 # T559z — CI red at T559d
@@ -40,3 +42,7 @@ the failure class allows.
 Note: T563b and T654a are in flight / QA PASS and waiting; their
 accept is blocked until this fix is pushed. Do not touch their
 change sets.
+
+## Log
+- 2026-12-31 04:55:59 started (attempt 1) T559z-impl
+- 2026-12-31 05:35:07 accepted by QA -> done
