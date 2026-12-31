@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T655]
 priority: 12
-status: doing
+status: done
 attempts: 1
-paths: [compiler/backend/verify_mc, compiler/backend/session.ax, compiler/target/isa, tests/selfhost/backend, tests/mc, compiler/target/x64/encode.ax, compiler/target/x64/frame.ax]
+paths: [compiler/backend/verify_mc, compiler/backend/session.ax, compiler/target/isa, tests/selfhost/backend, tests/mc, compiler/target/x64/encode.ax, compiler/target/x64/frame.ax, tests/encode, tests/selfhost/encode, tests/selfhost/isel]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
 started: 2026-12-31 09:19:20
-agent: T655w-impl
+finished: 2026-12-31 11:56:54
 ---
 # T655w — E16.1 — Machine IR verifier: rules that check nothing, and its cost
 
@@ -41,3 +41,6 @@ Found by the review of T655 (2026-12-31):
 - 2026-12-31 09:19:20 started (attempt 1) T655w-impl
 
 - 2026-12-31 architect: paths extended encode.ax/frame.ax per BLOCKED round 0 (probe threshold >=4096 per SPEC-81).
+
+- 2026-12-31 architect: paths extended tests/encode, tests/selfhost/encode, tests/selfhost/isel per BLOCKED round 2.
+- 2026-12-31 11:56:54 accepted by QA -> done
