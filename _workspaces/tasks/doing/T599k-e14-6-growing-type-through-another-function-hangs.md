@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T599j]
 priority: 12
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/traits, compiler/types/check, compiler/typeck_traits, tests/ui/compiler_ends, tests/run/checker_limits]
 spec: [spec/diagnostics.md]
 covers: []
+started: 2026-12-31 21:55:13
+agent: T599k-impl
 ---
 # T599k — E14.6 — A type that grows through an associated type hangs when another generic function stands between
 
@@ -36,3 +38,6 @@ known only for the impl that is really selected.
 - [ ] The program above ends in under 2 s with `AX_TYPE_INSTANTIATION_DEPTH`; ui test. The same with two functions that call each other.
 - [ ] The four `assoc_*_ok` tests, `assoc_type_recursion_ok` and `assoc_growing_err` still pass.
 - [ ] The report names the cause of the missing limit, with a measurement.
+
+## Log
+- 2026-12-31 21:55:13 started (attempt 1) T599k-impl
