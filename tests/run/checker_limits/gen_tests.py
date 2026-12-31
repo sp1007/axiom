@@ -89,10 +89,30 @@ def gen_send_recursive_ptr_ok() -> None:
     write("send_recursive_ptr_ok.ax", "\n".join(lines))
 
 
+def gen_nested_generic_100() -> None:
+    # T599j: a call with 100 nested generic arguments parses (the split-token
+    # buffer used to give up after 8 `>>` splits and report a chained comparison).
+    ty = "Nil"
+    for _ in range(100):
+        ty = f"Cons<{ty}>"
+    lines = [
+        "// test: run",
+        "// stdout: 42\\n",
+        "// T599j: 100 nested generic arguments in one call.",
+        "struct Nil { x: i32 }",
+        "struct Cons<T> { t: T }",
+        "fn pick<T>() -> i32 { 42 }",
+        f"fn main() -> i32 {{ print_int(pick<{ty}>() as i64); print(\"\\n\"); 0 }}",
+        "",
+    ]
+    write("nested_generic_100.ax", "\n".join(lines))
+
+
 def main() -> None:
     gen_drop_deep20()
     gen_drop_deep34_generic()
     gen_send_recursive_ptr_ok()
+    gen_nested_generic_100()
 
 
 if __name__ == "__main__":

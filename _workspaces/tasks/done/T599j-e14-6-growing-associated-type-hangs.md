@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T599f]
 priority: 12
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/traits, compiler/types/check, compiler/syntax/parse.ax, tests/ui/compiler_ends, tests/run/checker_limits, tests/build/out_of_memory]
 spec: [spec/diagnostics.md]
 covers: []
+started: 2026-12-31 09:19:20
+finished: 2026-12-31 09:47:34
 ---
 # T599j — E14.6 — Recursion over an associated type that grows hangs the compiler
 
@@ -61,3 +63,5 @@ fn main() -> i32 { print_int(count<Cons<Cons<Cons<Nil>>>>() as i64); print("\n")
 
 ## Log
 - 2026-12-31 created by the review of branch `muse`
+- 2026-12-31 09:19:20 started (attempt 1) T599j-impl
+- 2026-12-31 09:47:34 accepted by QA -> done

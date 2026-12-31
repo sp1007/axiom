@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T655]
 priority: 12
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/backend/verify_mc, compiler/backend/session.ax, compiler/target/isa, tests/selfhost/backend, tests/mc]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
+started: 2026-12-31 09:19:20
+agent: T655w-impl
 ---
 # T655w — E16.1 — Machine IR verifier: rules that check nothing, and its cost
 
@@ -36,3 +38,4 @@ Found by the review of T655 (2026-12-31):
 
 ## Log
 - 2026-12-31 created by the review of branch `muse`
+- 2026-12-31 09:19:20 started (attempt 1) T655w-impl
