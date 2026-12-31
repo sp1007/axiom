@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T674]
 priority: 0
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/target/wasm32/isel, compiler/abi/wasm32, tests/mc/wasm32_stackify]
 spec: [spec/SPEC-86-wasm32-backend.md]
 covers: []
+started: 2026-12-31 19:15:49
+finished: 2026-12-31 20:04:25
 ---
 # T674a — E16.6 — WASM32 structuring jumps to the wrong block and refuses a plain `if`
 
@@ -57,3 +59,5 @@ The test of T674 checks that scopes are balanced; a plan can be balanced and jum
 
 ## Log
 - 2027-01-01 created by the review of T674
+- 2026-12-31 19:15:49 started (attempt 1) T674a-impl
+- 2026-12-31 20:04:25 accepted by QA -> done

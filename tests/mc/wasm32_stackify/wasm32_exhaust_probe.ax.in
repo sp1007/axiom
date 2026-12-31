@@ -1,0 +1,515 @@
+// Exhaustive plan-simulation probe for `compiler.target.wasm32.isel`
+// (T674a): builds every CFG of 1 to 4 blocks (goto, two-way condition,
+// return; all blocks reachable), every CFG of up to 3 blocks with 3-arm
+// switches, and random reducible graphs of 5 to 30 blocks with a fixed
+// seed. For each graph it follows the structured plan from every block
+// under every condition / switch arm and compares the next block with the
+// graph. Balanced scopes alone prove nothing about jump targets; this
+// simulation is the gate. Reducibility is judged by a separate dominance
+// reference (reachability with one block removed), not by the module.
+
+module main
+
+use compiler.target.wasm32.isel.WasmCfg
+use compiler.target.wasm32.isel.WasmPlan
+use compiler.target.wasm32.isel.WASM_TERM_GOTO
+use compiler.target.wasm32.isel.WASM_TERM_COND
+use compiler.target.wasm32.isel.WASM_TERM_SWITCH
+use compiler.target.wasm32.isel.WASM_TERM_RETURN
+use compiler.target.wasm32.isel.wasm_block
+use compiler.target.wasm32.isel.wasm_cfg_empty
+use compiler.target.wasm32.isel.wasm_cfg_set_switch
+use compiler.target.wasm32.isel.wasm_structure
+use compiler.target.wasm32.isel.wasm_plan_balanced
+use compiler.target.wasm32.isel.wasm_sequentialize_copies
+
+fn succ_total(c: view<WasmCfg>, u: usize) -> usize {
+    let t = c.blocks[u].term
+    if t == WASM_TERM_GOTO {
+        return 1
+    }
+    if t == WASM_TERM_COND {
+        return 2
+    }
+    if t == WASM_TERM_SWITCH {
+        return c.arm_counts[u]
+    }
+    0
+}
+
+fn succ_of(c: view<WasmCfg>, u: usize, k: usize) -> i32 {
+    let t = c.blocks[u].term
+    if t == WASM_TERM_SWITCH {
+        return c.arms[u * 8 + k]
+    }
+    if k == 0 {
+        return c.blocks[u].succ0
+    }
+    c.blocks[u].succ1
+}
+
+// Reachability with one block removed gives dominance.
+fn reaches(c: view<WasmCfg>, from: i32, to: i32, without: i32) -> bool {
+    if from == without {
+        return false
+    }
+    let mut seen: [32]bool = [false; 32]
+    seen[from as usize] = true
+    let mut round: usize = 0
+    while round < c.count {
+        let mut u: usize = 0
+        while u < c.count {
+            if seen[u] {
+                let mut k: usize = 0
+                while k < succ_total(c, u) {
+                    let s = succ_of(c, u, k)
+                    if s != without {
+                        seen[s as usize] = true
+                    }
+                    k = k + 1
+                }
+            }
+            u = u + 1
+        }
+        round = round + 1
+    }
+    seen[to as usize]
+}
+
+// Reducible: without the edges u -> h where h dominates u, nothing is
+// cyclic (repeatedly remove blocks with no remaining incoming edge).
+fn reducible(c: view<WasmCfg>) -> bool {
+    let mut dom: [1024]bool = [false; 1024]
+    let mut a: usize = 0
+    while a < c.count {
+        let mut b: usize = 0
+        while b < c.count {
+            dom[a * 32 + b] = a == b || !reaches(c, 0, b as i32, a as i32)
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let mut gone: [32]bool = [false; 32]
+    let mut round: usize = 0
+    while round < c.count {
+        let mut node: usize = 0
+        while node < c.count {
+            if !gone[node] {
+                let mut has_in = false
+                let mut u: usize = 0
+                while u < c.count {
+                    if !gone[u] && !dom[node * 32 + u] {
+                        let mut k: usize = 0
+                        while k < succ_total(c, u) {
+                            if succ_of(c, u, k) == (node as i32) {
+                                has_in = true
+                            }
+                            k = k + 1
+                        }
+                    }
+                    u = u + 1
+                }
+                if !has_in {
+                    gone[node] = true
+                }
+            }
+            node = node + 1
+        }
+        round = round + 1
+    }
+    let mut i: usize = 0
+    while i < c.count {
+        if !gone[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Follow the plan from the end of block u. cond selects the conditional
+// outcome; arm selects the switch arm. Returns the next block body, -3 for
+// return, or another negative value for a malformed plan.
+fn follow(p: view<WasmPlan>, u: i32, cond: bool, arm: i32) -> i32 {
+    let mut i: usize = 0
+    while i < p.count && !(p.ops[i].op == 4u8 && p.ops[i].target == u) {
+        i = i + 1
+    }
+    if i == p.count {
+        return -2
+    }
+    i = i + 1
+    let mut arm_idx: i32 = -1
+    while i < p.count {
+        let op = p.ops[i].op
+        if op == 4u8 {
+            return p.ops[i].target
+        }
+        if op == 8u8 {
+            return -3
+        }
+        if op == 9u8 {
+            return -7
+        }
+        if op == 7u8 {
+            arm_idx = 0
+            i = i + 1
+            continue
+        }
+        let mut take = false
+        if op == 5u8 || (op == 6u8 && cond) || (op == 11u8 && !cond) {
+            take = true
+        }
+        if op == 12u8 {
+            if arm_idx == arm {
+                take = true
+            }
+            arm_idx = arm_idx + 1
+        }
+        if take {
+            let mut need = p.ops[i].depth
+            if need < 0 {
+                return -4
+            }
+            let mut level = 0
+            let mut k = i
+            let mut start: i32 = -1
+            while k > 0 && start < 0 {
+                k = k - 1
+                let o = p.ops[k].op
+                if o == 3u8 {
+                    level = level + 1
+                }
+                if o == 1u8 || o == 2u8 {
+                    if level > 0 {
+                        level = level - 1
+                    } else if need == 0 {
+                        start = k as i32
+                    } else {
+                        need = need - 1
+                    }
+                }
+            }
+            if start < 0 {
+                return -5
+            }
+            if p.ops[start as usize].op == 2u8 {
+                i = start as usize
+            } else {
+                level = 0
+                k = start as usize
+                let mut done = false
+                while !done {
+                    let o = p.ops[k].op
+                    if o == 1u8 || o == 2u8 {
+                        level = level + 1
+                    }
+                    if o == 3u8 {
+                        level = level - 1
+                    }
+                    if level == 0 {
+                        done = true
+                    } else {
+                        k = k + 1
+                    }
+                }
+                i = k
+            }
+            arm_idx = -1
+        }
+        i = i + 1
+    }
+    -6
+}
+
+// 0 = plan matches graph (or irreducible correctly refused), else a code:
+// 1 reducible refused, 2 irreducible accepted, 3 unbalanced, 4 wrong jump.
+fn check_cfg(c: view<WasmCfg>) -> i32 {
+    let red = reducible(c)
+    let p = wasm_structure(*c)
+    if p.status == 0u8 && !red {
+        return 2
+    }
+    if p.status != 0u8 && red {
+        return 1
+    }
+    if p.status != 0u8 {
+        return 0
+    }
+    if !wasm_plan_balanced(p) {
+        return 3
+    }
+    let mut i: usize = 0
+    while i < c.count {
+        let b = c.blocks[i]
+        if b.term == WASM_TERM_RETURN {
+            if follow(view(p), i as i32, true, 0) != -3 {
+                return 4
+            }
+        } else if b.term == WASM_TERM_SWITCH {
+            let mut k: usize = 0
+            while k < c.arm_counts[i] {
+                if follow(view(p), i as i32, true, k as i32) != succ_of(c, i, k) {
+                    return 4
+                }
+                k = k + 1
+            }
+        } else {
+            if follow(view(p), i as i32, true, 0) != b.succ0 {
+                return 4
+            }
+            let other = if b.term == WASM_TERM_COND { b.succ1 } else { b.succ0 }
+            if follow(view(p), i as i32, false, 0) != other {
+                return 4
+            }
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn all_reachable(c: view<WasmCfg>) -> bool {
+    let mut i: usize = 0
+    while i < c.count {
+        if !reaches(c, 0, i as i32, -1) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn main() -> i32 {
+    let mut total: i64 = 0
+    let mut refused: i64 = 0
+    let mut accepted_irr: i64 = 0
+    let mut unbalanced: i64 = 0
+    let mut wrong: i64 = 0
+    // Every graph of 1 to 4 blocks: return / goto / cond.
+    let mut n: usize = 1
+    while n <= 4 {
+        let opts: i64 = (n + n * n + 1) as i64
+        let mut all: i64 = 1
+        let mut q: usize = 0
+        while q < n {
+            all = all * opts
+            q = q + 1
+        }
+        let mut code: i64 = 0
+        while code < all {
+            let mut c = wasm_cfg_empty()
+            c.count = n
+            let mut r = code
+            let mut i: usize = 0
+            while i < n {
+                let o = r % opts
+                r = r / opts
+                let w = n as i64
+                c.blocks[i] = if o == 0 { wasm_block(-1, -1, WASM_TERM_RETURN) } else if o <= w { wasm_block((o - 1) as i32, -1, WASM_TERM_GOTO) } else { wasm_block(((o - 1 - w) / w) as i32, ((o - 1 - w) % w) as i32, WASM_TERM_COND) }
+                i = i + 1
+            }
+            if all_reachable(view(c)) {
+                total = total + 1
+                let verdict = check_cfg(view(c))
+                if verdict == 1 {
+                    refused = refused + 1
+                } else if verdict == 2 {
+                    accepted_irr = accepted_irr + 1
+                } else if verdict == 3 {
+                    unbalanced = unbalanced + 1
+                } else if verdict == 4 {
+                    wrong = wrong + 1
+                }
+            }
+            code = code + 1
+        }
+        n = n + 1
+    }
+    print("cfgs ")
+    print_int(total)
+    print(" reducible-refused ")
+    print_int(refused)
+    print(" irreducible-accepted ")
+    print_int(accepted_irr)
+    print(" unbalanced ")
+    print_int(unbalanced)
+    print(" wrong-target ")
+    print_int(wrong)
+    print("\n")
+
+    // Every graph of up to 3 blocks with 3-arm switches added.
+    let mut sw_total: i64 = 0
+    let mut sw_bad: i64 = 0
+    n = 1
+    while n <= 3 {
+        let w = n as i64
+        let opts: i64 = 1 + w + w * w + w * w * w
+        let mut all: i64 = 1
+        let mut q: usize = 0
+        while q < n {
+            all = all * opts
+            q = q + 1
+        }
+        let mut code: i64 = 0
+        while code < all {
+            let mut c = wasm_cfg_empty()
+            c.count = n
+            let mut r = code
+            let mut i: usize = 0
+            while i < n {
+                let o = r % opts
+                r = r / opts
+                if o == 0 {
+                    c.blocks[i] = wasm_block(-1, -1, WASM_TERM_RETURN)
+                } else if o <= w {
+                    c.blocks[i] = wasm_block((o - 1) as i32, -1, WASM_TERM_GOTO)
+                } else if o <= w + w * w {
+                    let x = o - 1 - w
+                    c.blocks[i] = wasm_block((x / w) as i32, (x % w) as i32, WASM_TERM_COND)
+                } else {
+                    let x = o - 1 - w - w * w
+                    wasm_cfg_set_switch(mut_view(c), i, [(x / (w * w)) as i32, ((x / w) % w) as i32, (x % w) as i32, -1, -1, -1, -1, -1], 3)
+                }
+                i = i + 1
+            }
+            if all_reachable(view(c)) {
+                sw_total = sw_total + 1
+                if check_cfg(view(c)) != 0 {
+                    sw_bad = sw_bad + 1
+                }
+            }
+            code = code + 1
+        }
+        n = n + 1
+    }
+    print("switch-cfgs ")
+    print_int(sw_total)
+    print(" bad ")
+    print_int(sw_bad)
+    print("\n")
+
+    // Random reducible graphs of 5 to 30 blocks, fixed seed. Generation
+    // biases one successor to the next block so most graphs are reachable;
+    // the dominance reference decides reducibility.
+    let mut rng: u64 = 0x12345678abcdefu64
+    let mut tested: i64 = 0
+    let mut rand_bad: i64 = 0
+    let mut attempts: i64 = 0
+    while tested < 300 && attempts < 200000 {
+        attempts = attempts + 1
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let count = 5 + ((rng >> 33u64) % 26u64) as usize
+        let mut c = wasm_cfg_empty()
+        c.count = count
+        let mut i: usize = 0
+        while i < count {
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let roll = (rng >> 33u64) % 100u64
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let r1 = ((rng >> 33u64) % (count as u64)) as i32
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let r2 = ((rng >> 33u64) % (count as u64)) as i32
+            if i + 1 == count {
+                if roll < 70u64 {
+                    c.blocks[i] = wasm_block(-1, -1, WASM_TERM_RETURN)
+                } else {
+                    c.blocks[i] = wasm_block(r1, -1, WASM_TERM_GOTO)
+                }
+            } else if roll < 35u64 {
+                c.blocks[i] = wasm_block((i + 1) as i32, r1, WASM_TERM_COND)
+            } else if roll < 55u64 {
+                c.blocks[i] = wasm_block(r1, (i + 1) as i32, WASM_TERM_COND)
+            } else if roll < 70u64 {
+                c.blocks[i] = wasm_block((i + 1) as i32, -1, WASM_TERM_GOTO)
+            } else if roll < 85u64 {
+                let arm_count = 3 + (r2 % 3)
+                let mut arms: [8]i32 = [-1; 8]
+                let mut k: usize = 0
+                while k < (arm_count as usize) {
+                    rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                    arms[k] = ((rng >> 33u64) % (count as u64)) as i32
+                    k = k + 1
+                }
+                wasm_cfg_set_switch(mut_view(c), i, arms, arm_count as usize)
+            } else {
+                c.blocks[i] = wasm_block(r1, r2, WASM_TERM_COND)
+            }
+            i = i + 1
+        }
+        if all_reachable(view(c)) && reducible(view(c)) {
+            tested = tested + 1
+            if check_cfg(view(c)) != 0 {
+                rand_bad = rand_bad + 1
+            }
+        }
+    }
+    print("random-cfgs ")
+    print_int(tested)
+    print(" bad ")
+    print_int(rand_bad)
+    print("\n")
+
+    // Parallel copies among 4 locals, run on values under the scratch
+    // contract (one scratch local per disjoint cycle).
+    let mut copies: i64 = 0
+    let mut copy_wrong: i64 = 0
+    let mut m: i64 = 0
+    while m < 256 {
+        let mut dst: [16]i32 = [-1; 16]
+        let mut src: [16]i32 = [-1; 16]
+        let mut r = m
+        let mut i: usize = 0
+        while i < 4 {
+            dst[i] = i as i32
+            src[i] = (r % 4) as i32
+            r = r / 4
+            i = i + 1
+        }
+        let p = wasm_sequentialize_copies(dst, src, 4)
+        let mut v: [4]i32 = [100, 101, 102, 103]
+        let mut tmp: [16]i32 = [-1; 16]
+        let mut si: usize = 0
+        while si < p.scratch_count {
+            tmp[si] = v[p.scratch_dsts[si] as usize]
+            si = si + 1
+        }
+        i = 0
+        while i < p.count {
+            let k = p.order[i] as usize
+            let mut read = v[src[k] as usize]
+            si = 0
+            while si < p.scratch_count {
+                if src[k] == p.scratch_dsts[si] {
+                    read = tmp[si]
+                }
+                si = si + 1
+            }
+            v[dst[k] as usize] = read
+            i = i + 1
+        }
+        i = 0
+        let mut ok = p.status == 0u8
+        while i < 4 {
+            if v[i] != 100 + src[i] {
+                ok = false
+            }
+            i = i + 1
+        }
+        copies = copies + 1
+        if !ok {
+            copy_wrong = copy_wrong + 1
+        }
+        m = m + 1
+    }
+    print("copies ")
+    print_int(copies)
+    print(" wrong ")
+    print_int(copy_wrong)
+    print("\n")
+    if refused + accepted_irr + unbalanced + wrong + sw_bad + rand_bad + copy_wrong == 0 && tested == 300 {
+        print("WASM32-EXHAUST-PASS\n")
+        0
+    } else {
+        1
+    }
+}
