@@ -450,6 +450,8 @@ pub fn main() -> i32 {
                 break
         if is_freestanding:
             continue
+        if t.target and "windows" not in t.target:
+            continue  # an ELF object (`// target: x86_64-linux`) is no input for the PE linker
         skip = False
         for what, name in t.skip_unless:
             if what == "tool" and shutil.which(name) is None:
