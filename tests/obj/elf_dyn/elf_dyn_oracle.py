@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """T658 (SPEC-82): ELF64 dynamic tables emitted by compiler/obj/elf_dyn,
-verified structurally and with readelf -d -r -s -l when available.
+verified structurally, with readelf -d -r -s -l and by the dynamic loader (dlopen, dlsym).
+On Windows the Linux programs run in WSL.
 
 usage: elf_dyn_oracle.py <axiomc> <build_dir> <tmp_dir> <repo_root>
 """
@@ -9,7 +10,6 @@ from __future__ import annotations
 
 import os
 import pathlib
-import shutil
 import struct
 import subprocess
 import sys
@@ -34,6 +34,28 @@ def run(cmd, cwd=None, timeout=900):
         stderr=subprocess.PIPE,
         timeout=timeout,
     )
+
+
+def to_linux_path(p):
+    if os.name != "nt":
+        return str(p)
+    r = run(["wsl.exe", "--exec", "wslpath", "-u", str(p).replace("\\", "/")])
+    expect(r.returncode == 0, f"wslpath failed for {p}: {text(r.stderr)}")
+    return text(r.stdout).strip()
+
+
+def linux_run(args, timeout=120):
+    return run((["wsl.exe", "--exec"] if os.name == "nt" else []) + list(args), timeout=timeout)
+
+
+LOAD = """import ctypes, sys
+lib = ctypes.CDLL(sys.argv[1])
+lib.plugin_fma_i64
+try:
+    lib.no_such_symbol
+except AttributeError:
+    print("LOADED")
+"""
 
 
 def text(b):
@@ -83,7 +105,7 @@ def main():
     tmp.mkdir(parents=True, exist_ok=True)
     probe = build_probe(axiomc, root, tmp)
     out = tmp / "libx.so"
-    r = run([probe, out], timeout=120)
+    r = linux_run([to_linux_path(probe), to_linux_path(tmp) + "/libx.so"])
     expect(r.returncode == 0, f"probe exit {r.returncode}: {text(r.stderr)}")
     data = out.read_bytes()
     expect(data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "ELF64 LE magic")
@@ -124,15 +146,18 @@ def main():
     stack = [f for t, f in ph_types if t == 0x6474E551]
     expect(stack and not (stack[0] & 1), "PT_GNU_STACK non-executable")
 
-    if shutil.which("readelf"):
-        r = run(["readelf", "-d", "-r", "-s", "-l", "-W", out], timeout=120)
+    if linux_run(["which", "readelf"]).returncode == 0:
+        r = linux_run(["readelf", "-d", "-r", "-s", "-l", "-W", to_linux_path(out)])
         out_text = text(r.stdout) + text(r.stderr)
-        expect(r.returncode == 0, "readelf failed:\n" + out_text[-2000:])
+        expect(r.returncode == 0 and "readelf: Error" not in out_text and "readelf: Warning" not in out_text,
+               "readelf failed:\n" + out_text[:2000])
         for needle in ("SONAME", "libx.so", "NEEDED", "libc.so.6", "BIND_NOW",
                        "JUMP_SLOT", "GLOB_DAT", "RELATIVE", "puts",
                        "plugin_fma_i64", "GNU_RELRO", "GNU_STACK"):
             expect(needle in out_text, f"readelf output missing {needle}:\n{out_text[-2000:]}")
-    print("ELF-DYN-OK")
+    r = linux_run(["python3", "-c", LOAD, to_linux_path(out)])
+    expect(text(r.stdout).strip() == "LOADED", f"dlopen/dlsym rc={r.returncode}: {text(r.stderr)[-1500:]}")
+    sys.stdout.buffer.write(b"ELF-DYN-OK\n")
     return 0
 
 

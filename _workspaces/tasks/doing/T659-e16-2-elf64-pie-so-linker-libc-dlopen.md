@@ -30,6 +30,9 @@ Implement the ELF64 `ET_DYN` linker for Position-Independent Executables (`PIE`)
 - Add tests in `tests/run/linux_dyn` and `tests/selfhost/link`.
 
 ## Acceptance
+- [ ] From the review of T658: `textrel_check` rejects every dynamic relocation type it does not know (COPY, IRELATIVE,
+      non-local PC32) against a non-writable section; `pic_emit_tls_gd` also returns the PLT32 relocation of the
+      `__tls_get_addr` call; the linked `.so` is loaded with `dlopen` and a function in it is called.
 - [ ] `axiomc` builds ELF64 PIE executables and `.so` shared libraries that link against `libc.so.6` and custom `.so` libraries and run under WSL / Linux.
 - [ ] Positive and negative tests in `tests/run/linux_dyn` and `tests/selfhost/link` pass.
 - [ ] Full test suite passes in the snapshot (`axiomc2.exe`).

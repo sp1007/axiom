@@ -40,6 +40,7 @@ EXPECTED_STDOUT = (
     "cfgs 70041 reducible-refused 0 irreducible-accepted 0 unbalanced 0 wrong-target 0\n"
     "switch-cfgs 44569 bad 0\n"
     "random-cfgs 300 bad 0\n"
+    "dense-loop bad 0\n"
     "copies 256 wrong 0\n"
     "WASM32-EXHAUST-PASS\n"
 )
