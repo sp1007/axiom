@@ -157,7 +157,7 @@ def main():
             expect(needle in out_text, f"readelf output missing {needle}:\n{out_text[-2000:]}")
     r = linux_run(["python3", "-c", LOAD, to_linux_path(out)])
     expect(text(r.stdout).strip() == "LOADED", f"dlopen/dlsym rc={r.returncode}: {text(r.stderr)[-1500:]}")
-    print("ELF-DYN-OK")
+    sys.stdout.buffer.write(b"ELF-DYN-OK\n")
     return 0
 
 
