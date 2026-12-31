@@ -528,7 +528,7 @@ The MIR text syntax is defined by T018. These examples describe the faulty MIR i
 |---|---|---|---|
 | `AX_ICE_INTERNAL` | E | an internal invariant failed; `data.stage`, `data.detail` | an assertion in `types/` on a HIR node kind it does not know |
 | `AX_ICE_MIR_VERIFY` | E | compiler-built MIR was rejected by the verifier (AXD-042) | the MIR builder emits a block without terminator |
-| `AX_ICE_OUT_OF_MEMORY` | E | the compiler could not allocate memory | arena growth fails |
+| `AX_ICE_OUT_OF_MEMORY` | E | the compiler could not allocate memory; the message names the size asked for and hints `--low-memory`, is built without allocation, and the exit code is 3 | arena growth fails under a process memory limit |
 
 ### 10.10 Areas with no seed codes
 
@@ -673,6 +673,8 @@ variants. Each is appended to its area file by the task named (AXD-032).
 | `AX_DERIVE_UNSUPPORTED_ITEM` | E | T454c (`@derive(Copy)` + lang `impl Drop`), T558 (rest) | `@derive(...)` attached to an unsupported declaration kind or illegal combination such as `@derive(Copy)` on a `Drop` type; the library traits on a union, or `Default` / `Deserialize` on an enum without variants (T559, AXS-RFL-024) (`SPEC-61` AXS-RFL-021, AXS-RFL-050) |
 | `AX_UNSAFE_AT_FOREIGN_PLACEMENT` | E | T531 | `@at(image("...") + off)` or `@at(image_self() + off)` declaration has an initializer `= init` or a function body `{ ... }` (`ADR-0001 §5`, `SPEC-56` AXS-MOD-003, AXS-MOD-050) |
 | `AX_TYPE_INVALID_IMAGE_ARG` | E | T531 | `image(...)` called with a non-string-literal argument, an empty string `""`, or wrong argument count, or `image_self(...)` called with arguments (`SPEC-56` AXS-MOD-001, AXS-MOD-050) |
+| `AX_TYPE_INSTANTIATION_DEPTH` | E | T599f | generic instantiation grows without end: a recursive call, method or type whose type arguments nest deeper on every round (`f<A<T>>`, `A<T> { b: B<A<T>> }`), or nesting past the depth limit of 128; reported at the call or field that grows the type, with the chain shortened |
+| `AX_TYPE_CYCLE` | E | T599f (name fixed for T754) | a struct, enum or alias contains itself by value, directly or through other types, so its size would be infinite; help says to put a `Box`, `view` or pointer in between |
 | `AX_UNSAFE_MODULE_NOT_LOADED` | E | T531 | oracle (`--interp`) pre-entry module-relative binding resolution failed because a target module named in `image("...")` is not loaded in `ProcessModuleMap` (`ADR-0001 §5`, `SPEC-56` AXS-MOD-014, AXS-MOD-050) |
 | `AX_GEN_YIELD_OUTSIDE_GEN` | E | T562 | `yield` expression used outside a `gen fn` body (`SPEC-62` AXS-GEN-002, AXS-GEN-050) |
 | `AX_GEN_SELF_BORROW_ACROSS_YIELD` | E | T562 | capability (`view<T>`, `mut_view<T>`, `Str`, slice view) borrowing a generator local or captured parameter is held live across a `yield` suspension point (`SPEC-62` AXS-GEN-012, AXS-GEN-050) |
