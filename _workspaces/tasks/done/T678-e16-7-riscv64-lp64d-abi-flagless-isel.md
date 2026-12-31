@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T313, T654, T655, T677]
 priority: 121
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/riscv64/isel, compiler/abi/riscv64, tests/mc/riscv64_isel, tests/selfhost/abi, tests/selfhost/isel]
 spec: [spec/SPEC-87-riscv64-linux.md, 0152, tasks/0522, tasks/0784]
 covers: [REQ-TGT-176, REQ-TGT-177, REQ-TGT-178, REQ-TGT-179, REQ-TGT-180, REQ-TGT-181, REQ-TGT-187, REQ-TGT-188, REQ-TGT-190, REQ-TGT-191]
 started: 2026-12-31 21:38:34
-agent: T678-impl
+finished: 2026-12-31 23:03:01
 ---
 # T678 — E16.7 — RISC-V 64 (RV64GC) TargetDesc, LP64D psABI lowering & flagless instruction selection
 
@@ -47,3 +47,4 @@ Implement the `riscv64-linux` (`RV64GC`) `TargetDesc`, `CallConv.RiscV` (`LP64D`
 ## Log
 - 2026-11-03 08:42:00 created by T216 (P16 phase planning)
 - 2026-12-31 21:38:34 started (attempt 1) T678-impl
+- 2026-12-31 23:03:01 accepted by QA -> done
