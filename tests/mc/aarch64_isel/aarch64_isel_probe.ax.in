@@ -59,6 +59,7 @@ use compiler.target.isa.LIR_OP_DIV
 use compiler.target.isa.LIR_OP_FADD
 use compiler.target.isa.LIR_OP_FMA
 use compiler.target.isa.LIR_OP_ATOMIC_RMW
+use compiler.target.isa.LIR_OP_ATOMIC_CAS
 use compiler.target.isa.LIR_OP_VECTOR_ADD
 use compiler.target.isa.LIR_OP_UNKNOWN
 use compiler.target.isa.ORDER_RELAXED
@@ -224,6 +225,126 @@ fn replay_imm(value: u64) -> bool {
     acc == value
 }
 
+fn reg_bank(r: i32) -> i32 { if r >= 66 { 1 } else { 0 } }
+
+// Runs the prologue and the epilogue on a model of SP and the save slots:
+// every register is saved once, in a slot of its own, clear of the locals and
+// the outgoing arguments, and comes back from that slot. 0 when all holds.
+fn replay_frame(req: A64FrameRequest) -> i32 {
+    let plan = a64_frame_plan(req)
+    if plan.error != 0u8 { return 1 }
+    let mut sp: i64 = 0
+    let mut fp: i64 = 1
+    let mut addr: [32]i64 = [0; 32]
+    let mut reg: [32]i32 = [-1; 32]
+    let mut count: usize = 0
+    let mut i: usize = 0
+    while i < plan.prologue_count {
+        let st = plan.prologue[i]
+        if st.kind == A64_FRAME_STEP_STP || st.kind == 2u8 {
+            let mut at = sp + st.imm
+            if st.reg == A64_REG_X29 {
+                if i != 0 || st.imm < -512 || (st.imm % 16) != 0 { return 2 }
+                sp = sp + st.imm
+                at = sp
+            } else if st.imm < 0 || st.imm > 504 { return 3 }
+            addr[count] = at
+            reg[count] = st.reg
+            count = count + 1
+            if st.kind == A64_FRAME_STEP_STP {
+                if reg_bank(st.reg) != reg_bank(st.reg2) { return 4 }
+                addr[count] = at + 8
+                reg[count] = st.reg2
+                count = count + 1
+            }
+        } else if st.kind == 6u8 {
+            fp = sp + st.imm
+        } else if st.kind == 4u8 || st.kind == A64_FRAME_STEP_PROBE {
+            sp = sp - st.imm
+        } else { return 5 }
+        i = i + 1
+    }
+    if sp != -(plan.frame_size as i64) || (sp % 16) != 0 { return 6 }
+    if count != 0 && fp != addr[0] { return 7 }
+    let out_end = sp + (req.outgoing_size as i64)
+    let loc = sp + (plan.locals_offset as i64)
+    let loc_end = loc + (req.locals_size as i64)
+    if loc < out_end || loc_end > 0 { return 8 }
+    let mut a: usize = 0
+    while a < count {
+        if addr[a] < out_end || addr[a] + 8 > 0 { return 9 }
+        if addr[a] < loc_end && addr[a] + 8 > loc { return 10 }
+        let mut b: usize = a + 1
+        while b < count {
+            if addr[a] == addr[b] || reg[a] == reg[b] { return 11 }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let mut want: usize = if plan.leaf_elided { 0 } else { 2 }
+    let mut n: i32 = 0
+    while n < 10 {
+        if (req.callee_gpr_mask & (1u16 << (n as u16))) != 0u16 { want = want + 1 }
+        if n < 8 && (req.callee_fpr_mask & (1u16 << (n as u16))) != 0u16 { want = want + 1 }
+        n = n + 1
+    }
+    if count != want { return 12 }
+    let mut restored: usize = 0
+    i = 0
+    while i + 1 < plan.epilogue_count {
+        let st = plan.epilogue[i]
+        if st.kind == 5u8 {
+            sp = sp + st.imm
+        } else if st.kind == A64_FRAME_STEP_LDP || st.kind == 3u8 {
+            let at = if st.reg == A64_REG_X29 { sp } else { sp + st.imm }
+            let mut hit = 0
+            let mut c: usize = 0
+            while c < count {
+                if reg[c] == st.reg && addr[c] == at { hit = hit + 1 }
+                if st.kind == A64_FRAME_STEP_LDP && reg[c] == st.reg2 && addr[c] == at + 8 { hit = hit + 1 }
+                c = c + 1
+            }
+            let need = if st.kind == A64_FRAME_STEP_LDP { 2 } else { 1 }
+            if hit != need { return 13 }
+            restored = restored + (need as usize)
+            if st.reg == A64_REG_X29 { sp = sp + st.imm }
+        } else { return 14 }
+        i = i + 1
+    }
+    if sp != 0 || restored != count { return 15 }
+    if plan.epilogue[plan.epilogue_count - 1].kind != A64_FRAME_STEP_RET { return 16 }
+    0
+}
+
+fn check_frames() -> i32 {
+    let sizes: [9]u32 = [0u32, 8u32, 16u32, 328u32, 344u32, 488u32, 504u32, 4096u32, 70000u32]
+    let gprs: [5]u16 = [0u16, 1u16, 3u16, 0x155u16, 0x3FFu16]
+    let fprs: [5]u16 = [0u16, 1u16, 3u16, 0x49u16, 0xFFu16]
+    let mut l: usize = 0
+    while l < 9 {
+        let mut o: usize = 0
+        while o < 3 {
+            let mut g: usize = 0
+            while g < 5 {
+                let mut f: usize = 0
+                while f < 5 {
+                    let r = replay_frame(A64FrameRequest { locals_size: sizes[l], outgoing_size: sizes[o], callee_gpr_mask: gprs[g], callee_fpr_mask: fprs[f], has_call: o > 0, modifies_lr: false })
+                    if r != 0 { return 100 + r }
+                    f = f + 1
+                }
+                g = g + 1
+            }
+            o = o + 1
+        }
+        l = l + 1
+    }
+    let huge = a64_frame_plan(A64FrameRequest { locals_size: 0xFFFFFFFFu32, outgoing_size: 16u32, callee_gpr_mask: 0u16, callee_fpr_mask: 0u16, has_call: true, modifies_lr: true })
+    if huge.error == 0u8 { return 120 }
+    if a64_add_imm(-9223372036854775807 - 1).legal || !a64_add_imm(-0xFFF000).legal { return 121 }
+    print("probe[a64-frames] ok\n")
+    0
+}
+
 fn check_isel_plans() -> i32 {
     if a64_x(30) != A64_REG_X30 || a64_w(0) != 1 || a64_q(1) != 71 || a64_d(8) != A64_REG_D8 || a64_s(0) != 68 { return 40 }
     if a64_x(31) != -1 || a64_q(32) != -1 || a64_w_view(A64_REG_X0) != 1 { return 41 }
@@ -250,8 +371,8 @@ fn check_isel_plans() -> i32 {
     // Leaf elision.
     let leaf = a64_frame_plan(A64FrameRequest { locals_size: 0u32, outgoing_size: 0u32, callee_gpr_mask: 0u16, callee_fpr_mask: 0u16, has_call: false, modifies_lr: false })
     if !leaf.leaf_elided || leaf.frame_size != 0u32 || leaf.epilogue_count != 1 { return 60 }
-    // One-STP frame: call, X19/X20 + D8 saved, 32 locals, 16 outgoing.
-    let f1 = a64_frame_plan(A64FrameRequest { locals_size: 32u32, outgoing_size: 16u32, callee_gpr_mask: 0x3u16, callee_fpr_mask: 0x1u16, has_call: true, modifies_lr: true })
+    // One-STP frame: call, X19/X20 + D8 saved, 32 locals.
+    let f1 = a64_frame_plan(A64FrameRequest { locals_size: 32u32, outgoing_size: 0u32, callee_gpr_mask: 0x3u16, callee_fpr_mask: 0x1u16, has_call: true, modifies_lr: true })
     if f1.error != 0u8 || !a64_frame_sp_aligned(f1) { return 61 }
     if f1.prologue[0].kind != A64_FRAME_STEP_STP || f1.prologue[0].reg != A64_REG_X29 || f1.prologue[0].reg2 != A64_REG_X30 { return 62 }
     if f1.prologue[0].imm != -(f1.frame_size as i64) { return 63 }
@@ -306,6 +427,11 @@ fn check_select() -> i32 {
     rmw.enabled_features = rmw.enabled_features | FEAT_A64_LSE
     let lse = a64_select(rmw)
     if lse.status != A64_SEL_OK || lse.opcode != OP_A64_LDADD { return 88 }
+    let mut cas = a64_select_query(LIR_OP_ATOMIC_CAS)
+    cas.is_atomic = true
+    cas.enabled_features = rmw.enabled_features
+    let cas_lse = a64_select(cas)
+    if cas_lse.status != A64_SEL_NO_OPCODE || cas_lse.opcode != 0u16 { return 96 }
     if a64_select(a64_select_query(LIR_OP_UNKNOWN)).status != A64_SEL_REJECT { return 89 }
     print("probe[a64-select] ok\n")
     0
@@ -373,6 +499,8 @@ pub fn main() -> i32 {
     if a != 0 { return a }
     let b = check_isel_plans()
     if b != 0 { return b }
+    let fr = check_frames()
+    if fr != 0 { return fr }
     let c = check_select()
     if c != 0 { return c }
     let d = check_verify()

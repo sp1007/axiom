@@ -2,7 +2,7 @@
 """T599f/T599j: under a memory limit the compiler ends with
 AX_ICE_OUT_OF_MEMORY and exit code 3, never a crash. Linux: ulimit -v
 (RLIMIT_AS) at three sizes while checking a program that needs real
-allocation. Windows: the same sizes as a job-object process memory limit
+allocation. Windows: three smaller sizes as a job-object process memory limit
 (the process is created suspended, assigned to the job, then resumed, so
 the limit is in force before it allocates)."""
 import subprocess
@@ -26,6 +26,7 @@ def run_windows(mb):
     """Run `compiler check src` under a job-object memory limit of `mb` MB.
     Returns (exit_code, output_text)."""
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -101,7 +102,7 @@ def run_windows(mb):
             raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
         out_path = tmp / f"oom_out_{mb}.txt"
         with open(out_path, "wb") as out_file:
-            handle = ctypes.c_void_p(out_file.fileno())
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(out_file.fileno()))
             # Make the file handle inheritable for the child.
             kernel32.SetHandleInformation(handle, 1, 1)  # HANDLE_FLAG_INHERIT
             si = StartupInfo()
@@ -138,7 +139,10 @@ def run_windows(mb):
         kernel32.CloseHandle(job)
 
 
-for mb in (96, 112, 128):
+# Address space on Linux (the reserved stack counts) and committed memory on Windows are not the same
+# amount, so each host has its own sizes.
+SIZES = (24, 32, 40) if sys.platform.startswith("win") else (96, 112, 128)
+for mb in SIZES:
     if sys.platform.startswith("win"):
         returncode, out = run_windows(mb)
     else:

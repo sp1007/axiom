@@ -258,6 +258,10 @@ pub struct A64AddImm {
 pub fn a64_add_imm(value: i64) -> A64AddImm {
     let mut mag = value
     let mut flipped = false
+    if value < -0xFFFFFF {
+        // Also keeps the negation below in range for the smallest i64.
+        return A64AddImm { legal: false, flipped: true, imm12: 0u16, shift: 0u8 }
+    }
     if value < 0 {
         mag = -value
         flipped = true
@@ -393,12 +397,14 @@ fn align_up_16(v: u32) -> u32 {
     (v + 15u32) & ~15u32
 }
 
-// Deterministic STP/LDP frame plan. Layout from the final SP: outgoing
-// arguments at 0, locals above them, callee-saved pairs above locals and
-// the X29/X30 pair at the top (frame_size-16) when the whole frame is
-// allocated by one pre-indexed STP; for frames over 504 bytes the save
-// area is allocated first (STP pre-index), FP points at it, and the rest
-// is subtracted (with 4 KiB probes at 4096 bytes and up, AXS-A64-021).
+// Deterministic STP/LDP frame plan. The pre-indexed STP leaves the X29/X30
+// pair at the new SP, FP points at that pair, and the callee-saved registers
+// follow it from offset 16. A frame of at most 504 bytes without outgoing
+// arguments is that single allocation, with the locals above the saves.
+// Outgoing arguments have to start at SP, where the pair would be, so a frame
+// with any (and every frame over 504 bytes) allocates the save area first and
+// subtracts the rest afterwards (with 4 KiB probes from 4096 bytes up,
+// AXS-A64-021): outgoing arguments at 0, locals above them, save area on top.
 // A pure leaf with nothing to save and no locals allocates nothing.
 pub fn a64_frame_plan(req: A64FrameRequest) -> A64FramePlan {
     let mut plan = A64FramePlan {
@@ -418,6 +424,7 @@ pub fn a64_frame_plan(req: A64FrameRequest) -> A64FramePlan {
     // Collect callee-saved registers in architectural order.
     let mut saved: [18]i32 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
     let mut saved_count: usize = 0
+    let mut gpr_saved: usize = 0
     let mut n: usize = 0
     while n < 10 {
         if (req.callee_gpr_mask & (1u16 << (n as u16))) != 0u16 {
@@ -426,6 +433,7 @@ pub fn a64_frame_plan(req: A64FrameRequest) -> A64FramePlan {
         }
         n = n + 1
     }
+    gpr_saved = saved_count
     n = 0
     while n < 8 {
         if (req.callee_fpr_mask & (1u16 << (n as u16))) != 0u16 {
@@ -443,10 +451,16 @@ pub fn a64_frame_plan(req: A64FrameRequest) -> A64FramePlan {
         plan.epilogue_count = 1
         return plan
     }
-    let save_slots = ((saved_count + 1) / 2) * 16
+    // STP/LDP take two registers of one bank, so an odd X register is saved
+    // alone and never paired with a D register.
+    let save_slots = ((gpr_saved + 1) / 2 + (saved_count - gpr_saved + 1) / 2) * 16
     let save_size = 16u32 + (save_slots as u32)
-    let body = align_up_16(req.outgoing_size + req.locals_size)
-    let frame_size = align_up_16(save_size + body)
+    if req.outgoing_size > 0x10000000u32 || req.locals_size > 0x10000000u32 {
+        plan.error = A64_FRAME_ERR_TOO_BIG
+        return plan
+    }
+    let body = align_up_16(req.outgoing_size) + align_up_16(req.locals_size)
+    let frame_size = save_size + body
     if frame_size > 0x10000000u32 {
         plan.error = A64_FRAME_ERR_TOO_BIG
         return plan
@@ -454,45 +468,28 @@ pub fn a64_frame_plan(req: A64FrameRequest) -> A64FramePlan {
     plan.frame_size = frame_size
     plan.save_size = save_size
     plan.outgoing_offset = 0u32
-    plan.locals_offset = align_up_16(req.outgoing_size)
     plan.probe_needed = frame_size >= 4096u32
     if plan.probe_needed {
         plan.probe_count = (frame_size + 4095u32) / 4096u32
     }
-    let one_stp = frame_size <= 504u32
+    let one_stp = frame_size <= 504u32 && req.outgoing_size == 0u32
+    plan.locals_offset = if one_stp { save_size } else { align_up_16(req.outgoing_size) }
+    let first_alloc = if one_stp { frame_size } else { save_size }
     let mut p: usize = 0
-    if one_stp {
-        plan.prologue[p] = frame_step(A64_FRAME_STEP_STP, A64_REG_X29, A64_REG_X30, -(frame_size as i64))
-        p = p + 1
-        plan.prologue[p] = frame_step(A64_FRAME_STEP_MOV_FP_SP, A64_REG_X29, A64_REG_SP, (frame_size - 16u32) as i64)
-        p = p + 1
-    } else {
-        plan.prologue[p] = frame_step(A64_FRAME_STEP_STP, A64_REG_X29, A64_REG_X30, -(save_size as i64))
-        p = p + 1
-        plan.prologue[p] = frame_step(A64_FRAME_STEP_MOV_FP_SP, A64_REG_X29, A64_REG_SP, (save_size - 16u32) as i64)
-        p = p + 1
-        let rest = frame_size - save_size
-        if plan.probe_needed {
-            // Probe each 4 KiB page on the way down (STR XZR, [SP]).
-            plan.prologue[p] = frame_step(A64_FRAME_STEP_PROBE, A64_REG_XZR, -1, rest as i64)
-            p = p + 1
-        } else {
-            plan.prologue[p] = frame_step(A64_FRAME_STEP_SUB_SP, A64_REG_SP, -1, rest as i64)
-            p = p + 1
-        }
-    }
-    // Save offsets are SP-relative at the point of the save: with one STP
-    // the save area sits above the body; with two steps SP is at the save
-    // area base when the saves execute (they are emitted before SUB SP in
-    // the encoder's ordering of this plan, offsets from that SP).
-    let save_base = if one_stp { body } else { 0u32 }
+    plan.prologue[p] = frame_step(A64_FRAME_STEP_STP, A64_REG_X29, A64_REG_X30, -(first_alloc as i64))
+    p = p + 1
+    plan.prologue[p] = frame_step(A64_FRAME_STEP_MOV_FP_SP, A64_REG_X29, A64_REG_SP, 0)
+    p = p + 1
+    // The saves run while SP still points at the pair.
     let mut save_offsets: [9]u32 = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let mut save_first: [9]usize = [0, 0, 0, 0, 0, 0, 0, 0, 0]
     let mut pair_count: usize = 0
     let mut i: usize = 0
     while i < saved_count {
-        let off = save_base + ((pair_count as u32) * 16u32)
+        let off = 16u32 + ((pair_count as u32) * 16u32)
         save_offsets[pair_count] = off
-        if i + 1 < saved_count {
+        save_first[pair_count] = i
+        if i + 1 < saved_count && i + 1 != gpr_saved {
             plan.prologue[p] = frame_step(A64_FRAME_STEP_STP, saved[i], saved[i + 1], off as i64)
             i = i + 2
         } else {
@@ -502,32 +499,37 @@ pub fn a64_frame_plan(req: A64FrameRequest) -> A64FramePlan {
         pair_count = pair_count + 1
         p = p + 1
     }
+    if frame_size > first_alloc {
+        // A probed allocation touches each 4 KiB page on the way down.
+        let rest = (frame_size - first_alloc) as i64
+        plan.prologue[p] = if plan.probe_needed {
+            frame_step(A64_FRAME_STEP_PROBE, A64_REG_XZR, -1, rest)
+        } else {
+            frame_step(A64_FRAME_STEP_SUB_SP, A64_REG_SP, -1, rest)
+        }
+        p = p + 1
+    }
     plan.prologue_count = p
     // Epilogue: restore in reverse, release the frame, return via X30.
     let mut e: usize = 0
-    if !one_stp {
-        plan.epilogue[e] = frame_step(A64_FRAME_STEP_ADD_SP, A64_REG_SP, -1, (frame_size - save_size) as i64)
+    if frame_size > first_alloc {
+        plan.epilogue[e] = frame_step(A64_FRAME_STEP_ADD_SP, A64_REG_SP, -1, (frame_size - first_alloc) as i64)
         e = e + 1
     }
     let mut k: usize = pair_count
     while k > 0 {
         k = k - 1
-        let idx = k * 2
+        let idx = save_first[k]
         let off = save_offsets[k]
-        if idx + 1 < saved_count {
+        if idx + 1 < saved_count && idx + 1 != gpr_saved {
             plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDP, saved[idx], saved[idx + 1], off as i64)
         } else {
             plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDR, saved[idx], -1, off as i64)
         }
         e = e + 1
     }
-    if one_stp {
-        plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDP, A64_REG_X29, A64_REG_X30, frame_size as i64)
-        e = e + 1
-    } else {
-        plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDP, A64_REG_X29, A64_REG_X30, save_size as i64)
-        e = e + 1
-    }
+    plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDP, A64_REG_X29, A64_REG_X30, first_alloc as i64)
+    e = e + 1
     plan.epilogue[e] = frame_step(A64_FRAME_STEP_RET, A64_REG_X30, -1, 0)
     e = e + 1
     plan.epilogue_count = e
@@ -685,6 +687,10 @@ pub fn a64_select(q: A64SelectQuery) -> A64SelectResult {
         let form = a64_atomic_form(is_rmw, q.ordering, q.enabled_features)
         if form == A64_ATOMIC_REJECT {
             return sel_result(A64_SEL_REJECT, 0u16, lr.expansion_rule, form)
+        }
+        if form == A64_ATOMIC_LSE && q.semantic_op == LIR_OP_ATOMIC_CAS {
+            // CAS* has no IsaTable row yet; LDADD would add instead of compare.
+            return sel_result(A64_SEL_NO_OPCODE, 0u16, lr.expansion_rule, form)
         }
         if form == A64_ATOMIC_LSE {
             return sel_result(A64_SEL_OK, OP_A64_LDADD, lr.expansion_rule, form)

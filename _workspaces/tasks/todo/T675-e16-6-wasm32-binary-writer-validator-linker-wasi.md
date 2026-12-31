@@ -6,7 +6,7 @@ owner: axiom-backend
 reviewer: axiom-qa
 model: sonnet
 gate_model: sonnet
-depends: [T313, T674]
+depends: [T313, T674, T674a]
 priority: 118
 status: todo
 attempts: 0

@@ -40,6 +40,7 @@ PROBE = "aarch64_isel_probe.ax.in"
 EXPECTED_STDOUT = (
     "probe[aapcs64] ok\n"
     "probe[a64-plans] ok\n"
+    "probe[a64-frames] ok\n"
     "probe[a64-select] ok\n"
     "probe[a64-verify] ok\n"
     "AARCH64-ISEL-PROBE-PASS\n"

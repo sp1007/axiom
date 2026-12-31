@@ -1713,6 +1713,40 @@ pub fn mb_declare_pat_locals(b: mut_view<MirBuilder>, pat: *mut HirPat, ty: Type
 }
 
 
+// The alternatives of an or-pattern meet again before its names are bound. An or-pattern inside one
+// of them is then read only where it was tested, but the checks do not follow that condition, so its
+// choice starts as 0 ahead of the enclosing tests. `pat` is a list linked by `next`.
+fn mb_init_nested_or_choices(b: mut_view<MirBuilder>, pat: *mut HirPat, sp: view<Span>) {
+    let mut cur = pat;
+    while (cur as usize) != 0 {
+        let pk = unsafe { (*cur).kind };
+        if pk == HIR_PAT_OR {
+            let ty = mb_pat_ty(mut_view(*b), cur);
+            if mb_pat_has_any_binding(mut_view(*b), cur, ty) {
+                let u32_ty_v = unsafe { (*b.thir).interner.t_u32.v };
+                let choice = mb_new_temp(mut_view(*b), TypeId { v: u32_ty_v }, sp);
+                mb_register_or_choice(mut_view(*b), cur as usize, (MirLocalId { v: choice.v }));
+                let c_pl = mir_local_place(choice.v);
+                let mut c_op = mb_zero_operand(MIR_OP_CONST);
+                c_op.constant.ty.v = u32_ty_v;
+                c_op.constant.kind = MIR_CONST_INT;
+                c_op.constant.val = 0u64;
+                mb_emit_assign_use(mut_view(*b), view(c_pl), view(c_op), sp);
+            }
+            mb_init_nested_or_choices(mut_view(*b), unsafe { (*cur).pats }, sp);
+        } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
+            let mut pf: *mut HirPatField = unsafe { (*cur).fields };
+            while (pf as usize) != 0 {
+                mb_init_nested_or_choices(mut_view(*b), unsafe { (*pf).pat }, sp);
+                pf = unsafe { (*pf).next };
+            }
+            mb_init_nested_or_choices(mut_view(*b), unsafe { (*cur).payload }, sp);
+            mb_init_nested_or_choices(mut_view(*b), unsafe { (*cur).elems }, sp);
+        }
+        cur = unsafe { (*cur).next };
+    }
+}
+
 fn mb_pat_has_any_binding(b: mut_view<MirBuilder>, pat: *mut HirPat, scrut_ty: TypeId) -> bool {
     if (pat as usize) == 0 {
         return false;
@@ -1966,8 +2000,12 @@ pub fn mb_pat_test_in_place(
         let mut choice_loc = MirLocalId { v: 0u32 };
         let u32_ty = TypeId { v: unsafe { (*b.thir).interner.t_u32.v } };
         if has_binds {
-            choice_loc = mb_new_temp(mut_view(*b), TypeId { v: u32_ty.v }, view(sp));
-            mb_register_or_choice(mut_view(*b), pat as usize, (MirLocalId { v: choice_loc.v }));
+            choice_loc = mb_lookup_or_choice(view(*b), pat as usize);
+            if choice_loc.v == 0u32 {
+                choice_loc = mb_new_temp(mut_view(*b), TypeId { v: u32_ty.v }, view(sp));
+                mb_register_or_choice(mut_view(*b), pat as usize, (MirLocalId { v: choice_loc.v }));
+                mb_init_nested_or_choices(mut_view(*b), unsafe { (*pat).pats }, view(sp));
+            }
         }
         let bb_succ = mb_new_bb(mut_view(*b), false);
         let mut alt: *mut HirPat = unsafe { (*pat).pats };
@@ -2378,15 +2416,26 @@ pub fn mb_pat_register_guard_places_ex(
         if (first_alt as usize) == 0 {
             return;
         }
+        // The names come from the first alternative; its places are read in its own branch only.
         let g_base = b.guard_place_count;
+        let sw_bb_v = b.curr_bb.v;
+        let first_bb = mb_new_bb(mut_view(*b), false);
+        b.curr_bb.v = first_bb.v;
         mb_pat_register_guard_places_ex(mut_view(*b), first_alt, scrutinee, (TypeId { v: s_ty.v }), or_mark, view_mode, cap_holder);
         let bind_cnt = b.guard_place_count - g_base;
+        let first_end_v = b.curr_bb.v;
         if bind_cnt == 0 {
+            b.curr_bb.v = sw_bb_v;
+            mb_terminate_goto(mut_view(*b), (MirBbId { v: first_bb.v }), view(sp));
+            b.curr_bb.v = first_end_v;
+            b.is_diverged = false;
             return;
         }
         let mut bind_syms = small_u32_init();
         let mut bind_names = small_u32_init();
         let mut view_locs = small_u32_init();
+        // 1 = the binding is itself a view of the payload: its value is passed on as it is.
+        let mut by_value = small_u32_init();
         let mut bi: usize = 0;
         while bi < bind_cnt {
             let ge = unsafe { mb_guard_place_at(b.guard_places, g_base + bi) };
@@ -2405,8 +2454,19 @@ pub fn mb_pat_register_guard_places_ex(
                 continue;
             }
             let bty = mb_sym_ty(mut_view(*b), (SymbolId { v: bsym_v }));
-            let vty = unsafe { intern_view_ty(mut_view((*b.thir).interner), (TypeId { v: bty.v }), false) };
+            let ge_loc_v = unsafe { (*ge).place.local.v };
+            let ge_ty_v = unsafe { (*mir_local_at((*b.body).locals, ge_loc_v as usize)).ty.v };
+            let ge_tk = mb_type_kind(view(*b), (TypeId { v: ge_ty_v }));
+            let is_value = (unsafe { (*ge).place.proj_count }) == 0 &&
+                (unsafe { (*mir_local_at((*b.body).locals, ge_loc_v as usize)).kind }) == MIR_LOCAL_TEMP &&
+                (ge_tk == TY_VIEW || ge_tk == TY_MUT_VIEW);
+            let vty = if is_value {
+                TypeId { v: ge_ty_v }
+            } else {
+                unsafe { intern_view_ty(mut_view((*b.thir).interner), (TypeId { v: bty.v }), false) }
+            };
             let vloc = mb_new_temp(mut_view(*b), (TypeId { v: vty.v }), view(sp));
+            small_u32_push(mut_view(by_value), if is_value { 1u32 } else { 0u32 });
             small_u32_push(mut_view(bind_syms), bsym_v);
             small_u32_push(mut_view(bind_names), bname_v);
             small_u32_push(mut_view(view_locs), vloc.v);
@@ -2432,12 +2492,11 @@ pub fn mb_pat_register_guard_places_ex(
         } else {
             0 as *mut MirBbId
         };
-        let sw_bb_v = b.curr_bb.v;
         let mut ow_bb_v: u32 = bb_join.v;
         let mut alt: *mut HirPat = first_alt;
         let mut ai: usize = 0;
         while (alt as usize) != 0 {
-            let br_bb = mb_new_bb(mut_view(*b), false);
+            let br_bb = if ai == 0 { MirBbId { v: first_bb.v } } else { mb_new_bb(mut_view(*b), false) };
             if ai < sw_cnt {
                 unsafe {
                     *mir_u64_at(vals, ai) = ai as u64;
@@ -2446,7 +2505,7 @@ pub fn mb_pat_register_guard_places_ex(
             } else {
                 ow_bb_v = br_bb.v;
             }
-            b.curr_bb.v = br_bb.v;
+            b.curr_bb.v = if ai == 0 { first_end_v } else { br_bb.v };
             b.is_diverged = false;
             let sub_mark = b.guard_place_count;
             mb_pat_register_guard_places_ex(mut_view(*b), alt, scrutinee, (TypeId { v: s_ty.v }), or_mark, view_mode, cap_holder);
@@ -2458,12 +2517,30 @@ pub fn mb_pat_register_guard_places_ex(
                 while si < sub_end {
                     let se = unsafe { mb_guard_place_at(b.guard_places, si) };
                     if (unsafe { (*se).name.v }) == want_name {
-                        let v_pl = mir_local_place(small_u32_get(view(view_locs), k));
-                        let mut r_rv = mb_zero_rvalue();
-                        r_rv.kind = MIR_RVALUE_REF;
-                        r_rv.borrow_kind = MIR_BORROW_SHARED;
-                        unsafe { mir_copy_place(mut_view(r_rv.place), view((*se).place)); }
-                        mb_emit_assign(mut_view(*b), view(v_pl), view(r_rv), view(sp));
+                        let v_loc = small_u32_get(view(view_locs), k);
+                        let v_pl = mir_local_place(v_loc);
+                        let holder_v = unsafe { (*se).place.local.v };
+                        let holder_ty = unsafe { (*mir_local_at((*b.body).locals, holder_v as usize)).ty.v };
+                        let v_ty = unsafe { (*mir_local_at((*b.body).locals, v_loc as usize)).ty.v };
+                        if small_u32_get(view(by_value), k) == 1u32 {
+                            let mut v_op = mb_zero_operand(MIR_OP_COPY);
+                            mb_operand_from_place(view(*b), unsafe { view((*se).place) }, (TypeId { v: v_ty }), mut_view(v_op));
+                            mb_emit_assign_use(mut_view(*b), view(v_pl), view(v_op), view(sp));
+                        } else if (unsafe { (*se).place.proj_count }) == 1 && holder_ty == v_ty &&
+                           (unsafe { (*mir_proj_at((*se).place.projs, 0)).kind }) == MIR_PROJ_DEREF {
+                            // `(*holder)` of a view taken in this branch: pass the view on. A
+                            // borrow of the newer holder would seem to outlive it.
+                            let from = mir_local_place(holder_v);
+                            let mut h_op = mb_zero_operand(MIR_OP_COPY);
+                            mir_copy_place(mut_view(h_op.place), view(from));
+                            mb_emit_assign_use(mut_view(*b), view(v_pl), view(h_op), view(sp));
+                        } else {
+                            let mut r_rv = mb_zero_rvalue();
+                            r_rv.kind = MIR_RVALUE_REF;
+                            r_rv.borrow_kind = MIR_BORROW_SHARED;
+                            unsafe { mir_copy_place(mut_view(r_rv.place), view((*se).place)); }
+                            mb_emit_assign(mut_view(*b), view(v_pl), view(r_rv), view(sp));
+                        }
                         break;
                     }
                     si = si + 1;
@@ -2494,13 +2571,18 @@ pub fn mb_pat_register_guard_places_ex(
         bi = 0;
         while bi < bind_cnt {
             let v_pl = mir_local_place(small_u32_get(view(view_locs), bi));
-            let deref_pl = mb_append_proj_deref(mut_view(*b), view(v_pl));
-            mb_register_guard_place(mut_view(*b), SymbolId { v: small_u32_get(view(bind_syms), bi) }, StrId { v: small_u32_get(view(bind_names), bi) }, view(deref_pl));
+            let g_pl = if small_u32_get(view(by_value), bi) == 1u32 {
+                mir_local_place(small_u32_get(view(view_locs), bi))
+            } else {
+                mb_append_proj_deref(mut_view(*b), view(v_pl))
+            };
+            mb_register_guard_place(mut_view(*b), SymbolId { v: small_u32_get(view(bind_syms), bi) }, StrId { v: small_u32_get(view(bind_names), bi) }, view(g_pl));
             bi = bi + 1;
         }
         small_u32_free(mut_view(bind_syms));
         small_u32_free(mut_view(bind_names));
         small_u32_free(mut_view(view_locs));
+        small_u32_free(mut_view(by_value));
     } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut peeled_ty = TypeId { v: s_ty.v };
         let mut eff_mode: u8 = view_mode;
@@ -2804,7 +2886,11 @@ pub fn mb_pat_bind_in_place_ex(
         if (first_alt as usize) == 0 {
             return;
         }
-        let sub_or_mark = b.or_local_count;
+        // Inside an alternative of an enclosing or-pattern the locals exist already, and the arm
+        // body reads those: bind into them, never into a second set declared here.
+        let saved_cnt = b.or_local_count;
+        let nested = saved_cnt > or_mark;
+        let sub_or_mark = if nested { or_mark } else { saved_cnt };
         mb_predeclare_or_pat_locals_ex(mut_view(*b), first_alt, (TypeId { v: s_ty.v }), sub_or_mark, view_mode, inplace_syms, inplace_cnt);
         if b.or_local_count == sub_or_mark {
             return;
@@ -2817,8 +2903,10 @@ pub fn mb_pat_bind_in_place_ex(
         }
         if alt_cnt == 1 {
             mb_pat_bind_in_place_ex(mut_view(*b), first_alt, scrutinee, (TypeId { v: s_ty.v }), sub_or_mark, view_mode, inplace_syms, inplace_cnt);
-            mb_register_or_inplace_guard_places(mut_view(*b), sub_or_mark, inplace_syms, inplace_cnt);
-            b.or_local_count = sub_or_mark;
+            if !nested {
+                mb_register_or_inplace_guard_places(mut_view(*b), sub_or_mark, inplace_syms, inplace_cnt);
+            }
+            b.or_local_count = saved_cnt;
             return;
         }
         let bb_join = mb_new_bb(mut_view(*b), false);
@@ -2860,8 +2948,10 @@ pub fn mb_pat_bind_in_place_ex(
             (*sw_bb).terminator.otherwise.v = ow_bb_v;
             (*sw_bb).has_terminator = true;
         }
-        mb_register_or_inplace_guard_places(mut_view(*b), sub_or_mark, inplace_syms, inplace_cnt);
-        b.or_local_count = sub_or_mark;
+        if !nested {
+            mb_register_or_inplace_guard_places(mut_view(*b), sub_or_mark, inplace_syms, inplace_cnt);
+        }
+        b.or_local_count = saved_cnt;
         b.curr_bb.v = bb_join.v;
         b.is_diverged = false;
     } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
