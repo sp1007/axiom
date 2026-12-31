@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T799b]
 priority: 14
-status: doing
+status: done
 attempts: 1
 paths: [compiler/kernel, compiler/driver, compiler/own, compiler/diag, tests/perf/memory/std_index_release, compiler/typeck_traits/session.ax]
 spec: [spec/SPEC-76-performance-contract.md]
 covers: []
 started: 2026-12-31 11:31:13
-agent: T799y-impl
+finished: 2026-12-31 12:04:16
 ---
 # T799y — E18.8 — Arena bytes differ between two equal builds; `std_index_release` fails now and then
 
@@ -45,3 +45,4 @@ The compiler of `main` before the merge (c049df06) does the same (18 of 25 agree
 - 2026-12-31 11:31:13 started (attempt 1) T799y-impl
 
 - 2026-12-31 architect: paths extended compiler/typeck_traits/session.ax per BLOCKED round 0 (ASLR-ordered mono collection).
+- 2026-12-31 12:04:16 accepted by QA -> done
