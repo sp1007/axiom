@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T313, T654, T654a, T655, T661]
 priority: 105
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/target/aarch64/isel, compiler/abi/aapcs64, tests/mc/aarch64_isel, tests/selfhost/abi, tests/selfhost/isel]
 spec: [spec/SPEC-83-aarch64-linux.md, 0193, tasks/0521, tasks/0784]
 covers: [REQ-TGT-123, REQ-TGT-125, REQ-TGT-126, REQ-TGT-127, REQ-TGT-128, REQ-TGT-129, REQ-TGT-130, REQ-TGT-131, REQ-TGT-132, REQ-TGT-133, REQ-TGT-135, REQ-TGT-136, REQ-TGT-137, REQ-TGT-138, REQ-TGT-139, REQ-TGT-140, REQ-TGT-141, REQ-TGT-142, REQ-TGT-143, REQ-TGT-144]
+started: 2026-12-31 13:10:54
+finished: 2026-12-31 13:47:07
 ---
 # T662 — E16.3 — AArch64 TargetDesc, AAPCS64 ABI lowering, STP/LDP frame layout & instruction selection
 
@@ -44,3 +46,5 @@ Implement the AArch64 `TargetDesc` & `IsaTable`, `CallConv.Aapcs64` ABI classifi
 
 ## Log
 - 2026-11-03 08:38:00 created by T216 (P16 phase planning)
+- 2026-12-31 13:10:54 started (attempt 1) T662-impl
+- 2026-12-31 13:47:07 accepted by QA -> done
