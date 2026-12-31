@@ -49,6 +49,8 @@ use compiler.obj.coff.ObjSymbol
 use compiler.obj.coff.Reloc
 use compiler.obj.coff.AX_SEC_BSS
 use compiler.obj.coff.AX_SEC_ID_ABSOLUTE
+use compiler.obj.coff.AX_SYM_LOCAL
+use compiler.obj.coff.AX_SYM_EXTERNAL
 use compiler.obj.coff.coff_section_chars_pinned
 use compiler.obj.coff.coff_section_chars_strip_pin
 use compiler.obj.coff.IMAGE_SYM_ABSOLUTE
@@ -171,6 +173,7 @@ use compiler.link.pe.pe_emit_optional_header64
 use compiler.link.pe.pe_emit_data_directory
 use compiler.link.pe.pe_emit_section_header
 use compiler.link.pe.MergedSection
+use compiler.link.pe.GlobalSymbol
 use compiler.link.pe.LinkerContext
 use compiler.link.pe.DllExportSpec
 use compiler.link.pe.DllLinkState
@@ -197,6 +200,7 @@ use compiler.link.pe.linker_section_free_data
 use compiler.link.pe.linker_adopt_section_data
 use compiler.link.pe.linker_reserve_section_slot
 use compiler.link.pe.linker_find_global
+use compiler.link.pe.linker_find_global_str
 use compiler.link.pe.linker_add_global
 use compiler.link.pe.linker_add_global_str
 use compiler.link.pe.linker_append_section_slice
@@ -426,6 +430,179 @@ pub fn linker_report_duplicate_export(diag: *mut DiagSink, sym_name: *const u8) 
     };
     diag_sink_report(unsafe { mut_view(*diag) }, view(d));
     coff_buf_free(mut_view(buf));
+}
+
+// --- T066e: C constructors in a Windows COFF object are refused, as on Linux (AXS-ELFS-058) ---
+// The link does not run `.CRT$XC*` / `.ctors` / `.init_array` tables, so loading such an object would drop its
+// constructors without a sign. Only a loadable, non-empty section is refused; an unused archive member is never
+// loaded, and `--kind lib` repackaging does not load the object into an image.
+
+fn lnk_name_eq_lit(p: *const u8, len: usize, lit: str) -> bool {
+    let sv: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if len != sv.len || (p as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if (unsafe { *(p + i) }) != (unsafe { *(sv.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn lnk_name_prefix_boundary(p: *const u8, len: usize, lit: str) -> bool {
+    let sv: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if (p as usize) == 0 {
+        return false;
+    }
+    let plen = sv.len;
+    if len < plen {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < plen {
+        if (unsafe { *(p + i) }) != (unsafe { *(sv.ptr + i) }) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if len == plen {
+        return true;
+    }
+    let next = unsafe { *(p + plen) };
+    next == 46u8 || next == 36u8 // '.' or '$'
+}
+
+fn lnk_is_ctor_section_name(p: *const u8, len: usize) -> bool {
+    if lnk_name_eq_lit(p, len, ".init") || lnk_name_eq_lit(p, len, ".fini") ||
+       lnk_name_eq_lit(p, len, ".preinit_array") {
+        return true;
+    }
+    if lnk_name_prefix_boundary(p, len, ".ctors") || lnk_name_prefix_boundary(p, len, ".dtors") ||
+       lnk_name_prefix_boundary(p, len, ".init_array") || lnk_name_prefix_boundary(p, len, ".fini_array") {
+        return true;
+    }
+    // `.CRT$XC*`, `.CRT$XI*`, `.CRT$XP*`, `.CRT$XT*`, `.CRT$XL*` (C/C++ initializers, terminators, TLS callbacks).
+    if len >= 7 && lnk_name_prefix_boundary(p, 6, ".CRT$X") {
+        let kind = unsafe { *(p + 6) };
+        return kind == 67u8 || kind == 73u8 || kind == 80u8 || kind == 84u8 || kind == 76u8; // C I P T L
+    }
+    false
+}
+
+fn lnk_buf_put_lit(buf: mut_view<CoffBuf>, s: str) {
+    let sv: StrView = unsafe { *(address_of(s) as *const StrView) };
+    coff_buf_put_bytes(mut_view(*buf), sv.ptr, sv.len);
+}
+
+fn lnk_report_ctor_section(diag: *mut DiagSink, obj_name: *const u8, obj_name_len: usize, sec_name: *const u8, sec_name_len: usize) {
+    if (diag as usize) == 0 {
+        return;
+    }
+    let mut buf = coff_buf_with_capacity(obj_name_len + sec_name_len + 128);
+    lnk_buf_put_lit(mut_view(buf), "object file `");
+    coff_buf_put_bytes(mut_view(buf), obj_name, obj_name_len);
+    lnk_buf_put_lit(mut_view(buf), "` has the section `");
+    coff_buf_put_bytes(mut_view(buf), sec_name, sec_name_len);
+    lnk_buf_put_lit(mut_view(buf), "`: constructors and destructors of C code are not run; call the function from `main`");
+    let msg_len = buf.len;
+    coff_buf_put_u8(mut_view(buf), 0u8);
+    linker_report_diag(diag, AX_LINK_BAD_OBJECT, buf.ptr as *const u8, msg_len);
+    coff_buf_free(mut_view(buf));
+}
+
+// The first loadable, non-empty constructor section of a COFF object, or false. On true the name is in
+// `out_name` / `out_len` (pointing into `obj_ptr` or into `scratch`, which the caller keeps alive).
+fn lnk_coff_ctor_section(
+    obj_ptr: *const u8,
+    obj_len: usize,
+    scratch: *mut u8,
+    out_name: *mut *const u8,
+    out_len: *mut usize
+) -> bool {
+    if (obj_ptr as usize) == 0 || obj_len < COFF_FILE_HEADER_SIZE {
+        return false;
+    }
+    let hdr = coff_decode_file_header(obj_ptr, 0);
+    let num_secs: usize = hdr.number_of_sections as usize;
+    let shdr_table_end: usize = COFF_FILE_HEADER_SIZE + coff_mul_usize(num_secs, COFF_SECTION_HEADER_SIZE);
+    if shdr_table_end > obj_len {
+        return false;
+    }
+    let num_syms: usize = hdr.number_of_symbols as usize;
+    let sym_table_off: usize = hdr.pointer_to_symbol_table as usize;
+    let str_table_offset: usize = sym_table_off + coff_mul_usize(num_syms, COFF_SYMBOL_SIZE);
+    let mut s: usize = 0;
+    while s < num_secs {
+        let shdr = coff_decode_section_header(obj_ptr, COFF_FILE_HEADER_SIZE + coff_mul_usize(s, COFF_SECTION_HEADER_SIZE));
+        s = s + 1;
+        let non_loadable: bool = (shdr.characteristics & 0x02000A00u32) != 0u32;
+        if non_loadable || (shdr.size_of_raw_data == 0u32 && shdr.virtual_size == 0u32) {
+            continue;
+        }
+        let mut name_ptr: *const u8 = 0 as *const u8;
+        let mut name_len: usize = 0;
+        if shdr.name[0] == 47u8 { // '/': long name in the string table
+            let p_digits: *const u8 = unsafe { address_of(shdr.name[1]) };
+            let str_off = pe_parse_u32_decimal(p_digits, 7) as usize;
+            if str_table_offset + str_off >= obj_len {
+                continue;
+            }
+            let start: *const u8 = unsafe { obj_ptr + str_table_offset + str_off };
+            let max_n = obj_len - (str_table_offset + str_off);
+            let mut n: usize = 0;
+            while n < max_n && (unsafe { *(start + n) }) != 0u8 {
+                n = n + 1;
+            }
+            name_ptr = start;
+            name_len = n;
+        } else {
+            let mut n: usize = 0;
+            while n < 8 && shdr.name[n] != 0u8 {
+                unsafe { *(scratch + n) = shdr.name[n]; }
+                n = n + 1;
+            }
+            unsafe { *(scratch + n) = 0u8; }
+            name_ptr = scratch as *const u8;
+            name_len = n;
+        }
+        if lnk_is_ctor_section_name(name_ptr, name_len) {
+            unsafe {
+                *out_name = name_ptr;
+                *out_len = name_len;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// Refuses a COFF object with a constructor section. `obj_name` names the file (or archive member) in the message.
+fn lnk_check_coff_ctors(diag: *mut DiagSink, obj_name: *const u8, obj_name_len: usize, obj_ptr: *const u8, obj_len: usize) -> bool {
+    let mut scratch: [9]u8 = [0u8; 9];
+    let p_scratch: *mut u8 = unsafe { address_of(scratch[0]) as *mut u8 };
+    let mut sec_name: *const u8 = 0 as *const u8;
+    let mut sec_len: usize = 0;
+    let p_sec_name: *mut *const u8 = unsafe { address_of(sec_name) as *mut *const u8 };
+    let p_sec_len: *mut usize = unsafe { address_of(sec_len) as *mut usize };
+    if !lnk_coff_ctor_section(obj_ptr, obj_len, p_scratch, p_sec_name, p_sec_len) {
+        return true;
+    }
+    let name_ptr: *const u8 = if (obj_name as usize) != 0 && obj_name_len > 0 {
+        obj_name
+    } else {
+        lnk_buf_put_lit_name_input_obj()
+    };
+    let name_len: usize = if (obj_name as usize) != 0 && obj_name_len > 0 { obj_name_len } else { 9 };
+    lnk_report_ctor_section(diag, name_ptr, name_len, sec_name, sec_len);
+    false
+}
+
+fn lnk_buf_put_lit_name_input_obj() -> *const u8 {
+    let sv: StrView = unsafe { *(address_of("input.obj") as *const StrView) };
+    sv.ptr
 }
 
 pub fn linker_diag_code_at(sink: view<DiagSink>, idx: usize) -> u32 {
@@ -763,6 +940,21 @@ pub fn linker_load_coff_object_ex(
     dll_state: *mut DllLinkState,
     diag: *mut DiagSink
 ) -> bool {
+    linker_load_coff_object_named(ctx, obj_ptr, obj_len, dll_state, diag, 0 as *const u8, 0, false)
+}
+
+// `obj_name` / `obj_name_len` name the file or archive member in diagnostics. `allow_ctors` is only for the
+// `--kind lib` wide-absolute check, which repackages the object without linking it into an image (T066e).
+fn linker_load_coff_object_named(
+    ctx: mut_view<LinkerContext>,
+    obj_ptr: *const u8,
+    obj_len: usize,
+    dll_state: *mut DllLinkState,
+    diag: *mut DiagSink,
+    obj_name: *const u8,
+    obj_name_len: usize,
+    allow_ctors: bool
+) -> bool {
     if (obj_ptr as usize) == 0 || obj_len < COFF_FILE_HEADER_SIZE {
         linker_report_bad_object(diag);
         return false;
@@ -786,6 +978,9 @@ pub fn linker_load_coff_object_ex(
     let str_table_offset: usize = sym_table_off + coff_mul_usize(num_syms, COFF_SYMBOL_SIZE);
     if num_syms > 0 && str_table_offset > obj_len {
         linker_report_bad_object(diag);
+        return false;
+    }
+    if !allow_ctors && !lnk_check_coff_ctors(diag, obj_name, obj_name_len, obj_ptr, obj_len) {
         return false;
     }
 
@@ -920,7 +1115,6 @@ pub fn linker_load_coff_object_ex(
         }
         sym_idx = sym_idx + 1;
     }
-
     sym_idx = 0;
     while sym_idx < num_syms {
         let sym_off: usize = sym_table_off + coff_mul_usize(sym_idx, COFF_SYMBOL_SIZE);
@@ -1192,7 +1386,7 @@ pub fn linker_load_coff_file(ctx: mut_view<LinkerContext>, path_ptr: *const u8, 
         linker_report_bad_object(diag);
         return false;
     }
-    let ok = linker_load_coff_object(ctx, file_buf.ptr as *const u8, file_buf.len, diag);
+    let ok = linker_load_coff_object_named(ctx, file_buf.ptr as *const u8, file_buf.len, 0 as *mut DllLinkState, diag, path_ptr, path_len, false);
     coff_buf_free(mut_view(file_buf));
     ok
 }
@@ -1216,11 +1410,345 @@ fn lnk_objmodel_bss_raw_size(model: view<ObjModel>, sec_id: SectionId, blen: usi
     bss_size
 }
 
+// --- T066e: Linux weak/common symbol state (AXS-ELFS-036) ---
+// `GlobalSymbol` (in `pe.ax`) has no binding field, so the Linux link keeps a side table: how each name is
+// defined (strong, weak, or a pending common), and whether it was referenced strongly or only weakly.
+// The winner itself stays in `ctx.globals`; a pending common is allocated by `lx_link_state_finalize`.
+
+pub const LNK_LX_DEF_NONE: u32 = 0u32;
+pub const LNK_LX_DEF_STRONG: u32 = 1u32;
+pub const LNK_LX_DEF_WEAK: u32 = 2u32;
+pub const LNK_LX_DEF_COMMON: u32 = 3u32;
+
+// Archive-member definition kinds, matching `compiler.elf.object.ELF_SYMDEF_*`.
+pub const LNK_LX_MEMBER_NONE: u32 = 0u32;
+pub const LNK_LX_MEMBER_STRONG: u32 = 1u32;
+
+pub struct LxSymState {
+    pub name: *const u8,
+    pub def_kind: u32,
+    pub undef_strong: bool,
+    pub undef_weak: bool,
+    pub common_size: u64,
+    pub common_align: u64,
+}
+
+pub struct LxLinkState {
+    pub entries: *mut LxSymState,
+    pub len: usize,
+    pub cap: usize,
+}
+
+// The weak/common symbols of one foreign ELF object, by `ObjModel` symbol id.
+pub struct LxForeignSyms {
+    pub weak_ids: *const u32,
+    pub weak_len: usize,
+    pub common_ids: *const u32,
+    pub common_sizes: *const u64,
+    pub common_aligns: *const u64,
+    pub common_len: usize,
+}
+
+pub fn lx_link_state_new() -> LxLinkState {
+    LxLinkState { entries: 0 as *mut LxSymState, len: 0, cap: 0 }
+}
+
+pub fn lx_link_state_free(state: mut_view<LxLinkState>) {
+    if state.cap > 0 && (state.entries as usize) != 0 {
+        unsafe {
+            heap_free(
+                state.entries as *mut u8,
+                coff_mul_usize(state.cap, size_of<LxSymState>()),
+                align_of<LxSymState>()
+            );
+        }
+    }
+    state.entries = 0 as *mut LxSymState;
+    state.len = 0;
+    state.cap = 0;
+}
+
+unsafe fn lx_state_slot(base: *mut LxSymState, idx: usize) -> *mut LxSymState {
+    ((base as usize) + coff_mul_usize(idx, size_of<LxSymState>())) as *mut LxSymState
+}
+
+fn lx_state_find_bytes(state: view<LxLinkState>, name: *const u8, name_len: usize) -> *mut LxSymState {
+    if (name as usize) == 0 || name_len == 0 {
+        return 0 as *mut LxSymState;
+    }
+    let mut i: usize = 0;
+    while i < state.len {
+        let entry: *mut LxSymState = unsafe { lx_state_slot(state.entries, i) };
+        let ename: *const u8 = unsafe { (*entry).name };
+        if (ename as usize) != 0 && cstr_len(ename) == name_len {
+            let mut same = true;
+            let mut k: usize = 0;
+            while k < name_len {
+                if (unsafe { *(ename + k) }) != (unsafe { *(name + k) }) {
+                    same = false;
+                    break;
+                }
+                k = k + 1;
+            }
+            if same {
+                return entry;
+            }
+        }
+        i = i + 1;
+    }
+    0 as *mut LxSymState
+}
+
+// The entry for `name`, created on first use. The name is the canonical one of `ctx.globals`, and a name that
+// is already defined there (the Axiom object, a runtime stub) counts as a strong definition.
+fn lx_state_entry(ctx: mut_view<LinkerContext>, state: mut_view<LxLinkState>, name: *const u8) -> *mut LxSymState {
+    let existing: *mut LxSymState = lx_state_find_bytes(view(*state), name, cstr_len(name));
+    if (existing as usize) != 0 {
+        return existing;
+    }
+    let g: *mut GlobalSymbol = linker_add_global(mut_view(*ctx), name);
+    if state.len == state.cap {
+        let new_cap = if state.cap == 0 { 16 } else { state.cap + state.cap };
+        let new_buf: *mut LxSymState = unsafe {
+            heap_alloc(coff_mul_usize(new_cap, size_of<LxSymState>()), align_of<LxSymState>()) as *mut LxSymState
+        };
+        let mut i: usize = 0;
+        while i < state.len {
+            unsafe { *lx_state_slot(new_buf, i) = *lx_state_slot(state.entries, i); }
+            i = i + 1;
+        }
+        if state.cap > 0 && (state.entries as usize) != 0 {
+            unsafe {
+                heap_free(
+                    state.entries as *mut u8,
+                    coff_mul_usize(state.cap, size_of<LxSymState>()),
+                    align_of<LxSymState>()
+                );
+            }
+        }
+        state.entries = new_buf;
+        state.cap = new_cap;
+    }
+    let slot: *mut LxSymState = unsafe { lx_state_slot(state.entries, state.len) };
+    let already_defined = unsafe { (*g).defined };
+    unsafe {
+        (*slot).name = (*g).name;
+        (*slot).def_kind = if already_defined { LNK_LX_DEF_STRONG } else { LNK_LX_DEF_NONE };
+        (*slot).undef_strong = false;
+        (*slot).undef_weak = false;
+        (*slot).common_size = 0u64;
+        (*slot).common_align = 0u64;
+    }
+    state.len = state.len + 1;
+    slot
+}
+
+pub fn lx_link_state_note_undef_strong(ctx: mut_view<LinkerContext>, state: mut_view<LxLinkState>, name: *const u8) {
+    if (name as usize) == 0 || cstr_len(name) == 0 {
+        return;
+    }
+    let entry: *mut LxSymState = lx_state_entry(mut_view(*ctx), mut_view(*state), name);
+    unsafe { (*entry).undef_strong = true; }
+}
+
+// A runtime stub defined `name` strongly, over a weak or common definition of it.
+pub fn lx_link_state_mark_strong(state: mut_view<LxLinkState>, name: *const u8) {
+    let entry: *mut LxSymState = lx_state_find_bytes(view(*state), name, cstr_len(name));
+    if (entry as usize) != 0 {
+        unsafe { (*entry).def_kind = LNK_LX_DEF_STRONG; }
+    }
+}
+
+fn lx_is_runtime_name(name: *const u8) -> bool {
+    lnk_name_eq_lit(name, cstr_len(name), "_start") ||
+    lnk_name_eq_lit(name, cstr_len(name), "__ax_panic_hook") ||
+    lnk_name_eq_lit(name, cstr_len(name), "axiom_panic") ||
+    lnk_name_eq_lit(name, cstr_len(name), "__ax_host_print") ||
+    lnk_name_eq_lit(name, cstr_len(name), "__ax_host_print_int") ||
+    lnk_name_eq_lit(name, cstr_len(name), "__ax_panic_hook_set") ||
+    lnk_name_eq_lit(name, cstr_len(name), "__ax_linux_clone")
+}
+
+// Before the runtime stubs are added: a weak or common definition of a runtime name does not keep the stub
+// out, the way a strong definition does.
+pub fn lx_link_state_clear_runtime_weak(ctx: mut_view<LinkerContext>, state: view<LxLinkState>) {
+    let mut i: usize = 0;
+    while i < state.len {
+        let entry: *mut LxSymState = unsafe { lx_state_slot(state.entries, i) };
+        i = i + 1;
+        let def_kind = unsafe { (*entry).def_kind };
+        let ename: *const u8 = unsafe { (*entry).name };
+        if (def_kind == LNK_LX_DEF_WEAK || def_kind == LNK_LX_DEF_COMMON) && lx_is_runtime_name(ename) {
+            let g: *mut GlobalSymbol = linker_find_global(view(*ctx), ename);
+            if (g as usize) != 0 {
+                unsafe {
+                    (*g).defined = false;
+                    (*g).sec = 0 as *mut MergedSection;
+                    (*g).offset = 0u32;
+                    (*g).is_absolute = false;
+                    (*g).abs_value = 0u64;
+                }
+            }
+        }
+    }
+}
+
+// Whether an archive member defining `name` (with definition kind `member_def_kind`) is pulled in:
+// 1 = yes, 0 = no, -1 = the name is not tracked, the caller falls back to its undefined-relocation check.
+// An undefined strong reference pulls any definition; a common pulls only a strong definition; a weak
+// definition or a weak reference pulls nothing (GNU `ld`).
+pub fn lx_link_state_archive_needed(state: view<LxLinkState>, name: *const u8, name_len: usize, member_def_kind: u32) -> i32 {
+    let entry: *mut LxSymState = lx_state_find_bytes(state, name, name_len);
+    if (entry as usize) == 0 {
+        return -1i32;
+    }
+    let def_kind = unsafe { (*entry).def_kind };
+    if def_kind == LNK_LX_DEF_STRONG || def_kind == LNK_LX_DEF_WEAK {
+        return 0i32;
+    }
+    if def_kind == LNK_LX_DEF_COMMON {
+        return if member_def_kind == LNK_LX_MEMBER_STRONG { 1i32 } else { 0i32 };
+    }
+    if unsafe { (*entry).undef_strong } {
+        return 1i32;
+    }
+    0i32
+}
+
+fn lx_align_flag(align: u64) -> u32 {
+    let mut flag: u32 = 1u32;
+    let mut v: u64 = 1u64;
+    while v < align && flag < 14u32 {
+        v = v + v;
+        flag = flag + 1u32;
+    }
+    flag << 20u32
+}
+
+// After every input and the runtime stubs: allocate the pending commons in `.bss` (zeroed, merged size and
+// alignment) and resolve an undefined weak reference to address 0. A hosted image keeps the runtime names
+// for the start code that `elf_link_to_buf` adds, and `main` when there is no `ax_main` for it to call.
+pub fn lx_link_state_finalize(ctx: mut_view<LinkerContext>, state: view<LxLinkState>, hosted: bool) {
+    let mut max_common_align: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < state.len {
+        let entry: *mut LxSymState = unsafe { lx_state_slot(state.entries, i) };
+        i = i + 1;
+        let def_kind = unsafe { (*entry).def_kind };
+        let ename: *const u8 = unsafe { (*entry).name };
+        if def_kind == LNK_LX_DEF_COMMON && !(hosted && lx_is_runtime_name(ename)) {
+            let calign = unsafe { (*entry).common_align };
+            if calign > max_common_align {
+                max_common_align = calign;
+            }
+        }
+    }
+    let mut bss: *mut MergedSection = 0 as *mut MergedSection;
+    if max_common_align > 0u64 {
+        let bss_chars = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        bss = linker_get_or_create_section_str(mut_view(*ctx), { ".bss" }, bss_chars);
+        // The section alignment must cover the largest common; OR-ing the flags would corrupt the encoding.
+        let cur_align = pe_section_align_from_chars(unsafe { (*bss).characteristics }) as u64;
+        let want_align = if cur_align > max_common_align { cur_align } else { max_common_align };
+        unsafe {
+            (*bss).characteristics = ((*bss).characteristics & 0xFF0FFFFFu32) | lx_align_flag(want_align);
+        }
+    }
+    let ax_main: *mut GlobalSymbol = linker_find_global_str(view(*ctx), { "ax_main" });
+    let ax_main_defined = (ax_main as usize) != 0 && (unsafe { (*ax_main).defined });
+    i = 0;
+    while i < state.len {
+        let entry: *mut LxSymState = unsafe { lx_state_slot(state.entries, i) };
+        i = i + 1;
+        let def_kind = unsafe { (*entry).def_kind };
+        let ename: *const u8 = unsafe { (*entry).name };
+        let g: *mut GlobalSymbol = linker_add_global(mut_view(*ctx), ename);
+        if def_kind == LNK_LX_DEF_COMMON {
+            if hosted && lx_is_runtime_name(ename) {
+                continue;
+            }
+            let csize = unsafe { (*entry).common_size };
+            let calign = unsafe { (*entry).common_align };
+            let mut slot: [1]u32 = [0u32];
+            let p_slot: *mut u32 = unsafe { address_of(slot[0]) as *mut u32 };
+            linker_append_section_data(bss, 0 as *const u8, csize as u32, calign as u32, p_slot);
+            unsafe {
+                (*g).defined = true;
+                (*g).sec = bss;
+                (*g).offset = slot[0];
+                (*g).is_absolute = false;
+                (*g).abs_value = 0u64;
+            }
+        } else if def_kind == LNK_LX_DEF_NONE && (unsafe { (*entry).undef_weak }) &&
+                  !(unsafe { (*entry).undef_strong }) && !(unsafe { (*g).defined }) {
+            if hosted && lx_is_runtime_name(ename) {
+                continue;
+            }
+            if hosted && !ax_main_defined && lnk_name_eq_lit(ename, cstr_len(ename), "main") {
+                continue;
+            }
+            unsafe {
+                (*g).defined = true;
+                (*g).sec = 0 as *mut MergedSection;
+                (*g).offset = 0u32;
+                (*g).is_absolute = true;
+                (*g).abs_value = 0u64;
+                (*g).abs_size = 0u64;
+            }
+        }
+    }
+}
+
+fn lx_foreign_is_weak(foreign: *const LxForeignSyms, sym_id: u32) -> bool {
+    if (foreign as usize) == 0 {
+        return false;
+    }
+    let weak_len = unsafe { (*foreign).weak_len };
+    let weak_ids: *const u32 = unsafe { (*foreign).weak_ids };
+    let mut i: usize = 0;
+    while i < weak_len {
+        if (unsafe { *u32_slot_ptr(weak_ids as *mut u32, i) }) == sym_id {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// Index into the common arrays of `foreign`, or `common_len` when `sym_id` is not common.
+fn lx_foreign_common_index(foreign: *const LxForeignSyms, sym_id: u32) -> usize {
+    if (foreign as usize) == 0 {
+        return 0;
+    }
+    let common_len = unsafe { (*foreign).common_len };
+    let common_ids: *const u32 = unsafe { (*foreign).common_ids };
+    let mut i: usize = 0;
+    while i < common_len {
+        if (unsafe { *u32_slot_ptr(common_ids as *mut u32, i) }) == sym_id {
+            return i;
+        }
+        i = i + 1;
+    }
+    common_len
+}
+
+fn lx_foreign_u64_at(base: *const u64, idx: usize) -> u64 {
+    if (base as usize) == 0 {
+        return 0u64;
+    }
+    unsafe { *(((base as usize) + coff_mul_usize(idx, 8)) as *const u64) }
+}
+
+// With `lx_state` non-null this is the Linux foreign-object load (T066e): weak and common symbols of the
+// object (named by `lx_foreign`) resolve by AXS-ELFS-036 instead of duplicate/undefined errors, and a
+// relocation against a weak or common definition binds by name to the winning definition.
 fn linker_load_objmodel_impl(
     ctx: mut_view<LinkerContext>,
     model: view<ObjModel>,
     model_mut: *mut ObjModel,
-    diag: *mut DiagSink
+    diag: *mut DiagSink,
+    lx_state: *mut LxLinkState,
+    lx_foreign: *const LxForeignSyms
 ) -> bool {
     let num_secs: usize = model.sections_len;
     if num_secs > 65279 {
@@ -1367,6 +1895,43 @@ fn linker_load_objmodel_impl(
         sym_idx = sym_idx + 1;
     }
 
+    // Linux symbol classes: 0 local/other, 1 strong definition, 2 weak definition, 3 common,
+    // 4 undefined strong, 5 undefined weak.
+    let sym_class: *mut u8 = unsafe { heap_alloc(sym_names_cap, 1) };
+    sym_idx = 0;
+    while sym_idx < sym_names_cap {
+        unsafe { *(sym_class + sym_idx) = 0u8; }
+        sym_idx = sym_idx + 1;
+    }
+    let is_linux: bool = (lx_state as usize) != 0;
+    if is_linux {
+        sym_idx = 0;
+        while sym_idx < num_syms {
+            let sym = objmodel_get_symbol(model, SymbolId { v: (sym_idx + 1) as u32 });
+            if (sym as usize) != 0 {
+                let linkage = unsafe { (*sym).linkage };
+                let raw_name: *const u8 = unsafe { (*sym).name };
+                if linkage != AX_SYM_LOCAL && (raw_name as usize) != 0 && cstr_len(raw_name) > 0 {
+                    let sym_id: u32 = (sym_idx + 1) as u32;
+                    let sec_raw: u32 = unsafe { (*sym).section_id.v };
+                    let common_len: usize = if (lx_foreign as usize) != 0 { unsafe { (*lx_foreign).common_len } } else { 0 };
+                    let cls: u8 = if lx_foreign_common_index(lx_foreign, sym_id) < common_len {
+                        3u8
+                    } else if sec_raw == AX_SEC_ID_ABSOLUTE || (sec_raw > 0u32 && (sec_raw as usize) <= num_secs) {
+                        if lx_foreign_is_weak(lx_foreign, sym_id) { 2u8 } else { 1u8 }
+                    } else if lx_foreign_is_weak(lx_foreign, sym_id) {
+                        5u8
+                    } else {
+                        4u8
+                    };
+                    unsafe { *(sym_class + sym_idx) = cls; }
+                }
+            }
+            sym_idx = sym_idx + 1;
+        }
+    }
+
+
     sym_idx = 0;
     while sym_idx < num_syms {
         let sym = objmodel_get_symbol(model, SymbolId { v: (sym_idx + 1) as u32 });
@@ -1378,8 +1943,63 @@ fn linker_load_objmodel_impl(
             }
             let sec_num_raw: u32 = unsafe { (*sym).section_id.v };
             let sec_num: usize = sec_num_raw as usize;
-            if sec_num_raw == AX_SEC_ID_ABSOLUTE {
-                if coff_storage_class(unsafe { (*sym).linkage }) == IMAGE_SYM_CLASS_EXTERNAL {
+            let cls: u8 = unsafe { *(sym_class + sym_idx) };
+            if is_linux && cls == 3u8 {
+                // Common: merged size/alignment, allocated zeroed at finalize; a strong definition wins.
+                let entry: *mut LxSymState = lx_state_entry(mut_view(*ctx), unsafe { mut_view(*lx_state) }, name_ptr);
+                if (unsafe { (*entry).def_kind }) != LNK_LX_DEF_STRONG {
+                    let ci = lx_foreign_common_index(lx_foreign, (sym_idx + 1) as u32);
+                    let csize = lx_foreign_u64_at(unsafe { (*lx_foreign).common_sizes }, ci);
+                    let calign = lx_foreign_u64_at(unsafe { (*lx_foreign).common_aligns }, ci);
+                    unsafe {
+                        (*entry).def_kind = LNK_LX_DEF_COMMON;
+                        if csize > (*entry).common_size {
+                            (*entry).common_size = csize;
+                        }
+                        if calign > (*entry).common_align {
+                            (*entry).common_align = calign;
+                        }
+                    }
+                }
+            } else if is_linux && (cls == 4u8 || cls == 5u8) {
+                let entry: *mut LxSymState = lx_state_entry(mut_view(*ctx), unsafe { mut_view(*lx_state) }, name_ptr);
+                unsafe {
+                    if cls == 4u8 {
+                        (*entry).undef_strong = true;
+                    } else {
+                        (*entry).undef_weak = true;
+                    }
+                }
+            } else if sec_num_raw == AX_SEC_ID_ABSOLUTE {
+                if is_linux && (cls == 1u8 || cls == 2u8) {
+                    let entry: *mut LxSymState = lx_state_entry(mut_view(*ctx), unsafe { mut_view(*lx_state) }, name_ptr);
+                    let prev = unsafe { (*entry).def_kind };
+                    let g: *mut GlobalSymbol = linker_add_global(mut_view(*ctx), name_ptr);
+                    let abs_v: u64 = unsafe { (*sym).value };
+                    if cls == 1u8 && prev == LNK_LX_DEF_STRONG {
+                        linker_report_duplicate_symbol(diag, name_ptr);
+                        unsafe {
+                            heap_free(sym_class, sym_names_cap, 1);
+                            free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
+                            heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
+                            heap_free(obj_sec_blens as *mut u8, coff_mul_usize(sec_slots_count, size_of<usize>()), align_of<usize>());
+                            heap_free(obj_merged_secs as *mut u8, coff_mul_usize(sec_slots_count, size_of<*mut MergedSection>()), align_of<*mut MergedSection>());
+                            heap_free(obj_sec_offsets as *mut u8, coff_mul_usize(sec_slots_count, size_of<u32>()), align_of<u32>());
+                        }
+                        return false;
+                    }
+                    if (cls == 1u8 && prev != LNK_LX_DEF_STRONG) || (cls == 2u8 && prev == LNK_LX_DEF_NONE) {
+                        unsafe {
+                            (*g).defined = true;
+                            (*g).sec = 0 as *mut MergedSection;
+                            (*g).offset = abs_v as u32;
+                            (*g).is_absolute = true;
+                            (*g).abs_value = abs_v;
+                            (*g).abs_size = (*sym).size;
+                            (*entry).def_kind = if cls == 1u8 { LNK_LX_DEF_STRONG } else { LNK_LX_DEF_WEAK };
+                        }
+                    }
+                } else if coff_storage_class(unsafe { (*sym).linkage }) == IMAGE_SYM_CLASS_EXTERNAL {
                     let g = linker_add_global(mut_view(*ctx), name_ptr);
                     let abs_v: u64 = unsafe { (*sym).value };
                     if unsafe { (*g).defined } {
@@ -1387,6 +2007,7 @@ fn linker_load_objmodel_impl(
                         if !has_dollar && !(unsafe { (*g).is_absolute } && (unsafe { (*g).abs_value }) == abs_v) {
                             linker_report_duplicate_symbol(diag, name_ptr);
                             unsafe {
+                                heap_free(sym_class, sym_names_cap, 1);
                                 free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
                                 heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
                                 heap_free(obj_sec_blens as *mut u8, coff_mul_usize(sec_slots_count, size_of<usize>()), align_of<usize>());
@@ -1415,7 +2036,33 @@ fn linker_load_objmodel_impl(
                         *(msec_slot_ptr(sym_secs, sym_idx)) = s_msec;
                         *(u32_slot_ptr(sym_offs, sym_idx)) = s_offset;
                     }
-                    if coff_storage_class(unsafe { (*sym).linkage }) == IMAGE_SYM_CLASS_EXTERNAL {
+                    if is_linux && (cls == 1u8 || cls == 2u8) {
+                        let entry: *mut LxSymState = lx_state_entry(mut_view(*ctx), unsafe { mut_view(*lx_state) }, name_ptr);
+                        let prev = unsafe { (*entry).def_kind };
+                        let g: *mut GlobalSymbol = linker_add_global(mut_view(*ctx), name_ptr);
+                        if cls == 1u8 && prev == LNK_LX_DEF_STRONG {
+                            linker_report_duplicate_symbol(diag, name_ptr);
+                            unsafe {
+                                heap_free(sym_class, sym_names_cap, 1);
+                                free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
+                                heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
+                                heap_free(obj_sec_blens as *mut u8, coff_mul_usize(sec_slots_count, size_of<usize>()), align_of<usize>());
+                                heap_free(obj_merged_secs as *mut u8, coff_mul_usize(sec_slots_count, size_of<*mut MergedSection>()), align_of<*mut MergedSection>());
+                                heap_free(obj_sec_offsets as *mut u8, coff_mul_usize(sec_slots_count, size_of<u32>()), align_of<u32>());
+                            }
+                            return false;
+                        }
+                        if (cls == 1u8 && prev != LNK_LX_DEF_STRONG) || (cls == 2u8 && prev == LNK_LX_DEF_NONE) {
+                            unsafe {
+                                (*g).defined = true;
+                                (*g).sec = s_msec;
+                                (*g).offset = s_offset;
+                                (*g).is_absolute = false;
+                                (*g).abs_value = 0u64;
+                                (*entry).def_kind = if cls == 1u8 { LNK_LX_DEF_STRONG } else { LNK_LX_DEF_WEAK };
+                            }
+                        }
+                    } else if coff_storage_class(unsafe { (*sym).linkage }) == IMAGE_SYM_CLASS_EXTERNAL {
                         let g = linker_add_global(mut_view(*ctx), name_ptr);
                         if unsafe { (*g).defined } {
                             let nlen_g = cstr_len(name_ptr);
@@ -1430,6 +2077,7 @@ fn linker_load_objmodel_impl(
                             if !is_prel && !has_dollar {
                                 linker_report_duplicate_symbol(diag, name_ptr);
                                 unsafe {
+                                    heap_free(sym_class, sym_names_cap, 1);
                                     free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
                                     heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
                                     heap_free(obj_sec_blens as *mut u8, coff_mul_usize(sec_slots_count, size_of<usize>()), align_of<usize>());
@@ -1452,14 +2100,16 @@ fn linker_load_objmodel_impl(
         sym_idx = sym_idx + 1;
     }
 
-    // 2b. Intra-object resolution of undefined references to same-name defined symbols
+    // 2b. Intra-object resolution of undefined references to same-name defined symbols.
+    // On Linux only a strong definition resolves this way; weak/common targets bind by name (T066e).
     let def_cap = lnk_pow2_cap(num_syms);
     let def_tab = lnk_u32_alloc_zeroed(def_cap);
     let mut d_idx: usize = 0;
     while d_idx < num_syms {
         let d_sec = unsafe { *(msec_slot_ptr(sym_secs, d_idx)) };
         let d_name = unsafe { *(cstr_slot_ptr(sym_names, d_idx)) };
-        if (d_sec as usize) != 0 && (d_name as usize) != 0 {
+        let d_cls: u8 = unsafe { *(sym_class + d_idx) };
+        if (d_sec as usize) != 0 && (d_name as usize) != 0 && (!is_linux || d_cls == 1u8) {
             let k = lnk_name_probe(def_tab, def_cap, sym_names, d_name);
             if (unsafe { *u32_slot_ptr(def_tab, k) }) == 0u32 {
                 unsafe { *u32_slot_ptr(def_tab, k) = (d_idx + 1) as u32; }
@@ -1532,7 +2182,8 @@ fn linker_load_objmodel_impl(
             }
 
             let sym_tab_idx: usize = if rel_sym_v > 0u32 { (rel_sym_v - 1u32) as usize } else { num_syms };
-            let tgt_sec: *mut MergedSection = if sym_tab_idx < num_syms {
+            let tgt_cls: u8 = if sym_tab_idx < num_syms { unsafe { *(sym_class + sym_tab_idx) } } else { 0u8 };
+            let tgt_sec: *mut MergedSection = if sym_tab_idx < num_syms && (!is_linux || tgt_cls == 0u8 || tgt_cls == 1u8) {
                 unsafe { *(msec_slot_ptr(sym_secs, sym_tab_idx)) }
             } else {
                 0 as *mut MergedSection
@@ -1554,6 +2205,7 @@ fn linker_load_objmodel_impl(
     }
 
     unsafe {
+        heap_free(sym_class, sym_names_cap, 1);
         free_sym_target_arrays(sym_secs, sym_offs, sym_names_cap);
         heap_free(sym_names as *mut u8, coff_mul_usize(sym_names_cap, size_of<*const u8>()), align_of<*const u8>());
         heap_free(obj_sec_blens as *mut u8, coff_mul_usize(sec_slots_count, size_of<usize>()), align_of<usize>());
@@ -1564,12 +2216,27 @@ fn linker_load_objmodel_impl(
 }
 
 pub fn linker_load_objmodel(ctx: mut_view<LinkerContext>, model: view<ObjModel>, diag: *mut DiagSink) -> bool {
-    linker_load_objmodel_impl(ctx, model, 0 as *mut ObjModel, diag)
+    linker_load_objmodel_impl(ctx, model, 0 as *mut ObjModel, diag, 0 as *mut LxLinkState, 0 as *const LxForeignSyms)
 }
 
 pub fn linker_load_objmodel_consume(ctx: mut_view<LinkerContext>, model: mut_view<ObjModel>, diag: *mut DiagSink) -> bool {
     let mp: *mut ObjModel = unsafe { lnk_ptr_from_mut(mut_view(*model)) };
-    linker_load_objmodel_impl(ctx, view(*model), mp, diag)
+    linker_load_objmodel_impl(ctx, view(*model), mp, diag, 0 as *mut LxLinkState, 0 as *const LxForeignSyms)
+}
+
+// Linux foreign ELF object load with weak/common resolution (T066e). Consumes `model` like
+// `linker_load_objmodel_consume`.
+pub fn linker_load_objmodel_linux(
+    ctx: mut_view<LinkerContext>,
+    model: mut_view<ObjModel>,
+    state: mut_view<LxLinkState>,
+    foreign: view<LxForeignSyms>,
+    diag: *mut DiagSink
+) -> bool {
+    let mp: *mut ObjModel = unsafe { lnk_ptr_from_mut(mut_view(*model)) };
+    let sp: *mut LxLinkState = unsafe { lnk_ptr_from_mut(mut_view(*state)) };
+    let fp: *const LxForeignSyms = unsafe { address_of(*foreign) as *const LxForeignSyms };
+    linker_load_objmodel_impl(ctx, view(*model), mp, diag, sp, fp)
 }
 
 // --- RVA Assignment, Relocation Application & PE32+ Image Emission ---
@@ -2325,7 +2992,7 @@ pub fn linker_check_obj_names_wide_abs(overlays: view<ObjModel>, obj_ptr: *const
     };
     linker_context_init(mut_view(ctx));
     let ok = linker_load_objmodel(mut_view(ctx), overlays, diag) &&
-        linker_load_coff_object(mut_view(ctx), obj_ptr, obj_len, diag) &&
+        linker_load_coff_object_named(mut_view(ctx), obj_ptr, obj_len, 0 as *mut DllLinkState, diag, 0 as *const u8, 0, true) &&
         lnk_reject_wide_abs(mut_view(ctx), diag);
     linker_context_free(mut_view(ctx));
     ok
@@ -3692,6 +4359,9 @@ struct ArchiveMemberCandidate {
     data_len: usize,
     archive_id: usize,
     extracted: bool,
+    // Member name in the archive buffer (T066e diagnostics); not NUL-terminated.
+    name: *const u8,
+    name_len: usize,
 }
 
 struct ArchiveCandidateList {
@@ -3729,7 +4399,7 @@ unsafe fn archive_cand_slot(base: *mut ArchiveMemberCandidate, idx: usize) -> *m
     ((base as usize) + coff_mul_usize(idx, size_of<ArchiveMemberCandidate>())) as *mut ArchiveMemberCandidate
 }
 
-fn archive_cand_list_push(list: mut_view<ArchiveCandidateList>, data: *const u8, data_len: usize, archive_id: usize) {
+fn archive_cand_list_push(list: mut_view<ArchiveCandidateList>, data: *const u8, data_len: usize, archive_id: usize, name: *const u8, name_len: usize) {
     if list.len == list.cap {
         let new_cap = if list.cap == 0 { 16 } else { list.cap + list.cap };
         let esz = size_of<ArchiveMemberCandidate>();
@@ -3748,12 +4418,14 @@ fn archive_cand_list_push(list: mut_view<ArchiveCandidateList>, data: *const u8,
         list.ptr = new_ptr;
         list.cap = new_cap;
     }
-    let slot = unsafe { archive_cand_slot(list.ptr, list.len) };
+    let slot: *mut ArchiveMemberCandidate = unsafe { archive_cand_slot(list.ptr, list.len) };
     unsafe {
         (*slot).data = data;
         (*slot).data_len = data_len;
         (*slot).archive_id = archive_id;
         (*slot).extracted = false;
+        (*slot).name = name;
+        (*slot).name_len = name_len;
     }
     list.len = list.len + 1;
 }
@@ -3856,6 +4528,7 @@ fn linker_collect_archive_candidates(
     let mut seen_first_linker: bool = false;
     let mut seen_second_linker: bool = false;
     let mut longnames_len: usize = 0;
+    let mut longnames_ptr: *const u8 = 0 as *const u8;
     let mut has_longnames: bool = false;
 
     while off < len {
@@ -3931,19 +4604,41 @@ fn linker_collect_archive_candidates(
             // Longnames member "//"
             has_longnames = true;
             longnames_len = member_size;
+            longnames_ptr = payload_ptr;
         } else {
+            let mut mem_name: *const u8 = hdr_ptr;
+            let mut mem_name_len: usize = 16;
             if n0 == 47u8 && n1 >= 48u8 && n1 <= 57u8 {
                 let ln_off = pe_parse_u32_decimal(unsafe { hdr_ptr + 1 }, 15) as usize;
                 if !has_longnames || ln_off >= longnames_len {
                     linker_report_bad_archive(diag);
                     return false;
                 }
+                mem_name = unsafe { longnames_ptr + ln_off };
+                mem_name_len = 0;
+                while ln_off + mem_name_len < longnames_len {
+                    let ch = unsafe { *(mem_name + mem_name_len) };
+                    if ch == 0u8 || ch == 10u8 {
+                        break;
+                    }
+                    mem_name_len = mem_name_len + 1;
+                }
+                if mem_name_len > 0 && (unsafe { *(mem_name + mem_name_len - 1) }) == 47u8 {
+                    mem_name_len = mem_name_len - 1;
+                }
+            } else {
+                while mem_name_len > 0 && (unsafe { *(hdr_ptr + mem_name_len - 1) }) == 32u8 {
+                    mem_name_len = mem_name_len - 1;
+                }
+                if mem_name_len > 0 && (unsafe { *(hdr_ptr + mem_name_len - 1) }) == 47u8 {
+                    mem_name_len = mem_name_len - 1;
+                }
             }
             if !archive_validate_object_or_short_import(payload_ptr, member_size) {
                 linker_report_bad_archive(diag);
                 return false;
             }
-            archive_cand_list_push(mut_view(*list), payload_ptr, member_size, cur_archive_id);
+            archive_cand_list_push(mut_view(*list), payload_ptr, member_size, cur_archive_id, mem_name, mem_name_len);
         }
 
         off = payload_off + member_size;
@@ -4401,7 +5096,9 @@ fn linker_extract_needed_archive_members_ex(
                             return false;
                         }
                     } else {
-                        if !linker_load_coff_object_ex(mut_view(*ctx), c_data, c_len, dll_state, diag) {
+                        let c_name: *const u8 = unsafe { (*cand).name };
+                        let c_name_len = unsafe { (*cand).name_len };
+                        if !linker_load_coff_object_named(mut_view(*ctx), c_data, c_len, dll_state, diag, c_name, c_name_len, false) {
                             return false;
                         }
                     }
@@ -6920,6 +7617,9 @@ pub fn linker_load_coff_object_v2(
         linker_report_bad_object(diag);
         return false;
     }
+    if !lnk_check_coff_ctors(diag, eff_obj_name, cstr_len(eff_obj_name), obj_ptr, obj_len) {
+        return false;
+    }
 
     // 0. Pre-scan `.axmeta` section so target triple, module name, and symbol ABI/Span entries are loaded first.
     let mut s0: usize = 0;
@@ -7537,11 +8237,11 @@ fn linker_extract_needed_archive_members_v2(
     list: mut_view<ArchiveCandidateList>,
     diag: *mut DiagSink
 ) -> bool {
-    let arch_mem_name: [15]u8 = [
+    let arch_mem_name: [16]u8 = [
         97u8, 114u8, 99u8, 104u8, 105u8, 118u8, 101u8, 95u8,
-        109u8, 101u8, 109u8, 46u8, 111u8, 98u8, 0u8,
-    ]; // "archive_mem.ob"
-    let p_arch_mem = unsafe { address_of(arch_mem_name[0]) };
+        109u8, 101u8, 109u8, 46u8, 111u8, 98u8, 106u8, 0u8,
+    ]; // "archive_mem.obj"
+    let p_arch_mem: *const u8 = unsafe { address_of(arch_mem_name[0]) };
 
     let mut changed: bool = true;
     while changed {
@@ -7569,7 +8269,14 @@ fn linker_extract_needed_archive_members_v2(
                             return false;
                         }
                     } else {
-                        if !linker_load_coff_object_v2(mut_view(*ctx), mut_view(*v2), p_arch_mem, c_data, c_len, dll_state, diag) {
+                        let c_name: *const u8 = unsafe { (*cand).name };
+                        let c_name_len = unsafe { (*cand).name_len };
+                        let mem_name: *const u8 = if (c_name as usize) != 0 && c_name_len > 0 {
+                            linker_dup_bytes(mut_view(*ctx), c_name, c_name_len)
+                        } else {
+                            p_arch_mem
+                        };
+                        if !linker_load_coff_object_v2(mut_view(*ctx), mut_view(*v2), mem_name, c_data, c_len, dll_state, diag) {
                             return false;
                         }
                     }
@@ -8451,6 +9158,23 @@ fn linker_try_stream_load_coff_file_v2(
         if is_axmeta || is_drectve || (sh.characteristics & IMAGE_SCN_LNK_NRELOC_OVFL) != 0u32 {
             eligible = false;
             break;
+        }
+        // T066e: a loadable, non-empty constructor section falls back to the in-memory v2 loader, which refuses
+        // it by name. Long section names (`.init_array`) are already ineligible above.
+        {
+            let mut short_name: [9]u8 = [0u8; 9];
+            let mut nk: usize = 0;
+            while nk < 8 && sh.name[nk] != 0u8 {
+                short_name[nk] = sh.name[nk];
+                nk = nk + 1;
+            }
+            let p_short: *const u8 = unsafe { address_of(short_name[0]) };
+            let loadable = (sh.characteristics & 0x02000A00u32) == 0u32;
+            let non_empty = sh.size_of_raw_data > 0u32 || sh.virtual_size > 0u32;
+            if loadable && non_empty && lnk_is_ctor_section_name(p_short, nk) {
+                eligible = false;
+                break;
+            }
         }
         if sh.size_of_raw_data > 0u32 && sh.pointer_to_raw_data > 0u32 {
             let rptr = sh.pointer_to_raw_data as usize;

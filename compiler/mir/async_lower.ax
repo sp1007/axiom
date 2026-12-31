@@ -146,6 +146,7 @@ use compiler.mir.mir.MIR_TERM_ASSERT
 use compiler.mir.mir.MIR_TERM_DROP
 use compiler.mir.mir.MIR_TERM_UNREACHABLE
 use compiler.mir.mir.MIR_TERM_SUSPEND
+use compiler.mir.mir.MIR_TERM_YIELD
 use compiler.mir.mir.MIR_PROJ_DEREF
 use compiler.mir.mir.MIR_PROJ_FIELD
 use compiler.mir.mir.MIR_PROJ_INDEX
@@ -732,6 +733,11 @@ fn al_local_init_at(body: view<MirBody>, target_bb: usize, l: u32, is_param: boo
                             st = true;
                         }
                         t0 = (unsafe { (*bb).terminator.call_target.v }) as usize;
+                    } else if tk == MIR_TERM_YIELD {
+                        if op_moves_local(unsafe { view((*bb).terminator.cond) }, l, copy_moves) {
+                            st = false;
+                        }
+                        t0 = (unsafe { (*bb).terminator.call_target.v }) as usize;
                     } else if tk == MIR_TERM_SWITCH_INT {
                         multi = true;
                     }
@@ -1169,7 +1175,8 @@ fn al_emit_inplace_marker(arena: mut_view<Arena>, st: *mut MirStmt, slot: u32, f
 
 // `StorageLive(slot)` with `place = (*_1).value_field.flag_field.leaf_count`: tells `mir_drop_elaborate` that the drop
 // flags of `slot` live in the state fields `flag_field ..` and that `(*_1).value_field` is its save/restore field (T428h).
-fn al_emit_flag_marker(arena: mut_view<Arena>, st: *mut MirStmt, slot: u32, value_field: u32, flag_field: u32, leaf_count: u32) {
+// Shared with `gen_lower.ax` (T563a): a lowered `next` body names its state-kept flags the same way.
+pub fn async_emit_flag_marker(arena: mut_view<Arena>, st: *mut MirStmt, slot: u32, value_field: u32, flag_field: u32, leaf_count: u32) {
     let pr = al_alloc_z(mut_view(*arena), mul_usize(4, size_of<MirProjection>()), align_of<MirProjection>()) as *mut MirProjection;
     unsafe {
         (*pr).kind = MIR_PROJ_DEREF;
@@ -1186,6 +1193,54 @@ fn al_emit_flag_marker(arena: mut_view<Arena>, st: *mut MirStmt, slot: u32, valu
         (*st).storage_local.v = slot;
         init_place(mut_view((*st).place), 1u32, pr, 4);
     }
+}
+
+// Lays out the state fields that keep the drop flags of live-across locals across a suspension
+// (T428h, shared with `gen_lower.ax` by T563a). A live-across local that needs drop and is not
+// definitely initialized at a suspension point where it is live (`maybe_uninit[l] != 0`), or that is
+// partially moved somewhere (per-leaf flags, SPEC-12 AXS-DROP-003), keeps its drop flags in
+// consecutive state fields starting at `flag_first`: the whole-local flag (`bool`), then, for a
+// partially moved local, the init flag and one flag per leaf (`u8`). Fills `flag_base[l]` (first
+// flag field, 0 = frame flags, which the restore re-arms) and `flag_leaves[l]` for the locals in
+// `unique_live[0 .. unique_count]`; returns the total number of flag fields.
+pub fn async_flag_layout(
+    body: view<MirBody>,
+    thir: view<Thir>,
+    hir: view<HirFile>,
+    str_in: view<StrInterner>,
+    arena: mut_view<Arena>,
+    unique_live: *const u32,
+    unique_count: usize,
+    maybe_uninit: *const u8,
+    flag_first: usize,
+    flag_base: *mut u32,
+    flag_leaves: *mut u32
+) -> usize {
+    let mut flag_total: usize = 0;
+    if unique_count == 0 {
+        return flag_total;
+    }
+    let sub_leaves: *mut u32 = mir_drop_sub_leaf_counts(body, thir, hir, str_in, mut_view(*arena));
+    let mut fu: usize = 0;
+    while fu < unique_count {
+        let l = unsafe { *u32_at(unique_live as *mut u32, fu) };
+        let l_decl: *mut MirLocalDecl = unsafe { mir_local_at(body.locals, l as usize) };
+        let l_ty = TypeId { v: unsafe { (*l_decl).ty.v } };
+        let leaves = unsafe { *u32_at(sub_leaves, l as usize) };
+        if (leaves != 0u32 || (unsafe { *u8_at(maybe_uninit as *mut u8, l as usize) }) != 0u8) &&
+           mir_type_needs_drop(l_ty, thir, hir, str_in) {
+            unsafe {
+                *u32_at(flag_base, l as usize) = (flag_first + flag_total) as u32;
+                *u32_at(flag_leaves, l as usize) = leaves;
+            }
+            flag_total = flag_total + 1;
+            if leaves != 0u32 {
+                flag_total = flag_total + 1 + (leaves as usize);
+            }
+        }
+        fu = fu + 1;
+    }
+    flag_total
 }
 
 fn remap_terminator(rm: view<AlRemap>, term: mut_view<MirTerminator>, bb_offset: usize) {
@@ -1602,30 +1657,19 @@ pub fn mir_lower_async_body(
     let flag_base = al_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
     let flag_leaves = al_alloc_z(mut_view(*arena), mul_usize(orig_lc + 1, size_of<u32>()), align_of<u32>()) as *mut u32;
     let flag_first = 1 + param_m + unique_live_count + sp_count;
-    let mut flag_total: usize = 0;
+    let flag_total = async_flag_layout(
+        unsafe { view(*body) }, unsafe { view(*thir) }, unsafe { view(*hir) }, unsafe { view(*str_in) },
+        mut_view(*arena), unique_live_buf as *const u32, unique_live_count, maybe_uninit as *const u8,
+        flag_first, flag_base, flag_leaves
+    );
     let mut persist_count: usize = 0;
-    if unique_live_count > 0 {
-        let sub_leaves = mir_drop_sub_leaf_counts(unsafe { view(*body) }, unsafe { view(*thir) }, unsafe { view(*hir) }, unsafe { view(*str_in) }, mut_view(*arena));
-        let mut fu: usize = 0;
-        while fu < unique_live_count {
-            let l = unsafe { *u32_at(unique_live_buf, fu) };
-            let l_decl = unsafe { mir_local_at((*body).locals, l as usize) };
-            let l_ty = TypeId { v: unsafe { (*l_decl).ty.v } };
-            let leaves = unsafe { *u32_at(sub_leaves, l as usize) };
-            if (leaves != 0u32 || (unsafe { *u8_at(maybe_uninit, l as usize) }) != 0u8) &&
-               (unsafe { mir_type_needs_drop(l_ty, view(*thir), view(*hir), view(*str_in)) }) {
-                unsafe {
-                    *u32_at(flag_base, l as usize) = (flag_first + flag_total) as u32;
-                    *u32_at(flag_leaves, l as usize) = leaves;
-                }
-                flag_total = flag_total + 1;
-                if leaves != 0u32 {
-                    flag_total = flag_total + 1 + (leaves as usize);
-                }
-                persist_count = persist_count + 1;
-            }
-            fu = fu + 1;
+    let mut fu: usize = 0;
+    while fu < unique_live_count {
+        let l = unsafe { *u32_at(unique_live_buf, fu) };
+        if (unsafe { *u32_at(flag_base, l as usize) }) != 0u32 {
+            persist_count = persist_count + 1;
         }
+        fu = fu + 1;
     }
 
     // 3. Setup structural state machine layout for `coro_t`
@@ -2145,7 +2189,7 @@ pub fn mir_lower_async_body(
             let l = *u32_at(unique_live_buf, du);
             let fb = *u32_at(flag_base, l as usize);
             if fb != 0u32 {
-                al_emit_flag_marker(mut_view(*arena), mir_stmt_at(disp_stmts, dn), *u32_at(local_map, l as usize),
+                async_emit_flag_marker(mut_view(*arena), mir_stmt_at(disp_stmts, dn), *u32_at(local_map, l as usize),
                     (1 + param_m + du) as u32, fb, *u32_at(flag_leaves, l as usize));
                 dn = dn + 1;
             }

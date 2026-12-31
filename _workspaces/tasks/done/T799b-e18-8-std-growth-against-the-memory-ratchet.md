@@ -54,3 +54,4 @@ T651l's std with the compiler of T558a takes 13925288 (+2.06 %) and fails. Each 
 - 2026-12-28 21:42:10 started (attempt 1) T799b-impl
 - 2026-12-29 architect unblock after QA FAIL round 0: the only finding is run/mem_report check_monotone asserting arenas never shrink between stages, which the proj-arena release legitimately breaks (lex 7858 < source 13029). paths extended with tests/run/mem_report; fix round updates the invariant (monotone except the proj release step, proj == 0 afterwards), everything else already QA-verified.
 - 2026-12-28 22:26:29 accepted by QA -> done
+- 2026-12-30 10:14:06 reconciled: nothing to commit (already in history under another subject)

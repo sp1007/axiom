@@ -94,3 +94,4 @@ running `/tu-dong` from Linux, which REQ-OWNER-015 exists to enable.
 - 2026-12-29 created by architect at the owner's request, from the measured gate run above.
 - 2026-12-28 17:20:45 started (attempt 1) T651r-impl
 - 2026-12-28 17:39:54 accepted by QA -> done
+- 2026-12-30 10:11:40 reconciled: nothing to commit (already in history under another subject)

@@ -128,9 +128,30 @@ def main():
         die("run of a broken program wrote a file")
     cases += 1
 
+    # aarch64-linux is a registered target (T682), but native code generation
+    # for it does not exist yet, so `run` refuses loudly instead of emitting
+    # x86-64 code or starting the program.
     code, out, err = compile_(["run", std, "--target", "aarch64-linux", "hello.ax"])
-    if code != 2 or b"AX_DRIVER_UNKNOWN_TARGET" not in out + err:
+    if code != 2 or b"AX_TARGET_UNSUPPORTED_OP" not in out + err or GREETING in out + err:
         die("run --target aarch64-linux: exit %s, %r" % (code, (out + err)[-2000:]))
+    cases += 1
+
+    # T682z guard (CI red at T682): the same refusal for `build`, and an
+    # unregistered target lists every registered short name. This runs on
+    # both hosts, so a stale target list fails locally instead of only in
+    # the Windows hosted subset (tests/ui/linux_target is windows-only).
+    code, out, err = compile_(["build", std, "--target", "aarch64-linux", "hello.ax", "-o", "aarch64-out"])
+    if code != 2 or b"AX_TARGET_UNSUPPORTED_OP" not in out + err:
+        die("build --target aarch64-linux: exit %s, %r" % (code, (out + err)[-2000:]))
+    if os.path.exists(os.path.join(base, "aarch64-out")) or os.path.exists(os.path.join(base, "aarch64-out.exe")):
+        die("build --target aarch64-linux wrote a file")
+    cases += 1
+    code, out, err = compile_(["build", std, "--target", "sparc64-unknown-linux-gnu", "hello.ax", "-o", "sparc-out"])
+    want = (b"unknown target 'sparc64-unknown-linux-gnu' (supported: x86_64-windows, x86_64-linux, "
+            b"aarch64-linux, aarch64-macos, aarch64-android, aarch64-windows, wasm32, riscv64-linux) "
+            b"[AX_DRIVER_UNKNOWN_TARGET]")
+    if code != 2 or want not in out + err:
+        die("build --target sparc64-unknown-linux-gnu: exit %s, %r" % (code, (out + err)[-2000:]))
     cases += 1
 
     # The OS counters of --mem-report.

@@ -27,6 +27,14 @@ use compiler.diag.code.AX_ASYNC_RECURSIVE_FUTURE
 use compiler.diag.code.AX_GEN_RECURSIVE
 use compiler.diag.code.AX_CONC_INVALID_ATOMIC_TYPE
 use compiler.diag.code.AX_TRAIT_AMBIGUOUS_METHOD
+use compiler.diag.code.DiagCode
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.diag_sink_report
 use compiler.diag.code.AX_TRAIT_UNSATISFIED_BOUND
 use compiler.diag.code.AX_TYPE_ARG_COUNT
 use compiler.diag.code.AX_TYPE_NOT_A_PLACE
@@ -229,6 +237,7 @@ use compiler.types.types.sym_constmap_insert
 use compiler.types.types.thir_get_expr_method
 use compiler.types.types.thir_set_expr_type
 use compiler.types.types.thir_set_expr_variant
+use compiler.types.types.thir_set_expr_intrinsic
 use compiler.types.types.type_get
 use compiler.types.types.type_is_int
 use compiler.types.types.intrinsic_encode
@@ -250,6 +259,10 @@ use compiler.traits.solver.find_trait_member_fn
 use compiler.traits.solver.is_future_trait_name
 use compiler.traits.solver.satisfies_bound
 use compiler.traits.solver.sv_eq
+use compiler.traits.solver.hir_item_name_sv
+use compiler.traits.solver.find_method_in_impl
+use compiler.traits.solver.receiver_matches_impl_self
+use compiler.traits.solver.find_trait_by_type_path
 use compiler.traits.solver.type_matches_impl_self_exact
 use compiler.types.check.coercion.coerce
 use compiler.types.check.items.hir_type_to_typeid
@@ -283,6 +296,7 @@ use compiler.types.check.exprs.tc_check_addr_of_mut_immut_static
 use compiler.types.check.exprs.tc_check_receiver_mutable
 use compiler.types.check.unsafe_check.unsafe_find_item_by_sym
 use compiler.types.typeck.TcPendSel
+use compiler.types.typeck.tc_alloc_diag_msg
 use compiler.types.typeck.TypeckCtx
 use compiler.types.typeck.eval_const_expr_u128
 use compiler.types.typeck.find_const_item_by_symbol
@@ -1592,7 +1606,265 @@ fn tc_fn_owner(cx: view<TypeckCtx>, f: *const HirItem) -> *const HirItem {
     tc_fn_enclosing_impl(cx.hir, f)
 }
 
+// T599e (ADR-0069 D2/D6): the ambiguity message names the traits and gives a call that works;
+// an unknown method of a std trait that is not loaded says which `use` to add.
+fn tc_copy_sv_into(buf: *mut u8, w: usize, sv: StrView) -> usize {
+    let mut i: usize = 0;
+    while i < sv.len {
+        unsafe { *(buf + w + i) = *(sv.ptr + i); }
+        i = i + 1;
+    }
+    w + sv.len
+}
+
+fn tc_lit_sv(s: Str) -> StrView {
+    unsafe { *(address_of(s) as *const StrView) }
+}
+
+fn tc_report_help(cx: mut_view<TypeckCtx>, sp: view<Span>, code_v: u32, help_sv: StrView) {
+    if (cx.sink as usize) == 0 {
+        return;
+    }
+    let sink: *mut DiagSink = cx.sink;
+    let helps = unsafe { arena_alloc_raw(mut_view((*sink).arena), size_of<StrView>(), align_of<StrView>()) as *mut StrView };
+    unsafe { *helps = help_sv; }
+    let code = DiagCode { v: code_v };
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: unsafe { tc_alloc_diag_msg(mut_view((*sink).arena), (code_v - 44u32) as usize) },
+        primary: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: helps,
+        help_count: 1,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    unsafe { diag_sink_report(mut_view(*sink), view(d)); }
+}
+
+fn tc_trait_name_sv(cx: view<TypeckCtx>, tr: *mut HirItem) -> StrView {
+    if (tr as usize) == 0 || (cx.str_in as usize) == 0 || (cx.db as usize) == 0 {
+        return tc_lit_sv("Trait");
+    }
+    unsafe { hir_item_name_sv(tr, view(*cx.str_in), view(*cx.db)) }
+}
+
+fn tc_ambiguous_method_error(
+    cx: mut_view<TypeckCtx>,
+    expr: *const HirExpr,
+    mname: StrView,
+    amb1: *mut HirItem,
+    amb2: *mut HirItem
+) -> TypeId {
+    if (cx.sink as usize) != 0 && (amb1 as usize) != 0 {
+        let sink: *mut DiagSink = cx.sink;
+        let n1 = tc_trait_name_sv(view(*cx), amb1);
+        let n2 = tc_trait_name_sv(view(*cx), amb2);
+        let recv: *mut HirExpr = unsafe { (*expr).receiver };
+        let mut rname = tc_lit_sv("receiver");
+        if (recv as usize) != 0 && unsafe { (*recv).kind } == HIR_EXPR_PATH && (cx.str_in as usize) != 0 {
+            let rn = unsafe { interner_get(view(*cx.str_in), StrId { v: (*recv).path.name.v }) };
+            if rn.len > 0 {
+                rname = rn;
+            }
+        }
+        let p0 = tc_lit_sv("write `");
+        let p1 = tc_lit_sv(".");
+        let p2 = tc_lit_sv("(");
+        let p3 = tc_lit_sv(")` or `");
+        let p4 = tc_lit_sv(")` to choose between `");
+        let p5 = tc_lit_sv("` and `");
+        let p6 = tc_lit_sv("`");
+        let total = p0.len + n1.len + p1.len + mname.len + p2.len + rname.len + p3.len +
+            n2.len + p1.len + mname.len + p2.len + rname.len + p4.len + n1.len + p5.len + n2.len + p6.len;
+        let buf = unsafe { arena_alloc_raw(mut_view((*sink).arena), total, 1) };
+        let mut w: usize = 0;
+        w = tc_copy_sv_into(buf, w, p0);
+        w = tc_copy_sv_into(buf, w, n1);
+        w = tc_copy_sv_into(buf, w, p1);
+        w = tc_copy_sv_into(buf, w, mname);
+        w = tc_copy_sv_into(buf, w, p2);
+        w = tc_copy_sv_into(buf, w, rname);
+        w = tc_copy_sv_into(buf, w, p3);
+        w = tc_copy_sv_into(buf, w, n2);
+        w = tc_copy_sv_into(buf, w, p1);
+        w = tc_copy_sv_into(buf, w, mname);
+        w = tc_copy_sv_into(buf, w, p2);
+        w = tc_copy_sv_into(buf, w, rname);
+        w = tc_copy_sv_into(buf, w, p4);
+        w = tc_copy_sv_into(buf, w, n1);
+        w = tc_copy_sv_into(buf, w, p5);
+        w = tc_copy_sv_into(buf, w, n2);
+        w = tc_copy_sv_into(buf, w, p6);
+        let help_sv = StrView { ptr: buf as *const u8, len: total };
+        tc_report_help(mut_view(*cx), unsafe { view((*expr).span) }, AX_TRAIT_AMBIGUOUS_METHOD, help_sv);
+        return (TypeId { v: unsafe { (*cx.thir).interner.t_error.v } });
+    }
+    unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TRAIT_AMBIGUOUS_METHOD) }
+}
+
+// D6: `clone` without `std.core.cmp` loaded (and the other common std trait methods).
+fn tc_sv_is_lit(sv: StrView, lit: Str) -> bool {
+    let l = tc_lit_sv(lit);
+    sv_eq(view(sv), view(l))
+}
+
+fn tc_std_trait_use_for_method(cx: view<TypeckCtx>, mname: StrView) -> StrView {
+    let empty = StrView { ptr: 0 as *const u8, len: 0 };
+    let mut use_path = empty;
+    let mut trait_name = empty;
+    if tc_sv_is_lit(mname, "clone") {
+        use_path = tc_lit_sv("use std.core.cmp.Clone");
+        trait_name = tc_lit_sv("Clone");
+    } else if tc_sv_is_lit(mname, "eq") {
+        use_path = tc_lit_sv("use std.core.cmp.PartialEq");
+        trait_name = tc_lit_sv("PartialEq");
+    } else if tc_sv_is_lit(mname, "cmp") {
+        use_path = tc_lit_sv("use std.core.cmp.Ord");
+        trait_name = tc_lit_sv("Ord");
+    } else if tc_sv_is_lit(mname, "hash") {
+        use_path = tc_lit_sv("use std.core.hash.Hash");
+        trait_name = tc_lit_sv("Hash");
+    } else if tc_sv_is_lit(mname, "default") {
+        use_path = tc_lit_sv("use std.core.default.Default");
+        trait_name = tc_lit_sv("Default");
+    } else if tc_sv_is_lit(mname, "next") {
+        use_path = tc_lit_sv("use std.core.iter.iter.Iterator");
+        trait_name = tc_lit_sv("Iterator");
+    } else {
+        return empty;
+    }
+    // Only when that trait is not loaded at all; a loaded trait with no impl is a plain unknown method.
+    if (cx.hir as usize) != 0 && (cx.str_in as usize) != 0 && (cx.db as usize) != 0 {
+        let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+        while (it as usize) != 0 {
+            if unsafe { (*it).kind } == HIR_ITEM_TRAIT {
+                let n = unsafe { hir_item_name_sv(it, view(*cx.str_in), view(*cx.db)) };
+                if sv_eq(view(n), view(trait_name)) {
+                    return empty;
+                }
+            }
+            it = unsafe { (*it).next };
+        }
+    }
+    use_path
+}
+
+fn tc_unknown_method_error(cx: mut_view<TypeckCtx>, expr: *const HirExpr, mname: StrView) -> TypeId {
+    let use_path = tc_std_trait_use_for_method(view(*cx), mname);
+    if use_path.len > 0 && (cx.sink as usize) != 0 {
+        let sink: *mut DiagSink = cx.sink;
+        let p0 = tc_lit_sv("add `");
+        let p1 = tc_lit_sv("`");
+        let total = p0.len + use_path.len + p1.len;
+        let buf = unsafe { arena_alloc_raw(mut_view((*sink).arena), total, 1) };
+        let mut w: usize = 0;
+        w = tc_copy_sv_into(buf, w, p0);
+        w = tc_copy_sv_into(buf, w, use_path);
+        w = tc_copy_sv_into(buf, w, p1);
+        let help_sv = StrView { ptr: buf as *const u8, len: total };
+        tc_report_help(mut_view(*cx), unsafe { view((*expr).span) }, AX_TYPE_UNKNOWN_FIELD, help_sv);
+        return (TypeId { v: unsafe { (*cx.thir).interner.t_error.v } });
+    }
+    unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_UNKNOWN_FIELD) }
+}
+
+// T599e (ADR-0069 D2): the qualified call `Trait.m(receiver, ...)` that the ambiguity help
+// writes. It is rewritten in place to a method call on the first argument with the trait's
+// impl method pre-bound, so the rest of method-call checking is unchanged.
+fn tc_try_qualified_trait_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr) {
+    if (cx.hir as usize) == 0 || (cx.str_in as usize) == 0 || (cx.db as usize) == 0 || (cx.thir as usize) == 0 {
+        return;
+    }
+    let recv: *mut HirExpr = unsafe { (*expr).receiver };
+    let args_head: *mut HirExpr = unsafe { (*expr).args };
+    if (recv as usize) == 0 || (args_head as usize) == 0 || unsafe { (*recv).kind } != HIR_EXPR_PATH {
+        return;
+    }
+    // A local binding of the same name is an ordinary receiver.
+    let rsym_v = unsafe { (*recv).path.symbol.v };
+    if rsym_v != 0u32 {
+        let mut k: usize = 0;
+        while k < cx.vars_len {
+            let vs = unsafe { varstate_at(cx.vars, k) };
+            if unsafe { (*vs).sym.v } == rsym_v {
+                return;
+            }
+            k = k + 1;
+        }
+    }
+    let rname = unsafe { interner_get(view(*cx.str_in), StrId { v: (*recv).path.name.v }) };
+    if rname.len == 0 {
+        return;
+    }
+    let mut trait_it: *mut HirItem = 0 as *mut HirItem;
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if unsafe { (*it).kind } == HIR_ITEM_TRAIT {
+            let n = unsafe { hir_item_name_sv(it, view(*cx.str_in), view(*cx.db)) };
+            if sv_eq(view(n), view(rname)) {
+                trait_it = it;
+                break;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    if (trait_it as usize) == 0 {
+        return;
+    }
+    let mname = unsafe { interner_get(view(*cx.str_in), StrId { v: (*expr).method_name.v }) };
+    let arg_ty = check_expr(mut_view(*cx), args_head, (TypeId { v: 0u32 }));
+    if is_error(mut_view(*cx), (TypeId { v: arg_ty.v })) {
+        return;
+    }
+    let mut base_ty = arg_ty;
+    let mut t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: base_ty.v })) };
+    while (t as usize) != 0 && (unsafe { (*t).kind } == TY_VIEW || unsafe { (*t).kind } == TY_MUT_VIEW || unsafe { (*t).kind } == TY_PTR) {
+        let pt_v = unsafe { (*t).pointee.v };
+        let r_pt = resolve_ty(mut_view(*cx), (TypeId { v: pt_v }));
+        base_ty.v = r_pt.v;
+        t = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: base_ty.v })) };
+    }
+    pre_find_method_types(mut_view(*cx), (TypeId { v: base_ty.v }));
+    let mut method_item: *mut HirItem = 0 as *mut HirItem;
+    let mut impl_it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (impl_it as usize) != 0 {
+        if unsafe { (*impl_it).kind } == HIR_ITEM_IMPL && !unsafe { (*impl_it).is_negative } {
+            let tp: *mut HirType = unsafe { (*impl_it).trait_path };
+            if (tp as usize) != 0 {
+                let tr = unsafe { find_trait_by_type_path(view(*cx.hir), tp as *const HirType, view(*cx.str_in), view(*cx.db)) };
+                if (tr as usize) == (trait_it as usize) &&
+                   unsafe { receiver_matches_impl_self(view(*cx.thir), view(*cx.str_in), impl_it as *const HirItem, (TypeId { v: base_ty.v })) } {
+                    let m = unsafe { find_method_in_impl(view(*cx.hir), impl_it as *const HirItem, view(mname), view(*cx.str_in), view(*cx.db)) };
+                    if (m as usize) != 0 {
+                        method_item = m;
+                        break;
+                    }
+                }
+            }
+        }
+        impl_it = unsafe { (*impl_it).next };
+    }
+    if (method_item as usize) == 0 {
+        return;
+    }
+    let rest: *mut HirExpr = unsafe { (*args_head).next };
+    unsafe {
+        (*args_head).next = 0 as *mut HirExpr;
+        (*(expr as *mut HirExpr)).receiver = args_head;
+        (*(expr as *mut HirExpr)).args = rest;
+        ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), expr as usize, method_item);
+    }
+}
+
 pub fn check_expr_method_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expected: TypeId) -> TypeId {
+    tc_try_qualified_trait_call(mut_view(*cx), expr);
     let err_v = unsafe { (*cx.thir).interner.t_error.v };
     if true {
         let recv: *mut HirExpr = unsafe { (*expr).receiver };
@@ -1668,6 +1940,8 @@ pub fn check_expr_method_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr, exp
 
         let mname = unsafe { interner_get(view(*cx.str_in), (StrId { v: (*expr).method_name.v })) };
         let mut trait_res: u8 = TRAIT_DISPROVEN;
+        let mut amb_tr1: *mut HirItem = 0 as *mut HirItem;
+        let mut amb_tr2: *mut HirItem = 0 as *mut HirItem;
         let pre_p = if (cx.thir as usize) != 0 && (unsafe { (*cx.thir).expr_methods.cap }) > 0 {
             unsafe { ptr_itemmap_get(view((*cx.thir).expr_methods), expr as usize) }
         } else {
@@ -1686,7 +1960,7 @@ pub fn check_expr_method_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr, exp
             derive_member
         } else if (cx.hir as usize) != 0 && (cx.str_in as usize) != 0 && (cx.db as usize) != 0 {
             pre_find_method_types(mut_view(*cx), (TypeId { v: base_ty.v }));
-            unsafe { find_method_in_scope(view(*cx.hir), view(*cx.thir), (TypeId { v: base_ty.v }), view(mname), cx.current_fn, cx.current_impl, view(*cx.str_in), view(*cx.db), mut_view(trait_res)) }
+            unsafe { find_method_in_scope(view(*cx.hir), view(*cx.thir), (TypeId { v: base_ty.v }), view(mname), cx.current_fn, cx.current_impl, view(*cx.str_in), view(*cx.db), mut_view(trait_res), mut_view(amb_tr1), mut_view(amb_tr2)) }
         } else {
             0 as *mut HirItem
         };
@@ -1710,7 +1984,7 @@ pub fn check_expr_method_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr, exp
             }
         }
         if trait_res == TRAIT_AMBIGUOUS {
-            return unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TRAIT_AMBIGUOUS_METHOD) };
+            return tc_ambiguous_method_error(mut_view(*cx), expr, mname, amb_tr1, amb_tr2);
         }
         if (method_item as usize) == 0 {
             if unsafe { (*t).kind } == TY_ENUM {
@@ -1755,8 +2029,8 @@ pub fn check_expr_method_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr, exp
             }
             let iref = intrinsic_lookup_int_method(mname, int_tk);
             if iref.has_desc {
-                let code = intrinsic_encode(view(iref)) as usize;
-                unsafe { ptr_usizemap_insert(mut_view((*cx.thir).expr_variants), expr as usize, code); }
+                let code = intrinsic_encode(view(iref));
+                unsafe { thir_set_expr_intrinsic(mut_view(*cx.thir), expr as *const HirExpr, code); }
                 let op = iref.desc.op;
                 let u32_v = unsafe { (*cx.thir).interner.t_u32.v };
                 let argc = count_expr_list(args_head);
@@ -1791,7 +2065,7 @@ pub fn check_expr_method_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr, exp
                 }
                 return (TypeId { v: int_base_ty.v });
             }
-            return unsafe { type_error(mut_view(*cx), view((*expr).span), AX_TYPE_UNKNOWN_FIELD) };
+            return tc_unknown_method_error(mut_view(*cx), expr, mname);
         }
 
         unsafe { ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), expr as usize, method_item); }

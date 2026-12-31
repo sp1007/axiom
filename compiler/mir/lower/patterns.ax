@@ -57,6 +57,7 @@ use compiler.hir.hir.HIR_EXPR_UNSAFE
 use compiler.hir.hir.HIR_EXPR_VIEW
 use compiler.hir.hir.HIR_EXPR_WHILE
 use compiler.hir.hir.HIR_EXPR_YIELD
+use compiler.hir.hir.HIR_PAT_ARRAY
 use compiler.hir.hir.HIR_PAT_BINDING
 use compiler.hir.hir.HIR_PAT_LITERAL
 use compiler.hir.hir.HIR_PAT_OR
@@ -167,6 +168,7 @@ use compiler.mir.lower.consts.mb_resolve_pat_variant_idx
 use compiler.mir.lower.consts.mb_zero_operand
 use compiler.mir.lower.consts.mb_zero_rvalue
 use compiler.mir.lower.places.mb_expr_may_write
+use compiler.mir.lower.places.mb_append_proj_const_index
 use compiler.mir.lower.places.mb_append_proj_deref
 use compiler.mir.lower.places.mb_append_proj_downcast
 use compiler.mir.lower.places.mb_append_proj_field
@@ -842,7 +844,7 @@ fn mb_collect_noncopy_pat_syms(
             mb_collect_noncopy_pat_syms(mut_view(*b), alt, (TypeId { v: s_ty.v }), mut_view(*syms));
             alt = unsafe { (*alt).next };
         }
-    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut pf: *mut HirPatField = unsafe { (*pat).fields };
         while (pf as usize) != 0 {
             let fp: *mut HirPat = unsafe { (*pf).pat };
@@ -1011,7 +1013,7 @@ fn mb_pat_has_mut_noncopy_binding(b: mut_view<MirBuilder>, pat: *mut HirPat, scr
             alt = unsafe { (*alt).next };
         }
         return false;
-    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut pf: *mut HirPatField = unsafe { (*pat).fields };
         while (pf as usize) != 0 {
             let fp: *mut HirPat = unsafe { (*pf).pat };
@@ -1330,7 +1332,7 @@ fn mb_collect_arm_noncopy_bindings(
                 }
             }
         }
-    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut pf: *mut HirPatField = unsafe { (*pat).fields };
         while (pf as usize) != 0 {
             let fp: *mut HirPat = unsafe { (*pf).pat };
@@ -1454,6 +1456,49 @@ pub fn mb_match_has_moving_guard(b: mut_view<MirBuilder>, match_expr: *mut HirEx
 // Pattern Local Declaration & Decision Tree Lowering
 // =============================================================================
 
+// T558s: array-pattern helpers. The `..` rest is a wildcard element with `has_rest` set, kept
+// at its source position in `elems`; it declares, tests and binds nothing. Elements before the
+// rest take indices from the front of the array, elements after it from the back.
+fn mb_pat_is_rest(pat: *mut HirPat) -> bool {
+    (pat as usize) != 0 && (unsafe { (*pat).kind }) == HIR_PAT_WILDCARD && (unsafe { (*pat).has_rest })
+}
+
+fn mb_array_pat_layout(pat: *mut HirPat, out_total: mut_view<usize>, out_prefix: mut_view<usize>) {
+    let mut total: usize = 0;
+    let mut prefix: usize = 0;
+    let mut seen_rest = false;
+    let mut el: *mut HirPat = unsafe { (*pat).elems };
+    while (el as usize) != 0 {
+        if mb_pat_is_rest(el) {
+            seen_rest = true;
+        } else {
+            total = total + 1;
+            if !seen_rest {
+                prefix = prefix + 1;
+            }
+        }
+        el = unsafe { (*el).next };
+    }
+    *out_total = total;
+    *out_prefix = prefix;
+}
+
+// Array index of the `pos`-th non-rest element (0-based, source order) of an array pattern
+// with `total` non-rest elements, `prefix` of them before the rest, on a `[arr_len]T`.
+fn mb_array_pat_elem_index(arr_len: u64, total: usize, prefix: usize, pos: usize) -> u64 {
+    if pos < prefix || (total as u64) > arr_len {
+        return pos as u64;
+    }
+    arr_len - ((total - prefix) as u64) + ((pos - prefix) as u64)
+}
+
+fn mb_pat_array_elem_ty(b: mut_view<MirBuilder>, el: *mut HirPat, arr_t: *mut AxType) -> TypeId {
+    if (arr_t as usize) != 0 && (unsafe { (*arr_t).elem.v }) != 0u32 {
+        return TypeId { v: unsafe { (*arr_t).elem.v } };
+    }
+    mb_pat_ty(mut_view(*b), el)
+}
+
 pub fn mb_declare_pat_locals(b: mut_view<MirBuilder>, pat: *mut HirPat, ty: TypeId) {
     if (pat as usize) == 0 {
         return;
@@ -1516,6 +1561,25 @@ pub fn mb_declare_pat_locals(b: mut_view<MirBuilder>, pat: *mut HirPat, ty: Type
             el = unsafe {
                 (*el).next
             };
+        }
+    } else if pk == HIR_PAT_ARRAY {
+        let mut dmode: u8 = PAT_VIEW_NONE;
+        let peeled_ty = mb_pat_peel_view_ty(mut_view(*b), (TypeId { v: ty.v }), PAT_VIEW_NONE, mut_view(dmode));
+        let mut t: *mut AxType = unsafe { type_get(view((*b.thir).interner), (TypeId { v: peeled_ty.v })) };
+        if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_ARRAY {
+            let p_ty = mb_pat_ty(mut_view(*b), pat);
+            t = unsafe { type_get(view((*b.thir).interner), (TypeId { v: p_ty.v })) };
+        }
+        if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_ARRAY {
+            return;
+        }
+        let mut el: *mut HirPat = unsafe { (*pat).elems };
+        while ((el as usize) != 0) {
+            if !mb_pat_is_rest(el) {
+                let e_ty = mb_pat_array_elem_ty(mut_view(*b), el, t);
+                mb_declare_pat_locals(mut_view(*b), el, (TypeId { v: e_ty.v }));
+            }
+            el = unsafe { (*el).next };
         }
     } else if pk == HIR_PAT_STRUCT {
         let t = unsafe {
@@ -1672,7 +1736,7 @@ fn mb_pat_has_any_binding(b: mut_view<MirBuilder>, pat: *mut HirPat, scrut_ty: T
         }
         return false;
     }
-    if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut pf: *mut HirPatField = unsafe { (*pat).fields };
         while (pf as usize) != 0 {
             let fp: *mut HirPat = unsafe { (*pf).pat };
@@ -1934,7 +1998,7 @@ pub fn mb_pat_test_in_place(
         }
         b.curr_bb.v = bb_succ.v;
         b.is_diverged = false;
-    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut peeled_ty = TypeId { v: s_ty.v };
         let mut dmode: u8 = PAT_VIEW_NONE;
         let peeled_pl = mb_pat_peel_view_place(mut_view(*b), scrutinee, (TypeId { v: s_ty.v }), PAT_VIEW_NONE, mut_view(peeled_ty), mut_view(dmode));
@@ -2038,6 +2102,23 @@ pub fn mb_pat_test_in_place(
                 idx = idx + 1u32;
                 el = unsafe { (*el).next };
             }
+        } else if tk == TY_ARRAY {
+            let arr_len = unsafe { (*t).array_len };
+            let mut total: usize = 0;
+            let mut prefix: usize = 0;
+            mb_array_pat_layout(pat, mut_view(total), mut_view(prefix));
+            let mut pos: usize = 0;
+            let mut el: *mut HirPat = unsafe { (*pat).elems };
+            while (el as usize) != 0 {
+                if !mb_pat_is_rest(el) {
+                    let e_idx = mb_array_pat_elem_index(arr_len, total, prefix, pos);
+                    let f_pl = mb_append_proj_const_index(mut_view(*b), view(peeled_pl), e_idx, view(sp));
+                    let f_ty = mb_pat_array_elem_ty(mut_view(*b), el, t);
+                    mb_pat_test_in_place(mut_view(*b), el, view(f_pl), f_ty, MirBbId { v: on_fail.v }, false, view(zero_sp));
+                    pos = pos + 1;
+                }
+                el = unsafe { (*el).next };
+            }
         }
     }
 }
@@ -2111,7 +2192,7 @@ pub fn mb_predeclare_or_pat_locals_ex(
         if (first_alt as usize) != 0 {
             mb_predeclare_or_pat_locals_ex(mut_view(*b), first_alt, (TypeId { v: s_ty.v }), or_mark, view_mode, inplace_syms, inplace_cnt);
         }
-    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut eff_mode: u8 = view_mode;
         let peeled_ty = mb_pat_peel_view_ty(mut_view(*b), (TypeId { v: s_ty.v }), view_mode, mut_view(eff_mode));
         let p_ty = mb_pat_ty(mut_view(*b), pat);
@@ -2188,6 +2269,15 @@ pub fn mb_predeclare_or_pat_locals_ex(
                 let f_ty = mb_pat_agg_field_ty(mut_view(*b), el, t, idx);
                 mb_predeclare_or_pat_locals_ex(mut_view(*b), el, f_ty, or_mark, eff_mode, inplace_syms, inplace_cnt);
                 idx = idx + 1u32;
+                el = unsafe { (*el).next };
+            }
+        } else if tk == TY_ARRAY {
+            let mut el: *mut HirPat = unsafe { (*pat).elems };
+            while (el as usize) != 0 {
+                if !mb_pat_is_rest(el) {
+                    let f_ty = mb_pat_array_elem_ty(mut_view(*b), el, t);
+                    mb_predeclare_or_pat_locals_ex(mut_view(*b), el, f_ty, or_mark, eff_mode, inplace_syms, inplace_cnt);
+                }
                 el = unsafe { (*el).next };
             }
         }
@@ -2411,7 +2501,7 @@ pub fn mb_pat_register_guard_places_ex(
         small_u32_free(mut_view(bind_syms));
         small_u32_free(mut_view(bind_names));
         small_u32_free(mut_view(view_locs));
-    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut peeled_ty = TypeId { v: s_ty.v };
         let mut eff_mode: u8 = view_mode;
         let peeled_pl = mb_pat_peel_view_place(mut_view(*b), scrutinee, (TypeId { v: s_ty.v }), view_mode, mut_view(peeled_ty), mut_view(eff_mode));
@@ -2496,6 +2586,23 @@ pub fn mb_pat_register_guard_places_ex(
                 let f_ty = mb_pat_agg_field_ty(mut_view(*b), el, t, idx);
                 mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode, cap_holder);
                 idx = idx + 1u32;
+                el = unsafe { (*el).next };
+            }
+        } else if tk == TY_ARRAY {
+            let arr_len = unsafe { (*t).array_len };
+            let mut total: usize = 0;
+            let mut prefix: usize = 0;
+            mb_array_pat_layout(pat, mut_view(total), mut_view(prefix));
+            let mut pos: usize = 0;
+            let mut el: *mut HirPat = unsafe { (*pat).elems };
+            while (el as usize) != 0 {
+                if !mb_pat_is_rest(el) {
+                    let e_idx = mb_array_pat_elem_index(arr_len, total, prefix, pos);
+                    let f_pl = mb_append_proj_const_index(mut_view(*b), view(peeled_pl), e_idx, view(sp));
+                    let f_ty = mb_pat_array_elem_ty(mut_view(*b), el, t);
+                    mb_pat_register_guard_places_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode, cap_holder);
+                    pos = pos + 1;
+                }
                 el = unsafe { (*el).next };
             }
         }
@@ -2757,7 +2864,7 @@ pub fn mb_pat_bind_in_place_ex(
         b.or_local_count = sub_or_mark;
         b.curr_bb.v = bb_join.v;
         b.is_diverged = false;
-    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE {
+    } else if pk == HIR_PAT_PATH || pk == HIR_PAT_STRUCT || pk == HIR_PAT_TUPLE || pk == HIR_PAT_ARRAY {
         let mut peeled_ty = TypeId { v: s_ty.v };
         let mut eff_mode: u8 = view_mode;
         let peeled_pl = mb_pat_peel_view_place(mut_view(*b), scrutinee, (TypeId { v: s_ty.v }), view_mode, mut_view(peeled_ty), mut_view(eff_mode));
@@ -2842,6 +2949,23 @@ pub fn mb_pat_bind_in_place_ex(
                 let f_ty = mb_pat_agg_field_ty(mut_view(*b), el, t, idx);
                 mb_pat_bind_in_place_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode, inplace_syms, inplace_cnt);
                 idx = idx + 1u32;
+                el = unsafe { (*el).next };
+            }
+        } else if tk == TY_ARRAY {
+            let arr_len = unsafe { (*t).array_len };
+            let mut total: usize = 0;
+            let mut prefix: usize = 0;
+            mb_array_pat_layout(pat, mut_view(total), mut_view(prefix));
+            let mut pos: usize = 0;
+            let mut el: *mut HirPat = unsafe { (*pat).elems };
+            while (el as usize) != 0 {
+                if !mb_pat_is_rest(el) {
+                    let e_idx = mb_array_pat_elem_index(arr_len, total, prefix, pos);
+                    let f_pl = mb_append_proj_const_index(mut_view(*b), view(peeled_pl), e_idx, view(sp));
+                    let f_ty = mb_pat_array_elem_ty(mut_view(*b), el, t);
+                    mb_pat_bind_in_place_ex(mut_view(*b), el, view(f_pl), f_ty, or_mark, eff_mode, inplace_syms, inplace_cnt);
+                    pos = pos + 1;
+                }
                 el = unsafe { (*el).next };
             }
         }

@@ -84,6 +84,7 @@ use compiler.types.types.small_u32_pop
 use compiler.mir.mir.MirBb
 use compiler.mir.mir.MirBbId
 use compiler.mir.mir.MirBody
+use compiler.mir.mir.MirLocalDecl
 use compiler.mir.mir.MirLocalId
 use compiler.mir.mir.MirOperand
 use compiler.mir.mir.MirPlace
@@ -136,6 +137,7 @@ use compiler.mir.mir.MIR_TERM_DROP
 use compiler.mir.mir.MIR_TERM_GOTO
 use compiler.mir.mir.MIR_TERM_SWITCH_INT
 use compiler.mir.mir.MIR_TERM_SUSPEND
+use compiler.mir.mir.MIR_TERM_YIELD
 use compiler.mir.mir.MIR_TERM_UNREACHABLE
 use compiler.mir.mir.MIR_CLEANUP_RESUME
 use compiler.mir.mir.MIR_CLEANUP_FFI_ABORT
@@ -880,6 +882,14 @@ pub fn mir_type_needs_drop_in(
 // into one out of a `view` (SPEC-11 AXS-CAP-012 rules 1 and 4).
 pub const MIR_SCRUTINEE_TEMP: u32 = 0xFFFFFFFFu32;
 
+// T558s: `const_sym` of the `usize` temporary that holds the constant index of an array-pattern
+// element place (`mb_append_proj_const_index`, compiler/mir/lower/places.ax). It is the only thing
+// that tells a destructuring element move (`let [x, ..] = a`, tracked per element below and in
+// `compiler/own/init.ax`) from a user indexed move (`let x = a[0]`, still `AX_MOVE_OUT_OF_PLACE`):
+// in MIR the two are otherwise the same `move a[_t]` with `_t = const 0`. The pattern lowering must
+// set it on the index temp it creates; the temp is assigned the constant exactly once.
+pub const MIR_PAT_INDEX_TEMP: u32 = 0xFFFFFFFEu32;
+
 // `mir_type_needs_drop_in` without a source database (C: `ax_type_needs_drop(..., db = NULL)`).
 pub fn mir_type_needs_drop(
     ty: TypeId,
@@ -953,6 +963,97 @@ pub fn mir_drop_place_type(body: view<MirBody>, thir: view<Thir>, place: view<Mi
         i = i + 1;
     }
     current
+}
+
+// T558s: the constant integer `local_v` holds, when the body assigns it exactly once, from a
+// constant or from another such local. An index temp of an array pattern and of array drop
+// expansion is assigned once; a user index local that is assigned in several places (or from a
+// call, a parameter, a computation) has no single constant, so it never resolves.
+fn drop_local_const_int(body: view<MirBody>, local_v: u32, out: mut_view<u64>, depth: usize) -> bool {
+    if depth > 4 || (local_v as usize) >= body.local_count {
+        return false;
+    }
+    let mut assigns: usize = 0;
+    let mut found = false;
+    let mut value: u64 = 0u64;
+    let mut src_local: u32 = 0u32;
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb: *mut MirBb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut s: usize = 0;
+        while s < sc {
+            let stmt: *mut MirStmt = unsafe { mir_stmt_at((*bb).stmts, s) };
+            if (unsafe { (*stmt).kind }) == MIR_STMT_ASSIGN &&
+               (unsafe { (*stmt).place.local.v }) == local_v &&
+               (unsafe { (*stmt).place.proj_count }) == 0 {
+                assigns = assigns + 1;
+                let rk = unsafe { (*stmt).rvalue.kind };
+                if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_CAST {
+                    let ok = unsafe { (*stmt).rvalue.use_op.kind };
+                    if ok == MIR_OP_CONST && (unsafe { (*stmt).rvalue.use_op.constant.kind }) == MIR_CONST_INT {
+                        found = true;
+                        value = unsafe { (*stmt).rvalue.use_op.constant.val };
+                    } else if (ok == MIR_OP_COPY || ok == MIR_OP_MOVE) &&
+                              (unsafe { (*stmt).rvalue.use_op.place.proj_count }) == 0 {
+                        src_local = unsafe { (*stmt).rvalue.use_op.place.local.v };
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        if unsafe { (*bb).has_terminator } {
+            let tk = unsafe { (*bb).terminator.kind };
+            if (tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND) &&
+               (unsafe { (*bb).terminator.destination.local.v }) == local_v &&
+               (unsafe { (*bb).terminator.destination.proj_count }) == 0 {
+                assigns = assigns + 1;
+            }
+        }
+        b = b + 1;
+    }
+    if assigns != 1 {
+        return false;
+    }
+    if found {
+        *out = value;
+        return true;
+    }
+    if src_local != 0u32 && src_local != local_v {
+        return drop_local_const_int(body, src_local, out, depth + 1);
+    }
+    false
+}
+
+// T558s: the constant index of an INDEX projection, when it has one. A partial-move leaf place
+// (`drop_enum_sub_leaves`) encodes it in the projection itself (`index_local` 0, `field_idx` the
+// index); a real place resolves it from its index temp (array pattern, array drop expansion, or a
+// user constant index).
+pub fn mir_proj_const_index(body: view<MirBody>, proj: view<MirProjection>, out: mut_view<u64>) -> bool {
+    if proj.kind != MIR_PROJ_INDEX {
+        return false;
+    }
+    if proj.index_local.v == 0u32 {
+        *out = proj.field_idx as u64;
+        return true;
+    }
+    drop_local_const_int(body, proj.index_local.v, out, 0)
+}
+
+// T558s: `proj` is the element projection of an array pattern: a constant index whose temp is
+// marked `MIR_PAT_INDEX_TEMP`. Only such a projection is tracked per element; every other INDEX
+// keeps the old whole-array treatment (and a user move through it is `AX_MOVE_OUT_OF_PLACE`).
+pub fn mir_proj_is_pat_index(body: view<MirBody>, proj: view<MirProjection>) -> bool {
+    if proj.kind != MIR_PROJ_INDEX || proj.index_local.v == 0u32 ||
+       (proj.index_local.v as usize) >= body.local_count {
+        return false;
+    }
+    let decl: *mut MirLocalDecl = unsafe { mir_local_at(body.locals, proj.index_local.v as usize) };
+    if (unsafe { (*decl).const_sym.v }) != MIR_PAT_INDEX_TEMP {
+        return false;
+    }
+    let mut value: u64 = 0u64;
+    mir_proj_const_index(body, proj, mut_view(value))
 }
 
 // =================================================================================================
@@ -1114,7 +1215,9 @@ unsafe fn drop_view_entry_at(base: *mut ViewDropEntry, idx: usize) -> *mut ViewD
 // traverses at least one DEREF and every DEREF along that prefix dereferences a TY_VIEW or
 // TY_MUT_VIEW (never a raw pointer or dynamic index). Returns 0 otherwise. The key includes enum payload fields
 // (T588): a pattern can move one payload field out and leave the others in place, and the drop of the overwritten
-// enum must still drop those. A trailing DOWNCAST without a field is not part of the key.
+// enum must still drop those. A trailing DOWNCAST without a field is not part of the key. T558s: an array-pattern
+// element behind the view (`(*v)[0]`, a marked constant index into a TY_ARRAY) is part of the key the same way, so
+// moving it out of a `mut_view` leaves a tracked hole; a user or dynamic index is not.
 fn drop_place_view_key_len(body: view<MirBody>, thir: view<Thir>, place: view<MirPlace>) -> usize {
     if place.proj_count == 0 || (place.local.v as usize) >= body.local_count {
         return 0;
@@ -1138,7 +1241,7 @@ fn drop_place_view_key_len(body: view<MirBody>, thir: view<Thir>, place: view<Mi
             i = i + 1;
             continue;
         }
-        if pk == MIR_PROJ_INDEX || pk == MIR_PROJ_SUB_SLICE {
+        if pk == MIR_PROJ_SUB_SLICE {
             return 0;
         }
         let t = drop_type_get(thir, TypeId { v: cur.v });
@@ -1146,7 +1249,15 @@ fn drop_place_view_key_len(body: view<MirBody>, thir: view<Thir>, place: view<Mi
             return 0;
         }
         let tk = unsafe { (*t).kind };
-        if pk == MIR_PROJ_DEREF {
+        if pk == MIR_PROJ_INDEX {
+            let mut idx_val: u64 = 0u64;
+            if in_variant || tk != TY_ARRAY || !mir_proj_is_pat_index(body, unsafe { view(*proj) }) ||
+               !mir_proj_const_index(body, unsafe { view(*proj) }, mut_view(idx_val)) ||
+               idx_val >= (unsafe { (*t).array_len }) {
+                return 0;
+            }
+            cur = TypeId { v: unsafe { (*t).elem.v } };
+        } else if pk == MIR_PROJ_DEREF {
             if tk != TY_VIEW && tk != TY_MUT_VIEW {
                 return 0;
             }
@@ -1176,7 +1287,19 @@ fn drop_place_view_key_len(body: view<MirBody>, thir: view<Thir>, place: view<Mi
     i
 }
 
-fn drop_view_proj_prefix(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_len: usize) -> bool {
+// Prefix length to match `place` against existing view-flag entries when it moves out of or
+// stores into a tracked place. A user constant index (`(*v)[0] = new`, refilling an element a
+// pattern moved out) is not a key of its own, but it must still find the pattern's entry, which
+// constant-index equality in `drop_view_proj_prefix` decides; a dynamic index matches nothing.
+fn drop_view_match_len(body: view<MirBody>, thir: view<Thir>, place: view<MirPlace>) -> usize {
+    let klen = drop_place_view_key_len(body, thir, place);
+    if klen > 0 {
+        return klen;
+    }
+    place.proj_count
+}
+
+fn drop_view_proj_prefix(body: view<MirBody>, a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_len: usize) -> bool {
     if a.local.v != b.local.v || a_len > b_len {
         return false;
     }
@@ -1195,12 +1318,28 @@ fn drop_view_proj_prefix(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_l
         if ka == MIR_PROJ_DOWNCAST && (unsafe { (*pa).variant_idx }) != (unsafe { (*pb).variant_idx }) {
             return false;
         }
+        if ka == MIR_PROJ_INDEX {
+            // T558s: two element places are the same element when their constant indices agree,
+            // whichever temp holds each constant (pattern bind, guard alias, drop expansion).
+            let mut va: u64 = 0u64;
+            let mut vb: u64 = 0u64;
+            let ca = unsafe { mir_proj_const_index(body, view(*pa), mut_view(va)) };
+            let cb = unsafe { mir_proj_const_index(body, view(*pb), mut_view(vb)) };
+            if ca && cb {
+                if va != vb {
+                    return false;
+                }
+            } else if (unsafe { (*pa).index_local.v }) != (unsafe { (*pb).index_local.v }) {
+                return false;
+            }
+        }
         i = i + 1;
     }
     true
 }
 
 fn drop_view_flags_add(
+    body: view<MirBody>,
     vdf: mut_view<ViewDropFlags>,
     arena: mut_view<Arena>,
     place: view<MirPlace>,
@@ -1211,7 +1350,7 @@ fn drop_view_flags_add(
     while i < vdf.count {
         let e = unsafe { drop_view_entry_at(vdf.entries, i) };
         let ek = unsafe { (*e).key_proj_count };
-        if ek == klen && (unsafe { drop_view_proj_prefix(view((*e).place), ek, place, klen) }) {
+        if ek == klen && (unsafe { drop_view_proj_prefix(body, view((*e).place), ek, place, klen) }) {
             if hole {
                 unsafe { (*e).hole = true; }
             }
@@ -1273,7 +1412,7 @@ fn drop_collect_view_place(
     }
     let pty = mir_drop_place_type(body, thir, place);
     if mir_type_needs_drop_cached(pty, thir, hir, db, str_in, cache) {
-        drop_view_flags_add(mut_view(*vdf), mut_view(*arena), place, klen, hole && !drop_is_async_state_place(body, place));
+        drop_view_flags_add(body, mut_view(*vdf), mut_view(*arena), place, klen, hole && !drop_is_async_state_place(body, place));
     }
 }
 
@@ -1398,8 +1537,8 @@ fn drop_mark_operand_extraction(body: view<MirBody>, vdf: mut_view<ViewDropFlags
     while i < vdf.count {
         let e = unsafe { drop_view_entry_at(vdf.entries, i) };
         if (unsafe { (*e).place.local.v }) == src.local.v &&
-           (unsafe { drop_view_proj_prefix(view((*e).place), (*e).key_proj_count, view(src), src.proj_count) } ||
-            unsafe { drop_view_proj_prefix(view(src), src.proj_count, view((*e).place), (*e).key_proj_count) }) {
+           (unsafe { drop_view_proj_prefix(body, view((*e).place), (*e).key_proj_count, view(src), src.proj_count) } ||
+            unsafe { drop_view_proj_prefix(body, view(src), src.proj_count, view((*e).place), (*e).key_proj_count) }) {
             unsafe { (*e).hole = true; }
         }
         i = i + 1;
@@ -1548,7 +1687,9 @@ fn drop_find_exact_view_flag(body: view<MirBody>, thir: view<Thir>, vdf: view<Vi
     if vdf.count == 0 || place.proj_count == 0 {
         return 0u32;
     }
-    let klen = drop_place_view_key_len(body, thir, place);
+    // Match length, not key length: the element place array drop expansion builds holds its
+    // constant in an unmarked temp, and must still find the pattern element's flag.
+    let klen = drop_view_match_len(body, thir, place);
     if klen == 0 || klen != place.proj_count {
         return 0u32;
     }
@@ -1556,7 +1697,7 @@ fn drop_find_exact_view_flag(body: view<MirBody>, thir: view<Thir>, vdf: view<Vi
     while i < vdf.count {
         let e = unsafe { drop_view_entry_at(vdf.entries, i) };
         let ek = unsafe { (*e).key_proj_count };
-        if ek == klen && (unsafe { drop_view_proj_prefix(view((*e).place), ek, place, klen) }) {
+        if ek == klen && (unsafe { drop_view_proj_prefix(body, view((*e).place), ek, place, klen) }) {
             return unsafe { (*e).flag_local_v };
         }
         i = i + 1;
@@ -1627,7 +1768,12 @@ fn drop_place_has_index(place: view<MirPlace>) -> bool {
     false
 }
 
-fn drop_place_sub_prefix_len(place: view<MirPlace>) -> usize {
+// Length of the part of `place` the partial-move flags track: FIELD/DOWNCAST steps, and (T558s)
+// array-pattern element steps (a marked constant index into a TY_ARRAY, in range). It stops at a
+// user/dynamic index or a sub-slice, so `s.arr[0]` written by the user tracks only `s.arr`, while
+// the `s.arr[0]` a pattern binds tracks the element. 0 when a deref is in the way (view places are
+// `ViewDropFlags` above) or the place is a whole local.
+fn drop_place_sub_prefix_len(body: view<MirBody>, thir: view<Thir>, place: view<MirPlace>) -> usize {
     if place.proj_count == 0 || drop_place_has_deref(place) {
         return 0;
     }
@@ -1635,10 +1781,28 @@ fn drop_place_sub_prefix_len(place: view<MirPlace>) -> usize {
     while i < place.proj_count {
         let proj = unsafe { mir_proj_at(place.projs, i) };
         let pk = unsafe { (*proj).kind };
-        if pk == MIR_PROJ_INDEX || pk == MIR_PROJ_SUB_SLICE {
+        if pk == MIR_PROJ_SUB_SLICE {
             break;
         }
-        if pk != MIR_PROJ_FIELD && pk != MIR_PROJ_DOWNCAST {
+        if pk == MIR_PROJ_INDEX {
+            let prefix = MirPlace {
+                local: MirLocalId { v: place.local.v },
+                region: 0u8,
+                view_kind: 0u8,
+                projs: place.projs,
+                proj_count: i,
+                drop_flag: MIR_DROP_FLAG_NONE,
+            };
+            let pty = mir_drop_place_type(body, thir, view(prefix));
+            let t = drop_type_get(thir, TypeId { v: pty.v });
+            let mut idx_val: u64 = 0u64;
+            if (t as usize) == 0 || (unsafe { (*t).kind }) != TY_ARRAY ||
+               !mir_proj_is_pat_index(body, unsafe { view(*proj) }) ||
+               !mir_proj_const_index(body, unsafe { view(*proj) }, mut_view(idx_val)) ||
+               idx_val >= (unsafe { (*t).array_len }) {
+                break;
+            }
+        } else if pk != MIR_PROJ_FIELD && pk != MIR_PROJ_DOWNCAST {
             return 0;
         }
         i = i + 1;
@@ -1646,7 +1810,7 @@ fn drop_place_sub_prefix_len(place: view<MirPlace>) -> usize {
     i
 }
 
-fn drop_sub_proj_eq(pa: *const MirProjection, pb: *const MirProjection) -> bool {
+fn drop_sub_proj_eq(body: view<MirBody>, pa: *const MirProjection, pb: *const MirProjection) -> bool {
     let ka = unsafe { (*pa).kind };
     let kb = unsafe { (*pb).kind };
     if ka != kb {
@@ -1658,10 +1822,19 @@ fn drop_sub_proj_eq(pa: *const MirProjection, pb: *const MirProjection) -> bool 
     if ka == MIR_PROJ_DOWNCAST {
         return (unsafe { (*pa).variant_idx }) == (unsafe { (*pb).variant_idx });
     }
+    if ka == MIR_PROJ_INDEX {
+        // T558s: constant-index equality. A leaf place encodes its index in the projection; a
+        // pattern bind, a guard alias and array drop expansion each hold it in their own temp.
+        let mut va: u64 = 0u64;
+        let mut vb: u64 = 0u64;
+        let ca = unsafe { mir_proj_const_index(body, view(*pa), mut_view(va)) };
+        let cb = unsafe { mir_proj_const_index(body, view(*pb), mut_view(vb)) };
+        return ca && cb && va == vb;
+    }
     false
 }
 
-fn drop_sub_proj_prefix(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_len: usize) -> bool {
+fn drop_sub_proj_prefix(body: view<MirBody>, a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_len: usize) -> bool {
     if a.local.v != b.local.v || a_len > b_len {
         return false;
     }
@@ -1669,7 +1842,7 @@ fn drop_sub_proj_prefix(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_le
     while i < a_len {
         let pa = unsafe { mir_proj_at(a.projs, i) };
         let pb = unsafe { mir_proj_at(b.projs, i) };
-        if !drop_sub_proj_eq(pa, pb) {
+        if !drop_sub_proj_eq(body, pa, pb) {
             return false;
         }
         i = i + 1;
@@ -1677,7 +1850,7 @@ fn drop_sub_proj_prefix(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_le
     true
 }
 
-fn drop_sub_proj_overlap(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_len: usize) -> bool {
+fn drop_sub_proj_overlap(body: view<MirBody>, a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_len: usize) -> bool {
     if a.local.v != b.local.v {
         return false;
     }
@@ -1686,7 +1859,7 @@ fn drop_sub_proj_overlap(a: view<MirPlace>, a_len: usize, b: view<MirPlace>, b_l
     while i < min_len {
         let pa = unsafe { mir_proj_at(a.projs, i) };
         let pb = unsafe { mir_proj_at(b.projs, i) };
-        if !drop_sub_proj_eq(pa, pb) {
+        if !drop_sub_proj_eq(body, pa, pb) {
             return false;
         }
         i = i + 1;
@@ -1730,7 +1903,7 @@ fn drop_sdf_is_flag(sdf: view<SubDropFlags>, flag_v: u32) -> bool {
     false
 }
 
-fn drop_find_exact_sub_flag(sdf: view<SubDropFlags>, place: view<MirPlace>) -> u32 {
+fn drop_find_exact_sub_flag(body: view<MirBody>, sdf: view<SubDropFlags>, place: view<MirPlace>) -> u32 {
     if sdf.root_count == 0 || place.proj_count == 0 {
         return 0u32;
     }
@@ -1745,7 +1918,7 @@ fn drop_find_exact_sub_flag(sdf: view<SubDropFlags>, place: view<MirPlace>) -> u
     while i < end {
         let lf = unsafe { drop_sub_leaf_at(sdf.leaves, i) };
         let lpc = unsafe { (*lf).place.proj_count };
-        if lpc == pc && (unsafe { drop_sub_proj_prefix(view((*lf).place), lpc, place, pc) }) {
+        if lpc == pc && (unsafe { drop_sub_proj_prefix(body, view((*lf).place), lpc, place, pc) }) {
             return unsafe { (*lf).flag_local_v };
         }
         i = i + 1;
@@ -1875,6 +2048,25 @@ fn drop_enum_sub_leaves(
         small_u32_pop(mut_view(*active));
         return;
     }
+    if kind == TY_ARRAY {
+        // T558s: one subtree per element, in index order. The leaf place encodes the constant
+        // index in the projection itself (`index_local` 0, `field_idx` the index); real element
+        // places resolve the same constant from their index temp (`mir_proj_const_index`).
+        let alen = unsafe { (*t).array_len };
+        let elem_ty = TypeId { v: unsafe { (*t).elem.v } };
+        if alen > 0u64 && mir_type_needs_drop_cached((TypeId { v: elem_ty.v }), thir, hir, db, str_in, cache) {
+            let mut idx: u64 = 0u64;
+            while idx < alen {
+                let epl = drop_place_with_proj(mut_view(*arena), cur_place, MIR_PROJ_INDEX, 0u32);
+                let eproj: *mut MirProjection = unsafe { mir_proj_at(epl.projs, epl.proj_count - 1) };
+                unsafe { (*eproj).field_idx = idx as u32; }
+                drop_enum_sub_leaves(thir, hir, db, str_in, cache, mut_view(*arena), mut_view(*sdf), view(epl), (TypeId { v: elem_ty.v }), mut_view(*active));
+                idx = idx + 1u64;
+            }
+        }
+        small_u32_pop(mut_view(*active));
+        return;
+    }
     if kind == TY_ENUM {
         // T588b: an enum with a destructor is one leaf, like a struct with one (above).
         let def = unsafe { (*t).def };
@@ -1929,7 +2121,7 @@ fn drop_mark_sub_place(
     if (unsafe { *(needs_sub + lv) }) != 0u8 {
         return;
     }
-    let klen = drop_place_sub_prefix_len(place);
+    let klen = drop_place_sub_prefix_len(body, thir, place);
     if klen == 0 {
         return;
     }
@@ -2066,7 +2258,11 @@ fn drop_collect_sub_flags(
                     drop_mark_sub_operand(body, thir, hir, db, str_in, cache, orig_local_count, view((*bb).terminator.cond), needs_sub);
                 }
             } else if tk == MIR_TERM_DROP {
-                if !drop_place_has_index(unsafe { view((*bb).terminator.drop_place) }) {
+                // An indexed drop terminator is the old element of `a[i] = v`, not a partial move;
+                // only a fully tracked place (T558s: through array-pattern elements) counts.
+                if !drop_place_has_index(unsafe { view((*bb).terminator.drop_place) }) ||
+                   (unsafe { drop_place_sub_prefix_len(body, thir, view((*bb).terminator.drop_place)) }) ==
+                       (unsafe { (*bb).terminator.drop_place.proj_count }) {
                     unsafe {
                         drop_mark_sub_place(body, thir, hir, db, str_in, cache, orig_local_count, view((*bb).terminator.drop_place), needs_sub);
                     }
@@ -2076,6 +2272,10 @@ fn drop_collect_sub_flags(
                 // moved into the state, exactly like the save statement of the lowered `poll` body.
                 unsafe {
                     drop_mark_sub_place(body, thir, hir, db, str_in, cache, orig_local_count, view((*bb).terminator.drop_place), needs_sub);
+                }
+            } else if tk == MIR_TERM_YIELD {
+                unsafe {
+                    drop_mark_sub_operand(body, thir, hir, db, str_in, cache, orig_local_count, view((*bb).terminator.cond), needs_sub);
                 }
             }
         }
@@ -2149,6 +2349,8 @@ pub fn mir_drop_sub_leaf_counts(
 }
 
 fn drop_sub_set_for_place(
+    body: view<MirBody>,
+    thir: view<Thir>,
     sdf: view<SubDropFlags>,
     place: view<MirPlace>,
     val: bool,
@@ -2175,7 +2377,9 @@ fn drop_sub_set_for_place(
         return;
     }
     if val {
-        if drop_place_has_index(place) {
+        // T558s: storing into an array-pattern element re-arms that element's leaves; storing
+        // through any other index re-arms nothing (elements are not tracked there).
+        if drop_place_has_index(place) && drop_place_sub_prefix_len(body, thir, place) != place.proj_count {
             return;
         }
         drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*root).init_flag_v }, sdf.u8_ty_v, true);
@@ -2184,13 +2388,13 @@ fn drop_sub_set_for_place(
         while li < end {
             let lf = unsafe { drop_sub_leaf_at(sdf.leaves, li) };
             let lpc = unsafe { (*lf).place.proj_count };
-            if unsafe { drop_sub_proj_prefix(place, pc, view((*lf).place), lpc) } {
+            if unsafe { drop_sub_proj_prefix(body, place, pc, view((*lf).place), lpc) } {
                 drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, sdf.u8_ty_v, true);
             }
             li = li + 1;
         }
     } else {
-        let klen = drop_place_sub_prefix_len(place);
+        let klen = drop_place_sub_prefix_len(body, thir, place);
         if klen == 0 {
             return;
         }
@@ -2198,7 +2402,7 @@ fn drop_sub_set_for_place(
         while li < end {
             let lf = unsafe { drop_sub_leaf_at(sdf.leaves, li) };
             let lpc = unsafe { (*lf).place.proj_count };
-            if unsafe { drop_sub_proj_overlap(place, klen, view((*lf).place), lpc) } {
+            if unsafe { drop_sub_proj_overlap(body, place, klen, view((*lf).place), lpc) } {
                 drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, sdf.u8_ty_v, false);
             }
             li = li + 1;
@@ -2232,19 +2436,19 @@ fn drop_visit_operand(
                 if mir_type_needs_drop_cached(pty, thir, hir, db, str_in, cache) {
                     drop_stmt_buf_push_flag(mut_view(*buf), mut_view(*arena), flag, df.bool_ty_v, false);
                     if sdf.root_count > 0 {
-                        drop_sub_set_for_place(sdf, view(op.place), false, mut_view(*buf), mut_view(*arena));
+                        drop_sub_set_for_place(body, thir, sdf, view(op.place), false, mut_view(*buf), mut_view(*arena));
                     }
                 }
             }
         } else {
             drop_stmt_buf_push_flag(mut_view(*buf), mut_view(*arena), flag, df.bool_ty_v, false);
             if sdf.root_count > 0 {
-                drop_sub_set_for_place(sdf, view(op.place), false, mut_view(*buf), mut_view(*arena));
+                drop_sub_set_for_place(body, thir, sdf, view(op.place), false, mut_view(*buf), mut_view(*arena));
             }
         }
     }
     if vdf.count > 0 && op.place.proj_count > 0 {
-        let klen = drop_place_view_key_len(body, thir, view(op.place));
+        let klen = drop_view_match_len(body, thir, view(op.place));
         if klen > 0 {
             let pty = mir_drop_place_type(body, thir, view(op.place));
             if mir_type_needs_drop_cached(pty, thir, hir, db, str_in, cache) {
@@ -2252,7 +2456,7 @@ fn drop_visit_operand(
                 while vi < vdf.count {
                     let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                     let ek = unsafe { (*e).key_proj_count };
-                    if unsafe { drop_view_proj_prefix(view(op.place), klen, view((*e).place), ek) } {
+                    if unsafe { drop_view_proj_prefix(body, view(op.place), klen, view((*e).place), ek) } {
                         drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, false);
                     }
                     vi = vi + 1;
@@ -2412,7 +2616,7 @@ fn drop_attach_term_flag(
     let drop_pc = unsafe { (*bb).terminator.drop_place.proj_count };
     if drop_pc > 0 && sdf.root_count > 0 && drop_sdf_has_local(sdf, drop_local_v) &&
        !drop_place_has_deref(unsafe { view((*bb).terminator.drop_place) }) {
-        let sflag = unsafe { drop_find_exact_sub_flag(sdf, view((*bb).terminator.drop_place)) };
+        let sflag = unsafe { drop_find_exact_sub_flag(body, sdf, view((*bb).terminator.drop_place)) };
         if sflag != 0u32 {
             unsafe {
                 (*bb).terminator.drop_flag = sflag;
@@ -2763,7 +2967,7 @@ fn drop_rewrite_block(
         }
         if sdf.root_count > 0 {
             unsafe {
-                drop_sub_set_for_place(sdf, view((*pred_bb).terminator.destination), true, mut_view(buf), mut_view(*arena));
+                drop_sub_set_for_place(view(*body), thir, sdf, view((*pred_bb).terminator.destination), true, mut_view(buf), mut_view(*arena));
             }
         }
         if vdf.count > 0 {
@@ -2778,13 +2982,13 @@ fn drop_rewrite_block(
                     vi = vi + 1;
                 }
             } else {
-                let klen = unsafe { drop_place_view_key_len(view(*body), thir, view((*pred_bb).terminator.destination)) };
+                let klen = unsafe { drop_view_match_len(view(*body), thir, view((*pred_bb).terminator.destination)) };
                 if klen > 0 {
                     let mut vi: usize = 0;
                     while vi < vdf.count {
                         let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                         let ek = unsafe { (*e).key_proj_count };
-                        if unsafe { drop_view_proj_prefix(view((*pred_bb).terminator.destination), klen, view((*e).place), ek) } {
+                        if unsafe { drop_view_proj_prefix(view(*body), view((*pred_bb).terminator.destination), klen, view((*e).place), ek) } {
                             drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, true);
                         }
                         vi = vi + 1;
@@ -2811,7 +3015,7 @@ fn drop_rewrite_block(
             }
         } else if stmt_kind == MIR_STMT_DROP && sdf.root_count > 0 {
             unsafe {
-                drop_sub_set_for_place(sdf, view((*stmt).place), false, mut_view(buf), mut_view(*arena));
+                drop_sub_set_for_place(view(*body), thir, sdf, view((*stmt).place), false, mut_view(buf), mut_view(*arena));
             }
         }
         unsafe {
@@ -2825,7 +3029,7 @@ fn drop_rewrite_block(
             }
             if sdf.root_count > 0 {
                 unsafe {
-                    drop_sub_set_for_place(sdf, view((*stmt).place), true, mut_view(buf), mut_view(*arena));
+                    drop_sub_set_for_place(view(*body), thir, sdf, view((*stmt).place), true, mut_view(buf), mut_view(*arena));
                 }
             }
             if vdf.count > 0 {
@@ -2840,13 +3044,13 @@ fn drop_rewrite_block(
                         vi = vi + 1;
                     }
                 } else {
-                    let klen = unsafe { drop_place_view_key_len(view(*body), thir, view((*stmt).place)) };
+                    let klen = unsafe { drop_view_match_len(view(*body), thir, view((*stmt).place)) };
                     if klen > 0 {
                         let mut vi: usize = 0;
                         while vi < vdf.count {
                             let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                             let ek = unsafe { (*e).key_proj_count };
-                            if unsafe { drop_view_proj_prefix(view((*stmt).place), klen, view((*e).place), ek) } {
+                            if unsafe { drop_view_proj_prefix(view(*body), view((*stmt).place), klen, view((*e).place), ek) } {
                                 drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, true);
                             }
                             vi = vi + 1;
@@ -3194,7 +3398,7 @@ fn drop_sub_is_leaf_type(
         let def = unsafe { (*t).def };
         return (drop_find_impl_fn_with_thir((TypeId { v: ty.v }), thir, hir, def, db, str_in) as usize) != 0;
     }
-    kind != TY_TUPLE
+    kind != TY_TUPLE && kind != TY_ARRAY
 }
 
 // Number of leaves `drop_enum_sub_leaves` records below a node of type `ty` (the root itself is never a leaf).
@@ -3231,6 +3435,17 @@ fn drop_sub_leaves_of(
                 fi = fi + 1;
             }
             vi = vi + 1;
+        }
+        small_u32_pop(mut_view(*active));
+        return n;
+    }
+    if kind == TY_ARRAY {
+        // T558s: every element contributes the same subtree (`drop_enum_sub_leaves` order).
+        let alen = unsafe { (*t).array_len };
+        let elem_ty = TypeId { v: unsafe { (*t).elem.v } };
+        if alen > 0u64 && mir_type_needs_drop_in((TypeId { v: elem_ty.v }), thir, hir, db, str_in) {
+            let per = drop_sub_leaves_of(thir, hir, db, str_in, (TypeId { v: elem_ty.v }), mut_view(*active), false);
+            n = mir_mul_usize(alen as usize, per);
         }
         small_u32_pop(mut_view(*active));
         return n;
@@ -3344,6 +3559,40 @@ fn drop_coro_sub_glue(
         }
         small_u32_pop(mut_view(*active));
         return switch_bb.v;
+    }
+    if kind == TY_ARRAY {
+        // T558s: elements drop last first, as in array drop expansion; element `idx` owns the
+        // leaf flags from `leaf_field + idx * per` (`drop_enum_sub_leaves` order).
+        let alen = unsafe { (*t).array_len };
+        let elem_ty = TypeId { v: unsafe { (*t).elem.v } };
+        let mut entry = target_v;
+        if alen > 0u64 && mir_type_needs_drop_in((TypeId { v: elem_ty.v }), thir, hir, db, str_in) {
+            let per = drop_sub_leaves_of(thir, hir, db, str_in, (TypeId { v: elem_ty.v }), mut_view(*active), false) as u32;
+            let mut i: u64 = alen;
+            while i > 0u64 {
+                let idx = i - 1u64;
+                let idx_local = drop_new_local(mut_view(*body), mut_view(*arena), thir.interner.t_usize.v, false);
+                let elem_place = drop_place_with_proj(mut_view(*arena), node, MIR_PROJ_INDEX, idx_local.v);
+                let elem_entry = drop_coro_sub_glue(
+                    mut_view(*body), thir, hir, db, str_in, mut_view(*arena), coro, view(elem_place), (TypeId { v: elem_ty.v }), mut_view(*active), false,
+                    leaf_field + (idx as u32) * per, entry
+                );
+                let idx_bb = mir_add_bb(mut_view(*body), mut_view(*arena), false);
+                let idx_stmt = drop_set_single_assign(mut_view(*body), mut_view(*arena), idx_bb.v, idx_local.v);
+                unsafe {
+                    (*idx_stmt).rvalue.kind = MIR_RVALUE_USE;
+                    mir_operand_zero(mut_view((*idx_stmt).rvalue.use_op), MIR_OP_CONST);
+                    (*idx_stmt).rvalue.use_op.constant.kind = MIR_CONST_INT;
+                    (*idx_stmt).rvalue.use_op.constant.ty.v = thir.interner.t_usize.v;
+                    (*idx_stmt).rvalue.use_op.constant.val = idx;
+                }
+                drop_set_goto(mut_view(*body), idx_bb.v as usize, elem_entry);
+                entry = idx_bb.v;
+                i = i - 1u64;
+            }
+        }
+        small_u32_pop(mut_view(*active));
+        return entry;
     }
     let fc = unsafe { (*t).field_count };
     let fields = unsafe { (*t).fields };
@@ -3634,7 +3883,7 @@ fn drop_expand_block(
     }
     if (flag == 0u32 || flag == MIR_DROP_FLAG_NONE) && sdf.root_count > 0 && place.proj_count > 0 &&
        !drop_place_has_deref(view(place)) {
-        let sflag = drop_find_exact_sub_flag(sdf, view(place));
+        let sflag = drop_find_exact_sub_flag(view(*body), sdf, view(place));
         if sflag != 0u32 {
             flag = sflag;
             is_view_flag = true;
@@ -3709,6 +3958,22 @@ fn drop_expand_block(
                     (*idx_stmt).rvalue.use_op.constant.kind = MIR_CONST_INT;
                     (*idx_stmt).rvalue.use_op.constant.ty.v = thir.interner.t_usize.v;
                     (*idx_stmt).rvalue.use_op.constant.val = idx as u64;
+                }
+                // T558s: per-element gating. When this element is itself a partial-move leaf (or a
+                // tracked place behind a view), its drop runs only while its flag is still set, so
+                // an element a pattern bound is not dropped again with the remainder, and a
+                // wildcard/rest element is. An aggregate element has no exact flag; the leaves
+                // below it gate themselves when its drop expands.
+                let mut elem_flag: u32 = 0u32;
+                if sdf.root_count > 0 && !drop_place_has_deref(view(place)) {
+                    elem_flag = drop_find_exact_sub_flag(view(*body), sdf, view(elem_place));
+                }
+                if elem_flag == 0u32 && vdf.count > 0 {
+                    elem_flag = drop_find_exact_view_flag(view(*body), view(*thir), vdf, view(elem_place));
+                }
+                if elem_flag != 0u32 {
+                    let elem_bb_ptr: *mut MirBb = unsafe { mir_bb_at(body.bbs, elem_bb.v as usize) };
+                    unsafe { (*elem_bb_ptr).terminator.drop_flag = elem_flag; }
                 }
                 inner_target_v = elem_bb.v;
                 i = i - 1;
