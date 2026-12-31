@@ -51,6 +51,19 @@ assignment, `Default`), every value dropped once; NaN order; `<` and `>=` on tup
 1. A fixed-size work list needs a test at its limit: the largest input with the most edges.
 2. Before adding rows to a table, look for code that computes an index into it.
 
+## Reviewed, not imported: T558o, T564 (`bca1b186`)
+- CI of `muse` is red for them (Windows bootstrap; Muse has T564z for it).
+- **T558o: refused.** A closure that refills two members of one captured variable drops a value twice when a later call
+  panics; with `Vec` members the native program crashes. Task T558x (priority 0). Loops, two closures over one variable, an
+  owner that refills, two separate variables and a swap of two captures are right.
+- T564: adapters keep the right drop order with droppable items (own probe, all three modes). `flatten` over a generator of
+  generators passes the type checker and then fails to link, and capturing closures are refused: task T564a (priority 100).
+
+## Correction
+`b044c2e8` was pushed while `obj/elf_dyn` still failed in the test runner on this machine (CR in its result line), and this
+report said it passed. Fixed in `73c367e1`; `obj/` and `mc/` pass 63 of 63 there.
+
 ## Tóm tắt
 Nhập T674 + T674a, T559b, T658, T662a. Sửa khi nhập: tràn ngăn xếp khi tìm thân vòng lặp lớn (WASM) và chỉ số đoán sai
 trong bảng lệnh x86-64. Hai ghi chú của T658 đã thành tiêu chí của T659.
+T558o bị từ chối vì huỷ một giá trị hai lần khi panic (T558x); T564 chờ CI xanh, phần còn thiếu ở T564a.
