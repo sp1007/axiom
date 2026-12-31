@@ -278,6 +278,17 @@ class RealRepoTests(unittest.TestCase):
         self.assertIn("--compiler is required", err.getvalue())
 
 
+class Annotations(unittest.TestCase):
+    def test_failed_tests_are_named(self):
+        text = "FAIL    run/a.ax [native]: exit 1, 50% off\r\nTIMEOUT ui/b.ax\nSKIP    x\nTOTAL 3 PASS 1 FAIL 2\n"
+        self.assertEqual(ci_hosted.failure_annotations(text),
+                         ["::error::FAIL    run/a.ax [native]: exit 1, 50%25 off", "::error::TIMEOUT ui/b.ax"])
+
+    def test_the_rest_is_counted(self):
+        out = ci_hosted.failure_annotations("".join("FAIL    t%d\n" % i for i in range(12)))
+        self.assertEqual((len(out), out[-1]), (10, "::error::and 3 more failed tests"))
+
+
 def ci_hosted_smoke_ids():
     import axtest_affected
     return set(axtest_affected.all_smoke_ids(REPO))

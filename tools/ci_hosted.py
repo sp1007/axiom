@@ -43,6 +43,7 @@ Exit status: 0 ok, 1 problem(s) found / a test or archcheck failed, 2 usage or e
 """
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -382,6 +383,17 @@ def run_logged(cmd, log_path, cwd):
         return p.wait()
 
 
+def failure_annotations(text, limit=9):
+    """GitHub error annotations naming the failed tests of an axtest log. Logs need a login to read, annotations
+    do not; GitHub keeps ten per step, so the last one counts the rest."""
+    esc = lambda t: t.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    failed = re.findall(r"^((?:FAIL|XPASS|CRASH|TIMEOUT) +\S.*?)\r?$", text, re.M)
+    out = ["::error::%s" % esc(f[:400]) for f in failed[:limit]]
+    if len(failed) > limit:
+        out.append("::error::and %d more failed tests" % (len(failed) - limit))
+    return out
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -467,6 +479,9 @@ def main(argv=None):
     rc_tests = run_logged(axtest_cmd, out_dir / "axtest.log", root)
     t_tests = time.time() - t0
     say("CI-HOSTED axtest exit %d after %.1f min" % (rc_tests, t_tests / 60.0))
+    if rc_tests != 0 and os.environ.get("GITHUB_ACTIONS"):
+        for ln in failure_annotations((out_dir / "axtest.log").read_text(encoding="utf-8", errors="replace")):
+            say(ln)
 
     arch = root / "tools" / "archcheck.py"
     rc_arch = 0
