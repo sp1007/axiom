@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T563a]
 priority: 14
-status: doing
+status: done
 attempts: 1
 paths: [compiler/mir, compiler/types/check, compiler/own_mir_verify, tests/run/generators, tests/ui/generators]
 spec: [spec/SPEC-62-generators.md]
 covers: []
 started: 2026-12-31 03:43:41
-agent: T563b-impl
+finished: 2026-12-31 06:49:19
 ---
 # T563b — E14.3 — A `gen fn` with generic parameters works
 
@@ -41,3 +41,4 @@ Read, not proved by a fix: `session_lower_async_item` and `session_own_mir_verif
 ## Log
 - 2026-12-31 created by the review of branch `muse` (`_workspaces/reports/review-muse-2026-12-31.md`)
 - 2026-12-31 03:43:41 started (attempt 1) T563b-impl
+- 2026-12-31 06:49:19 accepted by QA -> done
