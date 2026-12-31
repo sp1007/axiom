@@ -63,7 +63,18 @@ assignment, `Default`), every value dropped once; NaN order; `<` and `>=` on tup
 `b044c2e8` was pushed while `obj/elf_dyn` still failed in the test runner on this machine (CR in its result line), and this
 report said it passed. Fixed in `73c367e1`; `obj/` and `mc/` pass 63 of 63 there.
 
+## Large tests of the import up to `7919666c`
+`build/stage1_bundle/full_stage1_parity` PASS (410 s) and `reduced_compiler` PASS (72 s), `--no-cache`, run alone.
+
+## Reviewed early, waiting behind T558x: T564z, T678, T599k
+- T564z: explicit pointer types in `interp.ax`, no change of logic.
+- T678 (RISC-V 64 plans, not wired into a build yet): five places differ from SPEC-87 (odd register before a variadic 16-byte
+  value, `MIN % -1`, 32-bit add, float compares, frames over 2 KB). Task T678a (priority 10), to be done before T679.
+- T599k: right for the forms it names, no right program of mine is refused. Three other growing types still hang the
+  compiler: task T599q (priority 100).
+
 ## Tóm tắt
 Nhập T674 + T674a, T559b, T658, T662a. Sửa khi nhập: tràn ngăn xếp khi tìm thân vòng lặp lớn (WASM) và chỉ số đoán sai
 trong bảng lệnh x86-64. Hai ghi chú của T658 đã thành tiêu chí của T659.
 T558o bị từ chối vì huỷ một giá trị hai lần khi panic (T558x); T564 chờ CI xanh, phần còn thiếu ở T564a.
+T678 cần sửa năm chỗ (T678a) trước khi viết encoder; T599k đạt, ba dạng kiểu lớn vô hạn còn lại nằm ở T599q.
