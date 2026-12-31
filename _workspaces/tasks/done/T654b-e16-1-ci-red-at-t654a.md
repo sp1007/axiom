@@ -9,11 +9,13 @@ gate_model: sonnet
 depends: [T654a]
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
-paths: [compiler/abi/table, tests/run/target_desc, tests/ci-hosted.list, tools/ci_hosted.py, tools/axtest.py]
+status: done
+attempts: 1
+paths: [compiler/abi/table, tests/run/target_desc, tests/ci-hosted.list, tools/ci_hosted.py, tools/axtest.py, tests/ui/cfg]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
+started: 2026-12-31 08:30:07
+finished: 2026-12-31 09:19:08
 ---
 
 # T654b — CI red on Windows at T654a
@@ -49,3 +51,7 @@ finishes a job.
 ## Log
 - 2026-12-31 created on owner instruction after review
   review-muse-2026-12-31b
+- 2026-12-31 08:30:07 started (attempt 1) T654b-impl
+
+- 2026-12-31 architect: paths extended tests/ui/cfg per BLOCKED round 0 (host-dependent cfg test).
+- 2026-12-31 09:19:08 accepted by QA -> done
