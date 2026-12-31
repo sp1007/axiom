@@ -34,3 +34,7 @@ Nhập được 8 task (T655, T655x/y/z, T599f, T559d, T559y/z). T599f có hai l
 - A new rule in a verifier needs one test that goes through the real compiler path and fails.
 - T559z removes the doubled `AX_TYPE_CYCLE` in `diag_sink_sort` when two reports lie within 16 bytes. Reporting once at the source would be better; change it when the file is next touched.
 - `harness_check.py`: T559y and T559z have no `## Acceptance`.
+
+## After the merge
+CI of `main` at 5318753b (same product sources): green on Windows and Linux. Full run 19: no failure caused by this range, see `fullrun-19.md`.
+The red CI of `muse` at e782cfce was a test of T682a that is right on Linux only (found and fixed by T654b).
