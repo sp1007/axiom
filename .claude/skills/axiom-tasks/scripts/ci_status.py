@@ -116,6 +116,10 @@ def main(argv=None):
                 for step in job["steps"]:
                     if step["conclusion"] == "failure":
                         print("  failed step: %s / %s" % (job["name"], step["name"]))
+                if job["conclusion"] == "failure":
+                    for note in get(m.group(1), "check-runs/%d/annotations" % job["id"]):
+                        if note["annotation_level"] == "failure" and "exit code" not in note["message"]:
+                            print("    " + note["message"].encode("ascii", "replace").decode()[:400])
         elif state == "green":
             print("CI GREEN: " + line(last))
         if pending:
