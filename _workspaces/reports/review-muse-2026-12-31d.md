@@ -38,8 +38,9 @@ Tests: `tests/run/or_pattern_bind/nested.ax`, `nested_guard.ax`.
 
 `selfhost/parse/qa_parse_native.ax` failed: T599h makes `use std.io.{a, b}` parse, so for the broken input
 `use std.io.{print, println;` the missing `}` is reported at the `;` and the tree holds both names. The new answer is
-right; the stored one was not updated with the task. Updated for that single case, and the test is in the smoke pool and in the hosted Windows CI
-list now (8 s).
+right; the stored one was not updated with the task. Updated for that single case.
+The test is a generated bundle, unknown in a clean checkout, so it cannot be in the CI or smoke lists (adding it turned
+the CI of `main` red for one push, 2971f115); a task that changes the parser has to run `selfhost/parse` itself.
 
 ### T599i
 Accepted. Twelve ownership shapes on arrays of 6 and 40 elements and six on 8, 32, 33 and 40 (rest patterns, arrays in
