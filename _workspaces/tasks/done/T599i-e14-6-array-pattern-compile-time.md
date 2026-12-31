@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T558s]
 priority: 16
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/mir/drop.ax, compiler/mir/lower, compiler/own/init.ax, tests/run/array_pattern, tests/perf]
 spec: [spec/SPEC-76-performance-contract.md, spec/SPEC-10-ownership.md]
 covers: []
+started: 2026-12-31 12:04:29
+finished: 2026-12-31 13:10:42
 ---
 # T599i — E14.6 — Compile time of an array pattern does not explode with the array length
 
@@ -37,3 +39,5 @@ Read, not measured: every element becomes its own leaf with its own drop flag, a
 
 ## Log
 - 2026-12-31 created by the review of branch `muse` (`_workspaces/reports/review-muse-2026-12-31.md`)
+- 2026-12-31 12:04:29 started (attempt 1) T599i-impl
+- 2026-12-31 13:10:42 accepted by QA -> done

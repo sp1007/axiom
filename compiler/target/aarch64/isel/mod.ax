@@ -1,0 +1,833 @@
+// Axiom Compiler — AArch64 instruction selection and frame lowering
+// (compiler/target/aarch64/isel, T662).
+//
+// Implements SPEC-83 AXS-A64-004..011 (register model), AXS-A64-019..021
+// (16-byte SP alignment, STP/LDP frame, probes), AXS-A64-024..037
+// (immediates, ADRP addressing, condition codes, checked overflow and
+// division guards, FP, NEON arrangements, atomics) at the Machine IR
+// level of compiler.backend.verify_mc: selection reads the declarative
+// IsaTable (compiler.target.isa) and the legalizer, and every emitted
+// MachineInstr sequence is expected to pass verify_mc before the T663
+// encoder sees it. Instructions the IsaTable does not yet carry (STP/LDP,
+// MOVK, NEON vector ops, LDAR/STLR) are returned as deterministic plans
+// with an explicit plan kind, never as a wrong opcode; widening the
+// IsaTable is the encoder task's change, not a silent substitution here.
+
+module compiler.target.aarch64.isel
+
+use compiler.target.desc.ARCH_AARCH64
+use compiler.target.desc.FEAT_A64_NEON
+use compiler.target.desc.FEAT_A64_FP
+use compiler.target.desc.FEAT_A64_LSE
+use compiler.target.desc.FEAT_A64_RCPC
+use compiler.target.desc.A64_REG_X29
+use compiler.target.desc.A64_REG_X30
+use compiler.target.desc.A64_REG_SP
+use compiler.target.desc.A64_REG_XZR
+use compiler.target.isa.OP_A64_ADD_RRR
+use compiler.target.isa.OP_A64_SUBS_RRR
+use compiler.target.isa.OP_A64_B_COND
+use compiler.target.isa.OP_A64_CSEL
+use compiler.target.isa.OP_A64_LDR_R_M
+use compiler.target.isa.OP_A64_STR_M_R
+use compiler.target.isa.OP_A64_LDADD
+use compiler.target.isa.OP_A64_LDAXR
+use compiler.target.isa.OP_A64_STLXR
+use compiler.target.isa.OP_A64_DMB
+use compiler.target.isa.OP_A64_FADD_D
+use compiler.target.isa.OP_A64_FMADD_D
+use compiler.target.isa.OP_A64_RET
+use compiler.target.isa.OP_A64_BL
+use compiler.target.isa.OP_A64_MOVZ
+use compiler.target.isa.OP_A64_AND_LOGICAL
+use compiler.target.isa.OP_A64_UDIV
+use compiler.target.isa.OP_A64_SVC
+use compiler.target.isa.ADDR_A64_BASE_DISP
+use compiler.target.isa.LIR_OP_ATOMIC_RMW
+use compiler.target.isa.LIR_OP_ATOMIC_CAS
+use compiler.target.isa.LIR_OP_NONE
+use compiler.target.isa.LIR_OP_UNKNOWN
+use compiler.target.isa.ORDER_RELAXED
+use compiler.target.isa.ORDER_ACQUIRE
+use compiler.target.isa.ORDER_RELEASE
+use compiler.target.isa.ORDER_ACQ_REL
+use compiler.target.isa.ORDER_SEQ_CST
+use compiler.target.isa.OVERFLOW_CHECKED
+use compiler.target.isa.OVERFLOW_WRAPPING
+use compiler.target.isa.LEGALIZE_LEGAL
+use compiler.target.isa.LEGALIZE_REJECT
+use compiler.target.isa.LegalizeQuery
+use compiler.target.isa.legalize
+use compiler.target.isa.legalize_query_default
+use compiler.target.isa.isa_select
+use compiler.target.isa.a64_logical_imm_fits
+use compiler.backend.verify_mc.MachineInstr
+use compiler.backend.verify_mc.mc_reg
+use compiler.backend.verify_mc.mc_imm
+use compiler.backend.verify_mc.mc_mem
+use compiler.backend.verify_mc.mc_label
+use compiler.backend.verify_mc.mc_cond
+use compiler.backend.verify_mc.mc_instr0
+use compiler.backend.verify_mc.mc_instr1
+use compiler.backend.verify_mc.mc_instr2
+use compiler.backend.verify_mc.mc_instr3
+use compiler.backend.verify_mc.mc_instr4
+
+// --- Register views (AXS-A64-004, AXS-A64-010) ---
+// RegisterFile ids: Xn = 2n, Wn = 2n+1 (n in 0..30); SP/WSP and XZR/WZR
+// share hw_encoding 31 but are distinct ids; Qn = 66+5n, Dn = Qn+1,
+// Sn = Qn+2, Hn = Qn+3, Bn = Qn+4. Out-of-range requests return -1.
+
+pub fn a64_x(n: i32) -> i32 {
+    if n < 0 || n > 30 { return -1 }
+    n * 2
+}
+
+pub fn a64_w(n: i32) -> i32 {
+    if n < 0 || n > 30 { return -1 }
+    n * 2 + 1
+}
+
+pub fn a64_q(n: i32) -> i32 {
+    if n < 0 || n > 31 { return -1 }
+    66 + n * 5
+}
+
+pub fn a64_d(n: i32) -> i32 {
+    if n < 0 || n > 31 { return -1 }
+    67 + n * 5
+}
+
+pub fn a64_s(n: i32) -> i32 {
+    if n < 0 || n > 31 { return -1 }
+    68 + n * 5
+}
+
+// Writing Wn zeroes the upper half of Xn; the W view of an X register id.
+pub fn a64_w_view(x_reg: i32) -> i32 {
+    if x_reg < 0 || x_reg > 60 || (x_reg % 2) != 0 { return -1 }
+    x_reg + 1
+}
+
+pub fn a64_x_view(w_reg: i32) -> i32 {
+    if w_reg < 1 || w_reg > 61 || (w_reg % 2) != 1 { return -1 }
+    w_reg - 1
+}
+
+// --- Condition codes (AXS-A64-028) ---
+
+pub const A64_COND_EQ: u8 = 0u8
+pub const A64_COND_NE: u8 = 1u8
+pub const A64_COND_CS: u8 = 2u8
+pub const A64_COND_CC: u8 = 3u8
+pub const A64_COND_MI: u8 = 4u8
+pub const A64_COND_PL: u8 = 5u8
+pub const A64_COND_VS: u8 = 6u8
+pub const A64_COND_VC: u8 = 7u8
+pub const A64_COND_HI: u8 = 8u8
+pub const A64_COND_LS: u8 = 9u8
+pub const A64_COND_GE: u8 = 10u8
+pub const A64_COND_LT: u8 = 11u8
+pub const A64_COND_GT: u8 = 12u8
+pub const A64_COND_LE: u8 = 13u8
+pub const A64_COND_AL: u8 = 14u8
+
+// Comparison kinds the front end hands to selection.
+pub const A64_CMP_EQ: u8 = 0u8
+pub const A64_CMP_NE: u8 = 1u8
+pub const A64_CMP_SLT: u8 = 2u8
+pub const A64_CMP_SLE: u8 = 3u8
+pub const A64_CMP_SGT: u8 = 4u8
+pub const A64_CMP_SGE: u8 = 5u8
+pub const A64_CMP_ULT: u8 = 6u8
+pub const A64_CMP_ULE: u8 = 7u8
+pub const A64_CMP_UGT: u8 = 8u8
+pub const A64_CMP_UGE: u8 = 9u8
+
+pub fn a64_cond_for_cmp(cmp_kind: u8) -> u8 {
+    if cmp_kind == A64_CMP_EQ { return A64_COND_EQ }
+    if cmp_kind == A64_CMP_NE { return A64_COND_NE }
+    if cmp_kind == A64_CMP_SLT { return A64_COND_LT }
+    if cmp_kind == A64_CMP_SLE { return A64_COND_LE }
+    if cmp_kind == A64_CMP_SGT { return A64_COND_GT }
+    if cmp_kind == A64_CMP_SGE { return A64_COND_GE }
+    if cmp_kind == A64_CMP_ULT { return A64_COND_CC }
+    if cmp_kind == A64_CMP_ULE { return A64_COND_LS }
+    if cmp_kind == A64_CMP_UGT { return A64_COND_HI }
+    if cmp_kind == A64_CMP_UGE { return A64_COND_CS }
+    A64_COND_AL
+}
+
+// Inversion flips the low bit, except AL (14) whose inverse is not a
+// usable condition; AL inverts to itself and callers must not branch on it.
+pub fn a64_cond_invert(cond: u8) -> u8 {
+    if cond >= A64_COND_AL { return A64_COND_AL }
+    cond ^ 1u8
+}
+
+// Overflow branch condition for a checked add/sub (AXS-A64-026). On
+// SUBS, C=1 means no borrow, so unsigned subtraction underflow is B.CC.
+pub fn a64_overflow_cond(is_sub: bool, is_signed: bool) -> u8 {
+    if is_signed { return A64_COND_VS }
+    if is_sub { return A64_COND_CC }
+    A64_COND_CS
+}
+
+// --- Immediate materialization (AXS-A64-024) ---
+
+pub const A64_IMM_MOVZ: u8 = 0u8
+pub const A64_IMM_MOVN: u8 = 1u8
+pub const A64_IMM_MOVK: u8 = 2u8
+
+@derive(Copy)
+pub struct A64ImmStep {
+    pub kind: u8,
+    pub imm16: u16,
+    pub shift: u8,
+}
+
+@derive(Copy)
+pub struct A64ImmPlan {
+    pub steps: [4]A64ImmStep,
+    pub count: usize,
+    pub logical_legal: bool,
+}
+
+fn imm_step(kind: u8, imm16: u16, shift: u8) -> A64ImmStep {
+    A64ImmStep { kind: kind, imm16: imm16, shift: shift }
+}
+
+// MOVZ/MOVN + MOVK sequence for an arbitrary 64-bit constant: at most 4
+// instructions, fewer when halfwords match the zero/one fill. Replaying
+// the steps (MOVZ/MOVN write the shifted halfword over the fill, MOVK
+// replaces one halfword) reproduces the value exactly.
+pub fn a64_materialize_imm(value: u64) -> A64ImmPlan {
+    let mut half: [4]u16 = [0u16, 0u16, 0u16, 0u16]
+    let mut zeros: usize = 0
+    let mut ones: usize = 0
+    let mut i: usize = 0
+    while i < 4 {
+        half[i] = ((value >> ((i as u64) * 16u64)) & 0xFFFFu64) as u16
+        if half[i] == 0u16 { zeros = zeros + 1 }
+        if half[i] == 0xFFFFu16 { ones = ones + 1 }
+        i = i + 1
+    }
+    let use_movn = ones > zeros
+    let fill: u16 = if use_movn { 0xFFFFu16 } else { 0u16 }
+    let mut plan = A64ImmPlan {
+        steps: [imm_step(A64_IMM_MOVZ, 0u16, 0u8), imm_step(A64_IMM_MOVZ, 0u16, 0u8), imm_step(A64_IMM_MOVZ, 0u16, 0u8), imm_step(A64_IMM_MOVZ, 0u16, 0u8)],
+        count: 0,
+        logical_legal: a64_logical_imm_fits(value),
+    }
+    let mut first = true
+    i = 0
+    while i < 4 {
+        if half[i] != fill {
+            let kind = if first {
+                if use_movn { A64_IMM_MOVN } else { A64_IMM_MOVZ }
+            } else {
+                A64_IMM_MOVK
+            }
+            let imm = if kind == A64_IMM_MOVN { ~half[i] } else { half[i] }
+            plan.steps[plan.count] = imm_step(kind, imm, (i * 16) as u8)
+            plan.count = plan.count + 1
+            first = false
+        }
+        i = i + 1
+    }
+    if plan.count == 0 {
+        // 0 is MOVZ #0; all-ones is MOVN #0.
+        let kind = if use_movn { A64_IMM_MOVN } else { A64_IMM_MOVZ }
+        plan.steps[0] = imm_step(kind, 0u16, 0u8)
+        plan.count = 1
+    }
+    plan
+}
+
+// 12-bit shifted arithmetic immediate (AXS-A64-024 rule 1): `value` is the
+// signed amount an ADD would add; a negative amount folds to SUB with the
+// negated immediate. imm12 is the encoded field, shift is 0 or 12.
+@derive(Copy)
+pub struct A64AddImm {
+    pub legal: bool,
+    pub flipped: bool,
+    pub imm12: u16,
+    pub shift: u8,
+}
+
+pub fn a64_add_imm(value: i64) -> A64AddImm {
+    let mut mag = value
+    let mut flipped = false
+    if value < -0xFFFFFF {
+        // Also keeps the negation below in range for the smallest i64.
+        return A64AddImm { legal: false, flipped: true, imm12: 0u16, shift: 0u8 }
+    }
+    if value < 0 {
+        mag = -value
+        flipped = true
+    }
+    if mag <= 4095 {
+        return A64AddImm { legal: true, flipped: flipped, imm12: mag as u16, shift: 0u8 }
+    }
+    if (mag & 0xFFF) == 0 && (mag >> 12) <= 4095 {
+        return A64AddImm { legal: true, flipped: flipped, imm12: (mag >> 12) as u16, shift: 12u8 }
+    }
+    A64AddImm { legal: false, flipped: flipped, imm12: 0u16, shift: 0u8 }
+}
+
+// Logical bitmask immediate legality (AXS-A64-024 rule 2), delegated to
+// the IsaTable helper so there is one definition.
+pub fn a64_logical_imm_legal(value: u64) -> bool {
+    a64_logical_imm_fits(value)
+}
+
+// --- PC-relative addressing (AXS-A64-030) ---
+
+@derive(Copy)
+pub struct A64AdrpPlan {
+    pub legal: bool,
+    pub page_delta: i64,
+    pub lo12: u16,
+}
+
+// ADRP reaches +-2^20 pages around the page containing `pc`; the :lo12:
+// part is the low 12 bits of the target. Out of range is legal=false,
+// never a truncated page delta.
+pub fn a64_adrp_plan(pc: i64, target: i64) -> A64AdrpPlan {
+    let delta = (target >> 12) - (pc >> 12)
+    let lo = (target & 0xFFF) as u16
+    if delta < -1048576 || delta > 1048575 {
+        return A64AdrpPlan { legal: false, page_delta: delta, lo12: lo }
+    }
+    A64AdrpPlan { legal: true, page_delta: delta, lo12: lo }
+}
+
+// The :lo12: offset folds into a scaled load/store only when it is a
+// multiple of the access size (AXS-A64-029/030).
+pub fn a64_lo12_fold_legal(lo12: u16, access_size: u16) -> bool {
+    if access_size != 1u16 && access_size != 2u16 && access_size != 4u16 && access_size != 8u16 && access_size != 16u16 {
+        return false
+    }
+    (lo12 % access_size) == 0u16
+}
+
+// Scaled unsigned offset legality for LDR/STR [Xn, #uimm12 * size], and
+// the unscaled signed 9-bit fallback range (AXS-A64-029).
+pub fn a64_scaled_offset_legal(offset: i64, access_size: u16) -> bool {
+    if access_size == 0u16 { return false }
+    if offset < 0 { return false }
+    if (offset % (access_size as i64)) != 0 { return false }
+    (offset / (access_size as i64)) <= 4095
+}
+
+pub fn a64_unscaled_offset_legal(offset: i64) -> bool {
+    offset >= -256 && offset <= 255
+}
+
+// LDP/STP paired offset: signed 7-bit scaled by the element size.
+pub fn a64_pair_offset_legal(offset: i64, elem_size: u16) -> bool {
+    if elem_size != 4u16 && elem_size != 8u16 && elem_size != 16u16 { return false }
+    if (offset % (elem_size as i64)) != 0 { return false }
+    let scaled = offset / (elem_size as i64)
+    scaled >= -64 && scaled <= 63
+}
+
+// --- Frame layout (AXS-A64-019..021) ---
+
+pub const A64_FRAME_STEP_STP: u8 = 0u8
+pub const A64_FRAME_STEP_LDP: u8 = 1u8
+pub const A64_FRAME_STEP_STR: u8 = 2u8
+pub const A64_FRAME_STEP_LDR: u8 = 3u8
+pub const A64_FRAME_STEP_SUB_SP: u8 = 4u8
+pub const A64_FRAME_STEP_ADD_SP: u8 = 5u8
+pub const A64_FRAME_STEP_MOV_FP_SP: u8 = 6u8
+pub const A64_FRAME_STEP_PROBE: u8 = 7u8
+pub const A64_FRAME_STEP_RET: u8 = 8u8
+
+@derive(Copy)
+pub struct A64FrameStep {
+    pub kind: u8,
+    pub reg: i32,
+    pub reg2: i32,
+    // Displacement in the instruction itself: pre-index amount for the
+    // first STP, SP-relative offset for saves, amount for SUB/ADD SP.
+    pub imm: i64,
+}
+
+@derive(Copy)
+pub struct A64FrameRequest {
+    pub locals_size: u32,
+    pub outgoing_size: u32,
+    // Bit n set = X(19+n) must be preserved; bit n set = D(8+n) likewise.
+    pub callee_gpr_mask: u16,
+    pub callee_fpr_mask: u16,
+    pub has_call: bool,
+    pub modifies_lr: bool,
+}
+
+@derive(Copy)
+pub struct A64FramePlan {
+    pub frame_size: u32,
+    pub save_size: u32,
+    pub locals_offset: u32,
+    pub outgoing_offset: u32,
+    pub probe_needed: bool,
+    pub probe_count: u32,
+    pub leaf_elided: bool,
+    pub prologue: [24]A64FrameStep,
+    pub prologue_count: usize,
+    pub epilogue: [24]A64FrameStep,
+    pub epilogue_count: usize,
+    pub error: u8,
+}
+
+pub const A64_FRAME_OK: u8 = 0u8
+pub const A64_FRAME_ERR_TOO_BIG: u8 = 1u8
+
+fn frame_step(kind: u8, reg: i32, reg2: i32, imm: i64) -> A64FrameStep {
+    A64FrameStep { kind: kind, reg: reg, reg2: reg2, imm: imm }
+}
+
+fn empty_steps() -> [24]A64FrameStep {
+    let z = frame_step(A64_FRAME_STEP_RET, -1, -1, 0)
+    [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+}
+
+fn align_up_16(v: u32) -> u32 {
+    (v + 15u32) & ~15u32
+}
+
+// Deterministic STP/LDP frame plan. The pre-indexed STP leaves the X29/X30
+// pair at the new SP, FP points at that pair, and the callee-saved registers
+// follow it from offset 16. A frame of at most 504 bytes without outgoing
+// arguments is that single allocation, with the locals above the saves.
+// Outgoing arguments have to start at SP, where the pair would be, so a frame
+// with any (and every frame over 504 bytes) allocates the save area first and
+// subtracts the rest afterwards (with 4 KiB probes from 4096 bytes up,
+// AXS-A64-021): outgoing arguments at 0, locals above them, save area on top.
+// A pure leaf with nothing to save and no locals allocates nothing.
+pub fn a64_frame_plan(req: A64FrameRequest) -> A64FramePlan {
+    let mut plan = A64FramePlan {
+        frame_size: 0u32,
+        save_size: 0u32,
+        locals_offset: 0u32,
+        outgoing_offset: 0u32,
+        probe_needed: false,
+        probe_count: 0u32,
+        leaf_elided: false,
+        prologue: empty_steps(),
+        prologue_count: 0,
+        epilogue: empty_steps(),
+        epilogue_count: 0,
+        error: A64_FRAME_OK,
+    }
+    // Collect callee-saved registers in architectural order.
+    let mut saved: [18]i32 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    let mut saved_count: usize = 0
+    let mut gpr_saved: usize = 0
+    let mut n: usize = 0
+    while n < 10 {
+        if (req.callee_gpr_mask & (1u16 << (n as u16))) != 0u16 {
+            saved[saved_count] = a64_x(19 + (n as i32))
+            saved_count = saved_count + 1
+        }
+        n = n + 1
+    }
+    gpr_saved = saved_count
+    n = 0
+    while n < 8 {
+        if (req.callee_fpr_mask & (1u16 << (n as u16))) != 0u16 {
+            saved[saved_count] = a64_d(8 + (n as i32))
+            saved_count = saved_count + 1
+        }
+        n = n + 1
+    }
+    let needs_pair = req.has_call || req.modifies_lr || saved_count > 0 || req.locals_size > 0u32 || req.outgoing_size > 0u32
+    if !needs_pair {
+        plan.leaf_elided = true
+        plan.prologue[0] = frame_step(A64_FRAME_STEP_RET, -1, -1, 0)
+        plan.prologue_count = 0
+        plan.epilogue[0] = frame_step(A64_FRAME_STEP_RET, A64_REG_X30, -1, 0)
+        plan.epilogue_count = 1
+        return plan
+    }
+    // STP/LDP take two registers of one bank, so an odd X register is saved
+    // alone and never paired with a D register.
+    let save_slots = ((gpr_saved + 1) / 2 + (saved_count - gpr_saved + 1) / 2) * 16
+    let save_size = 16u32 + (save_slots as u32)
+    if req.outgoing_size > 0x10000000u32 || req.locals_size > 0x10000000u32 {
+        plan.error = A64_FRAME_ERR_TOO_BIG
+        return plan
+    }
+    let body = align_up_16(req.outgoing_size) + align_up_16(req.locals_size)
+    let frame_size = save_size + body
+    if frame_size > 0x10000000u32 {
+        plan.error = A64_FRAME_ERR_TOO_BIG
+        return plan
+    }
+    plan.frame_size = frame_size
+    plan.save_size = save_size
+    plan.outgoing_offset = 0u32
+    plan.probe_needed = frame_size >= 4096u32
+    if plan.probe_needed {
+        plan.probe_count = (frame_size + 4095u32) / 4096u32
+    }
+    let one_stp = frame_size <= 504u32 && req.outgoing_size == 0u32
+    plan.locals_offset = if one_stp { save_size } else { align_up_16(req.outgoing_size) }
+    let first_alloc = if one_stp { frame_size } else { save_size }
+    let mut p: usize = 0
+    plan.prologue[p] = frame_step(A64_FRAME_STEP_STP, A64_REG_X29, A64_REG_X30, -(first_alloc as i64))
+    p = p + 1
+    plan.prologue[p] = frame_step(A64_FRAME_STEP_MOV_FP_SP, A64_REG_X29, A64_REG_SP, 0)
+    p = p + 1
+    // The saves run while SP still points at the pair.
+    let mut save_offsets: [9]u32 = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let mut save_first: [9]usize = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut pair_count: usize = 0
+    let mut i: usize = 0
+    while i < saved_count {
+        let off = 16u32 + ((pair_count as u32) * 16u32)
+        save_offsets[pair_count] = off
+        save_first[pair_count] = i
+        if i + 1 < saved_count && i + 1 != gpr_saved {
+            plan.prologue[p] = frame_step(A64_FRAME_STEP_STP, saved[i], saved[i + 1], off as i64)
+            i = i + 2
+        } else {
+            plan.prologue[p] = frame_step(A64_FRAME_STEP_STR, saved[i], -1, off as i64)
+            i = i + 1
+        }
+        pair_count = pair_count + 1
+        p = p + 1
+    }
+    if frame_size > first_alloc {
+        // A probed allocation touches each 4 KiB page on the way down.
+        let rest = (frame_size - first_alloc) as i64
+        plan.prologue[p] = if plan.probe_needed {
+            frame_step(A64_FRAME_STEP_PROBE, A64_REG_XZR, -1, rest)
+        } else {
+            frame_step(A64_FRAME_STEP_SUB_SP, A64_REG_SP, -1, rest)
+        }
+        p = p + 1
+    }
+    plan.prologue_count = p
+    // Epilogue: restore in reverse, release the frame, return via X30.
+    let mut e: usize = 0
+    if frame_size > first_alloc {
+        plan.epilogue[e] = frame_step(A64_FRAME_STEP_ADD_SP, A64_REG_SP, -1, (frame_size - first_alloc) as i64)
+        e = e + 1
+    }
+    let mut k: usize = pair_count
+    while k > 0 {
+        k = k - 1
+        let idx = save_first[k]
+        let off = save_offsets[k]
+        if idx + 1 < saved_count && idx + 1 != gpr_saved {
+            plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDP, saved[idx], saved[idx + 1], off as i64)
+        } else {
+            plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDR, saved[idx], -1, off as i64)
+        }
+        e = e + 1
+    }
+    plan.epilogue[e] = frame_step(A64_FRAME_STEP_LDP, A64_REG_X29, A64_REG_X30, first_alloc as i64)
+    e = e + 1
+    plan.epilogue[e] = frame_step(A64_FRAME_STEP_RET, A64_REG_X30, -1, 0)
+    e = e + 1
+    plan.epilogue_count = e
+    plan
+}
+
+// SP stays 16-byte aligned at every call and SP-based access; the frame
+// plan guarantees it by construction, this is the check callers assert.
+pub fn a64_frame_sp_aligned(plan: A64FramePlan) -> bool {
+    (plan.frame_size % 16u32) == 0u32 && (plan.save_size % 16u32) == 0u32
+}
+
+// --- Atomic and FP selection (AXS-A64-031..036) ---
+
+pub const A64_ATOMIC_PLAIN: u8 = 0u8
+pub const A64_ATOMIC_LDAR_STLR: u8 = 1u8
+pub const A64_ATOMIC_LDAPR: u8 = 2u8
+pub const A64_ATOMIC_LL_SC: u8 = 3u8
+pub const A64_ATOMIC_LSE: u8 = 4u8
+pub const A64_ATOMIC_REJECT: u8 = 5u8
+
+// Load/store ordering form: relaxed is a plain LDR/STR, acquire/release
+// and seq-cst are LDAR/STLR (LDAP R only for acquire with +rcpc, never
+// for seq-cst). RMW/CAS use LSE when enabled, else the LL/SC loop.
+pub fn a64_atomic_form(is_rmw: bool, ordering: u8, enabled_features: u64) -> u8 {
+    if is_rmw {
+        if (enabled_features & FEAT_A64_LSE) != 0u64 {
+            return A64_ATOMIC_LSE
+        }
+        return A64_ATOMIC_LL_SC
+    }
+    if ordering == ORDER_RELAXED {
+        return A64_ATOMIC_PLAIN
+    }
+    if ordering == ORDER_ACQUIRE && (enabled_features & FEAT_A64_RCPC) != 0u64 {
+        return A64_ATOMIC_LDAPR
+    }
+    if ordering == ORDER_ACQUIRE || ordering == ORDER_RELEASE || ordering == ORDER_ACQ_REL || ordering == ORDER_SEQ_CST {
+        return A64_ATOMIC_LDAR_STLR
+    }
+    A64_ATOMIC_REJECT
+}
+
+// Fence barrier option: DMB ISHLD for acquire, DMB ISH otherwise
+// (AXS-A64-033). The IsaTable DMB row carries no operand; the option is
+// part of the plan the encoder consumes.
+pub const A64_DMB_ISH: u8 = 0u8
+pub const A64_DMB_ISHLD: u8 = 1u8
+pub const A64_DMB_ISHST: u8 = 2u8
+
+pub fn a64_fence_barrier(ordering: u8) -> u8 {
+    if ordering == ORDER_ACQUIRE { return A64_DMB_ISHLD }
+    A64_DMB_ISH
+}
+
+// NEON lane arrangement for a 128-bit vector of `lane_bits` lanes
+// (AXS-A64-032); wider vectors split in the legalizer into 128-bit parts.
+pub const A64_NEON_16B: u8 = 0u8
+pub const A64_NEON_8H: u8 = 1u8
+pub const A64_NEON_4S: u8 = 2u8
+pub const A64_NEON_2D: u8 = 3u8
+pub const A64_NEON_ILLEGAL: u8 = 4u8
+
+pub fn a64_neon_arrangement(lane_bits: u16) -> u8 {
+    if lane_bits == 8u16 { return A64_NEON_16B }
+    if lane_bits == 16u16 { return A64_NEON_8H }
+    if lane_bits == 32u16 { return A64_NEON_4S }
+    if lane_bits == 64u16 { return A64_NEON_2D }
+    A64_NEON_ILLEGAL
+}
+
+pub fn a64_neon_split_count(vector_bits: u16) -> usize {
+    if vector_bits == 0u16 { return 0 }
+    ((vector_bits + 127u16) / 128u16) as usize
+}
+
+// --- Instruction selection over the IsaTable ---
+
+pub const A64_SEL_OK: u8 = 0u8
+pub const A64_SEL_EXPAND: u8 = 1u8
+pub const A64_SEL_REJECT: u8 = 2u8
+pub const A64_SEL_NO_OPCODE: u8 = 3u8
+
+@derive(Copy)
+pub struct A64SelectQuery {
+    pub semantic_op: u16,
+    pub type_bits: u16,
+    pub vector_bits: u16,
+    pub is_float: bool,
+    pub is_atomic: bool,
+    pub is_volatile: bool,
+    pub ordering: u8,
+    pub overflow_checked: bool,
+    pub enabled_features: u64,
+    pub explicit_fma: bool,
+    pub fast_math: bool,
+}
+
+@derive(Copy)
+pub struct A64SelectResult {
+    pub status: u8,
+    // IsaTable opcode when status is A64_SEL_OK; 0 otherwise. A plan-only
+    // form (NEON, LDAR/STLR, MOVK) reports A64_SEL_NO_OPCODE with the
+    // expansion/form fields filled, never a substitute opcode.
+    pub opcode: u16,
+    pub expansion_rule: u8,
+    pub atomic_form: u8,
+}
+
+pub fn a64_select_query(semantic_op: u16) -> A64SelectQuery {
+    A64SelectQuery {
+        semantic_op: semantic_op,
+        type_bits: 64u16,
+        vector_bits: 0u16,
+        is_float: false,
+        is_atomic: false,
+        is_volatile: false,
+        ordering: ORDER_SEQ_CST,
+        overflow_checked: false,
+        enabled_features: FEAT_A64_NEON | FEAT_A64_FP,
+        explicit_fma: false,
+        fast_math: false,
+    }
+}
+
+fn sel_result(status: u8, opcode: u16, expansion: u8, form: u8) -> A64SelectResult {
+    A64SelectResult { status: status, opcode: opcode, expansion_rule: expansion, atomic_form: form }
+}
+
+// Select one LIR operation. The legalizer decides legality/expansion
+// first (checked overflow, division pre-check, FMA split, vector split,
+// LL/SC); a legal scalar form then resolves through the IsaTable so the
+// emitted opcode always exists for AArch64 with the enabled features.
+pub fn a64_select(q: A64SelectQuery) -> A64SelectResult {
+    if q.semantic_op == LIR_OP_NONE || q.semantic_op == LIR_OP_UNKNOWN {
+        return sel_result(A64_SEL_REJECT, 0u16, 0u8, A64_ATOMIC_PLAIN)
+    }
+    let mut lq: LegalizeQuery = legalize_query_default(ARCH_AARCH64, q.semantic_op)
+    lq.type_bits = q.type_bits
+    lq.vector_bits = q.vector_bits
+    lq.is_float = q.is_float
+    lq.is_atomic = q.is_atomic
+    lq.is_volatile = q.is_volatile
+    lq.ordering = q.ordering
+    lq.overflow_family = if q.overflow_checked { OVERFLOW_CHECKED } else { OVERFLOW_WRAPPING }
+    lq.enabled_features = q.enabled_features
+    lq.explicit_fma = q.explicit_fma
+    lq.fast_math = q.fast_math
+    let lr = legalize(lq)
+    if lr.action == LEGALIZE_REJECT {
+        return sel_result(A64_SEL_REJECT, 0u16, lr.expansion_rule, A64_ATOMIC_PLAIN)
+    }
+    if q.is_atomic {
+        let is_rmw = q.semantic_op == LIR_OP_ATOMIC_RMW || q.semantic_op == LIR_OP_ATOMIC_CAS
+        let form = a64_atomic_form(is_rmw, q.ordering, q.enabled_features)
+        if form == A64_ATOMIC_REJECT {
+            return sel_result(A64_SEL_REJECT, 0u16, lr.expansion_rule, form)
+        }
+        if form == A64_ATOMIC_LSE && q.semantic_op == LIR_OP_ATOMIC_CAS {
+            // CAS* has no IsaTable row yet; LDADD would add instead of compare.
+            return sel_result(A64_SEL_NO_OPCODE, 0u16, lr.expansion_rule, form)
+        }
+        if form == A64_ATOMIC_LSE {
+            return sel_result(A64_SEL_OK, OP_A64_LDADD, lr.expansion_rule, form)
+        }
+        if form == A64_ATOMIC_LL_SC {
+            // LDAXR/STLXR pair; the loop shape is the caller's expansion.
+            return sel_result(A64_SEL_EXPAND, OP_A64_LDAXR, lr.expansion_rule, form)
+        }
+        // Plain/LDAR/STLR/LDAPR load-store forms have no IsaTable row yet.
+        return sel_result(A64_SEL_NO_OPCODE, 0u16, lr.expansion_rule, form)
+    }
+    if lr.action != LEGALIZE_LEGAL {
+        return sel_result(A64_SEL_EXPAND, 0u16, lr.expansion_rule, A64_ATOMIC_PLAIN)
+    }
+    if q.vector_bits != 0u16 {
+        // NEON 128-bit form is legal but has no IsaTable opcode row yet.
+        return sel_result(A64_SEL_NO_OPCODE, 0u16, lr.expansion_rule, A64_ATOMIC_PLAIN)
+    }
+    let desc = isa_select(ARCH_AARCH64, q.semantic_op, q.enabled_features)
+    if desc.opcode == 0u16 {
+        return sel_result(A64_SEL_NO_OPCODE, 0u16, lr.expansion_rule, A64_ATOMIC_PLAIN)
+    }
+    sel_result(A64_SEL_OK, desc.opcode, lr.expansion_rule, A64_ATOMIC_PLAIN)
+}
+
+// --- MachineInstr emission helpers (verify_mc-shaped) ---
+
+pub fn a64_emit_add(dst: i32, lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_A64_ADD_RRR, mc_reg(dst), mc_reg(lhs), mc_reg(rhs))
+}
+
+// SUBS with XZR destination is CMP; the flags define NZCV for B.cond/CSEL.
+pub fn a64_emit_cmp(lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_A64_SUBS_RRR, mc_reg(A64_REG_XZR), mc_reg(lhs), mc_reg(rhs))
+}
+
+pub fn a64_emit_b_cond(cond: u8, target_block: i32) -> MachineInstr {
+    mc_instr2(OP_A64_B_COND, mc_cond(cond), mc_label(target_block))
+}
+
+pub fn a64_emit_csel(dst: i32, if_true: i32, if_false: i32, cond: u8) -> MachineInstr {
+    mc_instr4(OP_A64_CSEL, mc_reg(dst), mc_reg(if_true), mc_reg(if_false), mc_cond(cond))
+}
+
+pub fn a64_emit_ldr(dst: i32, base: i32, offset: i64) -> MachineInstr {
+    mc_instr2(OP_A64_LDR_R_M, mc_reg(dst), mc_mem(base, -1, 1u8, offset, ADDR_A64_BASE_DISP))
+}
+
+pub fn a64_emit_str(src: i32, base: i32, offset: i64) -> MachineInstr {
+    mc_instr2(OP_A64_STR_M_R, mc_mem(base, -1, 1u8, offset, ADDR_A64_BASE_DISP), mc_reg(src))
+}
+
+// Stack slot access through SP: SP is a legal base only in this form.
+pub fn a64_emit_ldr_sp(dst: i32, offset: i64) -> MachineInstr {
+    mc_instr2(OP_A64_LDR_R_M, mc_reg(dst), mc_mem(A64_REG_SP, -1, 1u8, offset, ADDR_A64_BASE_DISP))
+}
+
+pub fn a64_emit_str_sp(src: i32, offset: i64) -> MachineInstr {
+    mc_instr2(OP_A64_STR_M_R, mc_mem(A64_REG_SP, -1, 1u8, offset, ADDR_A64_BASE_DISP), mc_reg(src))
+}
+
+pub fn a64_emit_movz(dst: i32, imm16: u16, shift: u8) -> MachineInstr {
+    // The IsaTable MOVZ row takes a shifted u16 immediate operand; the
+    // shift travels in the operand value the encoder splits back out.
+    let value = (imm16 as i64) << (shift as i64)
+    mc_instr2(OP_A64_MOVZ, mc_reg(dst), mc_imm(value))
+}
+
+pub fn a64_emit_and_imm(dst: i32, src: i32, value: u64) -> MachineInstr {
+    mc_instr3(OP_A64_AND_LOGICAL, mc_reg(dst), mc_reg(src), mc_imm(value as i64))
+}
+
+pub fn a64_emit_udiv(dst: i32, lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_A64_UDIV, mc_reg(dst), mc_reg(lhs), mc_reg(rhs))
+}
+
+pub fn a64_emit_fadd_d(dst: i32, lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_A64_FADD_D, mc_reg(dst), mc_reg(lhs), mc_reg(rhs))
+}
+
+// FMADD is selected only for an explicit fma / @fast_math query; the
+// caller checks a64_select first (legalizer splits otherwise).
+pub fn a64_emit_fmadd_d(dst: i32, lhs: i32, rhs: i32, acc: i32) -> MachineInstr {
+    mc_instr4(OP_A64_FMADD_D, mc_reg(dst), mc_reg(lhs), mc_reg(rhs), mc_reg(acc))
+}
+
+pub fn a64_emit_bl(target_block: i32) -> MachineInstr {
+    mc_instr1(OP_A64_BL, mc_label(target_block))
+}
+
+pub fn a64_emit_ret() -> MachineInstr {
+    mc_instr0(OP_A64_RET)
+}
+
+pub fn a64_emit_dmb() -> MachineInstr {
+    mc_instr0(OP_A64_DMB)
+}
+
+pub fn a64_emit_svc(imm16: u16) -> MachineInstr {
+    mc_instr1(OP_A64_SVC, mc_imm(imm16 as i64))
+}
+
+// LL/SC pair pieces (AXS-A64-034): status register is a W register and
+// must alias neither the value register nor the base.
+pub fn a64_emit_ldaxr(dst: i32, base: i32) -> MachineInstr {
+    mc_instr2(OP_A64_LDAXR, mc_reg(dst), mc_mem(base, -1, 1u8, 0, ADDR_A64_BASE_DISP))
+}
+
+pub fn a64_emit_stlxr(status_w: i32, src: i32, base: i32) -> MachineInstr {
+    mc_instr3(OP_A64_STLXR, mc_reg(status_w), mc_reg(src), mc_mem(base, -1, 1u8, 0, ADDR_A64_BASE_DISP))
+}
+
+pub fn a64_emit_ldadd(src: i32, dst: i32, base: i32) -> MachineInstr {
+    mc_instr3(OP_A64_LDADD, mc_reg(src), mc_reg(dst), mc_mem(base, -1, 1u8, 0, ADDR_A64_BASE_DISP))
+}
+
+// Division guard plan (AXS-A64-027): hardware SDIV/UDIV never trap, so a
+// checked division always pre-checks. Returns a bitmask of the checks
+// the caller must emit before the divide instruction.
+pub const A64_DIV_GUARD_ZERO: u8 = 1u8
+pub const A64_DIV_GUARD_MIN_NEG_ONE: u8 = 2u8
+
+pub fn a64_div_guards(is_signed: bool, is_remainder: bool, divisor_is_nonzero_const: bool) -> u8 {
+    let mut guards: u8 = 0u8
+    if !divisor_is_nonzero_const {
+        guards = guards | A64_DIV_GUARD_ZERO
+    }
+    if is_signed && !is_remainder {
+        guards = guards | A64_DIV_GUARD_MIN_NEG_ONE
+    }
+    guards
+}
+
+// Tail-call legality (AXS-A64-023): no outgoing stack growth, frame
+// restored first, indirect target in X16/X17 only.
+pub fn a64_tail_call_legal(outgoing_growth: u32, indirect_reg: i32) -> bool {
+    if outgoing_growth != 0u32 { return false }
+    if indirect_reg < 0 { return true }
+    indirect_reg == a64_x(16) || indirect_reg == a64_x(17)
+}

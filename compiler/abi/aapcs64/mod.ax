@@ -1,0 +1,325 @@
+// Axiom Compiler — AAPCS64 calling convention (compiler/abi/aapcs64, T662).
+//
+// Implements SPEC-83 AXS-A64-013..023 (REQ-TGT-123, REQ-TGT-125..131) on top
+// of the declarative CallConvDesc engine in compiler.abi.table: the table row
+// for CALL_CONV_AAPCS64 already encodes X0..X7 / V0..V7 argument registers,
+// the dedicated X8 indirect result location, zero shadow space, zero red
+// zone and 16-byte stack alignment. This module is the AAPCS64-specific
+// surface callers use: parameter/return classification with AAPCS64 input
+// validation (HFA/HVA shape, composite size classes), the callee-saved set
+// (X19..X28 plus the low 64 bits D8..D15), variadic promotion and the
+// 32-byte va_list layout. Classification itself stays table-driven so the
+// Darwin and Windows ARM64 rows keep sharing one engine.
+
+module compiler.abi.aapcs64
+
+use compiler.target.desc.CALL_CONV_AAPCS64
+use compiler.target.desc.Mask128
+use compiler.target.desc.A64_REG_X0
+use compiler.target.desc.A64_REG_X1
+use compiler.target.desc.A64_REG_X8
+use compiler.target.desc.A64_REG_X16
+use compiler.target.desc.A64_REG_X17
+use compiler.target.desc.A64_REG_X18
+use compiler.target.desc.A64_REG_X19
+use compiler.target.desc.A64_REG_X28
+use compiler.target.desc.A64_REG_X29
+use compiler.target.desc.A64_REG_X30
+use compiler.target.desc.A64_REG_SP
+use compiler.target.desc.A64_REG_XZR
+use compiler.target.desc.A64_REG_Q0
+use compiler.target.desc.A64_REG_D8
+use compiler.target.desc.A64_REG_D15
+use compiler.abi.table.CallConvDesc
+use compiler.abi.table.ParamDesc
+use compiler.abi.table.AbiLoc
+use compiler.abi.table.ClassifyResult
+use compiler.abi.table.ReturnResult
+use compiler.abi.table.PARAM_INT
+use compiler.abi.table.PARAM_FLOAT
+use compiler.abi.table.PARAM_VECTOR
+use compiler.abi.table.PARAM_AGGREGATE
+use compiler.abi.table.LOC_REG
+use compiler.abi.table.LOC_STACK
+use compiler.abi.table.LOC_INDIRECT
+use compiler.abi.table.LOC_PAIR
+use compiler.abi.table.LOC_NONE
+use compiler.abi.table.ABI_OK
+use compiler.abi.table.ABI_BAD_PARAM
+use compiler.abi.table.ABI_REG_NONE
+use compiler.abi.table.call_conv_at
+use compiler.abi.table.call_conv_index
+use compiler.abi.table.call_conv_classify
+use compiler.abi.table.call_conv_classify_return
+use compiler.abi.table.param_int
+use compiler.abi.table.param_float
+use compiler.abi.table.param_vector
+use compiler.abi.table.param_aggregate
+use compiler.abi.table.param_hfa
+
+// --- Register roles (AXS-A64-007..009, AXS-A64-013..014, AXS-A64-016) ---
+
+pub const AAPCS64_ARG_GPR_COUNT: usize = 8
+pub const AAPCS64_ARG_VEC_COUNT: usize = 8
+pub const AAPCS64_SRET_REG: i32 = A64_REG_X8
+pub const AAPCS64_SCRATCH0: i32 = A64_REG_X16
+pub const AAPCS64_SCRATCH1: i32 = A64_REG_X17
+pub const AAPCS64_PLATFORM_REG: i32 = A64_REG_X18
+pub const AAPCS64_FRAME_PTR: i32 = A64_REG_X29
+pub const AAPCS64_LINK_REG: i32 = A64_REG_X30
+pub const AAPCS64_STACK_ALIGN: u32 = 16u32
+pub const AAPCS64_SHADOW_SPACE: u32 = 0u32
+pub const AAPCS64_RED_ZONE: u32 = 0u32
+
+// The declarative row this module classifies with. call_conv_index never
+// fails for CALL_CONV_AAPCS64; the fallback keeps the function total without
+// inventing a second description.
+pub fn aapcs64_desc() -> CallConvDesc {
+    let idx = call_conv_index(CALL_CONV_AAPCS64)
+    if idx < 0 {
+        return call_conv_at(0)
+    }
+    call_conv_at(idx as usize)
+}
+
+// X0..X7 for n in 0..8, ABI_REG_NONE outside (never a wrapped register).
+pub fn aapcs64_arg_gpr(n: usize) -> i32 {
+    if n >= AAPCS64_ARG_GPR_COUNT {
+        return ABI_REG_NONE
+    }
+    aapcs64_desc().gpr_args[n]
+}
+
+// V0..V7 (Q view; the S/D view is chosen by the parameter size) for n in
+// 0..8, ABI_REG_NONE outside.
+pub fn aapcs64_arg_vec(n: usize) -> i32 {
+    if n >= AAPCS64_ARG_VEC_COUNT {
+        return ABI_REG_NONE
+    }
+    aapcs64_desc().fpr_args[n]
+}
+
+pub fn aapcs64_caller_saved_mask() -> Mask128 {
+    aapcs64_desc().caller_saved_mask
+}
+
+pub fn aapcs64_callee_saved_mask() -> Mask128 {
+    aapcs64_desc().callee_saved_mask
+}
+
+// Callee-saved GPRs are X19..X28 (X29/X30 are the frame/link pair, saved by
+// every non-leaf prologue; SP is preserved by construction).
+pub fn aapcs64_is_callee_saved_gpr(reg: i32) -> bool {
+    reg >= A64_REG_X19 && reg <= A64_REG_X28 && ((reg - A64_REG_X19) % 2) == 0
+}
+
+// Only the low 64 bits D8..D15 of V8..V15 are callee-saved; the upper half
+// of those registers is caller-saved (AXS-A64-018).
+pub fn aapcs64_is_callee_saved_fpr(reg: i32) -> bool {
+    reg >= A64_REG_D8 && reg <= A64_REG_D15 && ((reg - A64_REG_D8) % 5) == 0
+}
+
+pub fn aapcs64_is_reserved(reg: i32) -> bool {
+    reg == A64_REG_X18 || reg == A64_REG_SP || reg == A64_REG_XZR
+}
+
+// --- Parameter shapes (AXS-A64-013..015) ---
+
+// Composite size classes: 0 = zero-sized (no register, no stack), 1 = one
+// GPR, 2 = GPR pair, 3 = caller-allocated copy passed by pointer.
+pub const AAPCS64_AGG_ZERO: u8 = 0u8
+pub const AAPCS64_AGG_ONE_REG: u8 = 1u8
+pub const AAPCS64_AGG_PAIR: u8 = 2u8
+pub const AAPCS64_AGG_INDIRECT: u8 = 3u8
+
+pub fn aapcs64_aggregate_class(size: u16) -> u8 {
+    if size == 0u16 { return AAPCS64_AGG_ZERO }
+    if (size) <= 8u16 { return AAPCS64_AGG_ONE_REG }
+    if (size) <= 16u16 { return AAPCS64_AGG_PAIR }
+    AAPCS64_AGG_INDIRECT
+}
+
+// An HFA/HVA has 1..4 identical FP or short-vector members (AXS-A64-014).
+// Member sizes are 4 (f32), 8 (f64 / 64-bit vector) or 16 (128-bit vector).
+pub fn aapcs64_hfa_legal(elem_size: u16, count: u8) -> bool {
+    if count == 0u8 || count > 4u8 { return false }
+    elem_size == 4u16 || elem_size == 8u16 || elem_size == 16u16
+}
+
+pub fn aapcs64_param_hfa(elem_size: u16, count: u8) -> ParamDesc {
+    param_hfa(elem_size, count)
+}
+
+// A 16-byte value with 16-byte alignment (i128/u128, aligned composite)
+// starts at an even argument register; a two-word fat pointer has 8-byte
+// alignment and takes the next two consecutive registers (AXS-A64-013).
+pub fn aapcs64_param_i128() -> ParamDesc {
+    ParamDesc { kind: PARAM_INT, size: 16u16, align: 16u16, class0: 1u8, class1: 1u8, hfa_count: 0u8, hfa_elem_size: 0u16 }
+}
+
+pub fn aapcs64_param_fat_ptr() -> ParamDesc {
+    param_aggregate(16u16, 8u16, 1u8, 1u8)
+}
+
+fn aapcs64_param_legal(p: ParamDesc) -> bool {
+    if p.align == 0u16 { return false }
+    if p.kind == PARAM_FLOAT {
+        return p.size == 4u16 || p.size == 8u16
+    }
+    if p.kind == PARAM_VECTOR {
+        return p.size == 8u16 || p.size == 16u16
+    }
+    if p.kind == PARAM_INT {
+        return p.size == 1u16 || p.size == 2u16 || p.size == 4u16 || p.size == 8u16 || p.size == 16u16
+    }
+    if p.kind == PARAM_AGGREGATE {
+        if p.hfa_count != 0u8 {
+            return aapcs64_hfa_legal(p.hfa_elem_size, p.hfa_count) && p.size == p.hfa_elem_size * (p.hfa_count as u16)
+        }
+        return true
+    }
+    false
+}
+
+// Classify parameters (and, when `ret` needs it, the indirect result
+// location). sret travels in X8 and does not consume X0 (AXS-A64-016), so
+// the first explicit parameter still starts at X0/V0. A zero-sized
+// aggregate consumes nothing and is reported as LOC_NONE; every other
+// illegal shape is ABI_BAD_PARAM, never a guessed location.
+pub fn aapcs64_classify(params: [16]ParamDesc, count: usize, ret: ParamDesc, has_ret: bool) -> ClassifyResult {
+    let mut i: usize = 0
+    while i < count {
+        if !aapcs64_param_legal(params[i]) {
+            let mut bad = call_conv_classify(CALL_CONV_AAPCS64, params, 0, false)
+            bad.error = ABI_BAD_PARAM
+            bad.count = 0u8
+            return bad
+        }
+        i = i + 1
+    }
+    let sret = has_ret && aapcs64_return_needs_sret(ret)
+    // Zero-sized aggregates are filtered before the table engine, which
+    // rejects size 0; their locations are spliced back as LOC_NONE.
+    let mut filtered = params
+    let mut map: [16]usize = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut kept: usize = 0
+    i = 0
+    while i < count {
+        if params[i].size != 0u16 {
+            filtered[kept] = params[i]
+            map[kept] = i
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    let inner = call_conv_classify(CALL_CONV_AAPCS64, filtered, kept, sret)
+    if inner.error != ABI_OK {
+        return inner
+    }
+    let mut out = inner
+    out.count = count as u8
+    i = 0
+    while i < count {
+        out.locs[i] = AbiLoc { kind: LOC_NONE, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: 0u32, size: 0u16 }
+        i = i + 1
+    }
+    i = 0
+    while i < kept {
+        out.locs[map[i]] = inner.locs[i]
+        i = i + 1
+    }
+    out
+}
+
+pub fn aapcs64_return_needs_sret(ret: ParamDesc) -> bool {
+    ret.kind == PARAM_AGGREGATE && ret.hfa_count == 0u8 && (ret.size) > 16u16
+}
+
+// Return classification: scalar in X0 or V0, pair/HFA in consecutive
+// registers from X0/V0, large composite through X8 (AXS-A64-014..016).
+pub fn aapcs64_classify_return(ret: ParamDesc) -> ReturnResult {
+    if ret.size == 0u16 {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_NONE, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: 0u32, size: 0u16 },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    if !aapcs64_param_legal(ret) {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_NONE, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: 0u32, size: 0u16 },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_BAD_PARAM,
+        }
+    }
+    call_conv_classify_return(CALL_CONV_AAPCS64, ret)
+}
+
+// The register an HFA member travels in: members occupy consecutive V
+// registers from the location's first register (the table records the
+// first two; members 2 and 3 follow by the Q-register stride).
+pub fn aapcs64_hfa_member_reg(loc: AbiLoc, member: usize) -> i32 {
+    if loc.kind != LOC_REG && loc.kind != LOC_PAIR {
+        return ABI_REG_NONE
+    }
+    if member >= 4 {
+        return ABI_REG_NONE
+    }
+    loc.reg + ((member as i32) * 5)
+}
+
+// --- Variadic calls and va_list (AXS-A64-022) ---
+
+// Variadic arguments use the ordinary register assignment; f32 promotes
+// to f64. Narrow integers keep their size (extended to W by both sides).
+pub fn aapcs64_variadic_promote(p: ParamDesc) -> ParamDesc {
+    if p.kind == PARAM_FLOAT && p.size == 4u16 {
+        return param_float(8u16)
+    }
+    p
+}
+
+// va_list is the 32-byte struct { __stack, __gr_top, __vr_top,
+// __gr_offs: i32, __vr_offs: i32 }.
+pub const AAPCS64_VA_LIST_SIZE: u32 = 32u32
+pub const AAPCS64_VA_LIST_ALIGN: u32 = 8u32
+pub const AAPCS64_VA_OFF_STACK: u32 = 0u32
+pub const AAPCS64_VA_OFF_GR_TOP: u32 = 8u32
+pub const AAPCS64_VA_OFF_VR_TOP: u32 = 16u32
+pub const AAPCS64_VA_OFF_GR_OFFS: u32 = 24u32
+pub const AAPCS64_VA_OFF_VR_OFFS: u32 = 28u32
+
+// Initial __gr_offs/__vr_offs for a callee whose named parameters consumed
+// `gr_used` GPRs and `vr_used` vector registers: negative offsets from the
+// tops of the register save areas (8 GPR slots, 8 vector slots).
+pub fn aapcs64_va_gr_offs(gr_used: usize) -> i32 {
+    if gr_used >= 8 {
+        return 0
+    }
+    -((8 - (gr_used as i32)) * 8)
+}
+
+pub fn aapcs64_va_vr_offs(vr_used: usize) -> i32 {
+    if vr_used >= 8 {
+        return 0
+    }
+    -((8 - (vr_used as i32)) * 16)
+}
+
+// Outgoing stack area for a call: the classified stack size, already
+// 16-byte aligned by the table engine; shadow space is zero.
+pub fn aapcs64_outgoing_stack_size(result: ClassifyResult) -> u32 {
+    result.stack_size
+}
+
+pub fn aapcs64_loc_is_stack(loc: AbiLoc) -> bool {
+    loc.kind == LOC_STACK || (loc.kind == LOC_INDIRECT && loc.reg == ABI_REG_NONE)
+}
+
+// Convenience constructors so callers do not re-derive sizes.
+pub fn aapcs64_param_int(size: u16) -> ParamDesc { param_int(size) }
+pub fn aapcs64_param_float(size: u16) -> ParamDesc { param_float(size) }
+pub fn aapcs64_param_vector(size: u16) -> ParamDesc { param_vector(size) }
+pub fn aapcs64_param_aggregate(size: u16, align: u16) -> ParamDesc {
+    param_aggregate(size, align, 1u8, 1u8)
+}
