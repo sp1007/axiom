@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T559a, T589]
 priority: 180
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/core, tests/std/core_impls]
 spec: [spec/SPEC-61-reflection-derive.md, spec/SPEC-11-capability.md]
 covers: []
+started: 2026-12-31 14:24:33
+agent: T559b-impl
 ---
 # T559b — E14.2 — std.core: `Clone`, `PartialOrd` and `Default` for tuples
 
@@ -34,3 +36,4 @@ Tuples up to arity 4 have the traits that their elements have, as they already d
 
 ## Log
 - 2026-12-23 created by architect (T559a follow-ups)
+- 2026-12-31 14:24:33 started (attempt 1) T559b-impl

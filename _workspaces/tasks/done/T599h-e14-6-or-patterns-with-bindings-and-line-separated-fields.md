@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T588, T558n]
 priority: 16
-status: doing
+status: done
 attempts: 1
 paths: [compiler/resolve, compiler/syntax, compiler/hir/lower.ax, compiler/types/check, compiler/types/exhaust.ax, compiler/mir/builder.ax, compiler/fmt, tests/run/or_pattern_bind, tests/ui/or_pattern_bind, tests/parse/line_separated]
 spec: [spec/SPEC-02-grammar.md]
 covers: [REQ-OWNER-014, REQ-PAT-038, REQ-PAT-039]
 started: 2026-12-31 11:57:08
-agent: T599h-impl
+finished: 2026-12-31 14:41:14
 ---
 # T599h — E14.6 — Or-patterns may bind names; struct fields may be separated by line breaks
 
@@ -44,3 +44,4 @@ Two rules of the grammar that the compiler does not follow (reproduced 2026-12-2
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by the check of T558i and by T799)
 - 2026-12-31 11:57:08 started (attempt 1) T599h-impl
+- 2026-12-31 14:41:14 accepted by QA -> done
