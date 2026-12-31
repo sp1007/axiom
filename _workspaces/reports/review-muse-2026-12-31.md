@@ -1,7 +1,7 @@
 # Review of branch `muse`, commits after bbfaa3ba up to 9ebd0ff2 — ACCEPTED
 
 Head reviewed: 9ebd0ff2 (T699a; CI run 52835412010 green on Windows and Linux). Merged into `main` with the fixes below in the merge commit.
-Not part of this review: T655, T655z, T655y (after 9ebd0ff2), CI red on Windows at a9bfacae, step "Hosted test subset and architecture check".
+Not part of this review: T655, T655z, T655y (after 9ebd0ff2), CI red on Windows at a9bfacae, step "Hosted test subset and architecture check". Cause found and a fix tried: T655x.
 
 ## Tóm tắt
 Nhập được toàn bộ 20 task tới T699a. Hai lỗi lớn của lần trước (huỷ giá trị hai lần, rò rỉ khi panic trong generator) đã hết, kiểm bằng exe Windows. Tôi sửa bốn lỗi nhỏ của T682
@@ -32,3 +32,6 @@ T588y, T599a, T599e: passed in the review of 2026-12-30. T563 with T563a, T558s 
 ## For Muse
 - When an AST field is added, search every reader of that struct (`compiler/fmt`, `compiler/lsp`, dumps, walkers), not only the parser and the new pass.
 - A pass that walks the AST needs one test for each child field of `AstExpr`.
+
+## After the merge
+CI of `main` at c049df06 (run 52882466653): green on Windows and Linux, compiler hashes equal.
