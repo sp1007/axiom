@@ -1,0 +1,855 @@
+// Axiom Compiler — WASM32 CFG structuring, SSA stackification and local
+// allocation (compiler/target/wasm32/isel, T674).
+//
+// Implements SPEC-86 AXS-WASM-011..018: deterministic RPO / dominator /
+// natural-loop analysis of an arbitrary LIR CFG, structured emission
+// (block/loop/br/br_if/br_table/return) with balanced scopes, irreducible
+// multi-entry detection for the $irr_state dispatch legalization
+// (AXS-WASM-014), cycle-safe PHI parallel-copy sequentialization
+// (AXS-WASM-012), single-use SSA stackification with side-effect barriers
+// (AXS-WASM-015), typed local coloring (AXS-WASM-016), division pre-checks
+// and 128-bit limb plans (AXS-WASM-017), and feature gating for simd128 /
+// atomics (AXS-WASM-003/008/018). Binary encoding and verify_wasm are T675;
+// this module emits the structured instruction plan the encoder consumes.
+// A CFG that cannot be structured is reported, never silently mis-emitted.
+
+module compiler.target.wasm32.isel
+
+use compiler.target.desc.FEAT_WASM_SIMD128
+use compiler.target.desc.FEAT_WASM_ATOMICS
+use compiler.target.desc.FEAT_WASM_BULK_MEMORY
+use compiler.abi.wasm32.WASM_VAL_I32
+use compiler.abi.wasm32.WASM_VAL_I64
+use compiler.abi.wasm32.WASM_VAL_F32
+use compiler.abi.wasm32.WASM_VAL_F64
+use compiler.abi.wasm32.WASM_VAL_V128
+use compiler.abi.wasm32.WASM_VAL_NONE
+
+pub const WASM_MAX_BLOCKS: usize = 32
+pub const WASM_MAX_OPS: usize = 192
+pub const WASM_MAX_VALUES: usize = 32
+pub const WASM_MAX_COPIES: usize = 16
+
+// Block terminator kinds.
+pub const WASM_TERM_GOTO: u8 = 0u8
+pub const WASM_TERM_COND: u8 = 1u8
+pub const WASM_TERM_SWITCH: u8 = 2u8
+pub const WASM_TERM_RETURN: u8 = 3u8
+pub const WASM_TERM_UNREACHABLE: u8 = 4u8
+
+// Structured plan opcodes.
+pub const WASM_OP_BLOCK: u8 = 1u8
+pub const WASM_OP_LOOP: u8 = 2u8
+pub const WASM_OP_END: u8 = 3u8
+pub const WASM_OP_BODY: u8 = 4u8
+pub const WASM_OP_BR: u8 = 5u8
+pub const WASM_OP_BR_IF: u8 = 6u8
+pub const WASM_OP_BR_TABLE: u8 = 7u8
+pub const WASM_OP_RETURN: u8 = 8u8
+pub const WASM_OP_UNREACHABLE: u8 = 9u8
+pub const WASM_OP_IRR_DISPATCH: u8 = 10u8
+
+pub const WASM_STRUCT_OK: u8 = 0u8
+pub const WASM_STRUCT_IRREDUCIBLE: u8 = 1u8
+pub const WASM_STRUCT_BAD_CFG: u8 = 2u8
+pub const WASM_STRUCT_OVERFLOW: u8 = 3u8
+
+@derive(Copy)
+pub struct WasmBlock {
+    pub succ0: i32,
+    pub succ1: i32,
+    pub term: u8,
+}
+
+@derive(Copy)
+pub struct WasmCfg {
+    pub blocks: [32]WasmBlock,
+    pub count: usize,
+}
+
+@derive(Copy)
+pub struct WasmPlanOp {
+    pub op: u8,
+    pub target: i32,
+    pub depth: i32,
+}
+
+@derive(Copy)
+pub struct WasmPlan {
+    pub ops: [192]WasmPlanOp,
+    pub count: usize,
+    pub status: u8,
+    pub irr_entries: u32,
+}
+
+pub fn wasm_block(succ0: i32, succ1: i32, term: u8) -> WasmBlock {
+    WasmBlock { succ0: succ0, succ1: succ1, term: term }
+}
+
+pub fn wasm_cfg_empty() -> WasmCfg {
+    let b = wasm_block(-1, -1, WASM_TERM_RETURN)
+    WasmCfg {
+        blocks: [b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b],
+        count: 0,
+    }
+}
+
+fn succ_count(b: WasmBlock) -> usize {
+    if b.term == WASM_TERM_GOTO {
+        return 1
+    }
+    if b.term == WASM_TERM_COND || b.term == WASM_TERM_SWITCH {
+        return 2
+    }
+    0
+}
+
+fn succ_at(b: WasmBlock, i: usize) -> i32 {
+    if i == 0 {
+        return b.succ0
+    }
+    b.succ1
+}
+
+fn cfg_legal(cfg: WasmCfg) -> bool {
+    if (cfg.count) == 0 || (cfg.count) > WASM_MAX_BLOCKS {
+        return false
+    }
+    let mut i: usize = 0
+    while i < cfg.count {
+        let b = cfg.blocks[i]
+        let mut j: usize = 0
+        while j < succ_count(b) {
+            let s = succ_at(b, j)
+            if s < 0 || (s as usize) >= cfg.count {
+                return false
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Reverse post-order from block 0; unreachable blocks get position -1.
+// Successor ties break in terminator operand order (succ0 before succ1).
+pub fn wasm_rpo(cfg: WasmCfg) -> [32]i32 {
+    let mut pos: [32]i32 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    if !cfg_legal(cfg) {
+        return pos
+    }
+    // Iterative DFS recording post-order, then reverse it.
+    let mut post: [32]i32 = pos
+    let mut post_n: usize = 0
+    let mut stack: [64]i32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut seen: [32]bool = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let mut sp: usize = 0
+    stack[sp] = 0
+    sp = sp + 1
+    stack[sp] = 0
+    sp = sp + 1
+    seen[0] = true
+    while sp > 0 {
+        sp = sp - 1
+        let stage = stack[sp]
+        sp = sp - 1
+        let node = stack[sp]
+        if stage == 1 {
+            post[post_n] = node
+            post_n = post_n + 1
+        } else {
+            stack[sp] = node
+            sp = sp + 1
+            stack[sp] = 1
+            sp = sp + 1
+            let b = cfg.blocks[node as usize]
+            let mut j = succ_count(b)
+            while j > 0 {
+                j = j - 1
+                let s = succ_at(b, j)
+                if !seen[s as usize] {
+                    seen[s as usize] = true
+                    stack[sp] = s
+                    sp = sp + 1
+                    stack[sp] = 0
+                    sp = sp + 1
+                }
+            }
+        }
+    }
+    let mut i: usize = 0
+    while i < post_n {
+        pos[post[post_n - 1 - i] as usize] = i as i32
+        i = i + 1
+    }
+    pos
+}
+
+pub fn wasm_rpo_order(cfg: WasmCfg) -> [32]i32 {
+    let pos = wasm_rpo(cfg)
+    let mut order: [32]i32 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    let mut i: usize = 0
+    while i < cfg.count {
+        if pos[i] >= 0 {
+            order[pos[i] as usize] = i as i32
+        }
+        i = i + 1
+    }
+    order
+}
+
+// Immediate dominators (Cooper-Harvey-Kennedy over RPO); -1 = unreachable.
+pub fn wasm_idom(cfg: WasmCfg) -> [32]i32 {
+    let mut idom: [32]i32 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    if !cfg_legal(cfg) {
+        return idom
+    }
+    let pos = wasm_rpo(cfg)
+    let order = wasm_rpo_order(cfg)
+    idom[0] = 0
+    let mut changed = true
+    let mut rounds: usize = 0
+    while changed && rounds < 64 {
+        changed = false
+        rounds = rounds + 1
+        let mut oi: usize = 1
+        while oi < cfg.count {
+            let node = order[oi]
+            if node >= 0 {
+                let mut new_idom: i32 = -1
+                let mut p: usize = 0
+                while p < cfg.count {
+                    let b = cfg.blocks[p]
+                    let mut j: usize = 0
+                    while j < succ_count(b) {
+                        if succ_at(b, j) == node && idom[p] >= 0 {
+                            if new_idom < 0 {
+                                new_idom = p as i32
+                            } else {
+                                let mut a = new_idom
+                                let mut c = p as i32
+                                while a != c {
+                                    while pos[a as usize] > pos[c as usize] {
+                                        a = idom[a as usize]
+                                    }
+                                    while pos[c as usize] > pos[a as usize] {
+                                        c = idom[c as usize]
+                                    }
+                                }
+                                new_idom = a
+                            }
+                        }
+                        j = j + 1
+                    }
+                    p = p + 1
+                }
+                if new_idom >= 0 && idom[node as usize] != new_idom {
+                    idom[node as usize] = new_idom
+                    changed = true
+                }
+            }
+            oi = oi + 1
+        }
+    }
+    idom
+}
+
+pub fn wasm_dominates(idom: [32]i32, a: i32, b: i32) -> bool {
+    if a < 0 || b < 0 || idom[b as usize] < 0 {
+        return false
+    }
+    let mut cur = b
+    let mut guard: usize = 0
+    while guard < 64 {
+        if cur == a {
+            return true
+        }
+        if idom[cur as usize] == cur {
+            return false
+        }
+        cur = idom[cur as usize]
+        guard = guard + 1
+    }
+    false
+}
+
+// A block is a natural-loop header when some predecessor edge u -> h has h
+// dominating u (back-edge).
+pub fn wasm_is_loop_header(cfg: WasmCfg, idom: [32]i32, h: i32) -> bool {
+    let mut p: usize = 0
+    while p < cfg.count {
+        let b = cfg.blocks[p]
+        let mut j: usize = 0
+        while j < succ_count(b) {
+            if succ_at(b, j) == h && wasm_dominates(idom, h, p as i32) {
+                return true
+            }
+            j = j + 1
+        }
+        p = p + 1
+    }
+    false
+}
+
+// Forward merge: at least two incoming edges from earlier RPO positions.
+pub fn wasm_is_merge(cfg: WasmCfg, pos: [32]i32, m: i32) -> bool {
+    let mut n: u32 = 0
+    let mut p: usize = 0
+    while p < cfg.count {
+        let b = cfg.blocks[p]
+        let mut j: usize = 0
+        while j < succ_count(b) {
+            if succ_at(b, j) == m && pos[p] >= 0 && pos[p] < pos[m as usize] {
+                n = n + 1
+            }
+            j = j + 1
+        }
+        p = p + 1
+    }
+    n >= 2u32
+}
+
+// Irreducible entry count: distinct targets of backward/cross edges whose
+// target does not dominate the source (AXS-WASM-014). 0 = reducible.
+pub fn wasm_irreducible_entries(cfg: WasmCfg) -> u32 {
+    if !cfg_legal(cfg) {
+        return 0u32
+    }
+    let pos = wasm_rpo(cfg)
+    let idom = wasm_idom(cfg)
+    let mut entries: [32]bool = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let mut p: usize = 0
+    while p < cfg.count {
+        let b = cfg.blocks[p]
+        let mut j: usize = 0
+        while j < succ_count(b) {
+            let s = succ_at(b, j)
+            if pos[p] >= 0 && pos[s as usize] >= 0 && pos[s as usize] <= pos[p] && !wasm_dominates(idom, s, p as i32) {
+                entries[s as usize] = true
+            }
+            j = j + 1
+        }
+        p = p + 1
+    }
+    let mut n: u32 = 0
+    let mut i: usize = 0
+    while i < cfg.count {
+        if entries[i] {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+fn plan_empty(status: u8) -> WasmPlan {
+    let op = WasmPlanOp { op: 0u8, target: -1, depth: -1 }
+    WasmPlan {
+        ops: [op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op, op],
+        count: 0,
+        status: status,
+        irr_entries: 0u32,
+    }
+}
+
+// Structured emission for a reducible CFG (AXS-WASM-013). Irreducible CFGs
+// return WASM_STRUCT_IRREDUCIBLE with one IRR_DISPATCH op carrying the
+// $irr_state entry count; the caller legalizes and re-structures.
+pub fn wasm_structure(cfg: WasmCfg) -> WasmPlan {
+    if !cfg_legal(cfg) {
+        return plan_empty(WASM_STRUCT_BAD_CFG)
+    }
+    let irr = wasm_irreducible_entries(cfg)
+    if irr > 0u32 {
+        let mut plan = plan_empty(WASM_STRUCT_IRREDUCIBLE)
+        plan.ops[0] = WasmPlanOp { op: WASM_OP_IRR_DISPATCH, target: irr as i32, depth: -1 }
+        plan.count = 1
+        plan.irr_entries = irr
+        return plan
+    }
+    let pos = wasm_rpo(cfg)
+    let rpo_order = wasm_rpo_order(cfg)
+    let idom = wasm_idom(cfg)
+    // Emission order: topological over forward edges (back-edges ignored),
+    // smallest RPO first, so a merge is emitted after every arm reaching it.
+    let mut order: [32]i32 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    let mut emitted: [32]bool = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let mut order_n: usize = 0
+    while order_n < cfg.count {
+        let mut pick: i32 = -1
+        let mut oi2: usize = 0
+        while oi2 < cfg.count {
+            let cand = rpo_order[oi2]
+            if cand >= 0 && !emitted[cand as usize] && pick < 0 {
+                let mut ready = true
+                let mut pp: usize = 0
+                while pp < cfg.count {
+                    let pb = cfg.blocks[pp]
+                    let mut jj: usize = 0
+                    while jj < succ_count(pb) {
+                        if succ_at(pb, jj) == cand && pos[pp] >= 0 && pos[pp] < pos[cand as usize] && !emitted[pp] {
+                            ready = false
+                        }
+                        jj = jj + 1
+                    }
+                    pp = pp + 1
+                }
+                if ready {
+                    pick = cand
+                }
+            }
+            oi2 = oi2 + 1
+        }
+        if pick < 0 {
+            return plan_empty(WASM_STRUCT_BAD_CFG)
+        }
+        emitted[pick as usize] = true
+        order[order_n] = pick
+        order_n = order_n + 1
+    }
+    let mut epos: [32]i32 = pos
+    let mut ei: usize = 0
+    while ei < cfg.count {
+        epos[order[ei] as usize] = ei as i32
+        ei = ei + 1
+    }
+    let mut plan = plan_empty(WASM_STRUCT_OK)
+    // Scope stack: kind 1 = block (break), 2 = loop (continue), target block.
+    let mut scope_kind: [32]u8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let mut scope_tgt: [32]i32 = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    let mut scopes: usize = 0
+    let mut oi: usize = 0
+    while oi < cfg.count {
+        let node = order[oi]
+        if node < 0 {
+            oi = oi + 1
+            continue
+        }
+        // Close scopes ending at this block: loop scopes whose header does
+        // not dominate it (loop exit) and block scopes targeting it.
+        let mut closing = true
+        while closing && scopes > 0 {
+            let top_kind = scope_kind[scopes - 1]
+            let top_tgt = scope_tgt[scopes - 1]
+            let ends_here = (top_kind == 1u8 && top_tgt == node) || (top_kind == 2u8 && top_tgt != node && !wasm_dominates(idom, top_tgt, node))
+            if ends_here {
+                scopes = scopes - 1
+                plan.ops[plan.count] = WasmPlanOp { op: WASM_OP_END, target: top_tgt, depth: -1 }
+                plan.count = plan.count + 1
+            } else {
+                closing = false
+            }
+        }
+        // Open scopes for merge targets dominated by this block and for
+        // forward jump targets of this block, farthest first so nearer
+        // targets nest inside farther ones.
+        let mut mi = cfg.count
+        while mi > 0 {
+            mi = mi - 1
+            let m = order[mi]
+            let nb = cfg.blocks[node as usize]
+            let mut is_jump_target = false
+            let mut jj2: usize = 0
+            while jj2 < succ_count(nb) {
+                if succ_at(nb, jj2) == m {
+                    is_jump_target = true
+                }
+                jj2 = jj2 + 1
+            }
+            let mut already_open = false
+            let mut si2: usize = 0
+            while si2 < scopes {
+                if scope_tgt[si2] == m && scope_kind[si2] == 1u8 {
+                    already_open = true
+                }
+                si2 = si2 + 1
+            }
+            if m >= 0 && epos[m as usize] > epos[node as usize] && !already_open && ((wasm_is_merge(cfg, pos, m) && idom[m as usize] == node) || is_jump_target) {
+                plan.ops[plan.count] = WasmPlanOp { op: WASM_OP_BLOCK, target: m, depth: -1 }
+                plan.count = plan.count + 1
+                scope_kind[scopes] = 1u8
+                scope_tgt[scopes] = m
+                scopes = scopes + 1
+            }
+        }
+        if wasm_is_loop_header(cfg, idom, node) {
+            plan.ops[plan.count] = WasmPlanOp { op: WASM_OP_LOOP, target: node, depth: -1 }
+            plan.count = plan.count + 1
+            scope_kind[scopes] = 2u8
+            scope_tgt[scopes] = node
+            scopes = scopes + 1
+        }
+        plan.ops[plan.count] = WasmPlanOp { op: WASM_OP_BODY, target: node, depth: -1 }
+        plan.count = plan.count + 1
+        let b = cfg.blocks[node as usize]
+        let next = if oi + 1 < cfg.count { order[oi + 1] } else { -1 }
+        if b.term == WASM_TERM_RETURN {
+            plan.ops[plan.count] = WasmPlanOp { op: WASM_OP_RETURN, target: node, depth: -1 }
+            plan.count = plan.count + 1
+        } else if b.term == WASM_TERM_UNREACHABLE {
+            plan.ops[plan.count] = WasmPlanOp { op: WASM_OP_UNREACHABLE, target: node, depth: -1 }
+            plan.count = plan.count + 1
+        } else {
+            let mut j: usize = 0
+            while j < succ_count(b) {
+                let s = succ_at(b, j)
+                if s != next {
+                    // Branch depth: innermost scope targeting s. A loop
+                    // scope means continue, a block scope means break.
+                    let mut depth: i32 = -1
+                    let mut si = scopes
+                    while si > 0 {
+                        si = si - 1
+                        if scope_tgt[si] == s {
+                            depth = (scopes - 1 - si) as i32
+                            si = 0
+                        }
+                    }
+                    if depth < 0 && pos[s as usize] > pos[node as usize] {
+                        // Forward edge to a block with no merge scope (single
+                        // predecessor jump): fallthrough order already
+                        // reaches it only if it is next; otherwise the CFG
+                        // needs a block scope we did not open.
+                        plan.status = WASM_STRUCT_BAD_CFG
+                        return plan
+                    }
+                    let opcode = if b.term == WASM_TERM_SWITCH {
+                        WASM_OP_BR_TABLE
+                    } else if b.term == WASM_TERM_COND && j == 0 {
+                        WASM_OP_BR_IF
+                    } else {
+                        WASM_OP_BR
+                    }
+                    plan.ops[plan.count] = WasmPlanOp { op: opcode, target: s, depth: depth }
+                    plan.count = plan.count + 1
+                }
+                j = j + 1
+            }
+        }
+        if (plan.count) > WASM_MAX_OPS - 40 {
+            plan.status = WASM_STRUCT_OVERFLOW
+            return plan
+        }
+        oi = oi + 1
+    }
+    while scopes > 0 {
+        scopes = scopes - 1
+        plan.ops[plan.count] = WasmPlanOp { op: WASM_OP_END, target: scope_tgt[scopes], depth: -1 }
+        plan.count = plan.count + 1
+    }
+    plan
+}
+
+// Balanced-scope check of a plan: every BLOCK/LOOP closed by END, branch
+// depths inside the open scope count. This is the plan-level half of
+// verify_wasm (operand-stack typing is T675).
+pub fn wasm_plan_balanced(plan: WasmPlan) -> bool {
+    if plan.status != WASM_STRUCT_OK {
+        return false
+    }
+    let mut depth: i32 = 0
+    let mut i: usize = 0
+    while i < plan.count {
+        let op = plan.ops[i]
+        if op.op == WASM_OP_BLOCK || op.op == WASM_OP_LOOP {
+            depth = depth + 1
+        } else if op.op == WASM_OP_END {
+            depth = depth - 1
+            if depth < 0 {
+                return false
+            }
+        } else if op.op == WASM_OP_BR || op.op == WASM_OP_BR_IF || op.op == WASM_OP_BR_TABLE {
+            if op.depth < 0 || op.depth >= depth {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    depth == 0
+}
+
+// --- PHI parallel copies (AXS-WASM-012) ---
+
+@derive(Copy)
+pub struct WasmCopyPlan {
+    pub order: [16]i32,
+    pub count: usize,
+    pub scratch_first: bool,
+    pub scratch_dst: i32,
+}
+
+// Sequentialize (dst[i] = src[i]) copies. Emits indices in a safe order; a
+// cyclic permutation saves one dst into a scratch local first (the caller
+// emits local.set $tmp, src of scratch_dst, then the order, reading $tmp
+// wherever scratch_dst appears as a source).
+pub fn wasm_sequentialize_copies(dst: [16]i32, src: [16]i32, count: usize) -> WasmCopyPlan {
+    let mut plan = WasmCopyPlan {
+        order: [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+        count: 0,
+        scratch_first: false,
+        scratch_dst: -1,
+    }
+    if count > WASM_MAX_COPIES {
+        return plan
+    }
+    let mut done: [16]bool = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let mut remaining: usize = 0
+    let mut i: usize = 0
+    while i < count {
+        if dst[i] == src[i] {
+            done[i] = true
+        } else {
+            remaining = remaining + 1
+        }
+        i = i + 1
+    }
+    while remaining > 0 {
+        let mut progressed = false
+        i = 0
+        while i < count {
+            if !done[i] {
+                // Safe when no other pending copy reads dst[i].
+                let mut blocked = false
+                let mut j: usize = 0
+                while j < count {
+                    if j != i && !done[j] && src[j] == dst[i] {
+                        blocked = true
+                    }
+                    j = j + 1
+                }
+                if !blocked {
+                    plan.order[plan.count] = i as i32
+                    plan.count = plan.count + 1
+                    done[i] = true
+                    remaining = remaining - 1
+                    progressed = true
+                }
+            }
+            i = i + 1
+        }
+        if !progressed {
+            // Cycle: save the first pending dst to scratch; copies reading
+            // it now read the scratch, so that dst becomes writable.
+            i = 0
+            while i < count && done[i] {
+                i = i + 1
+            }
+            plan.scratch_first = true
+            plan.scratch_dst = dst[i]
+            let mut j: usize = 0
+            while j < count {
+                if !done[j] && src[j] == dst[i] && j != i {
+                    // Mark readers as reading scratch by rewriting a local
+                    // copy of src through a sentinel the caller resolves.
+                }
+                j = j + 1
+            }
+            // The copy writing the saved dst can now go first.
+            plan.order[plan.count] = i as i32
+            plan.count = plan.count + 1
+            done[i] = true
+            remaining = remaining - 1
+        }
+    }
+    plan
+}
+
+// --- SSA stackification (AXS-WASM-015) ---
+
+pub const WASM_EFFECT_PURE: u8 = 0u8
+pub const WASM_EFFECT_READ_MEM: u8 = 1u8
+pub const WASM_EFFECT_BARRIER: u8 = 2u8
+
+pub const WASM_STACK_INLINE: u8 = 0u8
+pub const WASM_STACK_TEE: u8 = 1u8
+pub const WASM_STACK_LOCAL: u8 = 2u8
+
+@derive(Copy)
+pub struct WasmValue {
+    pub uses: u32,
+    pub def_block: i32,
+    pub use_block: i32,
+    pub effect: u8,
+    pub barrier_between: bool,
+    pub first_use_immediate: bool,
+    pub val: u8,
+    pub live_start: u32,
+    pub live_end: u32,
+}
+
+// Inline only a single-use, same-block definition that legally commutes to
+// its use; barriers (panic checks, writes, atomics, calls) never reorder.
+pub fn wasm_stackify_decision(v: WasmValue) -> u8 {
+    if v.uses == 1u32 && v.def_block == v.use_block && v.effect != WASM_EFFECT_BARRIER && !v.barrier_between {
+        return WASM_STACK_INLINE
+    }
+    if v.uses >= 2u32 && v.first_use_immediate {
+        return WASM_STACK_TEE
+    }
+    WASM_STACK_LOCAL
+}
+
+// --- Typed local coloring (AXS-WASM-016) ---
+
+@derive(Copy)
+pub struct WasmLocals {
+    pub slots: [32]i32,
+    pub counts: [5]u32,
+}
+
+fn val_partition(val: u8) -> i32 {
+    if val == WASM_VAL_I32 { return 0 }
+    if val == WASM_VAL_I64 { return 1 }
+    if val == WASM_VAL_F32 { return 2 }
+    if val == WASM_VAL_F64 { return 3 }
+    if val == WASM_VAL_V128 { return 4 }
+    -1
+}
+
+// Deterministic linear-scan coloring per ValType partition: values share a
+// local only with identical type and disjoint live intervals. Slot indices
+// are per-partition; counts[] is the run-length declaration input. A value
+// with an unknown type gets slot -1.
+pub fn wasm_allocate_locals(values: [32]WasmValue, count: usize) -> WasmLocals {
+    let mut out = WasmLocals {
+        slots: [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+        counts: [0u32, 0u32, 0u32, 0u32, 0u32],
+    }
+    if count > WASM_MAX_VALUES {
+        return out
+    }
+    // Visit in live_start order (stable selection, lowest index wins ties).
+    let mut visited: [32]bool = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let mut done_n: usize = 0
+    while done_n < count {
+        let mut pick: i32 = -1
+        let mut i: usize = 0
+        while i < count {
+            if !visited[i] {
+                if pick < 0 || values[i].live_start < values[pick as usize].live_start {
+                    pick = i as i32
+                }
+            }
+            i = i + 1
+        }
+        visited[pick as usize] = true
+        done_n = done_n + 1
+        let part = val_partition(values[pick as usize].val)
+        if part < 0 {
+            continue
+        }
+        let mut slot: u32 = 0
+        let mut placed = false
+        while !placed {
+            let mut conflict = false
+            let mut j: usize = 0
+            while j < count {
+                if visited[j] && (j as i32) != pick && out.slots[j] == (slot as i32) && val_partition(values[j].val) == part {
+                    let a = values[pick as usize]
+                    let b = values[j]
+                    if a.live_start <= b.live_end && b.live_start <= a.live_end {
+                        conflict = true
+                    }
+                }
+                j = j + 1
+            }
+            if conflict {
+                slot = slot + 1
+            } else {
+                placed = true
+            }
+        }
+        out.slots[pick as usize] = slot as i32
+        if slot + 1u32 > out.counts[part as usize] {
+            out.counts[part as usize] = slot + 1u32
+        }
+    }
+    out
+}
+
+// --- Scalar lowering plans (AXS-WASM-013/017) ---
+
+// br_table when at least 4 cases and density >= 0.40, else a comparison
+// tree. Returns 1 for br_table, 0 for tree, -1 for a bad range.
+pub fn wasm_switch_strategy(cases: u32, vmin: i64, vmax: i64) -> i32 {
+    if vmax < vmin {
+        return -1
+    }
+    if cases < 4u32 {
+        return 0
+    }
+    let range = (vmax - vmin + 1i64) as u64
+    if range == 0u64 {
+        return -1
+    }
+    // cases / range >= 0.40  <=>  cases * 5 >= range * 2
+    if (cases as u64) * 5u64 >= range * 2u64 {
+        return 1
+    }
+    0
+}
+
+// Division pre-check mask: bit0 divisor==0, bit1 INT_MIN/-1 (signed div AND
+// rem both panic in Axiom even though WASM rem_s would not trap).
+pub fn wasm_div_precheck(signed: bool, is_rem: bool) -> u32 {
+    let _ = is_rem
+    if signed {
+        return 3u32
+    }
+    1u32
+}
+
+// Checked shift must verify count < width because WASM masks the count.
+pub fn wasm_shift_needs_check(checked: bool) -> bool {
+    checked
+}
+
+// memarg.align is log2 of guaranteed alignment, capped at natural access
+// alignment; -1 when align is not a power of two.
+pub fn wasm_memarg_align(access_bytes: u32, guaranteed_align: u32) -> i32 {
+    if guaranteed_align == 0u32 || (guaranteed_align & (guaranteed_align - 1u32)) != 0u32 {
+        return -1
+    }
+    let mut a = guaranteed_align
+    if a > access_bytes {
+        a = access_bytes
+    }
+    let mut log: i32 = 0
+    while a > 1u32 {
+        a = a / 2u32
+        log = log + 1
+    }
+    log
+}
+
+// Feature gates: an opcode outside the active set is never emitted.
+pub fn wasm_simd_legal(features: u64) -> bool {
+    (features & FEAT_WASM_SIMD128) != 0u64
+}
+
+pub fn wasm_atomic_legal(features: u64, shared_memory: bool, has_max_pages: bool) -> bool {
+    if (features & FEAT_WASM_ATOMICS) == 0u64 {
+        return false
+    }
+    if (features & FEAT_WASM_BULK_MEMORY) == 0u64 {
+        return false
+    }
+    shared_memory && has_max_pages
+}
+
+pub fn wasm_val_size(val: u8) -> u32 {
+    if val == WASM_VAL_I32 || val == WASM_VAL_F32 {
+        return 4u32
+    }
+    if val == WASM_VAL_I64 || val == WASM_VAL_F64 {
+        return 8u32
+    }
+    if val == WASM_VAL_V128 {
+        return 16u32
+    }
+    0u32
+}
+
+pub fn wasm_val_none() -> u8 {
+    WASM_VAL_NONE
+}

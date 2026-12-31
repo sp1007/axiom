@@ -1,0 +1,302 @@
+// Axiom Compiler — WebAssembly Basic C ABI (compiler/abi/wasm32, T674).
+//
+// Implements SPEC-86 AXS-WASM-002 (32-bit DataLayout), AXS-WASM-004/020
+// (shadow stack), AXS-WASM-019 (CallConv.Wasm classification, sret,
+// variadics) and AXS-WASM-021 (call_indirect table, fat pointers) on top of
+// the declarative row in compiler.abi.table (CALL_CONV_WASM_BASIC). Scalars
+// travel directly as typed WASM values; i128/u128 parameters split into an
+// (lo, hi) i64 pair while i128/u128 and multi-field aggregate returns go
+// through a hidden sret i32 at parameter 0; aggregate parameters travel by
+// pointer to a caller shadow-stack copy. Illegal shapes are ABI_BAD_PARAM,
+// never a guessed location.
+
+module compiler.abi.wasm32
+
+use compiler.target.desc.CALL_CONV_WASM_BASIC
+use compiler.target.desc.FEAT_WASM_MUTABLE_GLOBALS
+use compiler.target.desc.FEAT_WASM_SIGN_EXT
+use compiler.target.desc.FEAT_WASM_NONTRAPPING_FPTOINT
+use compiler.target.desc.FEAT_WASM_SIMD128
+use compiler.target.desc.FEAT_WASM_ATOMICS
+use compiler.target.desc.FEAT_WASM_BULK_MEMORY
+use compiler.abi.table.CallConvDesc
+use compiler.abi.table.ParamDesc
+use compiler.abi.table.ClassifyResult
+use compiler.abi.table.PARAM_INT
+use compiler.abi.table.PARAM_FLOAT
+use compiler.abi.table.PARAM_VECTOR
+use compiler.abi.table.PARAM_AGGREGATE
+use compiler.abi.table.ABI_OK
+use compiler.abi.table.ABI_BAD_PARAM
+use compiler.abi.table.call_conv_at
+use compiler.abi.table.call_conv_index
+use compiler.abi.table.call_conv_classify
+use compiler.abi.table.param_int
+use compiler.abi.table.param_float
+use compiler.abi.table.param_vector
+use compiler.abi.table.param_aggregate
+
+// --- DataLayout (AXS-WASM-002) ---
+pub const WASM32_PTR_BITS: u32 = 32u32
+pub const WASM32_PTR_SIZE: u32 = 4u32
+pub const WASM32_PTR_ALIGN: u32 = 4u32
+pub const WASM32_PAGE_BYTES: u32 = 65536u32
+pub const WASM32_STACK_ALIGN: u32 = 16u32
+pub const WASM32_FAT_PTR_SIZE: u32 = 8u32
+pub const WASM32_FAT_PTR_ALIGN: u32 = 4u32
+pub const WASM32_FAT_PTR_META_OFF: u32 = 4u32
+pub const WASM32_NULL_SLOT: u32 = 0u32
+
+// WASM value types (binary encodings, AXS-WASM-016).
+pub const WASM_VAL_I32: u8 = 0x7Fu8
+pub const WASM_VAL_I64: u8 = 0x7Eu8
+pub const WASM_VAL_F32: u8 = 0x7Du8
+pub const WASM_VAL_F64: u8 = 0x7Cu8
+pub const WASM_VAL_V128: u8 = 0x7Bu8
+pub const WASM_VAL_NONE: u8 = 0u8
+
+// How one parameter or return value travels.
+pub const WASM_PASS_OMITTED: u8 = 0u8
+pub const WASM_PASS_DIRECT: u8 = 1u8
+pub const WASM_PASS_PAIR_I64: u8 = 2u8
+pub const WASM_PASS_INDIRECT_PTR: u8 = 3u8
+pub const WASM_PASS_SRET: u8 = 4u8
+pub const WASM_PASS_BAD: u8 = 5u8
+
+@derive(Copy)
+pub struct WasmPass {
+    pub kind: u8,
+    pub val0: u8,
+    pub val1: u8,
+    pub slot_align: u32,
+    pub error: u8,
+}
+
+fn pass_bad() -> WasmPass {
+    WasmPass { kind: WASM_PASS_BAD, val0: WASM_VAL_NONE, val1: WASM_VAL_NONE, slot_align: 0u32, error: ABI_BAD_PARAM }
+}
+
+pub fn wasm32_desc() -> CallConvDesc {
+    let idx = call_conv_index(CALL_CONV_WASM_BASIC)
+    if idx < 0 {
+        return call_conv_at(0)
+    }
+    call_conv_at(idx as usize)
+}
+
+// Mandatory baseline features (AXS-WASM-003): disabling any is rejected.
+pub fn wasm32_baseline_features() -> u64 {
+    FEAT_WASM_MUTABLE_GLOBALS | FEAT_WASM_SIGN_EXT | FEAT_WASM_NONTRAPPING_FPTOINT
+}
+
+pub fn wasm32_feature_legal(features: u64) -> bool {
+    if (features & wasm32_baseline_features()) != wasm32_baseline_features() {
+        return false
+    }
+    // atomics implies bulk_memory; relaxed_simd implies simd128 is checked
+    // by the registry DAG, here the hard conflicts that change the ABI.
+    if (features & FEAT_WASM_ATOMICS) != 0u64 && (features & FEAT_WASM_BULK_MEMORY) == 0u64 {
+        return false
+    }
+    true
+}
+
+fn scalar_val(p: ParamDesc) -> u8 {
+    if p.kind == PARAM_FLOAT {
+        if p.size == 4u16 { return WASM_VAL_F32 }
+        if p.size == 8u16 { return WASM_VAL_F64 }
+        return WASM_VAL_NONE
+    }
+    if p.kind == PARAM_VECTOR {
+        if p.size == 16u16 { return WASM_VAL_V128 }
+        return WASM_VAL_NONE
+    }
+    if p.kind == PARAM_INT {
+        if p.size == 8u16 { return WASM_VAL_I64 }
+        if p.size == 1u16 || p.size == 2u16 || p.size == 4u16 { return WASM_VAL_I32 }
+        return WASM_VAL_NONE
+    }
+    WASM_VAL_NONE
+}
+
+// A trivial single-scalar wrapper (transparent / one non-ZST scalar leaf)
+// is described by the caller as that scalar ParamDesc, so classification
+// below unwraps it by construction (AXS-WASM-019).
+pub fn wasm32_classify_param(p: ParamDesc, simd128: bool) -> WasmPass {
+    if p.align == 0u16 {
+        return pass_bad()
+    }
+    if p.size == 0u16 {
+        return WasmPass { kind: WASM_PASS_OMITTED, val0: WASM_VAL_NONE, val1: WASM_VAL_NONE, slot_align: 0u32, error: ABI_OK }
+    }
+    if p.kind == PARAM_INT && p.size == 16u16 {
+        return WasmPass { kind: WASM_PASS_PAIR_I64, val0: WASM_VAL_I64, val1: WASM_VAL_I64, slot_align: 16u32, error: ABI_OK }
+    }
+    if p.kind == PARAM_AGGREGATE {
+        let a = if (p.align) > 4u16 { p.align as u32 } else { 4u32 }
+        return WasmPass { kind: WASM_PASS_INDIRECT_PTR, val0: WASM_VAL_I32, val1: WASM_VAL_NONE, slot_align: a, error: ABI_OK }
+    }
+    let v = scalar_val(p)
+    if v == WASM_VAL_NONE {
+        return pass_bad()
+    }
+    if v == WASM_VAL_V128 && !simd128 {
+        // Without +simd128 the vector scalarizes in isel; at the ABI seam it
+        // travels by pointer like an aggregate (AXS-WASM-003).
+        return WasmPass { kind: WASM_PASS_INDIRECT_PTR, val0: WASM_VAL_I32, val1: WASM_VAL_NONE, slot_align: 16u32, error: ABI_OK }
+    }
+    WasmPass { kind: WASM_PASS_DIRECT, val0: v, val1: WASM_VAL_NONE, slot_align: p.align as u32, error: ABI_OK }
+}
+
+pub fn wasm32_return_needs_sret(p: ParamDesc, simd128: bool) -> bool {
+    if p.size == 0u16 {
+        return false
+    }
+    if p.kind == PARAM_INT && p.size == 16u16 {
+        return true
+    }
+    if p.kind == PARAM_AGGREGATE {
+        return true
+    }
+    if p.kind == PARAM_VECTOR && p.size == 16u16 && !simd128 {
+        return true
+    }
+    false
+}
+
+pub fn wasm32_classify_return(p: ParamDesc, simd128: bool) -> WasmPass {
+    if wasm32_return_needs_sret(p, simd128) {
+        let a = if (p.align) > 4u16 { p.align as u32 } else { 4u32 }
+        return WasmPass { kind: WASM_PASS_SRET, val0: WASM_VAL_I32, val1: WASM_VAL_NONE, slot_align: a, error: ABI_OK }
+    }
+    wasm32_classify_param(p, simd128)
+}
+
+// Number of WASM parameters a classified value occupies (sret counts 1 and
+// sits at parameter 0, shifting every explicit parameter by one).
+pub fn wasm32_pass_param_count(pass: WasmPass) -> u32 {
+    if pass.kind == WASM_PASS_OMITTED || pass.kind == WASM_PASS_BAD {
+        return 0u32
+    }
+    if pass.kind == WASM_PASS_PAIR_I64 {
+        return 2u32
+    }
+    1u32
+}
+
+// Table-engine classification for the signature as a whole (offsets are
+// shadow-stack byte offsets of each parameter's slot).
+pub fn wasm32_classify(params: [16]ParamDesc, count: usize, ret: ParamDesc, has_ret: bool, simd128: bool) -> ClassifyResult {
+    let mut i: usize = 0
+    while i < count {
+        if wasm32_classify_param(params[i], simd128).error != ABI_OK {
+            let mut bad = call_conv_classify(CALL_CONV_WASM_BASIC, params, 0, false)
+            bad.error = ABI_BAD_PARAM
+            bad.count = 0u8
+            return bad
+        }
+        i = i + 1
+    }
+    let sret = has_ret && wasm32_return_needs_sret(ret, simd128)
+    call_conv_classify(CALL_CONV_WASM_BASIC, params, count, sret)
+}
+
+// --- Shadow stack (AXS-WASM-004/020) ---
+
+pub fn wasm32_align_up(value: u32, align: u32) -> u32 {
+    if align <= 1u32 {
+        return value
+    }
+    ((value + align - 1u32) / align) * align
+}
+
+// Frame size F: zero stays zero (leaf functions touch no global), anything
+// else rounds up to the 16-byte stack alignment.
+pub fn wasm32_shadow_frame_bytes(raw: u32) -> u32 {
+    if raw == 0u32 {
+        return 0u32
+    }
+    wasm32_align_up(raw, WASM32_STACK_ALIGN)
+}
+
+// Offset of one address-taken local inside the frame, or -1 when the
+// alignment is not a power of two up to 16 (never a guessed offset).
+pub fn wasm32_shadow_slot_offset(cursor: u32, size: u32, align: u32) -> i64 {
+    if align == 0u32 || align > 16u32 || (align & (align - 1u32)) != 0u32 {
+        return -1i64
+    }
+    if size == 0u32 {
+        return cursor as i64
+    }
+    wasm32_align_up(cursor, align) as i64
+}
+
+// Prologue plan kinds: 0 = no global traffic, 1 = compute $fp only (leaf,
+// no call), 2 = compute $fp and publish $__stack_pointer, 3 = as 2 plus the
+// --stack-check bounds trap before writing the frame.
+pub fn wasm32_prologue_kind(frame_bytes: u32, has_call: bool, stack_check: bool) -> u8 {
+    if frame_bytes == 0u32 {
+        return 0u8
+    }
+    if stack_check {
+        return 3u8
+    }
+    if has_call {
+        return 2u8
+    }
+    1u8
+}
+
+// --- Variadics (AXS-WASM-019) ---
+
+// C promotions: narrow ints and bool to i32, f32 to f64.
+pub fn wasm32_variadic_promote(p: ParamDesc) -> ParamDesc {
+    if p.kind == PARAM_FLOAT && p.size == 4u16 {
+        return param_float(8u16)
+    }
+    if p.kind == PARAM_INT && (p.size) < 4u16 {
+        return param_int(4u16)
+    }
+    p
+}
+
+// Byte offset of a variadic argument in the va_list buffer (natural
+// alignment, minimum 4), or -1 for a shape that cannot be packed.
+pub fn wasm32_va_slot_offset(cursor: u32, p: ParamDesc) -> i64 {
+    let q = wasm32_variadic_promote(p)
+    if q.size == 0u16 {
+        return -1i64
+    }
+    let a = if (q.align) > 4u16 { q.align as u32 } else { 4u32 }
+    wasm32_align_up(cursor, a) as i64
+}
+
+pub fn wasm32_va_buffer_bytes(cursor: u32) -> u32 {
+    wasm32_shadow_frame_bytes(cursor)
+}
+
+// --- Indirect dispatch (AXS-WASM-021) ---
+
+// Slot 0 of __indirect_function_table is always null so a null FnPtr traps;
+// a valid table index is >= 1.
+pub fn wasm32_table_index_legal(index: u32) -> bool {
+    index != WASM32_NULL_SLOT
+}
+
+// dyn fat pointer: data_ptr at +0, vtable_ptr at +4 (both i32).
+pub fn wasm32_dyn_data_off() -> u32 { 0u32 }
+pub fn wasm32_dyn_vtable_off() -> u32 { WASM32_FAT_PTR_META_OFF }
+
+// Convenience constructors.
+pub fn wasm32_param_int(size: u16) -> ParamDesc { param_int(size) }
+pub fn wasm32_param_float(size: u16) -> ParamDesc { param_float(size) }
+pub fn wasm32_param_vector() -> ParamDesc { param_vector(16u16) }
+pub fn wasm32_param_aggregate(size: u16, align: u16) -> ParamDesc {
+    param_aggregate(size, align, 1u8, 1u8)
+}
+pub fn wasm32_param_i128() -> ParamDesc {
+    ParamDesc { kind: PARAM_INT, size: 16u16, align: 16u16, class0: 1u8, class1: 1u8, hfa_count: 0u8, hfa_elem_size: 0u16 }
+}
+pub fn wasm32_param_fat_ptr() -> ParamDesc {
+    param_aggregate(8u16, 4u16, 1u8, 1u8)
+}
