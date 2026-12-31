@@ -40,6 +40,12 @@ use compiler.source.span.Span
 use compiler.source.manager.SourceDatabase
 use compiler.source.manager.source_db_span_text
 use compiler.hir.hir.HirFile
+use compiler.hir.hir.HirBlock
+use compiler.hir.hir.HirExpr
+use compiler.hir.hir.HIR_EXPR_FIELD
+use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_EXPR_TUPLE_INDEX
+use compiler.hir.hir.HIR_STMT_ASSIGN
 use compiler.hir.hir.HirItem
 use compiler.hir.hir.HirType
 use compiler.hir.hir.HIR_ITEM_ENUM
@@ -148,6 +154,7 @@ use compiler.mir.mir.mir_add_local
 use compiler.mir.mir.mir_bb_at
 use compiler.mir.mir.mir_bb_id_at
 use compiler.mir.mir.mir_copy_place
+use compiler.mir.mir.mir_copy_terminator
 use compiler.mir.mir.mir_copy_stmt
 use compiler.mir.mir.mir_local_at
 use compiler.mir.mir.mir_local_id_at
@@ -167,6 +174,7 @@ use compiler.mir.mir.mir_u64_at
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
 @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 @intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
 
 // The name of the destructor trait, compared byte-wise with the last segment of every impl trait path.
@@ -1168,6 +1176,30 @@ fn drop_stmt_buf_push_view_flag(
     }
 }
 
+
+// T558o: `flag_place = const <value>;` where the flag may be a bool behind a view
+// (`(*flag_param)`) instead of a u8 local.
+fn drop_stmt_buf_push_flag_place(
+    buf: mut_view<DropStmtBuf>,
+    arena: mut_view<Arena>,
+    place: view<MirPlace>,
+    is_bool: bool,
+    bool_ty_v: u32,
+    u8_ty_v: u32,
+    value: bool
+) {
+    let slot = drop_stmt_buf_next(mut_view(*buf), mut_view(*arena));
+    unsafe {
+        mir_stmt_zero(mut_view(*slot), MIR_STMT_ASSIGN);
+        mir_copy_place(mut_view((*slot).place), place);
+        (*slot).rvalue.kind = MIR_RVALUE_USE;
+        mir_operand_zero(mut_view((*slot).rvalue.use_op), MIR_OP_CONST);
+        (*slot).rvalue.use_op.constant.ty.v = if is_bool { bool_ty_v } else { u8_ty_v };
+        (*slot).rvalue.use_op.constant.kind = if is_bool { MIR_CONST_BOOL } else { MIR_CONST_INT };
+        (*slot).rvalue.use_op.constant.val = if value { 1u64 } else { 0u64 };
+    }
+}
+
 // T599i: `counter = const <lo>;` (usize) — re-arms a range piece's drop loop.
 fn drop_stmt_buf_push_counter(
     buf: mut_view<DropStmtBuf>,
@@ -1222,6 +1254,12 @@ struct ViewDropEntry {
     place: MirPlace,
     key_proj_count: usize,
     flag_local_v: u32,
+    // T558o: where the flag lives. Ordinarily the flag local itself; for a place guarded by a
+    // hidden flag capture it is `(*flag_param)` in the closure body (bool, not u8), shared with
+    // the owner, and `entry_check` panics at body entry when it is clear (used-up closure).
+    flag_place: MirPlace,
+    flag_is_bool: bool,
+    entry_check: bool,
     // T590: a real move out of the place (not a scrutinee-holder copy) can leave a hole in a
     // `mut_view`; unwinding while its flag is clear aborts (AXS-CAP-012 rule 3).
     hole: bool,
@@ -1232,6 +1270,20 @@ struct ViewDropFlags {
     count: usize,
     cap: usize,
     u8_ty_v: u32,
+}
+
+
+fn drop_push_entry_flag(
+    buf: mut_view<DropStmtBuf>,
+    arena: mut_view<Arena>,
+    e: *mut ViewDropEntry,
+    bool_ty_v: u32,
+    u8_ty_v: u32,
+    value: bool
+) {
+    unsafe {
+        drop_stmt_buf_push_flag_place(mut_view(*buf), mut_view(*arena), view((*e).flag_place), (*e).flag_is_bool, bool_ty_v, u8_ty_v, value);
+    }
 }
 
 unsafe fn drop_view_entry_at(base: *mut ViewDropEntry, idx: usize) -> *mut ViewDropEntry {
@@ -1403,6 +1455,9 @@ fn drop_view_flags_add(
         mir_copy_place(mut_view((*slot).place), place);
         (*slot).key_proj_count = klen;
         (*slot).flag_local_v = 0u32;
+        mir_place_reset_u32(mut_view((*slot).flag_place), 0u32);
+        (*slot).flag_is_bool = false;
+        (*slot).entry_check = false;
         (*slot).hole = hole;
     }
     vdf.count = vdf.count + 1;
@@ -1732,6 +1787,40 @@ fn drop_find_exact_view_flag(body: view<MirBody>, thir: view<Thir>, vdf: view<Vi
     0u32
 }
 
+// T558o: the exact view entry for `place`, or null; adopted entries carry their flag in
+// `flag_place` (behind the hidden capture) with `flag_local_v == 0`.
+fn drop_find_exact_view_entry(body: view<MirBody>, thir: view<Thir>, vdf: view<ViewDropFlags>, place: view<MirPlace>) -> *mut ViewDropEntry {
+    if vdf.count == 0 || place.proj_count == 0 {
+        return 0 as *mut ViewDropEntry;
+    }
+    let klen = drop_view_match_len(body, thir, place);
+    if klen == 0 || klen != place.proj_count {
+        return 0 as *mut ViewDropEntry;
+    }
+    let mut i: usize = 0;
+    while i < vdf.count {
+        let e = unsafe { drop_view_entry_at(vdf.entries, i) };
+        let ek = unsafe { (*e).key_proj_count };
+        if ek == klen && (unsafe { drop_view_proj_prefix(body, view((*e).place), ek, place, klen) }) {
+            return e;
+        }
+        i = i + 1;
+    }
+    0 as *mut ViewDropEntry
+}
+
+fn drop_leaf_flag_is_bool(sdf: view<SubDropFlags>, flag_v: u32) -> bool {
+    let mut li: usize = 0;
+    while li < sdf.leaf_count {
+        let lf = unsafe { drop_sub_leaf_at(sdf.leaves, li) };
+        if (unsafe { (*lf).flag_local_v }) == flag_v {
+            return unsafe { (*lf).flag_is_bool };
+        }
+        li = li + 1;
+    }
+    false
+}
+
 fn drop_place_has_deref(place: view<MirPlace>) -> bool {
     let mut i: usize = 0;
     while i < place.proj_count {
@@ -1752,6 +1841,9 @@ fn drop_place_has_deref(place: view<MirPlace>) -> bool {
 struct SubDropLeaf {
     place: MirPlace,
     flag_local_v: u32,
+    // T558o: the flag local is the owner's bool drop-flag local shared with a closure through a
+    // hidden flag capture, not a fresh u8.
+    flag_is_bool: bool,
     // T599i: a piece leaf of a large array (`drop_enum_sub_leaves`): the elements
     // `range_lo .. range_hi` of the array at `place` without its last projection, where
     // `range_lo` is the constant index encoded in that projection. `range_hi` is 0 for an
@@ -1780,10 +1872,23 @@ struct SubDropFlags {
     leaf_count: usize,
     leaf_cap: usize,
     u8_ty_v: u32,
+    bool_ty_v: u32,
 }
 
 unsafe fn drop_sub_root_at(base: *mut SubDropRoot, idx: usize) -> *mut SubDropRoot {
     ((base as usize) + mir_mul_usize(idx, size_of<SubDropRoot>())) as *mut SubDropRoot
+}
+
+
+fn drop_push_leaf_flag(
+    buf: mut_view<DropStmtBuf>,
+    arena: mut_view<Arena>,
+    lf: *mut SubDropLeaf,
+    sdf: view<SubDropFlags>,
+    value: bool
+) {
+    let fp = mir_local_place(unsafe { (*lf).flag_local_v });
+    drop_stmt_buf_push_flag_place(mut_view(*buf), mut_view(*arena), view(fp), unsafe { (*lf).flag_is_bool }, sdf.bool_ty_v, sdf.u8_ty_v, value);
 }
 
 unsafe fn drop_sub_leaf_at(base: *mut SubDropLeaf, idx: usize) -> *mut SubDropLeaf {
@@ -1983,6 +2088,7 @@ fn drop_sub_add_leaf(sdf: mut_view<SubDropFlags>, arena: mut_view<Arena>, place:
     unsafe {
         mir_copy_place(mut_view((*slot).place), place);
         (*slot).flag_local_v = 0u32;
+        (*slot).flag_is_bool = false;
         (*slot).range_hi = range_hi;
         (*slot).counter_local_v = 0u32;
         (*slot).piece_only = piece_only;
@@ -2487,7 +2593,8 @@ fn drop_collect_sub_flags(
     cache: *mut DropNeedsCache,
     orig_local_count: usize,
     sdf: mut_view<SubDropFlags>,
-    arena: mut_view<Arena>
+    arena: mut_view<Arena>,
+    adopts: view<DropFlagAdopts>
 ) {
     if orig_local_count <= 1 {
         return;
@@ -2500,6 +2607,17 @@ fn drop_collect_sub_flags(
             *(needs_sub + z) = 0u8;
         }
         z = z + 1;
+    }
+    // T558o: a guarded member place (`h.v`) needs its leaf even when this body only borrows it.
+    let mut ai: usize = 0;
+    while ai < adopts.count {
+        let a = unsafe { drop_adopt_at(adopts.items, ai) };
+        let lv = (unsafe { (*a).place.local.v }) as usize;
+        if lv > 0 && lv < orig_local_count && (unsafe { (*a).place.proj_count }) > 0 &&
+           !(unsafe { drop_place_has_deref(view((*a).place)) }) {
+            unsafe { *(needs_sub + lv) = 1u8; }
+        }
+        ai = ai + 1;
     }
     let mut b: usize = 0;
     while b < body.bb_count {
@@ -2621,9 +2739,11 @@ pub fn mir_drop_sub_leaf_counts(
         leaf_count: 0,
         leaf_cap: 0,
         u8_ty_v: thir.interner.t_u8.v,
+        bool_ty_v: thir.interner.t_bool.v,
     };
     // T599i: the async state layout and cancellation glue walk the per-element tree.
-    drop_collect_sub_flags(false, body, thir, hir, db, str_in, cache, n, mut_view(sdf), mut_view(*arena));
+    let no_adopts = DropFlagAdopts { items: 0 as *mut DropFlagAdopt, count: 0, cap: 0 };
+    drop_collect_sub_flags(false, body, thir, hir, db, str_in, cache, n, mut_view(sdf), mut_view(*arena), view(no_adopts));
     let mut ri: usize = 0;
     while ri < sdf.root_count {
         let r = unsafe { drop_sub_root_at(sdf.roots, ri) };
@@ -2674,7 +2794,7 @@ fn drop_sub_set_for_place(
         while li < end {
             let lf = unsafe { drop_sub_leaf_at(sdf.leaves, li) };
             if !(unsafe { (*lf).piece_only }) {
-                drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, sdf.u8_ty_v, val);
+                drop_push_leaf_flag(mut_view(*buf), mut_view(*arena), lf, sdf, val);
                 if val && (unsafe { (*lf).counter_local_v }) != 0u32 {
                     drop_stmt_buf_push_counter(mut_view(*buf), mut_view(*arena), unsafe { (*lf).counter_local_v }, thir.interner.t_usize.v, drop_leaf_range_lo(lf));
                 }
@@ -2697,7 +2817,7 @@ fn drop_sub_set_for_place(
             let lpc = unsafe { (*lf).place.proj_count };
             if !(unsafe { (*lf).piece_only }) &&
                (unsafe { drop_sub_proj_prefix(body, place, pc, view((*lf).place), lpc) }) {
-                drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, sdf.u8_ty_v, true);
+                drop_push_leaf_flag(mut_view(*buf), mut_view(*arena), lf, sdf, true);
                 if (unsafe { (*lf).counter_local_v }) != 0u32 {
                     drop_stmt_buf_push_counter(mut_view(*buf), mut_view(*arena), unsafe { (*lf).counter_local_v }, thir.interner.t_usize.v, drop_leaf_range_lo(lf));
                 }
@@ -2715,7 +2835,7 @@ fn drop_sub_set_for_place(
             let lpc = unsafe { (*lf).place.proj_count };
             if !(unsafe { (*lf).piece_only }) &&
                (unsafe { drop_sub_proj_overlap(body, place, klen, view((*lf).place), lpc) }) {
-                drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, sdf.u8_ty_v, false);
+                drop_push_leaf_flag(mut_view(*buf), mut_view(*arena), lf, sdf, false);
             }
             li = li + 1;
         }
@@ -2769,7 +2889,7 @@ fn drop_visit_operand(
                     let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                     let ek = unsafe { (*e).key_proj_count };
                     if unsafe { drop_view_proj_prefix(body, view(op.place), klen, view((*e).place), ek) } {
-                        drop_stmt_buf_push_view_flag(mut_view(*buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, false);
+                        drop_push_entry_flag(mut_view(*buf), mut_view(*arena), e, df.bool_ty_v, vdf.u8_ty_v, false);
                     }
                     vi = vi + 1;
                 }
@@ -3289,7 +3409,7 @@ fn drop_rewrite_block(
                 while vi < vdf.count {
                     let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                     if (unsafe { (*e).place.local.v }) == call_init_local_v {
-                        drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, true);
+                        drop_push_entry_flag(mut_view(buf), mut_view(*arena), e, df.bool_ty_v, vdf.u8_ty_v, true);
                     }
                     vi = vi + 1;
                 }
@@ -3301,7 +3421,7 @@ fn drop_rewrite_block(
                         let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                         let ek = unsafe { (*e).key_proj_count };
                         if unsafe { drop_view_proj_prefix(view(*body), view((*pred_bb).terminator.destination), klen, view((*e).place), ek) } {
-                            drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, true);
+                            drop_push_entry_flag(mut_view(buf), mut_view(*arena), e, df.bool_ty_v, vdf.u8_ty_v, true);
                         }
                         vi = vi + 1;
                     }
@@ -3351,7 +3471,7 @@ fn drop_rewrite_block(
                     while vi < vdf.count {
                         let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                         if (unsafe { (*e).place.local.v }) == dest_v {
-                            drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, true);
+                            drop_push_entry_flag(mut_view(buf), mut_view(*arena), e, df.bool_ty_v, vdf.u8_ty_v, true);
                         }
                         vi = vi + 1;
                     }
@@ -3363,7 +3483,7 @@ fn drop_rewrite_block(
                             let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
                             let ek = unsafe { (*e).key_proj_count };
                             if unsafe { drop_view_proj_prefix(view(*body), view((*stmt).place), klen, view((*e).place), ek) } {
-                                drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*e).flag_local_v }, vdf.u8_ty_v, true);
+                                drop_push_entry_flag(mut_view(buf), mut_view(*arena), e, df.bool_ty_v, vdf.u8_ty_v, true);
                             }
                             vi = vi + 1;
                         }
@@ -4327,6 +4447,52 @@ fn drop_expand_block(
             is_view_flag = true;
         }
     }
+    // T558o: an adopted flag is a shared `bool`, possibly behind the hidden capture
+    // (`(*_flag)`); the gate switch needs a local, so load it into a temp in this block and
+    // clear through the flag place itself.
+    let mut flag_is_bool = false;
+    let mut flag_place = mir_local_place(0u32);
+    let mut has_flag_place = false;
+    if vdf.count > 0 {
+        let ve = drop_find_exact_view_entry(view(*body), view(*thir), vdf, view(place));
+        if (ve as usize) != 0 && (unsafe { (*ve).flag_is_bool }) {
+            flag_is_bool = true;
+            unsafe { mir_copy_place(mut_view(flag_place), view((*ve).flag_place)); }
+            has_flag_place = true;
+            if flag_place.proj_count == 0 {
+                flag = flag_place.local.v;
+                is_view_flag = true;
+            } else {
+                let tmp = drop_new_local(mut_view(*body), mut_view(*arena), thir.interner.t_bool.v, false);
+                let bb_now = unsafe { mir_bb_at(body.bbs, bb_idx) };
+                let old_sc = unsafe { (*bb_now).stmt_count };
+                let new_stmts = arena_alloc_raw(mut_view(*arena), mir_mul_usize(old_sc + 1, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+                let mut si: usize = 0;
+                while si < old_sc {
+                    let src_st: *const MirStmt = unsafe { mir_stmt_at((*bb_now).stmts, si) as *const MirStmt };
+                    let dst_st = unsafe { mir_stmt_at(new_stmts, si) };
+                    unsafe { ptr_copy_nonoverlapping(src_st, dst_st, 1); }
+                    si = si + 1;
+                }
+                let load_st = unsafe { mir_stmt_at(new_stmts, old_sc) };
+                unsafe { mir_stmt_zero(mut_view(*load_st), MIR_STMT_ASSIGN); }
+                unsafe {
+                    mir_place_reset_u32(mut_view((*load_st).place), tmp.v);
+                    (*load_st).rvalue.kind = MIR_RVALUE_USE;
+                    mir_operand_zero(mut_view((*load_st).rvalue.use_op), MIR_OP_COPY);
+                    mir_copy_place(mut_view((*load_st).rvalue.use_op.place), view(flag_place));
+                    (*bb_now).stmts = new_stmts;
+                    (*bb_now).stmt_count = old_sc + 1;
+                    (*bb_now).stmt_cap = old_sc + 1;
+                }
+                flag = tmp.v;
+                is_view_flag = true;
+            }
+        }
+    }
+    if !flag_is_bool && is_view_flag && sdf.root_count > 0 && drop_leaf_flag_is_bool(sdf, flag) {
+        flag_is_bool = true;
+    }
 
     let ty = mir_drop_place_type(view(*body), view(*thir), view(place));
     let t = drop_type_get(view(*thir), TypeId { v: ty.v });
@@ -4587,7 +4753,10 @@ fn drop_expand_block(
         let clear_ptr = unsafe { mir_bb_at(body.bbs, clear_bb.v as usize) };
         let clear_stmts = arena_alloc_raw(mut_view(*arena), size_of<MirStmt>(), align_of<MirStmt>()) as *mut MirStmt;
         unsafe {
-            if is_view_flag {
+            if flag_is_bool && has_flag_place {
+                drop_init_flag_assign(mut_view(*clear_stmts), flag_place.local.v, thir.interner.t_bool.v, false);
+                mir_copy_place(mut_view((*clear_stmts).place), view(flag_place));
+            } else if is_view_flag && !flag_is_bool {
                 drop_init_view_flag_assign(mut_view(*clear_stmts), flag, thir.interner.t_u8.v, false);
             } else {
                 drop_init_flag_assign(mut_view(*clear_stmts), flag, thir.interner.t_bool.v, false);
@@ -4899,10 +5068,586 @@ fn drop_coalesce_inplace(body: mut_view<MirBody>, afm: view<AsyncFlagMap>, arena
 // Entry point (port of ax_mir_drop_elaborate)
 // =================================================================================================
 
+
+// T558o: a hidden flag capture guards one captured place with a bool flag shared between the
+// owner and the closure body. Adoption records say which place a flag guards in this body:
+// in the closure body itself (from the closure type: capture `r` is guarded by flag capture
+// `f`, places `(*_r)` / `(*_f)`, with an entry check), and at each closure construction in the
+// owner (from the environment aggregate: the real capture operand borrows the guarded place,
+// the flag operand borrows the flag local or the enclosing `(*_f)`).
+struct DropFlagAdopt {
+    place: MirPlace,
+    flag_place: MirPlace,
+    entry_check: bool,
+}
+
+struct DropFlagAdopts {
+    items: *mut DropFlagAdopt,
+    count: usize,
+    cap: usize,
+}
+
+unsafe fn drop_adopt_at(base: *mut DropFlagAdopt, idx: usize) -> *mut DropFlagAdopt {
+    ((base as usize) + mir_mul_usize(idx, size_of<DropFlagAdopt>())) as *mut DropFlagAdopt
+}
+
+fn drop_adopt_push(adopts: mut_view<DropFlagAdopts>, arena: mut_view<Arena>, place: view<MirPlace>, flag_place: view<MirPlace>, entry_check: bool) {
+    let mut i: usize = 0;
+    while i < adopts.count {
+        let a = unsafe { drop_adopt_at(adopts.items, i) };
+        if (unsafe { (*a).place.local.v }) == place.local.v &&
+           (unsafe { (*a).place.proj_count }) == place.proj_count &&
+           (unsafe { (*a).flag_place.local.v }) == flag_place.local.v &&
+           (unsafe { (*a).flag_place.proj_count }) == flag_place.proj_count &&
+           (unsafe { (*a).entry_check }) == entry_check {
+            return;
+        }
+        i = i + 1;
+    }
+    if adopts.count >= adopts.cap {
+        let new_cap: usize = if adopts.cap == 0 { 4 } else { adopts.cap + adopts.cap };
+        let new_arr = arena_alloc_raw(mut_view(*arena), mir_mul_usize(new_cap, size_of<DropFlagAdopt>()), align_of<DropFlagAdopt>()) as *mut DropFlagAdopt;
+        if adopts.count > 0 && (adopts.items as usize) != 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(adopts.items as *const u8, new_arr as *mut u8, mir_mul_usize(adopts.count, size_of<DropFlagAdopt>()));
+            }
+        }
+        adopts.items = new_arr;
+        adopts.cap = new_cap;
+    }
+    let slot = unsafe { drop_adopt_at(adopts.items, adopts.count) };
+    unsafe {
+        mir_copy_place(mut_view((*slot).place), place);
+        mir_copy_place(mut_view((*slot).flag_place), flag_place);
+        (*slot).entry_check = entry_check;
+    }
+    adopts.count = adopts.count + 1;
+}
+
+// T558o: the member place a refill assigns inside the closure (`h.v = step(h.v)` guards
+// `h.v`, not the whole captured `h`, so the sibling fields still drop on unwind). Scans the
+// closure definition for assignments whose destination is rooted at the captured symbol and
+// pushes one adoption per distinct member place; returns how many were pushed.
+struct DropSuffixCtx {
+    thir: *const Thir,
+    arena: *mut Arena,
+    adopts: *mut DropFlagAdopts,
+    base: MirPlace,
+    flag_place: MirPlace,
+    owner_v: u32,
+    base_ty_v: u32,
+    pushed: usize,
+}
+
+fn drop_suffix_place(ctx: mut_view<DropSuffixCtx>, left: *const HirExpr) {
+    // Collect the projection chain, outermost last.
+    let mut names: [8]StrId = [StrId { v: 0u32 }; 8];
+    let mut kinds: [8]u8 = [0u8; 8];
+    let mut idxs: [8]u32 = [0u32; 8];
+    let mut depth: usize = 0;
+    let mut cur: *const HirExpr = left;
+    while (cur as usize) != 0 && depth < 8 {
+        let k = unsafe { (*cur).kind };
+        if k == HIR_EXPR_FIELD {
+            names[depth] = unsafe { (*cur).name };
+            kinds[depth] = MIR_PROJ_FIELD;
+            depth = depth + 1;
+            cur = unsafe { (*cur).base as *const HirExpr };
+        } else if k == HIR_EXPR_TUPLE_INDEX {
+            idxs[depth] = unsafe { (*cur).tuple_index };
+            kinds[depth] = MIR_PROJ_FIELD;
+            depth = depth + 1;
+            cur = unsafe { (*cur).base as *const HirExpr };
+        } else {
+            break;
+        }
+    }
+    if (cur as usize) == 0 || (unsafe { (*cur).kind }) != HIR_EXPR_PATH ||
+       (unsafe { (*cur).path.symbol.v }) != ctx.owner_v {
+        return;
+    }
+    let mut place = mir_local_place(0u32);
+    unsafe { mir_copy_place(mut_view(place), view(ctx.base)); }
+    let mut ty_v = ctx.base_ty_v;
+    let mut i: usize = depth;
+    while i > 0 {
+        i = i - 1;
+        let t = drop_type_get(unsafe { view(*ctx.thir) }, TypeId { v: ty_v });
+        if (t as usize) == 0 {
+            return;
+        }
+        let mut field_idx = idxs[i];
+        if names[i].v != 0u32 {
+            let def = unsafe { (*t).def };
+            if (def as usize) == 0 {
+                return;
+            }
+            let mut fd = unsafe { (*def).struct_fields };
+            let mut fi: u32 = 0u32;
+            let mut found = false;
+            while (fd as usize) != 0 {
+                if (unsafe { (*fd).name.v }) == names[i].v {
+                    field_idx = fi;
+                    found = true;
+                    break;
+                }
+                fi = fi + 1u32;
+                fd = unsafe { (*fd).next };
+            }
+            if !found {
+                return;
+            }
+        }
+        if (field_idx as usize) >= (unsafe { (*t).field_count }) {
+            return;
+        }
+        ty_v = drop_field_type(unsafe { (*t).fields }, field_idx as usize).v;
+        place = drop_place_with_proj(unsafe { mut_view(*ctx.arena) }, view(place), MIR_PROJ_FIELD, field_idx);
+    }
+    let before = unsafe { (*ctx.adopts).count };
+    unsafe {
+        drop_adopt_push(mut_view(*ctx.adopts), mut_view(*ctx.arena), view(place), view(ctx.flag_place), false);
+    }
+    if (unsafe { (*ctx.adopts).count }) > before {
+        ctx.pushed = ctx.pushed + 1;
+    }
+}
+
+fn drop_suffix_expr(ctx: mut_view<DropSuffixCtx>, e: *const HirExpr, depth: usize) {
+    if (e as usize) == 0 || depth > 64 {
+        return;
+    }
+    let mut cur: *const HirExpr = e;
+    while (cur as usize) != 0 {
+        unsafe {
+            if ((*cur).block as usize) != 0 {
+                drop_suffix_block(mut_view(*ctx), (*cur).block as *const HirBlock, depth + 1);
+            }
+            drop_suffix_expr(mut_view(*ctx), (*cur).elems as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).count_expr as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).cond as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).else_branch as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).iter as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).inner as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).body as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).start_expr as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).end_expr as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).left as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).right as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).base as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).callee as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).args as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).receiver as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*cur).index_arg as *const HirExpr, depth + 1);
+            let mut fi = (*cur).fields;
+            while (fi as usize) != 0 {
+                drop_suffix_expr(mut_view(*ctx), (*fi).expr as *const HirExpr, depth + 1);
+                fi = (*fi).next;
+            }
+            let mut arm = (*cur).arms;
+            while (arm as usize) != 0 {
+                drop_suffix_expr(mut_view(*ctx), (*arm).guard as *const HirExpr, depth + 1);
+                drop_suffix_expr(mut_view(*ctx), (*arm).body as *const HirExpr, depth + 1);
+                arm = (*arm).next;
+            }
+            cur = (*cur).next as *const HirExpr;
+        }
+    }
+}
+
+fn drop_suffix_block(ctx: mut_view<DropSuffixCtx>, blk: *const HirBlock, depth: usize) {
+    if (blk as usize) == 0 || depth > 64 {
+        return;
+    }
+    let mut st = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        unsafe {
+            if (*st).kind == HIR_STMT_ASSIGN && ((*st).left as usize) != 0 {
+                drop_suffix_place(mut_view(*ctx), (*st).left as *const HirExpr);
+            }
+            drop_suffix_expr(mut_view(*ctx), (*st).expr as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*st).left as *const HirExpr, depth + 1);
+            drop_suffix_expr(mut_view(*ctx), (*st).right as *const HirExpr, depth + 1);
+            if ((*st).else_block as usize) != 0 {
+                drop_suffix_block(mut_view(*ctx), (*st).else_block as *const HirBlock, depth + 1);
+            }
+            st = (*st).next;
+        }
+    }
+}
+
+// The flag captures of closure type `t`, paired with the real capture each guards.
+fn drop_adopt_from_closure_type(
+    body: view<MirBody>,
+    thir: view<Thir>,
+    t: *const AxType,
+    arena: mut_view<Arena>,
+    adopts: mut_view<DropFlagAdopts>,
+    entry_check: bool,
+    guarded: *mut MirPlace,
+    flags: *mut MirPlace,
+    pair_count: usize
+) {
+    let n = unsafe { (*t).capture_count };
+    let mut f: usize = 0;
+    while f < n {
+        let fsym = unsafe { (*capture_at((*t).captures, f)).sym.v };
+        if (fsym & 0x80000000u32) != 0u32 {
+            let owner_v = fsym & 0x7fffffffu32;
+            let mut r: usize = 0;
+            while r < n {
+                if (unsafe { (*capture_at((*t).captures, r)).sym.v }) == owner_v {
+                    if entry_check {
+                        let rp = mir_local_place((r + 1) as u32);
+                        let fp = mir_local_place((f + 1) as u32);
+                        let guarded_pl = drop_place_with_proj(mut_view(*arena), view(rp), MIR_PROJ_DEREF, 0u32);
+                        let flag_pl = drop_place_with_proj(mut_view(*arena), view(fp), MIR_PROJ_DEREF, 0u32);
+                        drop_adopt_push(mut_view(*adopts), mut_view(*arena), view(guarded_pl), view(flag_pl), true);
+                    } else if r < pair_count && f < pair_count {
+                        let gp: *mut MirPlace = ((guarded as usize) + mir_mul_usize(r, size_of<MirPlace>())) as *mut MirPlace;
+                        let flp: *mut MirPlace = ((flags as usize) + mir_mul_usize(f, size_of<MirPlace>())) as *mut MirPlace;
+                        if (unsafe { (*gp).local.v }) != 0u32 && (unsafe { (*flp).local.v }) != 0u32 {
+                            let cap_ty_v = unsafe { (*capture_at((*t).captures, r)).ty.v };
+                            let cap_t = drop_type_get(thir, TypeId { v: cap_ty_v });
+                            let base_ty_v = if (cap_t as usize) != 0 && ((unsafe { (*cap_t).kind }) == TY_VIEW || (unsafe { (*cap_t).kind }) == TY_MUT_VIEW) {
+                                unsafe { (*cap_t).pointee.v }
+                            } else {
+                                cap_ty_v
+                            };
+                            let mut ctx = DropSuffixCtx {
+                                thir: unsafe { address_of(*thir) as *const Thir },
+                                arena: unsafe { address_of_mut(*arena) },
+                                adopts: unsafe { address_of_mut(*adopts) },
+                                base: unsafe { *gp },
+                                flag_place: unsafe { *flp },
+                                owner_v: owner_v,
+                                base_ty_v: base_ty_v,
+                                pushed: 0,
+                            };
+                            let def = unsafe { (*t).def };
+                            if (def as usize) != 0 && (unsafe { (*def).body as usize }) != 0 {
+                                drop_suffix_block(mut_view(ctx), unsafe { (*def).body as *const HirBlock }, 0);
+                            }
+                            if ctx.pushed == 0 {
+                                unsafe {
+                                    drop_adopt_push(mut_view(*adopts), mut_view(*arena), view(*gp), view(*flp), false);
+                                }
+                            }
+                        }
+                    }
+                }
+                r = r + 1;
+            }
+        }
+        f = f + 1;
+    }
+}
+
+fn drop_collect_flag_adopts(body: view<MirBody>, thir: view<Thir>, arena: mut_view<Arena>) -> DropFlagAdopts {
+    let mut adopts = DropFlagAdopts { items: 0 as *mut DropFlagAdopt, count: 0, cap: 0 };
+    // This body is a closure body with flag captures.
+    if body.sym.v != 0u32 {
+        let mut id_v: u32 = 1u32;
+        while (id_v as usize) <= thir.interner.len {
+            let t = drop_type_get(thir, TypeId { v: id_v });
+            if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE &&
+               (unsafe { (*t).fn_sym }) == body.sym.v {
+                drop_adopt_from_closure_type(body, thir, t as *const AxType, mut_view(*arena), mut_view(adopts), true, 0 as *mut MirPlace, 0 as *mut MirPlace, 0);
+                break;
+            }
+            id_v = id_v + 1u32;
+        }
+    }
+    // Closure constructions in this body: map each borrow temp to the place it borrows, then
+    // read the environment aggregates.
+    let lc = body.local_count;
+    if lc == 0 || body.bb_count == 0 {
+        return adopts;
+    }
+    let borrows = arena_alloc_raw(mut_view(*arena), mir_mul_usize(lc + 1, size_of<MirPlace>()), align_of<MirPlace>()) as *mut MirPlace;
+    let mut z: usize = 0;
+    while z <= lc {
+        let slot: *mut MirPlace = ((borrows as usize) + mir_mul_usize(z, size_of<MirPlace>())) as *mut MirPlace;
+        unsafe { mir_place_reset_u32(mut_view(*slot), 0u32); }
+        z = z + 1;
+    }
+    let mut b: usize = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut si: usize = 0;
+        while si < sc {
+            let stmt = unsafe { mir_stmt_at((*bb).stmts, si) };
+            if (unsafe { (*stmt).kind }) == MIR_STMT_ASSIGN &&
+               (unsafe { (*stmt).rvalue.kind }) == MIR_RVALUE_REF &&
+               (unsafe { (*stmt).place.proj_count }) == 0 {
+                let lv = (unsafe { (*stmt).place.local.v }) as usize;
+                if lv <= lc {
+                    let slot: *mut MirPlace = ((borrows as usize) + mir_mul_usize(lv, size_of<MirPlace>())) as *mut MirPlace;
+                    unsafe { mir_copy_place(mut_view(*slot), view((*stmt).rvalue.place)); }
+                }
+            }
+            si = si + 1;
+        }
+        b = b + 1;
+    }
+    b = 0;
+    while b < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, b) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut si: usize = 0;
+        while si < sc {
+            let stmt = unsafe { mir_stmt_at((*bb).stmts, si) };
+            if (unsafe { (*stmt).kind }) == MIR_STMT_ASSIGN &&
+               (unsafe { (*stmt).rvalue.kind }) == MIR_RVALUE_AGGREGATE {
+                let dest_ty = unsafe { mir_drop_place_type(body, thir, view((*stmt).place)) };
+                let t = drop_type_get(thir, TypeId { v: dest_ty.v });
+                if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE {
+                    let n = unsafe { (*t).capture_count };
+                    let oc = unsafe { (*stmt).rvalue.operand_count };
+                    if n > 0 && oc == n + 1 {
+                        let places = arena_alloc_raw(mut_view(*arena), mir_mul_usize(n, size_of<MirPlace>()), align_of<MirPlace>()) as *mut MirPlace;
+                        let mut i: usize = 0;
+                        while i < n {
+                            let slot: *mut MirPlace = ((places as usize) + mir_mul_usize(i, size_of<MirPlace>())) as *mut MirPlace;
+                            unsafe { mir_place_reset_u32(mut_view(*slot), 0u32); }
+                            let op = unsafe { mir_op_at((*stmt).rvalue.operands, i + 1) };
+                            if (unsafe { (*op).place.proj_count }) == 0 {
+                                let lv = (unsafe { (*op).place.local.v }) as usize;
+                                if lv <= lc {
+                                    let src: *mut MirPlace = ((borrows as usize) + mir_mul_usize(lv, size_of<MirPlace>())) as *mut MirPlace;
+                                    unsafe { mir_copy_place(mut_view(*slot), view(*src)); }
+                                }
+                            }
+                            i = i + 1;
+                        }
+                        drop_adopt_from_closure_type(body, thir, t as *const AxType, mut_view(*arena), mut_view(adopts), false, places, places, n);
+                    }
+                }
+            }
+            si = si + 1;
+        }
+        b = b + 1;
+    }
+    adopts
+}
+
+// T558o: at closure entry, a clear flag means a caught panic left the captured place empty:
+// the closure counts as used up and calling it panics before touching any capture.
+fn drop_insert_entry_checks(body: mut_view<MirBody>, vdf: view<ViewDropFlags>, arena: mut_view<Arena>) {
+    let mut checks: usize = 0;
+    let mut vi: usize = 0;
+    while vi < vdf.count {
+        let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
+        if unsafe { (*e).entry_check } {
+            checks = checks + 1;
+        }
+        vi = vi + 1;
+    }
+    if checks == 0 || body.bb_count == 0 {
+        return;
+    }
+    // Keep the drop-flag initialisation at the top of bb0 (the verifier requires it there);
+    // the entry checks go between those leading const assigns and the rest of the block.
+    let orig_bb = mir_add_bb(mut_view(*body), mut_view(*arena), false);
+    let bb0 = unsafe { mir_bb_at(body.bbs, 0) };
+    let obb = unsafe { mir_bb_at(body.bbs, orig_bb.v as usize) };
+    let total_sc = unsafe { (*bb0).stmt_count };
+    let mut lead: usize = 0;
+    while lead < total_sc {
+        let st = unsafe { mir_stmt_at((*bb0).stmts, lead) };
+        let is_init = (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+            (unsafe { (*st).place.proj_count }) == 0 &&
+            (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_USE &&
+            (unsafe { (*st).rvalue.use_op.kind }) == MIR_OP_CONST;
+        if !is_init {
+            break;
+        }
+        lead = lead + 1;
+    }
+    unsafe {
+        if lead < total_sc {
+            let rest = arena_alloc_raw(mut_view(*arena), mir_mul_usize(total_sc - lead, size_of<MirStmt>()), align_of<MirStmt>()) as *mut MirStmt;
+            let mut ri: usize = 0;
+            while ri < total_sc - lead {
+                let src_st: *const MirStmt = mir_stmt_at((*bb0).stmts, lead + ri) as *const MirStmt;
+                let dst_st = mir_stmt_at(rest, ri);
+                ptr_copy_nonoverlapping(src_st, dst_st, 1);
+                ri = ri + 1;
+            }
+            (*obb).stmts = rest;
+            (*obb).stmt_count = total_sc - lead;
+            (*obb).stmt_cap = total_sc - lead;
+            (*bb0).stmt_count = lead;
+            (*bb0).stmt_cap = lead;
+        } else {
+            (*obb).stmts = 0 as *mut MirStmt;
+            (*obb).stmt_count = 0;
+            (*obb).stmt_cap = 0;
+        }
+        mir_copy_terminator(mut_view((*obb).terminator), view((*bb0).terminator));
+        (*obb).has_terminator = (*bb0).has_terminator;
+    }
+    let msg = "closure is used up: a captured value was moved out by a panicking call";
+    let msg_len = len(msg);
+    let msg_ptr0: *const u8 = unsafe { *(address_of(msg) as *const *const u8) };
+    let msg_buf = arena_alloc_raw(mut_view(*arena), msg_len + 1, 1);
+    let mut mi: usize = 0;
+    while mi < msg_len {
+        unsafe { *(msg_buf + mi) = *(msg_ptr0 + mi); }
+        mi = mi + 1;
+    }
+    unsafe { *(msg_buf + msg_len) = 0u8; }
+    let first_bb = mir_add_bb(mut_view(*body), mut_view(*arena), false);
+    drop_set_goto(mut_view(*body), 0, first_bb.v);
+    let mut cur_v: u32 = first_bb.v;
+    vi = 0;
+    while vi < vdf.count {
+        let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
+        if unsafe { (*e).entry_check } {
+            checks = checks - 1;
+            let target_v = if checks == 0 {
+                orig_bb.v
+            } else {
+                mir_add_bb(mut_view(*body), mut_view(*arena), false).v
+            };
+            let bb = unsafe { mir_bb_at(body.bbs, cur_v as usize) };
+            unsafe {
+                mir_term_zero(mut_view((*bb).terminator), MIR_TERM_ASSERT);
+                (*bb).terminator.span.file.v = body.span.file.v;
+                (*bb).terminator.span.start = body.span.start;
+                (*bb).terminator.span.end = body.span.end;
+                mir_operand_zero(mut_view((*bb).terminator.cond), MIR_OP_COPY);
+                mir_copy_place(mut_view((*bb).terminator.cond.place), view((*e).flag_place));
+                (*bb).terminator.expected = true;
+                (*bb).terminator.msg_ptr = msg_buf as *const u8;
+                (*bb).terminator.msg_len = msg_len;
+                (*bb).terminator.assert_target.v = target_v;
+                (*bb).terminator.assert_unwind.v = 0u32;
+                (*bb).has_terminator = true;
+            }
+            cur_v = target_v;
+        }
+        vi = vi + 1;
+    }
+}
+
+
+fn drop_adopt_whole_flag(adopts: view<DropFlagAdopts>, local_v: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < adopts.count {
+        let a = unsafe { drop_adopt_at(adopts.items, i) };
+        if (unsafe { (*a).place.local.v }) == local_v &&
+           (unsafe { (*a).place.proj_count }) == 0 &&
+           (unsafe { (*a).flag_place.proj_count }) == 0 {
+            return unsafe { (*a).flag_place.local.v };
+        }
+        i = i + 1;
+    }
+    0u32
+}
+
+fn drop_adopt_for_view_entry(body: view<MirBody>, adopts: view<DropFlagAdopts>, e: *mut ViewDropEntry) -> *mut DropFlagAdopt {
+    let ek = unsafe { (*e).key_proj_count };
+    let mut i: usize = 0;
+    while i < adopts.count {
+        let a = unsafe { drop_adopt_at(adopts.items, i) };
+        let apc = unsafe { (*a).place.proj_count };
+        if apc > 0 && apc <= ek &&
+           (unsafe { drop_view_proj_prefix(body, view((*a).place), apc, view((*e).place), ek) }) {
+            return a;
+        }
+        i = i + 1;
+    }
+    0 as *mut DropFlagAdopt
+}
+
 // Elaborates the drops of one MIR body in place. `db` may be null (destructor impls are then
 // matched on interned names); new blocks, locals, statements and projections are allocated in
 // `arena`; new types (`mut_view<T>` destructor arguments, the bare `fn` callee type) are interned
 // into `thir`.
+// T558o: rewrite every reference to local `from_v` in the body to `to_v` (used when an
+// adopted flag local is moved to the tail so the verifier's bb0 prolog matching sees it
+// among the created drop flags).
+fn drop_rewrite_local_place(place: mut_view<MirPlace>, from_v: u32, to_v: u32) {
+    if place.local.v == from_v {
+        place.local.v = to_v;
+    }
+    let mut i: usize = 0;
+    while i < place.proj_count {
+        let pr = unsafe { mir_proj_at(place.projs, i) };
+        unsafe {
+            if (*pr).index_local.v == from_v {
+                (*pr).index_local.v = to_v;
+            }
+            if (*pr).from_local.v == from_v {
+                (*pr).from_local.v = to_v;
+            }
+            if (*pr).to_local.v == from_v {
+                (*pr).to_local.v = to_v;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn drop_rewrite_local_op(op: mut_view<MirOperand>, from_v: u32, to_v: u32) {
+    drop_rewrite_local_place(mut_view(op.place), from_v, to_v);
+}
+
+fn drop_rewrite_local(body: mut_view<MirBody>, from_v: u32, to_v: u32) {
+    let mut bi: usize = 0;
+    while bi < body.bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, bi) };
+        let sc = unsafe { (*bb).stmt_count };
+        let mut si: usize = 0;
+        while si < sc {
+            let st = unsafe { mir_stmt_at((*bb).stmts, si) };
+            unsafe {
+                drop_rewrite_local_place(mut_view((*st).place), from_v, to_v);
+                if (*st).storage_local.v == from_v {
+                    (*st).storage_local.v = to_v;
+                }
+                drop_rewrite_local_op(mut_view((*st).rvalue.use_op), from_v, to_v);
+                drop_rewrite_local_op(mut_view((*st).rvalue.lhs), from_v, to_v);
+                drop_rewrite_local_op(mut_view((*st).rvalue.rhs), from_v, to_v);
+                drop_rewrite_local_place(mut_view((*st).rvalue.place), from_v, to_v);
+                let oc = (*st).rvalue.operand_count;
+                let mut oi: usize = 0;
+                while oi < oc {
+                    let op = mir_op_at((*st).rvalue.operands, oi);
+                    drop_rewrite_local_op(mut_view(*op), from_v, to_v);
+                    oi = oi + 1;
+                }
+                if ((*st).rvalue.repeat_count_op as usize) != 0 {
+                    drop_rewrite_local_op(mut_view(*(*st).rvalue.repeat_count_op), from_v, to_v);
+                }
+            }
+            si = si + 1;
+        }
+        if unsafe { (*bb).has_terminator } {
+            unsafe {
+                drop_rewrite_local_op(mut_view((*bb).terminator.discr), from_v, to_v);
+                drop_rewrite_local_op(mut_view((*bb).terminator.func), from_v, to_v);
+                drop_rewrite_local_op(mut_view((*bb).terminator.cond), from_v, to_v);
+                drop_rewrite_local_place(mut_view((*bb).terminator.drop_place), from_v, to_v);
+                drop_rewrite_local_place(mut_view((*bb).terminator.destination), from_v, to_v);
+                if (*bb).terminator.drop_flag == from_v {
+                    (*bb).terminator.drop_flag = to_v;
+                }
+                let ac = (*bb).terminator.arg_count;
+                let mut ai: usize = 0;
+                while ai < ac {
+                    let op = mir_op_at((*bb).terminator.args, ai);
+                    drop_rewrite_local_op(mut_view(*op), from_v, to_v);
+                    ai = ai + 1;
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+}
+
 pub fn mir_drop_elaborate(
     body: mut_view<MirBody>,
     thir: mut_view<Thir>,
@@ -4921,6 +5666,8 @@ pub fn mir_drop_elaborate(
     let orig_local_count = body.local_count;
     let bool_ty_v = thir.interner.t_bool.v;
     let cache = drop_get_needs_cache(view(*thir), hir, db);
+    let adopts = drop_collect_flag_adopts(view(*body), view(*thir), mut_view(*arena));
+    let mut adopted_whole: usize = 0;
 
     // 1. One flag local per original local (the return slot excluded) whose type needs drop.
     //    Allocate `flags` lazily on the first local that needs drop.
@@ -4931,8 +5678,10 @@ pub fn mir_drop_elaborate(
         let decl = unsafe { mir_local_at(body.locals, i) };
         let lk = unsafe { (*decl).kind };
         let local_ty = TypeId { v: unsafe { (*decl).ty.v } };
+        let adopt_flag_v = drop_adopt_whole_flag(view(adopts), i as u32);
         if lk != MIR_LOCAL_STATIC && lk != MIR_LOCAL_TLS && lk != MIR_LOCAL_CONST &&
-           mir_type_needs_drop_cached(local_ty, view(*thir), hir, db, str_in, cache) {
+           (adopt_flag_v != 0u32 ||
+            mir_type_needs_drop_cached(local_ty, view(*thir), hir, db, str_in, cache)) {
             if (flags as usize) == 0 {
                 let flags_bytes = (orig_local_count + 1) << 2;
                 flags = arena_alloc_raw(mut_view(*arena), flags_bytes, align_of<u32>()) as *mut u32;
@@ -4944,11 +5693,47 @@ pub fn mir_drop_elaborate(
                     z = z + 1;
                 }
             }
-            let flag_local = drop_new_local(mut_view(*body), mut_view(*arena), bool_ty_v, true);
-            unsafe {
-                *(((flags as usize) + (i << 2)) as *mut u32) = flag_local.v;
+            if adopt_flag_v != 0u32 && mir_type_needs_drop_cached(local_ty, view(*thir), hir, db, str_in, cache) {
+                // T558o: move the shared flag local to the tail (swap its declaration with a
+                // fresh tail local, rewrite references) so it sits among the created drop
+                // flags in local order and the verifier's bb0 prolog matching pairs it with
+                // this local. Adoption records follow the move.
+                let tail = drop_new_local(mut_view(*body), mut_view(*arena), bool_ty_v, true);
+                let old_decl = unsafe { mir_local_at(body.locals, adopt_flag_v as usize) };
+                let tail_decl = unsafe { mir_local_at(body.locals, tail.v as usize) };
+                unsafe {
+                    let tmp_decl = *old_decl;
+                    *old_decl = *tail_decl;
+                    *tail_decl = tmp_decl;
+                    (*tail_decl).mut_flag = true;
+                }
+                drop_rewrite_local(mut_view(*body), adopt_flag_v, tail.v);
+                let mut aj: usize = 0;
+                while aj < adopts.count {
+                    let a = unsafe { drop_adopt_at(adopts.items, aj) };
+                    if (unsafe { (*a).flag_place.proj_count }) == 0 && (unsafe { (*a).flag_place.local.v }) == adopt_flag_v {
+                        unsafe { (*a).flag_place.local.v = tail.v; }
+                    }
+                    aj = aj + 1;
+                }
+                unsafe {
+                    *(((flags as usize) + (i << 2)) as *mut u32) = tail.v;
+                }
+                flag_count = flag_count + 1;
+            } else if adopt_flag_v != 0u32 {
+                // T558o: guarded local needs no drop itself; the shared flag local stays
+                // where the builder put it and its bb0 init goes after the created flags.
+                unsafe {
+                    *(((flags as usize) + (i << 2)) as *mut u32) = adopt_flag_v;
+                }
+                adopted_whole = adopted_whole + 1;
+            } else {
+                let flag_local = drop_new_local(mut_view(*body), mut_view(*arena), bool_ty_v, true);
+                unsafe {
+                    *(((flags as usize) + (i << 2)) as *mut u32) = flag_local.v;
+                }
+                flag_count = flag_count + 1;
             }
-            flag_count = flag_count + 1;
         }
         i = i + 1;
     }
@@ -4960,13 +5745,38 @@ pub fn mir_drop_elaborate(
         u8_ty_v: u8_ty_v,
     };
     drop_collect_view_flags(view(*body), view(*thir), hir, db, str_in, cache, mut_view(vdf), mut_view(*arena));
+    // T558o: a guarded view place needs its entry even when this body never moves out of it
+    // (the owner's refill must re-arm the shared flag).
+    let mut ai: usize = 0;
+    while ai < adopts.count {
+        let a = unsafe { drop_adopt_at(adopts.items, ai) };
+        let klen = unsafe { drop_place_view_key_len(view(*body), view(*thir), view((*a).place)) };
+        if klen > 0 {
+            unsafe {
+                drop_view_flags_add(view(*body), mut_view(vdf), mut_view(*arena), view((*a).place), klen, false);
+            }
+        }
+        ai = ai + 1;
+    }
     if vdf.count > 0 {
         let mut vi: usize = 0;
         while vi < vdf.count {
-            let fl = drop_new_local(mut_view(*body), mut_view(*arena), u8_ty_v, false);
             let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
-            unsafe {
-                (*e).flag_local_v = fl.v;
+            let a = drop_adopt_for_view_entry(view(*body), view(adopts), e);
+            if (a as usize) != 0 {
+                unsafe {
+                    mir_copy_place(mut_view((*e).flag_place), view((*a).flag_place));
+                    (*e).flag_is_bool = true;
+                    (*e).entry_check = (*a).entry_check;
+                    (*e).hole = false;
+                    (*e).flag_local_v = if (*a).flag_place.proj_count == 0 { (*a).flag_place.local.v } else { 0u32 };
+                }
+            } else {
+                let fl = drop_new_local(mut_view(*body), mut_view(*arena), u8_ty_v, false);
+                unsafe {
+                    (*e).flag_local_v = fl.v;
+                    mir_place_reset_u32(mut_view((*e).flag_place), fl.v);
+                }
             }
             vi = vi + 1;
         }
@@ -4979,8 +5789,9 @@ pub fn mir_drop_elaborate(
         leaf_count: 0,
         leaf_cap: 0,
         u8_ty_v: u8_ty_v,
+        bool_ty_v: bool_ty_v,
     };
-    drop_collect_sub_flags(!body.async_lowered, view(*body), view(*thir), hir, db, str_in, cache, orig_local_count, mut_view(sdf), mut_view(*arena));
+    drop_collect_sub_flags(!body.async_lowered, view(*body), view(*thir), hir, db, str_in, cache, orig_local_count, mut_view(sdf), mut_view(*arena), view(adopts));
     if sdf.root_count > 0 {
         let mut ri: usize = 0;
         while ri < sdf.root_count {
@@ -4995,9 +5806,28 @@ pub fn mir_drop_elaborate(
             while li < lend {
                 let lf = unsafe { drop_sub_leaf_at(sdf.leaves, li) };
                 if !(unsafe { (*lf).piece_only }) {
-                    let lfl = drop_new_local(mut_view(*body), mut_view(*arena), u8_ty_v, false);
-                    unsafe {
-                        (*lf).flag_local_v = lfl.v;
+                    let mut adopt_flag_v: u32 = 0u32;
+                    let mut ai2: usize = 0;
+                    while ai2 < adopts.count {
+                        let a = unsafe { drop_adopt_at(adopts.items, ai2) };
+                        if (unsafe { (*a).flag_place.proj_count }) == 0 &&
+                           (unsafe { (*a).place.local.v }) == (unsafe { (*lf).place.local.v }) &&
+                           (unsafe { (*a).place.proj_count }) == (unsafe { (*lf).place.proj_count }) &&
+                           (unsafe { drop_sub_proj_prefix(view(*body), view((*a).place), (*a).place.proj_count, view((*lf).place), (*lf).place.proj_count) }) {
+                            adopt_flag_v = unsafe { (*a).flag_place.local.v };
+                        }
+                        ai2 = ai2 + 1;
+                    }
+                    if adopt_flag_v != 0u32 {
+                        unsafe {
+                            (*lf).flag_local_v = adopt_flag_v;
+                            (*lf).flag_is_bool = true;
+                        }
+                    } else {
+                        let lfl = drop_new_local(mut_view(*body), mut_view(*arena), u8_ty_v, false);
+                        unsafe {
+                            (*lf).flag_local_v = lfl.v;
+                        }
                     }
                     // T599i: a range wider than one element drops through a loop over a
                     // counter local (next index to drop). Not `mut`: the drop-flag verifier
@@ -5019,7 +5849,7 @@ pub fn mir_drop_elaborate(
 
     // 2..4. Flag initialisation, call-return arming, and per-block flag maintenance are all
     //       no-ops when no original local or view-place needs a drop flag.
-    if flag_count > 0 || vdf.count > 0 || sdf.root_count > 0 {
+    if flag_count + adopted_whole > 0 || vdf.count > 0 || sdf.root_count > 0 {
         let df = DropFlags { flags: flags, orig_local_count: orig_local_count, bool_ty_v: bool_ty_v };
         afm = drop_async_flag_map(mut_view(afs), view(df), view(sdf), mut_view(*arena));
 
@@ -5027,24 +5857,32 @@ pub fn mir_drop_elaborate(
         if body.bb_count > 0 {
             let bb0 = unsafe { mir_bb_at(body.bbs, 0) };
             let old_count = unsafe { (*bb0).stmt_count };
-            let mut buf = drop_stmt_buf_new(mut_view(*arena), old_count + flag_count + vdf.count + sdf.root_count + sdf.leaf_count);
-            if flag_count > 0 {
-                i = 1;
-                while i < orig_local_count {
-                    let flag = drop_flag_of(view(df), i as u32);
-                    if flag != 0u32 {
-                        let decl = unsafe { mir_local_at(body.locals, i) };
-                        let is_arg = (unsafe { (*decl).kind }) == MIR_LOCAL_ARG;
-                        drop_stmt_buf_push_flag(mut_view(buf), mut_view(*arena), flag, bool_ty_v, is_arg);
+            let mut buf = drop_stmt_buf_new(mut_view(*arena), old_count + flag_count + adopted_whole + vdf.count + sdf.root_count + sdf.leaf_count);
+            if flag_count + adopted_whole > 0 {
+                // Tail flags first, in local order (the verifier's bb0 prolog), then the
+                // adopted flags of locals that need no drop themselves.
+                let mut pass: usize = 0;
+                while pass < 2 {
+                    i = 1;
+                    while i < orig_local_count {
+                        let flag = drop_flag_of(view(df), i as u32);
+                        if flag != 0u32 && ((pass == 0 && (flag as usize) >= orig_local_count) || (pass == 1 && (flag as usize) < orig_local_count)) {
+                            let decl = unsafe { mir_local_at(body.locals, i) };
+                            let is_arg = (unsafe { (*decl).kind }) == MIR_LOCAL_ARG;
+                            drop_stmt_buf_push_flag(mut_view(buf), mut_view(*arena), flag, bool_ty_v, is_arg);
+                        }
+                        i = i + 1;
                     }
-                    i = i + 1;
+                    pass = pass + 1;
                 }
             }
             if vdf.count > 0 {
                 let mut vi: usize = 0;
                 while vi < vdf.count {
                     let e = unsafe { drop_view_entry_at(vdf.entries, vi) };
-                    drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*e).flag_local_v }, u8_ty_v, true);
+                    if !(unsafe { (*e).entry_check }) {
+                        drop_push_entry_flag(mut_view(buf), mut_view(*arena), e, bool_ty_v, u8_ty_v, true);
+                    }
                     vi = vi + 1;
                 }
             }
@@ -5062,7 +5900,11 @@ pub fn mir_drop_elaborate(
                     while li < lend {
                         let lf = unsafe { drop_sub_leaf_at(sdf.leaves, li) };
                         if !(unsafe { (*lf).piece_only }) {
-                            drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, u8_ty_v, is_arg);
+                            if unsafe { (*lf).flag_is_bool } {
+                                drop_stmt_buf_push_flag(mut_view(buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, bool_ty_v, is_arg);
+                            } else {
+                                drop_stmt_buf_push_view_flag(mut_view(buf), mut_view(*arena), unsafe { (*lf).flag_local_v }, u8_ty_v, is_arg);
+                            }
                             if (unsafe { (*lf).counter_local_v }) != 0u32 {
                                 drop_stmt_buf_push_counter(mut_view(buf), mut_view(*arena), unsafe { (*lf).counter_local_v }, thir.interner.t_usize.v, drop_leaf_range_lo(lf));
                             }
@@ -5136,6 +5978,10 @@ pub fn mir_drop_elaborate(
         }
     }
 
+    // T558o: used-up closure entry checks (before cleanup synthesis, so their unwind edge
+    // gets the cleanup chain).
+    drop_insert_entry_checks(mut_view(*body), view(vdf), mut_view(*arena));
+
     // 4b. T522 (SPEC-54 AXS-PAN-010, AXS-PAN-011, AXS-PAN-012, AXS-PAN-020):
     //     Under `--panic unwind`, synthesize reverse-declaration-order cleanup landing pads,
     //     double-panic abort guards, and mandatory `extern "C"` FFI no-unwind abort barriers.
@@ -5144,7 +5990,7 @@ pub fn mir_drop_elaborate(
     //     `STATE_PANICKED` before running original code, so the future's drop glue drops nothing afterwards); the
     //     sub-future `poll` call of a suspension point is the exception (`drop_async_is_subfuture_poll`).
     if thir.interner.panic_strategy == TY_PANIC_UNWIND && !body.is_no_panic {
-        let needs_cleanup = flag_count > 0 || sdf.root_count > 0 || body.is_ffi_boundary || drop_vdf_has_hole(view(vdf));
+        let needs_cleanup = flag_count + adopted_whole > 0 || sdf.root_count > 0 || body.is_ffi_boundary || drop_vdf_has_hole(view(vdf));
         if needs_cleanup && body.bb_count > 0 {
             let orig_bb_count = body.bb_count;
             let term_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
@@ -5162,7 +6008,7 @@ pub fn mir_drop_elaborate(
             let mut dp_abort_v: u32 = 0u32;
             let mut cleanup_head_v: u32 = term_bb.v;
 
-            if flag_count > 0 || sdf.root_count > 0 {
+            if flag_count + adopted_whole > 0 || sdf.root_count > 0 {
                 let dp_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);
                 let dp_ptr = unsafe { mir_bb_at(body.bbs, dp_bb.v as usize) };
                 unsafe {
@@ -5177,7 +6023,7 @@ pub fn mir_drop_elaborate(
                 // drops initialized locals in strict reverse declaration order.
                 let mut li: usize = 1;
                 while li < orig_local_count {
-                    let fl = if flag_count > 0 { drop_flag_of(view(df_unw), li as u32) } else { 0u32 };
+                    let fl = if flag_count + adopted_whole > 0 { drop_flag_of(view(df_unw), li as u32) } else { 0u32 };
                     let has_sub = sdf.root_count > 0 && drop_sdf_has_local(view(sdf), li as u32);
                     if fl != 0u32 || has_sub {
                         let c_bb = mir_add_bb(mut_view(*body), mut_view(*arena), true);

@@ -8,13 +8,13 @@ model: opus
 gate_model: opus
 depends: [T558i, T558n, T558r]
 priority: 15
-status: doing
+status: done
 attempts: 1
-paths: [compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/own, compiler/traits/solver.ax, compiler/types/check/exprs.ax, tests/run/closure_refill, tests/ui/closure_capture, tests/run/closure_capture, compiler/mir/lower/control.ax, compiler/mir/gen_lower.ax, compiler/mir/lower/mono.ax, compiler/traits/mono.ax]
+paths: [compiler/mir/builder.ax, compiler/mir/drop.ax, compiler/mir/async_lower.ax, compiler/own, compiler/traits/solver.ax, compiler/types/check/exprs.ax, tests/run/closure_refill, tests/ui/closure_capture, tests/run/closure_capture, compiler/mir/lower/control.ax, compiler/mir/gen_lower.ax, compiler/mir/lower/mono.ax, compiler/traits/mono.ax, tests/windows-only.list]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-12-drop.md, spec/SPEC-54-panic-unwinding.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-31 14:41:38
-agent: T558o-impl
+finished: 2026-12-31 21:53:04
 ---
 # T558o — E14.2 — `w = step(w)` on a captured variable with `--panic unwind`: a hidden drop flag instead of a refusal
 
@@ -48,3 +48,6 @@ with a moved value that the owner drops again.
 - 2026-12-31 14:41:38 started (attempt 1) T558o-impl
 
 - 2026-12-31 architect: paths extended control/gen_lower/mono per BLOCKED round 0 design.
+
+- 2027-01-01 architect: paths extended tests/windows-only.list.
+- 2026-12-31 21:53:04 accepted by QA -> done
