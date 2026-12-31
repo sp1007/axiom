@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T654, T655]
 priority: 99
-status: doing
+status: done
 attempts: 1
 paths: [compiler/abi/table, tests/run/target_desc, tests/selfhost/abi]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md]
 covers: []
 started: 2026-12-31 03:43:41
-agent: T654a-impl
+finished: 2026-12-31 06:52:22
 ---
 # T654a — E16.1 — ABI table: arguments that do not fit in registers follow the platform documents
 
@@ -39,3 +39,4 @@ agent: T654a-impl
 ## Log
 - 2026-12-31 created by the review of branch `muse` (`_workspaces/reports/review-muse-2026-12-31.md`)
 - 2026-12-31 03:43:41 started (attempt 1) T654a-impl
+- 2026-12-31 06:52:22 accepted by QA -> done

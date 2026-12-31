@@ -46,6 +46,7 @@ use compiler.hir.hir.HIR_EXPR_METHOD_CALL
 use compiler.hir.hir.HIR_EXPR_PATH
 use compiler.hir.hir.HIR_ITEM_ENUM
 use compiler.hir.hir.HIR_ITEM_FN
+use compiler.hir.hir.HIR_ITEM_IMPL
 use compiler.hir.hir.HIR_ITEM_STRUCT
 use compiler.hir.hir.HIR_ITEM_TYPE_ALIAS
 use compiler.hir.hir.HIR_TYPE_ARRAY
@@ -80,10 +81,12 @@ use compiler.types.types.TY_SLICE
 use compiler.types.types.TY_STRUCT
 use compiler.types.types.TY_TUPLE
 use compiler.types.types.TY_VIEW
+use compiler.types.types.ax_type_assoc_trait
 use compiler.types.types.capture_at
 use compiler.types.types.mul_usize
 use compiler.types.types.ptr_itemmap_get
 use compiler.types.types.thir_get_expr_method
+use compiler.types.types.thir_get_item_type
 use compiler.types.types.type_get
 use compiler.types.types.typeid_at
 use compiler.types.types.usize_at
@@ -1322,6 +1325,108 @@ pub fn tc_check_adt_instantiation(cx: mut_view<TypeckCtx>) {
 // Function instantiation: recursive calls whose type arguments grow
 // ---------------------------------------------------------------------------------------------------------------
 
+// Whether `ty_v` is `target_v` or holds it through type constructors. A projection (`T.Item`) is
+// opaque unless it is the target itself: the impl can make it smaller, so nothing is read off it.
+fn id_ty_holds(cx: view<TypeckCtx>, ty_v: u32, target_v: u32, depth: usize) -> bool {
+    if ty_v == 0u32 || depth > 64 {
+        return false;
+    }
+    if ty_v == target_v {
+        return true;
+    }
+    let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
+        return id_ty_holds(cx, unsafe { (*t).pointee.v }, target_v, depth + 1);
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        return id_ty_holds(cx, unsafe { (*t).elem.v }, target_v, depth + 1);
+    }
+    let mut i: usize = 0;
+    if k == TY_STRUCT || k == TY_ENUM {
+        while i < (unsafe { (*t).arg_count }) {
+            if id_ty_holds(cx, unsafe { (*typeid_at((*t).args, i)).v }, target_v, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    if k == TY_TUPLE {
+        while i < (unsafe { (*t).field_count }) {
+            if id_ty_holds(cx, unsafe { (*typeid_at((*t).fields, i)).v }, target_v, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+// Whether a recursive call `f<arg>` whose argument holds the projection `proj` (`L.Tail`) grows on
+// every round once `L` selects the impl with self type `self_v` and associated type `assoc_v`. True
+// only when it is certain: the impl takes every instance of its type (`Cons<T>`, all arguments are
+// distinct parameters), the next argument has the same head, so the same impl is selected again, and
+// one argument position wraps its own previous value (`Cons<T>` -> `Cons<Cons<T>>`).
+fn id_assoc_step_grows(cx: view<TypeckCtx>, arg_v: u32, proj_v: u32, self_v: u32, assoc_v: u32) -> bool {
+    let head = id_type_head_def(cx, self_v);
+    if (head as usize) == 0 {
+        return false;
+    }
+    let direct = arg_v == proj_v;
+    let next_v = if direct { assoc_v } else { arg_v };
+    if (id_type_head_def(cx, next_v) as usize) != (head as usize) {
+        return false;
+    }
+    let st = unsafe { type_get(view((*cx.thir).interner), TypeId { v: self_v }) };
+    let nt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: next_v }) };
+    let n = unsafe { (*st).arg_count };
+    if n == 0 || (unsafe { (*nt).arg_count }) != n {
+        return false;
+    }
+    let mut grows = false;
+    let mut i: usize = 0;
+    while i < n {
+        let p_v = unsafe { (*typeid_at((*st).args, i)).v };
+        let pt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: p_v }) };
+        if (pt as usize) == 0 || (unsafe { (*pt).kind }) != TY_PARAM {
+            return false;
+        }
+        let mut j: usize = 0;
+        while j < i {
+            if (unsafe { (*typeid_at((*st).args, j)).v }) == p_v {
+                return false;
+            }
+            j = j + 1;
+        }
+        let a_v = unsafe { (*typeid_at((*nt).args, i)).v };
+        if direct {
+            if a_v != p_v && id_ty_holds(cx, a_v, p_v, 0) {
+                grows = true;
+            }
+        } else if !(a_v == proj_v && assoc_v == p_v) && id_ty_holds(cx, a_v, proj_v, 0) &&
+                  id_ty_holds(cx, assoc_v, p_v, 0) {
+            grows = true;
+        }
+        i = i + 1;
+    }
+    grows
+}
+
+// Definition item heading a resolved type (`Cons` for `Cons<Nil>`), or null.
+fn id_type_head_def(cx: view<TypeckCtx>, ty_v: u32) -> *const HirItem {
+    if ty_v == 0u32 {
+        return 0 as *const HirItem;
+    }
+    let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        return 0 as *const HirItem;
+    }
+    unsafe { (*t).def }
+}
+
 // Occurrences of the caller's parameters inside one resolved type argument.
 fn id_ty_param_occurrences(
     cx: view<TypeckCtx>,
@@ -1367,9 +1472,86 @@ fn id_ty_param_occurrences(
         });
         return;
     }
-    // `T.Item` is a part the impl picks, most often smaller than `T` (`count<L.Tail>()` walks a list type to its end):
-    // no growth can be read off it here. One that does grow ends at the depth limit in monomorphisation.
+    // `T.Item` is a part the impl picks: most often smaller than `T` (`count<L.Tail>()` walks a
+    // list type to its end), but an impl can also grow it (`type Tail = Cons<Cons<T>>`). Only a
+    // direct recursion that certainly grows is reported (`id_assoc_step_grows`), and only for an
+    // impl a concrete call of this function selects: an impl nobody reaches, or one whose type
+    // shrinks later (`Zip<A.Tail, B.Tail>`), must not refuse a right program.
     if k == TY_ASSOC {
+        let bt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: (*t).pointee.v }) };
+        if (bt as usize) == 0 || (unsafe { (*bt).kind }) != TY_PARAM || (cx.hir as usize) == 0 {
+            return;
+        }
+        let pidx = unsafe { (*bt).param_index };
+        let impl_n = if (caller_impl as usize) == 0 { 0 } else { tc_item_generic_count(caller_impl) };
+        if pidx >= 0xFFFF0000u32 || (pidx as usize) < impl_n || (caller_fn as usize) == 0 ||
+           (caller_fn as usize) != (callee as usize) || (pidx as usize) - impl_n != callee_param {
+            return;
+        }
+        let node = id_node(mut_view(*g), callee, callee_param as i32);
+        let tdef = ax_type_assoc_trait(t as *const AxType);
+        let tname_v = unsafe { (*t).name.v };
+        let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+        while (it as usize) != 0 {
+            let tp: *mut HirType = unsafe { (*it).trait_path };
+            if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && !(unsafe { (*it).is_negative }) &&
+               (tp as usize) != 0 && (tdef as usize) != 0 {
+                let tr_sym = unsafe { (*tdef).symbol.v };
+                let tp_sym = unsafe { (*tp).path.symbol.v };
+                let mut trait_match = tr_sym != 0u32 && tp_sym == tr_sym;
+                if !trait_match && (cx.str_in as usize) != 0 && (unsafe { (*tdef).name.v }) != 0u32 &&
+                   (unsafe { (*tp).path.name.v }) != 0u32 {
+                    let a_sv = unsafe { interner_get(view(*cx.str_in), StrId { v: (*tdef).name.v }) };
+                    let b_sv = unsafe { interner_get(view(*cx.str_in), StrId { v: (*tp).path.name.v }) };
+                    trait_match = a_sv.len == b_sv.len && a_sv.len > 0;
+                    if trait_match {
+                        let mut ci: usize = 0;
+                        while ci < a_sv.len {
+                            if (unsafe { *(a_sv.ptr + ci) }) != (unsafe { *(b_sv.ptr + ci) }) {
+                                trait_match = false;
+                                break;
+                            }
+                            ci = ci + 1;
+                        }
+                    }
+                }
+                if trait_match {
+                    let self_p = unsafe { thir_get_item_type(view(*cx.thir), it as *const HirItem) };
+                    let self_v = if (self_p as usize) != 0 { unsafe { (*self_p).v } } else { 0u32 };
+                    // Concrete instantiations of the parameter (root edges come from the first pass).
+                    let self_head = id_type_head_def(cx, self_v);
+                    let mut selected = false;
+                    let mut ei: usize = 0;
+                    while ei < g.edge_len && (self_head as usize) != 0 {
+                        let e = id_edge_at(view(*g), ei);
+                        if (unsafe { (*e).root }) && (unsafe { (*e).to }) == node &&
+                           (id_type_head_def(cx, unsafe { (*e).arg_ty }) as usize) == (self_head as usize) {
+                            selected = true;
+                        }
+                        ei = ei + 1;
+                    }
+                    if selected {
+                        let mut m: *mut HirItem = unsafe { (*it).members };
+                        while (m as usize) != 0 {
+                            if (unsafe { (*m).kind }) == HIR_ITEM_TYPE_ALIAS &&
+                               (unsafe { (*m).name.v }) == tname_v && tname_v != 0u32 {
+                                let assoc_p = unsafe { thir_get_item_type(view(*cx.thir), m as *const HirItem) };
+                                let assoc_v = if (assoc_p as usize) != 0 { unsafe { (*assoc_p).v } } else { 0u32 };
+                                if id_assoc_step_grows(cx, arg_ty, ty_v, self_v, assoc_v) {
+                                    id_add_edge(mut_view(*g), IdEdge {
+                                        from: node, to: node, weight: 1, span: span,
+                                        arg_ty: arg_ty, hir_ty: 0 as *const HirType,
+                                        callee: callee, param_idx: pidx, root: false,
+                                    });
+                                }
+                            }
+                            m = unsafe { (*m).next };
+                        }
+                    }
+                }
+            }
+            it = unsafe { (*it).next };
+        }
         return;
     }
     if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
@@ -1462,6 +1644,10 @@ pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
     let estates: *mut u8 = unsafe { (*cx.thir).expr_substs.states };
     let ekeys: *mut usize = unsafe { (*cx.thir).expr_substs.keys };
     let evals: *mut GenericArgsSlice = unsafe { (*cx.thir).expr_substs.vals };
+    // Two passes: concrete (root) instantiations first, so an associated-type projection in a
+    // generic body can tell which impls its parameter can actually select (T599j).
+    let mut pass: usize = 0;
+    while pass < 2 {
     let mut i: usize = 0;
     while i < ecap {
         if (unsafe { *(estates + i) }) == 1u8 {
@@ -1502,13 +1688,13 @@ pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
                     let mut j: usize = 0;
                     while j < acnt {
                         let arg_v = unsafe { (*typeid_at((*args_ptr).args, j)).v };
-                        if !caller_generic {
+                        if !caller_generic && pass == 0 {
                             let to = id_node(mut_view(g), callee, j as i32);
                             id_add_edge(mut_view(g), IdEdge {
                                 from: root_node, to: to, weight: 0, span: span, arg_ty: arg_v,
                                 hir_ty: 0 as *const HirType, callee: callee, param_idx: 0u32, root: true,
                             });
-                        } else if !id_param_is_const(callee, j) {
+                        } else if caller_generic && pass == 1 && !id_param_is_const(callee, j) {
                             id_ty_param_occurrences(view(*cx), mut_view(g), caller_fn, caller_impl,
                                 callee, j, arg_v, arg_v, span, 0, 0);
                         }
@@ -1518,6 +1704,8 @@ pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
             }
         }
         i = i + 1;
+    }
+    pass = pass + 1;
     }
     if g.node_len <= 1 || g.edge_len == 0 {
         arena_destroy(mut_view(scratch));

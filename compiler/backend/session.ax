@@ -165,6 +165,11 @@ use compiler.abi.sysv64.lir_lower_sysv64_abi_in_arena
 use compiler.abi.win64.lir_lower_win64_abi
 use compiler.obj.coff.SectionId
 use compiler.obj.coff.Section
+use compiler.obj.coff.Reloc
+use compiler.obj.coff.UnwindOp
+use compiler.obj.coff.UnwindScope
+use compiler.obj.coff.UnwindPad
+use compiler.obj.coff.UnwindTable
 use compiler.obj.coff.ObjSymbol
 use compiler.obj.coff.ObjModel
 use compiler.obj.coff.SEC_CODE
@@ -445,10 +450,11 @@ use compiler.backend.verify_mc.mc_instr1
 use compiler.backend.verify_mc.mc_instr2
 use compiler.backend.verify_mc.mc_instr3
 use compiler.backend.verify_mc.mc_instr4
-use compiler.backend.verify_mc.verify_mc
+use compiler.backend.verify_mc.verify_mc_view
 use compiler.backend.verify_mc.verify_context_default
 use compiler.backend.verify_mc.verify_mc_error_name
 use compiler.backend.verify_mc.VERIFY_OK
+use compiler.backend.verify_mc.VERIFY_ERR_PROLOGUE
 
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
@@ -4256,7 +4262,7 @@ pub fn backend_emit_mi_body_full_obj(
 // call clobber mask is the union of the Win64 and SysV caller-saved sets
 // (a body may contain both ABIs), with RAX/RDX/XMM0/XMM1 defined by the
 // return value. The prologue emits the stack probe for frames over one
-// page, so `has_stack_probe` holds.
+// page; both facts are read back from the emitted prologue (T655w).
 
 pub const BACKEND_VERIFY_MC_BASE: u32 = 200u32;
 
@@ -4419,7 +4425,8 @@ fn vmc_translate(inst: view<X64MI>, layout: view<X64FrameLayout>, bb_count: usiz
     let op2 = inst.ops[2usize];
     let a0 = vmc_operand(op0, layout);
     let a1 = vmc_operand(op1, layout);
-    let a2 = vmc_operand(op2, layout);
+    // Only three-operand forms read a2 (SHLD, CMOV, atomic loop).
+    let a2 = if (inst.op_count as usize) >= 3 { vmc_operand(op2, layout) } else { mc_operand_none() };
     if (inst.op_count as usize) >= 4 {
         return vmc_bad()
     }
@@ -4821,20 +4828,235 @@ fn vmc_callee_saved_mask(layout: view<X64FrameLayout>) -> Mask128 {
     mask
 }
 
+// Facts read back from the emitted prologue (T655w): which callee-saved
+// registers the frame actually saves (push / movaps store) and whether it
+// touches the stack pages it allocates (the probe loop's `test [rsp], eax`).
+// The plan mask in the layout is what regalloc used; the two can diverge
+// (an XMM save with no save offset is skipped by the emitter, a naked
+// frame emits no prologue at all), and only the emitted bytes say what
+// the running code does. `decoded` is false when the prologue holds a
+// form this decoder does not know; the caller refuses the frame
+// (`VERIFY_ERR_PROLOGUE`): falling back to the plan would switch the
+// check off without a trace, which is what happened to every frame with
+// a probe loop (`sub rax, imm32` has a REX prefix there).
+struct VmcFrameFacts {
+    saved_mask: Mask128,
+    has_stack_probe: bool,
+    decoded: bool,
+}
+
+fn vmc_gpr_unit(reg: u32) -> Mask128 {
+    mask128_shl(Mask128 { lo: 3u64, hi: 0u64 }, reg * 2u32)
+}
+
+fn vmc_xmm_unit(reg: u32) -> Mask128 {
+    mask128_shl(Mask128 { lo: 1u64, hi: 0u64 }, 32u32 + reg)
+}
+
+// Length of a ModRM operand (ModRM byte, optional SIB, displacement),
+// or 0 when it runs past `len`.
+fn vmc_modrm_len(buf: *mut u8, i: usize, len: usize) -> usize {
+    if len <= i {
+        return 0
+    }
+    let modrm: u32 = unsafe { *(buf + i) } as u32;
+    let md: u32 = modrm >> 6u32;
+    let rm: u32 = modrm & 7u32;
+    let mut n: usize = 1;
+    if md != 3u32 {
+        if rm == 4u32 {
+            if len <= i + 1 {
+                return 0
+            }
+            let sib: u32 = unsafe { *(buf + i + 1) } as u32;
+            n = n + 1;
+            if md == 0u32 && (sib & 7u32) == 5u32 {
+                n = n + 4;
+            }
+        } else if md == 0u32 && rm == 5u32 {
+            n = n + 4;
+        }
+        if md == 1u32 {
+            n = n + 1;
+        }
+        if md == 2u32 {
+            n = n + 4;
+        }
+    }
+    if len <= i + n - 1 {
+        return 0
+    }
+    n
+}
+
+fn vmc_frame_facts(layout: view<X64FrameLayout>) -> VmcFrameFacts {
+    let mut buf: [512]u8 = [0u8; 512];
+    let mut ops: [32]UnwindOp = [UnwindOp { off: 0u32, op: 0u8, info: 0u8, arg: 0u32 }; 32];
+    let mut table: UnwindTable = UnwindTable {
+        active: false, fn_start: 0u32, prolog_end: 0u32,
+        ops: unsafe { address_of_mut(ops[0]) }, ops_len: 0, ops_cap: 32,
+        scopes: 0 as *mut UnwindScope, scopes_len: 0, scopes_cap: 0,
+        pads: 0 as *mut UnwindPad, pads_len: 0, pads_cap: 0,
+        pdata_id: 0u32, xdata_id: 0u32, text_base_sym: 0u32,
+        xdata_base_sym: 0u32, handler_sym: 0u32, frame_off: 0u32,
+    };
+    let mut sec: Section = Section {
+        id: SectionId { v: 0u32 }, name: 0 as *const u8, name_len: 0,
+        kind: SEC_CODE, flags: 0u32, align: 16u32,
+        bytes: unsafe { address_of_mut(buf[0]) }, bytes_len: 0, bytes_cap: 512,
+        relocs: 0 as *mut Reloc, relocs_len: 0, relocs_cap: 0,
+        unwind: unsafe { address_of_mut(table) },
+        has_pinned_vma: false, pinned_vma: 0u64,
+    };
+    x64_frame_emit_prologue(mut_view(sec), layout);
+    let len: usize = sec.bytes_len;
+    let base: *mut u8 = sec.bytes;
+    let mut saved: Mask128 = MASK128_ZERO;
+    let mut probe: bool = false;
+    let mut i: usize = 0;
+    while i <= len && i != len {
+        let b0: u32 = unsafe { *(base + i) } as u32;
+        // endbr64
+        if b0 == 0xF3u32 && i + 3 <= len - 1 {
+            i = i + 4;
+            continue;
+        }
+        // push r64 (REX.B form handled below as 0x41 0x50..0x57)
+        if 0x50u32 <= b0 && b0 <= 0x57u32 {
+            saved = mask128_or(saved, vmc_gpr_unit(b0 - 0x50u32));
+            i = i + 1;
+            continue;
+        }
+        // jcc rel8 (the probe loop's backward branch)
+        if 0x70u32 <= b0 && b0 <= 0x7Fu32 {
+            i = i + 2;
+            continue;
+        }
+        let mut rex: u32 = 0u32;
+        let mut op_at: usize = i;
+        if b0 == 0x65u32 {
+            // GS prefix (stack canary load): a REX byte follows.
+            op_at = i + 1;
+            if len <= op_at {
+                break;
+            }
+            rex = unsafe { *(base + op_at) } as u32;
+            op_at = op_at + 1;
+        } else if 0x40u32 <= b0 && b0 <= 0x4Fu32 {
+            rex = b0;
+            op_at = i + 1;
+        }
+        if len <= op_at {
+            break;
+        }
+        let op: u32 = unsafe { *(base + op_at) } as u32;
+        let head: usize = op_at - i + 1;
+        // push r8..r15
+        if rex == 0x41u32 && 0x50u32 <= op && op <= 0x57u32 {
+            saved = mask128_or(saved, vmc_gpr_unit(op - 0x50u32 + 8u32));
+            i = i + head;
+            continue;
+        }
+        // sub/cmp rax, imm32 (the probe loop's countdown, with or without REX)
+        if op == 0x2Du32 || op == 0x3Du32 {
+            i = i + head + 4;
+            continue;
+        }
+        // mov r64, imm64 (the probe loop's frame-size load)
+        if 0xB8u32 <= op && op <= 0xBFu32 {
+            if (rex & 8u32) != 0u32 {
+                i = i + head + 8;
+            } else {
+                i = i + head + 4;
+            }
+            continue;
+        }
+        // Two-byte opcodes: movaps store/load carry the XMM saves.
+        if op == 0x0Fu32 {
+            if len <= op_at + 1 {
+                break;
+            }
+            let op2: u32 = unsafe { *(base + op_at + 1) } as u32;
+            let mlen: usize = vmc_modrm_len(base, op_at + 2, len);
+            if mlen == 0 {
+                break;
+            }
+            if op2 == 0x29u32 {
+                let modrm: u32 = unsafe { *(base + op_at + 2) } as u32;
+                let mut xmm: u32 = (modrm >> 3u32) & 7u32;
+                if (rex & 4u32) != 0u32 {
+                    xmm = xmm + 8u32;
+                }
+                saved = mask128_or(saved, vmc_xmm_unit(xmm));
+            } else if op2 != 0x28u32 && op2 != 0x1Fu32 {
+                break;
+            }
+            i = i + head + 1 + mlen;
+            continue;
+        }
+        // Group 1 / test / mov / lea / cmp with a ModRM operand.
+        if op == 0x83u32 || op == 0x81u32 {
+            let mlen: usize = vmc_modrm_len(base, op_at + 1, len);
+            if mlen == 0 {
+                break;
+            }
+            if op == 0x83u32 {
+                i = i + head + mlen + 1;
+            } else {
+                i = i + head + mlen + 4;
+            }
+            continue;
+        }
+        if op == 0x85u32 || op == 0x89u32 || op == 0x8Bu32 || op == 0x8Du32 ||
+            op == 0x39u32 || op == 0x3Bu32 || op == 0x31u32 || op == 0x01u32 ||
+            op == 0x29u32 || op == 0x21u32 || op == 0x09u32 {
+            let mlen: usize = vmc_modrm_len(base, op_at + 1, len);
+            if mlen == 0 {
+                break;
+            }
+            // test [rsp], eax: the page touch of the probe loop (and of
+            // the stack-clash / realign touches).
+            if op == 0x85u32 && mlen == 2 {
+                let modrm: u32 = unsafe { *(base + op_at + 1) } as u32;
+                let sib: u32 = unsafe { *(base + op_at + 2) } as u32;
+                if modrm == 0x04u32 && sib == 0x24u32 {
+                    probe = true;
+                }
+            }
+            i = i + head + mlen;
+            continue;
+        }
+        break;
+    }
+    VmcFrameFacts { saved_mask: saved, has_stack_probe: probe, decoded: i == len }
+}
+
 // Run verify_mc over a whole session Machine IR body. Returns 0 when the
 // body may be encoded, else BACKEND_VERIFY_MC_BASE + the verify_mc error.
 pub fn backend_verify_mc_checked(body: view<X64MIBody>, layout: view<X64FrameLayout>) -> u32 {
     let callee_mask = vmc_callee_saved_mask(layout);
+    // Saved registers and the stack probe are read back from the emitted
+    // prologue, not assumed from the plan (T655w): a save the emitter
+    // skips, or a large frame whose prologue has no probe loop, is
+    // refused by verify_mc instead of passing by construction.
+    let facts = vmc_frame_facts(layout);
     let mut ctx = verify_context_default(ARCH_X86_64, vmc_features(body.target_features));
     ctx.stack_align = 16u16;
     ctx.frame_size = layout.frame_size;
-    ctx.has_stack_probe = true;
+    ctx.has_stack_probe = facts.has_stack_probe;
     ctx.caller_saved_mask = VMC_CALLER_SAVED_MASK;
     ctx.callee_saved_modified_mask = callee_mask;
-    ctx.callee_saved_saved_mask = callee_mask;
+    if !facts.decoded {
+        return BACKEND_VERIFY_MC_BASE + VERIFY_ERR_PROLOGUE
+    }
+    ctx.callee_saved_saved_mask = facts.saved_mask;
     ctx.block_count = body.bb_count as u32;
     ctx.require_terminator = false;
     ctx.return_mask = VMC_RETURN_MASK;
+    // One window buffer for the whole body: verify_mc_view reads only
+    // the first n entries, so re-initializing 64 instructions per chunk
+    // was pure cost (T655w).
+    let mut chunk: [64]MachineInstr = [mc_instr0(OP_X64_RET); 64];
     let mut b: usize = 0;
     while b <= body.bb_count && b != body.bb_count {
         let mbb = unsafe { x64_mi_bb_at(body.bbs, b) };
@@ -4842,7 +5064,6 @@ pub fn backend_verify_mc_checked(body: view<X64MIBody>, layout: view<X64FrameLay
         ctx.initial_defined_mask = VMC_ALL_DEFINED_MASK;
         ctx.initial_flags_live = true;
         while (inst as usize) != 0 {
-            let mut chunk: [64]MachineInstr = [mc_instr0(OP_X64_RET); 64];
             let mut n: usize = 0;
             while n <= 63 && (inst as usize) != 0 {
                 chunk[n] = vmc_translate(unsafe { view(*inst) }, layout, body.bb_count);
@@ -4850,7 +5071,7 @@ pub fn backend_verify_mc_checked(body: view<X64MIBody>, layout: view<X64FrameLay
                 n = n + 1;
             }
             if n >= 1 {
-                let result = verify_mc(ctx, chunk, n);
+                let result = verify_mc_view(ctx, view(chunk), n);
                 if result.error != VERIFY_OK {
                     return BACKEND_VERIFY_MC_BASE + result.error
                 }

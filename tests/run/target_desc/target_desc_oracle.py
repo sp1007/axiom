@@ -36,6 +36,7 @@ EXPECTED_STDOUT = (
     "probe[regfile] ok\n"
     "probe[features] ok\n"
     "probe[fingerprint] ok\n"
+    "probe[abi-rows] ok\n"
     "probe[abi] ok\n"
     "TARGET-DESC-PROBE-PASS\n"
 )
@@ -59,6 +60,15 @@ def main() -> int:
         return 2
 
     errors = []
+    # T654a: every `expect <check-name>` row in the stored clang oracle
+    # must be a check the probe actually runs.
+    oracle_text = (case_dir / "abi_clang_oracle.txt").read_text(encoding="utf-8")
+    probe_src = (case_dir / "target_desc_probe.ax.in").read_text(encoding="utf-8")
+    for line in oracle_text.splitlines():
+        if line.startswith("expect "):
+            name = line.split()[1]
+            if f'"{name}"' not in probe_src:
+                errors.append(f"[clang-oracle] check {name} not in probe")
     with tempfile.TemporaryDirectory(prefix="axiom_target_desc_") as td:
         tmp_path = pathlib.Path(td)
         bundle_path = tmp_path / "target_desc_probe_bundle.ax"

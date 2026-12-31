@@ -311,7 +311,8 @@ use compiler.syntax.ast.str_id_ptr
 @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
 @intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
 
-// Maximum number of `>>`/`>=`/`>>=` tokens that can be split inside one speculative parse.
+// Initial capacity of the split-token buffer (it grows; a call with 100 nested generic
+// arguments splits about 50 `>>` tokens inside one speculative parse, T599j).
 const MAX_TOKEN_SPLITS: usize = 8;
 
 // Maximum number of segments in a dotted name (`a.b.c`) or use path.
@@ -638,6 +639,7 @@ pub struct Parser {
     // `>>`, `>=` and `>>=` tokens that were split while closing generic arguments, so a failed
     // speculative parse can restore them.
     pub split_len: usize,
+    pub split_cap: usize,
     pub split_indices: *mut usize,
     pub split_tokens: *mut Token,
 }
@@ -959,9 +961,27 @@ fn expect_term(parser: mut_view<Parser>, errors_at_start: usize, eat_semi: bool)
 // Splits the current `>>`, `>=` or `>>=` token so that its first `>` can close a generic list.
 fn split_gt(parser: mut_view<Parser>, rest: u8) {
     if parser.tentative > 0 {
-        if parser.split_len >= MAX_TOKEN_SPLITS {
-            parser.tentative_failed = true;
-            return;
+        if parser.split_len >= parser.split_cap {
+            let new_cap: usize = if parser.split_cap == 0 { MAX_TOKEN_SPLITS } else { parser.split_cap * 2 };
+            let new_indices: *mut usize = unsafe {
+                arena_alloc_raw(mut_view(*parser.arena), new_cap * size_of<usize>(), align_of<usize>()) as *mut usize
+            };
+            let new_tokens: *mut Token = unsafe {
+                arena_alloc_raw(mut_view(*parser.arena), new_cap * size_of<Token>(), align_of<Token>()) as *mut Token
+            };
+            let mut ci: usize = 0;
+            while ci < parser.split_len {
+                unsafe {
+                    *(usize_ptr(new_indices, ci)) = *(usize_ptr(parser.split_indices, ci));
+                    let dst = lex_token_ptr(new_tokens, ci);
+                    let src = lex_token_ptr(parser.split_tokens, ci) as *const Token;
+                    copy_token_into(mut_view(*parser.arena), mut_view(*dst), src);
+                }
+                ci = ci + 1;
+            }
+            parser.split_indices = new_indices;
+            parser.split_tokens = new_tokens;
+            parser.split_cap = new_cap;
         }
         unsafe {
             let dst = lex_token_ptr(parser.split_tokens, parser.split_len);
@@ -1270,6 +1290,24 @@ fn parse_type_list(parser: mut_view<Parser>) -> *mut AstType {
     let mut head = 0 as *mut AstType;
     while more_before(view(*parser), TOK_RPAREN) {
         head = link_type(head, parse_type(mut_view(*parser)));
+        if !consume(mut_view(*parser), TOK_COMMA) {
+            break;
+        }
+    }
+    head
+}
+
+// T682a (SPEC-88 AXS-XCMP-016): tuple struct / tuple variant fields, each with
+// optional attributes (`struct P(i32, @cfg(target_os = "linux") i64)`).
+fn parse_tuple_field_list(parser: mut_view<Parser>) -> *mut AstType {
+    let mut head = 0 as *mut AstType;
+    while more_before(view(*parser), TOK_RPAREN) {
+        let attrs = parse_attributes(mut_view(*parser));
+        let ty = parse_type(mut_view(*parser));
+        unsafe {
+            (*ty).attrs = attrs;
+        }
+        head = link_type(head, ty);
         if !consume(mut_view(*parser), TOK_COMMA) {
             break;
         }
@@ -1841,6 +1879,7 @@ fn parse_struct_literal_expr(parser: mut_view<Parser>, expr: *mut AstExpr) {
         (*expr).segments = head;
         while more_before(view(*parser), TOK_RBRACE) {
             let field_init = alloc_field_init(parser.arena, peek_span(view(*parser)));
+            (*field_init).attrs = parse_attributes(mut_view(*parser));
             (*field_init).name.v = expect_ident(mut_view(*parser), MSG_EXPECTED_FIELD_NAME).v;
             if consume(mut_view(*parser), TOK_COLON) {
                 (*field_init).expr = parse_expr(mut_view(*parser));
@@ -1992,6 +2031,7 @@ fn parse_match_expr(parser: mut_view<Parser>, expr: *mut AstExpr) {
         let mut tail = 0 as *mut AstMatchArm;
         while more_before(view(*parser), TOK_RBRACE) {
             let arm = alloc_match_arm(parser.arena, peek_span(view(*parser)));
+            (*arm).attrs = parse_attributes(mut_view(*parser));
             (*arm).pat = parse_pattern(mut_view(*parser));
             if consume(mut_view(*parser), TOK_KW_IF) {
                 (*arm).guard = parse_expr(mut_view(*parser));
@@ -3220,7 +3260,7 @@ fn parse_struct_item(parser: mut_view<Parser>, item: *mut AstItem) {
         (*item).generic_params = parse_generic_params(mut_view(*parser));
         if consume(mut_view(*parser), TOK_LPAREN) {
             (*item).is_tuple = true;
-            (*item).tuple_types = parse_type_list(mut_view(*parser));
+            (*item).tuple_types = parse_tuple_field_list(mut_view(*parser));
             expect(mut_view(*parser), TOK_RPAREN, AX_PARSE_UNCLOSED_DELIMITER, MSG_EXPECTED_RPAREN);
             (*item).where_clause = parse_where_clause(mut_view(*parser));
         } else {
@@ -3241,7 +3281,7 @@ fn parse_enum_variants(parser: mut_view<Parser>, item: *mut AstItem) {
             (*variant).attrs = parse_attributes(mut_view(*parser));
             (*variant).name.v = expect_ident(mut_view(*parser), MSG_EXPECTED_VARIANT_NAME).v;
             if consume(mut_view(*parser), TOK_LPAREN) {
-                (*variant).tuple_types = parse_type_list(mut_view(*parser));
+                (*variant).tuple_types = parse_tuple_field_list(mut_view(*parser));
                 expect(mut_view(*parser), TOK_RPAREN, AX_PARSE_UNCLOSED_DELIMITER, MSG_EXPECTED_RPAREN);
             } else if consume(mut_view(*parser), TOK_LBRACE) {
                 (*variant).is_struct = true;
@@ -3533,6 +3573,7 @@ pub fn ax_parse(
         tentative_failed: false,
         error_count: 0,
         split_len: 0,
+        split_cap: MAX_TOKEN_SPLITS,
         split_indices: split_indices,
         split_tokens: split_tokens,
     };

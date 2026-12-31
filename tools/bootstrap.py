@@ -2127,14 +2127,21 @@ STAGE1_STUB_MARKER = "stage-1 stub reached"
 STAGE1_STUB_EXIT = 97
 # Number of functions the last `main` run stubbed in its stage-1 bundle (0: that bundle was the complete one).
 stage1_stubbed_count = 0
-# Where stubbing is allowed: modules in which a compiler build leaves whole features unexecuted (`run`/comptime
-# oracle, async lowering, OptIR, MIR printing/parsing, profile/reflection/unsafe checks, back-end, linker and driver
-# parts that serve `inspect`, other artifact kinds or constructs the compiler source does not use). The source,
-# parsing, resolution, HIR, type and diagnostic modules are never stubbed.
+# Where stubbing is allowed: every compiler module except the ones that must stay able to report and to run before
+# anything else (`compiler.diag`, `compiler.kernel`, `compiler.source`, the host modules and the entry shims).
+# T799z: the stage-1 memory follows the reduced bundle size and the old narrow list (interp/opt/back-end parts)
+# no longer shrinks it enough, because a compiler build also leaves whole features of the front end, the driver
+# and the other target descriptions unexecuted (`inspect`, other artifact kinds, constructs the compiler source
+# does not use, error paths of a build that succeeds). Safety does not come from this list: a function is stubbed
+# only when the recorded compiles (complete bundle at -O1/-O0/--low-memory and the stage-0 smoke set, the exact
+# work axiomc1 is built for) never executed it, a reached stub aborts loudly with exit 97, and
+# `tools/build_axiomc.py` then falls back to the complete bundle.
 STAGE1_STUB_ELIGIBLE = (
-    "compiler.interp", "compiler.interp_opt", "compiler.mir", "compiler.opt", "compiler.own", "compiler.verify",
-    "compiler.lir", "compiler.target.x64", "compiler.backend.session", "compiler.link", "compiler.driver.pipeline",
-    "compiler.types.check.profiles", "compiler.types.check.reflect", "compiler.types.check.unsafe_check",
+    "compiler.abi", "compiler.backend", "compiler.driver", "compiler.elf", "compiler.hir", "compiler.interp",
+    "compiler.interp_opt", "compiler.lex", "compiler.lexer", "compiler.link", "compiler.lir", "compiler.mir",
+    "compiler.obj", "compiler.opt", "compiler.own", "compiler.own_mir_verify", "compiler.parser",
+    "compiler.resolve", "compiler.resolve_hir", "compiler.syntax", "compiler.target", "compiler.traits",
+    "compiler.typeck", "compiler.typeck_traits", "compiler.types", "compiler.verify",
 )
 
 _AX_TOKEN = re.compile(
@@ -2297,17 +2304,13 @@ def _coverage_bundle(text):
         "use host_intrinsics.write\n"
         "use host_intrinsics.close\n"
         "use host_intrinsics.monotonic_ns\n"
-        "@link(\"kernel32\")\n"
-        "extern \"system\" {\n"
-        "    fn VirtualAlloc(lpAddress: *mut u8, dwSize: usize, flAllocationType: u32, flProtect: u32) -> *mut u8;\n"
-        "}\n"
         "@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }\n"
+        # A plain static array, not a fixed-address VirtualAlloc page: recording must also work on Linux (T799z).
+        "static mut COV: [%d]u8 = [0u8; %d];\n"
         "pub fn __ax_cov(i: u64) {\n"
-        "    unsafe { let p = (0x710000000000u64 + i) as usize as *mut u8; *p = 1u8; }\n"
+        "    unsafe { COV[i as usize] = 1u8; }\n"
         "}\n"
-        "pub unsafe fn __ax_cov_init() {\n"
-        "    let q = VirtualAlloc(0x710000000000u64 as usize as *mut u8, 65536usize, 12288u32, 4u32);\n"
-        "}\n"
+        "pub unsafe fn __ax_cov_init() {}\n"
         "pub unsafe fn __ax_cov_dump() {\n"
         "    let mut name: [%d]u8 = [%s];\n"
         "    let t = monotonic_ns();\n"
@@ -2317,9 +2320,9 @@ def _coverage_bundle(text):
         "        i = i + 1u64;\n"
         "    }\n"
         "    let h = open(address_of_mut(name[0]) as *const u8, %dusize, 1u32);\n"
-        "    let w = write(h, 0x710000000000u64 as usize as *const u8, %dusize);\n"
+        "    let w = write(h, address_of_mut(COV[0]) as *const u8, %dusize);\n"
         "    let c = close(h);\n"
-        "}\n" % (len(COVERAGE_NAME), ", ".join("%du8" % c for c in COVERAGE_NAME),
+        "}\n" % (len(fns), len(fns), len(COVERAGE_NAME), ", ".join("%du8" % c for c in COVERAGE_NAME),
                       len(COVERAGE_NAME) - 1, len(fns))
     )
     return _apply_edits(text, edits) + module, fns
@@ -2342,17 +2345,26 @@ def record_stage1_stubs(root, seed, std_root, work_dir, env):
 
     covered = bytearray(len(fns))
     # Every way a stage build drives axiomc1: the bundle at -O1, -O0 and -O1 --low-memory, always with --time-passes
-    # (--perf-csv / --time-passes), then the stage-0 smoke set.
-    runs = [(paths["axiomc_bundle.ax"], "O1", False), (paths["axiomc_bundle.ax"], "O0", False),
-            (paths["axiomc_bundle.ax"], "O1", True)]
+    # (--perf-csv / --time-passes), then the stage-0 smoke set. The same bundle and smoke set are also compiled for
+    # the other x86-64 target (T799z): the stub list is shared by both hosts, so a function only the Windows build
+    # executes (PE/COFF/win64 paths) must not be stubbed because recording happened on Linux, and the reverse.
+    runs = [(paths["axiomc_bundle.ax"], "O1", False, None), (paths["axiomc_bundle.ax"], "O0", False, None),
+            (paths["axiomc_bundle.ax"], "O1", True, None)]
+    for target in ("x86_64-windows", "x86_64-linux"):
+        cross = os.path.join(work_dir, "axiomc_bundle_%s.ax" % target)
+        with open(cross, "wb") as f:
+            f.write(load_bundle_text(root, target).encode("utf-8"))
+        runs.append((cross, "O1", False, target))
+        for rel in STAGE0_SMOKE_SET:
+            runs.append((os.path.join(root, *rel.split("/")), "O1", False, target))
     for rel in STAGE0_SMOKE_SET:
         src = os.path.join(root, *rel.split("/"))
-        runs += [(src, "O1", False), (src, "O0", False)]
-    for src, opt, low_memory in runs:
+        runs += [(src, "O1", False, None), (src, "O0", False, None)]
+    for src, opt, low_memory, target in runs:
         for old in glob.glob(os.path.join(work_dir, "cov.*.bin")):
             os.remove(old)
         r = run_stage_build("record_cov_run", paths[exe_name("cov")], src, paths[exe_name("out")], std_root,
-                            DEFAULT_STACK_RESERVE, opt, True, work_dir, env, low_memory=low_memory)
+                            DEFAULT_STACK_RESERVE, opt, True, work_dir, env, low_memory=low_memory, target=target)
         dumps = glob.glob(os.path.join(work_dir, "cov.*.bin"))
         if r["rc"] != 0 or not dumps:
             raise RuntimeError("coverage run on %s failed (rc=%d)\n%s" % (src, r["rc"], r["stderr"][-4000:]))
@@ -2503,9 +2515,11 @@ def main(argv=None):
     root = os.path.abspath(args.root)
     seed_only = not host_has_stage0()
     if seed_only:
+        # --record-stage1-stubs is not in this list: the seed builds the instrumented compiler, axiom0 is
+        # not involved, so recording works on a seed-only host too (T799z).
         for name, given in (("--stage0", args.stage0), ("--full-chain", args.full_chain),
                             ("--trust-root", args.trust_root), ("--check-both-opt", args.check_both_opt),
-                            ("--record-stage1-stubs", args.record_stage1_stubs), ("--stage 1", args.stage == 1)):
+                            ("--stage 1", args.stage == 1)):
             if given:
                 print("bootstrap: error: %s needs axiom0, which only a Windows host has; this host builds "
                       "seed -> A -> B -> C" % name, file=sys.stderr)

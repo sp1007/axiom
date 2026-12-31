@@ -9,6 +9,8 @@ use compiler.types.types.ptr_itemmap_get
 use compiler.types.types.ptr_itemmap_free
 use compiler.types.types.PtrItemMap
 use compiler.kernel.arena.Arena
+use compiler.kernel.arena.heap_alloc_checked
+use std.core.host.heap_free
 use compiler.kernel.id.FileId
 use compiler.kernel.id.SymbolId
 use compiler.kernel.interner.StrInterner
@@ -105,6 +107,134 @@ fn find_fn_item_by_sym(ix: view<PtrItemMap>, sym: SymbolId) -> *mut HirItem {
     (unsafe { *p }) as *mut HirItem
 }
 
+// T799y: one mono candidate collected from the address-keyed expr_substs map. Instances are
+// created only after sorting candidates by (span, target symbol, argument TypeIds): slot order
+// follows heap addresses (ASLR), and creation order assigns the mangled-name counter and the
+// symbol id, so creating in slot order made names, ids and arena bytes differ between equal runs.
+struct MonoCand {
+    file: u32,
+    start: u32,
+    end: u32,
+    sym: u32,
+    kind: u8,
+    target: *mut HirItem,
+    subst: *mut GenericArgsSlice,
+}
+
+unsafe fn cand_at(base: *mut MonoCand, idx: usize) -> *mut MonoCand {
+    let off = mul_usize(idx, size_of<MonoCand>());
+    ((base as usize) + off) as *mut MonoCand
+}
+
+fn cand_before(a: *const MonoCand, b: *const MonoCand) -> bool {
+    if (unsafe { (*a).file }) != (unsafe { (*b).file }) {
+        return ((unsafe { (*a).file }) < (unsafe { (*b).file }));
+    }
+    if (unsafe { (*a).start }) != (unsafe { (*b).start }) {
+        return ((unsafe { (*a).start }) < (unsafe { (*b).start }));
+    }
+    if (unsafe { (*a).end }) != (unsafe { (*b).end }) {
+        return ((unsafe { (*a).end }) < (unsafe { (*b).end }));
+    }
+    if (unsafe { (*a).sym }) != (unsafe { (*b).sym }) {
+        return ((unsafe { (*a).sym }) < (unsafe { (*b).sym }));
+    }
+    if (unsafe { (*a).kind }) != (unsafe { (*b).kind }) {
+        return ((unsafe { (*a).kind }) < (unsafe { (*b).kind }));
+    }
+    let sa: *mut GenericArgsSlice = unsafe { (*a).subst };
+    let sb: *mut GenericArgsSlice = unsafe { (*b).subst };
+    let ca = unsafe { (*sa).count };
+    let cb = unsafe { (*sb).count };
+    let mut i: usize = 0;
+    while (i < ca) && (i < cb) {
+        let ta = unsafe { *((*sa).args + i) };
+        let tb = unsafe { *((*sb).args + i) };
+        if ta.v != tb.v {
+            return (ta.v) < (tb.v);
+        }
+        i = i + 1;
+    }
+    ca < cb
+}
+
+fn cand_swap(base: *mut MonoCand, i: usize, j: usize) {
+    if i == j {
+        return;
+    }
+    let pi: *mut MonoCand = unsafe { cand_at(base, i) };
+    let pj: *mut MonoCand = unsafe { cand_at(base, j) };
+    let tmp = MonoCand {
+        file: unsafe { (*pi).file },
+        start: unsafe { (*pi).start },
+        end: unsafe { (*pi).end },
+        sym: unsafe { (*pi).sym },
+        kind: unsafe { (*pi).kind },
+        target: unsafe { (*pi).target },
+        subst: unsafe { (*pi).subst },
+    };
+    unsafe {
+        (*pi).file = (*pj).file;
+        (*pi).start = (*pj).start;
+        (*pi).end = (*pj).end;
+        (*pi).sym = (*pj).sym;
+        (*pi).kind = (*pj).kind;
+        (*pi).target = (*pj).target;
+        (*pi).subst = (*pj).subst;
+        (*pj).file = tmp.file;
+        (*pj).start = tmp.start;
+        (*pj).end = tmp.end;
+        (*pj).sym = tmp.sym;
+        (*pj).kind = tmp.kind;
+        (*pj).target = tmp.target;
+        (*pj).subst = tmp.subst;
+    }
+}
+
+// Heapsort: in place, O(n log n), no second buffer in any arena.
+fn cand_sort(base: *mut MonoCand, n: usize) {
+    if n <= 1 {
+        return;
+    }
+    let mut start: usize = n / 2;
+    while (start > 0) {
+        start = start - 1;
+        cand_sift(base, start, n);
+    }
+    let mut end: usize = n;
+    while (end > 1) {
+        end = end - 1;
+        cand_swap(base, 0, end);
+        cand_sift(base, 0, end);
+    }
+}
+
+fn cand_sift(base: *mut MonoCand, root: usize, n: usize) {
+    let mut r: usize = root;
+    loop {
+        let left = r * 2 + 1;
+        if left >= n {
+            break;
+        }
+        let mut big: usize = left;
+        let right = left + 1;
+        if right < n {
+            let pl: *mut MonoCand = unsafe { cand_at(base, left) };
+            let pr: *mut MonoCand = unsafe { cand_at(base, right) };
+            if cand_before(pl as *const MonoCand, pr as *const MonoCand) {
+                big = right;
+            }
+        }
+        let prr: *mut MonoCand = unsafe { cand_at(base, r) };
+        let pbig: *mut MonoCand = unsafe { cand_at(base, big) };
+        if !cand_before(prr as *const MonoCand, pbig as *const MonoCand) {
+            break;
+        }
+        cand_swap(base, r, big);
+        r = big;
+    }
+}
+
 pub fn mono_collect_thir_substs(
     eng: mut_view<MonoEngine>,
     hir: view<HirFile>,
@@ -117,6 +247,14 @@ pub fn mono_collect_thir_substs(
     let states = thir.expr_substs.states;
     let keys = thir.expr_substs.keys;
     let vals = thir.expr_substs.vals;
+    // Candidate buffer on the heap, freed below: it must not land in a session arena,
+    // whose byte totals are compared between builds (SPEC-76).
+    let cand_bytes = mul_usize(cap, size_of<MonoCand>());
+    let mut cands: *mut MonoCand = 0 as *mut MonoCand;
+    if cap > 0 {
+        cands = unsafe { heap_alloc_checked(cand_bytes, 8) } as *mut MonoCand;
+    }
+    let mut ncand: usize = 0;
     let mut i: usize = 0;
     while (i < cap) {
         if (unsafe { *(states + i) }) == SLOT_OCCUPIED {
@@ -144,14 +282,36 @@ pub fn mono_collect_thir_substs(
                         target = find_fn_item_by_sym(view(fns), (SymbolId { v: esym_v }));
                     }
                     if (target as usize) != 0 && (unsafe { (*target).kind }) == HIR_ITEM_FN && (unsafe { (*target).body as usize }) != 0 {
+                        let cp: *mut MonoCand = unsafe { cand_at(cands, ncand) };
                         unsafe {
-                            mono_find_or_create_inst(mut_view(*eng), mut_view(*str_in), target, view(*sp));
+                            (*cp).file = (*ex).span.file.v;
+                            (*cp).start = (*ex).span.start;
+                            (*cp).end = (*ex).span.end;
+                            (*cp).sym = (*target).symbol.v;
+                            (*cp).kind = ek;
+                            (*cp).target = target;
+                            (*cp).subst = sp;
                         }
+                        ncand = ncand + 1;
                     }
                 }
             }
         }
         i = i + 1;
+    }
+    cand_sort(cands, ncand);
+    let mut k: usize = 0;
+    while (k < ncand) {
+        let cp: *mut MonoCand = unsafe { cand_at(cands, k) };
+        let target: *mut HirItem = unsafe { (*cp).target };
+        let sp: *mut GenericArgsSlice = unsafe { (*cp).subst };
+        unsafe {
+            mono_find_or_create_inst(mut_view(*eng), mut_view(*str_in), target, view(*sp));
+        }
+        k = k + 1;
+    }
+    if (cands as usize) != 0 {
+        unsafe { heap_free(cands as *mut u8, cand_bytes, 8) };
     }
     ptr_itemmap_free(mut_view(fns));
 }
