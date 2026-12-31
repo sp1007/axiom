@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T313, T655]
 priority: 99
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/conformance/p16/e16_1_target_desc]
 spec: [spec/SPEC-81-target-desc-isa-conformance.md, 0163, tasks/0518, tasks/0524, tasks/0784]
 covers: [REQ-TGT-085, REQ-TGT-086, REQ-TGT-087, REQ-TGT-088, REQ-TGT-089, REQ-TGT-090, REQ-TGT-091, REQ-TGT-092, REQ-TGT-093, REQ-TGT-094, REQ-TGT-095, REQ-TGT-107, REQ-TGT-287, REQ-TGT-288, REQ-TGT-289, REQ-TGT-290, REQ-TGT-291, REQ-TGT-292, REQ-TGT-293, REQ-TGT-294, REQ-TGT-295]
+started: 2026-12-31 05:35:26
+agent: T656-impl
 ---
 # T656 — E16.1 — TargetDesc data tables, Machine IR verifier & target-independent LIR conformance suite
 
@@ -40,3 +42,4 @@ Certify the E16.1 exit criterion (`ROADMAP.md` §3): declarative `TargetDesc` an
 
 ## Log
 - 2026-11-03 08:36:00 created by T216 (P16 phase planning)
+- 2026-12-31 05:35:26 started (attempt 1) T656-impl

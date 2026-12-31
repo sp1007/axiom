@@ -9,11 +9,13 @@ gate_model: sonnet
 depends: [T559z]
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
-paths: [compiler/diag, tests/ui/derive, tests/ui/compiler_ends, tests/ci-hosted.list, tests/windows-only.list, tools/ci_hosted.py]
+status: done
+attempts: 1
+paths: [compiler/diag, tests/ui/derive, tests/ui/compiler_ends, tests/ci-hosted.list, tests/windows-only.list, tools/ci_hosted.py, compiler/resolve, compiler/types/check/calls.ax, compiler/types, compiler/driver, compiler/kernel/arena.ax, compiler/traits/mono.ax, tests/run/derive_imports, tests/ui/derive_imports, tests/build/out_of_memory, spec/diagnostics.md, compiler/kernel, compiler/backend, std, tests/selfhost, tests/opt, tests/run/opt_alias]
 spec: []
 covers: []
+started: 2026-12-31 06:00:09
+finished: 2026-12-31 06:48:13
 ---
 
 # T559y — CI still red at T559z
@@ -38,3 +40,11 @@ intent, reasons in the report.
 Note: T563b, T654a, T682a are QA PASS and waiting; T656 is in
 flight. Their accept is blocked until this fix is pushed. Do not
 touch their change sets.
+
+## Log
+- 2026-12-31 06:00:09 started (attempt 1) T559y-impl
+
+- 2026-12-31 architect: paths extended to T559d/T599f change sets per BLOCKED round 0; reproduce deeper (Windows bundle via axiom0, PE cross-compile, wine if present) before asking owner for log id.
+
+- 2026-12-31 owner log run 52909570325: 13 FAIL, undefined symbol __ax_host_exit referenced by bundle.obj in ax_oom_abort (opt/pass engine probes); paths extended kernel/backend/std/selfhost.
+- 2026-12-31 06:48:13 accepted by QA -> done

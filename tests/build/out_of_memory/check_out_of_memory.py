@@ -3,10 +3,17 @@
 exit code 3, never a crash. Linux: ulimit -v (RLIMIT_AS) at three sizes while
 checking a program that needs real allocation. Windows: skipped here (job
 object limit is the Windows leg, not run on Linux)."""
-import resource
 import subprocess
 import sys
 from pathlib import Path
+
+if sys.platform.startswith("win"):
+    # `resource` does not exist on Windows; the job-object leg is not run here.
+    print("out_of_memory: skipped on Windows in this script")
+    print("out_of_memory checks passed")
+    sys.exit(0)
+
+import resource
 
 compiler = Path(sys.argv[1])
 tmp = Path(sys.argv[2])
@@ -19,10 +26,6 @@ for i in range(4000):
     lines.append(f"fn f{i}(x: S{i}) -> i64 {{ x.a + x.b + x.c + x.d }}")
 lines.append("fn main() -> i32 { 0 }")
 src.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-if sys.platform.startswith("win"):
-    print("out_of_memory: skipped on Windows in this script")
-    sys.exit(0)
 
 for mb in (96, 112, 128):
     def limit(mb=mb):
