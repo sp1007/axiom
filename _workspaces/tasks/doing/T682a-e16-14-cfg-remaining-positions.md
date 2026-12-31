@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T682]
 priority: 98
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/syntax, compiler/hir/cfg, compiler/fmt, tests/run/cfg_target, tests/ui/cfg]
 spec: [spec/SPEC-88-cross-compilation-platform-layer.md, spec/SPEC-02-grammar.md]
 covers: []
+started: 2026-12-31 05:35:26
+agent: T682a-impl
 ---
 # T682a — E16 — `@cfg` on `match` arms, struct literal fields and tuple struct fields
 
@@ -35,3 +37,4 @@ Programs (Windows target): `_workspaces/reports/review-muse-2026-12-31/cfg_match
 
 ## Log
 - 2026-12-31 created by the review of branch `muse` (`_workspaces/reports/review-muse-2026-12-31.md`)
+- 2026-12-31 05:35:26 started (attempt 1) T682a-impl

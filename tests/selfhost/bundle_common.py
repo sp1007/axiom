@@ -372,7 +372,18 @@ def build_prelude_text(include_sym_pad=True, sym_pad_count=800, include_std_sys=
             parts.append(src.rstrip("\n") + "\n")
         return "\n".join(parts)
 
-    sys_files = STD_SYS_WINDOWS_FILES if include_std_sys else ["std/sys/windows/heap.ax"]
+    # The minimal prelude still needs the io/fs/process providers: since T599f the kernel
+    # arena (`ax_oom_abort`) calls the `stdio`/`write`/`exit` host intrinsics, lowered to
+    # `__ax_host_stdio`/`__ax_host_write`/`__ax_host_exit`, which only
+    # `std/sys/windows/io.ax` (on `fs.ax`) and `process.ax` define. Without them every
+    # minimal bundle that includes the arena fails to link on Windows
+    # (CI run 52909570325, 13 opt/pass probes).
+    sys_files = STD_SYS_WINDOWS_FILES if include_std_sys else [
+        "std/sys/windows/heap.ax",
+        "std/sys/windows/fs.ax",
+        "std/sys/windows/io.ax",
+        "std/sys/windows/process.ax",
+    ]
     for rel in sys_files:
         if rel == "std/sys/windows/heap.ax":
             src = (

@@ -62,6 +62,19 @@ use compiler.types.types.intern_type
 use compiler.types.types.intern_view_ty
 use compiler.types.types.thir_get_item_type
 use compiler.types.types.type_get
+use compiler.types.types.AX_INSTANTIATION_DEPTH_LIMIT
+use compiler.types.types.type_depth_exceeds
+use compiler.diag.code.AX_TYPE_INSTANTIATION_DEPTH
+use compiler.diag.code.DiagCode
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.diag_sink_report
+use compiler.kernel.id.FileId
+use compiler.source.span.Span
 use compiler.types.types.typemap_get
 use compiler.types.types.typeid_at
 use compiler.types.types.typeid_ptr_at
@@ -79,6 +92,7 @@ use compiler.traits.solver.trait_memo_new
 @intrinsic fn size_of<T>() -> usize { 0 }
 @intrinsic fn align_of<T>() -> usize { 0 }
 @intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
 
 pub const MONO_FIRST_SYM_ID: u32 = 0x08000000u32;
 
@@ -103,6 +117,12 @@ pub struct MonoEngine {
     pub work_tail: *mut MonoInstance,
     pub next_counter: u32,
     pub next_sym_id: u32,
+    // T599f (E14.6): when set by the driver, an instance whose type arguments nest past the
+    // depth limit is refused with `AX_TYPE_INSTANTIATION_DEPTH` instead of instantiating
+    // without end. Null in session/test engines, which then behave as before.
+    pub interner: *const TypeInterner,
+    pub sink: *mut DiagSink,
+    pub depth_reported: bool,
 }
 
 pub fn generic_args_eq(a: view<GenericArgsSlice>, b: view<GenericArgsSlice>) -> bool {
@@ -1249,6 +1269,9 @@ pub fn mono_engine_init(eng: mut_view<MonoEngine>, arena: *mut Arena) {
     eng.work_tail = 0 as *mut MonoInstance;
     eng.next_counter = 1u32;
     eng.next_sym_id = MONO_FIRST_SYM_ID;
+    eng.interner = 0 as *const TypeInterner;
+    eng.sink = 0 as *mut DiagSink;
+    eng.depth_reported = false;
 }
 
 pub fn mono_find_instance(
@@ -1291,6 +1314,60 @@ fn clone_hir_item_for_mono(
     copy
 }
 
+fn mono_report_depth(eng: mut_view<MonoEngine>, str_in: mut_view<StrInterner>, orig: *mut HirItem) {
+    let sink: *mut DiagSink = eng.sink;
+    let name_sv = if (unsafe { (*orig).name.v }) != 0u32 {
+        unsafe { interner_get(view(*str_in), StrId { v: (*orig).name.v }) }
+    } else {
+        StrView { ptr: 0 as *const u8, len: 0 }
+    };
+    let pre = "instantiation of `";
+    let post = "` grows without end and passes the depth limit of 128";
+    let pre_sv = unsafe { *(address_of(pre) as *const StrView) };
+    let post_sv = unsafe { *(address_of(post) as *const StrView) };
+    let total = pre_sv.len + name_sv.len + post_sv.len;
+    let dst = unsafe { arena_alloc_raw(mut_view((*sink).arena), total + 1, 1) };
+    let mut at: usize = 0;
+    let mut i: usize = 0;
+    while i < pre_sv.len {
+        unsafe { *(dst + at) = *(pre_sv.ptr + i); }
+        at = at + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < name_sv.len {
+        unsafe { *(dst + at) = *(name_sv.ptr + i); }
+        at = at + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < post_sv.len {
+        unsafe { *(dst + at) = *(post_sv.ptr + i); }
+        at = at + 1;
+        i = i + 1;
+    }
+    unsafe { *(dst + total) = 0u8; }
+    let code = DiagCode { v: AX_TYPE_INSTANTIATION_DEPTH };
+    let sp = unsafe { (*orig).span };
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: StrView { ptr: dst as *const u8, len: total },
+        primary: Span { file: (FileId { v: sp.file.v }), start: sp.start, end: sp.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: 0 as *mut StrView,
+        help_count: 0,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(unsafe { mut_view(*sink) }, view(d));
+}
+
 pub fn mono_find_or_create_inst(
     eng: mut_view<MonoEngine>,
     str_in: mut_view<StrInterner>,
@@ -1303,6 +1380,29 @@ pub fn mono_find_or_create_inst(
     let existing = mono_find_instance(view(*eng), orig, args);
     if (existing as usize) != 0 {
         return existing;
+    }
+    // T599f (E14.6) backstop: the type checker reports growing recursion at its call; anything
+    // that reaches monomorphisation past the depth limit (trait dispatch, closures, generated
+    // code) ends here with a message instead of instantiating until memory runs out.
+    if (eng.interner as usize) != 0 && args.count > 0 && (args.args as usize) != 0 {
+        let mut ai: usize = 0;
+        let mut too_deep = false;
+        while ai < args.count {
+            let av = unsafe { (*typeid_at(args.args, ai)).v };
+            if unsafe { type_depth_exceeds(view(*eng.interner), (TypeId { v: av }),
+                    AX_INSTANTIATION_DEPTH_LIMIT) } {
+                too_deep = true;
+                break;
+            }
+            ai = ai + 1;
+        }
+        if too_deep {
+            if !eng.depth_reported && (eng.sink as usize) != 0 {
+                eng.depth_reported = true;
+                mono_report_depth(eng, str_in, orig);
+            }
+            return 0 as *mut MonoInstance;
+        }
     }
 
     let inst = unsafe {

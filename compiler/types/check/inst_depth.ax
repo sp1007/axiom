@@ -1,0 +1,1599 @@
+// T599f (E14.6): the compiler always ends with a message.
+//
+// Generic instantiation that grows without end used to run until it was stopped, eating memory:
+//   fn f<T>(t: T, n: i32) -> i32 { if n == 0 { 0 } else { f(A { v: t }, n - 1) } }
+//   struct A<T> { b: B<A<T>> }  struct B<T> { a: A<B<T>> }
+// Both are a cycle in a graph whose nodes are (item, type parameter) and whose edge
+// (F, i) -> (G, j) with weight w says: instantiating F with a type of nesting depth d for
+// parameter i instantiates G with depth d + w for parameter j. Weights are never negative, so a
+// cycle grows without end exactly when it contains an edge of weight above zero. That is reported
+// at the call or field that grows the type, with the chain shortened, in `check`, `run` and
+// `build` alike (all three type-check first). The depth limit itself (128, in
+// `compiler.types.types`) is the backstop in monomorphisation for paths this analysis does not
+// see (trait dispatch, closures, generated code).
+//
+// The same walk reports a type that contains itself by value (`struct A { b: B } struct B { a: A }`,
+// also through `Option<A>`), whose size would be infinite and whose layout recursed without end.
+// Containment through a `Box`, `view`, pointer or slice is indirection and stays legal.
+module compiler.types.check.inst_depth
+
+use compiler.kernel.arena.Arena
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.arena.arena_destroy
+use compiler.kernel.arena.arena_with_chunk_size
+use compiler.kernel.id.FileId
+use compiler.kernel.id.StrId
+use compiler.kernel.id.SymbolId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrInterner
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.source.span.Span
+use compiler.diag.code.AX_TYPE_CYCLE
+use compiler.diag.code.AX_TYPE_INSTANTIATION_DEPTH
+use compiler.diag.code.DiagCode
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.diag_sink_report
+use compiler.diag.format.DiagBuffer
+use compiler.diag.format.diag_buf_free
+use compiler.diag.format.diag_buf_push_byte
+use compiler.hir.hir.HIR_EXPR_METHOD_CALL
+use compiler.hir.hir.HIR_EXPR_PATH
+use compiler.hir.hir.HIR_ITEM_ENUM
+use compiler.hir.hir.HIR_ITEM_FN
+use compiler.hir.hir.HIR_ITEM_STRUCT
+use compiler.hir.hir.HIR_ITEM_TYPE_ALIAS
+use compiler.hir.hir.HIR_TYPE_ARRAY
+use compiler.hir.hir.HIR_TYPE_DYN
+use compiler.hir.hir.HIR_TYPE_FN
+use compiler.hir.hir.HIR_TYPE_PATH
+use compiler.hir.hir.HIR_TYPE_PTR
+use compiler.hir.hir.HIR_TYPE_SLICE
+use compiler.hir.hir.HIR_TYPE_TUPLE
+use compiler.hir.hir.HIR_TYPE_VIEW
+use compiler.hir.hir.HirExpr
+use compiler.hir.hir.HirFieldDecl
+use compiler.hir.hir.HirGenericArg
+use compiler.hir.hir.HirGenericArgs
+use compiler.hir.hir.HirGenericParam
+use compiler.hir.hir.HirGenericParams
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirType
+use compiler.hir.hir.HirVariantDecl
+use compiler.types.types.AxType
+use compiler.types.types.GenericArgsSlice
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_ASSOC
+use compiler.types.types.TY_CLOSURE
+use compiler.types.types.TY_COROUTINE
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_FN
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_PARAM
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_VIEW
+use compiler.types.types.capture_at
+use compiler.types.types.mul_usize
+use compiler.types.types.ptr_itemmap_get
+use compiler.types.types.thir_get_expr_method
+use compiler.types.types.type_get
+use compiler.types.types.typeid_at
+use compiler.types.types.usize_at
+use compiler.types.typeck.TypeckCtx
+use compiler.types.check.items.find_item_by_symbol
+use compiler.types.typeck.tc_buf_copy_to_arena
+use compiler.types.typeck.tc_buf_push_str
+use compiler.types.typeck.tc_format_ty_short
+use compiler.types.check.items.tc_item_generic_count
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+@intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
+
+// Hash tables are sized to the program (twice the expected entry count, at most this many
+// buckets): a fixed 16384-bucket table per graph cost 128 KiB four times over on every compile,
+// however small the program (memgate b1_hello +404 %). All graph storage is scratch: it lives in
+// a local arena that is destroyed when the check ends, never in the THIR interner arena, whose
+// bytes stay live (and counted) for the whole compile.
+const ID_MAX_BUCKETS: usize = 16384;
+const ID_MIN_BUCKETS: usize = 64;
+const ID_SCRATCH_CHUNK: usize = 8192;
+
+fn id_bucket_count(expected: usize) -> usize {
+    let mut n: usize = ID_MIN_BUCKETS;
+    while n < ID_MAX_BUCKETS && n < mul_usize(expected, 2) {
+        n = mul_usize(n, 2);
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Small arena-backed containers
+// ---------------------------------------------------------------------------------------------------------------
+
+struct IdNode {
+    item: *const HirItem,
+    // Type parameter index of `item`; -1 is the item itself (by-value containment), -2 the root.
+    param: i32,
+    next: usize,
+}
+
+struct IdEdge {
+    from: usize,
+    to: usize,
+    weight: usize,
+    span: Span,
+    // The growing argument: a resolved type (function graph) or a declared type (ADT graph).
+    arg_ty: u32,
+    hir_ty: *const HirType,
+    callee: *const HirItem,
+    // Caller-space parameter index of the occurrence, for rendering the chain.
+    param_idx: u32,
+    root: bool,
+}
+
+struct IdGraph {
+    arena: *mut Arena,
+    nodes: *mut IdNode,
+    node_len: usize,
+    node_cap: usize,
+    buckets: *mut usize,
+    bucket_mask: usize,
+    edges: *mut IdEdge,
+    edge_len: usize,
+    edge_cap: usize,
+}
+
+fn id_node_at(g: view<IdGraph>, i: usize) -> *mut IdNode {
+    ((g.nodes as usize) + mul_usize(i, size_of<IdNode>())) as *mut IdNode
+}
+
+fn id_edge_at(g: view<IdGraph>, i: usize) -> *mut IdEdge {
+    ((g.edges as usize) + mul_usize(i, size_of<IdEdge>())) as *mut IdEdge
+}
+
+fn id_graph_init(g: mut_view<IdGraph>, arena: *mut Arena, expected_nodes: usize) {
+    g.arena = arena;
+    g.nodes = 0 as *mut IdNode;
+    g.node_len = 0;
+    g.node_cap = 0;
+    g.edges = 0 as *mut IdEdge;
+    g.edge_len = 0;
+    g.edge_cap = 0;
+    let nbuckets = id_bucket_count(expected_nodes);
+    g.bucket_mask = nbuckets - 1;
+    let bytes = mul_usize(nbuckets, size_of<usize>());
+    g.buckets = unsafe { arena_alloc_raw(mut_view(*arena), bytes, align_of<usize>()) as *mut usize };
+    let mut i: usize = 0;
+    while i < nbuckets {
+        unsafe { *usize_at(g.buckets, i) = 0; }
+        i = i + 1;
+    }
+}
+
+fn id_node_bucket(item: *const HirItem, param: i32, mask: usize) -> usize {
+    let a = (item as usize) >> 4;
+    let b = ((param + 2) as usize) * 2654435761;
+    (a ^ b ^ (a >> 13)) & mask
+}
+
+fn id_node_find(g: view<IdGraph>, item: *const HirItem, param: i32) -> usize {
+    let b = id_node_bucket(item, param, g.bucket_mask);
+    let mut cur = unsafe { *usize_at(g.buckets, b) };
+    while cur != 0 {
+        let n = id_node_at(g, cur - 1);
+        if (unsafe { (*n).item as usize }) == (item as usize) && (unsafe { (*n).param }) == param {
+            return cur - 1;
+        }
+        cur = unsafe { (*n).next };
+    }
+    g.node_len
+}
+
+fn id_node(g: mut_view<IdGraph>, item: *const HirItem, param: i32) -> usize {
+    let found = id_node_find(view(*g), item, param);
+    if found < g.node_len {
+        return found;
+    }
+    if g.node_len == g.node_cap {
+        let new_cap: usize = if g.node_cap == 0 { 64 } else { mul_usize(g.node_cap, 2) };
+        let bytes = mul_usize(new_cap, size_of<IdNode>());
+        let new_arr: *mut IdNode = unsafe {
+            arena_alloc_raw(mut_view(*g.arena), bytes, align_of<IdNode>()) as *mut IdNode
+        };
+        if g.node_len > 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(g.nodes as *const u8, new_arr as *mut u8,
+                    mul_usize(g.node_len, size_of<IdNode>()));
+            }
+        }
+        g.nodes = new_arr;
+        g.node_cap = new_cap;
+    }
+    let idx = g.node_len;
+    let b = id_node_bucket(item, param, g.bucket_mask);
+    let n = id_node_at(view(*g), idx);
+    unsafe {
+        (*n).item = item;
+        (*n).param = param;
+        (*n).next = *usize_at(g.buckets, b);
+        *usize_at(g.buckets, b) = idx + 1;
+    }
+    g.node_len = idx + 1;
+    idx
+}
+
+fn id_add_edge(g: mut_view<IdGraph>, e: IdEdge) {
+    if g.edge_len == g.edge_cap {
+        let new_cap: usize = if g.edge_cap == 0 { 64 } else { mul_usize(g.edge_cap, 2) };
+        let bytes = mul_usize(new_cap, size_of<IdEdge>());
+        let new_arr: *mut IdEdge = unsafe {
+            arena_alloc_raw(mut_view(*g.arena), bytes, align_of<IdEdge>()) as *mut IdEdge
+        };
+        if g.edge_len > 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(g.edges as *const u8, new_arr as *mut u8,
+                    mul_usize(g.edge_len, size_of<IdEdge>()));
+            }
+        }
+        g.edges = new_arr;
+        g.edge_cap = new_cap;
+    }
+    let dst = id_edge_at(view(*g), g.edge_len);
+    unsafe {
+        (*dst).from = e.from;
+        (*dst).to = e.to;
+        (*dst).weight = e.weight;
+        (*dst).span = e.span;
+        (*dst).arg_ty = e.arg_ty;
+        (*dst).hir_ty = e.hir_ty;
+        (*dst).callee = e.callee;
+        (*dst).param_idx = e.param_idx;
+        (*dst).root = e.root;
+    }
+    g.edge_len = g.edge_len + 1;
+}
+
+fn id_alloc_usizes(g: view<IdGraph>, n: usize) -> *mut usize {
+    let bytes = mul_usize(n, size_of<usize>());
+    let p: *mut usize = unsafe { arena_alloc_raw(mut_view(*g.arena), bytes, align_of<usize>()) as *mut usize };
+    let mut i: usize = 0;
+    while i < n {
+        unsafe { *usize_at(p, i) = 0; }
+        i = i + 1;
+    }
+    p
+}
+
+fn id_alloc_bytes(g: view<IdGraph>, n: usize) -> *mut u8 {
+    let p: *mut u8 = unsafe { arena_alloc_raw(mut_view(*g.arena), n, 1) };
+    let mut i: usize = 0;
+    while i < n {
+        unsafe { *(p + i) = 0u8; }
+        i = i + 1;
+    }
+    p
+}
+
+// Strongly connected components (Kosaraju, iterative). Fills `comp` (one entry per node) and
+// returns the component count. `comp_size` is filled too.
+fn id_scc(g: view<IdGraph>, comp: *mut usize, comp_size: *mut usize) -> usize {
+    let n = g.node_len;
+    let m = g.edge_len;
+    if n == 0 {
+        return 0;
+    }
+    // CSR adjacency, both directions.
+    let out_start = id_alloc_usizes(g, n + 1);
+    let in_start = id_alloc_usizes(g, n + 1);
+    let mut i: usize = 0;
+    while i < m {
+        let e = id_edge_at(g, i);
+        let f = unsafe { (*e).from };
+        let t = unsafe { (*e).to };
+        unsafe {
+            *usize_at(out_start, f + 1) = *usize_at(out_start, f + 1) + 1;
+            *usize_at(in_start, t + 1) = *usize_at(in_start, t + 1) + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        unsafe {
+            *usize_at(out_start, i + 1) = *usize_at(out_start, i + 1) + *usize_at(out_start, i);
+            *usize_at(in_start, i + 1) = *usize_at(in_start, i + 1) + *usize_at(in_start, i);
+        }
+        i = i + 1;
+    }
+    let out_edges = id_alloc_usizes(g, m);
+    let in_edges = id_alloc_usizes(g, m);
+    let out_fill = id_alloc_usizes(g, n);
+    let in_fill = id_alloc_usizes(g, n);
+    i = 0;
+    while i < n {
+        unsafe {
+            *usize_at(out_fill, i) = *usize_at(out_start, i);
+            *usize_at(in_fill, i) = *usize_at(in_start, i);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < m {
+        let e = id_edge_at(g, i);
+        let f = unsafe { (*e).from };
+        let t = unsafe { (*e).to };
+        unsafe {
+            let op = *usize_at(out_fill, f);
+            *usize_at(out_edges, op) = i;
+            *usize_at(out_fill, f) = op + 1;
+            let ip = *usize_at(in_fill, t);
+            *usize_at(in_edges, ip) = i;
+            *usize_at(in_fill, t) = ip + 1;
+        }
+        i = i + 1;
+    }
+    // First pass: finishing order.
+    let visited = id_alloc_bytes(g, n);
+    let order = id_alloc_usizes(g, n);
+    let mut order_len: usize = 0;
+    let stack_node = id_alloc_usizes(g, n);
+    let stack_pos = id_alloc_usizes(g, n);
+    let mut start: usize = 0;
+    while start < n {
+        if (unsafe { *(visited + start) }) == 0u8 {
+            let mut sp: usize = 0;
+            unsafe {
+                *(visited + start) = 1u8;
+                *usize_at(stack_node, 0) = start;
+                *usize_at(stack_pos, 0) = *usize_at(out_start, start);
+            }
+            sp = 1;
+            while sp > 0 {
+                let node = unsafe { *usize_at(stack_node, sp - 1) };
+                let pos = unsafe { *usize_at(stack_pos, sp - 1) };
+                let end = unsafe { *usize_at(out_start, node + 1) };
+                if pos < end {
+                    unsafe { *usize_at(stack_pos, sp - 1) = pos + 1; }
+                    let ei = unsafe { *usize_at(out_edges, pos) };
+                    let to = unsafe { (*id_edge_at(g, ei)).to };
+                    if (unsafe { *(visited + to) }) == 0u8 {
+                        unsafe {
+                            *(visited + to) = 1u8;
+                            *usize_at(stack_node, sp) = to;
+                            *usize_at(stack_pos, sp) = *usize_at(out_start, to);
+                        }
+                        sp = sp + 1;
+                    }
+                } else {
+                    sp = sp - 1;
+                    unsafe { *usize_at(order, order_len) = node; }
+                    order_len = order_len + 1;
+                }
+            }
+        }
+        start = start + 1;
+    }
+    // Second pass on the reversed graph.
+    i = 0;
+    while i < n {
+        unsafe { *usize_at(comp, i) = n; }
+        i = i + 1;
+    }
+    let mut comp_count: usize = 0;
+    let mut oi = order_len;
+    while oi > 0 {
+        oi = oi - 1;
+        let node = unsafe { *usize_at(order, oi) };
+        if (unsafe { *usize_at(comp, node) }) == n {
+            let mut sp: usize = 0;
+            unsafe {
+                *usize_at(comp, node) = comp_count;
+                *usize_at(stack_node, 0) = node;
+            }
+            sp = 1;
+            let mut size: usize = 0;
+            while sp > 0 {
+                sp = sp - 1;
+                let cur = unsafe { *usize_at(stack_node, sp) };
+                size = size + 1;
+                let mut pos = unsafe { *usize_at(in_start, cur) };
+                let end = unsafe { *usize_at(in_start, cur + 1) };
+                while pos < end {
+                    let ei = unsafe { *usize_at(in_edges, pos) };
+                    let from = unsafe { (*id_edge_at(g, ei)).from };
+                    if (unsafe { *usize_at(comp, from) }) == n {
+                        unsafe {
+                            *usize_at(comp, from) = comp_count;
+                            *usize_at(stack_node, sp) = from;
+                        }
+                        sp = sp + 1;
+                    }
+                    pos = pos + 1;
+                }
+            }
+            unsafe { *usize_at(comp_size, comp_count) = size; }
+            comp_count = comp_count + 1;
+        }
+    }
+    comp_count
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Symbol -> item, for declared types (the THIR index does not exist yet before pass 1a)
+// ---------------------------------------------------------------------------------------------------------------
+
+struct IdSymTab {
+    arena: *mut Arena,
+    buckets: *mut usize,
+    bucket_mask: usize,
+    syms: *mut u32,
+    items: *mut *const HirItem,
+    nexts: *mut usize,
+    len: usize,
+    cap: usize,
+}
+
+fn id_symtab_init(t: mut_view<IdSymTab>, arena: *mut Arena, expected: usize) {
+    t.arena = arena;
+    t.syms = 0 as *mut u32;
+    t.items = 0 as *mut *const HirItem;
+    t.nexts = 0 as *mut usize;
+    t.len = 0;
+    t.cap = 0;
+    let nbuckets = id_bucket_count(expected);
+    t.bucket_mask = nbuckets - 1;
+    let bytes = mul_usize(nbuckets, size_of<usize>());
+    t.buckets = unsafe { arena_alloc_raw(mut_view(*arena), bytes, align_of<usize>()) as *mut usize };
+    let mut i: usize = 0;
+    while i < nbuckets {
+        unsafe { *usize_at(t.buckets, i) = 0; }
+        i = i + 1;
+    }
+}
+
+fn id_symtab_put(t: mut_view<IdSymTab>, sym_v: u32, item: *const HirItem) {
+    if sym_v == 0u32 {
+        return;
+    }
+    if t.len == t.cap {
+        let new_cap: usize = if t.cap == 0 { 256 } else { mul_usize(t.cap, 2) };
+        let new_syms: *mut u32 = unsafe {
+            arena_alloc_raw(mut_view(*t.arena), mul_usize(new_cap, size_of<u32>()), align_of<u32>()) as *mut u32
+        };
+        let new_items: *mut *const HirItem = unsafe {
+            arena_alloc_raw(mut_view(*t.arena), mul_usize(new_cap, size_of<*const HirItem>()),
+                align_of<*const HirItem>()) as *mut *const HirItem
+        };
+        let new_nexts: *mut usize = unsafe {
+            arena_alloc_raw(mut_view(*t.arena), mul_usize(new_cap, size_of<usize>()), align_of<usize>()) as *mut usize
+        };
+        if t.len > 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(t.syms as *const u8, new_syms as *mut u8,
+                    mul_usize(t.len, size_of<u32>()));
+                ptr_copy_nonoverlapping<u8>(t.items as *const u8, new_items as *mut u8,
+                    mul_usize(t.len, size_of<*const HirItem>()));
+                ptr_copy_nonoverlapping<u8>(t.nexts as *const u8, new_nexts as *mut u8,
+                    mul_usize(t.len, size_of<usize>()));
+            }
+        }
+        t.syms = new_syms;
+        t.items = new_items;
+        t.nexts = new_nexts;
+        t.cap = new_cap;
+    }
+    let b = ((sym_v as usize) * 2654435761) & t.bucket_mask;
+    let idx = t.len;
+    unsafe {
+        *(((t.syms as usize) + mul_usize(idx, size_of<u32>())) as *mut u32) = sym_v;
+        *(((t.items as usize) + mul_usize(idx, size_of<*const HirItem>())) as *mut *const HirItem) = item;
+        *usize_at(t.nexts, idx) = *usize_at(t.buckets, b);
+        *usize_at(t.buckets, b) = idx + 1;
+    }
+    t.len = idx + 1;
+}
+
+fn id_symtab_get(t: view<IdSymTab>, sym_v: u32) -> *const HirItem {
+    if sym_v == 0u32 {
+        return 0 as *const HirItem;
+    }
+    let b = ((sym_v as usize) * 2654435761) & t.bucket_mask;
+    let mut cur = unsafe { *usize_at(t.buckets, b) };
+    while cur != 0 {
+        let sv = unsafe { *(((t.syms as usize) + mul_usize(cur - 1, size_of<u32>())) as *const u32) };
+        if sv == sym_v {
+            return unsafe {
+                *(((t.items as usize) + mul_usize(cur - 1, size_of<*const HirItem>())) as *const *const HirItem)
+            };
+        }
+        cur = unsafe { *usize_at(t.nexts, cur - 1) };
+    }
+    0 as *const HirItem
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Item helpers and rendering
+// ---------------------------------------------------------------------------------------------------------------
+
+fn id_is_adt(it: *const HirItem) -> bool {
+    if (it as usize) == 0 {
+        return false;
+    }
+    let k = unsafe { (*it).kind };
+    k == HIR_ITEM_STRUCT || k == HIR_ITEM_ENUM || k == HIR_ITEM_TYPE_ALIAS
+}
+
+fn id_param_at(it: *const HirItem, idx: usize) -> *mut HirGenericParam {
+    let gps: *mut HirGenericParams = unsafe { (*it).generic_params };
+    let mut p: *mut HirGenericParam = if (gps as usize) == 0 {
+        0 as *mut HirGenericParam
+    } else {
+        unsafe { (*gps).params }
+    };
+    let mut i: usize = 0;
+    while (p as usize) != 0 && i < idx {
+        p = unsafe { (*p).next };
+        i = i + 1;
+    }
+    p
+}
+
+fn id_param_is_const(it: *const HirItem, idx: usize) -> bool {
+    let p = id_param_at(it, idx);
+    (p as usize) != 0 && (unsafe { (*p).is_const })
+}
+
+fn id_item_name(cx: view<TypeckCtx>, it: *const HirItem, buf: mut_view<DiagBuffer>) {
+    if (it as usize) != 0 && (cx.str_in as usize) != 0 {
+        let nv = unsafe { (*it).name.v };
+        if nv != 0u32 {
+            let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: nv }) };
+            if sv.len > 0 {
+                let mut i: usize = 0;
+                while i < sv.len {
+                    diag_buf_push_byte(mut_view(*buf), unsafe { *(sv.ptr + i) });
+                    i = i + 1;
+                }
+                return;
+            }
+        }
+    }
+    tc_buf_push_str(mut_view(*buf), "_");
+}
+
+// A declared type, shortened: `B<A<T>>`, `view<A>`, `[3]u8`, `(A, i32)`.
+fn id_render_hir_ty(cx: view<TypeckCtx>, ht: *const HirType, buf: mut_view<DiagBuffer>, depth: usize) {
+    if (ht as usize) == 0 || depth > 6 {
+        tc_buf_push_str(mut_view(*buf), "_");
+        return;
+    }
+    let k = unsafe { (*ht).kind };
+    if k == HIR_TYPE_PATH {
+        let nv = unsafe { (*ht).path.name.v };
+        let mut wrote = false;
+        if nv != 0u32 && (cx.str_in as usize) != 0 {
+            let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: nv }) };
+            if sv.len > 0 {
+                let mut i: usize = 0;
+                while i < sv.len {
+                    diag_buf_push_byte(mut_view(*buf), unsafe { *(sv.ptr + i) });
+                    i = i + 1;
+                }
+                wrote = true;
+            }
+        }
+        if !wrote {
+            tc_buf_push_str(mut_view(*buf), "_");
+        }
+        let gas: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+        let mut a: *mut HirGenericArg = if (gas as usize) == 0 {
+            0 as *mut HirGenericArg
+        } else {
+            unsafe { (*gas).args }
+        };
+        if (a as usize) != 0 {
+            diag_buf_push_byte(mut_view(*buf), 60u8);
+            let mut first = true;
+            while (a as usize) != 0 {
+                if !first {
+                    tc_buf_push_str(mut_view(*buf), ", ");
+                }
+                first = false;
+                id_render_hir_ty(cx, unsafe { (*a).ty as *const HirType }, mut_view(*buf), depth + 1);
+                a = unsafe { (*a).next };
+            }
+            diag_buf_push_byte(mut_view(*buf), 62u8);
+        }
+        return;
+    }
+    if k == HIR_TYPE_VIEW {
+        tc_buf_push_str(mut_view(*buf), if unsafe { (*ht).is_mut } { "mut_view<" } else { "view<" });
+        id_render_hir_ty(cx, unsafe { (*ht).elem as *const HirType }, mut_view(*buf), depth + 1);
+        diag_buf_push_byte(mut_view(*buf), 62u8);
+        return;
+    }
+    if k == HIR_TYPE_PTR {
+        tc_buf_push_str(mut_view(*buf), if unsafe { (*ht).is_mut } { "*mut " } else { "*const " });
+        id_render_hir_ty(cx, unsafe { (*ht).elem as *const HirType }, mut_view(*buf), depth + 1);
+        return;
+    }
+    if k == HIR_TYPE_ARRAY {
+        tc_buf_push_str(mut_view(*buf), "[_] ");
+        id_render_hir_ty(cx, unsafe { (*ht).elem as *const HirType }, mut_view(*buf), depth + 1);
+        return;
+    }
+    if k == HIR_TYPE_SLICE {
+        diag_buf_push_byte(mut_view(*buf), 91u8);
+        id_render_hir_ty(cx, unsafe { (*ht).elem as *const HirType }, mut_view(*buf), depth + 1);
+        diag_buf_push_byte(mut_view(*buf), 93u8);
+        return;
+    }
+    if k == HIR_TYPE_TUPLE {
+        diag_buf_push_byte(mut_view(*buf), 40u8);
+        let mut e: *mut HirType = unsafe { (*ht).elem_types };
+        let mut first = true;
+        while (e as usize) != 0 {
+            if !first {
+                tc_buf_push_str(mut_view(*buf), ", ");
+            }
+            first = false;
+            id_render_hir_ty(cx, e as *const HirType, mut_view(*buf), depth + 1);
+            e = unsafe { (*e).next };
+        }
+        diag_buf_push_byte(mut_view(*buf), 41u8);
+        return;
+    }
+    tc_buf_push_str(mut_view(*buf), "_");
+}
+
+// A resolved type with the parameter `param_idx` replaced by `arg_ty` itself, `expand` times:
+// `A<T>` becomes `A<A<A<...>>>`, the shortened chain of a growing instantiation.
+fn id_render_expanded(
+    cx: view<TypeckCtx>,
+    ty_v: u32,
+    arg_ty: u32,
+    param_idx: u32,
+    expand: usize,
+    buf: mut_view<DiagBuffer>,
+    depth: usize
+) {
+    if ty_v == 0u32 || depth > 8 {
+        tc_buf_push_str(mut_view(*buf), "_");
+        return;
+    }
+    let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        tc_buf_push_str(mut_view(*buf), "_");
+        return;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_PARAM && (unsafe { (*t).param_index }) == param_idx {
+        if expand == 0 {
+            tc_buf_push_str(mut_view(*buf), "...");
+        } else {
+            id_render_expanded(cx, arg_ty, arg_ty, param_idx, expand - 1, mut_view(*buf), depth);
+        }
+        return;
+    }
+    if k == TY_STRUCT || k == TY_ENUM {
+        let def: *const HirItem = unsafe { (*t).def };
+        id_item_name(cx, def, mut_view(*buf));
+        let ac = unsafe { (*t).arg_count };
+        if ac > 0 {
+            diag_buf_push_byte(mut_view(*buf), 60u8);
+            let mut i: usize = 0;
+            while i < ac {
+                if i > 0 {
+                    tc_buf_push_str(mut_view(*buf), ", ");
+                }
+                let av = unsafe { (*typeid_at((*t).args, i)).v };
+                id_render_expanded(cx, av, arg_ty, param_idx, expand, mut_view(*buf), depth + 1);
+                i = i + 1;
+            }
+            diag_buf_push_byte(mut_view(*buf), 62u8);
+        }
+        return;
+    }
+    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
+        if k == TY_VIEW {
+            tc_buf_push_str(mut_view(*buf), "view<");
+        } else if k == TY_MUT_VIEW {
+            tc_buf_push_str(mut_view(*buf), "mut_view<");
+        } else {
+            tc_buf_push_str(mut_view(*buf), "*mut ");
+        }
+        id_render_expanded(cx, unsafe { (*t).pointee.v }, arg_ty, param_idx, expand, mut_view(*buf), depth + 1);
+        if k != TY_PTR {
+            diag_buf_push_byte(mut_view(*buf), 62u8);
+        }
+        return;
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        if k == TY_ARRAY {
+            tc_buf_push_str(mut_view(*buf), "[_] ");
+        } else {
+            diag_buf_push_byte(mut_view(*buf), 91u8);
+        }
+        id_render_expanded(cx, unsafe { (*t).elem.v }, arg_ty, param_idx, expand, mut_view(*buf), depth + 1);
+        if k == TY_SLICE {
+            diag_buf_push_byte(mut_view(*buf), 93u8);
+        }
+        return;
+    }
+    if k == TY_TUPLE {
+        diag_buf_push_byte(mut_view(*buf), 40u8);
+        let mut i: usize = 0;
+        while i < (unsafe { (*t).field_count }) {
+            if i > 0 {
+                tc_buf_push_str(mut_view(*buf), ", ");
+            }
+            let fv = unsafe { (*typeid_at((*t).fields, i)).v };
+            id_render_expanded(cx, fv, arg_ty, param_idx, expand, mut_view(*buf), depth + 1);
+            i = i + 1;
+        }
+        diag_buf_push_byte(mut_view(*buf), 41u8);
+        return;
+    }
+    tc_format_ty_short(cx, TypeId { v: ty_v }, mut_view(*buf), 0);
+}
+
+fn id_report(cx: mut_view<TypeckCtx>, code_v: u32, span: Span, buf: mut_view<DiagBuffer>, help: Str) {
+    if (cx.sink as usize) == 0 {
+        return;
+    }
+    let sink: *mut DiagSink = cx.sink;
+    let msg_sv = unsafe { tc_buf_copy_to_arena(mut_view((*sink).arena), view(*buf)) };
+    let mut hb = DiagBuffer { ptr: 0 as *mut u8, len: 0, cap: 0 };
+    tc_buf_push_str(mut_view(hb), help);
+    let help_sv = unsafe { tc_buf_copy_to_arena(mut_view((*sink).arena), view(hb)) };
+    diag_buf_free(mut_view(hb));
+    let code = DiagCode { v: code_v };
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: msg_sv,
+        primary: Span { file: (FileId { v: span.file.v }), start: span.start, end: span.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: unsafe { address_of(help_sv) as *mut StrView },
+        help_count: 1,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    diag_sink_report(unsafe { mut_view(*sink) }, view(d));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Declared types: growing instantiation and by-value containment
+// ---------------------------------------------------------------------------------------------------------------
+
+// The declared member types of a struct, enum or alias, by index (null member types skipped, as
+// the walks below expect a span). No list is materialised: building one per item per fixpoint
+// round allocated scratch that nothing needed after the walk.
+fn id_member_count(it: *const HirItem) -> usize {
+    let mut n: usize = 0;
+    let k = unsafe { (*it).kind };
+    if k == HIR_ITEM_TYPE_ALIAS {
+        if (unsafe { (*it).ty as usize }) != 0 {
+            n = 1;
+        }
+        return n;
+    }
+    let mut f: *mut HirFieldDecl = unsafe { (*it).struct_fields };
+    while (f as usize) != 0 {
+        if (unsafe { (*f).ty as usize }) != 0 {
+            n = n + 1;
+        }
+        f = unsafe { (*f).next };
+    }
+    let mut t: *mut HirType = unsafe { (*it).tuple_types };
+    while (t as usize) != 0 {
+        n = n + 1;
+        t = unsafe { (*t).next };
+    }
+    let mut v: *mut HirVariantDecl = unsafe { (*it).variants };
+    while (v as usize) != 0 {
+        let mut vf: *mut HirFieldDecl = unsafe { (*v).struct_fields };
+        while (vf as usize) != 0 {
+            if (unsafe { (*vf).ty as usize }) != 0 {
+                n = n + 1;
+            }
+            vf = unsafe { (*vf).next };
+        }
+        let mut vt: *mut HirType = unsafe { (*v).tuple_types };
+        while (vt as usize) != 0 {
+            n = n + 1;
+            vt = unsafe { (*vt).next };
+        }
+        v = unsafe { (*v).next };
+    }
+    n
+}
+
+fn id_member_at(it: *const HirItem, idx: usize) -> *mut HirType {
+    let mut left = idx;
+    let k = unsafe { (*it).kind };
+    if k == HIR_ITEM_TYPE_ALIAS {
+        return unsafe { (*it).ty };
+    }
+    let mut f: *mut HirFieldDecl = unsafe { (*it).struct_fields };
+    while (f as usize) != 0 {
+        let ht: *mut HirType = unsafe { (*f).ty };
+        if (ht as usize) != 0 {
+            if left == 0 {
+                return ht;
+            }
+            left = left - 1;
+        }
+        f = unsafe { (*f).next };
+    }
+    let mut t: *mut HirType = unsafe { (*it).tuple_types };
+    while (t as usize) != 0 {
+        if left == 0 {
+            return t;
+        }
+        left = left - 1;
+        t = unsafe { (*t).next };
+    }
+    let mut v: *mut HirVariantDecl = unsafe { (*it).variants };
+    while (v as usize) != 0 {
+        let mut vf: *mut HirFieldDecl = unsafe { (*v).struct_fields };
+        while (vf as usize) != 0 {
+            let ht: *mut HirType = unsafe { (*vf).ty };
+            if (ht as usize) != 0 {
+                if left == 0 {
+                    return ht;
+                }
+                left = left - 1;
+            }
+            vf = unsafe { (*vf).next };
+        }
+        let mut vt: *mut HirType = unsafe { (*v).tuple_types };
+        while (vt as usize) != 0 {
+            if left == 0 {
+                return vt;
+            }
+            left = left - 1;
+            vt = unsafe { (*vt).next };
+        }
+        v = unsafe { (*v).next };
+    }
+    0 as *mut HirType
+}
+
+// Whether `ht` mentions the parameter with symbol `param_sym` in a by-value position, given the
+// `contains` answers (by node index in `g`) for other types: `Option<T>` holds T by value,
+// `Box<T>` and `view<T>` do not.
+fn id_contains_param_walk(
+    tab: view<IdSymTab>,
+    g: view<IdGraph>,
+    contains: *mut u8,
+    ht: *const HirType,
+    param_sym: u32,
+    depth: usize
+) -> bool {
+    if (ht as usize) == 0 || depth > 64 {
+        return false;
+    }
+    let k = unsafe { (*ht).kind };
+    if k == HIR_TYPE_PATH {
+        if (unsafe { (*ht).path.symbol.v }) == param_sym && param_sym != 0u32 {
+            return true;
+        }
+        let target = id_symtab_get(tab, unsafe { (*ht).path.symbol.v });
+        if !id_is_adt(target) {
+            return false;
+        }
+        let gas: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+        let mut a: *mut HirGenericArg = if (gas as usize) == 0 {
+            0 as *mut HirGenericArg
+        } else {
+            unsafe { (*gas).args }
+        };
+        let mut j: usize = 0;
+        while (a as usize) != 0 {
+            let node = id_node_find(g, target, j as i32);
+            if node < g.node_len && (unsafe { *(contains + node) }) != 0u8 &&
+               id_contains_param_walk(tab, g, contains, unsafe { (*a).ty as *const HirType }, param_sym, depth + 1) {
+                return true;
+            }
+            a = unsafe { (*a).next };
+            j = j + 1;
+        }
+        return false;
+    }
+    if k == HIR_TYPE_TUPLE {
+        let mut e: *mut HirType = unsafe { (*ht).elem_types };
+        while (e as usize) != 0 {
+            if id_contains_param_walk(tab, g, contains, e as *const HirType, param_sym, depth + 1) {
+                return true;
+            }
+            e = unsafe { (*e).next };
+        }
+        return false;
+    }
+    if k == HIR_TYPE_ARRAY {
+        return id_contains_param_walk(tab, g, contains, unsafe { (*ht).elem as *const HirType }, param_sym, depth + 1);
+    }
+    false
+}
+
+// Edges for every generic instance mentioned in `ht`, at any indirection: instantiating the owner
+// creates those instances whether they sit behind a `Box` or not.
+fn id_growth_walk(
+    tab: view<IdSymTab>,
+    g: mut_view<IdGraph>,
+    owner: *const HirItem,
+    ht: *const HirType,
+    span: Span,
+    depth: usize
+) {
+    if (ht as usize) == 0 || depth > 64 {
+        return;
+    }
+    let k = unsafe { (*ht).kind };
+    if k == HIR_TYPE_PATH {
+        let target = id_symtab_get(tab, unsafe { (*ht).path.symbol.v });
+        let gas: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+        let mut a: *mut HirGenericArg = if (gas as usize) == 0 {
+            0 as *mut HirGenericArg
+        } else {
+            unsafe { (*gas).args }
+        };
+        let mut j: usize = 0;
+        while (a as usize) != 0 {
+            if id_is_adt(target) && !id_param_is_const(target, j) {
+                id_param_occurrences(tab, mut_view(*g), owner, target, j,
+                    unsafe { (*a).ty as *const HirType }, span, ht, 0, depth + 1);
+            }
+            id_growth_walk(tab, mut_view(*g), owner, unsafe { (*a).ty as *const HirType }, span, depth + 1);
+            a = unsafe { (*a).next };
+            j = j + 1;
+        }
+        return;
+    }
+    if k == HIR_TYPE_TUPLE {
+        let mut e: *mut HirType = unsafe { (*ht).elem_types };
+        while (e as usize) != 0 {
+            id_growth_walk(tab, mut_view(*g), owner, e as *const HirType, span, depth + 1);
+            e = unsafe { (*e).next };
+        }
+        return;
+    }
+    if k == HIR_TYPE_ARRAY || k == HIR_TYPE_SLICE || k == HIR_TYPE_VIEW || k == HIR_TYPE_PTR {
+        id_growth_walk(tab, mut_view(*g), owner, unsafe { (*ht).elem as *const HirType }, span, depth + 1);
+        return;
+    }
+    if k == HIR_TYPE_FN {
+        let mut p: *mut HirType = unsafe { (*ht).param_types };
+        while (p as usize) != 0 {
+            id_growth_walk(tab, mut_view(*g), owner, p as *const HirType, span, depth + 1);
+            p = unsafe { (*p).next };
+        }
+        id_growth_walk(tab, mut_view(*g), owner, unsafe { (*ht).ret_type as *const HirType }, span, depth + 1);
+    }
+}
+
+// Occurrences of the owner's parameters inside one generic argument, with their nesting offset.
+fn id_param_occurrences(
+    tab: view<IdSymTab>,
+    g: mut_view<IdGraph>,
+    owner: *const HirItem,
+    target: *const HirItem,
+    target_param: usize,
+    ht: *const HirType,
+    span: Span,
+    field_ty: *const HirType,
+    offset: usize,
+    depth: usize
+) {
+    if (ht as usize) == 0 || depth > 64 {
+        return;
+    }
+    let k = unsafe { (*ht).kind };
+    if k == HIR_TYPE_PATH {
+        let sym_v = unsafe { (*ht).path.symbol.v };
+        if sym_v != 0u32 {
+            let n = tc_item_generic_count(owner);
+            let mut i: usize = 0;
+            while i < n {
+                let p = id_param_at(owner, i);
+                if (p as usize) != 0 && (unsafe { (*p).symbol.v }) == sym_v && !(unsafe { (*p).is_const }) {
+                    let from = id_node(mut_view(*g), owner, i as i32);
+                    let to = id_node(mut_view(*g), target, target_param as i32);
+                    id_add_edge(mut_view(*g), IdEdge {
+                        from: from, to: to, weight: offset, span: span, arg_ty: 0u32,
+                        hir_ty: field_ty, callee: target, param_idx: i as u32, root: false,
+                    });
+                }
+                i = i + 1;
+            }
+        }
+        let gas: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+        let mut a: *mut HirGenericArg = if (gas as usize) == 0 {
+            0 as *mut HirGenericArg
+        } else {
+            unsafe { (*gas).args }
+        };
+        while (a as usize) != 0 {
+            id_param_occurrences(tab, mut_view(*g), owner, target, target_param,
+                unsafe { (*a).ty as *const HirType }, span, field_ty, offset + 1, depth + 1);
+            a = unsafe { (*a).next };
+        }
+        return;
+    }
+    if k == HIR_TYPE_TUPLE {
+        let mut e: *mut HirType = unsafe { (*ht).elem_types };
+        while (e as usize) != 0 {
+            id_param_occurrences(tab, mut_view(*g), owner, target, target_param, e as *const HirType,
+                span, field_ty, offset + 1, depth + 1);
+            e = unsafe { (*e).next };
+        }
+        return;
+    }
+    if k == HIR_TYPE_ARRAY || k == HIR_TYPE_SLICE || k == HIR_TYPE_VIEW || k == HIR_TYPE_PTR {
+        id_param_occurrences(tab, mut_view(*g), owner, target, target_param,
+            unsafe { (*ht).elem as *const HirType }, span, field_ty, offset + 1, depth + 1);
+        return;
+    }
+    if k == HIR_TYPE_FN {
+        let mut p: *mut HirType = unsafe { (*ht).param_types };
+        while (p as usize) != 0 {
+            id_param_occurrences(tab, mut_view(*g), owner, target, target_param, p as *const HirType,
+                span, field_ty, offset + 1, depth + 1);
+            p = unsafe { (*p).next };
+        }
+        id_param_occurrences(tab, mut_view(*g), owner, target, target_param,
+            unsafe { (*ht).ret_type as *const HirType }, span, field_ty, offset + 1, depth + 1);
+    }
+}
+
+// By-value containment edges: owner -> every type it holds by value in `ht`.
+fn id_by_value_walk(
+    tab: view<IdSymTab>,
+    g: mut_view<IdGraph>,
+    growth: view<IdGraph>,
+    contains: *mut u8,
+    owner: *const HirItem,
+    ht: *const HirType,
+    span: Span,
+    depth: usize
+) {
+    if (ht as usize) == 0 || depth > 64 {
+        return;
+    }
+    let k = unsafe { (*ht).kind };
+    if k == HIR_TYPE_PATH {
+        let target = id_symtab_get(tab, unsafe { (*ht).path.symbol.v });
+        if !id_is_adt(target) {
+            return;
+        }
+        let from = id_node(mut_view(*g), owner, -1);
+        let to = id_node(mut_view(*g), target, -1);
+        id_add_edge(mut_view(*g), IdEdge {
+            from: from, to: to, weight: 0, span: span, arg_ty: 0u32,
+            hir_ty: ht, callee: target, param_idx: 0u32, root: false,
+        });
+        let gas: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
+        let mut a: *mut HirGenericArg = if (gas as usize) == 0 {
+            0 as *mut HirGenericArg
+        } else {
+            unsafe { (*gas).args }
+        };
+        let mut j: usize = 0;
+        while (a as usize) != 0 {
+            let node = id_node_find(growth, target, j as i32);
+            if node < growth.node_len && (unsafe { *(contains + node) }) != 0u8 {
+                id_by_value_walk(tab, mut_view(*g), growth, contains, owner,
+                    unsafe { (*a).ty as *const HirType }, span, depth + 1);
+            }
+            a = unsafe { (*a).next };
+            j = j + 1;
+        }
+        return;
+    }
+    if k == HIR_TYPE_TUPLE {
+        let mut e: *mut HirType = unsafe { (*ht).elem_types };
+        while (e as usize) != 0 {
+            id_by_value_walk(tab, mut_view(*g), growth, contains, owner, e as *const HirType, span, depth + 1);
+            e = unsafe { (*e).next };
+        }
+        return;
+    }
+    if k == HIR_TYPE_ARRAY {
+        id_by_value_walk(tab, mut_view(*g), growth, contains, owner,
+            unsafe { (*ht).elem as *const HirType }, span, depth + 1);
+    }
+}
+
+pub fn tc_check_adt_instantiation(cx: mut_view<TypeckCtx>) {
+    if (cx.hir as usize) == 0 || (cx.sink as usize) == 0 || (cx.thir as usize) == 0 {
+        return;
+    }
+    // Scratch only: destroyed at the end of this check (diagnostics are copied to the sink arena).
+    let mut scratch = arena_with_chunk_size(ID_SCRATCH_CHUNK);
+    let arena: *mut Arena = unsafe { address_of_mut(scratch) as *mut Arena };
+    // Size the hash tables to this program: ADTs for the symbol table and the by-value graph,
+    // (ADT, parameter) pairs for the growth graph.
+    let mut adt_count: usize = 0;
+    let mut adt_params: usize = 0;
+    let mut count_it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (count_it as usize) != 0 {
+        if id_is_adt(count_it as *const HirItem) {
+            adt_count = adt_count + 1;
+            adt_params = adt_params + tc_item_generic_count(count_it as *const HirItem);
+        }
+        count_it = unsafe { (*count_it).next };
+    }
+    let mut tab = IdSymTab {
+        arena: arena, buckets: 0 as *mut usize, bucket_mask: 0, syms: 0 as *mut u32,
+        items: 0 as *mut *const HirItem, nexts: 0 as *mut usize, len: 0, cap: 0,
+    };
+    id_symtab_init(mut_view(tab), arena, adt_count);
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if id_is_adt(it as *const HirItem) {
+            id_symtab_put(mut_view(tab), unsafe { (*it).symbol.v }, it as *const HirItem);
+        }
+        it = unsafe { (*it).next };
+    }
+
+    // Growth graph: one node per (type, parameter).
+    let mut growth = IdGraph {
+        arena: arena, nodes: 0 as *mut IdNode, node_len: 0, node_cap: 0,
+        buckets: 0 as *mut usize, bucket_mask: 0, edges: 0 as *mut IdEdge, edge_len: 0, edge_cap: 0,
+    };
+    id_graph_init(mut_view(growth), arena, adt_params);
+    it = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if id_is_adt(it as *const HirItem) {
+            let n = tc_item_generic_count(it as *const HirItem);
+            let mut i: usize = 0;
+            while i < n {
+                let _ = id_node(mut_view(growth), it as *const HirItem, i as i32);
+                i = i + 1;
+            }
+            if n > 0 {
+                let member_count = id_member_count(it as *const HirItem);
+                let mut ti: usize = 0;
+                while ti < member_count {
+                    let ht: *mut HirType = id_member_at(it as *const HirItem, ti);
+                    id_growth_walk(view(tab), mut_view(growth), it as *const HirItem,
+                        ht as *const HirType, unsafe { (*ht).span }, 0);
+                    ti = ti + 1;
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+
+    // Which parameters each type holds by value (fixpoint over the member types).
+    let contains = id_alloc_bytes(view(growth), growth.node_len + 1);
+    let mut changed = true;
+    let mut rounds: usize = 0;
+    while changed && rounds < 64 {
+        changed = false;
+        rounds = rounds + 1;
+        it = unsafe { (*cx.hir).items };
+        while (it as usize) != 0 {
+            if id_is_adt(it as *const HirItem) {
+                let n = tc_item_generic_count(it as *const HirItem);
+                if n > 0 {
+                    let member_count = id_member_count(it as *const HirItem);
+                    let mut i: usize = 0;
+                    while i < n {
+                        let node = id_node_find(view(growth), it as *const HirItem, i as i32);
+                        if node < growth.node_len && (unsafe { *(contains + node) }) == 0u8 {
+                            let p = id_param_at(it as *const HirItem, i);
+                            let sym_v = if (p as usize) == 0 { 0u32 } else { unsafe { (*p).symbol.v } };
+                            let mut ti: usize = 0;
+                            while ti < member_count {
+                                let ht: *mut HirType = id_member_at(it as *const HirItem, ti);
+                                if id_contains_param_walk(view(tab), view(growth), contains,
+                                       ht as *const HirType, sym_v, 0) {
+                                    unsafe { *(contains + node) = 1u8; }
+                                    changed = true;
+                                    break;
+                                }
+                                ti = ti + 1;
+                            }
+                        }
+                        i = i + 1;
+                    }
+                }
+            }
+            it = unsafe { (*it).next };
+        }
+    }
+
+    // Report growing cycles, one per component; remember the items for the by-value pass.
+    let reported_items = id_alloc_usizes(view(growth), growth.node_len + 1);
+    let mut reported_len: usize = 0;
+    if growth.node_len > 0 && growth.edge_len > 0 {
+        let comp = id_alloc_usizes(view(growth), growth.node_len);
+        let comp_size = id_alloc_usizes(view(growth), growth.node_len);
+        let comp_count = id_scc(view(growth), comp, comp_size);
+        let reported = id_alloc_bytes(view(growth), comp_count + 1);
+        let mut ei: usize = 0;
+        while ei < growth.edge_len {
+            let e = id_edge_at(view(growth), ei);
+            let from = unsafe { (*e).from };
+            let to = unsafe { (*e).to };
+            let c = unsafe { *usize_at(comp, from) };
+            if c == (unsafe { *usize_at(comp, to) }) && (unsafe { (*e).weight }) > 0 &&
+               ((unsafe { *usize_at(comp_size, c) }) > 1 || from == to) &&
+               (unsafe { *(reported + c) }) == 0u8 {
+                unsafe { *(reported + c) = 1u8; }
+                let owner: *const HirItem = unsafe { (*id_node_at(view(growth), from)).item };
+                unsafe { *usize_at(reported_items, reported_len) = owner as usize; }
+                reported_len = reported_len + 1;
+                let mut buf = DiagBuffer { ptr: 0 as *mut u8, len: 0, cap: 0 };
+                tc_buf_push_str(mut_view(buf), "instantiation of `");
+                id_item_name(view(*cx), owner, mut_view(buf));
+                tc_buf_push_str(mut_view(buf), "` grows without end: `");
+                id_render_hir_ty(view(*cx), unsafe { (*e).hir_ty }, mut_view(buf), 0);
+                tc_buf_push_str(mut_view(buf),
+                    "` nests the type arguments deeper on every round, past the depth limit of 128");
+                id_report(mut_view(*cx), AX_TYPE_INSTANTIATION_DEPTH, unsafe { (*e).span }, mut_view(buf),
+                    "put the recursive part behind a Box, view or pointer, or use the same type arguments");
+                diag_buf_free(mut_view(buf));
+            }
+            ei = ei + 1;
+        }
+    }
+
+    // By-value containment cycles (infinite size), unless already reported above.
+    let mut by_value = IdGraph {
+        arena: arena, nodes: 0 as *mut IdNode, node_len: 0, node_cap: 0,
+        buckets: 0 as *mut usize, bucket_mask: 0, edges: 0 as *mut IdEdge, edge_len: 0, edge_cap: 0,
+    };
+    id_graph_init(mut_view(by_value), arena, adt_count);
+    it = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if id_is_adt(it as *const HirItem) {
+            let member_count = id_member_count(it as *const HirItem);
+            let mut ti: usize = 0;
+            while ti < member_count {
+                let ht: *mut HirType = id_member_at(it as *const HirItem, ti);
+                id_by_value_walk(view(tab), mut_view(by_value), view(growth), contains,
+                    it as *const HirItem, ht as *const HirType, unsafe { (*ht).span }, 0);
+                ti = ti + 1;
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    if by_value.node_len > 0 && by_value.edge_len > 0 {
+        let comp = id_alloc_usizes(view(by_value), by_value.node_len);
+        let comp_size = id_alloc_usizes(view(by_value), by_value.node_len);
+        let comp_count = id_scc(view(by_value), comp, comp_size);
+        let reported = id_alloc_bytes(view(by_value), comp_count + 1);
+        let mut ei: usize = 0;
+        while ei < by_value.edge_len {
+            let e = id_edge_at(view(by_value), ei);
+            let from = unsafe { (*e).from };
+            let to = unsafe { (*e).to };
+            let c = unsafe { *usize_at(comp, from) };
+            if c == (unsafe { *usize_at(comp, to) }) &&
+               ((unsafe { *usize_at(comp_size, c) }) > 1 || from == to) &&
+               (unsafe { *(reported + c) }) == 0u8 {
+                unsafe { *(reported + c) = 1u8; }
+                let owner: *const HirItem = unsafe { (*id_node_at(view(by_value), from)).item };
+                let mut already = false;
+                let mut ri: usize = 0;
+                while ri < reported_len {
+                    if (unsafe { *usize_at(reported_items, ri) }) == (owner as usize) {
+                        already = true;
+                    }
+                    ri = ri + 1;
+                }
+                if !already {
+                    let mut buf = DiagBuffer { ptr: 0 as *mut u8, len: 0, cap: 0 };
+                    tc_buf_push_str(mut_view(buf), "type `");
+                    id_item_name(view(*cx), owner, mut_view(buf));
+                    tc_buf_push_str(mut_view(buf), "` contains itself by value (`");
+                    id_render_hir_ty(view(*cx), unsafe { (*e).hir_ty }, mut_view(buf), 0);
+                    tc_buf_push_str(mut_view(buf), "`), so its size would be infinite");
+                    id_report(mut_view(*cx), AX_TYPE_CYCLE, unsafe { (*e).span }, mut_view(buf),
+                        "put a Box, view or pointer in between, for example `Box<T>` around the recursive part");
+                    diag_buf_free(mut_view(buf));
+                }
+            }
+            ei = ei + 1;
+        }
+    }
+    arena_destroy(mut_view(scratch));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Function instantiation: recursive calls whose type arguments grow
+// ---------------------------------------------------------------------------------------------------------------
+
+// Occurrences of the caller's parameters inside one resolved type argument.
+fn id_ty_param_occurrences(
+    cx: view<TypeckCtx>,
+    g: mut_view<IdGraph>,
+    caller_fn: *const HirItem,
+    caller_impl: *const HirItem,
+    callee: *const HirItem,
+    callee_param: usize,
+    ty_v: u32,
+    arg_ty: u32,
+    span: Span,
+    offset: usize,
+    depth: usize
+) {
+    if ty_v == 0u32 || depth > 64 {
+        return;
+    }
+    let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: ty_v }) };
+    if (t as usize) == 0 {
+        return;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_PARAM {
+        let pidx = unsafe { (*t).param_index };
+        if pidx >= 0xFFFF0000u32 {
+            return;
+        }
+        let impl_n = if (caller_impl as usize) == 0 { 0 } else { tc_item_generic_count(caller_impl) };
+        let from_item = if (pidx as usize) < impl_n { caller_impl } else { caller_fn };
+        let from_param = if (pidx as usize) < impl_n {
+            pidx as usize
+        } else {
+            (pidx as usize) - impl_n
+        };
+        if (from_item as usize) == 0 {
+            return;
+        }
+        let from = id_node(mut_view(*g), from_item, from_param as i32);
+        let to = id_node(mut_view(*g), callee, callee_param as i32);
+        id_add_edge(mut_view(*g), IdEdge {
+            from: from, to: to, weight: offset, span: span, arg_ty: arg_ty,
+            hir_ty: 0 as *const HirType, callee: callee, param_idx: pidx, root: false,
+        });
+        return;
+    }
+    // `T.Item` is a part the impl picks, most often smaller than `T` (`count<L.Tail>()` walks a list type to its end):
+    // no growth can be read off it here. One that does grow ends at the depth limit in monomorphisation.
+    if k == TY_ASSOC {
+        return;
+    }
+    if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
+        id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+            unsafe { (*t).pointee.v }, arg_ty, span, offset + 1, depth + 1);
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+            unsafe { (*t).elem.v }, arg_ty, span, offset + 1, depth + 1);
+        return;
+    }
+    if k == TY_STRUCT || k == TY_ENUM || k == TY_COROUTINE || k == TY_CLOSURE {
+        let mut i: usize = 0;
+        while i < (unsafe { (*t).arg_count }) {
+            let av = unsafe { (*typeid_at((*t).args, i)).v };
+            id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+                av, arg_ty, span, offset + 1, depth + 1);
+            i = i + 1;
+        }
+        if k == TY_COROUTINE {
+            id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+                unsafe { (*t).ret_type.v }, arg_ty, span, offset + 1, depth + 1);
+        }
+        if k == TY_CLOSURE {
+            let mut ci: usize = 0;
+            while ci < (unsafe { (*t).capture_count }) {
+                let cap = unsafe { capture_at((*t).captures, ci) };
+                let cv = unsafe { (*cap).ty.v };
+                id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+                    cv, arg_ty, span, offset + 1, depth + 1);
+                ci = ci + 1;
+            }
+        }
+        return;
+    }
+    if k == TY_TUPLE {
+        let mut i: usize = 0;
+        while i < (unsafe { (*t).field_count }) {
+            let fv = unsafe { (*typeid_at((*t).fields, i)).v };
+            id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+                fv, arg_ty, span, offset + 1, depth + 1);
+            i = i + 1;
+        }
+        return;
+    }
+    if k == TY_FN {
+        let mut i: usize = 0;
+        while i < (unsafe { (*t).param_count }) {
+            let pv = unsafe { (*typeid_at((*t).param_types, i)).v };
+            id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+                pv, arg_ty, span, offset + 1, depth + 1);
+            i = i + 1;
+        }
+        id_ty_param_occurrences(cx, mut_view(*g), caller_fn, caller_impl, callee, callee_param,
+            unsafe { (*t).ret_type.v }, arg_ty, span, offset + 1, depth + 1);
+    }
+}
+
+pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
+    if (cx.hir as usize) == 0 || (cx.sink as usize) == 0 || (cx.thir as usize) == 0 {
+        return;
+    }
+    if (unsafe { (*cx.sink).errors }) > 0 {
+        return;
+    }
+    // Scratch only, as in the ADT check above.
+    let mut scratch = arena_with_chunk_size(ID_SCRATCH_CHUNK);
+    let arena: *mut Arena = unsafe { address_of_mut(scratch) as *mut Arena };
+    // Nodes are (function or impl, parameter) pairs plus the root; count the parameters of every
+    // item and member to size the hash table to this program.
+    let mut expected_nodes: usize = 1;
+    let mut count_it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (count_it as usize) != 0 {
+        expected_nodes = expected_nodes + tc_item_generic_count(count_it as *const HirItem);
+        let mut member: *mut HirItem = unsafe { (*count_it).members };
+        while (member as usize) != 0 {
+            expected_nodes = expected_nodes + tc_item_generic_count(member as *const HirItem);
+            member = unsafe { (*member).next };
+        }
+        count_it = unsafe { (*count_it).next };
+    }
+    let mut g = IdGraph {
+        arena: arena, nodes: 0 as *mut IdNode, node_len: 0, node_cap: 0,
+        buckets: 0 as *mut usize, bucket_mask: 0, edges: 0 as *mut IdEdge, edge_len: 0, edge_cap: 0,
+    };
+    id_graph_init(mut_view(g), arena, expected_nodes);
+    let root_node = id_node(mut_view(g), 0 as *const HirItem, -2);
+
+    let ecap = unsafe { (*cx.thir).expr_substs.cap };
+    let estates: *mut u8 = unsafe { (*cx.thir).expr_substs.states };
+    let ekeys: *mut usize = unsafe { (*cx.thir).expr_substs.keys };
+    let evals: *mut GenericArgsSlice = unsafe { (*cx.thir).expr_substs.vals };
+    let mut i: usize = 0;
+    while i < ecap {
+        if (unsafe { *(estates + i) }) == 1u8 {
+            let ex_addr = unsafe { *usize_at(ekeys, i) };
+            let ex = ex_addr as *const HirExpr;
+            let args_ptr: *mut GenericArgsSlice = unsafe {
+                ((evals as usize) + mul_usize(i, size_of<GenericArgsSlice>())) as *mut GenericArgsSlice
+            };
+            let acnt = unsafe { (*args_ptr).count };
+            if (ex as usize) != 0 && acnt > 0 {
+                let ek = unsafe { (*ex).kind };
+                let mut callee: *const HirItem = 0 as *const HirItem;
+                if ek == HIR_EXPR_METHOD_CALL {
+                    let mp = unsafe { thir_get_expr_method(view(*cx.thir), ex) };
+                    if (mp as usize) != 0 {
+                        callee = unsafe { *mp };
+                    }
+                } else if ek == HIR_EXPR_PATH {
+                    callee = find_item_by_symbol(view(*cx), SymbolId { v: unsafe { (*ex).path.symbol.v } });
+                }
+                if (callee as usize) != 0 && (unsafe { (*callee).kind }) == HIR_ITEM_FN {
+                    let cfn_ptr = unsafe { ptr_itemmap_get(view((*cx.thir).expr_methods), ex_addr | 1usize) };
+                    let cimpl_ptr = unsafe { ptr_itemmap_get(view((*cx.thir).expr_methods), ex_addr | 3usize) };
+                    let caller_fn: *const HirItem = if (cfn_ptr as usize) != 0 {
+                        unsafe { *cfn_ptr }
+                    } else {
+                        0 as *const HirItem
+                    };
+                    let caller_impl: *const HirItem = if (cimpl_ptr as usize) != 0 {
+                        unsafe { *cimpl_ptr }
+                    } else {
+                        0 as *const HirItem
+                    };
+                    let caller_generic = (caller_fn as usize) != 0 &&
+                        (tc_item_generic_count(caller_fn) > 0 ||
+                         ((caller_impl as usize) != 0 && tc_item_generic_count(caller_impl) > 0));
+                    let span = unsafe { (*ex).span };
+                    let mut j: usize = 0;
+                    while j < acnt {
+                        let arg_v = unsafe { (*typeid_at((*args_ptr).args, j)).v };
+                        if !caller_generic {
+                            let to = id_node(mut_view(g), callee, j as i32);
+                            id_add_edge(mut_view(g), IdEdge {
+                                from: root_node, to: to, weight: 0, span: span, arg_ty: arg_v,
+                                hir_ty: 0 as *const HirType, callee: callee, param_idx: 0u32, root: true,
+                            });
+                        } else if !id_param_is_const(callee, j) {
+                            id_ty_param_occurrences(view(*cx), mut_view(g), caller_fn, caller_impl,
+                                callee, j, arg_v, arg_v, span, 0, 0);
+                        }
+                        j = j + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if g.node_len <= 1 || g.edge_len == 0 {
+        arena_destroy(mut_view(scratch));
+        return;
+    }
+
+    // Reachable from a concrete call: a generic function nobody instantiates cannot grow.
+    let reachable = id_alloc_bytes(view(g), g.node_len);
+    unsafe { *(reachable + root_node) = 1u8; }
+    let mut changed = true;
+    let mut rounds: usize = 0;
+    while changed && rounds < 4096 {
+        changed = false;
+        rounds = rounds + 1;
+        // An item with a reachable parameter is instantiated, so all its parameters are.
+        let mut ni: usize = 0;
+        while ni < g.node_len {
+            if (unsafe { *(reachable + ni) }) != 0u8 {
+                let item: *const HirItem = unsafe { (*id_node_at(view(g), ni)).item };
+                if (item as usize) != 0 {
+                    let n = tc_item_generic_count(item);
+                    let mut p: usize = 0;
+                    while p < n {
+                        let nj = id_node_find(view(g), item, p as i32);
+                        if nj < g.node_len && (unsafe { *(reachable + nj) }) == 0u8 {
+                            unsafe { *(reachable + nj) = 1u8; }
+                            changed = true;
+                        }
+                        p = p + 1;
+                    }
+                }
+            }
+            ni = ni + 1;
+        }
+        let mut ei: usize = 0;
+        while ei < g.edge_len {
+            let e = id_edge_at(view(g), ei);
+            let from = unsafe { (*e).from };
+            let to = unsafe { (*e).to };
+            if (unsafe { *(reachable + from) }) != 0u8 && (unsafe { *(reachable + to) }) == 0u8 {
+                unsafe { *(reachable + to) = 1u8; }
+                changed = true;
+            }
+            ei = ei + 1;
+        }
+    }
+
+    let comp = id_alloc_usizes(view(g), g.node_len);
+    let comp_size = id_alloc_usizes(view(g), g.node_len);
+    let comp_count = id_scc(view(g), comp, comp_size);
+    let reported = id_alloc_bytes(view(g), comp_count + 1);
+    let mut ei: usize = 0;
+    while ei < g.edge_len {
+        let e = id_edge_at(view(g), ei);
+        let from = unsafe { (*e).from };
+        let to = unsafe { (*e).to };
+        let c = unsafe { *usize_at(comp, from) };
+        if c == (unsafe { *usize_at(comp, to) }) && (unsafe { (*e).weight }) > 0 &&
+           ((unsafe { *usize_at(comp_size, c) }) > 1 || from == to) &&
+           (unsafe { *(reachable + from) }) != 0u8 && (unsafe { *(reported + c) }) == 0u8 {
+            unsafe { *(reported + c) = 1u8; }
+            let callee: *const HirItem = unsafe { (*e).callee };
+            let mut buf = DiagBuffer { ptr: 0 as *mut u8, len: 0, cap: 0 };
+            tc_buf_push_str(mut_view(buf), "instantiation of `");
+            id_item_name(view(*cx), callee, mut_view(buf));
+            tc_buf_push_str(mut_view(buf), "` grows without end: `");
+            id_item_name(view(*cx), callee, mut_view(buf));
+            diag_buf_push_byte(mut_view(buf), 60u8);
+            id_render_expanded(view(*cx), unsafe { (*e).arg_ty }, unsafe { (*e).arg_ty },
+                unsafe { (*e).param_idx }, 2, mut_view(buf), 0);
+            tc_buf_push_str(mut_view(buf), ">` passes the depth limit of 128");
+            id_report(mut_view(*cx), AX_TYPE_INSTANTIATION_DEPTH, unsafe { (*e).span }, mut_view(buf),
+                "make the recursive call with the same type arguments, or stop the recursion");
+            diag_buf_free(mut_view(buf));
+        }
+        ei = ei + 1;
+    }
+    arena_destroy(mut_view(scratch));
+}

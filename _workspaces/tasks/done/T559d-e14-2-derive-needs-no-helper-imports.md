@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T559]
 priority: 178
-status: doing
+status: done
 attempts: 1
-paths: [compiler/syntax/derive.ax, compiler/resolve, compiler/hir/derive.ax, std/derive, tests/run/derive_imports, tests/ui/derive_imports]
+paths: [compiler/syntax/derive.ax, compiler/resolve, compiler/hir/derive.ax, std/derive, tests/run/derive_imports, tests/ui/derive_imports, compiler/types/check/calls.ax]
 spec: [spec/SPEC-61-reflection-derive.md]
 covers: [REQ-OWNER-014]
 started: 2026-12-30 19:58:53
-agent: T559d-impl
+finished: 2026-12-31 03:43:30
 ---
 # T559d — E14.2 — `@derive` needs no import of helper types; `K.default()` works on enums
 
@@ -44,3 +44,6 @@ Hand-written code has a related limit: `K.default()` on an enum `K` that impleme
 ## Log
 - 2026-12-28 created by architect (unblock-T559)
 - 2026-12-30 19:58:53 started (attempt 1) T559d-impl
+
+- 2026-12-31 architect: paths extended calls.ax per QA FAIL; big2100 crash is regression to fix.
+- 2026-12-31 03:43:30 accepted by QA -> done

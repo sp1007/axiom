@@ -1,0 +1,1058 @@
+// Axiom Compiler — Declarative IsaTable, operand constraints & target legalizer
+// (compiler/target/isa/mod.ax, T655 / E16.1).
+//
+// Implements SPEC-81 AXS-TGTD-024..033 (REQ-TGT-022..036, REQ-TGT-044..053):
+// every target instruction is one static InstrDesc row (operand constraints,
+// implicit register uses/defs as RegUnit masks, side-effect flags, required
+// TargetFeature mask, encoding form, scheduling class, trap behavior), and
+// the legalizer classifies each (LirOp, type, features) tuple into
+// Legal / Promote / Expand / Scalarize / Reject without ever silently
+// weakening overflow, IEEE-754, atomic, volatile or panic semantics.
+// Instruction selection and compiler/backend/verify_mc read only these rows.
+
+module compiler.target.isa
+
+use compiler.target.desc.ARCH_X86_64
+use compiler.target.desc.ARCH_AARCH64
+use compiler.target.desc.ARCH_WASM32
+use compiler.target.desc.ARCH_RISCV64
+use compiler.target.desc.REG_CLASS_GPR64
+use compiler.target.desc.REG_CLASS_GPR32
+use compiler.target.desc.REG_CLASS_GPR8
+use compiler.target.desc.REG_CLASS_FPR64
+use compiler.target.desc.REG_CLASS_FPR32
+use compiler.target.desc.REG_CLASS_VEC128
+use compiler.target.desc.REG_CLASS_VEC256
+use compiler.target.desc.REG_CLASS_VEC512
+use compiler.target.desc.FEAT_X64_SSE
+use compiler.target.desc.FEAT_X64_SSE2
+use compiler.target.desc.FEAT_X64_AVX
+use compiler.target.desc.FEAT_X64_AVX2
+use compiler.target.desc.FEAT_X64_AVX512F
+use compiler.target.desc.FEAT_X64_FMA
+use compiler.target.desc.FEAT_X64_POPCNT
+use compiler.target.desc.FEAT_X64_LZCNT
+use compiler.target.desc.FEAT_X64_SSE4_1
+use compiler.target.desc.FEAT_X64_BMI1
+use compiler.target.desc.FEAT_A64_NEON
+use compiler.target.desc.FEAT_A64_FP
+use compiler.target.desc.FEAT_A64_LSE
+use compiler.target.desc.FEAT_RV_M
+use compiler.target.desc.FEAT_RV_A
+use compiler.target.desc.FEAT_RV_F
+use compiler.target.desc.FEAT_RV_D
+use compiler.target.desc.FEAT_WASM_SIMD128
+use compiler.target.desc.FEAT_WASM_ATOMICS
+use compiler.target.desc.X64_REG_RAX
+use compiler.target.desc.X64_REG_RCX
+use compiler.target.desc.X64_REG_RDX
+use compiler.target.desc.X64_REG_RSP
+use compiler.target.desc.X64_REG_RSI
+use compiler.target.desc.X64_REG_RDI
+use compiler.target.desc.X64_REG_CL
+use compiler.target.desc.X64_REG_RFLAGS
+use compiler.target.desc.A64_REG_SP
+use compiler.target.desc.A64_REG_XZR
+use compiler.target.desc.A64_REG_NZCV
+use compiler.target.desc.RV_REG_X0
+use compiler.target.desc.Mask128
+use compiler.target.desc.MASK128_ZERO
+use compiler.target.desc.mask128_and
+use compiler.target.desc.mask128_is_zero
+use compiler.target.desc.reg_at
+use compiler.target.desc.reg_count
+use compiler.target.desc.REGFILE_X86_64
+use compiler.target.desc.REGFILE_AARCH64
+use compiler.target.desc.REGFILE_RISCV64
+use compiler.target.desc.REGFILE_WASM32
+
+// --- Operand constraint kinds (AXS-TGTD-025) ---
+
+pub const OPK_NONE: u8 = 0u8
+pub const OPK_REG_CLASS: u8 = 1u8
+pub const OPK_FIXED_REG: u8 = 2u8
+pub const OPK_IMM_SIGNED: u8 = 3u8
+pub const OPK_IMM_UNSIGNED: u8 = 4u8
+pub const OPK_IMM_SHIFTED: u8 = 5u8
+pub const OPK_A64_LOGICAL_IMM: u8 = 6u8
+pub const OPK_MEM: u8 = 7u8
+pub const OPK_LABEL: u8 = 8u8
+pub const OPK_COND: u8 = 9u8
+pub const OPK_RELOC_SYM: u8 = 10u8
+
+pub const DIR_USE: u8 = 0u8
+pub const DIR_DEF: u8 = 1u8
+pub const DIR_USEDEF: u8 = 2u8
+
+// Addressing modes (AXS-TGTD-025 MemAddr / AXS-TGTD-037 rule 5).
+pub const ADDR_ANY: u8 = 0u8
+pub const ADDR_X64_BASE_INDEX_SCALE_DISP: u8 = 1u8
+pub const ADDR_X64_RIP_REL: u8 = 2u8
+pub const ADDR_A64_BASE_DISP: u8 = 3u8
+pub const ADDR_A64_SP_REL: u8 = 4u8
+pub const ADDR_RV_BASE_SIMM12: u8 = 5u8
+pub const ADDR_WASM_LINEAR: u8 = 6u8
+
+@derive(Copy)
+pub struct OperandConstraint {
+    pub kind: u8,
+    pub dir: u8,
+    pub reg_class: u8,
+    pub fixed_reg: i32,
+    pub imm_bits: u8,
+    pub imm_shift: u8,
+    pub addr_mode: u8,
+    pub tied_to: i32,
+}
+
+pub const OC_NONE: OperandConstraint = OperandConstraint { kind: OPK_NONE, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_GPR64_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_GPR64, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_GPR64_USE: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USE, reg_class: REG_CLASS_GPR64, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_GPR64_USEDEF_TIED1: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USEDEF, reg_class: REG_CLASS_GPR64, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: 1 }
+pub const OC_GPR64_USEDEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USEDEF, reg_class: REG_CLASS_GPR64, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_GPR32_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_GPR32, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_GPR32_USE: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USE, reg_class: REG_CLASS_GPR32, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_GPR8_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_GPR8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_FPR64_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_FPR64, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_FPR64_USE: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USE, reg_class: REG_CLASS_FPR64, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_FPR64_USEDEF_TIED1: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USEDEF, reg_class: REG_CLASS_FPR64, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: 1 }
+pub const OC_FPR32_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_FPR32, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_FPR32_USE: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USE, reg_class: REG_CLASS_FPR32, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_FPR32_USEDEF_TIED1: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USEDEF, reg_class: REG_CLASS_FPR32, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: 1 }
+pub const OC_VEC128_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_VEC128, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_VEC128_USE: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USE, reg_class: REG_CLASS_VEC128, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_VEC128_USEDEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USEDEF, reg_class: REG_CLASS_VEC128, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_VEC256_USEDEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USEDEF, reg_class: REG_CLASS_VEC256, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_VEC128_USEDEF_TIED1: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USEDEF, reg_class: REG_CLASS_VEC128, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: 1 }
+pub const OC_VEC256_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_VEC256, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_VEC256_USE: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USE, reg_class: REG_CLASS_VEC256, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_VEC512_DEF: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_DEF, reg_class: REG_CLASS_VEC512, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_VEC512_USE: OperandConstraint = OperandConstraint { kind: OPK_REG_CLASS, dir: DIR_USE, reg_class: REG_CLASS_VEC512, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_IMM_S8: OperandConstraint = OperandConstraint { kind: OPK_IMM_SIGNED, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 8u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_IMM_S32: OperandConstraint = OperandConstraint { kind: OPK_IMM_SIGNED, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 32u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_IMM_S12: OperandConstraint = OperandConstraint { kind: OPK_IMM_SIGNED, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 12u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_IMM_S64: OperandConstraint = OperandConstraint { kind: OPK_IMM_SIGNED, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 64u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_IMM_U8: OperandConstraint = OperandConstraint { kind: OPK_IMM_UNSIGNED, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 8u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_IMM_U16_SHIFTED: OperandConstraint = OperandConstraint { kind: OPK_IMM_SHIFTED, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 16u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_A64_LOGICAL: OperandConstraint = OperandConstraint { kind: OPK_A64_LOGICAL_IMM, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 64u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_MEM_X64_USE: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_X64_BASE_INDEX_SCALE_DISP, tied_to: -1 }
+pub const OC_MEM_X64_DEF: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_DEF, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_X64_BASE_INDEX_SCALE_DISP, tied_to: -1 }
+pub const OC_MEM_X64_USEDEF: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_USEDEF, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_X64_BASE_INDEX_SCALE_DISP, tied_to: -1 }
+pub const OC_MEM_A64_USE: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_A64_BASE_DISP, tied_to: -1 }
+pub const OC_MEM_A64_DEF: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_DEF, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_A64_BASE_DISP, tied_to: -1 }
+pub const OC_MEM_A64_USEDEF: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_USEDEF, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_A64_BASE_DISP, tied_to: -1 }
+pub const OC_MEM_RV_USEDEF: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_USEDEF, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_RV_BASE_SIMM12, tied_to: -1 }
+pub const OC_MEM_WASM_USEDEF: OperandConstraint = OperandConstraint { kind: OPK_MEM, dir: DIR_USEDEF, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_WASM_LINEAR, tied_to: -1 }
+pub const OC_LABEL: OperandConstraint = OperandConstraint { kind: OPK_LABEL, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_COND: OperandConstraint = OperandConstraint { kind: OPK_COND, dir: DIR_USE, reg_class: 0u8, fixed_reg: -1, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+pub const OC_FIXED_CL: OperandConstraint = OperandConstraint { kind: OPK_FIXED_REG, dir: DIR_USE, reg_class: REG_CLASS_GPR8, fixed_reg: X64_REG_CL, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }
+
+// --- Side-effect flags (AXS-TGTD-024 InstrEffectFlags) ---
+
+pub const EFF_READ_REG: u32 = 0x1u32
+pub const EFF_WRITE_REG: u32 = 0x2u32
+pub const EFF_READ_MEM: u32 = 0x4u32
+pub const EFF_WRITE_MEM: u32 = 0x8u32
+pub const EFF_READ_FLAGS: u32 = 0x10u32
+pub const EFF_WRITE_FLAGS: u32 = 0x20u32
+pub const EFF_CALL: u32 = 0x40u32
+pub const EFF_RETURN: u32 = 0x80u32
+pub const EFF_BRANCH: u32 = 0x100u32
+pub const EFF_COND_BRANCH: u32 = 0x200u32
+pub const EFF_INDIRECT_BRANCH: u32 = 0x400u32
+pub const EFF_TRAP: u32 = 0x800u32
+pub const EFF_ATOMIC: u32 = 0x1000u32
+pub const EFF_VOLATILE: u32 = 0x2000u32
+pub const EFF_BARRIER: u32 = 0x4000u32
+pub const EFF_SIDE_EFFECT: u32 = 0x8000u32
+pub const EFF_STACK: u32 = 0x10000u32
+pub const EFF_LOAD: u32 = 0x20000u32
+pub const EFF_STORE: u32 = 0x40000u32
+// The instruction leaves the condition codes undefined (idiv, udiv128, expansions):
+// a flags consumer after it is malformed even if flags were live before it.
+pub const EFF_KILL_FLAGS: u32 = 0x80000u32
+
+// --- Trap behavior (AXS-TGTD-033) ---
+
+pub const TRAP_NEVER: u8 = 0u8
+pub const TRAP_DEFINED: u8 = 1u8
+pub const TRAP_TARGET_MAPPED: u8 = 2u8
+pub const TRAP_PANIC: u8 = 3u8
+pub const TRAP_UNREACHABLE: u8 = 4u8
+
+// --- Semantic (LIR) ops referenced by InstrDesc.semantic_op ---
+
+pub const LIR_OP_NONE: u16 = 0u16
+pub const LIR_OP_MOV: u16 = 1u16
+pub const LIR_OP_ADD: u16 = 2u16
+pub const LIR_OP_SUB: u16 = 3u16
+pub const LIR_OP_MUL: u16 = 4u16
+pub const LIR_OP_DIV: u16 = 5u16
+pub const LIR_OP_REM: u16 = 6u16
+pub const LIR_OP_SHL: u16 = 7u16
+pub const LIR_OP_SHR: u16 = 8u16
+pub const LIR_OP_SAR: u16 = 9u16
+pub const LIR_OP_CMP: u16 = 10u16
+pub const LIR_OP_LOAD: u16 = 11u16
+pub const LIR_OP_STORE: u16 = 12u16
+pub const LIR_OP_CALL: u16 = 13u16
+pub const LIR_OP_RET: u16 = 14u16
+pub const LIR_OP_BRANCH: u16 = 15u16
+pub const LIR_OP_COND_BRANCH: u16 = 16u16
+pub const LIR_OP_FADD: u16 = 17u16
+pub const LIR_OP_FMUL: u16 = 18u16
+pub const LIR_OP_FMA: u16 = 19u16
+pub const LIR_OP_FLOAT_TO_INT: u16 = 20u16
+pub const LIR_OP_ATOMIC_RMW: u16 = 21u16
+pub const LIR_OP_ATOMIC_CAS: u16 = 22u16
+pub const LIR_OP_FENCE: u16 = 23u16
+pub const LIR_OP_VECTOR_ADD: u16 = 24u16
+pub const LIR_OP_SELECT: u16 = 25u16
+pub const LIR_OP_TRAP: u16 = 26u16
+pub const LIR_OP_POPCOUNT: u16 = 27u16
+pub const LIR_OP_CLZ: u16 = 28u16
+pub const LIR_OP_LEA: u16 = 29u16
+pub const LIR_OP_AND: u16 = 30u16
+pub const LIR_OP_UNKNOWN: u16 = 0xFFFFu16
+
+// Encoding forms (shared encoder/decoder descriptor tag, AXS-TGTD-035).
+pub const ENC_NONE: u8 = 0u8
+pub const ENC_X64_REX_MODRM: u8 = 1u8
+pub const ENC_X64_REX_MODRM_IMM: u8 = 2u8
+pub const ENC_X64_REL32: u8 = 3u8
+pub const ENC_X64_VEX: u8 = 4u8
+pub const ENC_X64_EVEX: u8 = 5u8
+pub const ENC_A64_FIXED32: u8 = 6u8
+pub const ENC_RV_FIXED32: u8 = 7u8
+pub const ENC_WASM_OPCODE: u8 = 8u8
+pub const ENC_PSEUDO: u8 = 9u8
+
+@derive(Copy)
+pub struct InstrDesc {
+    pub opcode: u16,
+    pub arch: u8,
+    pub mnemonic: Str,
+    pub semantic_op: u16,
+    pub operand_count: u8,
+    pub operands: [4]OperandConstraint,
+    pub implicit_uses_mask: Mask128,
+    pub implicit_defs_mask: Mask128,
+    pub effect_flags: u32,
+    pub required_features: u64,
+    pub encoding: u8,
+    pub latency: u8,
+    pub throughput_x10: u8,
+    pub size_bytes: u8,
+    pub trap_behavior: u8,
+    pub is_pseudo: bool,
+}
+
+// RegUnit masks (compiler.target.desc RegisterFile): x64 RAX=0x3, RCX=0xC,
+// RDX=0x30, RBX=0xC0, RSP=0x300, RBP=0xC00, RSI=0x3000, RDI=0xC000,
+// RFLAGS=1<<72. AArch64 Xn=1<<n, SP=1<<31, XZR=1<<32, NZCV=1<<73.
+// RISC-V xn=1<<n. WASM value classes are single units. Masks are Mask128
+// lo/hi pairs, never the `u128` type: the frozen axiom0 that compiles the
+// compiler bundle into stage 1 has no i128/u128 type (T655y).
+pub const MASK_X64_RAX: Mask128 = Mask128 { lo: 0x3u64, hi: 0u64 }
+pub const MASK_X64_RCX: Mask128 = Mask128 { lo: 0xCu64, hi: 0u64 }
+pub const MASK_X64_RDX: Mask128 = Mask128 { lo: 0x30u64, hi: 0u64 }
+pub const MASK_X64_RSP: Mask128 = Mask128 { lo: 0x300u64, hi: 0u64 }
+pub const MASK_X64_RSI: Mask128 = Mask128 { lo: 0x3000u64, hi: 0u64 }
+pub const MASK_X64_RDI: Mask128 = Mask128 { lo: 0xC000u64, hi: 0u64 }
+pub const MASK_X64_R8: Mask128 = Mask128 { lo: 0x30000u64, hi: 0u64 }
+pub const MASK_X64_R9: Mask128 = Mask128 { lo: 0xC0000u64, hi: 0u64 }
+pub const MASK_X64_R10: Mask128 = Mask128 { lo: 0x300000u64, hi: 0u64 }
+pub const MASK_X64_R11: Mask128 = Mask128 { lo: 0xC00000u64, hi: 0u64 }
+pub const MASK_X64_XMM0: Mask128 = Mask128 { lo: 0x100000000u64, hi: 0u64 }
+pub const MASK_X64_XMM1: Mask128 = Mask128 { lo: 0x200000000u64, hi: 0u64 }
+pub const MASK_X64_ALL_REGS: Mask128 = Mask128 { lo: 0xffffffffffffffffu64, hi: 0x100u64 }
+pub const MASK_X64_RFLAGS: Mask128 = Mask128 { lo: 0x0u64, hi: 0x100u64 }
+pub const MASK_A64_SP: Mask128 = Mask128 { lo: 0x80000000u64, hi: 0u64 }
+pub const MASK_A64_X30: Mask128 = Mask128 { lo: 0x40000000u64, hi: 0u64 }
+pub const MASK_A64_NZCV: Mask128 = Mask128 { lo: 0x0u64, hi: 0x200u64 }
+pub const MASK_RV_X1: Mask128 = Mask128 { lo: 0x2u64, hi: 0u64 }
+
+// Combined implicit masks used by the table rows below. A row cannot call
+// mask128_or (no function calls in const initializers), so each union the
+// table needs is a named const with the exact lo/hi value.
+pub const MASK_X64_RAX_R8_RFLAGS: Mask128 = Mask128 { lo: 0x30003u64, hi: 0x100u64 }  // MASK_X64_RAX | MASK_X64_R8 | MASK_X64_RFLAGS
+pub const MASK_X64_RAX_RCX: Mask128 = Mask128 { lo: 0xFu64, hi: 0x0u64 }  // MASK_X64_RAX | MASK_X64_RCX
+pub const MASK_X64_RAX_RCX_R11_RFLAGS: Mask128 = Mask128 { lo: 0xC0000Fu64, hi: 0x100u64 }  // MASK_X64_RAX | MASK_X64_RCX | MASK_X64_R11 | MASK_X64_RFLAGS
+pub const MASK_X64_RAX_RCX_RDX_R8_R9_XMM0_XMM1: Mask128 = Mask128 { lo: 0x3000F003Fu64, hi: 0x0u64 }  // MASK_X64_RAX | MASK_X64_RCX | MASK_X64_RDX | MASK_X64_R8 | MASK_X64_R9 | MASK_X64_XMM0 | MASK_X64_XMM1
+pub const MASK_X64_RAX_RDX: Mask128 = Mask128 { lo: 0x33u64, hi: 0x0u64 }  // MASK_X64_RAX | MASK_X64_RDX
+pub const MASK_X64_RAX_RDX_R10_R11: Mask128 = Mask128 { lo: 0xF00033u64, hi: 0x0u64 }  // MASK_X64_RAX | MASK_X64_RDX | MASK_X64_R10 | MASK_X64_R11
+pub const MASK_X64_RAX_RDX_RCX_R8_R9_R10_R11: Mask128 = Mask128 { lo: 0xFF003Fu64, hi: 0x0u64 }  // MASK_X64_RAX | MASK_X64_RDX | MASK_X64_RCX | MASK_X64_R8 | MASK_X64_R9 | MASK_X64_R10 | MASK_X64_R11
+pub const MASK_X64_RAX_RDX_RFLAGS: Mask128 = Mask128 { lo: 0x33u64, hi: 0x100u64 }  // MASK_X64_RAX | MASK_X64_RDX | MASK_X64_RFLAGS
+pub const MASK_X64_RAX_RFLAGS: Mask128 = Mask128 { lo: 0x3u64, hi: 0x100u64 }  // MASK_X64_RAX | MASK_X64_RFLAGS
+pub const MASK_X64_RAX_XMM0: Mask128 = Mask128 { lo: 0x100000003u64, hi: 0x0u64 }  // MASK_X64_RAX | MASK_X64_XMM0
+pub const MASK_X64_RDI_RSI_RCX: Mask128 = Mask128 { lo: 0xF00Cu64, hi: 0x0u64 }  // MASK_X64_RDI | MASK_X64_RSI | MASK_X64_RCX
+
+// --- Opcodes ---
+
+pub const OP_X64_MOV_RR: u16 = 1u16
+pub const OP_X64_MOV_RI32: u16 = 2u16
+pub const OP_X64_ADD_RR: u16 = 3u16
+pub const OP_X64_ADD_RI8: u16 = 4u16
+pub const OP_X64_SUB_RR: u16 = 5u16
+pub const OP_X64_IMUL_RR: u16 = 6u16
+pub const OP_X64_IDIV_R: u16 = 7u16
+pub const OP_X64_DIV_R: u16 = 8u16
+pub const OP_X64_MUL_R: u16 = 9u16
+pub const OP_X64_CQO: u16 = 10u16
+pub const OP_X64_SHL_R_CL: u16 = 11u16
+pub const OP_X64_SHR_R_CL: u16 = 12u16
+pub const OP_X64_SAR_R_CL: u16 = 13u16
+pub const OP_X64_SHL_R_I8: u16 = 14u16
+pub const OP_X64_CMP_RR: u16 = 15u16
+pub const OP_X64_TEST_RR: u16 = 16u16
+pub const OP_X64_JCC: u16 = 17u16
+pub const OP_X64_SETCC_R8: u16 = 18u16
+pub const OP_X64_CMOVCC_RR: u16 = 19u16
+pub const OP_X64_CALL: u16 = 20u16
+pub const OP_X64_RET: u16 = 21u16
+pub const OP_X64_JMP: u16 = 22u16
+pub const OP_X64_PUSH_R: u16 = 23u16
+pub const OP_X64_POP_R: u16 = 24u16
+pub const OP_X64_LOAD_R_M: u16 = 25u16
+pub const OP_X64_STORE_M_R: u16 = 26u16
+pub const OP_X64_LEA_R_M: u16 = 27u16
+pub const OP_X64_ADDSS_X_X: u16 = 28u16
+pub const OP_X64_ADDSD_X_X: u16 = 29u16
+pub const OP_X64_VFMADD_X_X_X: u16 = 30u16
+pub const OP_X64_VADDPS_Y_Y_Y: u16 = 31u16
+pub const OP_X64_VPADDQ_Z_Z_Z: u16 = 32u16
+pub const OP_X64_LOCK_XADD_M_R: u16 = 33u16
+pub const OP_X64_LOCK_CMPXCHG_M_R: u16 = 34u16
+pub const OP_X64_MFENCE: u16 = 35u16
+pub const OP_X64_SYSCALL: u16 = 36u16
+pub const OP_X64_REP_MOVSB: u16 = 37u16
+pub const OP_X64_POPCNT_R_R: u16 = 38u16
+pub const OP_X64_LZCNT_R_R: u16 = 39u16
+pub const OP_X64_UD2: u16 = 40u16
+pub const OP_X64_NOP: u16 = 41u16
+pub const OP_X64_LOAD_VOLATILE_R_M: u16 = 42u16
+pub const OP_X64_STORE_VOLATILE_M_R: u16 = 43u16
+pub const OP_X64_SUB_RSP_I32: u16 = 44u16
+
+// Session Machine IR forms (T655 round 1): the operand forms the x64 session
+// encoder actually consumes, so verify_mc can gate real Machine IR before
+// encoding. Appended after the canonical rows; isa_select still returns the
+// canonical descriptor for a semantic op first.
+pub const OP_X64_ALU_R_R: u16 = 400u16
+pub const OP_X64_ALU_R_M: u16 = 401u16
+pub const OP_X64_ALU_M_R: u16 = 402u16
+pub const OP_X64_ALU_R_I32: u16 = 403u16
+pub const OP_X64_ADC_R_R: u16 = 404u16
+pub const OP_X64_ADC_R_M: u16 = 405u16
+pub const OP_X64_ADC_M_R: u16 = 406u16
+pub const OP_X64_ADC_R_I32: u16 = 407u16
+pub const OP_X64_CMP_R_M: u16 = 408u16
+pub const OP_X64_CMP_R_I32: u16 = 409u16
+pub const OP_X64_IMUL_R_M: u16 = 410u16
+pub const OP_X64_MOV_R_I64: u16 = 411u16
+pub const OP_X64_MOV_M_I32: u16 = 412u16
+pub const OP_X64_MOV_X_X: u16 = 413u16
+pub const OP_X64_MOV_X_M: u16 = 414u16
+pub const OP_X64_MOV_M_X: u16 = 415u16
+pub const OP_X64_MOV_Y_Y: u16 = 416u16
+pub const OP_X64_MOV_Y_M: u16 = 417u16
+pub const OP_X64_MOV_M_Y: u16 = 418u16
+pub const OP_X64_MOV_X_R: u16 = 419u16
+pub const OP_X64_MOV_R_X: u16 = 420u16
+pub const OP_X64_LEA_R_SYM: u16 = 421u16
+pub const OP_X64_MOVZX_R_R: u16 = 422u16
+pub const OP_X64_MOVZX_R_M: u16 = 423u16
+pub const OP_X64_SHIFT_R_CL: u16 = 424u16
+pub const OP_X64_SHIFT_R_I8: u16 = 425u16
+pub const OP_X64_SHLD_R_R_I8: u16 = 426u16
+pub const OP_X64_SHLD_R_R_CL: u16 = 427u16
+pub const OP_X64_IDIV_M: u16 = 428u16
+pub const OP_X64_DIV_M: u16 = 429u16
+pub const OP_X64_MUL_M: u16 = 430u16
+pub const OP_X64_IMUL1_R: u16 = 431u16
+pub const OP_X64_IMUL1_M: u16 = 432u16
+pub const OP_X64_UDIV128: u16 = 433u16
+pub const OP_X64_NEG_R: u16 = 434u16
+pub const OP_X64_NEG_M: u16 = 435u16
+pub const OP_X64_NOT_R: u16 = 436u16
+pub const OP_X64_NOT_M: u16 = 437u16
+pub const OP_X64_BSWAP_R: u16 = 438u16
+pub const OP_X64_BSR_R_R: u16 = 439u16
+pub const OP_X64_TZCNT_R_R: u16 = 440u16
+pub const OP_X64_CMOVCC_R_M: u16 = 441u16
+pub const OP_X64_XCHG_R_R: u16 = 442u16
+pub const OP_X64_XCHG_M_R: u16 = 443u16
+pub const OP_X64_LOCK_M_R: u16 = 444u16
+pub const OP_X64_ATOMIC_LOOP_M_R: u16 = 445u16
+pub const OP_X64_ATOMIC_LOOP_M_R_I: u16 = 446u16
+pub const OP_X64_CALL_R: u16 = 447u16
+pub const OP_X64_ASSERT: u16 = 448u16
+pub const OP_X64_SFENCE: u16 = 449u16
+pub const OP_X64_LFENCE: u16 = 450u16
+pub const OP_X64_PAUSE: u16 = 451u16
+pub const OP_X64_ENDBR64: u16 = 452u16
+pub const OP_X64_KCFI_R_I32: u16 = 453u16
+pub const OP_X64_TLS_R: u16 = 454u16
+pub const OP_X64_INLINE_ASM: u16 = 455u16
+pub const OP_X64_COMPILER_BARRIER: u16 = 456u16
+pub const OP_X64_FP_R_R: u16 = 457u16
+pub const OP_X64_UCOMIS_R_R: u16 = 458u16
+pub const OP_X64_CVTSI2F_R_R: u16 = 459u16
+pub const OP_X64_CVTTF2SI_R_R: u16 = 460u16
+pub const OP_X64_FP_EXPAND: u16 = 461u16
+pub const OP_X64_VEC_R_R: u16 = 462u16
+pub const OP_X64_VEC_R_M: u16 = 463u16
+pub const OP_X64_VEC_M_R: u16 = 464u16
+pub const OP_X64_VEC_Y_Y: u16 = 465u16
+pub const OP_X64_VEC_Y_M: u16 = 466u16
+pub const OP_X64_VEC_M_Y: u16 = 467u16
+pub const OP_X64_VEC_FMA_R_R: u16 = 468u16
+pub const OP_X64_VEC_FMA_Y_Y: u16 = 469u16
+pub const OP_X64_VEC_SSE41_R_R: u16 = 470u16
+pub const OP_X64_VEC_GPR_R: u16 = 471u16
+pub const OP_X64_VEC_R_GPR: u16 = 472u16
+pub const OP_X64_VEC_UNOP_R_I64: u16 = 473u16
+pub const OP_X64_VEC_UNOP_Y_I64: u16 = 474u16
+pub const OP_X64_VEC_UNOP_SSE41_R_I64: u16 = 475u16
+pub const OP_X64_VEC_MEM_MASKED_R_I64: u16 = 476u16
+pub const OP_X64_VEC_MEM_MASKED_SSE41_R_I64: u16 = 477u16
+pub const OP_X64_PREFETCH_M: u16 = 478u16
+pub const OP_X64_VEC_Y_GPR: u16 = 479u16
+pub const OP_X64_VEC_GPR_Y: u16 = 480u16
+// Lane insert of a scalar (integer/bool) value: XMM dst is read-modify-write,
+// the lane value arrives in a GPR (isel X64_MI_VEC_INSERT with REG_RAX); the
+// float form inserts from XMM1 and uses OP_X64_VEC_R_R / OP_X64_VEC_SSE41_R_R.
+pub const OP_X64_VEC_INSERT_R_GPR: u16 = 481u16
+pub const OP_X64_VEC_INSERT_SSE41_R_GPR: u16 = 482u16
+pub const OP_PSEUDO_COPY: u16 = 90u16
+pub const OP_PSEUDO_ABI_ARG: u16 = 91u16
+pub const OP_A64_ADD_RRR: u16 = 101u16
+pub const OP_A64_SUBS_RRR: u16 = 102u16
+pub const OP_A64_B_COND: u16 = 103u16
+pub const OP_A64_CSEL: u16 = 104u16
+pub const OP_A64_LDR_R_M: u16 = 105u16
+pub const OP_A64_STR_M_R: u16 = 106u16
+pub const OP_A64_LDADD: u16 = 107u16
+pub const OP_A64_LDAXR: u16 = 108u16
+pub const OP_A64_STLXR: u16 = 109u16
+pub const OP_A64_DMB: u16 = 110u16
+pub const OP_A64_FADD_D: u16 = 111u16
+pub const OP_A64_FMADD_D: u16 = 112u16
+pub const OP_A64_RET: u16 = 113u16
+pub const OP_A64_BL: u16 = 114u16
+pub const OP_A64_MOVZ: u16 = 115u16
+pub const OP_A64_AND_LOGICAL: u16 = 116u16
+pub const OP_A64_UDIV: u16 = 117u16
+pub const OP_A64_SVC: u16 = 118u16
+pub const OP_RV_ADD: u16 = 201u16
+pub const OP_RV_BEQ: u16 = 202u16
+pub const OP_RV_SLT: u16 = 203u16
+pub const OP_RV_AMOADD_D: u16 = 204u16
+pub const OP_RV_LR_D: u16 = 205u16
+pub const OP_RV_SC_D: u16 = 206u16
+pub const OP_RV_FENCE: u16 = 207u16
+pub const OP_RV_FADD_D: u16 = 208u16
+pub const OP_RV_JAL: u16 = 209u16
+pub const OP_RV_ADDI: u16 = 210u16
+pub const OP_RV_DIV: u16 = 211u16
+pub const OP_WASM_I32_ADD: u16 = 301u16
+pub const OP_WASM_I64_ATOMIC_RMW_ADD: u16 = 302u16
+pub const OP_WASM_F64_ADD: u16 = 303u16
+pub const OP_WASM_V128_ADD: u16 = 304u16
+pub const OP_WASM_UNREACHABLE: u16 = 305u16
+pub const OP_WASM_CALL: u16 = 306u16
+pub const OP_WASM_RET: u16 = 307u16
+
+// The declarative IsaTable. A CALL row carries no static implicit-def mask:
+// its clobber set is the callee CallConvDesc.caller_saved_mask, supplied per
+// call site and enforced by verify_mc (AXS-TGTD-026).
+pub const ISA_TABLE: [165]InstrDesc = [
+    InstrDesc { opcode: OP_X64_MOV_RR, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 3u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_RI32, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_IMM_S32, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 3u8, size_bytes: 7u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADD_RR, arch: ARCH_X86_64, mnemonic: "add", semantic_op: LIR_OP_ADD, operand_count: 3u8, operands: [OC_GPR64_USEDEF_TIED1, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 3u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADD_RI8, arch: ARCH_X86_64, mnemonic: "add", semantic_op: LIR_OP_ADD, operand_count: 3u8, operands: [OC_GPR64_USEDEF_TIED1, OC_GPR64_USE, OC_IMM_S8, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SUB_RR, arch: ARCH_X86_64, mnemonic: "sub", semantic_op: LIR_OP_SUB, operand_count: 3u8, operands: [OC_GPR64_USEDEF_TIED1, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 3u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_IMUL_RR, arch: ARCH_X86_64, mnemonic: "imul", semantic_op: LIR_OP_MUL, operand_count: 3u8, operands: [OC_GPR64_USEDEF_TIED1, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 3u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_IDIV_R, arch: ARCH_X86_64, mnemonic: "idiv", semantic_op: LIR_OP_DIV, operand_count: 1u8, operands: [OC_GPR64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX_RDX, implicit_defs_mask: MASK_X64_RAX_RDX, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_KILL_FLAGS | EFF_TRAP, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 40u8, throughput_x10: 200u8, size_bytes: 3u8, trap_behavior: TRAP_DEFINED, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_DIV_R, arch: ARCH_X86_64, mnemonic: "div", semantic_op: LIR_OP_DIV, operand_count: 1u8, operands: [OC_GPR64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX_RDX, implicit_defs_mask: MASK_X64_RAX_RDX, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_KILL_FLAGS | EFF_TRAP, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 40u8, throughput_x10: 200u8, size_bytes: 3u8, trap_behavior: TRAP_DEFINED, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MUL_R, arch: ARCH_X86_64, mnemonic: "mul", semantic_op: LIR_OP_MUL, operand_count: 1u8, operands: [OC_GPR64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX, implicit_defs_mask: MASK_X64_RAX_RDX_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 3u8, throughput_x10: 10u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CQO, arch: ARCH_X86_64, mnemonic: "cqo", semantic_op: LIR_OP_NONE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX, implicit_defs_mask: MASK_X64_RDX, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 3u8, size_bytes: 2u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SHL_R_CL, arch: ARCH_X86_64, mnemonic: "shl", semantic_op: LIR_OP_SHL, operand_count: 1u8, operands: [OC_GPR64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RCX, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SHR_R_CL, arch: ARCH_X86_64, mnemonic: "shr", semantic_op: LIR_OP_SHR, operand_count: 1u8, operands: [OC_GPR64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RCX, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SAR_R_CL, arch: ARCH_X86_64, mnemonic: "sar", semantic_op: LIR_OP_SAR, operand_count: 1u8, operands: [OC_GPR64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RCX, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SHL_R_I8, arch: ARCH_X86_64, mnemonic: "shl", semantic_op: LIR_OP_SHL, operand_count: 3u8, operands: [OC_GPR64_USEDEF_TIED1, OC_GPR64_USE, OC_IMM_U8, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CMP_RR, arch: ARCH_X86_64, mnemonic: "cmp", semantic_op: LIR_OP_CMP, operand_count: 2u8, operands: [OC_GPR64_USE, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 3u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_TEST_RR, arch: ARCH_X86_64, mnemonic: "test", semantic_op: LIR_OP_CMP, operand_count: 2u8, operands: [OC_GPR64_USE, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 3u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_JCC, arch: ARCH_X86_64, mnemonic: "jcc", semantic_op: LIR_OP_COND_BRANCH, operand_count: 2u8, operands: [OC_COND, OC_LABEL, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_FLAGS | EFF_BRANCH | EFF_COND_BRANCH, required_features: 0u64, encoding: ENC_X64_REL32, latency: 1u8, throughput_x10: 5u8, size_bytes: 6u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SETCC_R8, arch: ARCH_X86_64, mnemonic: "setcc", semantic_op: LIR_OP_SELECT, operand_count: 2u8, operands: [OC_GPR8_DEF, OC_COND, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_FLAGS | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CMOVCC_RR, arch: ARCH_X86_64, mnemonic: "cmovcc", semantic_op: LIR_OP_SELECT, operand_count: 4u8, operands: [OC_GPR64_USEDEF_TIED1, OC_GPR64_USE, OC_GPR64_USE, OC_COND], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CALL, arch: ARCH_X86_64, mnemonic: "call", semantic_op: LIR_OP_CALL, operand_count: 1u8, operands: [OC_LABEL, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RSP, implicit_defs_mask: MASK_X64_RSP, effect_flags: EFF_CALL | EFF_BRANCH | EFF_STACK | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REL32, latency: 3u8, throughput_x10: 10u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_RET, arch: ARCH_X86_64, mnemonic: "ret", semantic_op: LIR_OP_RET, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RSP, implicit_defs_mask: MASK_X64_RSP, effect_flags: EFF_RETURN | EFF_BRANCH | EFF_STACK, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 3u8, throughput_x10: 10u8, size_bytes: 1u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_JMP, arch: ARCH_X86_64, mnemonic: "jmp", semantic_op: LIR_OP_BRANCH, operand_count: 1u8, operands: [OC_LABEL, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BRANCH, required_features: 0u64, encoding: ENC_X64_REL32, latency: 1u8, throughput_x10: 5u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_PUSH_R, arch: ARCH_X86_64, mnemonic: "push", semantic_op: LIR_OP_NONE, operand_count: 1u8, operands: [OC_GPR64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RSP, implicit_defs_mask: MASK_X64_RSP, effect_flags: EFF_READ_REG | EFF_STACK | EFF_WRITE_MEM | EFF_STORE, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 2u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_POP_R, arch: ARCH_X86_64, mnemonic: "pop", semantic_op: LIR_OP_NONE, operand_count: 1u8, operands: [OC_GPR64_DEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RSP, implicit_defs_mask: MASK_X64_RSP, effect_flags: EFF_WRITE_REG | EFF_STACK | EFF_READ_MEM | EFF_LOAD, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 2u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LOAD_R_M, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_REG | EFF_LOAD, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 4u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_STORE_M_R, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_X64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_MEM | EFF_READ_REG | EFF_STORE, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LEA_R_M, arch: ARCH_X86_64, mnemonic: "lea", semantic_op: LIR_OP_LEA, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADDSS_X_X, arch: ARCH_X86_64, mnemonic: "addss", semantic_op: LIR_OP_FADD, operand_count: 3u8, operands: [OC_VEC128_USEDEF_TIED1, OC_VEC128_USE, OC_VEC128_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE, encoding: ENC_X64_REX_MODRM, latency: 4u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADDSD_X_X, arch: ARCH_X86_64, mnemonic: "addsd", semantic_op: LIR_OP_FADD, operand_count: 3u8, operands: [OC_VEC128_USEDEF_TIED1, OC_VEC128_USE, OC_VEC128_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 4u8, throughput_x10: 5u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VFMADD_X_X_X, arch: ARCH_X86_64, mnemonic: "vfmadd132sd", semantic_op: LIR_OP_FMA, operand_count: 3u8, operands: [OC_VEC128_USEDEF_TIED1, OC_VEC128_USE, OC_VEC128_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_FMA, encoding: ENC_X64_VEX, latency: 4u8, throughput_x10: 5u8, size_bytes: 6u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VADDPS_Y_Y_Y, arch: ARCH_X86_64, mnemonic: "vaddps", semantic_op: LIR_OP_VECTOR_ADD, operand_count: 3u8, operands: [OC_VEC256_DEF, OC_VEC256_USE, OC_VEC256_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_AVX, encoding: ENC_X64_VEX, latency: 4u8, throughput_x10: 5u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VPADDQ_Z_Z_Z, arch: ARCH_X86_64, mnemonic: "vpaddq", semantic_op: LIR_OP_VECTOR_ADD, operand_count: 3u8, operands: [OC_VEC512_DEF, OC_VEC512_USE, OC_VEC512_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_AVX512F, encoding: ENC_X64_EVEX, latency: 1u8, throughput_x10: 5u8, size_bytes: 7u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LOCK_XADD_M_R, arch: ARCH_X86_64, mnemonic: "lock xadd", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 2u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USEDEF, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 20u8, throughput_x10: 100u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LOCK_CMPXCHG_M_R, arch: ARCH_X86_64, mnemonic: "lock cmpxchg", semantic_op: LIR_OP_ATOMIC_CAS, operand_count: 2u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX, implicit_defs_mask: MASK_X64_RAX_RFLAGS, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 20u8, throughput_x10: 100u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MFENCE, arch: ARCH_X86_64, mnemonic: "mfence", semantic_op: LIR_OP_FENCE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BARRIER | EFF_SIDE_EFFECT, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 20u8, throughput_x10: 100u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SYSCALL, arch: ARCH_X86_64, mnemonic: "syscall", semantic_op: LIR_OP_NONE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX, implicit_defs_mask: MASK_X64_RAX_RCX_R11_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 30u8, throughput_x10: 100u8, size_bytes: 2u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_REP_MOVSB, arch: ARCH_X86_64, mnemonic: "rep movsb", semantic_op: LIR_OP_NONE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RDI_RSI_RCX, implicit_defs_mask: MASK_X64_RDI_RSI_RCX, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 20u8, throughput_x10: 100u8, size_bytes: 2u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_POPCNT_R_R, arch: ARCH_X86_64, mnemonic: "popcnt", semantic_op: LIR_OP_POPCOUNT, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: FEAT_X64_POPCNT, encoding: ENC_X64_REX_MODRM, latency: 3u8, throughput_x10: 10u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LZCNT_R_R, arch: ARCH_X86_64, mnemonic: "lzcnt", semantic_op: LIR_OP_CLZ, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: FEAT_X64_LZCNT, encoding: ENC_X64_REX_MODRM, latency: 3u8, throughput_x10: 10u8, size_bytes: 5u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_UD2, arch: ARCH_X86_64, mnemonic: "ud2", semantic_op: LIR_OP_TRAP, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_TRAP | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 2u8, trap_behavior: TRAP_UNREACHABLE, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_NOP, arch: ARCH_X86_64, mnemonic: "nop", semantic_op: LIR_OP_NONE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: 0u32, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 3u8, size_bytes: 1u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LOAD_VOLATILE_R_M, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_REG | EFF_LOAD | EFF_VOLATILE | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 4u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_STORE_VOLATILE_M_R, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_X64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_MEM | EFF_READ_REG | EFF_STORE | EFF_VOLATILE | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SUB_RSP_I32, arch: ARCH_X86_64, mnemonic: "sub", semantic_op: LIR_OP_SUB, operand_count: 2u8, operands: [OperandConstraint { kind: OPK_FIXED_REG, dir: DIR_USEDEF, reg_class: REG_CLASS_GPR64, fixed_reg: X64_REG_RSP, imm_bits: 0u8, imm_shift: 0u8, addr_mode: ADDR_ANY, tied_to: -1 }, OC_IMM_S32, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS | EFF_STACK, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 3u8, size_bytes: 7u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_PSEUDO_COPY, arch: ARCH_X86_64, mnemonic: "pseudo.copy", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_PSEUDO, latency: 0u8, throughput_x10: 0u8, size_bytes: 0u8, trap_behavior: TRAP_NEVER, is_pseudo: true },
+    InstrDesc { opcode: OP_PSEUDO_ABI_ARG, arch: ARCH_X86_64, mnemonic: "pseudo.abi_arg", semantic_op: LIR_OP_NONE, operand_count: 1u8, operands: [OC_GPR64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG, required_features: 0u64, encoding: ENC_PSEUDO, latency: 0u8, throughput_x10: 0u8, size_bytes: 0u8, trap_behavior: TRAP_NEVER, is_pseudo: true },
+    InstrDesc { opcode: OP_A64_ADD_RRR, arch: ARCH_AARCH64, mnemonic: "add", semantic_op: LIR_OP_ADD, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_SUBS_RRR, arch: ARCH_AARCH64, mnemonic: "subs", semantic_op: LIR_OP_CMP, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_A64_NZCV, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_B_COND, arch: ARCH_AARCH64, mnemonic: "b.cond", semantic_op: LIR_OP_COND_BRANCH, operand_count: 2u8, operands: [OC_COND, OC_LABEL, OC_NONE, OC_NONE], implicit_uses_mask: MASK_A64_NZCV, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_FLAGS | EFF_BRANCH | EFF_COND_BRANCH, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 1u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_CSEL, arch: ARCH_AARCH64, mnemonic: "csel", semantic_op: LIR_OP_SELECT, operand_count: 4u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_GPR64_USE, OC_COND], implicit_uses_mask: MASK_A64_NZCV, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_FLAGS, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 1u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_LDR_R_M, arch: ARCH_AARCH64, mnemonic: "ldr", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_MEM_A64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_REG | EFF_LOAD, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 4u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_STR_M_R, arch: ARCH_AARCH64, mnemonic: "str", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_A64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_MEM | EFF_READ_REG | EFF_STORE, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_LDADD, arch: ARCH_AARCH64, mnemonic: "ldadd", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 3u8, operands: [OC_GPR64_USE, OC_GPR64_DEF, OC_MEM_A64_USEDEF, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: FEAT_A64_LSE, encoding: ENC_A64_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_LDAXR, arch: ARCH_AARCH64, mnemonic: "ldaxr", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_MEM_A64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_REG | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_STLXR, arch: ARCH_AARCH64, mnemonic: "stlxr", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 3u8, operands: [OC_GPR32_DEF, OC_GPR64_USE, OC_MEM_A64_USEDEF, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_DMB, arch: ARCH_AARCH64, mnemonic: "dmb", semantic_op: LIR_OP_FENCE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_FADD_D, arch: ARCH_AARCH64, mnemonic: "fadd", semantic_op: LIR_OP_FADD, operand_count: 3u8, operands: [OC_FPR64_DEF, OC_FPR64_USE, OC_FPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_A64_FP, encoding: ENC_A64_FIXED32, latency: 4u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_FMADD_D, arch: ARCH_AARCH64, mnemonic: "fmadd", semantic_op: LIR_OP_FMA, operand_count: 4u8, operands: [OC_FPR64_DEF, OC_FPR64_USE, OC_FPR64_USE, OC_FPR64_USE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_A64_FP, encoding: ENC_A64_FIXED32, latency: 4u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_RET, arch: ARCH_AARCH64, mnemonic: "ret", semantic_op: LIR_OP_RET, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_A64_X30, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_RETURN | EFF_BRANCH | EFF_READ_REG, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 3u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_BL, arch: ARCH_AARCH64, mnemonic: "bl", semantic_op: LIR_OP_CALL, operand_count: 1u8, operands: [OC_LABEL, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_A64_X30, effect_flags: EFF_CALL | EFF_BRANCH | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 3u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_MOVZ, arch: ARCH_AARCH64, mnemonic: "movz", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_IMM_U16_SHIFTED, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_AND_LOGICAL, arch: ARCH_AARCH64, mnemonic: "and", semantic_op: LIR_OP_AND, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_A64_LOGICAL, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_UDIV, arch: ARCH_AARCH64, mnemonic: "udiv", semantic_op: LIR_OP_DIV, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_TARGET_MAPPED, is_pseudo: false },
+    InstrDesc { opcode: OP_A64_SVC, arch: ARCH_AARCH64, mnemonic: "svc", semantic_op: LIR_OP_NONE, operand_count: 1u8, operands: [OC_IMM_U16_SHIFTED, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_A64_FIXED32, latency: 30u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_ADD, arch: ARCH_RISCV64, mnemonic: "add", semantic_op: LIR_OP_ADD, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_RV_FIXED32, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_BEQ, arch: ARCH_RISCV64, mnemonic: "beq", semantic_op: LIR_OP_COND_BRANCH, operand_count: 3u8, operands: [OC_GPR64_USE, OC_GPR64_USE, OC_LABEL, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_BRANCH | EFF_COND_BRANCH, required_features: 0u64, encoding: ENC_RV_FIXED32, latency: 1u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_SLT, arch: ARCH_RISCV64, mnemonic: "slt", semantic_op: LIR_OP_CMP, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_RV_FIXED32, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_AMOADD_D, arch: ARCH_RISCV64, mnemonic: "amoadd.d", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_MEM_RV_USEDEF, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: FEAT_RV_A, encoding: ENC_RV_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_LR_D, arch: ARCH_RISCV64, mnemonic: "lr.d", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_MEM_RV_USEDEF, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_REG | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: FEAT_RV_A, encoding: ENC_RV_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_SC_D, arch: ARCH_RISCV64, mnemonic: "sc.d", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_MEM_RV_USEDEF, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: FEAT_RV_A, encoding: ENC_RV_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_FENCE, arch: ARCH_RISCV64, mnemonic: "fence", semantic_op: LIR_OP_FENCE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_RV_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_FADD_D, arch: ARCH_RISCV64, mnemonic: "fadd.d", semantic_op: LIR_OP_FADD, operand_count: 3u8, operands: [OC_FPR64_DEF, OC_FPR64_USE, OC_FPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_RV_D, encoding: ENC_RV_FIXED32, latency: 4u8, throughput_x10: 5u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_JAL, arch: ARCH_RISCV64, mnemonic: "jal", semantic_op: LIR_OP_CALL, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_LABEL, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_CALL | EFF_BRANCH | EFF_WRITE_REG | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_RV_FIXED32, latency: 3u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_ADDI, arch: ARCH_RISCV64, mnemonic: "addi", semantic_op: LIR_OP_ADD, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_IMM_S12, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_RV_FIXED32, latency: 1u8, throughput_x10: 3u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_RV_DIV, arch: ARCH_RISCV64, mnemonic: "div", semantic_op: LIR_OP_DIV, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_GPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_RV_FIXED32, latency: 20u8, throughput_x10: 100u8, size_bytes: 4u8, trap_behavior: TRAP_TARGET_MAPPED, is_pseudo: false },
+    InstrDesc { opcode: OP_WASM_I32_ADD, arch: ARCH_WASM32, mnemonic: "i32.add", semantic_op: LIR_OP_ADD, operand_count: 3u8, operands: [OC_GPR32_DEF, OC_GPR32_USE, OC_GPR32_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_WASM_OPCODE, latency: 1u8, throughput_x10: 3u8, size_bytes: 1u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_WASM_I64_ATOMIC_RMW_ADD, arch: ARCH_WASM32, mnemonic: "i64.atomic.rmw.add", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 3u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_MEM_WASM_USEDEF, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_REG | EFF_WRITE_REG | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: FEAT_WASM_ATOMICS, encoding: ENC_WASM_OPCODE, latency: 20u8, throughput_x10: 100u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_WASM_F64_ADD, arch: ARCH_WASM32, mnemonic: "f64.add", semantic_op: LIR_OP_FADD, operand_count: 3u8, operands: [OC_FPR64_DEF, OC_FPR64_USE, OC_FPR64_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_WASM_OPCODE, latency: 4u8, throughput_x10: 5u8, size_bytes: 1u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_WASM_V128_ADD, arch: ARCH_WASM32, mnemonic: "i32x4.add", semantic_op: LIR_OP_VECTOR_ADD, operand_count: 3u8, operands: [OC_VEC128_DEF, OC_VEC128_USE, OC_VEC128_USE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_WASM_SIMD128, encoding: ENC_WASM_OPCODE, latency: 4u8, throughput_x10: 5u8, size_bytes: 3u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_WASM_UNREACHABLE, arch: ARCH_WASM32, mnemonic: "unreachable", semantic_op: LIR_OP_TRAP, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_TRAP | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_WASM_OPCODE, latency: 1u8, throughput_x10: 10u8, size_bytes: 1u8, trap_behavior: TRAP_UNREACHABLE, is_pseudo: false },
+    InstrDesc { opcode: OP_WASM_CALL, arch: ARCH_WASM32, mnemonic: "call", semantic_op: LIR_OP_CALL, operand_count: 1u8, operands: [OC_LABEL, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_CALL | EFF_BRANCH | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_WASM_OPCODE, latency: 3u8, throughput_x10: 10u8, size_bytes: 2u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_WASM_RET, arch: ARCH_WASM32, mnemonic: "return", semantic_op: LIR_OP_RET, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_RETURN | EFF_BRANCH, required_features: 0u64, encoding: ENC_WASM_OPCODE, latency: 1u8, throughput_x10: 5u8, size_bytes: 1u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ALU_R_R, arch: ARCH_X86_64, mnemonic: "alu", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ALU_R_M, arch: ARCH_X86_64, mnemonic: "alu", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ALU_M_R, arch: ARCH_X86_64, mnemonic: "alu", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ALU_R_I32, arch: ARCH_X86_64, mnemonic: "alu", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_IMM_S32, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADC_R_R, arch: ARCH_X86_64, mnemonic: "adc", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_FLAGS | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADC_R_M, arch: ARCH_X86_64, mnemonic: "adc", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD | EFF_READ_FLAGS | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADC_M_R, arch: ARCH_X86_64, mnemonic: "adc", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_FLAGS | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ADC_R_I32, arch: ARCH_X86_64, mnemonic: "adc", semantic_op: LIR_OP_ADD, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_IMM_S32, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_FLAGS | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CMP_R_M, arch: ARCH_X86_64, mnemonic: "cmp", semantic_op: LIR_OP_CMP, operand_count: 2u8, operands: [OC_GPR64_USE, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_READ_MEM | EFF_LOAD | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CMP_R_I32, arch: ARCH_X86_64, mnemonic: "cmp", semantic_op: LIR_OP_CMP, operand_count: 2u8, operands: [OC_GPR64_USE, OC_IMM_S32, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_IMUL_R_M, arch: ARCH_X86_64, mnemonic: "imul", semantic_op: LIR_OP_MUL, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_R_I64, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_IMM_S64, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_M_I32, arch: ARCH_X86_64, mnemonic: "mov", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_X64_DEF, OC_IMM_S32, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_MEM | EFF_STORE, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_X_X, arch: ARCH_X86_64, mnemonic: "movaps", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_VEC128_DEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_X_M, arch: ARCH_X86_64, mnemonic: "movups", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_VEC128_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD, required_features: FEAT_X64_SSE, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_M_X, arch: ARCH_X86_64, mnemonic: "movups", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_X64_DEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_MEM | EFF_STORE, required_features: FEAT_X64_SSE, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_Y_Y, arch: ARCH_X86_64, mnemonic: "vmovaps", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_VEC256_DEF, OC_VEC256_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_Y_M, arch: ARCH_X86_64, mnemonic: "vmovdqu", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_VEC256_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_M_Y, arch: ARCH_X86_64, mnemonic: "vmovdqu", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_X64_DEF, OC_VEC256_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_MEM | EFF_STORE, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_X_R, arch: ARCH_X86_64, mnemonic: "movq", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_VEC128_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOV_R_X, arch: ARCH_X86_64, mnemonic: "movq", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LEA_R_SYM, arch: ARCH_X86_64, mnemonic: "lea", semantic_op: LIR_OP_LEA, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_LABEL, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REL32, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOVZX_R_R, arch: ARCH_X86_64, mnemonic: "movzx", semantic_op: LIR_OP_MOV, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MOVZX_R_M, arch: ARCH_X86_64, mnemonic: "movzx", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SHIFT_R_CL, arch: ARCH_X86_64, mnemonic: "shl", semantic_op: LIR_OP_SHL, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_FIXED_CL, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RCX, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SHIFT_R_I8, arch: ARCH_X86_64, mnemonic: "shl", semantic_op: LIR_OP_SHL, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_IMM_U8, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SHLD_R_R_I8, arch: ARCH_X86_64, mnemonic: "shld", semantic_op: LIR_OP_SHL, operand_count: 3u8, operands: [OC_GPR64_USEDEF, OC_GPR64_USE, OC_IMM_U8, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SHLD_R_R_CL, arch: ARCH_X86_64, mnemonic: "shld", semantic_op: LIR_OP_SHL, operand_count: 3u8, operands: [OC_GPR64_USEDEF, OC_GPR64_USE, OC_FIXED_CL, OC_NONE], implicit_uses_mask: MASK_X64_RCX, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_IDIV_M, arch: ARCH_X86_64, mnemonic: "idiv", semantic_op: LIR_OP_DIV, operand_count: 1u8, operands: [OC_MEM_X64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX_RDX, implicit_defs_mask: MASK_X64_RAX_RDX, effect_flags: EFF_READ_MEM | EFF_LOAD | EFF_WRITE_REG | EFF_KILL_FLAGS | EFF_TRAP, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_DEFINED, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_DIV_M, arch: ARCH_X86_64, mnemonic: "div", semantic_op: LIR_OP_DIV, operand_count: 1u8, operands: [OC_MEM_X64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX_RDX, implicit_defs_mask: MASK_X64_RAX_RDX, effect_flags: EFF_READ_MEM | EFF_LOAD | EFF_WRITE_REG | EFF_KILL_FLAGS | EFF_TRAP, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_DEFINED, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_MUL_M, arch: ARCH_X86_64, mnemonic: "mul", semantic_op: LIR_OP_MUL, operand_count: 1u8, operands: [OC_MEM_X64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX, implicit_defs_mask: MASK_X64_RAX_RDX_RFLAGS, effect_flags: EFF_READ_MEM | EFF_LOAD | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_IMUL1_R, arch: ARCH_X86_64, mnemonic: "imul", semantic_op: LIR_OP_MUL, operand_count: 1u8, operands: [OC_GPR64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX, implicit_defs_mask: MASK_X64_RAX_RDX_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_IMUL1_M, arch: ARCH_X86_64, mnemonic: "imul", semantic_op: LIR_OP_MUL, operand_count: 1u8, operands: [OC_MEM_X64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX, implicit_defs_mask: MASK_X64_RAX_RDX_RFLAGS, effect_flags: EFF_READ_MEM | EFF_LOAD | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_UDIV128, arch: ARCH_X86_64, mnemonic: "udiv128", semantic_op: LIR_OP_DIV, operand_count: 1u8, operands: [OC_IMM_S32, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX_RDX_R10_R11, implicit_defs_mask: MASK_X64_RAX_RDX_RCX_R8_R9_R10_R11, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_KILL_FLAGS | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_NEG_R, arch: ARCH_X86_64, mnemonic: "neg", semantic_op: LIR_OP_SUB, operand_count: 1u8, operands: [OC_GPR64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_NEG_M, arch: ARCH_X86_64, mnemonic: "neg", semantic_op: LIR_OP_SUB, operand_count: 1u8, operands: [OC_MEM_X64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_NOT_R, arch: ARCH_X86_64, mnemonic: "not", semantic_op: LIR_OP_AND, operand_count: 1u8, operands: [OC_GPR64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_NOT_M, arch: ARCH_X86_64, mnemonic: "not", semantic_op: LIR_OP_AND, operand_count: 1u8, operands: [OC_MEM_X64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_WRITE_MEM, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_BSWAP_R, arch: ARCH_X86_64, mnemonic: "bswap", semantic_op: LIR_OP_NONE, operand_count: 1u8, operands: [OC_GPR64_USEDEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_BSR_R_R, arch: ARCH_X86_64, mnemonic: "bsr", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_TZCNT_R_R, arch: ARCH_X86_64, mnemonic: "tzcnt", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_WRITE_FLAGS, required_features: FEAT_X64_BMI1, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CMOVCC_R_M, arch: ARCH_X86_64, mnemonic: "cmovcc", semantic_op: LIR_OP_SELECT, operand_count: 4u8, operands: [OC_GPR64_USEDEF, OC_GPR64_USE, OC_MEM_X64_USE, OC_COND], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD | EFF_READ_FLAGS, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_XCHG_R_R, arch: ARCH_X86_64, mnemonic: "xchg", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_GPR64_USEDEF, OC_GPR64_USEDEF, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_XCHG_M_R, arch: ARCH_X86_64, mnemonic: "xchg", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 2u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USEDEF, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LOCK_M_R, arch: ARCH_X86_64, mnemonic: "lock alu", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 2u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_WRITE_FLAGS | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ATOMIC_LOOP_M_R, arch: ARCH_X86_64, mnemonic: "atomic.rmw.loop", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 2u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RAX_R8_RFLAGS, effect_flags: EFF_READ_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_WRITE_REG | EFF_WRITE_FLAGS | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ATOMIC_LOOP_M_R_I, arch: ARCH_X86_64, mnemonic: "atomic.rmw.loop", semantic_op: LIR_OP_ATOMIC_RMW, operand_count: 3u8, operands: [OC_MEM_X64_USEDEF, OC_GPR64_USE, OC_IMM_S32, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RAX_R8_RFLAGS, effect_flags: EFF_READ_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_WRITE_REG | EFF_WRITE_FLAGS | EFF_ATOMIC | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CALL_R, arch: ARCH_X86_64, mnemonic: "call", semantic_op: LIR_OP_CALL, operand_count: 1u8, operands: [OC_GPR64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RSP, implicit_defs_mask: MASK_X64_RSP, effect_flags: EFF_READ_REG | EFF_CALL | EFF_BRANCH | EFF_STACK | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ASSERT, arch: ARCH_X86_64, mnemonic: "assert", semantic_op: LIR_OP_COND_BRANCH, operand_count: 1u8, operands: [OC_LABEL, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BRANCH | EFF_COND_BRANCH | EFF_READ_FLAGS | EFF_TRAP | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REL32, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_PANIC, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_SFENCE, arch: ARCH_X86_64, mnemonic: "sfence", semantic_op: LIR_OP_FENCE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_LFENCE, arch: ARCH_X86_64, mnemonic: "lfence", semantic_op: LIR_OP_FENCE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_PAUSE, arch: ARCH_X86_64, mnemonic: "pause", semantic_op: LIR_OP_NONE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_ENDBR64, arch: ARCH_X86_64, mnemonic: "endbr64", semantic_op: LIR_OP_NONE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_KCFI_R_I32, arch: ARCH_X86_64, mnemonic: "kcfi.check", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_GPR64_USE, OC_IMM_S32, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_R11, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_KILL_FLAGS | EFF_TRAP | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_DEFINED, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_TLS_R, arch: ARCH_X86_64, mnemonic: "tls.addr", semantic_op: LIR_OP_LEA, operand_count: 1u8, operands: [OC_GPR64_DEF, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RAX_RCX, effect_flags: EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_INLINE_ASM, arch: ARCH_X86_64, mnemonic: "inline.asm", semantic_op: LIR_OP_NONE, operand_count: 1u8, operands: [OC_IMM_S32, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RFLAGS, implicit_defs_mask: MASK_X64_ALL_REGS, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_READ_FLAGS | EFF_WRITE_FLAGS | EFF_BARRIER | EFF_SIDE_EFFECT, required_features: 0u64, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_COMPILER_BARRIER, arch: ARCH_X86_64, mnemonic: "compiler.barrier", semantic_op: LIR_OP_FENCE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_BARRIER, required_features: 0u64, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_FP_R_R, arch: ARCH_X86_64, mnemonic: "addsd", semantic_op: LIR_OP_FADD, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_UCOMIS_R_R, arch: ARCH_X86_64, mnemonic: "ucomisd", semantic_op: LIR_OP_CMP, operand_count: 2u8, operands: [OC_VEC128_USE, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK_X64_RFLAGS, effect_flags: EFF_READ_REG | EFF_WRITE_FLAGS, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CVTSI2F_R_R, arch: ARCH_X86_64, mnemonic: "cvtsi2sd", semantic_op: LIR_OP_FADD, operand_count: 2u8, operands: [OC_VEC128_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_CVTTF2SI_R_R, arch: ARCH_X86_64, mnemonic: "cvttsd2si", semantic_op: LIR_OP_FLOAT_TO_INT, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_FP_EXPAND, arch: ARCH_X86_64, mnemonic: "fp.expand", semantic_op: LIR_OP_NONE, operand_count: 1u8, operands: [OC_IMM_S32, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK_X64_RAX_XMM0, implicit_defs_mask: MASK_X64_RAX_RCX_RDX_R8_R9_XMM0_XMM1, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_KILL_FLAGS | EFF_SIDE_EFFECT, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_R_R, arch: ARCH_X86_64, mnemonic: "vec.op", semantic_op: LIR_OP_VECTOR_ADD, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_R_M, arch: ARCH_X86_64, mnemonic: "vec.load", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_VEC128_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_M_R, arch: ARCH_X86_64, mnemonic: "vec.store", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_X64_DEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_MEM | EFF_STORE, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_Y_Y, arch: ARCH_X86_64, mnemonic: "vec.op.ymm", semantic_op: LIR_OP_VECTOR_ADD, operand_count: 2u8, operands: [OC_VEC256_USEDEF, OC_VEC256_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_Y_M, arch: ARCH_X86_64, mnemonic: "vec.load.ymm", semantic_op: LIR_OP_LOAD, operand_count: 2u8, operands: [OC_VEC256_DEF, OC_MEM_X64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_WRITE_REG | EFF_READ_MEM | EFF_LOAD, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_M_Y, arch: ARCH_X86_64, mnemonic: "vec.store.ymm", semantic_op: LIR_OP_STORE, operand_count: 2u8, operands: [OC_MEM_X64_DEF, OC_VEC256_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_MEM | EFF_STORE, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_FMA_R_R, arch: ARCH_X86_64, mnemonic: "vfmadd", semantic_op: LIR_OP_FMA, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_FMA, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_FMA_Y_Y, arch: ARCH_X86_64, mnemonic: "vfmadd.ymm", semantic_op: LIR_OP_FMA, operand_count: 2u8, operands: [OC_VEC256_USEDEF, OC_VEC256_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_FMA | FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_SSE41_R_R, arch: ARCH_X86_64, mnemonic: "vec.op.sse41", semantic_op: LIR_OP_VECTOR_ADD, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE4_1, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_GPR_R, arch: ARCH_X86_64, mnemonic: "vec.extract", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_VEC128_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_R_GPR, arch: ARCH_X86_64, mnemonic: "vec.splat", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC128_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_UNOP_R_I64, arch: ARCH_X86_64, mnemonic: "vec.unop", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_IMM_S64, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_UNOP_Y_I64, arch: ARCH_X86_64, mnemonic: "vec.unop.ymm", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC256_USEDEF, OC_IMM_S64, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_UNOP_SSE41_R_I64, arch: ARCH_X86_64, mnemonic: "vec.unop.sse41", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_IMM_S64, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE4_1, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_MEM_MASKED_R_I64, arch: ARCH_X86_64, mnemonic: "vec.mem.masked", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_IMM_S64, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_SIDE_EFFECT, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_MEM_MASKED_SSE41_R_I64, arch: ARCH_X86_64, mnemonic: "vec.mem.masked.sse41", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_IMM_S64, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG | EFF_READ_MEM | EFF_WRITE_MEM | EFF_SIDE_EFFECT, required_features: FEAT_X64_SSE4_1, encoding: ENC_X64_REX_MODRM_IMM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_PREFETCH_M, arch: ARCH_X86_64, mnemonic: "prefetch", semantic_op: LIR_OP_LOAD, operand_count: 1u8, operands: [OC_MEM_X64_USE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_MEM | EFF_LOAD, required_features: FEAT_X64_SSE, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_Y_GPR, arch: ARCH_X86_64, mnemonic: "vec.splat.ymm", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC256_DEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_GPR_Y, arch: ARCH_X86_64, mnemonic: "vec.extract.ymm", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_GPR64_DEF, OC_VEC256_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_AVX2, encoding: ENC_X64_VEX, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_INSERT_R_GPR, arch: ARCH_X86_64, mnemonic: "vec.insert", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE2, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+    InstrDesc { opcode: OP_X64_VEC_INSERT_SSE41_R_GPR, arch: ARCH_X86_64, mnemonic: "vec.insert.sse41", semantic_op: LIR_OP_NONE, operand_count: 2u8, operands: [OC_VEC128_USEDEF, OC_GPR64_USE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: EFF_READ_REG | EFF_WRITE_REG, required_features: FEAT_X64_SSE4_1, encoding: ENC_X64_REX_MODRM, latency: 1u8, throughput_x10: 10u8, size_bytes: 4u8, trap_behavior: TRAP_NEVER, is_pseudo: false },
+]
+
+pub fn isa_table_count() -> usize {
+    165
+}
+
+pub fn isa_desc_at(index: usize) -> InstrDesc {
+    ISA_TABLE[index]
+}
+
+// Look up by (arch, opcode); returns an empty pseudo desc with opcode 0 when
+// the opcode is not declared for that architecture.
+pub fn isa_lookup(arch: u8, opcode: u16) -> InstrDesc {
+    // The verifier looks up every instruction it checks: try the row where the x86-64 opcodes (1.., 400..) stand
+    // first, and read two fields, not a copy of the row, in the scan.
+    let mut guess: usize = 0
+    if opcode >= 400u16 {
+        guess = opcode as usize - 318
+    } else {
+        if opcode >= 1u16 { guess = opcode as usize - 1 }
+    }
+    if guess <= 164 && ISA_TABLE[guess].opcode == opcode && ISA_TABLE[guess].arch == arch {
+        return ISA_TABLE[guess]
+    }
+    let mut i: usize = 0
+    while i <= 164 {
+        if ISA_TABLE[i].opcode == opcode && ISA_TABLE[i].arch == arch {
+            return ISA_TABLE[i]
+        }
+        i = i + 1
+    }
+    InstrDesc { opcode: 0u16, arch: arch, mnemonic: "", semantic_op: LIR_OP_NONE, operand_count: 0u8, operands: [OC_NONE, OC_NONE, OC_NONE, OC_NONE], implicit_uses_mask: MASK128_ZERO, implicit_defs_mask: MASK128_ZERO, effect_flags: 0u32, required_features: 0u64, encoding: ENC_NONE, latency: 0u8, throughput_x10: 0u8, size_bytes: 0u8, trap_behavior: TRAP_NEVER, is_pseudo: true }
+}
+
+pub fn isa_has_opcode(arch: u8, opcode: u16) -> bool {
+    isa_lookup(arch, opcode).opcode != 0u16
+}
+
+// Pattern-based ISel query (AXS-TGTD-028): first non-pseudo descriptor for a
+// semantic op whose required features are all enabled, or opcode 0.
+pub fn isa_select(arch: u8, semantic_op: u16, enabled_features: u64) -> InstrDesc {
+    let mut i: usize = 0
+    while i <= 164 {
+        let d = ISA_TABLE[i]
+        if d.arch == arch && d.semantic_op == semantic_op && !d.is_pseudo {
+            if (d.required_features & ~enabled_features) == 0u64 {
+                return d
+            }
+        }
+        i = i + 1
+    }
+    isa_lookup(arch, 0u16)
+}
+
+// Structural validation of the table itself; returns a bitmask of problems.
+pub const ISA_TABLE_OK: u32 = 0u32
+pub const ISA_TABLE_DUP_OPCODE: u32 = 1u32
+pub const ISA_TABLE_BAD_OPERAND: u32 = 2u32
+pub const ISA_TABLE_BAD_IMPLICIT: u32 = 4u32
+pub const ISA_TABLE_FLAGS_MISMATCH: u32 = 8u32
+
+pub fn isa_regfile_of_arch(arch: u8) -> u8 {
+    if arch == ARCH_X86_64 { return REGFILE_X86_64 }
+    if arch == ARCH_AARCH64 { return REGFILE_AARCH64 }
+    if arch == ARCH_RISCV64 { return REGFILE_RISCV64 }
+    REGFILE_WASM32
+}
+
+pub fn isa_flags_mask(arch: u8) -> Mask128 {
+    if arch == ARCH_X86_64 { return MASK_X64_RFLAGS }
+    if arch == ARCH_AARCH64 { return MASK_A64_NZCV }
+    MASK128_ZERO
+}
+
+pub fn isa_table_validate() -> u32 {
+    let mut errs: u32 = 0u32
+    let mut i: usize = 0
+    while i <= 164 {
+        let d = ISA_TABLE[i]
+        let mut j: usize = i + 1
+        while j <= 164 {
+            let e = ISA_TABLE[j]
+            if d.arch == e.arch && d.opcode == e.opcode {
+                errs = errs | ISA_TABLE_DUP_OPCODE
+            }
+            j = j + 1
+        }
+        if 4 <= (d.operand_count as usize) && d.operand_count != 4u8 {
+            errs = errs | ISA_TABLE_BAD_OPERAND
+        }
+        let mut k: usize = 0
+        while k <= 3 {
+            let oc = d.operands[k]
+            if (k as u8) <= d.operand_count && (k as u8) != d.operand_count {
+                if oc.kind == OPK_NONE {
+                    errs = errs | ISA_TABLE_BAD_OPERAND
+                }
+            }
+            if oc.kind == OPK_FIXED_REG {
+                let file = isa_regfile_of_arch(d.arch)
+                let n = reg_count(file)
+                if oc.fixed_reg <= -1 || n <= (oc.fixed_reg as usize) {
+                    errs = errs | ISA_TABLE_BAD_OPERAND
+                }
+            }
+            k = k + 1
+        }
+        // Flags effect bits must agree with the implicit flags mask.
+        let fmask = isa_flags_mask(d.arch)
+        if !mask128_is_zero(fmask) {
+            let reads = (d.effect_flags & EFF_READ_FLAGS) != 0u32
+            let writes = (d.effect_flags & EFF_WRITE_FLAGS) != 0u32
+            if reads && mask128_is_zero(mask128_and(d.implicit_uses_mask, fmask)) {
+                errs = errs | ISA_TABLE_FLAGS_MISMATCH
+            }
+            if writes && mask128_is_zero(mask128_and(d.implicit_defs_mask, fmask)) {
+                errs = errs | ISA_TABLE_FLAGS_MISMATCH
+            }
+        }
+        i = i + 1
+    }
+    errs
+}
+
+// --- Immediate predicates (AXS-TGTD-025) ---
+
+pub fn imm_signed_fits(value: i64, bits: u8) -> bool {
+    if bits == 0u8 { return false }
+    if 64u8 <= bits { return true }
+    let b = bits as i64
+    let lo = -(1i64 << (b - 1))
+    let hi = (1i64 << (b - 1)) - 1
+    lo <= value && value <= hi
+}
+
+pub fn imm_unsigned_fits(value: i64, bits: u8) -> bool {
+    if bits == 0u8 { return false }
+    if value <= -1 { return false }
+    if 63u8 <= bits { return true }
+    let hi = (1i64 << (bits as i64)) - 1
+    value <= hi
+}
+
+pub fn imm_shifted_fits(value: i64, bits: u8, shift: u8) -> bool {
+    if value <= -1 { return false }
+    let s = shift as i64
+    if s != 0 {
+        let low_mask = (1i64 << s) - 1
+        if (value & low_mask) != 0 { return false }
+    }
+    imm_unsigned_fits(value >> s, bits)
+}
+
+// AArch64 logical (bitmask) immediate: a rotated contiguous run of ones,
+// replicated at element size 2/4/8/16/32/64. Checked on the 64-bit pattern.
+pub fn a64_logical_imm_fits(value: u64) -> bool {
+    if value == 0u64 { return false }
+    if value == 0xFFFFFFFFFFFFFFFFu64 { return false }
+    // Find a rotation that makes the pattern a single run of ones.
+    let mut rot: u64 = 0u64
+    while rot <= 63u64 {
+        let v = (value >> rot) | (value << ((64u64 - rot) & 63u64))
+        // v + 1 is a power of two iff v is 2^n - 1 (run starting at bit 0).
+        let w = v + 1u64
+        if (w & (w - 1u64)) == 0u64 {
+            return true
+        }
+        rot = rot + 1u64
+    }
+    false
+}
+
+// --- Legalizer (AXS-TGTD-029..033) ---
+
+pub const LEGALIZE_LEGAL: u8 = 0u8
+pub const LEGALIZE_PROMOTE: u8 = 1u8
+pub const LEGALIZE_EXPAND: u8 = 2u8
+pub const LEGALIZE_SCALARIZE: u8 = 3u8
+pub const LEGALIZE_REJECT: u8 = 4u8
+
+pub const EXPAND_NONE: u8 = 0u8
+pub const EXPAND_I128_LIMBS: u8 = 1u8
+pub const EXPAND_WIDE_ON_NARROW: u8 = 2u8
+pub const EXPAND_CHECKED_OVERFLOW: u8 = 3u8
+pub const EXPAND_SATURATING_CLAMP: u8 = 4u8
+pub const EXPAND_DIV_PRECHECK_PANIC: u8 = 5u8
+pub const EXPAND_FLOAT_TO_INT_CLAMP: u8 = 6u8
+pub const EXPAND_FMA_SPLIT: u8 = 7u8
+pub const EXPAND_ATOMIC_LL_SC: u8 = 8u8
+pub const EXPAND_SOFT_FLOAT: u8 = 9u8
+pub const EXPAND_VECTOR_SPLIT: u8 = 10u8
+
+pub const OVERFLOW_CHECKED: u8 = 0u8
+pub const OVERFLOW_WRAPPING: u8 = 1u8
+pub const OVERFLOW_SATURATING: u8 = 2u8
+pub const OVERFLOW_OVERFLOWING: u8 = 3u8
+pub const OVERFLOW_EXACT_DIV: u8 = 4u8
+
+pub const ORDER_RELAXED: u8 = 0u8
+pub const ORDER_ACQUIRE: u8 = 1u8
+pub const ORDER_RELEASE: u8 = 2u8
+pub const ORDER_ACQ_REL: u8 = 3u8
+pub const ORDER_SEQ_CST: u8 = 4u8
+
+// AX_TARGET_UNSUPPORTED_OP reject code (AXS-TGTD-029/032/038).
+pub const LEGALIZE_REJECT_UNSUPPORTED_OP: u32 = 1u32
+pub const LEGALIZE_REJECT_UNSUPPORTED_ATOMIC: u32 = 2u32
+pub const LEGALIZE_REJECT_UNSUPPORTED_VOLATILE: u32 = 3u32
+
+@derive(Copy)
+pub struct LegalizeQuery {
+    pub arch: u8,
+    pub semantic_op: u16,
+    pub type_bits: u16,
+    pub vector_bits: u16,
+    pub is_float: bool,
+    pub is_atomic: bool,
+    pub is_volatile: bool,
+    pub ordering: u8,
+    pub overflow_family: u8,
+    pub trap_behavior: u8,
+    pub enabled_features: u64,
+    pub pointer_bits: u16,
+    pub max_atomic_bits: u16,
+    pub fast_math: bool,
+    pub explicit_fma: bool,
+}
+
+@derive(Copy)
+pub struct LegalizeResult {
+    pub action: u8,
+    pub expansion_rule: u8,
+    pub promoted_bits: u16,
+    pub reject_code: u32,
+    pub preserves_overflow: bool,
+    pub preserves_ieee754: bool,
+    pub preserves_atomic: bool,
+    pub preserves_volatile: bool,
+    pub panic_separate_from_trap: bool,
+}
+
+pub fn legalize_query_default(arch: u8, semantic_op: u16) -> LegalizeQuery {
+    LegalizeQuery {
+        arch: arch,
+        semantic_op: semantic_op,
+        type_bits: 64u16,
+        vector_bits: 0u16,
+        is_float: false,
+        is_atomic: false,
+        is_volatile: false,
+        ordering: ORDER_SEQ_CST,
+        overflow_family: OVERFLOW_WRAPPING,
+        trap_behavior: TRAP_NEVER,
+        enabled_features: 0u64,
+        pointer_bits: 64u16,
+        max_atomic_bits: 64u16,
+        fast_math: false,
+        explicit_fma: false,
+    }
+}
+
+fn legalize_result(action: u8, rule: u8, promoted: u16, reject: u32) -> LegalizeResult {
+    LegalizeResult {
+        action: action,
+        expansion_rule: rule,
+        promoted_bits: promoted,
+        reject_code: reject,
+        preserves_overflow: true,
+        preserves_ieee754: true,
+        preserves_atomic: true,
+        preserves_volatile: true,
+        panic_separate_from_trap: true,
+    }
+}
+
+fn legalize_atomic(q: LegalizeQuery) -> LegalizeResult {
+    // Unsupported atomics are rejected, never lowered to plain load/store.
+    if q.max_atomic_bits <= q.type_bits && q.max_atomic_bits != q.type_bits {
+        return legalize_result(LEGALIZE_REJECT, EXPAND_NONE, 0u16, LEGALIZE_REJECT_UNSUPPORTED_ATOMIC)
+    }
+    if q.arch == ARCH_WASM32 && (q.enabled_features & FEAT_WASM_ATOMICS) == 0u64 {
+        return legalize_result(LEGALIZE_REJECT, EXPAND_NONE, 0u16, LEGALIZE_REJECT_UNSUPPORTED_ATOMIC)
+    }
+    if q.arch == ARCH_RISCV64 && (q.enabled_features & FEAT_RV_A) == 0u64 {
+        return legalize_result(LEGALIZE_REJECT, EXPAND_NONE, 0u16, LEGALIZE_REJECT_UNSUPPORTED_ATOMIC)
+    }
+    if q.arch == ARCH_AARCH64 && (q.enabled_features & FEAT_A64_LSE) == 0u64 {
+        // LL/SC loop preserves happens-before without LSE.
+        return legalize_result(LEGALIZE_EXPAND, EXPAND_ATOMIC_LL_SC, 0u16, 0u32)
+    }
+    legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+}
+
+pub fn legalize(q: LegalizeQuery) -> LegalizeResult {
+    if q.semantic_op == LIR_OP_UNKNOWN || q.semantic_op == LIR_OP_NONE {
+        return legalize_result(LEGALIZE_REJECT, EXPAND_NONE, 0u16, LEGALIZE_REJECT_UNSUPPORTED_OP)
+    }
+    if q.is_atomic {
+        return legalize_atomic(q)
+    }
+    if q.is_volatile {
+        // Volatile accesses keep their exact width and are never coalesced;
+        // wider-than-pointer or vector volatile has no legal form.
+        if q.vector_bits != 0u16 {
+            return legalize_result(LEGALIZE_REJECT, EXPAND_NONE, 0u16, LEGALIZE_REJECT_UNSUPPORTED_VOLATILE)
+        }
+        if q.pointer_bits <= q.type_bits && q.pointer_bits != q.type_bits {
+            return legalize_result(LEGALIZE_REJECT, EXPAND_NONE, 0u16, LEGALIZE_REJECT_UNSUPPORTED_VOLATILE)
+        }
+        return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+    }
+    if q.semantic_op == LIR_OP_FENCE {
+        return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+    }
+    // Vector widths split when the wider vector feature is disabled.
+    if q.vector_bits != 0u16 {
+        if q.arch == ARCH_X86_64 {
+            if 512u16 <= q.vector_bits && (q.enabled_features & FEAT_X64_AVX512F) == 0u64 {
+                return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+            }
+            if 256u16 <= q.vector_bits && (q.enabled_features & FEAT_X64_AVX) == 0u64 {
+                return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+            }
+            if 128u16 <= q.vector_bits && (q.enabled_features & FEAT_X64_SSE2) == 0u64 {
+                return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+            }
+            return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+        }
+        if q.arch == ARCH_WASM32 {
+            if (q.enabled_features & FEAT_WASM_SIMD128) == 0u64 {
+                return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+            }
+            if 256u16 <= q.vector_bits {
+                return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+            }
+            return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+        }
+        if q.arch == ARCH_AARCH64 {
+            if (q.enabled_features & FEAT_A64_NEON) == 0u64 {
+                return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+            }
+            if 256u16 <= q.vector_bits {
+                return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+            }
+            return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+        }
+        return legalize_result(LEGALIZE_SCALARIZE, EXPAND_VECTOR_SPLIT, 0u16, 0u32)
+    }
+    if q.is_float || q.semantic_op == LIR_OP_FADD || q.semantic_op == LIR_OP_FMUL || q.semantic_op == LIR_OP_FMA || q.semantic_op == LIR_OP_FLOAT_TO_INT {
+        if q.semantic_op == LIR_OP_FLOAT_TO_INT {
+            // Saturating cast: NaN -> 0 plus [MIN, MAX] clamp on every target.
+            return legalize_result(LEGALIZE_EXPAND, EXPAND_FLOAT_TO_INT_CLAMP, 0u16, 0u32)
+        }
+        if q.semantic_op == LIR_OP_FMA {
+            // Strict IEEE-754: no fusion without @fast_math / explicit fma.
+            if !q.fast_math && !q.explicit_fma {
+                return legalize_result(LEGALIZE_EXPAND, EXPAND_FMA_SPLIT, 0u16, 0u32)
+            }
+            if q.arch == ARCH_X86_64 && (q.enabled_features & FEAT_X64_FMA) == 0u64 {
+                return legalize_result(LEGALIZE_EXPAND, EXPAND_FMA_SPLIT, 0u16, 0u32)
+            }
+            if q.arch == ARCH_AARCH64 && (q.enabled_features & FEAT_A64_FP) == 0u64 {
+                return legalize_result(LEGALIZE_EXPAND, EXPAND_SOFT_FLOAT, 0u16, 0u32)
+            }
+            if q.arch == ARCH_RISCV64 && (q.enabled_features & FEAT_RV_F) == 0u64 {
+                return legalize_result(LEGALIZE_EXPAND, EXPAND_SOFT_FLOAT, 0u16, 0u32)
+            }
+            return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+        }
+        if q.type_bits == 16u16 {
+            return legalize_result(LEGALIZE_PROMOTE, EXPAND_NONE, 32u16, 0u32)
+        }
+        if q.arch == ARCH_X86_64 && q.type_bits == 32u16 && (q.enabled_features & FEAT_X64_SSE) == 0u64 {
+            return legalize_result(LEGALIZE_EXPAND, EXPAND_SOFT_FLOAT, 0u16, 0u32)
+        }
+        if q.arch == ARCH_X86_64 && q.type_bits == 64u16 && (q.enabled_features & FEAT_X64_SSE2) == 0u64 {
+            return legalize_result(LEGALIZE_EXPAND, EXPAND_SOFT_FLOAT, 0u16, 0u32)
+        }
+        if q.arch == ARCH_AARCH64 && (q.enabled_features & FEAT_A64_FP) == 0u64 {
+            return legalize_result(LEGALIZE_EXPAND, EXPAND_SOFT_FLOAT, 0u16, 0u32)
+        }
+        if q.arch == ARCH_RISCV64 {
+            if q.type_bits == 64u16 && (q.enabled_features & FEAT_RV_D) == 0u64 {
+                return legalize_result(LEGALIZE_EXPAND, EXPAND_SOFT_FLOAT, 0u16, 0u32)
+            }
+            if q.type_bits == 32u16 && (q.enabled_features & FEAT_RV_F) == 0u64 {
+                return legalize_result(LEGALIZE_EXPAND, EXPAND_SOFT_FLOAT, 0u16, 0u32)
+            }
+        }
+        return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+    }
+    // Integer ops.
+    if 128u16 <= q.type_bits {
+        if q.overflow_family == OVERFLOW_CHECKED || q.overflow_family == OVERFLOW_OVERFLOWING {
+            return legalize_result(LEGALIZE_EXPAND, EXPAND_CHECKED_OVERFLOW, 0u16, 0u32)
+        }
+        if q.overflow_family == OVERFLOW_SATURATING {
+            return legalize_result(LEGALIZE_EXPAND, EXPAND_SATURATING_CLAMP, 0u16, 0u32)
+        }
+        return legalize_result(LEGALIZE_EXPAND, EXPAND_I128_LIMBS, 0u16, 0u32)
+    }
+    if q.pointer_bits == 32u16 && q.type_bits == 64u16 {
+        return legalize_result(LEGALIZE_EXPAND, EXPAND_WIDE_ON_NARROW, 0u16, 0u32)
+    }
+    if q.semantic_op == LIR_OP_DIV || q.semantic_op == LIR_OP_REM {
+        // Checked/exact division pre-checks zero and MIN / -1 and branches to
+        // the Axiom panic handler; the hardware trap never replaces panic.
+        if q.overflow_family == OVERFLOW_CHECKED || q.overflow_family == OVERFLOW_EXACT_DIV || q.trap_behavior == TRAP_PANIC {
+            return legalize_result(LEGALIZE_EXPAND, EXPAND_DIV_PRECHECK_PANIC, 0u16, 0u32)
+        }
+        if q.arch == ARCH_RISCV64 && (q.enabled_features & FEAT_RV_M) == 0u64 {
+            return legalize_result(LEGALIZE_REJECT, EXPAND_NONE, 0u16, LEGALIZE_REJECT_UNSUPPORTED_OP)
+        }
+        return legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+    }
+    if q.overflow_family == OVERFLOW_SATURATING {
+        return legalize_result(LEGALIZE_EXPAND, EXPAND_SATURATING_CLAMP, 0u16, 0u32)
+    }
+    if q.type_bits == 8u16 || q.type_bits == 16u16 {
+        // Promote with explicit extension/mask so width wrap is preserved.
+        return legalize_result(LEGALIZE_PROMOTE, EXPAND_NONE, 32u16, 0u32)
+    }
+    legalize_result(LEGALIZE_LEGAL, EXPAND_NONE, 0u16, 0u32)
+}

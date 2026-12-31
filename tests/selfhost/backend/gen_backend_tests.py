@@ -102,6 +102,9 @@ MODULES = [
     ("compiler.backend.peephole", "compiler"),
     ("compiler.target.x64.frame", "compiler"),
     ("compiler.target.x64", "compiler"),
+    ("compiler.target.desc", "compiler"),
+    ("compiler.target.isa", "compiler"),
+    ("compiler.backend.verify_mc", "compiler"),
     ("compiler.backend.session", "compiler"),
     ("compiler.backend", "compiler"),
 ]
