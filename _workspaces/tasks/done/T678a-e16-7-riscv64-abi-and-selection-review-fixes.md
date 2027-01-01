@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T678]
 priority: 10
-status: doing
+status: done
 attempts: 1
 paths: [compiler/abi/riscv64, compiler/target/riscv64/isel, tests/mc/riscv64_isel]
 spec: [spec/SPEC-87-riscv64-linux.md]
 covers: []
 started: 2027-01-01 00:15:14
-agent: T678a-impl
+finished: 2027-01-01 00:39:37
 ---
 # T678a — E16.7 — RISC-V 64: variadic pairs, `MIN % -1`, 32-bit add, float compares and large frames
 
@@ -53,3 +53,4 @@ Found in the review of T678 (`0c434ada`) with a probe that runs `rv64_classify_v
 ## Log
 - 2027-01-01 created by the review of T678
 - 2027-01-01 00:15:14 started (attempt 1) T678a-impl
+- 2027-01-01 00:39:37 accepted by QA -> done

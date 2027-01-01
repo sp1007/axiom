@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T313, T651, T659, T662, T662a]
 priority: 106
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/target/aarch64/encode, compiler/obj/elf_aarch64, compiler/link/elf_aarch64, std/sys/linux_aarch64, tests/encode/aarch64, tests/selfhost/encode, tests/selfhost/obj, tests/selfhost/link]
 spec: [spec/SPEC-83-aarch64-linux.md, 0193, tasks/0521, tasks/0784]
 covers: [REQ-TGT-134, REQ-TGT-148, REQ-TGT-149, REQ-TGT-150, REQ-TGT-151, REQ-TGT-152, REQ-TGT-153, REQ-TGT-154]
+started: 2027-01-01 00:34:10
+agent: T663-impl
 ---
 # T663 — E16.3 — AArch64 32-bit instruction encoder, ELF64 AArch64 relocations/veneers & Linux AArch64 std.sys
 
@@ -41,3 +43,4 @@ Implement the deterministic 32-bit little-endian AArch64 instruction encoder, EL
 
 ## Log
 - 2026-11-03 08:38:00 created by T216 (P16 phase planning)
+- 2027-01-01 00:34:10 started (attempt 1) T663-impl
