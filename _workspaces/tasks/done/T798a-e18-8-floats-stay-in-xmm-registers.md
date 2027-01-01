@@ -8,13 +8,13 @@ model: opus
 gate_model: opus
 depends: []
 priority: 16
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/x64, compiler/lir, tools/bench/vs_c, tests/run/float_regs, tests/perf/float_regs]
 spec: [spec/SPEC-41-floating-point.md, spec/SPEC-77-regalloc-machine-opt.md, _workspaces/reports/ui-speed/README.md]
 covers: [REQ-OPT-292]
 started: 2027-01-01 16:23:16
-agent: T798a-impl
+finished: 2027-01-01 23:36:00
 ---
 # T798a — E18.8 — `f32` and `f64` values stay in xmm registers
 
@@ -41,3 +41,4 @@ Glass panels take 10 times as long as with clang `-O2`, and longer than with cla
 ## Log
 - 2027-01-01 created from the measurement for the GUI direction (ADR-0071)
 - 2027-01-01 16:23:16 started (attempt 1) T798a-impl
+- 2027-01-01 23:36:00 accepted by QA -> done

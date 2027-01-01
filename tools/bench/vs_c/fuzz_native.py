@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random programs for the native code generator: the interpreter, -O0 and -O1 must agree.
+"""Random programs for the native code generator: the interpreter, -O0, -O1 and -O2 must agree.
 
     python tools/bench/vs_c/fuzz_native.py --axiomc build/axiomc2.exe --std-root std [--seed 1] [--count 60] [--keep DIR]
 
@@ -18,6 +18,7 @@ import random
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 T=["i8","u8","i16","u16","i32","u32","i64","u64","usize","bool","f64","i128"]
 INT=[t for t in T if t not in("bool","f64")]
@@ -243,37 +244,45 @@ def run(cmd, timeout):
         return "timeout", b""
 
 
+def check_seed(s, axiomc, std, tmp, keep):
+    src = os.path.join(keep or tmp, "g%d.ax" % s)
+    with open(src, "w", encoding="utf-8", newline="\n") as f:
+        f.write(gen(s))
+    want = run([axiomc, "run", src] + std, 120)
+    if want[0] != 0 or not want[1]:
+        print("seed %d: the interpreter ended with %s" % (s, want[0]), flush=True)
+        return 1
+    bad = 0
+    for o in ("-O0", "-O1", "-O2"):
+        exe = os.path.join(tmp, "g%d%s.exe" % (s, o))
+        b = run([axiomc, "build", src, "-o", exe, o] + std, 300)
+        got = run([exe], 60) if b[0] == 0 else ("build failed (%s)" % b[0], b"")
+        if got != want:
+            print("seed %d %s: exit %s instead of %s, output %s" % (s, o, got[0], want[0], "same" if got[1] == want[1] else "different"), flush=True)
+            bad += 1
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--axiomc", required=True)
     ap.add_argument("--std-root")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--count", type=int, default=60)
+    ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--keep", help="write the programs to this folder and keep them")
     a = ap.parse_args()
     axiomc = os.path.abspath(a.axiomc)
     std = ["--std-root", a.std_root] if a.std_root else []
-    bad = 0
     with tempfile.TemporaryDirectory() as tmp:
         if a.keep:
             os.makedirs(a.keep, exist_ok=True)
-        for s in range(a.seed, a.seed + a.count):
-            src = os.path.join(a.keep or tmp, "g%d.ax" % s)
-            with open(src, "w", encoding="utf-8", newline="\n") as f:
-                f.write(gen(s))
-            want = run([axiomc, "run", src] + std, 120)
-            if want[0] != 0 or not want[1]:
-                # A generated program must run to its end: anything else would make the comparison worthless.
-                print("seed %d: the interpreter ended with %s" % (s, want[0]))
-                bad += 1
-                continue
-            for o in ("-O0", "-O1"):
-                exe = os.path.join(tmp, "g%d%s.exe" % (s, o))
-                b = run([axiomc, "build", src, "-o", exe, o] + std, 300)
-                got = run([exe], 60) if b[0] == 0 else ("build failed (%s)" % b[0], b"")
-                if got != want:
-                    print("seed %d %s: exit %s instead of %s, output %s" % (s, o, got[0], want[0], "same" if got[1] == want[1] else "different"))
-                    bad += 1
+        seeds = range(a.seed, a.seed + a.count)
+        if a.jobs > 1:
+            with ThreadPoolExecutor(max_workers=a.jobs) as ex:
+                bad = sum(ex.map(lambda s: check_seed(s, axiomc, std, tmp, a.keep), seeds))
+        else:
+            bad = sum(check_seed(s, axiomc, std, tmp, a.keep) for s in seeds)
     print("%d programs, %d differences" % (a.count, bad))
     return 1 if bad else 0
 
