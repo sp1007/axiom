@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T558i, T558n]
 priority: 15
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/types/check, compiler/types/typeck.ax, compiler/own, compiler/mir/builder.ax, tests/run/obvious_flow, tests/ui/obvious_flow]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-10-ownership.md]
 covers: [REQ-OWNER-014]
+started: 2027-01-01 03:39:31
+agent: T599g-impl
 ---
 # T599g — E14.6 — Obvious spellings around `let`, `if` and `panic` are accepted
 
@@ -47,3 +49,4 @@ These correct programs are refused (reproduced 2026-12-25, except the fourth: T7
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by T799j, T651b, T558i)
+- 2027-01-01 03:39:31 started (attempt 1) T599g-impl
