@@ -30,7 +30,7 @@ An ADR that decides, from measurements:
 
 ## Acceptance
 - [ ] The ADR with the table of all passes and the numbers; the new tasks on the board (`taskctl.py lint`, `validate`, `reqcov.py --strict` and `harness_check.py` give no new problem).
-- [ ] T798b is changed to fit the decision.
+- [ ] The new tasks are in `depends` of the gate T315a. T798b is changed to fit the decision.
 - [ ] Report `_workspaces/reports/T798c-report.md` with exact `## Files changed`.
 
 ## Out of scope

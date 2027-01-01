@@ -41,3 +41,4 @@ Certify that phase P18 meets the exit criteria of every epic (`E18.1`–`E18.7`)
 - 2026-11-03 03:01:45 updated by T218 (wired all P18 tasks T067, T750–T776 into depends)
 - 2026-11-08 14:44:41 started (attempt 1) T318-impl
 - 2026-11-08 15:09:34 accepted by QA -> done
+- 2027-01-01 not valid for the shipped compiler; the owner opened the gate again as T318a

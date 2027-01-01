@@ -41,3 +41,4 @@ Certify that phase P15 meets the exit criteria of every epic (`E15.1`–`E15.8`)
 - 2026-11-03 02:45:00 wired all P15 tasks (`T063`, `T064`, `T600`–`T629`) into `depends:` in T215
 - 2026-11-08 17:06:48 started (attempt 1) T315-impl
 - 2026-11-08 17:46:15 accepted by QA -> done
+- 2027-01-01 not valid for the shipped compiler; the owner opened the gate again as T315a

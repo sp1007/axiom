@@ -44,3 +44,4 @@ requirements mapped to the phase are implemented.
 - 2026-11-03 09:50:00 updated by T219 (wired T318 and all 20 P19 tasks T800–T819 into depends and SPEC-100..SPEC-104 into spec)
 - 2026-11-08 19:29:35 started (attempt 1) T319-impl
 - 2026-11-08 19:59:35 accepted by QA -> done
+- 2027-01-01 not valid for the shipped compiler; the owner opened the gate again as T319a

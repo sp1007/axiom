@@ -7,7 +7,7 @@ reviewer: axiom-qa
 model: opus
 gate_model: opus
 depends: []
-priority: 15
+priority: 10
 status: todo
 attempts: 0
 paths: [tools/reachcheck.py, tools/reachcheck.allow, tests/tools/reachcheck, _workspaces/tasks/todo]
@@ -37,5 +37,10 @@ The gates of P15, P18 and P19 are closed. Measured with `measure.py` beside the 
 ## Out of scope
 - Connecting the modules (the new tasks), the optimiser (T798c). `docs/`, `bootstrap/axiom0/`.
 
+## Notes
+- The owner wants this before new features (2027-01-01). Order for the tasks that connect: `fmt`, `test`, `explain`; then the passes (T798c); then `lsp`, `doc`; then incremental builds and `pkg`.
+- Every new task goes into `depends` of its gate: T318a (P18), T319a (P19), T320 (P20).
+
 ## Log
 - 2027-01-01 created by the review of the speed of drawing code
+- 2027-01-01 priority 15 -> 10 by decision of the owner
