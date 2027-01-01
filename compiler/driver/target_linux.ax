@@ -60,6 +60,7 @@ use compiler.mir.mir.mir_op_at
 use compiler.mir.mir.mir_asm_operand_at
 use compiler.obj.coff.CoffBuf
 use compiler.obj.coff.ObjModel
+use compiler.obj.coff.Section
 use compiler.obj.coff.ObjSymbol
 use compiler.obj.coff.objmodel_new
 use compiler.obj.coff.objmodel_free
@@ -73,6 +74,8 @@ use compiler.obj.coff.objsym_hash
 use compiler.obj.coff.IMAGE_SCN_CNT_CODE
 use compiler.obj.coff.IMAGE_SCN_MEM_EXECUTE
 use compiler.obj.coff.IMAGE_SCN_MEM_READ
+use compiler.obj.coff.IMAGE_SCN_MEM_WRITE
+use compiler.obj.coff.IMAGE_SCN_CNT_INITIALIZED_DATA
 use compiler.obj.coff.IMAGE_REL_AMD64_ADDR64
 use compiler.obj.coff.AX_RELOC_X86_64_PC32
 use compiler.obj.coff.AX_RELOC_X86_64_TLSREL
@@ -88,6 +91,7 @@ use compiler.link.pe.linker_context_free
 use compiler.link.pe.linker_get_or_create_section_str
 use compiler.link.pe.linker_append_section_slice
 use compiler.link.pe.linker_add_global_str
+use compiler.link.pe.linker_add_global
 use compiler.link.pe.linker_add_reloc_str
 use compiler.link.pe.linker_find_global
 use compiler.backend.session.backend_format_static_sym_name
@@ -105,6 +109,10 @@ use compiler.link.linker.lx_link_state_mark_strong
 use compiler.elf.image.elf_link_options_default
 use compiler.elf.image.elf_link_to_buf
 use compiler.elf.start.elf_add_sysv_runtime_stubs
+use compiler.elf.start.elf_emit_hosted_runtime
+use compiler.elf.start.elf_emit_hosted_runtime_libc
+use compiler.link.elf_dyn.ElfDynOptions
+use compiler.link.elf_dyn.elf_dyn_link
 use compiler.elf.image.elf_write_image
 use compiler.elf.object.ELF_OBJ_OK
 use compiler.elf.object.ElfReadInfo
@@ -156,6 +164,7 @@ use compiler.driver.opts.sv_slot_get
 use compiler.driver.opts.ARTIFACT_EXE
 use compiler.driver.opts.ARTIFACT_OBJ
 use compiler.driver.opts.ARTIFACT_LIB
+use compiler.driver.opts.ARTIFACT_DLL
 use compiler.hir.hir.HirFile
 
 @intrinsic fn size_of<T>() -> usize { 0 }
@@ -331,7 +340,7 @@ pub fn linux_check_request(
     let _ = lib_request;
     let empty = StrView { ptr: 0 as *const u8, len: 0 };
     let sp = lx_no_span();
-    if artifact_kind != ARTIFACT_EXE && artifact_kind != ARTIFACT_OBJ && artifact_kind != ARTIFACT_LIB {
+    if artifact_kind != ARTIFACT_EXE && artifact_kind != ARTIFACT_OBJ && artifact_kind != ARTIFACT_LIB && artifact_kind != ARTIFACT_DLL {
         lx_unsupported(mut_view(*sink), sp, "artifact kinds other than executable, object or static library", view(empty), "use --kind exe, obj, lib, --emit=obj, or build with --target x86_64-windows");
         return false;
     }
@@ -438,10 +447,9 @@ fn lx_check_decls(
         let sp = unsafe { (*it).span };
         if !lx_fid_is_std(files, file_count, sp.file.v) {
             let name = interner_get(interner, unsafe { (*it).name });
-            if lx_has_link_attr(it as *const HirItem, interner) {
-                lx_unsupported(mut_view(*sink), sp, "`@link` declarations", view(name), "remove the `@link` declaration");
-                *ok = false;
-            }
+            // T659: `@link` is supported in dynamic mode (PIE/.so); in static
+            // mode the unresolved import is reported by the linker instead.
+            let _ = lx_has_link_attr(it as *const HirItem, interner);
             if (unsafe { (*it).kind }) == HIR_ITEM_FN && (unsafe { (*it).abi.v }) != 0u32 && (unsafe { (*it).body as usize }) != 0 &&
                (unsafe { (*it).is_no_mangle }) &&
                (lx_sv_is(view(name), "axiom_panic") || lx_sv_is(view(name), "__ax_host_print") || lx_sv_is(view(name), "__ax_host_print_int")) {
@@ -2059,6 +2067,27 @@ fn lx_add_panic_trap(ctx: mut_view<LinkerContext>) {
     }
 }
 
+
+// A shared object has no _start runtime to define the panic-hook slot that
+// the SysV stubs reference; give it a zeroed .data slot of its own (T659).
+fn lx_define_panic_hook_slot(ctx: mut_view<LinkerContext>) {
+    let hook: [16]u8 = [95u8, 95u8, 97u8, 120u8, 95u8, 112u8, 97u8, 110u8, 105u8, 99u8, 95u8, 104u8, 111u8, 111u8, 107u8, 0u8];
+    let g0 = linker_find_global(view(*ctx), unsafe { address_of(hook[0]) });
+    if (g0 as usize) != 0 && (unsafe { (*g0).defined }) {
+        return;
+    }
+    let data = linker_get_or_create_section_str(mut_view(*ctx), { ".data" },
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+    let zero: [8]u8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let off = linker_append_section_slice(data, view(zero), 8u32);
+    let g = linker_add_global_str(mut_view(*ctx), { "__ax_panic_hook" });
+    unsafe {
+        (*g).defined = true;
+        (*g).sec = data;
+        (*g).offset = off;
+    }
+}
+
 // Records the Axiom object's undefined by-name relocations as strong references, so archive extraction and
 // weak/common resolution see them (T066e). A hosted image without `ax_main` also needs `main` from C.
 fn lx_seed_undef_strong(ctx: mut_view<LinkerContext>, state: mut_view<LxLinkState>, hosted: bool) {
@@ -2072,6 +2101,16 @@ fn lx_seed_undef_strong(ctx: mut_view<LinkerContext>, state: mut_view<LxLinkStat
             let g = linker_find_global(view(*ctx), sym);
             if (g as usize) == 0 || !(unsafe { (*g).defined }) {
                 lx_link_state_note_undef_strong(mut_view(*ctx), mut_view(*state), sym);
+                // T659a: @link("st") mangles to st$st_add; an archive member
+                // defines plain st_add, so seed that name too or the member
+                // is never extracted.
+                let mut di: usize = 0;
+                while (unsafe { *(sym + di) }) != 0u8 {
+                    if (unsafe { *(sym + di) }) == 36u8 {
+                        lx_link_state_note_undef_strong(mut_view(*ctx), mut_view(*state), unsafe { sym + di + 1 });
+                    }
+                    di = di + 1;
+                }
             }
         }
     }
@@ -2097,6 +2136,426 @@ fn lx_mark_stub_strong(ctx: view<LinkerContext>, state: mut_view<LxLinkState>, n
     }
 }
 
+
+// DT_NEEDED soname for `-l<name>` (SPEC-82 AXS-ELFD-031): system libraries
+// keep their versioned sonames, custom libraries are lib<name>.so.
+fn lx_dyn_soname(arena: mut_view<Arena>, name: view<StrView>) -> *const u8 {
+    let sys: StrView = if lx_sv_is(name, "c") { lx_lit("libc.so.6") }
+        else if lx_sv_is(name, "m") { lx_lit("libm.so.6") }
+        else if lx_sv_is(name, "dl") { lx_lit("libdl.so.2") }
+        else if lx_sv_is(name, "pthread") { lx_lit("libpthread.so.0") }
+        else { lx_lit("") };
+    if sys.len != 0 {
+        let buf = arena_alloc_raw(mut_view(*arena), sys.len + 1, 1);
+        let mut i: usize = 0;
+        while i < sys.len {
+            unsafe { *(buf + i) = *(sys.ptr + i); }
+            i = i + 1;
+        }
+        unsafe { *(buf + sys.len) = 0u8; }
+        return buf as *const u8;
+    }
+    let total: usize = name.len + 7;
+    let buf = arena_alloc_raw(mut_view(*arena), total + 1, 1);
+    unsafe {
+        *(buf + 0) = 108u8; *(buf + 1) = 105u8; *(buf + 2) = 98u8;
+    }
+    let mut i: usize = 0;
+    while i < name.len {
+        unsafe { *(buf + 3 + i) = *(name.ptr + i); }
+        i = i + 1;
+    }
+    unsafe {
+        *(buf + 3 + name.len + 0) = 46u8;
+        *(buf + 3 + name.len + 1) = 115u8;
+        *(buf + 3 + name.len + 2) = 111u8;
+        *(buf + 3 + name.len + 3) = 0u8;
+    }
+    return buf as *const u8;
+}
+
+
+// T659a: alias a mangled @link name (st$st_add) to the plain definition an
+// archive member or C object provided, so relocations resolve locally
+// instead of becoming dynamic imports.
+fn lx_alias_mangled(ctx: mut_view<LinkerContext>) {
+    let mut ri: usize = 0;
+    while ri < ctx.num_relocs {
+        let rel = ((ctx.relocs as usize) + opts_mul_usize(ri, size_of<PeReloc>())) as *const PeReloc;
+        ri = ri + 1;
+        let sym: *const u8 = unsafe { (*rel).sym_name };
+        if (sym as usize) == 0 || (unsafe { (*rel).dsec as usize }) != 0 {
+            continue;
+        }
+        let mut di: usize = 0;
+        let mut plain: *const u8 = 0 as *const u8;
+        while (unsafe { *(sym + di) }) != 0u8 {
+            if (unsafe { *(sym + di) }) == 36u8 {
+                plain = unsafe { sym + di + 1 };
+            }
+            di = di + 1;
+        }
+        if (plain as usize) == 0 {
+            continue;
+        }
+        let g = linker_find_global(view(*ctx), sym);
+        if (g as usize) != 0 && (unsafe { (*g).defined }) {
+            continue;
+        }
+        let g2 = linker_find_global(view(*ctx), plain);
+        if (g2 as usize) == 0 || !(unsafe { (*g2).defined }) {
+            continue;
+        }
+        let sec2: *mut MergedSection = unsafe { (*g2).sec };
+        let off2: u32 = unsafe { (*g2).offset };
+        let abs2: bool = unsafe { (*g2).is_absolute };
+        let val2: u64 = unsafe { (*g2).abs_value };
+        let alias = linker_add_global(mut_view(*ctx), sym);
+        unsafe {
+            (*alias).sec = sec2;
+            (*alias).offset = off2;
+            (*alias).defined = true;
+            (*alias).is_absolute = abs2;
+            (*alias).abs_value = val2;
+        }
+    }
+}
+
+// --- T659a: resolve `-l` against real files and read their .dynsym ---
+
+struct LxKnown {
+    pub names: *mut *const u8,
+    pub types: *mut u8,
+    pub sizes: *mut u64,
+    pub count: usize,
+    pub cap: usize,
+}
+
+fn lx_known_add(arena: mut_view<Arena>, known: mut_view<LxKnown>, name: *const u8, name_len: usize, ty: u8, sym_size: u64) {
+    if name_len == 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < known.count {
+        let cur: *const u8 = unsafe { *(((known.names as usize) + opts_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        let mut same: bool = true;
+        let mut j: usize = 0;
+        while j < name_len {
+            if (unsafe { *(cur + j) }) != (unsafe { *(name + j) }) {
+                same = false;
+            }
+            j = j + 1;
+        }
+        if same && (unsafe { *(cur + name_len) }) == 0u8 {
+            return;
+        }
+        i = i + 1;
+    }
+    if known.count == known.cap {
+        let ncap: usize = if known.cap == 0 { 256 } else { known.cap * 2 };
+        let nn: *mut *const u8 = arena_alloc_raw(mut_view(*arena), opts_mul_usize(ncap, size_of<*const u8>()), align_of<*const u8>()) as *mut *const u8;
+        let nt: *mut u8 = arena_alloc_raw(mut_view(*arena), ncap, 1);
+        let nz: *mut u64 = arena_alloc_raw(mut_view(*arena), opts_mul_usize(ncap, 8), 8) as *mut u64;
+        let mut j: usize = 0;
+        while j < known.count {
+            unsafe {
+                *(((nn as usize) + opts_mul_usize(j, size_of<*const u8>())) as *mut *const u8) =
+                    *(((known.names as usize) + opts_mul_usize(j, size_of<*const u8>())) as *const *const u8);
+                *(nt + j) = *(known.types + j);
+                *(((nz as usize) + opts_mul_usize(j, 8)) as *mut u64) =
+                    *(((known.sizes as usize) + opts_mul_usize(j, 8)) as *const u64);
+            }
+            j = j + 1;
+        }
+        known.names = nn;
+        known.types = nt;
+        known.sizes = nz;
+        known.cap = ncap;
+    }
+    let buf: *mut u8 = arena_alloc_raw(mut_view(*arena), name_len + 1, 1);
+    let mut j: usize = 0;
+    while j < name_len {
+        unsafe { *(buf + j) = *(name + j); }
+        j = j + 1;
+    }
+    unsafe { *(buf + name_len) = 0u8; }
+    unsafe {
+        *(((known.names as usize) + opts_mul_usize(known.count, size_of<*const u8>())) as *mut *const u8) = buf as *const u8;
+        *(known.types + known.count) = ty;
+        *(((known.sizes as usize) + opts_mul_usize(known.count, 8)) as *mut u64) = sym_size;
+    }
+    known.count = known.count + 1;
+}
+
+fn lx_rd(data: *const u8, data_len: usize, off: usize, n: usize) -> u64 {
+    if off + n > data_len {
+        return 0u64;
+    }
+    let mut v: u64 = 0u64;
+    let mut i: usize = 0;
+    while i < n {
+        v = v | ((unsafe { *(data + off + i) }) as u64) << ((i * 8) as u64);
+        i = i + 1;
+    }
+    v
+}
+
+// Reads the defined global/weak .dynsym entries of a shared object into
+// `known` and its DT_SONAME (or null) into `soname_out`. False when the
+// file is not an ELF64 x86-64 shared object.
+fn lx_read_dynsym(arena: mut_view<Arena>, known: mut_view<LxKnown>, data: *const u8, data_len: usize, soname_out: mut_view<*const u8>) -> bool {
+    *soname_out = 0 as *const u8;
+    if data_len < 64 || (unsafe { *data }) != 0x7Fu8 || (unsafe { *(data + 1) }) != 69u8 ||
+       (unsafe { *(data + 4) }) != 2u8 || (unsafe { *(data + 5) }) != 1u8 ||
+       lx_rd(data, data_len, 18, 2) != 62u64 {
+        return false;
+    }
+    let shoff: usize = lx_rd(data, data_len, 40, 8) as usize;
+    let shentsize: usize = lx_rd(data, data_len, 58, 2) as usize;
+    let mut shnum: usize = lx_rd(data, data_len, 60, 2) as usize;
+    if shoff == 0 || shentsize < 64 {
+        return false;
+    }
+    if shnum == 0 {
+        shnum = lx_rd(data, data_len, shoff + 32, 8) as usize;
+    }
+    let mut dynsym_off: usize = 0;
+    let mut dynsym_size: usize = 0;
+    let mut dynsym_link: usize = 0;
+    let mut dynamic_off: usize = 0;
+    let mut dynamic_size: usize = 0;
+    let mut dynamic_link: usize = 0;
+    let mut si: usize = 0;
+    while si < shnum {
+        let sh: usize = shoff + si * shentsize;
+        let shtype: u64 = lx_rd(data, data_len, sh + 4, 4);
+        if shtype == 11u64 {
+            dynsym_off = lx_rd(data, data_len, sh + 24, 8) as usize;
+            dynsym_size = lx_rd(data, data_len, sh + 32, 8) as usize;
+            dynsym_link = lx_rd(data, data_len, sh + 40, 4) as usize;
+        } else if shtype == 6u64 {
+            dynamic_off = lx_rd(data, data_len, sh + 24, 8) as usize;
+            dynamic_size = lx_rd(data, data_len, sh + 32, 8) as usize;
+            dynamic_link = lx_rd(data, data_len, sh + 40, 4) as usize;
+        }
+        si = si + 1;
+    }
+    if dynsym_off == 0 || dynsym_link >= shnum {
+        return false;
+    }
+    let str_sh: usize = shoff + dynsym_link * shentsize;
+    let str_off: usize = lx_rd(data, data_len, str_sh + 24, 8) as usize;
+    let str_size: usize = lx_rd(data, data_len, str_sh + 32, 8) as usize;
+    let nsym: usize = dynsym_size / 24;
+    let mut yi: usize = 0;
+    while yi < nsym {
+        let sym: usize = dynsym_off + yi * 24;
+        let name_off: usize = lx_rd(data, data_len, sym, 4) as usize;
+        let info: u64 = lx_rd(data, data_len, sym + 4, 1);
+        let shndx: u64 = lx_rd(data, data_len, sym + 6, 2);
+        let bind: u64 = info >> 4u64;
+        if shndx != 0u64 && (bind == 1u64 || bind == 2u64) && name_off < str_size {
+            let np: *const u8 = unsafe { data + str_off + name_off };
+            let mut nl: usize = 0;
+            while name_off + nl < str_size && (unsafe { *(np + nl) }) != 0u8 {
+                nl = nl + 1;
+            }
+            // Strip a version suffix (name@@VER / name@VER) if present.
+            let mut cut: usize = nl;
+            let mut ci: usize = 0;
+            while ci < nl {
+                if (unsafe { *(np + ci) }) == 64u8 {
+                    cut = ci;
+                    ci = nl;
+                } else {
+                    ci = ci + 1;
+                }
+            }
+            lx_known_add(mut_view(*arena), mut_view(*known), np, cut, (info & 15u64) as u8, lx_rd(data, data_len, sym + 16, 8));
+        }
+        yi = yi + 1;
+    }
+    if dynamic_off != 0 && dynamic_link < shnum {
+        let dstr_sh: usize = shoff + dynamic_link * shentsize;
+        let dstr_off: usize = lx_rd(data, data_len, dstr_sh + 24, 8) as usize;
+        let dstr_size: usize = lx_rd(data, data_len, dstr_sh + 32, 8) as usize;
+        let ndyn: usize = dynamic_size / 16;
+        let mut di: usize = 0;
+        while di < ndyn {
+            let ent: usize = dynamic_off + di * 16;
+            let tag: u64 = lx_rd(data, data_len, ent, 8);
+            let val: usize = lx_rd(data, data_len, ent + 8, 8) as usize;
+            if tag == 14u64 && val < dstr_size {
+                let np: *const u8 = unsafe { data + dstr_off + val };
+                let mut nl: usize = 0;
+                while val + nl < dstr_size && (unsafe { *(np + nl) }) != 0u8 {
+                    nl = nl + 1;
+                }
+                let buf: *mut u8 = arena_alloc_raw(mut_view(*arena), nl + 1, 1);
+                let mut j: usize = 0;
+                while j < nl {
+                    unsafe { *(buf + j) = *(np + j); }
+                    j = j + 1;
+                }
+                unsafe { *(buf + nl) = 0u8; }
+                *soname_out = buf as *const u8;
+            }
+            di = di + 1;
+        }
+    }
+    true
+}
+
+fn lx_join_file(arena: mut_view<Arena>, dir: view<StrView>, file: view<StrView>) -> StrView {
+    let need_sep = dir.len > 0 && (unsafe { *(dir.ptr + dir.len - 1) }) != 47u8;
+    let total: usize = dir.len + (if need_sep { 1 } else { 0 }) + file.len;
+    let buf: *mut u8 = arena_alloc_raw(mut_view(*arena), total + 1, 1);
+    let mut pos: usize = 0;
+    let mut i: usize = 0;
+    while i < dir.len {
+        unsafe { *(buf + pos) = *(dir.ptr + i); }
+        pos = pos + 1;
+        i = i + 1;
+    }
+    if need_sep {
+        unsafe { *(buf + pos) = 47u8; }
+        pos = pos + 1;
+    }
+    i = 0;
+    while i < file.len {
+        unsafe { *(buf + pos) = *(file.ptr + i); }
+        pos = pos + 1;
+        i = i + 1;
+    }
+    unsafe { *(buf + pos) = 0u8; }
+    StrView { ptr: buf as *const u8, len: pos }
+}
+
+// "lib<name><ext>" as a StrView in the arena.
+fn lx_lib_file(arena: mut_view<Arena>, name: view<StrView>, ext: str) -> StrView {
+    let e = lx_lit(ext);
+    let total: usize = 3 + name.len + e.len;
+    let buf: *mut u8 = arena_alloc_raw(mut_view(*arena), total + 1, 1);
+    unsafe { *(buf + 0) = 108u8; *(buf + 1) = 105u8; *(buf + 2) = 98u8; }
+    let mut i: usize = 0;
+    while i < name.len {
+        unsafe { *(buf + 3 + i) = *(name.ptr + i); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < e.len {
+        unsafe { *(buf + 3 + name.len + i) = *(e.ptr + i); }
+        i = i + 1;
+    }
+    unsafe { *(buf + total) = 0u8; }
+    StrView { ptr: buf as *const u8, len: total }
+}
+
+fn lx_cstr_view(p: *const u8) -> StrView {
+    let mut n: usize = 0;
+    while (unsafe { *(p + n) }) != 0u8 {
+        n = n + 1;
+    }
+    StrView { ptr: p, len: n }
+}
+
+// @export names from the object's .drectve section, read before the load
+// path strips it (T659a). `known` is false when there is no such section.
+struct LxExports {
+    pub names: *mut *const u8,
+    pub count: usize,
+    pub known: bool,
+}
+
+fn lx_scan_exports(obj: view<ObjModel>, arena: mut_view<Arena>) -> LxExports {
+    let mut out = LxExports { names: 0 as *mut *const u8, count: 0, known: false };
+    let mut cap: usize = 0;
+    let mut si: usize = 0;
+    while si < obj.sections_len {
+        let sec: *const Section = objmodel_get_section(obj, SectionId { v: (si + 1) as u32 });
+        si = si + 1;
+        if (sec as usize) == 0 {
+            continue;
+        }
+        let sname: *const u8 = unsafe { (*sec).name };
+        let sname_len: usize = unsafe { (*sec).name_len };
+        let want = lx_lit(".drectve");
+        if sname_len != want.len {
+            continue;
+        }
+        let mut same: bool = true;
+        let mut i: usize = 0;
+        while i < want.len {
+            if (unsafe { *(sname + i) }) != (unsafe { *(want.ptr + i) }) {
+                same = false;
+            }
+            i = i + 1;
+        }
+        if !same {
+            continue;
+        }
+        out.known = true;
+        let data: *mut u8 = unsafe { (*sec).bytes };
+        let size: usize = unsafe { (*sec).bytes_len };
+        if (data as usize) == 0 {
+            continue;
+        }
+        let pre = lx_lit("-export:");
+        let mut pos: usize = 0;
+        while pos + pre.len <= size {
+            let mut ok: bool = true;
+            let mut k: usize = 0;
+            while k < pre.len {
+                if (unsafe { *(data + pos + k) }) != (unsafe { *(pre.ptr + k) }) {
+                    ok = false;
+                }
+                k = k + 1;
+            }
+            if ok {
+                let start: usize = pos + pre.len;
+                let mut end: usize = start;
+                while end < size && (unsafe { *(data + end) }) != 10u8 &&
+                      (unsafe { *(data + end) }) != 0u8 && (unsafe { *(data + end) }) != 32u8 &&
+                      (unsafe { *(data + end) }) != 13u8 {
+                    end = end + 1;
+                }
+                if end > start {
+                    if out.count == cap {
+                        let ncap: usize = if cap == 0 { 16 } else { cap * 2 };
+                        let nn: *mut *const u8 = arena_alloc_raw(mut_view(*arena), opts_mul_usize(ncap, size_of<*const u8>()), align_of<*const u8>()) as *mut *const u8;
+                        let mut j: usize = 0;
+                        while j < out.count {
+                            unsafe {
+                                *(((nn as usize) + opts_mul_usize(j, size_of<*const u8>())) as *mut *const u8) =
+                                    *(((out.names as usize) + opts_mul_usize(j, size_of<*const u8>())) as *const *const u8);
+                            }
+                            j = j + 1;
+                        }
+                        out.names = nn;
+                        cap = ncap;
+                    }
+                    let nl: usize = end - start;
+                    let buf: *mut u8 = arena_alloc_raw(mut_view(*arena), nl + 1, 1);
+                    let mut j: usize = 0;
+                    while j < nl {
+                        unsafe { *(buf + j) = *(data + start + j); }
+                        j = j + 1;
+                    }
+                    unsafe { *(buf + nl) = 0u8; }
+                    unsafe {
+                        *(((out.names as usize) + opts_mul_usize(out.count, size_of<*const u8>())) as *mut *const u8) = buf as *const u8;
+                    }
+                    out.count = out.count + 1;
+                }
+                pos = end;
+            } else {
+                pos = pos + 1;
+            }
+        }
+    }
+    out
+}
+
 // Links `obj` (consumed) together with optional ELF `.o` / GNU `.a` inputs and `-L`/`-l` archives
 // into a static Linux x86-64 executable in `out`. A null `entry_name` is a hosted image with `_start` and the runtime
 // stubs; otherwise the image starts at that symbol (`@entry`), through a stub when `entry_stub`.
@@ -2112,6 +2571,10 @@ pub fn linux_link_with_inputs(
     entry_name: *const u8,
     entry_stub: bool,
     stack_reserve: u64,
+    dyn_pie: bool,
+    dyn_so: bool,
+    dyn_lazy: bool,
+    dyn_soname: *const u8,
     out: mut_view<CoffBuf>,
     sink: *mut DiagSink
 ) -> bool {
@@ -2134,6 +2597,11 @@ pub fn linux_link_with_inputs(
     linker_context_init(mut_view(ctx));
     let mut lx_state = lx_link_state_new();
     let hosted = (entry_name as usize) == 0;
+    // T659a: keep the @export list before the load path strips .drectve.
+    let lx_exports = if dyn_pie || dyn_so { lx_scan_exports(view(*obj), mut_view(*arena)) }
+        else { LxExports { names: 0 as *mut *const u8, count: 0, known: false } };
+    let mut lx_known = LxKnown { names: 0 as *mut *const u8, types: 0 as *mut u8, sizes: 0 as *mut u64, count: 0, cap: 0 };
+    let mut lx_libc_linked: bool = false;
     let mut ok = linker_load_objmodel_consume(mut_view(ctx), mut_view(*obj), sink);
     if ok {
         lx_seed_undef_strong(mut_view(ctx), mut_view(lx_state), hosted);
@@ -2162,9 +2630,96 @@ pub fn linux_link_with_inputs(
         ei = ei + 1;
     }
 
+    let needed_ptrs = arena_alloc_raw(mut_view(*arena), opts_mul_usize(lib_name_count + 2, size_of<*const u8>()), align_of<*const u8>()) as *mut *const u8;
+    let mut needed_count: usize = 0;
     let mut li: usize = 0;
     while li < lib_name_count && ok {
         let lname = sv_slot_get(lib_names, li);
+        li = li + 1;
+        if dyn_pie || dyn_so {
+            // T659a: resolve -l<name> against real files: in each -L dir
+            // lib<name>.so first, then lib<name>.a (linked statically);
+            // system libraries also in the usual system directories under
+            // their versioned soname. Nothing found is an error.
+            let sys_soname: *const u8 = lx_dyn_soname(mut_view(*arena), view(lname));
+            let is_sys: bool = lx_sv_is(view(lname), "c") || lx_sv_is(view(lname), "m") ||
+                lx_sv_is(view(lname), "dl") || lx_sv_is(view(lname), "pthread");
+            let mut handled: bool = false;
+            let mut di0: usize = 0;
+            while di0 < lib_dir_count && !handled && ok {
+                let ldir0 = sv_slot_get(lib_dirs, di0);
+                di0 = di0 + 1;
+                let so_file = lx_lib_file(mut_view(*arena), view(lname), ".so");
+                let so_path = lx_join_file(mut_view(*arena), view(ldir0), view(so_file));
+                let mut ok_so = false;
+                let so_data = host_read_file_in_arena(view(so_path), mut_view(*arena), unsafe { address_of(ok_so) as *mut bool });
+                if ok_so {
+                    let mut file_soname: *const u8 = 0 as *const u8;
+                    if lx_read_dynsym(mut_view(*arena), mut_view(lx_known), so_data.ptr, so_data.len, mut_view(file_soname)) {
+                        let need_name: *const u8 = if (file_soname as usize) != 0 { file_soname } else { sys_soname };
+                        unsafe { *(((needed_ptrs as usize) + opts_mul_usize(needed_count, size_of<*const u8>())) as *mut *const u8) = need_name; }
+                        needed_count = needed_count + 1;
+                        if lx_sv_is(view(lname), "c") { lx_libc_linked = true; }
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    let ar_file = lx_lib_file(mut_view(*arena), view(lname), ".a");
+                    let ar_path = lx_join_file(mut_view(*arena), view(ldir0), view(ar_file));
+                    let mut ok_ar = false;
+                    let ar_data = host_read_file_in_arena(view(ar_path), mut_view(*arena), unsafe { address_of(ok_ar) as *mut bool });
+                    if ok_ar {
+                        handled = true;
+                        ok = lx_load_gnu_ar_into_ctx(mut_view(ctx), mut_view(*arena), mut_view(lx_state), ar_data.ptr, ar_data.len, view(ar_path), sink);
+                    }
+                }
+            }
+            if !handled && ok {
+                // System directories: versioned soname for system libraries,
+                // lib<name>.so otherwise.
+                let want_file: StrView = if is_sys { lx_cstr_view(sys_soname) }
+                    else { lx_lib_file(mut_view(*arena), view(lname), ".so") };
+                let mut sdi: usize = 0;
+                while sdi < 6 && !handled {
+                    let sdir = if sdi == 0 { lx_lit("/lib/x86_64-linux-gnu") }
+                        else if sdi == 1 { lx_lit("/usr/lib/x86_64-linux-gnu") }
+                        else if sdi == 2 { lx_lit("/lib64") }
+                        else if sdi == 3 { lx_lit("/usr/lib64") }
+                        else if sdi == 4 { lx_lit("/lib") }
+                        else { lx_lit("/usr/lib") };
+                    let spath = lx_join_file(mut_view(*arena), view(sdir), view(want_file));
+                    let mut ok_sp = false;
+                    let sp_data = host_read_file_in_arena(view(spath), mut_view(*arena), unsafe { address_of(ok_sp) as *mut bool });
+                    if ok_sp {
+                        let mut file_soname: *const u8 = 0 as *const u8;
+                        if lx_read_dynsym(mut_view(*arena), mut_view(lx_known), sp_data.ptr, sp_data.len, mut_view(file_soname)) {
+                            let need_name: *const u8 = if (file_soname as usize) != 0 { file_soname } else { sys_soname };
+                            unsafe { *(((needed_ptrs as usize) + opts_mul_usize(needed_count, size_of<*const u8>())) as *mut *const u8) = need_name; }
+                            needed_count = needed_count + 1;
+                            if lx_sv_is(view(lname), "c") { lx_libc_linked = true; }
+                            handled = true;
+                        }
+                    }
+                    sdi = sdi + 1;
+                }
+            }
+            if !handled && ok {
+                if (sink as usize) != 0 {
+                    let mut msg = diag_buf_new();
+                    lx_push_lit(mut_view(msg), "library not found for `-l");
+                    lx_push(mut_view(msg), view(lname));
+                    lx_push_lit(mut_view(msg), "`: no lib");
+                    lx_push(mut_view(msg), view(lname));
+                    lx_push_lit(mut_view(msg), ".so or lib");
+                    lx_push(mut_view(msg), view(lname));
+                    lx_push_lit(mut_view(msg), ".a in the -L directories or system library directories");
+                    lx_report(unsafe { mut_view(*sink) }, AX_LINK_LIBRARY_NOT_FOUND, lx_no_span(), view(msg));
+                    diag_buf_free(mut_view(msg));
+                }
+                ok = false;
+            }
+            continue;
+        }
         let mut found = false;
         let mut di: usize = 0;
         while di < lib_dir_count && !found {
@@ -2197,10 +2752,10 @@ pub fn linux_link_with_inputs(
             }
             ok = false;
         }
-        li = li + 1;
     }
 
     if ok {
+        lx_alias_mangled(mut_view(ctx));
         ctx.entry_name = entry_name;
         if entry_stub {
             ctx.entry_name = lx_add_entry_stub(mut_view(ctx), entry_name);
@@ -2219,9 +2774,39 @@ pub fn linux_link_with_inputs(
         lx_mark_stub_strong(view(ctx), mut_view(lx_state), unsafe { address_of(panic_name[0]) });
         lx_mark_stub_strong(view(ctx), mut_view(lx_state), unsafe { address_of(hook_name[0]) });
         lx_link_state_finalize(mut_view(ctx), view(lx_state), hosted);
-        let mut opts = elf_link_options_default();
-        opts.stack_reserve = stack_reserve;
-        ok = elf_link_to_buf(mut_view(ctx), view(opts), mut_view(*out), sink);
+        if dyn_pie || dyn_so {
+            if dyn_so {
+                lx_define_panic_hook_slot(mut_view(ctx));
+            }
+            if dyn_pie && hosted {
+                let mut tls_sec: *mut MergedSection = 0 as *mut MergedSection;
+                let mut tls_off: u32 = 0u32;
+                ok = elf_emit_hosted_runtime_libc(mut_view(ctx), stack_reserve, false, lx_libc_linked, mut_view(tls_sec), mut_view(tls_off), sink);
+            }
+            if ok {
+                let start_name: [7]u8 = [95u8, 115u8, 116u8, 97u8, 114u8, 116u8, 0u8];
+                let dyn_opts = ElfDynOptions {
+                    pie: dyn_pie,
+                    lazy: dyn_lazy,
+                    soname: dyn_soname,
+                    needed: needed_ptrs as *const *const u8,
+                    needed_count: needed_count,
+                    entry_name: unsafe { address_of(start_name[0]) },
+                    known: lx_known.names as *const *const u8,
+                    known_types: lx_known.types as *const u8,
+                    known_sizes: lx_known.sizes as *const u64,
+                    known_count: lx_known.count,
+                    exports: lx_exports.names as *const *const u8,
+                    export_count: lx_exports.count,
+                    export_known: lx_exports.known,
+                };
+                ok = elf_dyn_link(mut_view(ctx), view(dyn_opts), mut_view(*out), sink);
+            }
+        } else {
+            let mut opts = elf_link_options_default();
+            opts.stack_reserve = stack_reserve;
+            ok = elf_link_to_buf(mut_view(ctx), view(opts), mut_view(*out), sink);
+        }
     }
     lx_link_state_free(mut_view(lx_state));
     linker_context_free(mut_view(ctx));

@@ -143,6 +143,27 @@ struct IdEdge {
     // Caller-space parameter index of the occurrence, for rendering the chain.
     param_idx: u32,
     root: bool,
+    // The whole argument is the caller's parameter (`count<X>()`): the concrete type, and
+    // therefore the impl it selects, passes through unchanged (T599k).
+    identity: bool,
+}
+
+// T599k: a call argument that holds an associated-type projection (`ping<L.Tail>()`), recorded
+// during the generic pass and judged afterwards, when the concrete types that reach the caller
+// (through identity calls) and the way back to the caller are both known. Judging it in the pass
+// only saw a direct recursion whose impl a root call selected itself, so one generic function in
+// between (`outer<X>() { count<X>() }`) hid a growth that then instantiated without end in MIR
+// lowering, whose mono path has no depth check of its own.
+struct IdAssocCand {
+    from: usize,
+    to: usize,
+    span: Span,
+    arg_ty: u32,
+    proj_v: u32,
+    callee: *const HirItem,
+    param_idx: u32,
+    trait_def: *const HirItem,
+    assoc_name_v: u32,
 }
 
 struct IdGraph {
@@ -155,6 +176,9 @@ struct IdGraph {
     edges: *mut IdEdge,
     edge_len: usize,
     edge_cap: usize,
+    cands: *mut IdAssocCand,
+    cand_len: usize,
+    cand_cap: usize,
 }
 
 fn id_node_at(g: view<IdGraph>, i: usize) -> *mut IdNode {
@@ -165,6 +189,10 @@ fn id_edge_at(g: view<IdGraph>, i: usize) -> *mut IdEdge {
     ((g.edges as usize) + mul_usize(i, size_of<IdEdge>())) as *mut IdEdge
 }
 
+fn id_cand_at(g: view<IdGraph>, i: usize) -> *mut IdAssocCand {
+    ((g.cands as usize) + mul_usize(i, size_of<IdAssocCand>())) as *mut IdAssocCand
+}
+
 fn id_graph_init(g: mut_view<IdGraph>, arena: *mut Arena, expected_nodes: usize) {
     g.arena = arena;
     g.nodes = 0 as *mut IdNode;
@@ -173,6 +201,9 @@ fn id_graph_init(g: mut_view<IdGraph>, arena: *mut Arena, expected_nodes: usize)
     g.edges = 0 as *mut IdEdge;
     g.edge_len = 0;
     g.edge_cap = 0;
+    g.cands = 0 as *mut IdAssocCand;
+    g.cand_len = 0;
+    g.cand_cap = 0;
     let nbuckets = id_bucket_count(expected_nodes);
     g.bucket_mask = nbuckets - 1;
     let bytes = mul_usize(nbuckets, size_of<usize>());
@@ -263,8 +294,50 @@ fn id_add_edge(g: mut_view<IdGraph>, e: IdEdge) {
         (*dst).callee = e.callee;
         (*dst).param_idx = e.param_idx;
         (*dst).root = e.root;
+        (*dst).identity = e.identity;
     }
     g.edge_len = g.edge_len + 1;
+}
+
+fn id_add_cand(g: mut_view<IdGraph>, c: IdAssocCand) {
+    let mut i: usize = 0;
+    while i < g.cand_len {
+        let e = id_cand_at(view(*g), i);
+        if (unsafe { (*e).from }) == c.from && (unsafe { (*e).to }) == c.to &&
+           (unsafe { (*e).arg_ty }) == c.arg_ty && (unsafe { (*e).proj_v }) == c.proj_v &&
+           (unsafe { (*e).span.start }) == c.span.start {
+            return;
+        }
+        i = i + 1;
+    }
+    if g.cand_len == g.cand_cap {
+        let new_cap: usize = if g.cand_cap == 0 { 16 } else { mul_usize(g.cand_cap, 2) };
+        let bytes = mul_usize(new_cap, size_of<IdAssocCand>());
+        let new_arr: *mut IdAssocCand = unsafe {
+            arena_alloc_raw(mut_view(*g.arena), bytes, align_of<IdAssocCand>()) as *mut IdAssocCand
+        };
+        if g.cand_len > 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(g.cands as *const u8, new_arr as *mut u8,
+                    mul_usize(g.cand_len, size_of<IdAssocCand>()));
+            }
+        }
+        g.cands = new_arr;
+        g.cand_cap = new_cap;
+    }
+    let dst = id_cand_at(view(*g), g.cand_len);
+    unsafe {
+        (*dst).from = c.from;
+        (*dst).to = c.to;
+        (*dst).span = c.span;
+        (*dst).arg_ty = c.arg_ty;
+        (*dst).proj_v = c.proj_v;
+        (*dst).callee = c.callee;
+        (*dst).param_idx = c.param_idx;
+        (*dst).trait_def = c.trait_def;
+        (*dst).assoc_name_v = c.assoc_name_v;
+    }
+    g.cand_len = g.cand_len + 1;
 }
 
 fn id_alloc_usizes(g: view<IdGraph>, n: usize) -> *mut usize {
@@ -1020,7 +1093,7 @@ fn id_param_occurrences(
                     let to = id_node(mut_view(*g), target, target_param as i32);
                     id_add_edge(mut_view(*g), IdEdge {
                         from: from, to: to, weight: offset, span: span, arg_ty: 0u32,
-                        hir_ty: field_ty, callee: target, param_idx: i as u32, root: false,
+                        hir_ty: field_ty, callee: target, param_idx: i as u32, root: false, identity: false,
                     });
                 }
                 i = i + 1;
@@ -1089,7 +1162,7 @@ fn id_by_value_walk(
         let to = id_node(mut_view(*g), target, -1);
         id_add_edge(mut_view(*g), IdEdge {
             from: from, to: to, weight: 0, span: span, arg_ty: 0u32,
-            hir_ty: ht, callee: target, param_idx: 0u32, root: false,
+            hir_ty: ht, callee: target, param_idx: 0u32, root: false, identity: false,
         });
         let gas: *mut HirGenericArgs = unsafe { (*ht).path.generic_args };
         let mut a: *mut HirGenericArg = if (gas as usize) == 0 {
@@ -1159,6 +1232,7 @@ pub fn tc_check_adt_instantiation(cx: mut_view<TypeckCtx>) {
     let mut growth = IdGraph {
         arena: arena, nodes: 0 as *mut IdNode, node_len: 0, node_cap: 0,
         buckets: 0 as *mut usize, bucket_mask: 0, edges: 0 as *mut IdEdge, edge_len: 0, edge_cap: 0,
+        cands: 0 as *mut IdAssocCand, cand_len: 0, cand_cap: 0,
     };
     id_graph_init(mut_view(growth), arena, adt_params);
     it = unsafe { (*cx.hir).items };
@@ -1263,6 +1337,7 @@ pub fn tc_check_adt_instantiation(cx: mut_view<TypeckCtx>) {
     let mut by_value = IdGraph {
         arena: arena, nodes: 0 as *mut IdNode, node_len: 0, node_cap: 0,
         buckets: 0 as *mut usize, bucket_mask: 0, edges: 0 as *mut IdEdge, edge_len: 0, edge_cap: 0,
+        cands: 0 as *mut IdAssocCand, cand_len: 0, cand_cap: 0,
     };
     id_graph_init(mut_view(by_value), arena, adt_count);
     it = unsafe { (*cx.hir).items };
@@ -1469,14 +1544,16 @@ fn id_ty_param_occurrences(
         id_add_edge(mut_view(*g), IdEdge {
             from: from, to: to, weight: offset, span: span, arg_ty: arg_ty,
             hir_ty: 0 as *const HirType, callee: callee, param_idx: pidx, root: false,
+            identity: offset == 0 && arg_ty == ty_v,
         });
         return;
     }
     // `T.Item` is a part the impl picks: most often smaller than `T` (`count<L.Tail>()` walks a
-    // list type to its end), but an impl can also grow it (`type Tail = Cons<Cons<T>>`). Only a
-    // direct recursion that certainly grows is reported (`id_assoc_step_grows`), and only for an
-    // impl a concrete call of this function selects: an impl nobody reaches, or one whose type
-    // shrinks later (`Zip<A.Tail, B.Tail>`), must not refuse a right program.
+    // list type to its end), but an impl can also grow it (`type Tail = Cons<Cons<T>>`). Record a
+    // candidate here; `id_resolve_assoc_candidates` reports it only when it certainly grows
+    // (`id_assoc_step_grows`) for an impl a concrete call really selects, on a cycle back to the
+    // caller through identity calls or other such steps. An impl nobody reaches, or one whose
+    // type shrinks later (`Zip<A.Tail, B.Tail>`), must not refuse a right program.
     if k == TY_ASSOC {
         let bt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: (*t).pointee.v }) };
         if (bt as usize) == 0 || (unsafe { (*bt).kind }) != TY_PARAM || (cx.hir as usize) == 0 {
@@ -1484,74 +1561,17 @@ fn id_ty_param_occurrences(
         }
         let pidx = unsafe { (*bt).param_index };
         let impl_n = if (caller_impl as usize) == 0 { 0 } else { tc_item_generic_count(caller_impl) };
-        if pidx >= 0xFFFF0000u32 || (pidx as usize) < impl_n || (caller_fn as usize) == 0 ||
-           (caller_fn as usize) != (callee as usize) || (pidx as usize) - impl_n != callee_param {
+        if pidx >= 0xFFFF0000u32 || (pidx as usize) < impl_n || (caller_fn as usize) == 0 {
             return;
         }
-        let node = id_node(mut_view(*g), callee, callee_param as i32);
-        let tdef = ax_type_assoc_trait(t as *const AxType);
-        let tname_v = unsafe { (*t).name.v };
-        let mut it: *mut HirItem = unsafe { (*cx.hir).items };
-        while (it as usize) != 0 {
-            let tp: *mut HirType = unsafe { (*it).trait_path };
-            if (unsafe { (*it).kind }) == HIR_ITEM_IMPL && !(unsafe { (*it).is_negative }) &&
-               (tp as usize) != 0 && (tdef as usize) != 0 {
-                let tr_sym = unsafe { (*tdef).symbol.v };
-                let tp_sym = unsafe { (*tp).path.symbol.v };
-                let mut trait_match = tr_sym != 0u32 && tp_sym == tr_sym;
-                if !trait_match && (cx.str_in as usize) != 0 && (unsafe { (*tdef).name.v }) != 0u32 &&
-                   (unsafe { (*tp).path.name.v }) != 0u32 {
-                    let a_sv = unsafe { interner_get(view(*cx.str_in), StrId { v: (*tdef).name.v }) };
-                    let b_sv = unsafe { interner_get(view(*cx.str_in), StrId { v: (*tp).path.name.v }) };
-                    trait_match = a_sv.len == b_sv.len && a_sv.len > 0;
-                    if trait_match {
-                        let mut ci: usize = 0;
-                        while ci < a_sv.len {
-                            if (unsafe { *(a_sv.ptr + ci) }) != (unsafe { *(b_sv.ptr + ci) }) {
-                                trait_match = false;
-                                break;
-                            }
-                            ci = ci + 1;
-                        }
-                    }
-                }
-                if trait_match {
-                    let self_p = unsafe { thir_get_item_type(view(*cx.thir), it as *const HirItem) };
-                    let self_v = if (self_p as usize) != 0 { unsafe { (*self_p).v } } else { 0u32 };
-                    // Concrete instantiations of the parameter (root edges come from the first pass).
-                    let self_head = id_type_head_def(cx, self_v);
-                    let mut selected = false;
-                    let mut ei: usize = 0;
-                    while ei < g.edge_len && (self_head as usize) != 0 {
-                        let e = id_edge_at(view(*g), ei);
-                        if (unsafe { (*e).root }) && (unsafe { (*e).to }) == node &&
-                           (id_type_head_def(cx, unsafe { (*e).arg_ty }) as usize) == (self_head as usize) {
-                            selected = true;
-                        }
-                        ei = ei + 1;
-                    }
-                    if selected {
-                        let mut m: *mut HirItem = unsafe { (*it).members };
-                        while (m as usize) != 0 {
-                            if (unsafe { (*m).kind }) == HIR_ITEM_TYPE_ALIAS &&
-                               (unsafe { (*m).name.v }) == tname_v && tname_v != 0u32 {
-                                let assoc_p = unsafe { thir_get_item_type(view(*cx.thir), m as *const HirItem) };
-                                let assoc_v = if (assoc_p as usize) != 0 { unsafe { (*assoc_p).v } } else { 0u32 };
-                                if id_assoc_step_grows(cx, arg_ty, ty_v, self_v, assoc_v) {
-                                    id_add_edge(mut_view(*g), IdEdge {
-                                        from: node, to: node, weight: 1, span: span,
-                                        arg_ty: arg_ty, hir_ty: 0 as *const HirType,
-                                        callee: callee, param_idx: pidx, root: false,
-                                    });
-                                }
-                            }
-                            m = unsafe { (*m).next };
-                        }
-                    }
-                }
-            }
-            it = unsafe { (*it).next };
-        }
+        let from = id_node(mut_view(*g), caller_fn, ((pidx as usize) - impl_n) as i32);
+        let to = id_node(mut_view(*g), callee, callee_param as i32);
+        id_add_cand(mut_view(*g), IdAssocCand {
+            from: from, to: to, span: span, arg_ty: arg_ty, proj_v: ty_v,
+            callee: callee, param_idx: pidx,
+            trait_def: ax_type_assoc_trait(t as *const AxType),
+            assoc_name_v: unsafe { (*t).name.v },
+        });
         return;
     }
     if k == TY_VIEW || k == TY_MUT_VIEW || k == TY_PTR {
@@ -1610,6 +1630,480 @@ fn id_ty_param_occurrences(
     }
 }
 
+// T599k: judge the recorded associated-type candidates. A candidate is a step from the caller's
+// parameter to the callee's: a concrete type whose head is H selects the impl for H, and the step
+// lands on a type whose head is known (the associated type's head, or the argument's head when the
+// projection sits inside it). The step is reported only when it certainly grows
+// (`id_assoc_step_grows`) and the same (parameter, head) is reached again through identity calls
+// and such steps, so the growth repeats without end. Anything that cannot be decided this way is
+// not reported: a shrinking or once-growing type, and a cycle that changes the head and does not
+// come back, stay legal.
+struct IdHeadPair {
+    node: usize,
+    head: *const HirItem,
+}
+
+struct IdHeadList {
+    arena: *mut Arena,
+    items: *mut IdHeadPair,
+    len: usize,
+    cap: usize,
+}
+
+fn id_head_at(l: view<IdHeadList>, i: usize) -> *mut IdHeadPair {
+    ((l.items as usize) + mul_usize(i, size_of<IdHeadPair>())) as *mut IdHeadPair
+}
+
+fn id_head_add(l: mut_view<IdHeadList>, node: usize, head: *const HirItem) -> bool {
+    if (head as usize) == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < l.len {
+        let e = id_head_at(view(*l), i);
+        if (unsafe { (*e).node }) == node && (unsafe { (*e).head as usize }) == (head as usize) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if l.len == l.cap {
+        let new_cap: usize = if l.cap == 0 { 16 } else { mul_usize(l.cap, 2) };
+        let bytes = mul_usize(new_cap, size_of<IdHeadPair>());
+        let new_arr: *mut IdHeadPair = unsafe {
+            arena_alloc_raw(mut_view(*l.arena), bytes, align_of<IdHeadPair>()) as *mut IdHeadPair
+        };
+        if l.len > 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(l.items as *const u8, new_arr as *mut u8,
+                    mul_usize(l.len, size_of<IdHeadPair>()));
+            }
+        }
+        l.items = new_arr;
+        l.cap = new_cap;
+    }
+    let dst = id_head_at(view(*l), l.len);
+    unsafe {
+        (*dst).node = node;
+        (*dst).head = head;
+    }
+    l.len = l.len + 1;
+    true
+}
+
+struct IdTrans {
+    cand: usize,
+    head_in: *const HirItem,
+    head_out: *const HirItem,
+    grows: bool,
+}
+
+struct IdTransList {
+    arena: *mut Arena,
+    items: *mut IdTrans,
+    len: usize,
+    cap: usize,
+}
+
+fn id_trans_at(l: view<IdTransList>, i: usize) -> *mut IdTrans {
+    ((l.items as usize) + mul_usize(i, size_of<IdTrans>())) as *mut IdTrans
+}
+
+fn id_trans_add(l: mut_view<IdTransList>, cand: usize, head_in: *const HirItem,
+                head_out: *const HirItem, grows: bool) -> bool {
+    let mut i: usize = 0;
+    while i < l.len {
+        let e = id_trans_at(view(*l), i);
+        if (unsafe { (*e).cand }) == cand && (unsafe { (*e).head_in as usize }) == (head_in as usize) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if l.len == l.cap {
+        let new_cap: usize = if l.cap == 0 { 16 } else { mul_usize(l.cap, 2) };
+        let bytes = mul_usize(new_cap, size_of<IdTrans>());
+        let new_arr: *mut IdTrans = unsafe {
+            arena_alloc_raw(mut_view(*l.arena), bytes, align_of<IdTrans>()) as *mut IdTrans
+        };
+        if l.len > 0 {
+            unsafe {
+                ptr_copy_nonoverlapping<u8>(l.items as *const u8, new_arr as *mut u8,
+                    mul_usize(l.len, size_of<IdTrans>()));
+            }
+        }
+        l.items = new_arr;
+        l.cap = new_cap;
+    }
+    let dst = id_trans_at(view(*l), l.len);
+    unsafe {
+        (*dst).cand = cand;
+        (*dst).head_in = head_in;
+        (*dst).head_out = head_out;
+        (*dst).grows = grows;
+    }
+    l.len = l.len + 1;
+    true
+}
+
+fn id_impl_matches_trait(cx: view<TypeckCtx>, it: *const HirItem, tdef: *const HirItem) -> bool {
+    if (it as usize) == 0 || (tdef as usize) == 0 {
+        return false;
+    }
+    let tp: *mut HirType = unsafe { (*it).trait_path };
+    if (unsafe { (*it).kind }) != HIR_ITEM_IMPL || (unsafe { (*it).is_negative }) ||
+       (tp as usize) == 0 {
+        return false;
+    }
+    let tr_sym = unsafe { (*tdef).symbol.v };
+    let tp_sym = unsafe { (*tp).path.symbol.v };
+    if tr_sym != 0u32 && tp_sym == tr_sym {
+        return true;
+    }
+    if (cx.str_in as usize) == 0 || (unsafe { (*tdef).name.v }) == 0u32 ||
+       (unsafe { (*tp).path.name.v }) == 0u32 {
+        return false;
+    }
+    let a_sv = unsafe { interner_get(view(*cx.str_in), StrId { v: (*tdef).name.v }) };
+    let b_sv = unsafe { interner_get(view(*cx.str_in), StrId { v: (*tp).path.name.v }) };
+    if a_sv.len != b_sv.len || a_sv.len == 0 {
+        return false;
+    }
+    let mut ci: usize = 0;
+    while ci < a_sv.len {
+        if (unsafe { *(a_sv.ptr + ci) }) != (unsafe { *(b_sv.ptr + ci) }) {
+            return false;
+        }
+        ci = ci + 1;
+    }
+    true
+}
+
+// The step one candidate takes for a concrete head: which head it lands on, and whether it
+// certainly grows. False when no impl for that head decides it.
+fn id_assoc_transition(cx: view<TypeckCtx>, cand: *mut IdAssocCand, head: *const HirItem,
+                       out_head: mut_view<*const HirItem>, out_grows: mut_view<bool>) -> bool {
+    let arg_v = unsafe { (*cand).arg_ty };
+    let proj_v = unsafe { (*cand).proj_v };
+    let tdef: *const HirItem = unsafe { (*cand).trait_def };
+    let assoc_name_v = unsafe { (*cand).assoc_name_v };
+    if (cx.hir as usize) == 0 || assoc_name_v == 0u32 {
+        return false;
+    }
+    let mut it: *mut HirItem = unsafe { (*cx.hir).items };
+    while (it as usize) != 0 {
+        if id_impl_matches_trait(cx, it as *const HirItem, tdef) {
+            let self_p = unsafe { thir_get_item_type(view(*cx.thir), it as *const HirItem) };
+            let self_v = if (self_p as usize) != 0 { unsafe { (*self_p).v } } else { 0u32 };
+            if (id_type_head_def(cx, self_v) as usize) == (head as usize) {
+                let mut m: *mut HirItem = unsafe { (*it).members };
+                while (m as usize) != 0 {
+                    if (unsafe { (*m).kind }) == HIR_ITEM_TYPE_ALIAS &&
+                       (unsafe { (*m).name.v }) == assoc_name_v {
+                        let assoc_p = unsafe { thir_get_item_type(view(*cx.thir), m as *const HirItem) };
+                        let assoc_v = if (assoc_p as usize) != 0 { unsafe { (*assoc_p).v } } else { 0u32 };
+                        let head_out = if arg_v == proj_v {
+                            id_type_head_def(cx, assoc_v)
+                        } else {
+                            id_type_head_def(cx, arg_v)
+                        };
+                        if (head_out as usize) == 0 {
+                            return false;
+                        }
+                        *out_head = head_out;
+                        *out_grows = id_assoc_step_grows(cx, arg_v, proj_v, self_v, assoc_v);
+                        return true;
+                    }
+                    m = unsafe { (*m).next };
+                }
+            }
+        }
+        it = unsafe { (*it).next };
+    }
+    false
+}
+
+fn id_resolve_assoc_candidates(cx: view<TypeckCtx>, g: mut_view<IdGraph>) {
+    if g.cand_len == 0 || g.node_len == 0 {
+        return;
+    }
+    let n = g.node_len;
+    // Identity adjacency, both directions (CSR over the identity edges only).
+    let out_start = id_alloc_usizes(view(*g), n + 1);
+    let in_start = id_alloc_usizes(view(*g), n + 1);
+    let mut id_count: usize = 0;
+    let mut ei: usize = 0;
+    while ei < g.edge_len {
+        let e = id_edge_at(view(*g), ei);
+        if unsafe { (*e).identity } {
+            let f = unsafe { (*e).from };
+            let t = unsafe { (*e).to };
+            unsafe {
+                *usize_at(out_start, f + 1) = *usize_at(out_start, f + 1) + 1;
+                *usize_at(in_start, t + 1) = *usize_at(in_start, t + 1) + 1;
+            }
+            id_count = id_count + 1;
+        }
+        ei = ei + 1;
+    }
+    let mut ni: usize = 0;
+    while ni < n {
+        unsafe {
+            *usize_at(out_start, ni + 1) = *usize_at(out_start, ni + 1) + *usize_at(out_start, ni);
+            *usize_at(in_start, ni + 1) = *usize_at(in_start, ni + 1) + *usize_at(in_start, ni);
+        }
+        ni = ni + 1;
+    }
+    let out_to = id_alloc_usizes(view(*g), id_count);
+    let in_from = id_alloc_usizes(view(*g), id_count);
+    let out_fill = id_alloc_usizes(view(*g), n);
+    let in_fill = id_alloc_usizes(view(*g), n);
+    ni = 0;
+    while ni < n {
+        unsafe {
+            *usize_at(out_fill, ni) = *usize_at(out_start, ni);
+            *usize_at(in_fill, ni) = *usize_at(in_start, ni);
+        }
+        ni = ni + 1;
+    }
+    ei = 0;
+    while ei < g.edge_len {
+        let e = id_edge_at(view(*g), ei);
+        if unsafe { (*e).identity } {
+            let f = unsafe { (*e).from };
+            let t = unsafe { (*e).to };
+            unsafe {
+                let op = *usize_at(out_fill, f);
+                *usize_at(out_to, op) = t;
+                *usize_at(out_fill, f) = op + 1;
+                let ip = *usize_at(in_fill, t);
+                *usize_at(in_from, ip) = f;
+                *usize_at(in_fill, t) = ip + 1;
+            }
+        }
+        ei = ei + 1;
+    }
+    // Nodes a candidate touches; heads are tracked for these only.
+    let involved = id_alloc_usizes(view(*g), mul_usize(g.cand_len, 2));
+    let mut inv_len: usize = 0;
+    let mut ci: usize = 0;
+    while ci < g.cand_len {
+        let c = id_cand_at(view(*g), ci);
+        let mut k: usize = 0;
+        while k < 2 {
+            let node = if k == 0 { unsafe { (*c).from } } else { unsafe { (*c).to } };
+            let mut seen = false;
+            let mut j: usize = 0;
+            while j < inv_len {
+                if (unsafe { *usize_at(involved, j) }) == node {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                unsafe { *usize_at(involved, inv_len) = node; }
+                inv_len = inv_len + 1;
+            }
+            k = k + 1;
+        }
+        ci = ci + 1;
+    }
+    // Identity reachability between involved nodes.
+    let reach = id_alloc_bytes(view(*g), mul_usize(inv_len, inv_len));
+    let visited = id_alloc_bytes(view(*g), n);
+    let queue = id_alloc_usizes(view(*g), n);
+    let mut ii: usize = 0;
+    while ii < inv_len {
+        let src = unsafe { *usize_at(involved, ii) };
+        let mut v: usize = 0;
+        while v < n {
+            unsafe { *(visited + v) = 0u8; }
+            v = v + 1;
+        }
+        let mut qh: usize = 0;
+        let mut qt: usize = 0;
+        unsafe {
+            *(visited + src) = 1u8;
+            *usize_at(queue, 0) = src;
+        }
+        qt = 1;
+        while qh < qt {
+            let cur = unsafe { *usize_at(queue, qh) };
+            qh = qh + 1;
+            let mut pos = unsafe { *usize_at(out_start, cur) };
+            let end = unsafe { *usize_at(out_start, cur + 1) };
+            while pos < end {
+                let to = unsafe { *usize_at(out_to, pos) };
+                if (unsafe { *(visited + to) }) == 0u8 {
+                    unsafe {
+                        *(visited + to) = 1u8;
+                        *usize_at(queue, qt) = to;
+                    }
+                    qt = qt + 1;
+                }
+                pos = pos + 1;
+            }
+        }
+        let mut jj: usize = 0;
+        while jj < inv_len {
+            let dst = unsafe { *usize_at(involved, jj) };
+            if (unsafe { *(visited + dst) }) != 0u8 {
+                unsafe { *(reach + (mul_usize(ii, inv_len) + jj)) = 1u8; }
+            }
+            jj = jj + 1;
+        }
+        ii = ii + 1;
+    }
+    let mut heads = IdHeadList { arena: g.arena, items: 0 as *mut IdHeadPair, len: 0, cap: 0 };
+    // Concrete heads a root call selects, carried to an involved node through identity calls
+    // (reverse walk from the node to every root edge that reaches it).
+    ii = 0;
+    while ii < inv_len {
+        let dst = unsafe { *usize_at(involved, ii) };
+        let mut v: usize = 0;
+        while v < n {
+            unsafe { *(visited + v) = 0u8; }
+            v = v + 1;
+        }
+        let mut qh: usize = 0;
+        let mut qt: usize = 0;
+        unsafe {
+            *(visited + dst) = 1u8;
+            *usize_at(queue, 0) = dst;
+        }
+        qt = 1;
+        while qh < qt {
+            let cur = unsafe { *usize_at(queue, qh) };
+            qh = qh + 1;
+            let mut pos = unsafe { *usize_at(in_start, cur) };
+            let end = unsafe { *usize_at(in_start, cur + 1) };
+            while pos < end {
+                let from = unsafe { *usize_at(in_from, pos) };
+                if (unsafe { *(visited + from) }) == 0u8 {
+                    unsafe {
+                        *(visited + from) = 1u8;
+                        *usize_at(queue, qt) = from;
+                    }
+                    qt = qt + 1;
+                }
+                pos = pos + 1;
+            }
+        }
+        ei = 0;
+        while ei < g.edge_len {
+            let e = id_edge_at(view(*g), ei);
+            let eto = unsafe { (*e).to };
+            if (unsafe { (*e).root }) && (unsafe { *(visited + eto) }) != 0u8 {
+                let head = id_type_head_def(cx, unsafe { (*e).arg_ty });
+                let _ = id_head_add(mut_view(heads), dst, head);
+            }
+            ei = ei + 1;
+        }
+        ii = ii + 1;
+    }
+    // Steps, to a fixed point: a step lands a head on the callee parameter, which identity calls
+    // carry on to the involved nodes they reach, where further steps may apply.
+    let mut trans = IdTransList { arena: g.arena, items: 0 as *mut IdTrans, len: 0, cap: 0 };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        ci = 0;
+        while ci < g.cand_len {
+            let c = id_cand_at(view(*g), ci);
+            let from = unsafe { (*c).from };
+            let to = unsafe { (*c).to };
+            let mut hi: usize = 0;
+            while hi < heads.len {
+                let hp = id_head_at(view(heads), hi);
+                if (unsafe { (*hp).node }) == from {
+                    let head_in: *const HirItem = unsafe { (*hp).head };
+                    let mut head_out: *const HirItem = 0 as *const HirItem;
+                    let mut grows = false;
+                    if id_assoc_transition(cx, c, head_in, mut_view(head_out), mut_view(grows)) &&
+                       id_trans_add(mut_view(trans), ci, head_in, head_out, grows) {
+                        changed = true;
+                        // The landed head at every involved node identity calls reach from `to`.
+                        let mut ti: usize = 0;
+                        while ti < inv_len {
+                            if (unsafe { *usize_at(involved, ti) }) == to {
+                                let mut jj: usize = 0;
+                                while jj < inv_len {
+                                    if (unsafe { *(reach + (mul_usize(ti, inv_len) + jj)) }) != 0u8 {
+                                        let dst = unsafe { *usize_at(involved, jj) };
+                                        if id_head_add(mut_view(heads), dst, head_out) {
+                                            changed = true;
+                                        }
+                                    }
+                                    jj = jj + 1;
+                                }
+                            }
+                            ti = ti + 1;
+                        }
+                    }
+                }
+                hi = hi + 1;
+            }
+            ci = ci + 1;
+        }
+    }
+    // A growing step whose (parameter, head) is reached again, through identity calls and steps,
+    // repeats without end: add it to the graph as a weight-1 edge for the report below.
+    let cand_added = id_alloc_bytes(view(*g), g.cand_len);
+    let mut ti: usize = 0;
+    while ti < trans.len {
+        let tr = id_trans_at(view(trans), ti);
+        if unsafe { (*tr).grows } {
+            let cand_idx = unsafe { (*tr).cand };
+            let head_in: *const HirItem = unsafe { (*tr).head_in };
+            let head_out: *const HirItem = unsafe { (*tr).head_out };
+            let c = id_cand_at(view(*g), cand_idx);
+            let from = unsafe { (*c).from };
+            let to = unsafe { (*c).to };
+            let mut seen = IdHeadList { arena: g.arena, items: 0 as *mut IdHeadPair, len: 0, cap: 0 };
+            let _ = id_head_add(mut_view(seen), to, head_out);
+            let mut qh: usize = 0;
+            let mut back = false;
+            while qh < seen.len && !back {
+                let sp = id_head_at(view(seen), qh);
+                let cur = unsafe { (*sp).node };
+                let cur_head: *const HirItem = unsafe { (*sp).head };
+                qh = qh + 1;
+                if cur == from && (cur_head as usize) == (head_in as usize) {
+                    back = true;
+                } else {
+                    let mut pos = unsafe { *usize_at(out_start, cur) };
+                    let end = unsafe { *usize_at(out_start, cur + 1) };
+                    while pos < end {
+                        let nxt = unsafe { *usize_at(out_to, pos) };
+                        let _ = id_head_add(mut_view(seen), nxt, cur_head);
+                        pos = pos + 1;
+                    }
+                    let mut tj: usize = 0;
+                    while tj < trans.len {
+                        let t2 = id_trans_at(view(trans), tj);
+                        let c2 = id_cand_at(view(*g), unsafe { (*t2).cand });
+                        if (unsafe { (*c2).from }) == cur &&
+                           (unsafe { (*t2).head_in as usize }) == (cur_head as usize) {
+                            let nxt = unsafe { (*c2).to };
+                            let nh: *const HirItem = unsafe { (*t2).head_out };
+                            let _ = id_head_add(mut_view(seen), nxt, nh);
+                        }
+                        tj = tj + 1;
+                    }
+                }
+            }
+            if back && (unsafe { *(cand_added + cand_idx) }) == 0u8 {
+                unsafe { *(cand_added + cand_idx) = 1u8; }
+                id_add_edge(mut_view(*g), IdEdge {
+                    from: from, to: to, weight: 1, span: unsafe { (*c).span },
+                    arg_ty: unsafe { (*c).arg_ty }, hir_ty: 0 as *const HirType,
+                    callee: unsafe { (*c).callee }, param_idx: unsafe { (*c).param_idx },
+                    root: false, identity: false,
+                });
+            }
+        }
+        ti = ti + 1;
+    }
+}
+
 pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
     if (cx.hir as usize) == 0 || (cx.sink as usize) == 0 || (cx.thir as usize) == 0 {
         return;
@@ -1636,6 +2130,7 @@ pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
     let mut g = IdGraph {
         arena: arena, nodes: 0 as *mut IdNode, node_len: 0, node_cap: 0,
         buckets: 0 as *mut usize, bucket_mask: 0, edges: 0 as *mut IdEdge, edge_len: 0, edge_cap: 0,
+        cands: 0 as *mut IdAssocCand, cand_len: 0, cand_cap: 0,
     };
     id_graph_init(mut_view(g), arena, expected_nodes);
     let root_node = id_node(mut_view(g), 0 as *const HirItem, -2);
@@ -1692,7 +2187,7 @@ pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
                             let to = id_node(mut_view(g), callee, j as i32);
                             id_add_edge(mut_view(g), IdEdge {
                                 from: root_node, to: to, weight: 0, span: span, arg_ty: arg_v,
-                                hir_ty: 0 as *const HirType, callee: callee, param_idx: 0u32, root: true,
+                                hir_ty: 0 as *const HirType, callee: callee, param_idx: 0u32, root: true, identity: false,
                             });
                         } else if caller_generic && pass == 1 && !id_param_is_const(callee, j) {
                             id_ty_param_occurrences(view(*cx), mut_view(g), caller_fn, caller_impl,
@@ -1707,6 +2202,7 @@ pub fn tc_check_fn_instantiation(cx: mut_view<TypeckCtx>) {
     }
     pass = pass + 1;
     }
+    id_resolve_assoc_candidates(view(*cx), mut_view(g));
     if g.node_len <= 1 || g.edge_len == 0 {
         arena_destroy(mut_view(scratch));
         return;

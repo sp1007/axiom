@@ -63,7 +63,10 @@ def main():
     hello = suite.write("rej_hello.ax", HELLO)
 
     # --- AXS-ELFS-058: features not available on x86_64-linux yet -----------------------------
-    expect_reject(suite, "kind_dll", [hello], ["--kind", "dll"], UNSUPPORTED)
+    # `--kind dll` is accepted since T659 (SPEC-82 AXS-ELFD-004): an ET_DYN file for x86-64.
+    so = read_bytes(suite.build_ok([hello], "rej_hello.so", ["--kind", "dll"]))
+    suite.check(so[:4] == b"\x7fELF" and struct.unpack_from("<HH", so, 16) == (3, 62),
+                "--kind dll: not an x86-64 ET_DYN file")
     expect_reject(suite, "panic_unwind", [hello], ["--panic", "unwind"], UNSUPPORTED)
     expect_reject(suite, "stack_protector", [hello], ["--stack-protector=strong"], UNSUPPORTED)
     expect_reject(suite, "hardened", [hello], ["--hardened"], UNSUPPORTED)
@@ -75,7 +78,8 @@ def main():
                            "@link(\"m\")\n"
                            "extern \"C\" { fn sqrt(x: f64) -> f64; }\n"
                            "fn main() -> i32 { if unsafe { sqrt(9.0) } == 3.0 { 0 } else { 1 } }\n")
-    expect_reject(suite, "at_link", [link_src], [], UNSUPPORTED)
+    # Dynamic linking exists since T659 (`--pie -l<name>`); a static link finds no definition (T659b: better text).
+    expect_reject(suite, "at_link", [link_src], [], "AX_LINK_UNDEFINED_SYMBOL")
 
     aio_src = suite.write("rej_aio.ax",
                           "module rej_aio\n"

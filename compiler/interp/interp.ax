@@ -163,6 +163,7 @@ use std.core.host.heap_alloc
 use std.core.host.heap_free
 use compiler.kernel.interner.interner_get
 use compiler.interp.value.interp_alloc_at
+use compiler.interp.value.InterpPreloweredGen
 use compiler.interp.value.interp_check_step_limit
 use compiler.interp.value.interp_copy_bytes
 use compiler.interp.value.interp_ctx_alloc_zeroed
@@ -216,6 +217,7 @@ use compiler.mir.mir.mir_local_at
 use compiler.mir.mir.mir_local_place
 use compiler.mir.mir.mir_op_at
 use compiler.mir.async_lower.mir_prebuilt_get
+use compiler.mir.gen_lower.mir_lower_gen_body
 use compiler.mir.mir.mir_proj_at
 use compiler.mir.mir.mir_stmt_at
 use compiler.mir.mir.mir_u64_at
@@ -2508,9 +2510,121 @@ pub fn classify_int_ty(ctx: view<InterpCtx>, ty: TypeId, out_signed: mut_view<bo
     tk
 }
 
+// T564: arena for bodies that outlive one comptime evaluation. Gen lowering
+// registers the constructor and synthesized `next` as prebuilt bodies on the
+// HirItem (`item.expr`), and the session reuses them after the evaluation;
+// allocating them in the evaluation arena would leave dangling prebuilt
+// bodies once that arena is destroyed. The interner arena lives for the
+// whole compilation, like the session MIR arena.
+fn interp_persistent_arena(ctx: mut_view<InterpCtx>) -> *mut Arena {
+    if ctx.is_comptime && (ctx.thir as usize) != 0 {
+        return unsafe { address_of_mut((*ctx.thir).interner.arena) };
+    }
+    unsafe { address_of_mut(ctx.arena) }
+}
+
+// T564: a `gen fn` body built on demand (comptime evaluation runs before the
+// session lowers generators) still contains Yield terminators; lower it into
+// the state-machine constructor + synthesized `next` exactly as the session
+// does, so comptime iteration runs the same machine as runtime.
+fn interp_lower_gen_if_needed(ctx: mut_view<InterpCtx>, func: *mut HirItem, body: *mut MirBody) {
+    if (func as usize) == 0 || (body as usize) == 0 {
+        return;
+    }
+    if !(unsafe { (*func).is_gen }) || (unsafe { (*body).async_lowered }) {
+        return;
+    }
+    if (ctx.thir as usize) == 0 || (ctx.hir as usize) == 0 || (ctx.interner as usize) == 0 {
+        return;
+    }
+    let mut next_body: *mut MirBody = 0 as *mut MirBody;
+    let gen_arena: *mut Arena = interp_persistent_arena(mut_view(*ctx));
+    let _ = mir_lower_gen_body(
+        unsafe { mut_view(*gen_arena) },
+        func,
+        body,
+        ctx.thir,
+        ctx.hir,
+        ctx.interner,
+        0 as *mut *mut HirItem,
+        unsafe { address_of_mut(next_body) }
+    );
+    if (next_body as usize) != 0 && ctx.is_comptime && (ctx.thir as usize) != 0 {
+        // The session never drop-elaborates the synthesized `next` (gen
+        // lowering builds its state-drop handling in); elaborating it here
+        // diverged from the runtime machine. Only bind const locals, as for
+        // any other comptime callee body.
+        unsafe {
+            interp_bind_const_locals(mut_view(*next_body), view(*ctx.thir));
+        }
+    }
+}
+
+// T564: lower every non-generic `gen fn` before building any comptime callee
+// body, so state-machine layouts (fields on TY_COROUTINE) exist when caller
+// locals holding a generator are sized. Lowering lazily at the constructor
+// call left those locals sized for the empty pre-lowering layout.
+fn interp_prelower_gens(ctx: mut_view<InterpCtx>) {
+    if !ctx.is_comptime || ctx.gens_prelowered {
+        return;
+    }
+    ctx.gens_prelowered = true;
+    if (ctx.hir as usize) == 0 || (ctx.thir as usize) == 0 || (ctx.interner as usize) == 0 {
+        return;
+    }
+    let mut it: *mut HirItem = unsafe { (*ctx.hir).items };
+    while (it as usize) != 0 {
+        let next_it: *mut HirItem = unsafe { (*it).next };
+        let ik = unsafe { (*it).kind };
+        if ik == HIR_ITEM_FN && (unsafe { (*it).is_gen }) && ((unsafe { (*it).generic_params }) as usize) == 0 {
+            let pre: *mut MirBody = mir_prebuilt_get(it as *const HirItem);
+            if (pre as usize) == 0 || !(unsafe { (*pre).async_lowered }) {
+                let gen_arena: *mut Arena = interp_persistent_arena(mut_view(*ctx));
+                let body: *mut MirBody = if (pre as usize) != 0 {
+                    pre
+                } else {
+                    mir_build_fn(
+                        unsafe { mut_view(*gen_arena) },
+                        it,
+                        ctx.thir,
+                        ctx.hir,
+                        ctx.interner,
+                        ctx.db,
+                        0 as *mut MonoEngine
+                    )
+                };
+                if (body as usize) != 0 {
+                    interp_lower_gen_if_needed(mut_view(*ctx), it, body);
+                    interp_finish_built_body(mut_view(*ctx), body);
+                    // T564: record the synthesized items gen lowering inserted
+                    // after `it` so the evaluation can unlink them at its end.
+                    let synth_next: *mut HirItem = unsafe { (*it).next };
+                    if (synth_next as usize) != 0 && synth_next != next_it {
+                        let synth_impl: *mut HirItem = unsafe { (*synth_next).next };
+                        if (synth_impl as usize) != 0 {
+                            let node: *mut InterpPreloweredGen = arena_alloc_raw(mut_view(ctx.arena), size_of<InterpPreloweredGen>(), align_of<InterpPreloweredGen>()) as *mut InterpPreloweredGen;
+                            unsafe {
+                                (*node).func = it;
+                                (*node).next_it = synth_next;
+                                (*node).impl_it = synth_impl;
+                                (*node).next = ctx.prelowered_gens;
+                            }
+                            ctx.prelowered_gens = node;
+                        }
+                    }
+                }
+            }
+        }
+        it = next_it;
+    }
+}
+
 // Drop elaboration and const-local binding of a body built on demand by the evaluation.
 fn interp_finish_built_body(ctx: mut_view<InterpCtx>, body: *mut MirBody) {
     if (ctx.thir as usize) != 0 && (ctx.hir as usize) != 0 && (ctx.interner as usize) != 0 {
+        // Drop elaboration allocates blocks referenced by the body; a prebuilt
+        // gen constructor outlives the evaluation, so allocate persistently.
+        let body_arena = interp_persistent_arena(mut_view(*ctx));
         unsafe {
             mir_drop_elaborate(
                 mut_view(*body),
@@ -2518,7 +2632,7 @@ fn interp_finish_built_body(ctx: mut_view<InterpCtx>, body: *mut MirBody) {
                 view(*ctx.hir),
                 ctx.db,
                 view(*ctx.interner),
-                mut_view(ctx.arena)
+                mut_view(*body_arena)
             );
         }
     }
@@ -2534,6 +2648,14 @@ fn interp_finish_built_body(ctx: mut_view<InterpCtx>, body: *mut MirBody) {
 // generic parameters substituted by the argument types, so size_of<T>, trait dispatch and Drop glue are those of the
 // concrete types). Null when `item` has no body to build.
 pub fn interp_ct_instance_body(ctx: mut_view<InterpCtx>, item: *mut HirItem, args: GenericArgsSlice) -> *mut MirBody {
+    interp_prelower_gens(mut_view(*ctx));
+    // T564: a synthesized gen `next` (or async `poll`) has a prebuilt state-machine
+    // body; rebuilding it from the shared source body would resurrect Yield/Await
+    // terminators. The prebuilt body is already the concrete instance.
+    let pre = mir_prebuilt_get(item as *const HirItem);
+    if (pre as usize) != 0 && (unsafe { (*pre).async_lowered }) {
+        return pre;
+    }
     let mut cur: *mut InterpCtInst = ctx.ct_insts;
     while (cur as usize) != 0 {
         if (unsafe { (*cur).item }) == item && (unsafe { (*cur).argc }) == args.count {
@@ -2565,6 +2687,7 @@ pub fn interp_ct_instance_body(ctx: mut_view<InterpCtx>, item: *mut HirItem, arg
         )
     };
     if (body as usize) != 0 {
+        interp_lower_gen_if_needed(mut_view(*ctx), item, body);
         interp_finish_built_body(mut_view(*ctx), body);
     }
     let rec = arena_alloc_raw(mut_view(ctx.arena), size_of<InterpCtInst>(), align_of<InterpCtInst>()) as *mut InterpCtInst;
@@ -2634,6 +2757,7 @@ pub fn resolve_or_build_mir_body(ctx: mut_view<InterpCtx>, func: *mut HirItem) -
     if (func as usize) == 0 {
         return 0 as *mut MirBody;
     }
+    interp_prelower_gens(mut_view(*ctx));
     let sym_v = unsafe { (*func).symbol.v };
     if (ctx.mir_map as usize) != 0 {
         let cached = unsafe { mir_body_map_get_by_item(view(*ctx.mir_map), func as *const HirItem) };
@@ -2715,6 +2839,7 @@ pub fn resolve_or_build_mir_body(ctx: mut_view<InterpCtx>, func: *mut HirItem) -
     }
 
     if (body as usize) != 0 {
+        interp_lower_gen_if_needed(mut_view(*ctx), func, body);
         interp_finish_built_body(mut_view(*ctx), body);
         if (ctx.mir_map as usize) != 0 {
             unsafe {

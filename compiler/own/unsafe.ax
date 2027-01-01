@@ -220,6 +220,7 @@ use compiler.types.types.TY_TUPLE
 use compiler.types.types.TY_VIEW
 use compiler.types.types.Thir
 use compiler.types.types.capture_at
+use compiler.types.types.ClosureCapture
 use compiler.types.types.mul_usize
 use compiler.types.types.thir_get_expr_method
 use compiler.types.types.thir_get_expr_type
@@ -249,6 +250,9 @@ use compiler.mir.mir.mir_op_at
 use compiler.traits.mono.MonoEngine
 use compiler.mir.builder.mir_build_fn_subst
 use compiler.mir.drop.drop_needs_cache_reset
+use compiler.mir.drop.drop_refill_flag_active
+use compiler.mir.drop.drop_refill_flag_conflict
+use compiler.mir.drop.drop_refill_flag_sym
 use compiler.own.init.own_capture_moves
 use compiler.traits.solver.satisfies_bound
 use compiler.mir.mir.MirTerminator
@@ -7530,6 +7534,18 @@ fn capture_set_inner(env: view<CaptureEnv>, sink: mut_view<DiagSink>, t: *mut Ax
     unsafe {
         (*cap).mode = mode;
         (*cap).ty.v = ty_v;
+        // A capture mode change flips Copy answers for the closure type and for every type
+        // holding it (env aggregates, structs); drop all cached answers.
+        {
+            let mut id_v: u32 = 1u32;
+            while (id_v as usize) <= (*env.thir).interner.len {
+                let ot = capture_ty(view(*env), id_v);
+                if (ot as usize) != 0 {
+                    (*ot).copy_state = 0u8;
+                }
+                id_v = id_v + 1u32;
+            }
+        }
         drop_needs_cache_reset(view(*env.thir));
     }
 }
@@ -9485,6 +9501,12 @@ struct RefillCand {
     flags: *mut u8,
     cap_count: usize,
     active: bool,
+    // T558o: enclosing closures whose capture mode propagation changed to CAP_MUT_VIEW,
+    // with the owner symbol, so a trial rollback restores exactly those.
+    anc: *mut *mut AxType,
+    anc_owner: *mut u32,
+    anc_count: usize,
+    anc_cap: usize,
 }
 
 fn async_expr_has_await(expr: *const HirExpr) -> bool {
@@ -9717,6 +9739,635 @@ fn capture_sync_dups(env: view<CaptureEnv>, sink: mut_view<DiagSink>, src: *cons
     }
 }
 
+
+// T558o: a capture refilled on every normal path but empty if a panic lands between the move and
+// the refill (`MOVED_BY_PANIC`) gets a hidden flag capture under `--panic unwind`: an extra
+// `mut_view<bool>` capture appended after the real captures, pointing at the owner's drop flag
+// for the captured place. T558y: its symbol is the top bit OR the index of the place's entry
+// in the refill flag table next to the type interner (`drop_refill_flag_sym` in mir/drop.ax),
+// keyed by (owner symbol, projection chain), so every closure refilling the same place shares
+// one flag local and different places never do, whatever the owner symbol. The MIR builder
+// resolves it to the flag local (or, in a nested closure, to the enclosing flag capture), and
+// drop elaboration adopts that local as the place's drop flag. The closure body clears it before
+// the move, re-arms it on the refill, and panics at entry when it is clear (the closure counts
+// as used up after a caught panic; SPEC-54 says nothing about this case).
+
+fn capture_flag_index(t: *const AxType, want: u32) -> usize {
+    let n = unsafe { (*t).capture_count };
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { (*capture_at((*t).captures, i)).sym.v }) == want {
+            return i;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+// Rebuilds `t.fn_type` from the capture types and the user parameter types of `def`, after a
+// hidden flag capture was appended or removed (the parameter count changes by one).
+fn capture_rebuild_fn_type(env: view<CaptureEnv>, t: *mut AxType) {
+    let def = unsafe { (*t).def };
+    let n = unsafe { (*t).capture_count };
+    let ft = capture_ty(env, unsafe { (*t).fn_type.v });
+    if (def as usize) == 0 || (ft as usize) == 0 {
+        return;
+    }
+    let mut count: usize = 0;
+    let mut p: *mut HirParam = unsafe { (*def).params };
+    while (p as usize) != 0 {
+        count = count + 1;
+        p = unsafe { (*p).next };
+    }
+    let params = unsafe {
+        arena_alloc_raw(mut_view((*env.thir).interner.arena), mul_usize(if count > 0 { count } else { 1 }, size_of<TypeId>()), align_of<TypeId>()) as *mut TypeId
+    };
+    p = unsafe { (*def).params };
+    let mut i: usize = 0;
+    while (p as usize) != 0 {
+        let ty_v = if i < n {
+            unsafe { (*capture_at((*t).captures, i)).ty.v }
+        } else {
+            unsafe { thir_get_param_type(view(*env.thir), p as *const HirParam).v }
+        };
+        unsafe { (*typeid_at(params, i)).v = ty_v; }
+        p = unsafe { (*p).next };
+        i = i + 1;
+    }
+    let r_v = unsafe { (*ft).ret_type.v };
+    let f = unsafe { intern_fn_ty(mut_view((*env.thir).interner), false, StrId { v: 0u32 }, params, count, TypeId { v: r_v }) };
+    unsafe {
+        (*t).fn_type.v = f.v;
+        thir_set_item_type(mut_view(*env.thir), def, TypeId { v: f.v });
+    }
+}
+
+fn capture_append_flag(env: view<CaptureEnv>, t: *mut AxType, flag_sym: u32) {
+    let n = unsafe { (*t).capture_count };
+    if capture_flag_index(t as *const AxType, flag_sym) < n {
+        return;
+    }
+    let def = unsafe { (*t).def };
+    let bool_v = unsafe { (*env.thir).interner.t_bool.v };
+    let flag_ty = unsafe { intern_view_ty(mut_view((*env.thir).interner), TypeId { v: bool_v }, true) };
+    let caps = unsafe {
+        arena_alloc_raw(mut_view((*env.thir).interner.arena), mul_usize(n + 1, size_of<ClosureCapture>()), align_of<ClosureCapture>()) as *mut ClosureCapture
+    };
+    let mut i: usize = 0;
+    while i < n {
+        let src = unsafe { capture_at((*t).captures, i) };
+        let dst = unsafe { capture_at(caps, i) };
+        unsafe {
+            (*dst).sym.v = (*src).sym.v;
+            (*dst).mode = (*src).mode;
+            (*dst).ty.v = (*src).ty.v;
+        }
+        i = i + 1;
+    }
+    let slot = unsafe { capture_at(caps, n) };
+    unsafe {
+        (*slot).sym.v = flag_sym;
+        (*slot).mode = CAP_MUT_VIEW;
+        (*slot).ty.v = flag_ty.v;
+        (*t).captures = caps;
+        (*t).capture_count = n + 1;
+    }
+    // The matching parameter of the lifted function, inserted after the real captures and
+    // before the user parameters (once per definition; duplicate closure types share it).
+    if (def as usize) != 0 {
+        let want = flag_sym;
+        let mut present = false;
+        let mut p: *mut HirParam = unsafe { (*def).params };
+        while (p as usize) != 0 {
+            if (unsafe { (*p).symbol.v }) == want {
+                present = true;
+            }
+            p = unsafe { (*p).next };
+        }
+        if !present {
+            let hp = unsafe {
+                arena_alloc_raw(mut_view((*env.thir).interner.arena), size_of<HirParam>(), align_of<HirParam>()) as *mut HirParam
+            };
+            unsafe {
+                (*hp).attrs = 0 as *mut HirAttr;
+                (*hp).span.file.v = (*def).span.file.v;
+                (*hp).span.start = (*def).span.start;
+                (*hp).span.end = (*def).span.end;
+                (*hp).is_mut = true;
+                (*hp).is_comptime = false;
+                (*hp).name.v = 0u32;
+                (*hp).symbol.v = want;
+                (*hp).ty = 0 as *mut HirType;
+                (*hp).next = 0 as *mut HirParam;
+                thir_set_param_type(mut_view(*env.thir), hp as *const HirParam, TypeId { v: flag_ty.v });
+            }
+            if n == 0 {
+                let defm = def as *mut HirItem;
+                unsafe {
+                    (*hp).next = (*defm).params;
+                    (*defm).params = hp;
+                }
+            } else {
+                let mut q: *mut HirParam = unsafe { (*def).params };
+                let mut k: usize = 1;
+                while k < n && (q as usize) != 0 && (unsafe { (*q).next } as usize) != 0 {
+                    q = unsafe { (*q).next };
+                    k = k + 1;
+                }
+                if (q as usize) != 0 {
+                    unsafe {
+                        (*hp).next = (*q).next;
+                        (*q).next = hp;
+                    }
+                }
+            }
+        }
+    }
+    capture_rebuild_fn_type(env, t);
+    unsafe { drop_needs_cache_reset(view(*env.thir)); }
+}
+
+fn capture_remove_flag(env: view<CaptureEnv>, t: *mut AxType, flag_sym: u32) {
+    let n = unsafe { (*t).capture_count };
+    let idx = capture_flag_index(t as *const AxType, flag_sym);
+    if idx >= n {
+        return;
+    }
+    let def = unsafe { (*t).def };
+    let caps = unsafe {
+        arena_alloc_raw(mut_view((*env.thir).interner.arena), mul_usize(if n > 1 { n - 1 } else { 1 }, size_of<ClosureCapture>()), align_of<ClosureCapture>()) as *mut ClosureCapture
+    };
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < n {
+        if i != idx {
+            let src = unsafe { capture_at((*t).captures, i) };
+            let dst = unsafe { capture_at(caps, j) };
+            unsafe {
+                (*dst).sym.v = (*src).sym.v;
+                (*dst).mode = (*src).mode;
+                (*dst).ty.v = (*src).ty.v;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    unsafe {
+        (*t).captures = caps;
+        (*t).capture_count = n - 1;
+    }
+    if (def as usize) != 0 {
+        let want = flag_sym;
+        let mut prev: *mut HirParam = 0 as *mut HirParam;
+        let mut p: *mut HirParam = unsafe { (*def).params };
+        while (p as usize) != 0 {
+            if (unsafe { (*p).symbol.v }) == want {
+                let nxt: *mut HirParam = unsafe { (*p).next };
+                if (prev as usize) == 0 {
+                    let defm = def as *mut HirItem;
+                    unsafe { (*defm).params = nxt; }
+                } else {
+                    unsafe { (*prev).next = nxt; }
+                }
+                break;
+            }
+            prev = p;
+            p = unsafe { (*p).next };
+        }
+    }
+    capture_rebuild_fn_type(env, t);
+    unsafe { drop_needs_cache_reset(view(*env.thir)); }
+}
+
+// Applies the same flag append/removal to duplicate closure types of the same definition, so
+// `capture_sync_dups` (which requires equal capture counts) keeps working.
+fn capture_flag_sync_dups(env: view<CaptureEnv>, t: *mut AxType, flag_sym: u32, add: bool) {
+    let def = unsafe { (*t).def };
+    let mut id_v: u32 = 1u32;
+    while (id_v as usize) <= (unsafe { (*env.thir).interner.len }) {
+        let other = capture_ty(env, id_v);
+        if (other as usize) != (t as usize) && capture_is_closure(other) &&
+           (unsafe { (*other).def as usize }) == (def as usize) {
+            if add {
+                capture_append_flag(env, other, flag_sym);
+            } else {
+                capture_remove_flag(env, other, flag_sym);
+            }
+        }
+        id_v = id_v + 1u32;
+    }
+}
+
+
+// T558o: a nested closure's flag capture must reach the ultimate owner. When the enclosing
+// closure captures the same variable by view/mut_view, it gains the flag capture too (its body
+// then resolves the flag symbol to that parameter), recursively outward. An enclosing closure
+// that owns the variable needs none: the flag local is created in its body and adopted there.
+// The span covering a block's statements (the block and statement spans are only their
+// leading tokens, so walk every nested expression).
+fn capture_span_widen(start_out: mut_view<u32>, end_out: mut_view<u32>, file_out: mut_view<u32>, sp: Span) {
+    if sp.file.v == 0u32 {
+        return;
+    }
+    if *file_out == 0u32 || (sp.start) < *start_out {
+        *start_out = sp.start;
+    }
+    if sp.end > *end_out {
+        *end_out = sp.end;
+    }
+    *file_out = sp.file.v;
+}
+
+fn capture_expr_span(e: *const HirExpr, start_out: mut_view<u32>, end_out: mut_view<u32>, file_out: mut_view<u32>, depth: usize) {
+    if (e as usize) == 0 || depth > 64 {
+        return;
+    }
+    let mut cur: *const HirExpr = e;
+    while (cur as usize) != 0 {
+        unsafe {
+            capture_span_widen(mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), (*cur).span);
+            if ((*cur).block as usize) != 0 {
+                capture_block_span((*cur).block as *const HirBlock, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            }
+            capture_expr_span((*cur).elems as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).count_expr as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).cond as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).else_branch as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).iter as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).inner as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).body as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).start_expr as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).end_expr as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).left as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).right as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).base as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).callee as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).args as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).receiver as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*cur).index_arg as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            let mut fi = (*cur).fields;
+            while (fi as usize) != 0 {
+                capture_expr_span((*fi).expr as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+                fi = (*fi).next;
+            }
+            let mut arm = (*cur).arms;
+            while (arm as usize) != 0 {
+                capture_expr_span((*arm).guard as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+                capture_expr_span((*arm).body as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+                arm = (*arm).next;
+            }
+            cur = (*cur).next as *const HirExpr;
+        }
+    }
+}
+
+fn capture_block_span(blk: *const HirBlock, start_out: mut_view<u32>, end_out: mut_view<u32>, file_out: mut_view<u32>, depth: usize) {
+    if (blk as usize) == 0 || depth > 64 {
+        return;
+    }
+    unsafe { capture_span_widen(mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), (*blk).span); }
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        unsafe {
+            capture_span_widen(mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), (*st).span);
+            capture_expr_span((*st).expr as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*st).left as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            capture_expr_span((*st).right as *const HirExpr, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            if ((*st).else_block as usize) != 0 {
+                capture_block_span((*st).else_block as *const HirBlock, mut_view(*start_out), mut_view(*end_out), mut_view(*file_out), depth + 1);
+            }
+            st = (*st).next;
+        }
+    }
+}
+
+fn capture_propagate_flag(env: view<CaptureEnv>, sink: mut_view<DiagSink>, inner: *mut AxType, owner_v: u32, flag_sym: u32, has_dup_defs: bool, to_view: bool, cand: *mut RefillCand) {
+    let mut cur: *mut AxType = inner;
+    let mut guard: usize = 0;
+    while guard < 64 {
+        guard = guard + 1;
+        let cur_def = unsafe { (*cur).def };
+        if (cur_def as usize) == 0 {
+            return;
+        }
+        // The definition span covers only the closure signature; containment uses body spans.
+        let cur_body = unsafe { (*cur_def).body };
+        if (cur_body as usize) == 0 {
+            return;
+        }
+        let mut cs: u32 = 0u32;
+        let mut ce: u32 = 0u32;
+        let mut cf: u32 = 0u32;
+        capture_block_span(cur_body as *const HirBlock, mut_view(cs), mut_view(ce), mut_view(cf), 0);
+        let mut best: *mut AxType = 0 as *mut AxType;
+        let mut best_len: u32 = 0xFFFFFFFFu32;
+        let mut best_idx: usize = 0;
+        let mut id_v: u32 = 1u32;
+        while (id_v as usize) <= (unsafe { (*env.thir).interner.len }) {
+            let t = capture_ty(env, id_v);
+            if (t as usize) != (cur as usize) && capture_is_closure(t) {
+                let def = unsafe { (*t).def };
+                let def_body = if (def as usize) != 0 { unsafe { (*def).body } } else { 0 as *mut HirBlock };
+                let mut ds: u32 = 0u32;
+                let mut de: u32 = 0u32;
+                let mut df2: u32 = 0u32;
+                if (def_body as usize) != 0 {
+                    capture_block_span(def_body as *const HirBlock, mut_view(ds), mut_view(de), mut_view(df2), 0);
+                }
+                if (def as usize) != 0 && (def as usize) != (cur_def as usize) && (def_body as usize) != 0 &&
+                   df2 == cf && ds <= cs && ce <= de && (de - ds) < best_len {
+                    let has_flag = capture_flag_index(t as *const AxType, flag_sym) < (unsafe { (*t).capture_count });
+                    // On a later pass the flag capture may already be present while the mode
+                    // was raised back to CAP_MOVE; propagation must still lower the mode.
+                    if to_view || has_flag {
+                        // The enclosing capture of the same variable may carry a different
+                        // symbol (the outer parameter vs the owner local); match by the
+                        // capture parameter name as well.
+                        let mut want_name: u32 = 0u32;
+                        let cn = unsafe { (*cur).capture_count };
+                        let mut ci: usize = 0;
+                        while ci < cn {
+                            if (unsafe { (*capture_at((*cur).captures, ci)).sym.v }) == owner_v {
+                                let mut pp: *mut HirParam = unsafe { (*cur_def).params };
+                                let mut pk: usize = 0;
+                                while (pp as usize) != 0 && pk < ci {
+                                    pp = unsafe { (*pp).next };
+                                    pk = pk + 1;
+                                }
+                                if (pp as usize) != 0 {
+                                    want_name = unsafe { (*pp).name.v };
+                                }
+                            }
+                            ci = ci + 1;
+                        }
+                        let n = unsafe { (*t).capture_count };
+                        let mut i: usize = 0;
+                        let mut hit = false;
+                        let mut hit_idx: usize = 0;
+                        while i < n {
+                            let cap = unsafe { capture_at((*t).captures, i) };
+                            let mut name_hit = false;
+                            if true {
+                                let mut pp: *mut HirParam = unsafe { (*def).params };
+                                let mut pk: usize = 0;
+                                while (pp as usize) != 0 && pk < i {
+                                    pp = unsafe { (*pp).next };
+                                    pk = pk + 1;
+                                }
+                                name_hit = (pp as usize) != 0 && ((want_name != 0u32 && (unsafe { (*pp).name.v }) == want_name) || (unsafe { (*pp).symbol.v }) == owner_v);
+                            }
+                            if (unsafe { (*cap).sym.v }) == owner_v || name_hit {
+                                hit = true;
+                                hit_idx = i;
+                            }
+                            i = i + 1;
+                        }
+                        if hit {
+                            best = t;
+                            best_idx = hit_idx;
+                            best_len = de - ds;
+                        }
+                    }
+                }
+            }
+            id_v = id_v + 1u32;
+        }
+        if (best as usize) == 0 {
+            return;
+        }
+        if to_view {
+            let cap = unsafe { capture_at((*best).captures, best_idx) };
+            if (unsafe { (*cap).mode }) == CAP_MOVE {
+                // The enclosing body lends the variable to the inner closure; its capture
+                // parameter becomes mut even though the body never assigns it directly.
+                let def2 = unsafe { (*best).def };
+                let mut pp: *mut HirParam = unsafe { (*def2).params };
+                let mut pk: usize = 0;
+                while (pp as usize) != 0 && pk < best_idx {
+                    pp = unsafe { (*pp).next };
+                    pk = pk + 1;
+                }
+                if (pp as usize) != 0 {
+                    unsafe { (*pp).is_mut = true; }
+                }
+                capture_set_trial(env, mut_view(*sink), best, best_idx, CAP_MUT_VIEW);
+                if (cand as usize) != 0 {
+                    unsafe {
+                        if (*cand).anc_count >= (*cand).anc_cap {
+                            let new_cap = if (*cand).anc_cap == 0 { 4 } else { (*cand).anc_cap * 2 };
+                            let nb = heap_alloc(mul_usize(new_cap, size_of<*mut AxType>()), align_of<*mut AxType>()) as *mut *mut AxType;
+                            let ob = heap_alloc(mul_usize(new_cap, size_of<u32>()), align_of<u32>()) as *mut u32;
+                            let mut ai: usize = 0;
+                            while ai < (*cand).anc_count {
+                                *(((nb as usize) + mul_usize(ai, size_of<*mut AxType>())) as *mut *mut AxType) =
+                                    *((((*cand).anc as usize) + mul_usize(ai, size_of<*mut AxType>())) as *const *mut AxType);
+                                *(((ob as usize) + (ai << 2)) as *mut u32) = *((((*cand).anc_owner as usize) + (ai << 2)) as *const u32);
+                                ai = ai + 1;
+                            }
+                            (*cand).anc = nb;
+                            (*cand).anc_owner = ob;
+                            (*cand).anc_cap = new_cap;
+                        }
+                        *((((*cand).anc as usize) + mul_usize((*cand).anc_count, size_of<*mut AxType>())) as *mut *mut AxType) = best;
+                        *((((*cand).anc_owner as usize) + ((*cand).anc_count << 2)) as *mut u32) = owner_v;
+                        (*cand).anc_count = (*cand).anc_count + 1;
+                    }
+                }
+            }
+            capture_append_flag(env, best, flag_sym);
+            capture_flag_sync_dups(env, best, flag_sym, true);
+            capture_sync_dups(env, mut_view(*sink), best as *const AxType);
+        } else {
+            capture_remove_flag(env, best, flag_sym);
+            capture_flag_sync_dups(env, best, flag_sym, false);
+            // Restore the mode only if this candidate's propagation changed it.
+            if (cand as usize) != 0 {
+                let mut ai: usize = 0;
+                let mut recorded = false;
+                while ai < (unsafe { (*cand).anc_count }) {
+                    let at = unsafe { *((((*cand).anc as usize) + mul_usize(ai, size_of<*mut AxType>())) as *const *mut AxType) };
+                    let ao = unsafe { *((((*cand).anc_owner as usize) + (ai << 2)) as *const u32) };
+                    if (at as usize) == (best as usize) && ao == owner_v {
+                        recorded = true;
+                    }
+                    ai = ai + 1;
+                }
+                if recorded {
+                    capture_set_trial(env, mut_view(*sink), best, best_idx, CAP_MOVE);
+                    let def2 = unsafe { (*best).def };
+                    let mut pp: *mut HirParam = unsafe { (*def2).params };
+                    let mut pk: usize = 0;
+                    while (pp as usize) != 0 && pk < best_idx {
+                        pp = unsafe { (*pp).next };
+                        pk = pk + 1;
+                    }
+                    if (pp as usize) != 0 {
+                        unsafe { (*pp).is_mut = false; }
+                    }
+                }
+            }
+        }
+        capture_sync(env, best);
+        capture_sync_dups(env, mut_view(*sink), best as *const AxType);
+        cur = best;
+    }
+}
+
+// T558x: the distinct places of one captured variable a closure refills, as projection
+// chains (field name ids / tuple indices) rooted at the owner symbol, in scan order.
+// One hidden flag guards each place; overlapping places (one a prefix of another),
+// more than 16 places, or a chain deeper than 32 cannot be guarded and the refill form
+// is refused (capture stays CAP_MOVE). T558y: the same refusal covers a place that
+// overlaps a place another applied closure refills (`drop_refill_flag_conflict`).
+struct RefillPlaces {
+    owner_v: u32,
+    count: usize,
+    bad: bool,
+    lens: [16]usize,
+    elems: [512]u32,
+}
+
+fn refill_places_add(ctx: mut_view<RefillPlaces>, left: *const HirExpr) {
+    let mut chain: [32]u32 = [0u32; 32];
+    let mut depth: usize = 0;
+    let mut cur: *const HirExpr = left;
+    while (cur as usize) != 0 {
+        let k = unsafe { (*cur).kind };
+        if k == HIR_EXPR_FIELD || k == HIR_EXPR_TUPLE_INDEX {
+            if depth >= 32 {
+                ctx.bad = true;
+                return;
+            }
+            chain[depth] = if k == HIR_EXPR_FIELD {
+                (unsafe { (*cur).name.v }) + 1u32
+            } else {
+                (unsafe { (*cur).tuple_index }) + 0x40000000u32
+            };
+            depth = depth + 1;
+            cur = unsafe { (*cur).base as *const HirExpr };
+        } else {
+            break;
+        }
+    }
+    if (cur as usize) == 0 || (unsafe { (*cur).kind }) != HIR_EXPR_PATH ||
+       (unsafe { (*cur).path.symbol.v }) != ctx.owner_v {
+        return;
+    }
+    // Root-to-leaf order.
+    let mut elems: [32]u32 = [0u32; 32];
+    let mut i: usize = 0;
+    while i < depth {
+        elems[i] = chain[depth - 1 - i];
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < ctx.count {
+        let jl = ctx.lens[j];
+        let mut common: usize = 0;
+        while common < depth && common < jl && ctx.elems[j * 32 + common] == elems[common] {
+            common = common + 1;
+        }
+        if common == depth && common == jl {
+            return;
+        }
+        if common == depth || common == jl {
+            ctx.bad = true;
+            return;
+        }
+        j = j + 1;
+    }
+    if ctx.count >= 16 {
+        ctx.bad = true;
+        return;
+    }
+    ctx.lens[ctx.count] = depth;
+    i = 0;
+    while i < depth {
+        ctx.elems[ctx.count * 32 + i] = elems[i];
+        i = i + 1;
+    }
+    ctx.count = ctx.count + 1;
+}
+
+fn refill_places_expr(ctx: mut_view<RefillPlaces>, e: *const HirExpr, depth: usize) {
+    if (e as usize) == 0 || depth > 64 {
+        return;
+    }
+    let mut cur: *const HirExpr = e;
+    while (cur as usize) != 0 {
+        unsafe {
+            if ((*cur).block as usize) != 0 {
+                refill_places_block(mut_view(*ctx), (*cur).block as *const HirBlock, depth + 1);
+            }
+            refill_places_expr(mut_view(*ctx), (*cur).elems as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).count_expr as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).cond as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).else_branch as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).iter as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).inner as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).body as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).start_expr as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).end_expr as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).left as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).right as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).base as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).callee as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).args as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).receiver as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*cur).index_arg as *const HirExpr, depth + 1);
+            let mut fi = (*cur).fields;
+            while (fi as usize) != 0 {
+                refill_places_expr(mut_view(*ctx), (*fi).expr as *const HirExpr, depth + 1);
+                fi = (*fi).next;
+            }
+            let mut arm = (*cur).arms;
+            while (arm as usize) != 0 {
+                refill_places_expr(mut_view(*ctx), (*arm).guard as *const HirExpr, depth + 1);
+                refill_places_expr(mut_view(*ctx), (*arm).body as *const HirExpr, depth + 1);
+                arm = (*arm).next;
+            }
+            cur = (*cur).next as *const HirExpr;
+        }
+    }
+}
+
+fn refill_places_block(ctx: mut_view<RefillPlaces>, blk: *const HirBlock, depth: usize) {
+    if (blk as usize) == 0 || depth > 64 {
+        return;
+    }
+    let mut st: *mut HirStmt = unsafe { (*blk).stmts };
+    while (st as usize) != 0 {
+        unsafe {
+            if (*st).kind == HIR_STMT_ASSIGN && ((*st).left as usize) != 0 {
+                refill_places_add(mut_view(*ctx), (*st).left as *const HirExpr);
+            }
+            refill_places_expr(mut_view(*ctx), (*st).expr as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*st).left as *const HirExpr, depth + 1);
+            refill_places_expr(mut_view(*ctx), (*st).right as *const HirExpr, depth + 1);
+            if ((*st).else_block as usize) != 0 {
+                refill_places_block(mut_view(*ctx), (*st).else_block as *const HirBlock, depth + 1);
+            }
+            st = (*st).next;
+        }
+    }
+}
+
+fn refill_scan_places(t: *mut AxType, owner_v: u32) -> RefillPlaces {
+    let mut ctx = RefillPlaces {
+        owner_v: owner_v,
+        count: 0,
+        bad: false,
+        lens: [0; 16],
+        elems: [0u32; 512],
+    };
+    let def = unsafe { (*t).def };
+    if (def as usize) != 0 && (unsafe { (*def).body as usize }) != 0 {
+        refill_places_block(mut_view(ctx), unsafe { (*def).body as *const HirBlock }, 0);
+    }
+    ctx
+}
+
+
 fn refill_apply_cand(
     env: view<CaptureEnv>,
     sink: mut_view<DiagSink>,
@@ -9731,9 +10382,73 @@ fn refill_apply_cand(
     let mut changed = false;
     let mut i: usize = 0;
     while i < n {
-        if (unsafe { *(flags + i) }) != 0u8 {
+        let fl = unsafe { *(flags + i) };
+        if fl != 0u8 {
+            let owner_v = unsafe { (*capture_at((*t).captures, i)).sym.v };
+            // T558x: one hidden flag per guarded place of this variable.
+            let places = if fl == 2u8 {
+                refill_scan_places(t, owner_v)
+            } else {
+                RefillPlaces { owner_v: owner_v, count: 0, bad: false, lens: [0; 16], elems: [0u32; 512] }
+            };
+            let np = if places.count == 0 { 1 } else { places.count };
+            if to_view && fl == 2u8 {
+                // Unguardable refill form: leave the capture CAP_MOVE so the ordinary
+                // move-out refusal reports it, as before T558o. T558y: that includes a
+                // place overlapping one another applied closure refills (whole variable
+                // here, a member there), which no pair of flags can describe.
+                let mut bad = places.bad;
+                let mut pi: usize = 0;
+                while pi < np && !bad {
+                    let elems_ptr: *const u32 = unsafe { address_of(places.elems[pi * 32]) };
+                    let len = if places.count == 0 { 0 } else { places.lens[pi] };
+                    if drop_refill_flag_conflict(unsafe { view(*env.thir) }, owner_v, elems_ptr, len) ||
+                       drop_refill_flag_sym(unsafe { view(*env.thir) }, owner_v, elems_ptr, len) == 0u32 {
+                        bad = true;
+                    }
+                    pi = pi + 1;
+                }
+                if bad {
+                    i = i + 1;
+                    continue;
+                }
+            }
             capture_set_trial(env, mut_view(*sink), t, i, target);
             changed = true;
+            if fl == 2u8 {
+                let mut pi: usize = 0;
+                while pi < np {
+                    let elems_ptr: *const u32 = unsafe { address_of(places.elems[pi * 32]) };
+                    let len = if places.count == 0 { 0 } else { places.lens[pi] };
+                    // T558y: the table gives this place its one flag symbol, the same
+                    // in every closure refilling it, however many places each refills.
+                    let flag_sym = drop_refill_flag_sym(unsafe { view(*env.thir) }, owner_v, elems_ptr, len);
+                    if flag_sym != 0u32 {
+                        if to_view {
+                            let present = capture_flag_index(t as *const AxType, flag_sym) < (unsafe { (*t).capture_count });
+                            if !present {
+                                drop_refill_flag_active(unsafe { view(*env.thir) }, flag_sym, true);
+                            }
+                            capture_append_flag(env, t, flag_sym);
+                            if has_dup_defs {
+                                capture_flag_sync_dups(env, t, flag_sym, true);
+                            }
+                            capture_propagate_flag(env, mut_view(*sink), t, owner_v, flag_sym, has_dup_defs, true, cand as *mut RefillCand);
+                        } else {
+                            let present = capture_flag_index(t as *const AxType, flag_sym) < (unsafe { (*t).capture_count });
+                            capture_propagate_flag(env, mut_view(*sink), t, owner_v, flag_sym, has_dup_defs, false, cand as *mut RefillCand);
+                            capture_remove_flag(env, t, flag_sym);
+                            if has_dup_defs {
+                                capture_flag_sync_dups(env, t, flag_sym, false);
+                            }
+                            if present {
+                                drop_refill_flag_active(unsafe { view(*env.thir) }, flag_sym, false);
+                            }
+                        }
+                    }
+                    pi = pi + 1;
+                }
+            }
         }
         i = i + 1;
     }
@@ -9809,7 +10524,10 @@ fn refill_find_captures(
                     unsafe { *(flags + i) = 1u8; }
                     count = count + 1;
                 } else if mv == MOVED_BY_PANIC {
-                    capture_note_unwind(env, def, i);
+                    // T558o: refilled on every normal path; under `--panic unwind` the hidden
+                    // flag capture makes the empty window safe, so it is refillable too.
+                    unsafe { *(flags + i) = 2u8; }
+                    count = count + 1;
                 }
             }
             i = i + 1;
@@ -9862,7 +10580,6 @@ fn refill_check_fn(
     let saved_bd = c.block_depth;
     let saved_ud = c.unsafe_depth;
     let saved_sc = c.esc_in_scope;
-
     refill_reset_caches(mut_view(*c));
     unsafe_check_item(mut_view(*c), f);
 
@@ -10024,8 +10741,38 @@ fn capture_try_refills(c: mut_view<UnsafeChecker>) {
         }
 
         // Rule 1 (Own first): if the function is accepted with CAP_MOVE, it is finished.
+        // Exception (T558o): a candidate closure inside `encl` that captures a variable `encl`
+        // itself captures may, once refilled, turn `encl` into a FnMut closure through flag
+        // propagation; the enclosing body accepting the once-only form does not finish it.
         let r0 = refill_check_fn(mut_view(*c), encl, view(all_clos));
-        if r0.total == 0 {
+        let mut escapes = false;
+        if r0.total == 0 && cand_ids.len > 0 {
+            let mut ei: usize = 0;
+            while ei < unique_clos.len && !escapes {
+                let et = capture_ty(view(env), small_u32_get(view(unique_clos), ei));
+                if (et as usize) != 0 && (unsafe { (*et).def as usize }) == (encl as usize) {
+                    let mut ci2: usize = 0;
+                    while ci2 < cand_ids.len && !escapes {
+                        let ct2 = capture_ty(view(env), small_u32_get(view(cand_ids), ci2));
+                        let mut a: usize = 0;
+                        while a < (unsafe { (*ct2).capture_count }) && !escapes {
+                            let mut b: usize = 0;
+                            while b < (unsafe { (*et).capture_count }) {
+                                if (unsafe { (*capture_at((*ct2).captures, a)).sym.v }) ==
+                                   (unsafe { (*capture_at((*et).captures, b)).sym.v }) {
+                                    escapes = true;
+                                }
+                                b = b + 1;
+                            }
+                            a = a + 1;
+                        }
+                        ci2 = ci2 + 1;
+                    }
+                }
+                ei = ei + 1;
+            }
+        }
+        if r0.total == 0 && !escapes {
             small_u32_free(mut_view(all_clos));
             small_u32_free(mut_view(cand_ids));
             continue;
@@ -10051,6 +10798,10 @@ fn capture_try_refills(c: mut_view<UnsafeChecker>) {
                     (*dst).flags = flags;
                     (*dst).cap_count = cc;
                     (*dst).active = true;
+                    (*dst).anc = 0 as *mut *mut AxType;
+                    (*dst).anc_owner = 0 as *mut u32;
+                    (*dst).anc_count = 0;
+                    (*dst).anc_cap = 0;
                 }
                 m = m + 1;
             }

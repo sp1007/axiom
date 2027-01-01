@@ -1,0 +1,1171 @@
+// Axiom Compiler — ELF64 ET_DYN linker (compiler/link/elf_dyn, T659)
+// SPEC-82 AXS-ELFD-001..004, -016..018, -022..027, -029, -031.
+// Links a loaded LinkerContext (merged sections, globals, COFF relocs)
+// into a PIE executable or shared object at relative base 0: PT_PHDR /
+// PT_INTERP (PIE), PT_LOAD R/RX/RW, PT_DYNAMIC, PT_GNU_RELRO (full RELRO
+// unless lazy), PT_GNU_STACK, .dynsym/.gnu.hash/.dynstr, .rela.dyn
+// (RELATIVE first), .rela.plt JUMP_SLOT, .plt/.got/.got.plt.
+// Undefined referenced symbols become imports; defined @export symbols
+// (from .drectve "export:name") become dynamic exports. Absolute relocs
+// into read-only sections are refused (AXS-ELFD-018, default-deny via
+// textrel_check_sym); in writable sections they become RELATIVE/R_X86_64_64.
+module compiler.link.elf_dyn
+
+use std.core.host.heap_alloc
+use std.core.host.heap_free
+use compiler.obj.coff.CoffBuf
+use compiler.obj.coff.coff_buf_new
+use compiler.obj.coff.coff_buf_clear
+use compiler.obj.coff.coff_buf_free
+use compiler.obj.coff.coff_buf_put_u8
+use compiler.obj.coff.coff_buf_put_u16
+use compiler.obj.coff.coff_buf_put_u32
+use compiler.obj.coff.coff_buf_put_u64
+use compiler.obj.coff.coff_buf_put_bytes
+use compiler.obj.coff.coff_write_u32_le
+use compiler.obj.coff.coff_write_u64_le
+use compiler.obj.coff.coff_mul_usize
+use compiler.obj.coff.cstr_len
+use compiler.obj.coff.IMAGE_SCN_CNT_CODE
+use compiler.obj.coff.IMAGE_SCN_CNT_INITIALIZED_DATA
+use compiler.obj.coff.IMAGE_SCN_CNT_UNINITIALIZED_DATA
+use compiler.obj.coff.IMAGE_SCN_MEM_EXECUTE
+use compiler.obj.coff.IMAGE_SCN_MEM_WRITE
+use compiler.obj.coff.IMAGE_SCN_MEM_DISCARDABLE
+use compiler.obj.coff.IMAGE_SCN_LNK_INFO
+use compiler.obj.coff.IMAGE_SCN_LNK_REMOVE
+use compiler.obj.coff.IMAGE_REL_AMD64_ADDR64
+use compiler.obj.coff.IMAGE_REL_AMD64_ADDR32
+use compiler.obj.coff.IMAGE_REL_AMD64_ADDR32NB
+use compiler.obj.coff.IMAGE_REL_AMD64_REL32
+use compiler.link.pe.LinkerContext
+use compiler.link.pe.MergedSection
+use compiler.link.pe.PeReloc
+use compiler.link.pe.pe_section_align_from_chars
+use compiler.link.pe.pe_cstr_cmp
+use compiler.link.pe.merged_section_name_ptr
+use compiler.link.pe.linker_section_at
+use compiler.link.pe.linker_global_at
+use compiler.link.pe.linker_reloc_at
+use compiler.link.pe.linker_find_global
+use compiler.link.pe.IMAGE_REL_AMD64_SECREL
+use compiler.link.pe.IMAGE_REL_AMD64_REL32_5
+use compiler.link.linker.linker_report_diag
+use compiler.link.linker.linker_report_undefined_symbol
+use compiler.diag.code.AX_LINK_BAD_OBJECT
+use compiler.diag.emitter.DiagSink
+use compiler.obj.elf_dyn.ELFDYN_OK
+use compiler.obj.elf_dyn.STB_GLOBAL
+use compiler.obj.elf_dyn.STT_FUNC
+use compiler.obj.elf_dyn.STT_OBJECT
+use compiler.obj.elf_dyn.STV_DEFAULT
+use compiler.obj.elf_dyn.R_X86_64_64
+use compiler.obj.elf_dyn.R_X86_64_RELATIVE
+use compiler.obj.elf_dyn.R_X86_64_GLOB_DAT
+use compiler.obj.elf_dyn.R_X86_64_COPY
+use compiler.obj.elf_dyn.R_X86_64_JUMP_SLOT
+use compiler.obj.elf_dyn.DT_NEEDED
+use compiler.obj.elf_dyn.DT_PLTRELSZ
+use compiler.obj.elf_dyn.DT_PLTGOT
+use compiler.obj.elf_dyn.DT_STRTAB
+use compiler.obj.elf_dyn.DT_SYMTAB
+use compiler.obj.elf_dyn.DT_RELA
+use compiler.obj.elf_dyn.DT_RELASZ
+use compiler.obj.elf_dyn.DT_RELAENT
+use compiler.obj.elf_dyn.DT_STRSZ
+use compiler.obj.elf_dyn.DT_SYMENT
+use compiler.obj.elf_dyn.DT_SONAME
+use compiler.obj.elf_dyn.DT_PLTREL
+use compiler.obj.elf_dyn.DT_JMPREL
+use compiler.obj.elf_dyn.DT_GNU_HASH
+use compiler.obj.elf_dyn.DT_RELACOUNT
+use compiler.obj.elf_dyn.DT_NULL
+use compiler.obj.elf_dyn.PT_LOAD
+use compiler.obj.elf_dyn.PT_DYNAMIC
+use compiler.obj.elf_dyn.PT_INTERP
+use compiler.obj.elf_dyn.PT_PHDR
+use compiler.obj.elf_dyn.PF_R
+use compiler.obj.elf_dyn.PF_W
+use compiler.obj.elf_dyn.PF_X
+use compiler.obj.elf_dyn.gnu_hash
+use compiler.obj.elf_dyn.dynstr_init
+use compiler.obj.elf_dyn.dynstr_add
+use compiler.obj.elf_dyn.dynsym_put
+use compiler.obj.elf_dyn.dynsym_put_undef
+use compiler.obj.elf_dyn.gnu_hash_put
+use compiler.obj.elf_dyn.dynamic_put
+use compiler.obj.elf_dyn.dynamic_put_relro
+use compiler.obj.elf_dyn.rela_put
+use compiler.obj.elf_dyn.textrel_check_sym
+use compiler.obj.elf_dyn.got_put_slot
+use compiler.obj.elf_dyn.got_plt_put_header
+use compiler.obj.elf_dyn.plt_put_resolver
+use compiler.obj.elf_dyn.plt_put_entry
+use compiler.obj.elf_dyn.phdr_put
+use compiler.obj.elf_dyn.relro_phdr_put
+use compiler.obj.elf_dyn.gnu_stack_phdr_put
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+pub struct ElfDynOptions {
+    pub pie: bool,
+    pub lazy: bool,
+    pub soname: *const u8,
+    pub needed: *const *const u8,
+    pub needed_count: usize,
+    pub entry_name: *const u8,
+    // Defined dynamic symbols of the DT_NEEDED libraries (name + STT_* type),
+    // read from their .dynsym by the driver (T659a). A PIE import none of
+    // them defines is an undefined-symbol error, as in a static link; the
+    // type tells a data reference (GOT load) from a call (PLT).
+    pub known: *const *const u8,
+    pub known_types: *const u8,
+    pub known_sizes: *const u64,
+    pub known_count: usize,
+    // @export names from .drectve when the driver could read them; when
+    // export_known, only these globals are exported (T659a).
+    pub exports: *const *const u8,
+    pub export_count: usize,
+    pub export_known: bool,
+}
+
+const CLS_TEXT: u32 = 0u32;
+const CLS_RO: u32 = 1u32;
+const CLS_DATA: u32 = 2u32;
+const CLS_BSS: u32 = 3u32;
+const CLS_DROP: u32 = 4u32;
+
+fn align_up(v: u64, a: u64) -> u64 {
+    if a <= 1u64 { v } else { ((v + a - 1u64) / a) * a }
+}
+
+fn sec_name(sec: *mut MergedSection) -> *const u8 {
+    let long: *const u8 = unsafe { (*sec).long_name };
+    if (long as usize) != 0 { long } else { merged_section_name_ptr(sec as *const MergedSection) }
+}
+
+fn name_is(name: *const u8, want: Str) -> bool {
+    let p: view<[u8]> = unsafe { *(address_of(want) as *const view<[u8]>) };
+    let n: usize = len(p);
+    if cstr_len(name) != n { return false; }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *(name + i) }) != p[i] { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn name_starts(name: *const u8, prefix: Str) -> bool {
+    let p: view<[u8]> = unsafe { *(address_of(prefix) as *const view<[u8]>) };
+    let n: usize = len(p);
+    if cstr_len(name) < n { return false; }
+    let mut i: usize = 0;
+    while i < n {
+        if (unsafe { *(name + i) }) != p[i] { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn classify(sec: *mut MergedSection) -> u32 {
+    let name: *const u8 = sec_name(sec);
+    if name_is(name, { ".pdata" }) || name_starts(name, { ".pdata$" }) || name_is(name, { ".xdata" }) ||
+       name_starts(name, { ".xdata$" }) || name_is(name, { ".drectve" }) || name_is(name, { ".axmeta" }) ||
+       name_is(name, { ".axmir" }) || name_is(name, { ".axlto" }) || name_is(name, { ".tls" }) ||
+       name_starts(name, { ".tls$" }) {
+        return CLS_DROP;
+    }
+    let chars: u32 = unsafe { (*sec).characteristics };
+    if (chars & (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_MEM_DISCARDABLE)) != 0u32 {
+        return CLS_DROP;
+    }
+    if (chars & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0u32 { return CLS_TEXT; }
+    if (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0u32 && (chars & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0u32 {
+        return CLS_BSS;
+    }
+    if (chars & IMAGE_SCN_MEM_WRITE) != 0u32 { return CLS_DATA; }
+    return CLS_RO;
+}
+
+fn alloc_u32(n: usize) -> *mut u32 {
+    let cnt: usize = if n == 0 { 1 } else { n };
+    let p: *mut u32 = unsafe { heap_alloc(coff_mul_usize(cnt, 4), 4) as *mut u32 };
+    let mut i: usize = 0;
+    while i < cnt {
+        unsafe { *(((p as usize) + coff_mul_usize(i, 4)) as *mut u32) = 0u32; }
+        i = i + 1;
+    }
+    return p;
+}
+
+fn u32_at(p: *mut u32, i: usize) -> *mut u32 {
+    return ((p as usize) + coff_mul_usize(i, 4)) as *mut u32;
+}
+
+fn free_u32(p: *mut u32, n: usize) {
+    let cnt: usize = if n == 0 { 1 } else { n };
+    unsafe { heap_free(p as *mut u8, coff_mul_usize(cnt, 4), 4); }
+}
+
+fn report(diag: *mut DiagSink, msg: Str) {
+    let n: usize = len(msg);
+    let p: *const u8 = unsafe { *(address_of(msg) as *const *const u8) };
+    linker_report_diag(diag, AX_LINK_BAD_OBJECT, p, n);
+}
+
+// .drectve holds "export:<name>" lines (the PE export channel, reused here).
+fn is_exported(ctx: view<LinkerContext>, name: *const u8) -> bool {
+    let mut i: usize = 0;
+    while i < ctx.num_sections {
+        let sec: *mut MergedSection = linker_section_at(ctx, i);
+        if true { // any section: .drectve may be merged under a suffixed name
+            let data: *mut u8 = unsafe { (*sec).data };
+            let size: usize = (unsafe { (*sec).size }) as usize;
+            let want: usize = cstr_len(name);
+            let mut pos: usize = 0;
+            while pos + 8 + want <= size {
+                let mut ok: bool = true;
+                let pre: Str = { "-export:" };
+                let pv: view<[u8]> = unsafe { *(address_of(pre) as *const view<[u8]>) };
+                let mut k: usize = 0;
+                while k < 8 {
+                    if (unsafe { *(data + pos + k) }) != pv[k] { ok = false; }
+                    k = k + 1;
+                }
+                if ok {
+                    let mut m: bool = true;
+                    let mut j: usize = 0;
+                    while j < want {
+                        if (unsafe { *(data + pos + 8 + j) }) != (unsafe { *(name + j) }) { m = false; }
+                        j = j + 1;
+                    }
+                    if m {
+                        let after: usize = pos + 8 + want;
+                        if after >= size || (unsafe { *(data + after) }) == 10u8 || (unsafe { *(data + after) }) == 0u8 ||
+                           (unsafe { *(data + after) }) == 32u8 {
+                            return true;
+                        }
+                    }
+                }
+                pos = pos + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+struct SymList {
+    pub names: *mut *const u8,
+    pub count: usize,
+    pub cap: usize,
+}
+
+fn symlist_add(list: mut_view<SymList>, name: *const u8) {
+    let mut i: usize = 0;
+    while i < list.count {
+        let cur: *const u8 = unsafe { *(((list.names as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        if pe_cstr_cmp(cur, name) == 0i32 { return; }
+        i = i + 1;
+    }
+    if list.count == list.cap {
+        let ncap: usize = if list.cap == 0 { 16 } else { list.cap * 2 };
+        let np: *mut *const u8 = unsafe { heap_alloc(coff_mul_usize(ncap, size_of<*const u8>()), 8) as *mut *const u8 };
+        let mut j: usize = 0;
+        while j < list.count {
+            unsafe {
+                *(((np as usize) + coff_mul_usize(j, size_of<*const u8>())) as *mut *const u8) =
+                    *(((list.names as usize) + coff_mul_usize(j, size_of<*const u8>())) as *const *const u8);
+            }
+            j = j + 1;
+        }
+        if list.cap != 0 {
+            unsafe { heap_free(list.names as *mut u8, coff_mul_usize(list.cap, size_of<*const u8>()), 8); }
+        }
+        list.names = np;
+        list.cap = ncap;
+    }
+    unsafe { *(((list.names as usize) + coff_mul_usize(list.count, size_of<*const u8>())) as *mut *const u8) = name; }
+    list.count = list.count + 1;
+}
+
+fn symlist_at(list: view<SymList>, i: usize) -> *const u8 {
+    return unsafe { *(((list.names as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+}
+
+fn symlist_sort(list: mut_view<SymList>) {
+    let mut i: usize = 1;
+    while i < list.count {
+        let key: *const u8 = symlist_at(view(*list), i);
+        let mut j: usize = i;
+        while j > 0 && pe_cstr_cmp(symlist_at(view(*list), j - 1), key) > 0i32 {
+            unsafe {
+                *(((list.names as usize) + coff_mul_usize(j, size_of<*const u8>())) as *mut *const u8) =
+                    symlist_at(view(*list), j - 1);
+            }
+            j = j - 1;
+        }
+        unsafe { *(((list.names as usize) + coff_mul_usize(j, size_of<*const u8>())) as *mut *const u8) = key; }
+        i = i + 1;
+    }
+}
+
+fn symlist_index(list: view<SymList>, name: *const u8) -> i64 {
+    let mut i: usize = 0;
+    while i < list.count {
+        if pe_cstr_cmp(symlist_at(list, i), name) == 0i32 { return i as i64; }
+        i = i + 1;
+    }
+    return -1i64;
+}
+
+
+// Import symbols carry the PE-style "<dll>$<name>" mangling from @link;
+// the dynamic symbol is the part after '$'.
+fn dyn_name(name: *const u8) -> *const u8 {
+    let mut i: usize = 0;
+    while (unsafe { *(name + i) }) != 0u8 {
+        if (unsafe { *(name + i) }) == 36u8 {
+            return unsafe { name + i + 1 };
+        }
+        i = i + 1;
+    }
+    name
+}
+
+// STT_* type of a known library symbol, or 255 when no needed library defines it.
+fn known_type(opts: view<ElfDynOptions>, name: *const u8) -> u8 {
+    let mut i: usize = 0;
+    while i < opts.known_count {
+        let cur: *const u8 = unsafe { *(((opts.known as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        if pe_cstr_cmp(cur, name) == 0i32 {
+            return unsafe { *(opts.known_types + i) };
+        }
+        i = i + 1;
+    }
+    return 255u8;
+}
+
+fn known_size(opts: view<ElfDynOptions>, name: *const u8) -> u64 {
+    let mut i: usize = 0;
+    while i < opts.known_count {
+        let cur: *const u8 = unsafe { *(((opts.known as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        if pe_cstr_cmp(cur, name) == 0i32 {
+            return unsafe { *(((opts.known_sizes as usize) + coff_mul_usize(i, 8)) as *const u64) };
+        }
+        i = i + 1;
+    }
+    return 0u64;
+}
+
+fn in_export_list(opts: view<ElfDynOptions>, name: *const u8) -> bool {
+    let mut i: usize = 0;
+    while i < opts.export_count {
+        let cur: *const u8 = unsafe { *(((opts.exports as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        if pe_cstr_cmp(cur, name) == 0i32 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Linker-defined symbols a PIE may reference without a library definition.
+fn is_linker_defined(name: *const u8) -> bool {
+    return name_is(name, { "_end" }) || name_is(name, { "_edata" }) ||
+        name_is(name, { "__bss_start" }) || name_is(name, { "__data_start" }) ||
+        name_is(name, { "data_start" }) || name_is(name, { "_init" }) ||
+        name_is(name, { "_fini" }) || name_is(name, { "__init_array_start" }) ||
+        name_is(name, { "__init_array_end" }) || name_is(name, { "__preinit_array_start" }) ||
+        name_is(name, { "__preinit_array_end" });
+}
+
+fn report_named(diag: *mut DiagSink, pre: Str, name: *const u8, post: Str) {
+    let mut buf: [320]u8 = [0u8; 320];
+    let mut pos: usize = 0;
+    let pv: view<[u8]> = unsafe { *(address_of(pre) as *const view<[u8]>) };
+    let mut i: usize = 0;
+    while i < len(pv) && pos < 319 {
+        buf[pos] = pv[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    i = 0;
+    let nl: usize = cstr_len(name);
+    while i < nl && pos < 319 {
+        buf[pos] = unsafe { *(name + i) };
+        pos = pos + 1;
+        i = i + 1;
+    }
+    let qv: view<[u8]> = unsafe { *(address_of(post) as *const view<[u8]>) };
+    i = 0;
+    while i < len(qv) && pos < 319 {
+        buf[pos] = qv[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    linker_report_diag(diag, AX_LINK_BAD_OBJECT, unsafe { address_of(buf[0]) }, pos);
+}
+
+fn pad_to(out: mut_view<CoffBuf>, off: u64) {
+    while (out.len as u64) < off {
+        coff_buf_put_u8(mut_view(*out), 0u8);
+    }
+}
+
+fn put_buf(dst: mut_view<CoffBuf>, src: view<CoffBuf>) {
+    if src.len != 0 {
+        coff_buf_put_bytes(mut_view(*dst), src.ptr as *const u8, src.len);
+    }
+}
+
+fn shdr(out: mut_view<CoffBuf>, name: u32, sh_type: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64) {
+    coff_buf_put_u32(mut_view(*out), name);
+    coff_buf_put_u32(mut_view(*out), sh_type);
+    coff_buf_put_u64(mut_view(*out), flags);
+    coff_buf_put_u64(mut_view(*out), addr);
+    coff_buf_put_u64(mut_view(*out), off);
+    coff_buf_put_u64(mut_view(*out), size);
+    coff_buf_put_u32(mut_view(*out), link);
+    coff_buf_put_u32(mut_view(*out), info);
+    coff_buf_put_u64(mut_view(*out), align);
+    coff_buf_put_u64(mut_view(*out), entsize);
+}
+
+pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out: mut_view<CoffBuf>, diag: *mut DiagSink) -> bool {
+    coff_buf_clear(mut_view(*out));
+    let ns: usize = ctx.num_sections;
+    let classes: *mut u32 = alloc_u32(ns);
+    let mut i: usize = 0;
+    while i < ns {
+        unsafe { *u32_at(classes, i) = classify(linker_section_at(view(*ctx), i)); }
+        i = i + 1;
+    }
+
+    // Imports: undefined symbols referenced by relocations from loaded sections.
+    let mut imports: SymList = SymList { names: 0 as *mut *const u8, count: 0, cap: 0 };
+    let mut exports: SymList = SymList { names: 0 as *mut *const u8, count: 0, cap: 0 };
+    i = 0;
+    while i < ctx.num_relocs {
+        let r: *mut PeReloc = linker_reloc_at(view(*ctx), i);
+        let src: *mut MergedSection = unsafe { (*r).sec };
+        let mut src_cls: u32 = CLS_DROP;
+        let mut si: usize = 0;
+        while si < ns {
+            if linker_section_at(view(*ctx), si) == src { src_cls = unsafe { *u32_at(classes, si) }; }
+            si = si + 1;
+        }
+        if src_cls != CLS_DROP && (unsafe { (*r).dsec as usize }) == 0 && (unsafe { (*r).sym_name as usize }) != 0 {
+            let g = linker_find_global(view(*ctx), unsafe { (*r).sym_name });
+            if (g as usize) == 0 || !(unsafe { (*g).defined }) {
+                symlist_add(mut_view(imports), dyn_name(unsafe { (*r).sym_name }));
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < ctx.num_globals {
+        let g = linker_global_at(view(*ctx), i);
+        // .drectve is stripped by the Linux load path, so a shared object
+        // exports its defined globals (default visibility), minus runtime
+        // internals; a PIE exports only @export names found in .drectve.
+        let nm: *const u8 = unsafe { (*g).name };
+        let internal: bool = name_starts(nm, { "__ax_" }) || name_is(nm, { "axiom_panic" }) ||
+            name_is(nm, { "_start" }) || name_is(nm, { "ax_main" });
+        if (unsafe { (*g).defined }) && !(unsafe { (*g).is_absolute }) && !internal &&
+           (if opts.export_known { in_export_list(opts, nm) }
+            else if opts.pie { is_exported(view(*ctx), nm) } else { true }) {
+            symlist_add(mut_view(exports), unsafe { (*g).name });
+        }
+        i = i + 1;
+    }
+    symlist_sort(mut_view(imports));
+    // T659a: a PIE import no DT_NEEDED library defines is a build error,
+    // not a run-time symbol lookup failure.
+    if opts.pie {
+        let mut ui: usize = 0;
+        let mut undef_ok: bool = true;
+        while ui < imports.count {
+            let nm: *const u8 = symlist_at(view(imports), ui);
+            if known_type(opts, nm) == 255u8 && !is_linker_defined(nm) {
+                linker_report_undefined_symbol(diag, nm);
+                undef_ok = false;
+            }
+            ui = ui + 1;
+        }
+        if !undef_ok {
+            free_u32(classes, ns);
+            return false;
+        }
+    }
+    // T659a: imported data referenced relative (not by lea) gets a copy
+    // slot + R_X86_64_COPY, as GNU ld does; a GOT load would yield the
+    // address, not the value. copy_off_of[i] is slot offset + 1, or 0.
+    let copy_off_of: *mut u32 = alloc_u32(imports.count);
+    let mut copy_total: u64 = 0u64;
+    let mut copy_count: u64 = 0u64;
+    i = 0;
+    while i < ctx.num_relocs {
+        let r: *mut PeReloc = linker_reloc_at(view(*ctx), i);
+        i = i + 1;
+        let kind: u16 = unsafe { (*r).reloc_type };
+        if kind < IMAGE_REL_AMD64_REL32 || kind > IMAGE_REL_AMD64_REL32_5 {
+            continue;
+        }
+        if (unsafe { (*r).dsec as usize }) != 0 || (unsafe { (*r).sym_name as usize }) == 0 {
+            continue;
+        }
+        let nm: *const u8 = dyn_name(unsafe { (*r).sym_name });
+        if known_type(opts, nm) != STT_OBJECT {
+            continue;
+        }
+        let g = linker_find_global(view(*ctx), unsafe { (*r).sym_name });
+        if (g as usize) != 0 && (unsafe { (*g).defined }) {
+            continue;
+        }
+        let src: *mut MergedSection = unsafe { (*r).sec };
+        let data: *mut u8 = unsafe { (*src).data };
+        let off: usize = (unsafe { (*r).offset }) as usize;
+        let mut is_lea: bool = false;
+        if (data as usize) != 0 && off >= 2 {
+            let op: u8 = unsafe { *(data + off - 2) };
+            let modrm: u8 = unsafe { *(data + off - 1) };
+            if op == 0x8Du8 && (modrm & 0xC7u8) == 0x05u8 {
+                is_lea = true;
+            }
+        }
+        if is_lea {
+            continue;
+        }
+        let idx: i64 = symlist_index(view(imports), nm);
+        if idx < 0i64 || (unsafe { *u32_at(copy_off_of, idx as usize) }) != 0u32 {
+            continue;
+        }
+        let mut sz: u64 = known_size(opts, nm);
+        if sz == 0u64 {
+            sz = 8u64;
+        }
+        if sz > 4096u64 {
+            report_named(diag,
+                { "x86_64-linux: imported data symbol `" }, nm,
+                { "` is too large for a copy relocation in a PIE; access it through a library function" });
+            free_u32(classes, ns);
+            return false;
+        }
+        copy_total = align_up(copy_total, 16u64);
+        unsafe { *u32_at(copy_off_of, idx as usize) = (copy_total as u32) + 1u32; }
+        copy_total = copy_total + sz;
+        copy_count = copy_count + 1u64;
+    }
+    // Exports ordered by gnu.hash bucket (4 buckets) for .gnu.hash chains.
+    let nbuckets: u32 = 4u32;
+    let mut ei: usize = 1;
+    while ei < exports.count {
+        let key: *const u8 = symlist_at(view(exports), ei);
+        let kb: u32 = gnu_hash(key, cstr_len(key)) % nbuckets;
+        let mut j: usize = ei;
+        while j > 0 {
+            let prev: *const u8 = symlist_at(view(exports), j - 1);
+            if (gnu_hash(prev, cstr_len(prev)) % nbuckets) <= kb { break; }
+            unsafe { *(((exports.names as usize) + coff_mul_usize(j, size_of<*const u8>())) as *mut *const u8) = prev; }
+            j = j - 1;
+        }
+        unsafe { *(((exports.names as usize) + coff_mul_usize(j, size_of<*const u8>())) as *mut *const u8) = key; }
+        ei = ei + 1;
+    }
+
+    // Layout. vaddr == file offset (relative base 0).
+    let interp: Str = { "/lib64/ld-linux-x86-64.so.2" };
+    let interp_len: u64 = if opts.pie { 28u64 } else { 0u64 };
+    let nphdr: u64 = if opts.pie { 9u64 } else { 7u64 };
+    let mut cur: u64 = 64u64 + 56u64 * nphdr;
+    let interp_off: u64 = cur;
+    cur = cur + interp_len;
+    cur = align_up(cur, 8u64);
+    let dynsym_off: u64 = cur;
+    let dynsym_size: u64 = 24u64 * (1u64 + (imports.count as u64) + (exports.count as u64));
+    cur = cur + dynsym_size;
+    let hash_off: u64 = cur;
+    let hash_size: u64 = 16u64 + 8u64 + 4u64 * (nbuckets as u64) + 4u64 * (exports.count as u64);
+    cur = cur + hash_size;
+
+    // .dynstr built now to know its size.
+    let mut dynstr: CoffBuf = coff_buf_new();
+    dynstr_init(mut_view(dynstr));
+    let imp_name_off: *mut u32 = alloc_u32(imports.count);
+    i = 0;
+    while i < imports.count {
+        let nm: *const u8 = symlist_at(view(imports), i);
+        unsafe { *u32_at(imp_name_off, i) = dynstr_add(mut_view(dynstr), nm, cstr_len(nm)); }
+        i = i + 1;
+    }
+    let exp_name_off: *mut u32 = alloc_u32(exports.count);
+    i = 0;
+    while i < exports.count {
+        let nm: *const u8 = symlist_at(view(exports), i);
+        unsafe { *u32_at(exp_name_off, i) = dynstr_add(mut_view(dynstr), nm, cstr_len(nm)); }
+        i = i + 1;
+    }
+    let needed_off: *mut u32 = alloc_u32(opts.needed_count);
+    i = 0;
+    while i < opts.needed_count {
+        let nm: *const u8 = unsafe { *(((opts.needed as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        unsafe { *u32_at(needed_off, i) = dynstr_add(mut_view(dynstr), nm, cstr_len(nm)); }
+        i = i + 1;
+    }
+    let mut soname_off: u32 = 0u32;
+    if (opts.soname as usize) != 0 {
+        soname_off = dynstr_add(mut_view(dynstr), opts.soname, cstr_len(opts.soname));
+    }
+    let dynstr_off: u64 = cur;
+    cur = cur + (dynstr.len as u64);
+    cur = align_up(cur, 8u64);
+
+    // Count dynamic relocs: RELATIVE/64 from absolute relocs in writable
+    // sections; GLOB_DAT one per import; JUMP_SLOT one per import.
+    let mut n_rela_dyn: u64 = (imports.count as u64) + copy_count;
+    i = 0;
+    while i < ctx.num_relocs {
+        let r: *mut PeReloc = linker_reloc_at(view(*ctx), i);
+        let kind: u16 = unsafe { (*r).reloc_type };
+        if kind == IMAGE_REL_AMD64_ADDR64 {
+            let src: *mut MergedSection = unsafe { (*r).sec };
+            let mut si: usize = 0;
+            while si < ns {
+                if linker_section_at(view(*ctx), si) == src && (unsafe { *u32_at(classes, si) }) == CLS_DATA {
+                    n_rela_dyn = n_rela_dyn + 1u64;
+                }
+                si = si + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let rela_dyn_off: u64 = cur;
+    cur = cur + 24u64 * n_rela_dyn;
+    let rela_plt_off: u64 = cur;
+    cur = cur + 24u64 * (imports.count as u64);
+
+    // Read-only user sections, then RX page: .plt + text.
+    let mut sec_addr: *mut u32 = alloc_u32(ns);
+    let ro_start: u64 = cur;
+    i = 0;
+    while i < ns {
+        if (unsafe { *u32_at(classes, i) }) == CLS_RO {
+            let sec: *mut MergedSection = linker_section_at(view(*ctx), i);
+            let a: u64 = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+            cur = align_up(cur, if a < 16u64 { 16u64 } else { a });
+            unsafe { *u32_at(sec_addr, i) = cur as u32; (*sec).rva = cur as u32; }
+            cur = cur + ((unsafe { (*sec).size }) as u64);
+        }
+        i = i + 1;
+    }
+    let ro_end: u64 = cur;
+    cur = align_up(cur, 0x1000u64);
+    let plt_off: u64 = cur;
+    let plt_size: u64 = 16u64 * (1u64 + (imports.count as u64));
+    cur = cur + plt_size;
+    i = 0;
+    while i < ns {
+        if (unsafe { *u32_at(classes, i) }) == CLS_TEXT {
+            let sec: *mut MergedSection = linker_section_at(view(*ctx), i);
+            let a: u64 = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+            cur = align_up(cur, if a < 16u64 { 16u64 } else { a });
+            unsafe { *u32_at(sec_addr, i) = cur as u32; (*sec).rva = cur as u32; }
+            cur = cur + ((unsafe { (*sec).size }) as u64);
+        }
+        i = i + 1;
+    }
+    let text_end: u64 = cur;
+    cur = align_up(cur, 0x1000u64);
+    let rw_start: u64 = cur;
+    let dynamic_off: u64 = cur;
+    let n_dyn: u64 = 16u64 + (opts.needed_count as u64) + (if soname_off != 0u32 { 1u64 } else { 0u64 });
+    cur = cur + 16u64 * n_dyn;
+    cur = align_up(cur, 8u64);
+    let got_off: u64 = cur;
+    cur = cur + 8u64 * (imports.count as u64);
+    // Lazy binding: .got.plt must start on the page after PT_GNU_RELRO.
+    // RELRO is rounded up to a page by the loader, so a .got.plt sharing
+    // that page becomes read-only and the lazy resolver segfaults writing
+    // the resolved slot (T659 QA round 2).
+    let got_plt_off: u64 = if opts.lazy { align_up(cur, 0x1000u64) } else { cur };
+    cur = got_plt_off + 24u64 + 8u64 * (imports.count as u64);
+    // Copy slots on their own page: writable, outside RELRO.
+    let copy_off: u64 = if copy_total != 0u64 { align_up(cur, 0x1000u64) } else { cur };
+    cur = copy_off + copy_total;
+    i = 0;
+    while i < ns {
+        if (unsafe { *u32_at(classes, i) }) == CLS_DATA {
+            let sec: *mut MergedSection = linker_section_at(view(*ctx), i);
+            let a: u64 = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+            cur = align_up(cur, if a < 16u64 { 16u64 } else { a });
+            unsafe { *u32_at(sec_addr, i) = cur as u32; (*sec).rva = cur as u32; }
+            cur = cur + ((unsafe { (*sec).size }) as u64);
+        }
+        i = i + 1;
+    }
+    let data_end: u64 = cur;
+    // RELRO covers dynamic+got(+got.plt when eager); pad to page for the phdr.
+    let relro_end: u64 = if opts.lazy { got_plt_off } else { align_up(got_plt_off + 24u64 + 8u64 * (imports.count as u64), 0x1000u64) };
+    let mut bss_addr: u64 = align_up(cur, 16u64);
+    let bss_start: u64 = bss_addr;
+    i = 0;
+    while i < ns {
+        if (unsafe { *u32_at(classes, i) }) == CLS_BSS {
+            let sec: *mut MergedSection = linker_section_at(view(*ctx), i);
+            let a: u64 = pe_section_align_from_chars(unsafe { (*sec).characteristics }) as u64;
+            bss_addr = align_up(bss_addr, if a < 16u64 { 16u64 } else { a });
+            unsafe { *u32_at(sec_addr, i) = bss_addr as u32; (*sec).rva = bss_addr as u32; }
+            bss_addr = bss_addr + ((unsafe { (*sec).size }) as u64);
+        }
+        i = i + 1;
+    }
+    let bss_end: u64 = bss_addr;
+
+    // Apply relocations; collect .rela.dyn (RELATIVE first).
+    let mut rela_dyn: CoffBuf = coff_buf_new();
+    let mut rela_other: CoffBuf = coff_buf_new();
+    let mut n_relative: u64 = 0u64;
+    let mut ok: bool = true;
+    i = 0;
+    while i < ctx.num_relocs && ok {
+        let r: *mut PeReloc = linker_reloc_at(view(*ctx), i);
+        let src: *mut MergedSection = unsafe { (*r).sec };
+        let mut src_cls: u32 = CLS_DROP;
+        let mut src_addr: u64 = 0u64;
+        let mut si: usize = 0;
+        while si < ns {
+            if linker_section_at(view(*ctx), si) == src {
+                src_cls = unsafe { *u32_at(classes, si) };
+                src_addr = (unsafe { *u32_at(sec_addr, si) }) as u64;
+            }
+            si = si + 1;
+        }
+        if src_cls != CLS_DROP {
+            let kind: u16 = unsafe { (*r).reloc_type };
+            let place: u64 = src_addr + ((unsafe { (*r).offset }) as u64);
+            let mut target: u64 = 0u64;
+            let mut is_import: bool = false;
+            let mut import_idx: i64 = -1i64;
+            let mut import_name: *const u8 = 0 as *const u8;
+            let dsec: *mut MergedSection = unsafe { (*r).dsec };
+            if (dsec as usize) != 0 {
+                let mut di: usize = 0;
+                while di < ns {
+                    if linker_section_at(view(*ctx), di) == dsec {
+                        target = ((unsafe { *u32_at(sec_addr, di) }) as u64) + ((unsafe { (*r).doffset }) as u64);
+                    }
+                    di = di + 1;
+                }
+            } else {
+                let nm: *const u8 = unsafe { (*r).sym_name };
+                let g = linker_find_global(view(*ctx), nm);
+                if (g as usize) != 0 && (unsafe { (*g).defined }) {
+                    if unsafe { (*g).is_absolute } {
+                        target = unsafe { (*g).abs_value };
+                    } else {
+                        let gsec: *mut MergedSection = unsafe { (*g).sec };
+                        let mut di: usize = 0;
+                        while di < ns {
+                            if linker_section_at(view(*ctx), di) == gsec {
+                                target = ((unsafe { *u32_at(sec_addr, di) }) as u64) + ((unsafe { (*g).offset }) as u64);
+                            }
+                            di = di + 1;
+                        }
+                    }
+                } else {
+                    is_import = true;
+                    import_name = dyn_name(nm);
+                    import_idx = symlist_index(view(imports), dyn_name(nm));
+                    if import_idx < 0i64 {
+                        linker_report_undefined_symbol(diag, nm);
+                        ok = false;
+                    }
+                }
+            }
+            let addend: i64 = unsafe { (*r).addend };
+            let data: *mut u8 = unsafe { (*src).data };
+            let off: usize = (unsafe { (*r).offset }) as usize;
+            if ok && kind >= IMAGE_REL_AMD64_REL32 && kind <= IMAGE_REL_AMD64_REL32_5 {
+                let extra: i64 = (kind - IMAGE_REL_AMD64_REL32) as i64;
+                // T659a: a relative reference to imported data must not go
+                // to the PLT entry (that reads machine code). A load (or a
+                // lea, rewritten to a load) and an indirect call/jump go
+                // through the GOT slot; anything else is an error.
+                let mut dest: u64 = if is_import {
+                    plt_off + 16u64 * (1u64 + (import_idx as u64))
+                } else { target };
+                if is_import && known_type(opts, import_name) == STT_OBJECT {
+                    let slot_plus: u32 = unsafe { *u32_at(copy_off_of, import_idx as usize) };
+                    if slot_plus != 0u32 {
+                        dest = copy_off + ((slot_plus - 1u32) as u64);
+                    } else if (data as usize) != 0 && off >= 2 &&
+                              (unsafe { *(data + off - 2) }) == 0x8Du8 &&
+                              ((unsafe { *(data + off - 1) }) & 0xC7u8) == 0x05u8 {
+                        // lea of imported data: load the address from the GOT.
+                        unsafe { *(data + off - 2) = 0x8Bu8; }
+                        dest = got_off + 8u64 * (import_idx as u64);
+                    } else {
+                        report_named(diag,
+                            { "x86_64-linux: relative reference to imported data symbol `" },
+                            import_name,
+                            { "` cannot be lowered in this instruction; load its address through a pointer or call a library function instead" });
+                        ok = false;
+                    }
+                }
+                let val: i64 = (dest as i64) + addend - (place as i64) - 4i64 - extra;
+                if !ok {
+                    // already reported above
+                } else if val < -2147483648i64 || val > 2147483647i64 {
+                    report(diag, { "x86_64-linux: relocation out of range in ET_DYN link" });
+                    ok = false;
+                } else if (data as usize) != 0 {
+                    unsafe { coff_write_u32_le(data, off, (val as i32) as u32); }
+                }
+            } else if ok && kind == IMAGE_REL_AMD64_ADDR64 {
+                if src_cls != CLS_DATA {
+                    // AXS-ELFD-018 default-deny into read-only/executable.
+                    if textrel_check_sym(R_X86_64_64, 0x6u64, false) != ELFDYN_OK {
+                        report(diag, { "x86_64-linux: text relocation forbidden in ET_DYN link (AX_LINK_TEXTREL_FORBIDDEN)" });
+                        ok = false;
+                    }
+                } else if is_import {
+                    rela_put(mut_view(rela_other), place, (1i64 + import_idx) as u32, R_X86_64_64, addend);
+                    if (data as usize) != 0 { unsafe { coff_write_u64_le(data, off, 0u64); } }
+                } else {
+                    rela_put(mut_view(rela_dyn), place, 0u32, R_X86_64_RELATIVE, (target as i64) + addend);
+                    n_relative = n_relative + 1u64;
+                    if (data as usize) != 0 { unsafe { coff_write_u64_le(data, off, target + (addend as u64)); } }
+                }
+            } else if ok && (kind == IMAGE_REL_AMD64_ADDR32 || kind == IMAGE_REL_AMD64_ADDR32NB) {
+                report(diag, { "x86_64-linux: 32-bit absolute relocation forbidden in ET_DYN link (AX_LINK_TEXTREL_FORBIDDEN)" });
+                ok = false;
+            } else if ok && kind == IMAGE_REL_AMD64_SECREL {
+                let mut tls_name: *const u8 = unsafe { (*r).sym_name };
+                if (tls_name as usize) == 0 {
+                    // The SECREL reloc points into .tls by section+offset;
+                    // name the global defined there.
+                    let mut gi: usize = 0;
+                    while gi < ctx.num_globals {
+                        let g = linker_global_at(view(*ctx), gi);
+                        if (unsafe { (*g).defined }) &&
+                           (unsafe { (*g).sec }) == (unsafe { (*r).dsec }) &&
+                           (unsafe { (*g).offset }) == (unsafe { (*r).doffset }) {
+                            tls_name = unsafe { (*g).name };
+                        }
+                        gi = gi + 1;
+                    }
+                }
+                if (tls_name as usize) != 0 && name_starts(tls_name, { ".Lconst_" }) {
+                    // .Lconst_<id>_<name>: show the source name.
+                    let mut di: usize = 8;
+                    while (unsafe { *(tls_name + di) }) >= 48u8 && (unsafe { *(tls_name + di) }) <= 57u8 {
+                        di = di + 1;
+                    }
+                    if (unsafe { *(tls_name + di) }) == 95u8 {
+                        tls_name = unsafe { tls_name + di + 1 };
+                    }
+                }
+                if (tls_name as usize) != 0 {
+                    report_named(diag,
+                        { "x86_64-linux: @thread_local variable `" },
+                        tls_name,
+                        { "` is not supported in a PIE/shared object yet; make it a plain static, or build a static executable instead of --pie/--kind dll" });
+                } else {
+                    report(diag, { "x86_64-linux: @thread_local variables are not supported in a PIE/shared object yet; make it a plain static, or build a static executable instead of --pie/--kind dll" });
+                }
+                ok = false;
+            } else if ok && kind != 0u16 {
+                report(diag, { "x86_64-linux: unknown relocation kind in ET_DYN link" });
+                ok = false;
+            }
+        }
+        i = i + 1;
+    }
+    if !ok {
+        free_u32(classes, ns);
+        free_u32(sec_addr, ns);
+        return false;
+    }
+    // GLOB_DAT per import appended after RELATIVE/64 entries.
+    i = 0;
+    while i < imports.count {
+        rela_put(mut_view(rela_other), got_off + 8u64 * (i as u64), (1u64 + (i as u64)) as u32, R_X86_64_GLOB_DAT, 0i64);
+        i = i + 1;
+    }
+    i = 0;
+    while i < imports.count {
+        let slot_plus: u32 = unsafe { *u32_at(copy_off_of, i) };
+        if slot_plus != 0u32 {
+            rela_put(mut_view(rela_other), copy_off + ((slot_plus - 1u32) as u64),
+                (1u64 + (i as u64)) as u32, R_X86_64_COPY, 0i64);
+        }
+        i = i + 1;
+    }
+    put_buf(mut_view(rela_dyn), view(rela_other));
+    coff_buf_free(mut_view(rela_other));
+
+    // .dynsym / .gnu.hash / .dynamic / .plt / .got.plt buffers.
+    let mut dynsym: CoffBuf = coff_buf_new();
+    dynsym_put_undef(mut_view(dynsym));
+    i = 0;
+    while i < imports.count {
+        let kt: u8 = known_type(opts, symlist_at(view(imports), i));
+        let ty: u8 = if kt == 255u8 { STT_FUNC } else { kt };
+        let slot_plus: u32 = unsafe { *u32_at(copy_off_of, i) };
+        if slot_plus != 0u32 {
+            let mut sz: u64 = known_size(opts, symlist_at(view(imports), i));
+            if sz == 0u64 { sz = 8u64; }
+            dynsym_put(mut_view(dynsym), unsafe { *u32_at(imp_name_off, i) }, STB_GLOBAL, ty, STV_DEFAULT,
+                13u16, copy_off + ((slot_plus - 1u32) as u64), sz);
+        } else {
+            dynsym_put(mut_view(dynsym), unsafe { *u32_at(imp_name_off, i) }, STB_GLOBAL, ty, STV_DEFAULT, 0u16, 0u64, 0u64);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < exports.count {
+        let nm: *const u8 = symlist_at(view(exports), i);
+        let g = linker_find_global(view(*ctx), nm);
+        let gsec: *mut MergedSection = unsafe { (*g).sec };
+        let mut addr: u64 = 0u64;
+        let mut cls: u32 = CLS_TEXT;
+        let mut di: usize = 0;
+        while di < ns {
+            if linker_section_at(view(*ctx), di) == gsec {
+                addr = ((unsafe { *u32_at(sec_addr, di) }) as u64) + ((unsafe { (*g).offset }) as u64);
+                cls = unsafe { *u32_at(classes, di) };
+            }
+            di = di + 1;
+        }
+        let ty: u8 = if cls == CLS_TEXT { STT_FUNC } else { STT_OBJECT };
+        dynsym_put(mut_view(dynsym), unsafe { *u32_at(exp_name_off, i) }, STB_GLOBAL, ty, STV_DEFAULT, 1u16, addr, 0u64);
+        i = i + 1;
+    }
+    let mut hashes: CoffBuf = coff_buf_new();
+    i = 0;
+    while i < exports.count {
+        let nm: *const u8 = symlist_at(view(exports), i);
+        coff_buf_put_u32(mut_view(hashes), gnu_hash(nm, cstr_len(nm)));
+        i = i + 1;
+    }
+    let mut hash_sec: CoffBuf = coff_buf_new();
+    if gnu_hash_put(mut_view(hash_sec), hashes.ptr as *const u32, exports.count, (1u64 + (imports.count as u64)) as u32, nbuckets, 1u32) != ELFDYN_OK {
+        report(diag, { "x86_64-linux: .gnu.hash construction failed" });
+        return false;
+    }
+    let mut rela_plt: CoffBuf = coff_buf_new();
+    i = 0;
+    while i < imports.count {
+        rela_put(mut_view(rela_plt), got_plt_off + 24u64 + 8u64 * (i as u64), (1u64 + (i as u64)) as u32, R_X86_64_JUMP_SLOT, 0i64);
+        i = i + 1;
+    }
+    let mut plt: CoffBuf = coff_buf_new();
+    if plt_put_resolver(mut_view(plt), plt_off, got_plt_off) != ELFDYN_OK { return false; }
+    i = 0;
+    while i < imports.count {
+        if plt_put_entry(mut_view(plt), plt_off + 16u64 * (1u64 + (i as u64)), plt_off, got_plt_off + 24u64 + 8u64 * (i as u64), i as u32) != ELFDYN_OK {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut dynamic: CoffBuf = coff_buf_new();
+    i = 0;
+    while i < opts.needed_count {
+        dynamic_put(mut_view(dynamic), DT_NEEDED, (unsafe { *u32_at(needed_off, i) }) as u64);
+        i = i + 1;
+    }
+    if soname_off != 0u32 { dynamic_put(mut_view(dynamic), DT_SONAME, soname_off as u64); }
+    dynamic_put(mut_view(dynamic), DT_GNU_HASH, hash_off);
+    dynamic_put(mut_view(dynamic), DT_STRTAB, dynstr_off);
+    dynamic_put(mut_view(dynamic), DT_SYMTAB, dynsym_off);
+    dynamic_put(mut_view(dynamic), DT_STRSZ, dynstr.len as u64);
+    dynamic_put(mut_view(dynamic), DT_SYMENT, 24u64);
+    dynamic_put(mut_view(dynamic), DT_RELA, rela_dyn_off);
+    dynamic_put(mut_view(dynamic), DT_RELASZ, rela_dyn.len as u64);
+    dynamic_put(mut_view(dynamic), DT_RELAENT, 24u64);
+    dynamic_put(mut_view(dynamic), DT_RELACOUNT, n_relative);
+    dynamic_put(mut_view(dynamic), DT_PLTGOT, got_plt_off);
+    dynamic_put(mut_view(dynamic), DT_PLTREL, 7u64);
+    dynamic_put(mut_view(dynamic), DT_JMPREL, rela_plt_off);
+    dynamic_put(mut_view(dynamic), DT_PLTRELSZ, rela_plt.len as u64);
+    if !opts.lazy {
+        dynamic_put_relro(mut_view(dynamic), opts.pie);
+    }
+    dynamic_put(mut_view(dynamic), DT_NULL, 0u64);
+
+    let mut entry: u64 = 0u64;
+    if opts.pie {
+        let g = linker_find_global(view(*ctx), opts.entry_name);
+        if (g as usize) == 0 || !(unsafe { (*g).defined }) {
+            linker_report_undefined_symbol(diag, opts.entry_name);
+            return false;
+        }
+        let gsec: *mut MergedSection = unsafe { (*g).sec };
+        let mut di: usize = 0;
+        while di < ns {
+            if linker_section_at(view(*ctx), di) == gsec {
+                entry = ((unsafe { *u32_at(sec_addr, di) }) as u64) + ((unsafe { (*g).offset }) as u64);
+            }
+            di = di + 1;
+        }
+    }
+
+    // Serialize.
+    pad_to(mut_view(*out), 64u64 + 56u64 * nphdr);
+    if opts.pie {
+        let iv: view<[u8]> = unsafe { *(address_of(interp) as *const view<[u8]>) };
+        let mut k: usize = 0;
+        while k < len(iv) {
+            coff_buf_put_u8(mut_view(*out), iv[k]);
+            k = k + 1;
+        }
+        coff_buf_put_u8(mut_view(*out), 0u8);
+    }
+    pad_to(mut_view(*out), dynsym_off);
+    put_buf(mut_view(*out), view(dynsym));
+    pad_to(mut_view(*out), hash_off);
+    put_buf(mut_view(*out), view(hash_sec));
+    pad_to(mut_view(*out), dynstr_off);
+    put_buf(mut_view(*out), view(dynstr));
+    pad_to(mut_view(*out), rela_dyn_off);
+    put_buf(mut_view(*out), view(rela_dyn));
+    pad_to(mut_view(*out), rela_plt_off);
+    put_buf(mut_view(*out), view(rela_plt));
+    // user sections by class in address order: ro, text(after plt), data
+    let order: [3]u32 = [CLS_RO, CLS_TEXT, CLS_DATA];
+    let mut oi: usize = 0;
+    while oi < 3 {
+        if order[oi] == CLS_TEXT {
+            pad_to(mut_view(*out), plt_off);
+            put_buf(mut_view(*out), view(plt));
+        }
+        if order[oi] == CLS_DATA {
+            pad_to(mut_view(*out), dynamic_off);
+            put_buf(mut_view(*out), view(dynamic));
+            pad_to(mut_view(*out), got_off);
+            let mut gi: usize = 0;
+            while gi < imports.count {
+                let mut slot: CoffBuf = coff_buf_new();
+                got_put_slot(mut_view(slot), 0u64);
+                put_buf(mut_view(*out), view(slot));
+                coff_buf_free(mut_view(slot));
+                gi = gi + 1;
+            }
+            pad_to(mut_view(*out), got_plt_off);
+            let mut gp: CoffBuf = coff_buf_new();
+            got_plt_put_header(mut_view(gp), dynamic_off);
+            gi = 0;
+            while gi < imports.count {
+                got_put_slot(mut_view(gp), plt_off + 16u64 * (1u64 + (gi as u64)) + 6u64);
+                gi = gi + 1;
+            }
+            put_buf(mut_view(*out), view(gp));
+            coff_buf_free(mut_view(gp));
+            if copy_total != 0u64 {
+                pad_to(mut_view(*out), copy_off + copy_total);
+            }
+        }
+        i = 0;
+        while i < ns {
+            if (unsafe { *u32_at(classes, i) }) == order[oi] {
+                let sec: *mut MergedSection = linker_section_at(view(*ctx), i);
+                let size: u64 = (unsafe { (*sec).size }) as u64;
+                if size != 0u64 {
+                    pad_to(mut_view(*out), (unsafe { *u32_at(sec_addr, i) }) as u64);
+                    let data: *mut u8 = unsafe { (*sec).data };
+                    if (data as usize) != 0 {
+                        coff_buf_put_bytes(mut_view(*out), data as *const u8, size as usize);
+                    } else {
+                        pad_to(mut_view(*out), ((unsafe { *u32_at(sec_addr, i) }) as u64) + size);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        oi = oi + 1;
+    }
+    pad_to(mut_view(*out), data_end);
+
+    // .shstrtab + section headers (names via dynstr-style builder).
+    let mut shstr: CoffBuf = coff_buf_new();
+    dynstr_init(mut_view(shstr));
+    let sh_names: [12]Str = [
+        { ".interp" }, { ".dynsym" }, { ".gnu.hash" }, { ".dynstr" }, { ".rela.dyn" }, { ".rela.plt" },
+        { ".rodata" }, { ".plt" }, { ".text" }, { ".dynamic" }, { ".got" }, { ".got.plt" },
+    ];
+    let sh_name_off: *mut u32 = alloc_u32(14);
+    i = 0;
+    while i < 12 {
+        let sp: *const Str = unsafe { address_of(sh_names[i]) };
+        let sv: view<[u8]> = unsafe { *(sp as *const view<[u8]>) };
+        unsafe { *u32_at(sh_name_off, i) = dynstr_add(mut_view(shstr), unsafe { *(sp as *const *const u8) }, len(sv)); }
+        i = i + 1;
+    }
+    let data_name: Str = { ".data" };
+    unsafe { *u32_at(sh_name_off, 12) = dynstr_add(mut_view(shstr), unsafe { *(address_of(data_name) as *const *const u8) }, 5); }
+    let shstr_name: Str = { ".shstrtab" };
+    unsafe { *u32_at(sh_name_off, 13) = dynstr_add(mut_view(shstr), unsafe { *(address_of(shstr_name) as *const *const u8) }, 9); }
+    let shstr_off: u64 = align_up(out.len as u64, 8u64);
+    pad_to(mut_view(*out), shstr_off);
+    put_buf(mut_view(*out), view(shstr));
+    let shoff: u64 = align_up(out.len as u64, 8u64);
+    pad_to(mut_view(*out), shoff);
+    // indices: 0 null,1 interp,2 dynsym,3 hash,4 dynstr,5 rela.dyn,6 rela.plt,7 rodata,8 plt,9 text,10 dynamic,11 got,12 got.plt,13 data,14 shstrtab
+    shdr(mut_view(*out), 0u32, 0u32, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 0) }, 1u32, 0x2u64, interp_off, interp_off, interp_len, 0u32, 0u32, 1u64, 0u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 1) }, 11u32, 0x2u64, dynsym_off, dynsym_off, dynsym_size, 4u32, 1u32, 8u64, 24u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 2) }, 0x6ffffff6u32, 0x2u64, hash_off, hash_off, hash_size, 2u32, 0u32, 8u64, 0u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 3) }, 3u32, 0x2u64, dynstr_off, dynstr_off, dynstr.len as u64, 0u32, 0u32, 1u64, 0u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 4) }, 4u32, 0x2u64, rela_dyn_off, rela_dyn_off, rela_dyn.len as u64, 2u32, 0u32, 8u64, 24u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 5) }, 4u32, 0x42u64, rela_plt_off, rela_plt_off, rela_plt.len as u64, 2u32, 12u32, 8u64, 24u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 6) }, 1u32, 0x2u64, ro_start, ro_start, ro_end - ro_start, 0u32, 0u32, 16u64, 0u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 7) }, 1u32, 0x6u64, plt_off, plt_off, plt_size, 0u32, 0u32, 16u64, 16u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 8) }, 1u32, 0x6u64, plt_off + plt_size, plt_off + plt_size, text_end - plt_off - plt_size, 0u32, 0u32, 16u64, 0u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 9) }, 6u32, 0x3u64, dynamic_off, dynamic_off, dynamic.len as u64, 4u32, 0u32, 8u64, 16u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 10) }, 1u32, 0x3u64, got_off, got_off, 8u64 * (imports.count as u64), 0u32, 0u32, 8u64, 8u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 11) }, 1u32, 0x3u64, got_plt_off, got_plt_off, 24u64 + 8u64 * (imports.count as u64), 0u32, 0u32, 8u64, 8u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 12) }, 1u32, 0x3u64, rw_start, rw_start, data_end - rw_start, 0u32, 0u32, 16u64, 0u64);
+    shdr(mut_view(*out), unsafe { *u32_at(sh_name_off, 13) }, 3u32, 0u64, 0u64, shstr_off, shstr.len as u64, 0u32, 0u32, 1u64, 0u64);
+
+    // Headers over reserved zeroes.
+    let end: usize = out.len;
+    out.len = 0;
+    coff_buf_put_u32(mut_view(*out), 0x464C457Fu32);
+    coff_buf_put_u8(mut_view(*out), 2u8);
+    coff_buf_put_u8(mut_view(*out), 1u8);
+    coff_buf_put_u8(mut_view(*out), 1u8);
+    let mut z: usize = 0;
+    while z < 9 { coff_buf_put_u8(mut_view(*out), 0u8); z = z + 1; }
+    coff_buf_put_u16(mut_view(*out), 3u16); // ET_DYN
+    coff_buf_put_u16(mut_view(*out), 62u16);
+    coff_buf_put_u32(mut_view(*out), 1u32);
+    coff_buf_put_u64(mut_view(*out), entry);
+    coff_buf_put_u64(mut_view(*out), 64u64);
+    coff_buf_put_u64(mut_view(*out), shoff);
+    coff_buf_put_u32(mut_view(*out), 0u32);
+    coff_buf_put_u16(mut_view(*out), 64u16);
+    coff_buf_put_u16(mut_view(*out), 56u16);
+    coff_buf_put_u16(mut_view(*out), nphdr as u16);
+    coff_buf_put_u16(mut_view(*out), 64u16);
+    coff_buf_put_u16(mut_view(*out), 15u16);
+    coff_buf_put_u16(mut_view(*out), 14u16);
+    if opts.pie {
+        phdr_put(mut_view(*out), PT_PHDR, PF_R, 64u64, 64u64, 56u64 * nphdr, 56u64 * nphdr, 8u64);
+        phdr_put(mut_view(*out), PT_INTERP, PF_R, interp_off, interp_off, interp_len, interp_len, 1u64);
+    }
+    phdr_put(mut_view(*out), PT_LOAD, PF_R, 0u64, 0u64, ro_end, ro_end, 0x1000u64);
+    phdr_put(mut_view(*out), PT_LOAD, PF_R | PF_X, plt_off, plt_off, text_end - plt_off, text_end - plt_off, 0x1000u64);
+    phdr_put(mut_view(*out), PT_LOAD, PF_R | PF_W, rw_start, rw_start, data_end - rw_start, bss_end - rw_start, 0x1000u64);
+    phdr_put(mut_view(*out), PT_DYNAMIC, PF_R | PF_W, dynamic_off, dynamic_off, dynamic.len as u64, dynamic.len as u64, 8u64);
+    if relro_phdr_put(mut_view(*out), rw_start, rw_start, relro_end - rw_start) != ELFDYN_OK {
+        return false;
+    }
+    gnu_stack_phdr_put(mut_view(*out), false);
+    out.len = end;
+    let _ = bss_start;
+    free_u32(classes, ns);
+    free_u32(sec_addr, ns);
+    free_u32(sh_name_off, 14);
+    return true;
+}

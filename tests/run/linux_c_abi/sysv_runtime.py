@@ -248,11 +248,15 @@ def main():
                      "fn main() -> i32 { unsafe { (ax_part(20) + c_part(1)) as i32 } }\n")
         check("use_parts", [use, "-L", out, "-l", "parts"], os.path.join(out, "use_parts"), 42, "")
         refused("--kind lib with .a", ["--kind", "lib", src, lib], ["archive inputs of a static library"])
-    # A library is checked and rewritten like an executable: no Windows feature may pass into it.
+    # Since T659 `@link` declarations are accepted on Linux; in a static
+    # library the import is deferred to the final link (dynamic mode
+    # records DT_NEEDED, static mode reports it unresolved there).
     src = os.path.join(out, "lib_aio.ax")
     q.write(src, 'module lib_aio\n@link("user32")\nextern "system" { fn MessageBeep(k: u32) -> i32; }\n'
                  '@no_mangle pub extern "C" fn ax_beep() -> i32 { unsafe { MessageBeep(0u32) } }\n')
-    refused("@link in a library", ["--kind", "lib", src], ["AX_TARGET_UNSUPPORTED_OP", "@link"])
+    rc, text = call(build + ["--kind", "lib", src, "-o", os.path.join(out, "libaio.a")])
+    if rc != 0:
+        bad.append("@link in a library: exit %d, %r" % (rc, text[:400]))
     # A freestanding library that can panic: its panic goes to the handler of the executable, or traps without one.
     src = os.path.join(out, "lib_idx.ax")
     q.write(src, "module lib_idx\nstatic T: [4]i64 = [1, 2, 3, 4]\n"

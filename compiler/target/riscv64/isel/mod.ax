@@ -1,0 +1,1303 @@
+// Axiom Compiler — RISC-V 64 flagless instruction selection and frame
+// lowering (compiler/target/riscv64/isel, T678).
+//
+// Implements SPEC-87 AXS-RV64-005..020 (register model, flagless
+// comparison/branch fusion, checked-overflow and division guards, word
+// operations, constant materialization, [rs1+simm12] addressing, RVWMO
+// atomics, FP NaN->0 casts) and AXS-RV64-029..032 (16-byte SP alignment,
+// zero red zone, frame layout, 4 KiB probing, verify_mc gate) at the
+// Machine IR level of compiler.backend.verify_mc. Selection reads the
+// declarative IsaTable (compiler.target.isa) and the legalizer; forms
+// the IsaTable does not yet carry are deterministic plans with an
+// explicit plan kind, never a substitute opcode (the T679 encoder widens
+// the table). A check that cannot decide is an error, never a pass:
+// unknown comparison/RMW/ordering kinds are rejected, and atomic
+// selection carries the operation kind and ordering parts explicitly.
+
+module compiler.target.riscv64.isel
+
+use compiler.target.desc.ARCH_RISCV64
+use compiler.target.desc.FEAT_RV_M
+use compiler.target.desc.FEAT_RV_A
+use compiler.target.desc.FEAT_RV_F
+use compiler.target.desc.FEAT_RV_D
+use compiler.target.desc.FEAT_RV_C
+use compiler.target.desc.FEAT_RV_ZBA
+use compiler.target.isa.OP_RV_ADD
+use compiler.target.isa.OP_RV_BEQ
+use compiler.target.isa.OP_RV_SLT
+use compiler.target.isa.OP_RV_AMOADD_D
+use compiler.target.isa.OP_RV_LR_D
+use compiler.target.isa.OP_RV_SC_D
+use compiler.target.isa.OP_RV_FENCE
+use compiler.target.isa.OP_RV_FADD_D
+use compiler.target.isa.OP_RV_JAL
+use compiler.target.isa.OP_RV_ADDI
+use compiler.target.isa.OP_RV_DIV
+use compiler.target.isa.ADDR_RV_BASE_SIMM12
+use compiler.target.isa.LIR_OP_ADD
+use compiler.target.isa.LIR_OP_SUB
+use compiler.target.isa.LIR_OP_MUL
+use compiler.target.isa.LIR_OP_DIV
+use compiler.target.isa.LIR_OP_REM
+use compiler.target.isa.LIR_OP_SHL
+use compiler.target.isa.LIR_OP_CMP
+use compiler.target.isa.LIR_OP_COND_BRANCH
+use compiler.target.isa.LIR_OP_FADD
+use compiler.target.isa.LIR_OP_FMA
+use compiler.target.isa.LIR_OP_FLOAT_TO_INT
+use compiler.target.isa.LIR_OP_ATOMIC_RMW
+use compiler.target.isa.LIR_OP_ATOMIC_CAS
+use compiler.target.isa.LIR_OP_FENCE
+use compiler.target.isa.LIR_OP_NONE
+use compiler.target.isa.LIR_OP_UNKNOWN
+use compiler.target.isa.ORDER_RELAXED
+use compiler.target.isa.ORDER_ACQUIRE
+use compiler.target.isa.ORDER_RELEASE
+use compiler.target.isa.ORDER_ACQ_REL
+use compiler.target.isa.ORDER_SEQ_CST
+use compiler.target.isa.OVERFLOW_CHECKED
+use compiler.target.isa.OVERFLOW_WRAPPING
+use compiler.target.isa.LEGALIZE_LEGAL
+use compiler.target.isa.LEGALIZE_REJECT
+use compiler.target.isa.LegalizeQuery
+use compiler.target.isa.legalize
+use compiler.target.isa.legalize_query_default
+use compiler.target.isa.isa_select
+use compiler.backend.verify_mc.MachineInstr
+use compiler.backend.verify_mc.mc_reg
+use compiler.backend.verify_mc.mc_imm
+use compiler.backend.verify_mc.mc_mem
+use compiler.backend.verify_mc.mc_label
+use compiler.backend.verify_mc.mc_instr0
+use compiler.backend.verify_mc.mc_instr2
+use compiler.backend.verify_mc.mc_instr3
+
+// --- Register views (AXS-RV64-005..007) ---
+// RegisterFile ids: xn = n (0..31); fn = 32 + 2n, fns (32-bit view) =
+// 33 + 2n. Out-of-range requests return -1.
+
+pub fn rv_x(n: i32) -> i32 {
+    if n < 0 || n > 31 { return -1 }
+    n
+}
+
+pub fn rv_f(n: i32) -> i32 {
+    if n < 0 || n > 31 { return -1 }
+    32 + n * 2
+}
+
+pub fn rv_fs(n: i32) -> i32 {
+    if n < 0 || n > 31 { return -1 }
+    33 + n * 2
+}
+
+pub const RV_REG_ZERO: i32 = 0
+pub const RV_REG_RA: i32 = 1
+pub const RV_REG_SP: i32 = 2
+pub const RV_REG_GP: i32 = 3
+pub const RV_REG_TP: i32 = 4
+pub const RV_REG_FP: i32 = 8
+
+// x0/sp/gp/tp are never allocated; x0 is a read-only zero operand.
+pub fn rv_is_reserved(reg: i32) -> bool {
+    reg == 0 || reg == 2 || reg == 3 || reg == 4
+}
+
+pub fn rv_is_allocatable_gpr(reg: i32) -> bool {
+    reg >= 1 && reg <= 31 && !rv_is_reserved(reg)
+}
+
+pub fn rv_is_callee_saved_gpr(reg: i32) -> bool {
+    reg == 8 || reg == 9 || (reg >= 18 && reg <= 27)
+}
+
+pub fn rv_is_callee_saved_fpr(reg: i32) -> bool {
+    if reg == 48 || reg == 50 {
+        return true
+    }
+    reg >= 68 && reg <= 86 && (reg % 2) == 0
+}
+
+// Baseline RV64GC feature mask (AXS-RV64-003): m, a, f, d, c. Zicsr and
+// Zifencei have no feature bits in the registry yet.
+pub fn rv_baseline_features() -> u64 {
+    FEAT_RV_M | FEAT_RV_A | FEAT_RV_F | FEAT_RV_D | FEAT_RV_C
+}
+
+// --- Flagless comparisons and branch fusion (AXS-RV64-012) ---
+
+pub const RV_CMP_EQ: u8 = 0u8
+pub const RV_CMP_NE: u8 = 1u8
+pub const RV_CMP_SLT: u8 = 2u8
+pub const RV_CMP_SLE: u8 = 3u8
+pub const RV_CMP_SGT: u8 = 4u8
+pub const RV_CMP_SGE: u8 = 5u8
+pub const RV_CMP_ULT: u8 = 6u8
+pub const RV_CMP_ULE: u8 = 7u8
+pub const RV_CMP_UGT: u8 = 8u8
+pub const RV_CMP_UGE: u8 = 9u8
+
+pub const RV_BRANCH_BEQ: u8 = 0u8
+pub const RV_BRANCH_BNE: u8 = 1u8
+pub const RV_BRANCH_BLT: u8 = 2u8
+pub const RV_BRANCH_BGE: u8 = 3u8
+pub const RV_BRANCH_BLTU: u8 = 4u8
+pub const RV_BRANCH_BGEU: u8 = 5u8
+pub const RV_BRANCH_ILLEGAL: u8 = 6u8
+
+@derive(Copy)
+pub struct RvBranchPlan {
+    pub branch: u8,
+    // True when the fused branch swaps rs1/rs2 (> and <= forms).
+    pub swapped: bool,
+    pub error: bool,
+}
+
+// Compare-branch fusion: one B-type branch, no materialized boolean.
+// Unknown comparison kinds are an error, never a guessed branch.
+pub fn rv_branch_plan(cmp_kind: u8) -> RvBranchPlan {
+    if cmp_kind == RV_CMP_EQ { return RvBranchPlan { branch: RV_BRANCH_BEQ, swapped: false, error: false } }
+    if cmp_kind == RV_CMP_NE { return RvBranchPlan { branch: RV_BRANCH_BNE, swapped: false, error: false } }
+    if cmp_kind == RV_CMP_SLT { return RvBranchPlan { branch: RV_BRANCH_BLT, swapped: false, error: false } }
+    if cmp_kind == RV_CMP_SLE { return RvBranchPlan { branch: RV_BRANCH_BGE, swapped: true, error: false } }
+    if cmp_kind == RV_CMP_SGT { return RvBranchPlan { branch: RV_BRANCH_BLT, swapped: true, error: false } }
+    if cmp_kind == RV_CMP_SGE { return RvBranchPlan { branch: RV_BRANCH_BGE, swapped: false, error: false } }
+    if cmp_kind == RV_CMP_ULT { return RvBranchPlan { branch: RV_BRANCH_BLTU, swapped: false, error: false } }
+    if cmp_kind == RV_CMP_ULE { return RvBranchPlan { branch: RV_BRANCH_BGEU, swapped: true, error: false } }
+    if cmp_kind == RV_CMP_UGT { return RvBranchPlan { branch: RV_BRANCH_BLTU, swapped: true, error: false } }
+    if cmp_kind == RV_CMP_UGE { return RvBranchPlan { branch: RV_BRANCH_BGEU, swapped: false, error: false } }
+    RvBranchPlan { branch: RV_BRANCH_ILLEGAL, swapped: false, error: true }
+}
+
+// Materialized boolean plan steps (AXS-RV64-012).
+pub const RV_CMP_STEP_SLT: u8 = 0u8
+pub const RV_CMP_STEP_SLTU: u8 = 1u8
+pub const RV_CMP_STEP_XOR: u8 = 2u8
+pub const RV_CMP_STEP_XORI_1: u8 = 3u8
+pub const RV_CMP_STEP_SEQZ: u8 = 4u8
+pub const RV_CMP_STEP_SNEZ: u8 = 5u8
+
+@derive(Copy)
+pub struct RvCmpPlan {
+    pub steps: [2]u8,
+    pub count: usize,
+    pub swapped: bool,
+    pub error: bool,
+}
+
+pub fn rv_cmp_plan(cmp_kind: u8) -> RvCmpPlan {
+    let mut plan = RvCmpPlan { steps: [0u8, 0u8], count: 0, swapped: false, error: false }
+    if cmp_kind == RV_CMP_EQ {
+        plan.steps[0] = RV_CMP_STEP_XOR
+        plan.steps[1] = RV_CMP_STEP_SEQZ
+        plan.count = 2
+    } else if cmp_kind == RV_CMP_NE {
+        plan.steps[0] = RV_CMP_STEP_XOR
+        plan.steps[1] = RV_CMP_STEP_SNEZ
+        plan.count = 2
+    } else if cmp_kind == RV_CMP_SLT {
+        plan.steps[0] = RV_CMP_STEP_SLT
+        plan.count = 1
+    } else if cmp_kind == RV_CMP_SGT {
+        plan.steps[0] = RV_CMP_STEP_SLT
+        plan.count = 1
+        plan.swapped = true
+    } else if cmp_kind == RV_CMP_SLE {
+        plan.steps[0] = RV_CMP_STEP_SLT
+        plan.steps[1] = RV_CMP_STEP_XORI_1
+        plan.count = 2
+        plan.swapped = true
+    } else if cmp_kind == RV_CMP_SGE {
+        plan.steps[0] = RV_CMP_STEP_SLT
+        plan.steps[1] = RV_CMP_STEP_XORI_1
+        plan.count = 2
+    } else if cmp_kind == RV_CMP_ULT {
+        plan.steps[0] = RV_CMP_STEP_SLTU
+        plan.count = 1
+    } else if cmp_kind == RV_CMP_UGT {
+        plan.steps[0] = RV_CMP_STEP_SLTU
+        plan.count = 1
+        plan.swapped = true
+    } else if cmp_kind == RV_CMP_ULE {
+        plan.steps[0] = RV_CMP_STEP_SLTU
+        plan.steps[1] = RV_CMP_STEP_XORI_1
+        plan.count = 2
+        plan.swapped = true
+    } else if cmp_kind == RV_CMP_UGE {
+        plan.steps[0] = RV_CMP_STEP_SLTU
+        plan.steps[1] = RV_CMP_STEP_XORI_1
+        plan.count = 2
+    } else {
+        plan.error = true
+    }
+    plan
+}
+
+// Float comparisons (AXS-RV64-019, T678a): FEQ/FLT/FLE.{S,D} only,
+// never the integer SLT/BEQ. The NaN rule is explicit in nan_result:
+// every ordered predicate is false when either operand is NaN, and
+// != is true. That is exactly what the plan computes: FEQ/FLT/FLE all
+// yield 0 on NaN, and != negates FEQ (XORI 1), so NaN gives 1. <= and
+// >= use FLE directly (swapped for >=), never a negated FLT, which
+// would wrongly yield 1 on NaN.
+pub const RV_FCMP_NONE: u8 = 0u8
+pub const RV_FCMP_FEQ: u8 = 1u8
+pub const RV_FCMP_FLT: u8 = 2u8
+pub const RV_FCMP_FLE: u8 = 3u8
+
+@derive(Copy)
+pub struct RvFloatCmpPlan {
+    pub kind: u8,
+    // True when the compare swaps rs1/rs2 (> and >= forms).
+    pub swapped: bool,
+    // True when the 0/1 result is inverted (XORI 1): the != form.
+    pub negate: bool,
+    // The predicate value when either operand is NaN.
+    pub nan_result: bool,
+    pub error: bool,
+}
+
+pub fn rv_float_cmp_plan(cmp_kind: u8) -> RvFloatCmpPlan {
+    if cmp_kind == RV_CMP_EQ {
+        return RvFloatCmpPlan { kind: RV_FCMP_FEQ, swapped: false, negate: false, nan_result: false, error: false }
+    }
+    if cmp_kind == RV_CMP_NE {
+        return RvFloatCmpPlan { kind: RV_FCMP_FEQ, swapped: false, negate: true, nan_result: true, error: false }
+    }
+    if cmp_kind == RV_CMP_SLT {
+        return RvFloatCmpPlan { kind: RV_FCMP_FLT, swapped: false, negate: false, nan_result: false, error: false }
+    }
+    if cmp_kind == RV_CMP_SLE {
+        return RvFloatCmpPlan { kind: RV_FCMP_FLE, swapped: false, negate: false, nan_result: false, error: false }
+    }
+    if cmp_kind == RV_CMP_SGT {
+        return RvFloatCmpPlan { kind: RV_FCMP_FLT, swapped: true, negate: false, nan_result: false, error: false }
+    }
+    if cmp_kind == RV_CMP_SGE {
+        return RvFloatCmpPlan { kind: RV_FCMP_FLE, swapped: true, negate: false, nan_result: false, error: false }
+    }
+    // Unsigned kinds and unknown kinds are not float predicates.
+    RvFloatCmpPlan { kind: RV_FCMP_NONE, swapped: false, negate: false, nan_result: false, error: true }
+}
+
+// --- Checked arithmetic, division and shift guards (AXS-RV64-013..014) ---
+
+pub const RV_CHECK_NONE: u8 = 0u8
+pub const RV_CHECK_SLTU_CARRY: u8 = 1u8
+pub const RV_CHECK_SIGN_CMP: u8 = 2u8
+pub const RV_CHECK_TRUNCATE_CMP: u8 = 3u8
+pub const RV_CHECK_MULHU_HI: u8 = 4u8
+pub const RV_CHECK_MULH_SIGN: u8 = 5u8
+pub const RV_CHECK_HI32_ZERO: u8 = 6u8
+pub const RV_CHECK_ILLEGAL: u8 = 7u8
+
+// Flagless overflow check for checked add/sub/mul at 32 or 64 bits.
+// Other widths/ops are illegal here (the legalizer promotes or expands).
+pub fn rv_overflow_check(semantic_op: u16, type_bits: u16, is_signed: bool) -> u8 {
+    if type_bits != 32u16 && type_bits != 64u16 {
+        return RV_CHECK_ILLEGAL
+    }
+    if semantic_op == LIR_OP_ADD || semantic_op == LIR_OP_SUB {
+        if type_bits == 32u16 {
+            if is_signed { return RV_CHECK_TRUNCATE_CMP }
+            return RV_CHECK_HI32_ZERO
+        }
+        if is_signed { return RV_CHECK_SIGN_CMP }
+        return RV_CHECK_SLTU_CARRY
+    }
+    if semantic_op == LIR_OP_MUL {
+        if type_bits == 32u16 {
+            if is_signed { return RV_CHECK_TRUNCATE_CMP }
+            return RV_CHECK_HI32_ZERO
+        }
+        if is_signed { return RV_CHECK_MULH_SIGN }
+        return RV_CHECK_MULHU_HI
+    }
+    RV_CHECK_ILLEGAL
+}
+
+pub const RV_DIV_GUARD_ZERO: u8 = 1u8
+pub const RV_DIV_GUARD_MIN_NEG_ONE: u8 = 2u8
+
+// Hardware DIV/REM never trap, so checked division always pre-checks.
+// The MIN / -1 guard applies to remainder too: Axiom panics on
+// MIN % -1 ("arithmetic overflow") even though hardware REM yields 0
+// (AXS-RV64-014, T678a).
+pub fn rv_div_guards(is_signed: bool, is_remainder: bool, divisor_is_nonzero_const: bool) -> u8 {
+    let mut guards: u8 = 0u8
+    if !divisor_is_nonzero_const {
+        guards = guards | RV_DIV_GUARD_ZERO
+    }
+    if is_signed {
+        guards = guards | RV_DIV_GUARD_MIN_NEG_ONE
+    }
+    let _ = is_remainder
+    guards
+}
+
+// Shift amounts are masked by hardware; checked shifts compare first.
+pub fn rv_shift_guard_needed(checked: bool, shamt_is_const: bool, shamt: u64, type_bits: u16) -> bool {
+    if !checked {
+        return false
+    }
+    if shamt_is_const {
+        return shamt >= (type_bits as u64)
+    }
+    true
+}
+
+// 32-bit operations use *W forms (sign-extending); 64-bit use the base
+// forms. Returns the plan kind, RV_WORD_ILLEGAL for other widths.
+pub const RV_WORD_BASE: u8 = 0u8
+pub const RV_WORD_W: u8 = 1u8
+pub const RV_WORD_ILLEGAL: u8 = 2u8
+
+pub fn rv_word_form(type_bits: u16) -> u8 {
+    if type_bits == 64u16 { return RV_WORD_BASE }
+    if type_bits == 32u16 { return RV_WORD_W }
+    RV_WORD_ILLEGAL
+}
+
+// Zero-extending a u32 needs SLLI/SRLI 32 on baseline (ADD.UW is +zba);
+// sign-extending is ADDIW rd, rs, 0.
+pub const RV_EXT_SEXTW: u8 = 0u8
+pub const RV_EXT_SHIFT_PAIR: u8 = 1u8
+pub const RV_EXT_ADD_UW: u8 = 2u8
+
+pub fn rv_zext32_form(enabled_features: u64) -> u8 {
+    if (enabled_features & FEAT_RV_ZBA) != 0u64 {
+        return RV_EXT_ADD_UW
+    }
+    RV_EXT_SHIFT_PAIR
+}
+
+// --- Constant materialization (AXS-RV64-015) ---
+
+pub const RV_IMM_ADDI: u8 = 0u8
+pub const RV_IMM_LUI: u8 = 1u8
+pub const RV_IMM_ADDIW: u8 = 2u8
+pub const RV_IMM_SLLI: u8 = 3u8
+pub const RV_IMM_SRLI: u8 = 4u8
+pub const RV_IMM_ADD: u8 = 5u8
+
+@derive(Copy)
+pub struct RvImmStep {
+    pub kind: u8,
+    // True when the step writes the scratch register (t0) instead of rd.
+    pub scratch: bool,
+    pub imm: i64,
+}
+
+@derive(Copy)
+pub struct RvImmPlan {
+    pub steps: [8]RvImmStep,
+    pub count: usize,
+}
+
+fn imm_step(kind: u8, scratch: bool, imm: i64) -> RvImmStep {
+    RvImmStep { kind: kind, scratch: scratch, imm: imm }
+}
+
+fn empty_imm_steps() -> [8]RvImmStep {
+    let z = imm_step(RV_IMM_ADDI, false, 0)
+    [z, z, z, z, z, z, z, z]
+}
+
+// LUI+ADDIW pair for a signed 32-bit value, with the +0x800 compensation
+// for ADDIW sign-extending bit 11. imm fields are the encoded hi20 and
+// the signed lo12.
+fn push_lui_addiw(plan: RvImmPlan, scratch: bool, value32: i64) -> RvImmPlan {
+    let mut out = plan
+    let hi = ((value32 + 0x800) >> 12) & 0xFFFFF
+    let raw = value32 & 0xFFF
+    let lo = if raw >= 0x800 { raw - 0x1000 } else { raw }
+    out.steps[out.count] = imm_step(RV_IMM_LUI, scratch, hi)
+    out.count = out.count + 1
+    out.steps[out.count] = imm_step(RV_IMM_ADDIW, scratch, lo)
+    out.count = out.count + 1
+    out
+}
+
+// Deterministic materialization in at most 8 instructions. Replaying
+// the steps with hardware semantics (ADDI sign-extends simm12, LUI
+// sign-extends its 32-bit result, ADDIW truncates then sign-extends,
+// SLLI/SRLI shift, ADD adds rd and scratch) reproduces the value.
+pub fn rv_materialize_imm(value: u64) -> RvImmPlan {
+    let mut plan = RvImmPlan { steps: empty_imm_steps(), count: 0 }
+    let signed = value as i64
+    if signed >= -2048 && signed <= 2047 {
+        plan.steps[0] = imm_step(RV_IMM_ADDI, false, signed)
+        plan.count = 1
+        return plan
+    }
+    let lo32 = (value & 0xFFFFFFFFu64) as i64
+    let lo_signed = if lo32 >= 0x80000000 { lo32 - 0x100000000 } else { lo32 }
+    let hi32 = (value >> 32u64) as i64
+    let hi_signed = if hi32 >= 0x80000000 { hi32 - 0x100000000 } else { hi32 }
+    if signed >= -2147483648 && signed <= 2147483647 {
+        return push_lui_addiw(plan, false, signed)
+    }
+    // General 64-bit: high half in scratch, zero-extended low half in
+    // rd, then ADD. The low half goes through LUI+ADDIW plus a
+    // SLLI/SRLI 32 pair so bit 31 does not sign-extend into the result.
+    plan = push_lui_addiw(plan, true, hi_signed)
+    plan.steps[plan.count] = imm_step(RV_IMM_SLLI, true, 32)
+    plan.count = plan.count + 1
+    plan = push_lui_addiw(plan, false, lo_signed)
+    plan.steps[plan.count] = imm_step(RV_IMM_SLLI, false, 32)
+    plan.count = plan.count + 1
+    plan.steps[plan.count] = imm_step(RV_IMM_SRLI, false, 32)
+    plan.count = plan.count + 1
+    plan.steps[plan.count] = imm_step(RV_IMM_ADD, false, 0)
+    plan.count = plan.count + 1
+    plan
+}
+
+// --- Addressing (AXS-RV64-016) ---
+
+pub fn rv_simm12_legal(offset: i64) -> bool {
+    offset >= -2048 && offset <= 2047
+}
+
+@derive(Copy)
+pub struct RvAddrPlan {
+    pub legal: bool,
+    // Direct offset(rs1) when true; otherwise LUI hi20 + ADD + lo12.
+    pub direct: bool,
+    pub hi20: i64,
+    pub lo12: i64,
+}
+
+// Displacement split with +0x800 compensation. Displacements whose
+// hi20 would sign-extend wrongly ([0x7FFF_F800, 0x7FFF_FFFF] and
+// beyond) are not legal in this form; the caller materializes the
+// offset with rv_materialize_imm instead (AXS-RV64-016).
+pub fn rv_addr_plan(offset: i64) -> RvAddrPlan {
+    if rv_simm12_legal(offset) {
+        return RvAddrPlan { legal: true, direct: true, hi20: 0, lo12: offset }
+    }
+    if offset < -2147485696 || offset > 2147481599 {
+        return RvAddrPlan { legal: false, direct: false, hi20: 0, lo12: 0 }
+    }
+    let hi = ((offset + 0x800) >> 12) & 0xFFFFF
+    let raw = offset & 0xFFF
+    let lo = if raw >= 0x800 { raw - 0x1000 } else { raw }
+    RvAddrPlan { legal: true, direct: false, hi20: hi, lo12: lo }
+}
+
+pub const RV_INDEX_NONE: u8 = 0u8
+pub const RV_INDEX_SHIFT_ADD: u8 = 1u8
+pub const RV_INDEX_SHADD: u8 = 2u8
+pub const RV_INDEX_ILLEGAL: u8 = 3u8
+
+// Base + index*scale: SH1/2/3ADD with +zba, SLLI+ADD on baseline.
+pub fn rv_index_form(scale: u64, enabled_features: u64) -> u8 {
+    if scale == 1u64 { return RV_INDEX_NONE }
+    if scale != 2u64 && scale != 4u64 && scale != 8u64 {
+        return RV_INDEX_ILLEGAL
+    }
+    if (enabled_features & FEAT_RV_ZBA) != 0u64 {
+        return RV_INDEX_SHADD
+    }
+    RV_INDEX_SHIFT_ADD
+}
+
+// --- Frame layout (AXS-RV64-029..031) ---
+
+pub const RV_FRAME_STEP_SUB_SP: u8 = 0u8
+pub const RV_FRAME_STEP_PROBE: u8 = 1u8
+pub const RV_FRAME_STEP_SD: u8 = 2u8
+pub const RV_FRAME_STEP_LD: u8 = 3u8
+pub const RV_FRAME_STEP_ADD_SP: u8 = 4u8
+pub const RV_FRAME_STEP_MOV_FP: u8 = 5u8
+pub const RV_FRAME_STEP_RET: u8 = 6u8
+pub const RV_FRAME_STEP_FSD: u8 = 7u8
+pub const RV_FRAME_STEP_FLD: u8 = 8u8
+// SP adjustment by a materialized amount (LI scratch, -amount;
+// ADD sp, sp, scratch) for amounts no simm12 ADDI can encode.
+pub const RV_FRAME_STEP_SUB_SP_REG: u8 = 9u8
+pub const RV_FRAME_STEP_ADD_SP_REG: u8 = 10u8
+
+@derive(Copy)
+pub struct RvFrameStep {
+    pub kind: u8,
+    pub reg: i32,
+    // SP-relative offset for SD/LD/FSD/FLD; amount for SUB/ADD SP and
+    // PROBE (total allocation the probe loop covers).
+    pub imm: i64,
+}
+
+@derive(Copy)
+pub struct RvFrameRequest {
+    pub locals_size: u32,
+    pub outgoing_size: u32,
+    // Bit n set = s(n) must be preserved; bit n set = fs(n) likewise.
+    pub callee_gpr_mask: u16,
+    pub callee_fpr_mask: u16,
+    pub has_call: bool,
+    pub modifies_ra: bool,
+    pub frame_pointer: bool,
+}
+
+@derive(Copy)
+pub struct RvFramePlan {
+    pub frame_size: u32,
+    pub save_size: u32,
+    pub locals_offset: u32,
+    pub outgoing_offset: u32,
+    pub probe_needed: bool,
+    pub probe_count: u32,
+    pub leaf_elided: bool,
+    pub prologue: [32]RvFrameStep,
+    pub prologue_count: usize,
+    pub epilogue: [32]RvFrameStep,
+    pub epilogue_count: usize,
+    pub error: u8,
+}
+
+pub const RV_FRAME_OK: u8 = 0u8
+pub const RV_FRAME_ERR_TOO_BIG: u8 = 1u8
+
+fn frame_step(kind: u8, reg: i32, imm: i64) -> RvFrameStep {
+    RvFrameStep { kind: kind, reg: reg, imm: imm }
+}
+
+fn empty_frame_steps() -> [32]RvFrameStep {
+    let z = frame_step(RV_FRAME_STEP_RET, -1, 0)
+    [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+}
+
+fn align_up_16(v: u32) -> u32 {
+    (v + 15u32) & ~15u32
+}
+
+fn callee_gpr_reg(n: usize) -> i32 {
+    if n == 0 { return 8 }
+    if n == 1 { return 9 }
+    16 + (n as i32)
+}
+
+fn callee_fpr_reg(n: usize) -> i32 {
+    if n == 0 { return 48 }
+    if n == 1 { return 50 }
+    64 + (n as i32) * 2
+}
+
+// Canonical frame (AXS-RV64-030): outgoing arguments at [sp+0], locals
+// above them, callee-saved registers above the locals, saved s0 at
+// [sp+frame-16] and saved ra at [sp+frame-8] (so [fp-8] is ra and
+// [fp-16] is the previous s0 when fp = sp+frame). No byte below sp is
+// ever touched (red_zone = 0). Allocations over 4096 bytes probe every
+// 4 KiB page before sp commits (AXS-RV64-031). A pure leaf with nothing
+// to save and no locals allocates nothing.
+//
+// Large frames (T678a): the save area is allocated first and every
+// save store uses an offset relative to that first allocation
+// (ra at save_size-8, s0 at save_size-16, the rest below), all well
+// inside simm12 because the save area is at most 26 slots; fp is set
+// from that sp (ADDI s0, sp, save_size) before the rest of the frame
+// is allocated, by ADDI when it fits simm12 and by a materialized
+// amount otherwise. The epilogue reverses this exactly: release the
+// body first, reload from the save area, then release the save area.
+// No step of either sequence carries an unencodable immediate, for
+// frames up to the size cap.
+pub fn rv_frame_plan(req: RvFrameRequest) -> RvFramePlan {
+    let mut plan = RvFramePlan {
+        frame_size: 0u32,
+        save_size: 0u32,
+        locals_offset: 0u32,
+        outgoing_offset: 0u32,
+        probe_needed: false,
+        probe_count: 0u32,
+        leaf_elided: false,
+        prologue: empty_frame_steps(),
+        prologue_count: 0,
+        epilogue: empty_frame_steps(),
+        epilogue_count: 0,
+        error: RV_FRAME_OK,
+    }
+    let mut saved: [24]i32 = [-1; 24]
+    let mut saved_is_fp: [24]bool = [false; 24]
+    let mut saved_count: usize = 0
+    let mut n: usize = 0
+    while n < 12 {
+        if (req.callee_gpr_mask & (1u16 << (n as u16))) != 0u16 {
+            saved[saved_count] = callee_gpr_reg(n)
+            saved_count = saved_count + 1
+        }
+        n = n + 1
+    }
+    n = 0
+    while n < 12 {
+        if (req.callee_fpr_mask & (1u16 << (n as u16))) != 0u16 {
+            saved[saved_count] = callee_fpr_reg(n)
+            saved_is_fp[saved_count] = true
+            saved_count = saved_count + 1
+        }
+        n = n + 1
+    }
+    let needs_frame = req.has_call || req.modifies_ra || saved_count > 0 || req.locals_size > 0u32 || req.outgoing_size > 0u32
+    if !needs_frame {
+        plan.leaf_elided = true
+        plan.epilogue[0] = frame_step(RV_FRAME_STEP_RET, RV_REG_RA, 0)
+        plan.epilogue_count = 1
+        return plan
+    }
+    if req.outgoing_size > 0x10000000u32 || req.locals_size > 0x10000000u32 {
+        plan.error = RV_FRAME_ERR_TOO_BIG
+        return plan
+    }
+    // Save area: callee-saved slots plus ra and s0 at the top. s0 is
+    // saved whenever a frame exists, even if the mask omits it, so the
+    // frame chain slot is always defined.
+    let mut extra_s0 = true
+    let mut i: usize = 0
+    while i < saved_count {
+        if saved[i] == RV_REG_FP {
+            extra_s0 = false
+        }
+        i = i + 1
+    }
+    let save_slots = saved_count + 1 + if extra_s0 { 1 } else { 0 }
+    let save_size = align_up_16((save_slots as u32) * 8u32)
+    let body = align_up_16(req.outgoing_size) + align_up_16(req.locals_size)
+    let frame_size = save_size + body
+    if frame_size > 0x10000000u32 {
+        plan.error = RV_FRAME_ERR_TOO_BIG
+        return plan
+    }
+    plan.frame_size = frame_size
+    plan.save_size = save_size
+    plan.outgoing_offset = 0u32
+    plan.locals_offset = align_up_16(req.outgoing_size)
+    plan.probe_needed = frame_size > 4096u32
+    if plan.probe_needed {
+        plan.probe_count = (frame_size + 4095u32) / 4096u32
+    }
+    let body_size = frame_size - save_size
+    // Slot offsets relative to the save-area allocation: ra at
+    // save_size-8, s0 at save_size-16, the rest below s0 in mask
+    // order, each in its own 8-byte slot clear of locals/outgoing.
+    // In the finished frame these are frame-8, frame-16 and below.
+    let mut slot_of: [24]u32 = [0u32; 24]
+    let mut next_slot = if save_size >= 24u32 { save_size - 24u32 } else { 0u32 }
+    i = 0
+    while i < saved_count {
+        if saved[i] == RV_REG_FP {
+            slot_of[i] = save_size - 16u32
+        } else {
+            slot_of[i] = next_slot
+            if next_slot >= 8u32 {
+                next_slot = next_slot - 8u32
+            }
+        }
+        i = i + 1
+    }
+    let mut p: usize = 0
+    if plan.probe_needed {
+        plan.prologue[p] = frame_step(RV_FRAME_STEP_PROBE, 5, frame_size as i64)
+        p = p + 1
+    }
+    // Allocate the save area first so every store offset is small.
+    plan.prologue[p] = frame_step(RV_FRAME_STEP_SUB_SP, RV_REG_SP, save_size as i64)
+    p = p + 1
+    plan.prologue[p] = frame_step(RV_FRAME_STEP_SD, RV_REG_RA, (save_size - 8u32) as i64)
+    p = p + 1
+    if extra_s0 {
+        plan.prologue[p] = frame_step(RV_FRAME_STEP_SD, RV_REG_FP, (save_size - 16u32) as i64)
+        p = p + 1
+    }
+    i = 0
+    while i < saved_count {
+        let kind = if saved_is_fp[i] { RV_FRAME_STEP_FSD } else { RV_FRAME_STEP_SD }
+        plan.prologue[p] = frame_step(kind, saved[i], slot_of[i] as i64)
+        p = p + 1
+        i = i + 1
+    }
+    if req.frame_pointer {
+        // fp = entry sp, reached from the save-area sp by save_size.
+        plan.prologue[p] = frame_step(RV_FRAME_STEP_MOV_FP, RV_REG_FP, save_size as i64)
+        p = p + 1
+    }
+    if body_size > 0u32 {
+        let kind = if body_size <= 2047u32 { RV_FRAME_STEP_SUB_SP } else { RV_FRAME_STEP_SUB_SP_REG }
+        plan.prologue[p] = frame_step(kind, RV_REG_SP, body_size as i64)
+        p = p + 1
+    }
+    plan.prologue_count = p
+    let mut e: usize = 0
+    if body_size > 0u32 {
+        let kind = if body_size <= 2047u32 { RV_FRAME_STEP_ADD_SP } else { RV_FRAME_STEP_ADD_SP_REG }
+        plan.epilogue[e] = frame_step(kind, RV_REG_SP, body_size as i64)
+        e = e + 1
+    }
+    let mut k: usize = saved_count
+    while k > 0 {
+        k = k - 1
+        let kind = if saved_is_fp[k] { RV_FRAME_STEP_FLD } else { RV_FRAME_STEP_LD }
+        plan.epilogue[e] = frame_step(kind, saved[k], slot_of[k] as i64)
+        e = e + 1
+    }
+    if extra_s0 {
+        plan.epilogue[e] = frame_step(RV_FRAME_STEP_LD, RV_REG_FP, (save_size - 16u32) as i64)
+        e = e + 1
+    }
+    plan.epilogue[e] = frame_step(RV_FRAME_STEP_LD, RV_REG_RA, (save_size - 8u32) as i64)
+    e = e + 1
+    plan.epilogue[e] = frame_step(RV_FRAME_STEP_ADD_SP, RV_REG_SP, save_size as i64)
+    e = e + 1
+    plan.epilogue[e] = frame_step(RV_FRAME_STEP_RET, RV_REG_RA, 0)
+    e = e + 1
+    plan.epilogue_count = e
+    plan
+}
+
+pub fn rv_frame_sp_aligned(plan: RvFramePlan) -> bool {
+    (plan.frame_size % 16u32) == 0u32 && (plan.save_size % 16u32) == 0u32
+}
+
+// --- Atomics (AXS-RV64-017..018) ---
+
+pub const RV_RMW_NONE: u8 = 0u8
+pub const RV_RMW_ADD: u8 = 1u8
+pub const RV_RMW_SUB: u8 = 2u8
+pub const RV_RMW_AND: u8 = 3u8
+pub const RV_RMW_OR: u8 = 4u8
+pub const RV_RMW_XOR: u8 = 5u8
+pub const RV_RMW_SWAP: u8 = 6u8
+pub const RV_RMW_SMAX: u8 = 7u8
+pub const RV_RMW_UMAX: u8 = 8u8
+pub const RV_RMW_SMIN: u8 = 9u8
+pub const RV_RMW_UMIN: u8 = 10u8
+pub const RV_RMW_NAND: u8 = 11u8
+
+pub const RV_AMO_NONE: u8 = 0u8
+pub const RV_AMO_SWAP: u8 = 1u8
+pub const RV_AMO_ADD: u8 = 2u8
+pub const RV_AMO_XOR: u8 = 3u8
+pub const RV_AMO_AND: u8 = 4u8
+pub const RV_AMO_OR: u8 = 5u8
+pub const RV_AMO_MIN: u8 = 6u8
+pub const RV_AMO_MAX: u8 = 7u8
+pub const RV_AMO_MINU: u8 = 8u8
+pub const RV_AMO_MAXU: u8 = 9u8
+
+pub const RV_OPERAND_AS_IS: u8 = 0u8
+pub const RV_OPERAND_NEGATE: u8 = 1u8
+
+pub const RV_ATOMIC_PLAIN: u8 = 0u8
+pub const RV_ATOMIC_FENCE_PLAIN: u8 = 1u8
+pub const RV_ATOMIC_AMO: u8 = 2u8
+pub const RV_ATOMIC_LR_SC: u8 = 3u8
+pub const RV_ATOMIC_REJECT: u8 = 4u8
+
+// FENCE pred/succ bits as encoded: i=8, o=4, r=2, w=1.
+pub const RV_FENCE_R: u8 = 2u8
+pub const RV_FENCE_W: u8 = 1u8
+pub const RV_FENCE_RW: u8 = 3u8
+pub const RV_FENCE_IO: u8 = 12u8
+pub const RV_FENCE_IORW: u8 = 15u8
+
+// Ordering parts; 2 means the ordering is unknown and the caller must
+// reject instead of silently relaxing (fail closed).
+pub fn rv_ordering_acquire(ordering: u8) -> u8 {
+    if ordering == ORDER_ACQUIRE || ordering == ORDER_ACQ_REL || ordering == ORDER_SEQ_CST { return 1u8 }
+    if ordering == ORDER_RELAXED || ordering == ORDER_RELEASE { return 0u8 }
+    2u8
+}
+
+pub fn rv_ordering_release(ordering: u8) -> u8 {
+    if ordering == ORDER_RELEASE || ordering == ORDER_ACQ_REL || ordering == ORDER_SEQ_CST { return 1u8 }
+    if ordering == ORDER_RELAXED || ordering == ORDER_ACQUIRE { return 0u8 }
+    2u8
+}
+
+pub fn rv_amo_kind(rmw_kind: u8) -> u8 {
+    if rmw_kind == RV_RMW_ADD || rmw_kind == RV_RMW_SUB { return RV_AMO_ADD }
+    if rmw_kind == RV_RMW_AND { return RV_AMO_AND }
+    if rmw_kind == RV_RMW_OR { return RV_AMO_OR }
+    if rmw_kind == RV_RMW_XOR { return RV_AMO_XOR }
+    if rmw_kind == RV_RMW_SWAP { return RV_AMO_SWAP }
+    if rmw_kind == RV_RMW_SMAX { return RV_AMO_MAX }
+    if rmw_kind == RV_RMW_UMAX { return RV_AMO_MAXU }
+    if rmw_kind == RV_RMW_SMIN { return RV_AMO_MIN }
+    if rmw_kind == RV_RMW_UMIN { return RV_AMO_MINU }
+    RV_AMO_NONE
+}
+
+pub fn rv_rmw_operand_transform(rmw_kind: u8) -> u8 {
+    if rmw_kind == RV_RMW_SUB { return RV_OPERAND_NEGATE }
+    RV_OPERAND_AS_IS
+}
+
+@derive(Copy)
+pub struct RvAtomicPlan {
+    pub form: u8,
+    pub amo_kind: u8,
+    // AMO/LR/SC .aq and .rl suffix bits.
+    pub acquire: bool,
+    pub release: bool,
+    pub operand_transform: u8,
+    // FENCE pred/succ around a plain load/store; 0/0 means no fence.
+    pub fence_before_pred: u8,
+    pub fence_before_succ: u8,
+    pub fence_after_pred: u8,
+    pub fence_after_succ: u8,
+    pub error: bool,
+}
+
+fn atomic_reject() -> RvAtomicPlan {
+    RvAtomicPlan {
+        form: RV_ATOMIC_REJECT, amo_kind: RV_AMO_NONE, acquire: false, release: false,
+        operand_transform: RV_OPERAND_AS_IS,
+        fence_before_pred: 0u8, fence_before_succ: 0u8, fence_after_pred: 0u8, fence_after_succ: 0u8,
+        error: true,
+    }
+}
+
+// Atomic load/store/RMW/CAS plan. kind: 0 load, 1 store, 2 RMW, 3 CAS.
+// Widths 8/16 RMW and NAND use a masked LR.W/SC.W loop; 32/64 RMW use
+// AMO*.W/D; CAS is always the constrained LR/SC loop (no +zacas bit in
+// the feature registry). 128-bit atomics and unknown kinds/orderings
+// are rejected, never lowered to a plain access.
+pub fn rv_atomic_plan(kind: u8, rmw_kind: u8, ordering: u8, type_bits: u16, enabled_features: u64) -> RvAtomicPlan {
+    if (enabled_features & FEAT_RV_A) == 0u64 {
+        return atomic_reject()
+    }
+    let acq = rv_ordering_acquire(ordering)
+    let rel = rv_ordering_release(ordering)
+    if acq == 2u8 || rel == 2u8 {
+        return atomic_reject()
+    }
+    if type_bits != 8u16 && type_bits != 16u16 && type_bits != 32u16 && type_bits != 64u16 {
+        return atomic_reject()
+    }
+    let mut plan = RvAtomicPlan {
+        form: RV_ATOMIC_PLAIN, amo_kind: RV_AMO_NONE,
+        acquire: acq == 1u8, release: rel == 1u8,
+        operand_transform: RV_OPERAND_AS_IS,
+        fence_before_pred: 0u8, fence_before_succ: 0u8, fence_after_pred: 0u8, fence_after_succ: 0u8,
+        error: false,
+    }
+    if kind == 0 {
+        // Load: acquire is load + FENCE r,rw; seq-cst adds FENCE rw,rw
+        // before (Table A.6 mapping, AXS-RV64-017).
+        if ordering == ORDER_RELAXED {
+            return plan
+        }
+        if ordering == ORDER_RELEASE {
+            return atomic_reject()
+        }
+        plan.form = RV_ATOMIC_FENCE_PLAIN
+        if ordering == ORDER_SEQ_CST {
+            plan.fence_before_pred = RV_FENCE_RW
+            plan.fence_before_succ = RV_FENCE_RW
+        }
+        plan.fence_after_pred = RV_FENCE_R
+        plan.fence_after_succ = RV_FENCE_RW
+        return plan
+    }
+    if kind == 1 {
+        // Store: release/seq-cst is FENCE rw,w + store.
+        if ordering == ORDER_RELAXED {
+            return plan
+        }
+        if ordering == ORDER_ACQUIRE {
+            return atomic_reject()
+        }
+        plan.form = RV_ATOMIC_FENCE_PLAIN
+        plan.fence_before_pred = RV_FENCE_RW
+        plan.fence_before_succ = RV_FENCE_W
+        return plan
+    }
+    if kind == 2 {
+        if rmw_kind == RV_RMW_NONE || rmw_kind > RV_RMW_NAND {
+            return atomic_reject()
+        }
+        plan.operand_transform = rv_rmw_operand_transform(rmw_kind)
+        if rmw_kind == RV_RMW_NAND || type_bits == 8u16 || type_bits == 16u16 {
+            plan.form = RV_ATOMIC_LR_SC
+            plan.operand_transform = RV_OPERAND_AS_IS
+            return plan
+        }
+        plan.form = RV_ATOMIC_AMO
+        plan.amo_kind = rv_amo_kind(rmw_kind)
+        if plan.amo_kind == RV_AMO_NONE {
+            return atomic_reject()
+        }
+        return plan
+    }
+    if kind == 3 {
+        if rmw_kind != RV_RMW_NONE {
+            return atomic_reject()
+        }
+        if type_bits == 8u16 || type_bits == 16u16 {
+            // Sub-word CAS goes through the masked LR.W/SC.W loop too.
+            plan.form = RV_ATOMIC_LR_SC
+            return plan
+        }
+        plan.form = RV_ATOMIC_LR_SC
+        return plan
+    }
+    atomic_reject()
+}
+
+// Standalone fence (AXS-RV64-017): pred/succ for an ordering; unknown
+// orderings return 0/0 with error=true via rv_fence_plan.
+@derive(Copy)
+pub struct RvFencePlan {
+    pub pred: u8,
+    pub succ: u8,
+    pub error: bool,
+}
+
+pub fn rv_fence_plan(ordering: u8) -> RvFencePlan {
+    if ordering == ORDER_ACQUIRE {
+        return RvFencePlan { pred: RV_FENCE_R, succ: RV_FENCE_RW, error: false }
+    }
+    if ordering == ORDER_RELEASE {
+        return RvFencePlan { pred: RV_FENCE_RW, succ: RV_FENCE_W, error: false }
+    }
+    if ordering == ORDER_ACQ_REL || ordering == ORDER_SEQ_CST {
+        return RvFencePlan { pred: RV_FENCE_RW, succ: RV_FENCE_RW, error: false }
+    }
+    if ordering == ORDER_RELAXED {
+        return RvFencePlan { pred: 0u8, succ: 0u8, error: false }
+    }
+    RvFencePlan { pred: 0u8, succ: 0u8, error: true }
+}
+
+// MMIO barrier is FENCE io,io; DMA+MMIO serialization is FENCE iorw,iorw.
+pub fn rv_mmio_fence(dma: bool) -> RvFencePlan {
+    if dma {
+        return RvFencePlan { pred: RV_FENCE_IORW, succ: RV_FENCE_IORW, error: false }
+    }
+    RvFencePlan { pred: RV_FENCE_IO, succ: RV_FENCE_IO, error: false }
+}
+
+// --- FP lowering (AXS-RV64-007, AXS-RV64-019) ---
+
+// Saturating float-to-int must clear NaN explicitly: hardware FCVT maps
+// NaN to +MAX, Axiom mandates NaN -> 0.
+pub const RV_FCvt_STEP_FCVT: u8 = 0u8
+pub const RV_FCvt_STEP_FEQ_SELF: u8 = 1u8
+pub const RV_FCvt_STEP_CLEAR_IF_NAN: u8 = 2u8
+
+pub fn rv_float_to_int_steps() -> [3]u8 {
+    [RV_FCvt_STEP_FCVT, RV_FCvt_STEP_FEQ_SELF, RV_FCvt_STEP_CLEAR_IF_NAN]
+}
+
+// Bitcast u32 -> f32 is FMV.W.X (NaN-boxing), never FMV.D.X.
+pub const RV_FMV_W_X: u8 = 0u8
+pub const RV_FMV_D_X: u8 = 1u8
+pub const RV_FMV_ILLEGAL: u8 = 2u8
+
+pub fn rv_fmv_form(type_bits: u16) -> u8 {
+    if type_bits == 32u16 { return RV_FMV_W_X }
+    if type_bits == 64u16 { return RV_FMV_D_X }
+    RV_FMV_ILLEGAL
+}
+
+// --- Instruction selection over the IsaTable ---
+
+pub const RV_SEL_OK: u8 = 0u8
+pub const RV_SEL_EXPAND: u8 = 1u8
+pub const RV_SEL_REJECT: u8 = 2u8
+pub const RV_SEL_NO_OPCODE: u8 = 3u8
+
+@derive(Copy)
+pub struct RvSelectQuery {
+    pub semantic_op: u16,
+    pub type_bits: u16,
+    pub vector_bits: u16,
+    pub is_float: bool,
+    pub is_signed: bool,
+    pub is_atomic: bool,
+    pub is_volatile: bool,
+    pub ordering: u8,
+    pub rmw_kind: u8,
+    pub cmp_kind: u8,
+    pub overflow_checked: bool,
+    pub enabled_features: u64,
+    pub explicit_fma: bool,
+    pub fast_math: bool,
+}
+
+@derive(Copy)
+pub struct RvSelectResult {
+    pub status: u8,
+    // IsaTable opcode when status is RV_SEL_OK; 0 otherwise. A plan-only
+    // form reports RV_SEL_NO_OPCODE with the plan fields filled, never a
+    // substitute opcode.
+    pub opcode: u16,
+    pub expansion_rule: u8,
+    pub atomic_form: u8,
+    pub amo_kind: u8,
+    pub acquire: bool,
+    pub release: bool,
+    pub operand_transform: u8,
+    pub store_opcode: u16,
+    pub branch: u8,
+    pub swapped: bool,
+    // Float compare plan (RV_FCMP_*); RV_FCMP_NONE for integer forms.
+    pub float_cmp: u8,
+    pub float_negate: bool,
+    pub float_nan_result: bool,
+}
+
+pub fn rv_select_query(semantic_op: u16) -> RvSelectQuery {
+    RvSelectQuery {
+        semantic_op: semantic_op,
+        type_bits: 64u16,
+        vector_bits: 0u16,
+        is_float: false,
+        is_signed: true,
+        is_atomic: false,
+        is_volatile: false,
+        ordering: ORDER_SEQ_CST,
+        rmw_kind: RV_RMW_NONE,
+        cmp_kind: RV_CMP_SLT,
+        overflow_checked: false,
+        enabled_features: rv_baseline_features(),
+        explicit_fma: false,
+        fast_math: false,
+    }
+}
+
+fn sel_result(status: u8, opcode: u16, expansion: u8) -> RvSelectResult {
+    RvSelectResult {
+        status: status, opcode: opcode, expansion_rule: expansion,
+        atomic_form: RV_ATOMIC_PLAIN, amo_kind: RV_AMO_NONE,
+        acquire: false, release: false, operand_transform: RV_OPERAND_AS_IS,
+        store_opcode: 0u16, branch: RV_BRANCH_ILLEGAL, swapped: false,
+        float_cmp: RV_FCMP_NONE, float_negate: false, float_nan_result: false,
+    }
+}
+
+// Select one LIR operation. The legalizer decides legality/expansion
+// first; a legal scalar form then resolves through the IsaTable so the
+// emitted opcode always exists for RISC-V with the enabled features.
+// The operation kind and ordering travel in the query: CAS is never
+// answered with an AMO opcode and one RMW kind never with another's.
+pub fn rv_select(q: RvSelectQuery) -> RvSelectResult {
+    if q.semantic_op == LIR_OP_NONE || q.semantic_op == LIR_OP_UNKNOWN {
+        return sel_result(RV_SEL_REJECT, 0u16, 0u8)
+    }
+    let mut lq: LegalizeQuery = legalize_query_default(ARCH_RISCV64, q.semantic_op)
+    lq.type_bits = q.type_bits
+    lq.vector_bits = q.vector_bits
+    lq.is_float = q.is_float
+    lq.is_atomic = q.is_atomic
+    lq.is_volatile = q.is_volatile
+    lq.ordering = q.ordering
+    lq.overflow_family = if q.overflow_checked { OVERFLOW_CHECKED } else { OVERFLOW_WRAPPING }
+    lq.enabled_features = q.enabled_features
+    lq.explicit_fma = q.explicit_fma
+    lq.fast_math = q.fast_math
+    let lr = legalize(lq)
+    if lr.action == LEGALIZE_REJECT {
+        return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+    }
+    if q.is_atomic {
+        if q.is_float {
+            return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+        }
+        let kind: u8 = if q.semantic_op == LIR_OP_ATOMIC_CAS { 3u8 } else { 2u8 }
+        let plan = rv_atomic_plan(kind, q.rmw_kind, q.ordering, q.type_bits, q.enabled_features)
+        if plan.error {
+            return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+        }
+        let mut r = sel_result(RV_SEL_EXPAND, 0u16, lr.expansion_rule)
+        r.atomic_form = plan.form
+        r.amo_kind = plan.amo_kind
+        r.acquire = plan.acquire
+        r.release = plan.release
+        r.operand_transform = plan.operand_transform
+        if plan.form == RV_ATOMIC_AMO {
+            // Only AMOADD.D has an IsaTable row; every other AMO kind or
+            // width is a plan, never AMOADD substituted.
+            if plan.amo_kind == RV_AMO_ADD && q.type_bits == 64u16 {
+                r.status = RV_SEL_OK
+                r.opcode = OP_RV_AMOADD_D
+            } else {
+                r.status = RV_SEL_NO_OPCODE
+            }
+            return r
+        }
+        // LR/SC loop pieces exist for 64-bit; 32-bit and sub-word forms
+        // are plans until the encoder widens the table.
+        if q.type_bits == 64u16 {
+            r.opcode = OP_RV_LR_D
+            r.store_opcode = OP_RV_SC_D
+        } else {
+            r.status = RV_SEL_NO_OPCODE
+        }
+        return r
+    }
+    if q.semantic_op == LIR_OP_COND_BRANCH || q.semantic_op == LIR_OP_CMP {
+        if q.is_float {
+            // FEQ/FLT/FLE plan, never SLT/BEQ (T678a). The compare
+            // opcodes are not in the IsaTable yet; a conditional
+            // branch is the compare plus BNE against x0, an expansion.
+            if q.type_bits != 32u16 && q.type_bits != 64u16 {
+                return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+            }
+            if (q.enabled_features & FEAT_RV_F) == 0u64 {
+                return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+            }
+            if q.type_bits == 64u16 && (q.enabled_features & FEAT_RV_D) == 0u64 {
+                return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+            }
+            let fp = rv_float_cmp_plan(q.cmp_kind)
+            if fp.error {
+                return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+            }
+            let mut r = sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+            r.swapped = fp.swapped
+            r.float_cmp = fp.kind
+            r.float_negate = fp.negate
+            r.float_nan_result = fp.nan_result
+            if q.semantic_op == LIR_OP_COND_BRANCH {
+                r.status = RV_SEL_EXPAND
+            }
+            return r
+        }
+        let bp = rv_branch_plan(q.cmp_kind)
+        if bp.error {
+            return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+        }
+        let mut r = sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+        r.branch = bp.branch
+        r.swapped = bp.swapped
+        // BEQ/SLT are 64-bit forms; narrower compares need their
+        // extension plan first, never a bare 64-bit opcode (T678a).
+        if q.type_bits == 64u16 && q.semantic_op == LIR_OP_COND_BRANCH && bp.branch == RV_BRANCH_BEQ {
+            r.status = RV_SEL_OK
+            r.opcode = OP_RV_BEQ
+        }
+        if q.type_bits == 64u16 && q.semantic_op == LIR_OP_CMP && q.cmp_kind == RV_CMP_SLT {
+            r.status = RV_SEL_OK
+            r.opcode = OP_RV_SLT
+        }
+        return r
+    }
+    if q.overflow_checked && (q.semantic_op == LIR_OP_ADD || q.semantic_op == LIR_OP_SUB || q.semantic_op == LIR_OP_MUL) {
+        if rv_overflow_check(q.semantic_op, q.type_bits, q.is_signed) == RV_CHECK_ILLEGAL {
+            return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+        }
+        return sel_result(RV_SEL_EXPAND, 0u16, lr.expansion_rule)
+    }
+    if q.semantic_op == LIR_OP_DIV || q.semantic_op == LIR_OP_REM {
+        if (q.enabled_features & FEAT_RV_M) == 0u64 {
+            return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+        }
+        if q.overflow_checked {
+            return sel_result(RV_SEL_EXPAND, 0u16, lr.expansion_rule)
+        }
+        if q.semantic_op == LIR_OP_DIV && !q.is_float && q.is_signed && q.type_bits == 64u16 {
+            return sel_result(RV_SEL_OK, OP_RV_DIV, lr.expansion_rule)
+        }
+        return sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+    }
+    if q.semantic_op == LIR_OP_MUL || q.semantic_op == LIR_OP_SHL {
+        if q.semantic_op == LIR_OP_MUL && (q.enabled_features & FEAT_RV_M) == 0u64 {
+            return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+        }
+        return sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+    }
+    if q.semantic_op == LIR_OP_FENCE {
+        let fp = rv_fence_plan(q.ordering)
+        if fp.error {
+            return sel_result(RV_SEL_REJECT, 0u16, lr.expansion_rule)
+        }
+        return sel_result(RV_SEL_OK, OP_RV_FENCE, lr.expansion_rule)
+    }
+    if lr.action != LEGALIZE_LEGAL {
+        return sel_result(RV_SEL_EXPAND, 0u16, lr.expansion_rule)
+    }
+    if q.vector_bits != 0u16 {
+        // Fixed-width SIMD scalarizes on baseline RV64GC (AXS-RV64-008).
+        return sel_result(RV_SEL_EXPAND, 0u16, lr.expansion_rule)
+    }
+    if q.semantic_op == LIR_OP_FADD && (!q.is_float || q.type_bits != 64u16) {
+        // FADD.D is the only row: f32 needs FADD.S, an integer ADD
+        // must never be answered with it (T678a).
+        return sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+    }
+    if q.semantic_op == LIR_OP_ADD && (q.is_float || q.type_bits != 64u16) {
+        // ADD is the 64-bit form. A wrapping 32-bit add needs ADDW
+        // (sign-extended result), narrower adds their truncation
+        // plan, and a float add is FADD, not ADD (T678a).
+        return sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+    }
+    if q.semantic_op == LIR_OP_FMA {
+        // FMADD only on explicit fma; the legalizer already split the
+        // implicit form above.
+        return sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+    }
+    if q.semantic_op == LIR_OP_FLOAT_TO_INT {
+        return sel_result(RV_SEL_EXPAND, 0u16, lr.expansion_rule)
+    }
+    let desc = isa_select(ARCH_RISCV64, q.semantic_op, q.enabled_features)
+    if desc.opcode == 0u16 {
+        return sel_result(RV_SEL_NO_OPCODE, 0u16, lr.expansion_rule)
+    }
+    sel_result(RV_SEL_OK, desc.opcode, lr.expansion_rule)
+}
+
+// --- MachineInstr emission helpers (verify_mc-shaped) ---
+
+pub fn rv_emit_add(dst: i32, lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_RV_ADD, mc_reg(dst), mc_reg(lhs), mc_reg(rhs))
+}
+
+pub fn rv_emit_addi(dst: i32, src: i32, imm: i64) -> MachineInstr {
+    mc_instr3(OP_RV_ADDI, mc_reg(dst), mc_reg(src), mc_imm(imm))
+}
+
+pub fn rv_emit_slt(dst: i32, lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_RV_SLT, mc_reg(dst), mc_reg(lhs), mc_reg(rhs))
+}
+
+pub fn rv_emit_beq(lhs: i32, rhs: i32, target_block: i32) -> MachineInstr {
+    mc_instr3(OP_RV_BEQ, mc_reg(lhs), mc_reg(rhs), mc_label(target_block))
+}
+
+pub fn rv_emit_div(dst: i32, lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_RV_DIV, mc_reg(dst), mc_reg(lhs), mc_reg(rhs))
+}
+
+pub fn rv_emit_fadd_d(dst: i32, lhs: i32, rhs: i32) -> MachineInstr {
+    mc_instr3(OP_RV_FADD_D, mc_reg(dst), mc_reg(lhs), mc_reg(rhs))
+}
+
+pub fn rv_emit_fence() -> MachineInstr {
+    mc_instr0(OP_RV_FENCE)
+}
+
+pub fn rv_emit_jal(dst: i32, target_block: i32) -> MachineInstr {
+    mc_instr2(OP_RV_JAL, mc_reg(dst), mc_label(target_block))
+}
+
+// AMOADD.D aq/rl suffix bits are encoding bits the T679 encoder takes
+// from the select result; the MachineInstr shape is rd, rs2, (rs1).
+pub fn rv_emit_amoadd_d(dst: i32, src: i32, base: i32) -> MachineInstr {
+    mc_instr3(OP_RV_AMOADD_D, mc_reg(dst), mc_reg(src), mc_mem(base, -1, 1u8, 0, ADDR_RV_BASE_SIMM12))
+}
+
+pub fn rv_emit_lr_d(dst: i32, base: i32) -> MachineInstr {
+    mc_instr2(OP_RV_LR_D, mc_reg(dst), mc_mem(base, -1, 1u8, 0, ADDR_RV_BASE_SIMM12))
+}
+
+pub fn rv_emit_sc_d(status: i32, src: i32, base: i32) -> MachineInstr {
+    mc_instr3(OP_RV_SC_D, mc_reg(status), mc_reg(src), mc_mem(base, -1, 1u8, 0, ADDR_RV_BASE_SIMM12))
+}
+
+// Tail-call legality: frame restored first, no outgoing stack growth,
+// indirect target never in a reserved register.
+pub fn rv_tail_call_legal(outgoing_growth: u32, indirect_reg: i32) -> bool {
+    if outgoing_growth != 0u32 { return false }
+    if indirect_reg < 0 { return true }
+    rv_is_allocatable_gpr(indirect_reg)
+}

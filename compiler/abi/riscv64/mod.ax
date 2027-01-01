@@ -1,0 +1,524 @@
+// Axiom Compiler — RISC-V LP64D calling convention
+// (compiler/abi/riscv64, T678).
+//
+// Implements SPEC-87 AXS-RV64-021..029 (REQ-TGT-172..173, REQ-TGT-179):
+// a0..a7 / fa0..fa7 argument registers, hardware FP struct flattening
+// ({FP}, {FP,FP}, {INT,FP}, {FP,INT}), composites up to 16 bytes in two
+// GPRs with the split-a7 rule, larger composites by caller-copy reference,
+// hidden sret pointer in a0 (consuming it), mandatory sign-extension of
+// i32/u32 at the boundary, f32 NaN-boxing, variadic rules (no FPRs, even
+// pairs for 16-byte alignment, va_list is one pointer) and the
+// callee-saved set s0..s11 + fs0..fs11. The declarative row in
+// compiler.abi.table records the same registers; classification lives
+// here because LP64D float overflow into GPRs, FP-struct fallback and
+// variadic even-pair alignment are not table-expressible. A shape this
+// module cannot classify is ABI_BAD_PARAM, never a guessed location.
+
+module compiler.abi.riscv64
+
+use compiler.target.desc.CALL_CONV_RISCV_LP64D
+use compiler.target.desc.Mask128
+use compiler.target.desc.RV_REG_X10
+use compiler.target.desc.RV_REG_F10
+use compiler.abi.table.CallConvDesc
+use compiler.abi.table.ParamDesc
+use compiler.abi.table.AbiLoc
+use compiler.abi.table.ClassifyResult
+use compiler.abi.table.ReturnResult
+use compiler.abi.table.PARAM_INT
+use compiler.abi.table.PARAM_FLOAT
+use compiler.abi.table.PARAM_VECTOR
+use compiler.abi.table.PARAM_AGGREGATE
+use compiler.abi.table.EIGHTBYTE_NONE
+use compiler.abi.table.EIGHTBYTE_INTEGER
+use compiler.abi.table.EIGHTBYTE_SSE
+use compiler.abi.table.LOC_REG
+use compiler.abi.table.LOC_STACK
+use compiler.abi.table.LOC_INDIRECT
+use compiler.abi.table.LOC_PAIR
+use compiler.abi.table.LOC_NONE
+use compiler.abi.table.LOC_SPLIT
+use compiler.abi.table.ABI_OK
+use compiler.abi.table.ABI_BAD_PARAM
+use compiler.abi.table.ABI_REG_NONE
+use compiler.abi.table.call_conv_at
+use compiler.abi.table.call_conv_index
+use compiler.abi.table.param_int
+use compiler.abi.table.param_float
+use compiler.abi.table.param_aggregate
+
+// --- Register roles (AXS-RV64-005..007, AXS-RV64-022..023) ---
+
+pub const RV64_ARG_GPR_COUNT: usize = 8
+pub const RV64_ARG_FPR_COUNT: usize = 8
+pub const RV64_SRET_REG: i32 = RV_REG_X10
+pub const RV64_STACK_ALIGN: u32 = 16u32
+pub const RV64_RED_ZONE: u32 = 0u32
+pub const RV64_SHADOW_SPACE: u32 = 0u32
+
+pub fn rv64_desc() -> CallConvDesc {
+    let idx = call_conv_index(CALL_CONV_RISCV_LP64D)
+    if idx < 0 {
+        return call_conv_at(0)
+    }
+    call_conv_at(idx as usize)
+}
+
+// a0..a7 for n in 0..8, ABI_REG_NONE outside (never a wrapped register).
+pub fn rv64_arg_gpr(n: usize) -> i32 {
+    if n >= RV64_ARG_GPR_COUNT {
+        return ABI_REG_NONE
+    }
+    rv64_desc().gpr_args[n]
+}
+
+// fa0..fa7 for n in 0..8, ABI_REG_NONE outside.
+pub fn rv64_arg_fpr(n: usize) -> i32 {
+    if n >= RV64_ARG_FPR_COUNT {
+        return ABI_REG_NONE
+    }
+    rv64_desc().fpr_args[n]
+}
+
+pub fn rv64_caller_saved_mask() -> Mask128 {
+    rv64_desc().caller_saved_mask
+}
+
+pub fn rv64_callee_saved_mask() -> Mask128 {
+    rv64_desc().callee_saved_mask
+}
+
+// Callee-saved GPRs are s0..s11 = x8, x9, x18..x27 (AXS-RV64-029).
+pub fn rv64_is_callee_saved_gpr(reg: i32) -> bool {
+    reg == 8 || reg == 9 || (reg >= 18 && reg <= 27)
+}
+
+// Callee-saved FPRs are fs0..fs11 = f8, f9, f18..f27; RegisterFile ids
+// are 32 + 2n for fn, so the saved ids are 48, 50, 68, 70, ..., 86.
+pub fn rv64_is_callee_saved_fpr(reg: i32) -> bool {
+    if reg == 48 || reg == 50 {
+        return true
+    }
+    reg >= 68 && reg <= 86 && (reg % 2) == 0
+}
+
+// x0 zero, x2 sp, x3 gp, x4 tp are never allocated (AXS-RV64-005..006).
+pub fn rv64_is_reserved(reg: i32) -> bool {
+    reg == 0 || reg == 2 || reg == 3 || reg == 4
+}
+
+// --- Boundary value representation (AXS-RV64-007, AXS-RV64-022) ---
+
+// Both i32 and u32 travel sign-extended from bit 31 (SEXT.W). Replaying
+// this on a zero-extended u32 such as 0x8000_0000 gives the LP64D form.
+pub fn rv64_sext32(value: u64) -> u64 {
+    let low = value & 0xFFFFFFFFu64
+    if (low & 0x80000000u64) != 0u64 {
+        return low | 0xFFFFFFFF00000000u64
+    }
+    low
+}
+
+pub fn rv64_is_sext32(value: u64) -> bool {
+    rv64_sext32(value) == value
+}
+
+// f32 in an f register is NaN-boxed: upper 32 bits all ones.
+pub fn rv64_nanbox_f32(bits: u32) -> u64 {
+    0xFFFFFFFF00000000u64 | (bits as u64)
+}
+
+pub fn rv64_is_nanboxed_f32(value: u64) -> bool {
+    (value >> 32u64) == 0xFFFFFFFFu64
+}
+
+// --- Parameter shapes (AXS-RV64-024..026) ---
+
+pub const RV64_AGG_ZERO: u8 = 0u8
+pub const RV64_AGG_ONE_REG: u8 = 1u8
+pub const RV64_AGG_PAIR: u8 = 2u8
+pub const RV64_AGG_INDIRECT: u8 = 3u8
+
+pub fn rv64_aggregate_class(size: u16) -> u8 {
+    if size == 0u16 { return RV64_AGG_ZERO }
+    if (size) <= 8u16 { return RV64_AGG_ONE_REG }
+    if (size) <= 16u16 { return RV64_AGG_PAIR }
+    RV64_AGG_INDIRECT
+}
+
+// Hardware FP struct shapes, encoded in class0/class1 member order:
+// {FP} = SSE/NONE, {FP,FP} = SSE/SSE, {INT,FP} = INTEGER/SSE,
+// {FP,INT} = SSE/INTEGER. Anything else is a general composite.
+pub const RV64_FP_SHAPE_NONE: u8 = 0u8
+pub const RV64_FP_SHAPE_ONE: u8 = 1u8
+pub const RV64_FP_SHAPE_TWO: u8 = 2u8
+pub const RV64_FP_SHAPE_INT_FP: u8 = 3u8
+pub const RV64_FP_SHAPE_FP_INT: u8 = 4u8
+
+pub fn rv64_fp_shape(p: ParamDesc) -> u8 {
+    if p.kind != PARAM_AGGREGATE || (p.size) > 16u16 {
+        return RV64_FP_SHAPE_NONE
+    }
+    if p.class0 == EIGHTBYTE_SSE && p.class1 == EIGHTBYTE_NONE {
+        return RV64_FP_SHAPE_ONE
+    }
+    if p.class0 == EIGHTBYTE_SSE && p.class1 == EIGHTBYTE_SSE {
+        return RV64_FP_SHAPE_TWO
+    }
+    if p.class0 == EIGHTBYTE_INTEGER && p.class1 == EIGHTBYTE_SSE {
+        return RV64_FP_SHAPE_INT_FP
+    }
+    if p.class0 == EIGHTBYTE_SSE && p.class1 == EIGHTBYTE_INTEGER {
+        return RV64_FP_SHAPE_FP_INT
+    }
+    RV64_FP_SHAPE_NONE
+}
+
+pub fn rv64_param_fp_one(elem_size: u16) -> ParamDesc {
+    param_aggregate(elem_size, elem_size, EIGHTBYTE_SSE, EIGHTBYTE_NONE)
+}
+
+pub fn rv64_param_fp_two(size: u16, align: u16) -> ParamDesc {
+    param_aggregate(size, align, EIGHTBYTE_SSE, EIGHTBYTE_SSE)
+}
+
+pub fn rv64_param_int_fp(size: u16, align: u16) -> ParamDesc {
+    param_aggregate(size, align, EIGHTBYTE_INTEGER, EIGHTBYTE_SSE)
+}
+
+pub fn rv64_param_fp_int(size: u16, align: u16) -> ParamDesc {
+    param_aggregate(size, align, EIGHTBYTE_SSE, EIGHTBYTE_INTEGER)
+}
+
+pub fn rv64_param_i128() -> ParamDesc {
+    ParamDesc { kind: PARAM_INT, size: 16u16, align: 16u16, class0: EIGHTBYTE_INTEGER, class1: EIGHTBYTE_INTEGER, hfa_count: 0u8, hfa_elem_size: 0u16 }
+}
+
+pub fn rv64_param_fat_ptr() -> ParamDesc {
+    param_aggregate(16u16, 8u16, EIGHTBYTE_INTEGER, EIGHTBYTE_INTEGER)
+}
+
+fn rv64_param_legal(p: ParamDesc) -> bool {
+    if p.align == 0u16 { return false }
+    if p.kind == PARAM_FLOAT {
+        return p.size == 4u16 || p.size == 8u16
+    }
+    if p.kind == PARAM_VECTOR {
+        // No fixed-width vector registers in baseline RV64GC; a vector
+        // value is an aggregate of its bytes for LP64D purposes.
+        return false
+    }
+    if p.kind == PARAM_INT {
+        return p.size == 1u16 || p.size == 2u16 || p.size == 4u16 || p.size == 8u16 || p.size == 16u16
+    }
+    if p.kind == PARAM_AGGREGATE {
+        return true
+    }
+    false
+}
+
+fn loc_none() -> AbiLoc {
+    AbiLoc { kind: LOC_NONE, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: 0u32, size: 0u16 }
+}
+
+fn align_up(value: u32, align: u32) -> u32 {
+    if align <= 1u32 {
+        return value
+    }
+    ((value + align - 1u32) / align) * align
+}
+
+fn stack_align_of(p: ParamDesc) -> u32 {
+    if (p.align) > 8u16 {
+        return p.align as u32
+    }
+    8u32
+}
+
+pub fn rv64_return_needs_sret(ret: ParamDesc) -> bool {
+    ret.kind == PARAM_AGGREGATE && (ret.size) > 16u16
+}
+
+// Classify named parameters, with `named_count` of them named and the
+// rest variadic (named_count == count for an ordinary call). sret
+// consumes a0, so explicit GPR parameters start at a1 (AXS-RV64-026).
+pub fn rv64_classify_variadic(params: [16]ParamDesc, count: usize, named_count: usize, ret: ParamDesc, has_ret: bool) -> ClassifyResult {
+    let mut result = ClassifyResult {
+        locs: [loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none(), loc_none()],
+        count: 0u8,
+        stack_size: 0u32,
+        sret_reg: ABI_REG_NONE,
+        error: ABI_OK,
+    }
+    if count > 16 || named_count > count {
+        result.error = ABI_BAD_PARAM
+        return result
+    }
+    let mut i: usize = 0
+    while i < count {
+        if params[i].size != 0u16 && !rv64_param_legal(params[i]) {
+            result.error = ABI_BAD_PARAM
+            return result
+        }
+        if params[i].size == 0u16 && params[i].kind != PARAM_AGGREGATE {
+            result.error = ABI_BAD_PARAM
+            return result
+        }
+        i = i + 1
+    }
+    let desc = rv64_desc()
+    let mut gpr_next: usize = 0
+    let mut fpr_next: usize = 0
+    let mut stack: u32 = 0u32
+    if has_ret && rv64_return_needs_sret(ret) {
+        result.sret_reg = RV64_SRET_REG
+        gpr_next = 1
+    }
+    i = 0
+    while i < count {
+        let mut p = params[i]
+        let variadic = i >= named_count
+        if variadic {
+            p = rv64_variadic_promote(p)
+        }
+        let mut loc = loc_none()
+        if p.size == 0u16 {
+            loc = loc_none()
+        } else if !variadic && p.kind == PARAM_FLOAT {
+            if fpr_next < 8 {
+                loc = AbiLoc { kind: LOC_REG, reg: desc.fpr_args[fpr_next], reg2: ABI_REG_NONE, stack_offset: 0u32, size: p.size }
+                fpr_next = fpr_next + 1
+            } else if gpr_next < 8 {
+                // FPRs exhausted: named FP scalars spill to GPRs before
+                // the stack (AXS-RV64-023).
+                loc = AbiLoc { kind: LOC_REG, reg: desc.gpr_args[gpr_next], reg2: ABI_REG_NONE, stack_offset: 0u32, size: p.size }
+                gpr_next = gpr_next + 1
+            } else {
+                let off = align_up(stack, 8u32)
+                loc = AbiLoc { kind: LOC_STACK, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: off, size: p.size }
+                stack = off + 8u32
+            }
+        } else if !variadic && rv64_fp_shape(p) != RV64_FP_SHAPE_NONE {
+            let shape = rv64_fp_shape(p)
+            let need_fpr: usize = if shape == RV64_FP_SHAPE_TWO { 2 } else { 1 }
+            let need_gpr: usize = if shape == RV64_FP_SHAPE_INT_FP || shape == RV64_FP_SHAPE_FP_INT { 1 } else { 0 }
+            if fpr_next + need_fpr <= 8 && gpr_next + need_gpr <= 8 {
+                if shape == RV64_FP_SHAPE_ONE {
+                    loc = AbiLoc { kind: LOC_REG, reg: desc.fpr_args[fpr_next], reg2: ABI_REG_NONE, stack_offset: 0u32, size: p.size }
+                } else if shape == RV64_FP_SHAPE_TWO {
+                    loc = AbiLoc { kind: LOC_PAIR, reg: desc.fpr_args[fpr_next], reg2: desc.fpr_args[fpr_next + 1], stack_offset: 0u32, size: p.size }
+                } else if shape == RV64_FP_SHAPE_INT_FP {
+                    loc = AbiLoc { kind: LOC_PAIR, reg: desc.gpr_args[gpr_next], reg2: desc.fpr_args[fpr_next], stack_offset: 0u32, size: p.size }
+                } else {
+                    loc = AbiLoc { kind: LOC_PAIR, reg: desc.fpr_args[fpr_next], reg2: desc.gpr_args[gpr_next], stack_offset: 0u32, size: p.size }
+                }
+                fpr_next = fpr_next + need_fpr
+                gpr_next = gpr_next + need_gpr
+            } else {
+                // No partial FP split: fall back to the general
+                // composite rules below (AXS-RV64-024).
+                let decided = rv64_general_decide(p, variadic, desc.gpr_args, gpr_next, stack)
+                loc = decided.loc
+                stack = decided.stack
+                gpr_next = decided.gpr_next
+            }
+        } else {
+            let decided = rv64_general_decide(p, variadic, desc.gpr_args, gpr_next, stack)
+            loc = decided.loc
+            stack = decided.stack
+            gpr_next = decided.gpr_next
+        }
+        result.locs[i] = loc
+        i = i + 1
+    }
+    result.count = count as u8
+    result.stack_size = align_up(stack, RV64_STACK_ALIGN)
+    result
+}
+
+// General (non-FP-flattened) placement, decided exactly once: the
+// location, the next free GPR and the next stack offset all come from
+// this one decision, so they cannot disagree (T678a). <=8 bytes one
+// GPR, 9..16 pair or split a7+stack, >16 by reference, otherwise
+// stack. A variadic 16-byte-aligned value takes an even-aligned pair:
+// with an odd next register that register is skipped (1, 3 or 5 used
+// -> a2:a3, a4:a5, a6:a7); only when a7 alone remains (or none) does
+// the whole value go to a 16-aligned stack slot, a7 left unused and
+// every later argument on the stack (AXS-RV64-025, AXS-RV64-027).
+@derive(Copy)
+struct Rv64GeneralDecision {
+    loc: AbiLoc,
+    gpr_next: usize,
+    stack: u32,
+}
+
+fn rv64_general_decide(p: ParamDesc, variadic: bool, gpr_args: [8]i32, gpr_next: usize, stack: u32) -> Rv64GeneralDecision {
+    if (p.size) > 16u16 {
+        if gpr_next < 8 {
+            return Rv64GeneralDecision {
+                loc: AbiLoc { kind: LOC_INDIRECT, reg: gpr_args[gpr_next], reg2: ABI_REG_NONE, stack_offset: 0u32, size: p.size },
+                gpr_next: gpr_next + 1,
+                stack: stack,
+            }
+        }
+        let off = align_up(stack, 8u32)
+        return Rv64GeneralDecision {
+            loc: AbiLoc { kind: LOC_INDIRECT, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: off, size: p.size },
+            gpr_next: gpr_next,
+            stack: off + 8u32,
+        }
+    }
+    if (p.size) <= 8u16 {
+        if gpr_next < 8 {
+            return Rv64GeneralDecision {
+                loc: AbiLoc { kind: LOC_REG, reg: gpr_args[gpr_next], reg2: ABI_REG_NONE, stack_offset: 0u32, size: p.size },
+                gpr_next: gpr_next + 1,
+                stack: stack,
+            }
+        }
+        let off = align_up(stack, stack_align_of(p))
+        return Rv64GeneralDecision {
+            loc: AbiLoc { kind: LOC_STACK, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: off, size: p.size },
+            gpr_next: gpr_next,
+            stack: off + 8u32,
+        }
+    }
+    // 9..16 bytes.
+    if variadic && (p.align) >= 16u16 {
+        let pair_start = if (gpr_next % 2) == 0 { gpr_next } else { gpr_next + 1 }
+        if pair_start + 2 <= 8 {
+            return Rv64GeneralDecision {
+                loc: AbiLoc { kind: LOC_PAIR, reg: gpr_args[pair_start], reg2: gpr_args[pair_start + 1], stack_offset: 0u32, size: p.size },
+                gpr_next: pair_start + 2,
+                stack: stack,
+            }
+        }
+        let off = align_up(stack, 16u32)
+        return Rv64GeneralDecision {
+            loc: AbiLoc { kind: LOC_STACK, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: off, size: p.size },
+            gpr_next: 8,
+            stack: off + 16u32,
+        }
+    }
+    if gpr_next + 2 <= 8 {
+        return Rv64GeneralDecision {
+            loc: AbiLoc { kind: LOC_PAIR, reg: gpr_args[gpr_next], reg2: gpr_args[gpr_next + 1], stack_offset: 0u32, size: p.size },
+            gpr_next: gpr_next + 2,
+            stack: stack,
+        }
+    }
+    if gpr_next == 7 {
+        let off = align_up(stack, 8u32)
+        return Rv64GeneralDecision {
+            loc: AbiLoc { kind: LOC_SPLIT, reg: gpr_args[gpr_next], reg2: ABI_REG_NONE, stack_offset: off, size: p.size },
+            gpr_next: 8,
+            stack: off + 8u32,
+        }
+    }
+    let off = align_up(stack, stack_align_of(p))
+    Rv64GeneralDecision {
+        loc: AbiLoc { kind: LOC_STACK, reg: ABI_REG_NONE, reg2: ABI_REG_NONE, stack_offset: off, size: p.size },
+        gpr_next: gpr_next,
+        stack: off + align_up(p.size as u32, 8u32),
+    }
+}
+
+pub fn rv64_classify(params: [16]ParamDesc, count: usize, ret: ParamDesc, has_ret: bool) -> ClassifyResult {
+    rv64_classify_variadic(params, count, count, ret, has_ret)
+}
+
+// Return classification (AXS-RV64-023..026): FP struct members return in
+// fa0/fa1 and a0 in member order; large composites through sret in a0.
+pub fn rv64_classify_return(ret: ParamDesc) -> ReturnResult {
+    if ret.size == 0u16 && ret.kind == PARAM_AGGREGATE {
+        return ReturnResult { loc: loc_none(), sret_reg: ABI_REG_NONE, error: ABI_OK }
+    }
+    if !rv64_param_legal(ret) {
+        return ReturnResult { loc: loc_none(), sret_reg: ABI_REG_NONE, error: ABI_BAD_PARAM }
+    }
+    let desc = rv64_desc()
+    if ret.kind == PARAM_FLOAT {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_REG, reg: desc.fpr_rets[0], reg2: ABI_REG_NONE, stack_offset: 0u32, size: ret.size },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    let shape = rv64_fp_shape(ret)
+    if shape == RV64_FP_SHAPE_ONE {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_REG, reg: desc.fpr_rets[0], reg2: ABI_REG_NONE, stack_offset: 0u32, size: ret.size },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    if shape == RV64_FP_SHAPE_TWO {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_PAIR, reg: desc.fpr_rets[0], reg2: desc.fpr_rets[1], stack_offset: 0u32, size: ret.size },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    if shape == RV64_FP_SHAPE_INT_FP {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_PAIR, reg: desc.gpr_rets[0], reg2: desc.fpr_rets[0], stack_offset: 0u32, size: ret.size },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    if shape == RV64_FP_SHAPE_FP_INT {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_PAIR, reg: desc.fpr_rets[0], reg2: desc.gpr_rets[0], stack_offset: 0u32, size: ret.size },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    if (ret.size) <= 8u16 {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_REG, reg: desc.gpr_rets[0], reg2: ABI_REG_NONE, stack_offset: 0u32, size: ret.size },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    if (ret.size) <= 16u16 {
+        return ReturnResult {
+            loc: AbiLoc { kind: LOC_PAIR, reg: desc.gpr_rets[0], reg2: desc.gpr_rets[1], stack_offset: 0u32, size: ret.size },
+            sret_reg: ABI_REG_NONE,
+            error: ABI_OK,
+        }
+    }
+    ReturnResult {
+        loc: AbiLoc { kind: LOC_INDIRECT, reg: RV64_SRET_REG, reg2: ABI_REG_NONE, stack_offset: 0u32, size: ret.size },
+        sret_reg: RV64_SRET_REG,
+        error: ABI_OK,
+    }
+}
+
+// --- Variadic calls and va_list (AXS-RV64-027) ---
+
+// C default promotions: f32 -> f64; narrow ints stay narrow in the
+// ParamDesc and are sign-extended to 32 bits by both sides.
+pub fn rv64_variadic_promote(p: ParamDesc) -> ParamDesc {
+    if p.kind == PARAM_FLOAT && p.size == 4u16 {
+        return param_float(8u16)
+    }
+    p
+}
+
+// va_list is a single 8-byte pointer into the register save area / stack.
+pub const RV64_VA_LIST_SIZE: u32 = 8u32
+pub const RV64_VA_LIST_ALIGN: u32 = 8u32
+
+pub fn rv64_outgoing_stack_size(result: ClassifyResult) -> u32 {
+    result.stack_size
+}
+
+pub fn rv64_loc_is_stack(loc: AbiLoc) -> bool {
+    loc.kind == LOC_STACK || loc.kind == LOC_SPLIT || (loc.kind == LOC_INDIRECT && loc.reg == ABI_REG_NONE)
+}
+
+pub fn rv64_param_int(size: u16) -> ParamDesc { param_int(size) }
+pub fn rv64_param_float(size: u16) -> ParamDesc { param_float(size) }
+pub fn rv64_param_aggregate(size: u16, align: u16) -> ParamDesc {
+    param_aggregate(size, align, EIGHTBYTE_INTEGER, EIGHTBYTE_INTEGER)
+}
