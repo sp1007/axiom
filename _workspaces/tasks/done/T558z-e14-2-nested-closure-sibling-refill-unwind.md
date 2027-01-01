@@ -8,13 +8,13 @@ model: opus
 gate_model: opus
 depends: [T558y]
 priority: 0
-status: doing
+status: done
 attempts: 1
 paths: [compiler/own/unsafe.ax, compiler/mir/drop.ax, tests/run/closure_refill]
 spec: [spec/SPEC-54-panic-unwinding.md]
 covers: []
 started: 2027-01-01 05:24:15
-agent: T558z-impl
+finished: 2027-01-01 09:54:20
 ---
 # T558z — E14.2 — A closure that refills one member around an inner closure refilling another aborts on panic
 
@@ -51,3 +51,4 @@ without a flag, and the T590 check stops the process.
 ## Log
 - 2027-01-01 created by the review of Claude
 - 2027-01-01 05:24:15 started (attempt 1) T558z-impl
+- 2027-01-01 09:54:20 accepted by QA -> done

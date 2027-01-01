@@ -15,6 +15,11 @@ from the refill semantics, not from the compiler:
   argument vector drops on unwind, printing `d<val> ` per element, and the
   other live members drop in declaration order.
 
+Nested scenarios (T558z) add one outer closure refilling a subset of the
+members around an inner closure refilling another subset, panic at each
+refill in turn and with no panic; the model sequence is the outer refills
+followed by the inner refills.
+
 Scenarios are batched into generated programs; each scenario runs in a scoped
 thread so a panic is caught and the batch continues. Each scenario prints its
 drops, then `1| ` when it panicked and `0| ` when it did not.
@@ -76,6 +81,19 @@ def scenarios():
                     yield kind, closures, panic_at
 
 
+def nested_scenarios():
+    """(kind, outer, inner, panic_at): one outer closure around one inner."""
+    subs = [()] + subsets()
+    for kind in ("r", "v"):
+        for outer in subs:
+            for inner in subs:
+                if not outer and not inner:
+                    continue
+                total = len(outer) + len(inner)
+                for panic_at in range(-1, total):
+                    yield kind, outer, inner, panic_at
+
+
 def model(kind, closures, panic_at):
     """Hand model: (expected stdout of the scenario, panicked)."""
     out = []
@@ -120,7 +138,7 @@ def scenario_src(kind, closures, panic_at, name):
     lines = []
     if kind == "r":
         lines.append(
-            "fn %s() { let mut h = H { a: R { x: 1 }, b: R { x: 20 }, c: R { x: 40 } }" % name
+            "fn %s() { let mut h = H { a: R { x: 1 }, b: R { x: 20 }, c: R { x: 40 } }\n" % name
         )
         state = dict(INIT)
         idx = 0
@@ -136,7 +154,7 @@ def scenario_src(kind, closures, panic_at, name):
             )
     else:
         lines.append(
-            "fn %s() { let mut h = H { a: vec_new<R>(), b: vec_new<R>(), c: vec_new<R>() }"
+            "fn %s() { let mut h = H { a: vec_new<R>(), b: vec_new<R>(), c: vec_new<R>() }\n"
             % name
         )
         lens = {m: 0 for m in MEMBERS}
@@ -155,10 +173,70 @@ def scenario_src(kind, closures, panic_at, name):
     return "\n".join(lines)
 
 
+def scenario_src_nested(kind, outer, inner, panic_at, name):
+    # Refill order is the outer members, then the inner members; `at` marks the
+    # panicking refill by its position in that sequence.
+    seq = list(outer) + list(inner)
+    if kind == "r":
+        state = dict(INIT)
+        ats = []
+        for idx, m in enumerate(seq):
+            ats.append(state[m] if idx == panic_at else 99)
+            state[m] += 1
+        outer_body = " ".join(
+            "h.%s = step(h.%s, %d);" % (m, m, ats[i]) for i, m in enumerate(outer)
+        )
+        inner_body = " ".join(
+            "h.%s = step(h.%s, %d);" % (m, m, ats[len(outer) + i])
+            for i, m in enumerate(inner)
+        )
+        return (
+            "fn %s() { let mut h = H { a: R { x: 1 }, b: R { x: 20 }, c: R { x: 40 } }\n"
+            " { let mut f = || -> i32 { %s"
+            " { let mut i = || -> i32 { %s 0 }\n i(); }\n 0 }; f(); } }"
+            % (name, outer_body, inner_body)
+        )
+    lens = {m: 0 for m in MEMBERS}
+    ats = []
+    for idx, m in enumerate(seq):
+        ats.append(lens[m] if idx == panic_at else 99)
+        lens[m] += 1
+    outer_body = " ".join(
+        "h.%s = sv(h.%s, %d, %d);" % (m, m, ats[i], VAL[m])
+        for i, m in enumerate(outer)
+    )
+    inner_body = " ".join(
+        "h.%s = sv(h.%s, %d, %d);" % (m, m, ats[len(outer) + i], VAL[m])
+        for i, m in enumerate(inner)
+    )
+    return (
+        "fn %s() { let mut h = H { a: vec_new<R>(), b: vec_new<R>(), c: vec_new<R>() }\n"
+        " { let mut f = || -> i32 { %s"
+        " { let mut i = || -> i32 { %s 0 }\n i(); }\n 0 }; f(); } }"
+        % (name, outer_body, inner_body)
+    )
+
+
 def batch_src(kind, batch):
     parts = [HEADER_R if kind == "r" else HEADER_V]
     for i, (closures, panic_at) in enumerate(batch):
         parts.append(scenario_src(kind, closures, panic_at, "s%d" % i))
+    parts.append("fn main() -> i32 {")
+    for i in range(len(batch)):
+        parts.append(
+            " { let r: i32 = scope(|s: view<Scope>| -> i32 {"
+            " let j = s.spawn(|| -> i32 { s%d(); 0 });"
+            " match j.join() { Result.Ok(v) => 0, Result.Err(e) => 1 } });"
+            ' print_int(r as i64); print("| "); }' % i
+        )
+    parts.append(" 0 }")
+    return "\n".join(parts) + "\n"
+
+
+def batch_src_nested(kind, batch):
+    parts = [HEADER_R if kind == "r" else HEADER_V]
+    for i, (outer, inner, panic_at) in enumerate(batch):
+        parts.append(scenario_src_nested(kind, outer, inner, panic_at, "s%d" % i))
     parts.append("fn main() -> i32 {")
     for i in range(len(batch)):
         parts.append(
@@ -199,6 +277,21 @@ def main(argv):
             src = tmp / ("matrix_%s.ax" % label)
             src.write_text(batch_src(kind, batch))
             jobs.append((label, src, batch_expected(kind, batch)))
+    nested_by_kind = {"r": [], "v": []}
+    for kind, outer, inner, panic_at in nested_scenarios():
+        nested_by_kind[kind].append((outer, inner, panic_at))
+    total += sum(len(v) for v in nested_by_kind.values())
+    for kind in ("r", "v"):
+        items = nested_by_kind[kind]
+        for start in range(0, len(items), BATCH):
+            batch = items[start:start + BATCH]
+            label = "nest-%s-%d" % (kind, start // BATCH)
+            src = tmp / ("matrix_%s.ax" % label)
+            src.write_text(batch_src_nested(kind, batch))
+            expected = batch_expected(
+                kind, [([outer, inner], panic_at) for outer, inner, panic_at in batch]
+            )
+            jobs.append((label, src, expected))
 
     failures = []
 
