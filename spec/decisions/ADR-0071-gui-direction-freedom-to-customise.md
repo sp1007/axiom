@@ -146,6 +146,22 @@ fn inspector(ui: mut_view<Ui>, m: mut_view<Material>) {
 - Refused today: `nested_blocks_wanted.ax` (T599s) and `vec_wanted.ax` (T599t). `dyn Trait` is refused too (T058, T567–T569); the library needs it for lists of different
   widgets, the application does not.
 
+## Prior art: Blood
+
+`github.com/anomalyco/blood` (MIT, created 2026-12-12, pre-alpha), its documentation as read on 2027-01-01. Nothing was run and no code is taken. Its `ui` package made the same choice as D5
+(a `draw` function over plain state, keys for children, state kept inside), which is a useful second opinion.
+
+| Point in Blood | For Axiom |
+|---|---|
+| `draw` only describes; clicks become values of a `Msg` enum that one function `on` applies | keep as an option beside D4: a command is the same idea with a name that an end user can bind |
+| The same `draw` and `on` run in a test without a window, with a stand-in for GPU and fonts | adopt: U2 is accepted only with such tests |
+| Checks of a laid-out frame: too small to hit, overlapping, cut off, low contrast, moving on hover | adopt in U3; they also answer "a free user can make an unusable screen": Customise mode can warn |
+| `draw` may run several times for one frame, so it must not change anything | adopt and let the compiler help: the description gets the state as `view` |
+| A container can be skipped by hand with a revision number; a forgotten change shows old content | avoid: one more rule to remember (REQ-OWNER-014); the library compares by itself |
+| Most controls take the theme (`.Dark`, `.Light`) as an argument of each call | avoid: a theme is a layer that is looked up (D3), or the end user cannot change it |
+| A `mut` parameter is passed on as often as needed, and the parameter of a block needs no type | the same wish as T599s |
+| No `dyn`; closures with captures cannot be stored | its GUI works without both, so `dyn` (U0) is useful for Axiom but need not block U1 and U2 |
+
 ## Order of work (when the owner schedules E24.2)
 
 | Step | Result | Needs |
