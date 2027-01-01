@@ -16,7 +16,7 @@ BUNDLES = [
         ['qa_coff_edge_cases.ax', 'qa_coff_writer_diff.ax', 'qa_obj_model.ax'],
         ['compiler.kernel.id', 'compiler.kernel.arena', 'compiler.obj.coff', 'compiler.obj.writer', 'compiler.obj'],
     ),
-    ('qa_elf_dyn.ax', ['compiler.kernel.id', 'compiler.kernel.arena', 'compiler.obj.coff', 'compiler.obj.elf_dyn']),
+    ('qa_elf_dyn.ax', ['compiler.kernel.id', 'compiler.kernel.arena', 'compiler.obj.coff', 'compiler.obj.elf_dyn', 'compiler.target.x64.pic']),
 ]
 
 

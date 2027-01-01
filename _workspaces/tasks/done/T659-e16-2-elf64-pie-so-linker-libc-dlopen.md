@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T313, T651, T658]
 priority: 102
-status: doing
+status: done
 attempts: 1
 paths: [compiler/link/elf_dyn, std/sys/linux_dl, tests/run/linux_dyn, tests/selfhost/link, compiler/obj/elf_dyn, compiler/target/x64/pic, tests/obj/elf_dyn, tests/selfhost/obj, compiler/driver, tests/selfhost/driver, tests/perf/memory, tests/ui/linux_c_abi, tests/run/linux_c_abi]
 spec: [spec/SPEC-82-linux-elf-dynamic.md, 0164, 0197, 0217, tasks/0369, tasks/0563]
 covers: [REQ-TGT-182, REQ-TGT-183, REQ-TGT-184, REQ-TGT-307, REQ-TGT-308]
 started: 2026-12-31 20:30:28
-agent: T659-impl
+finished: 2027-01-01 00:33:55
 ---
 # T659 — E16.2 — ELF64 PIE executable & shared object (.so) linker, DT_NEEDED resolution & libc/dlopen interop
 
@@ -53,3 +53,4 @@ Implement the ELF64 `ET_DYN` linker for Position-Independent Executables (`PIE`)
 - 2027-01-01 architect: paths extended elf_dyn/pic/driver per BLOCKED round 0 + reviewer notes.
 
 - 2027-01-01 architect: paths extended selfhost/driver + perf/memory per BLOCKED round 1.
+- 2027-01-01 00:33:55 accepted by QA -> done

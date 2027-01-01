@@ -153,6 +153,8 @@ FULL_MODULES = [
     ("compiler.backend.verify_mc", "compiler"),
     ("compiler.backend.session", "compiler"),
     ("compiler.backend", "compiler"),
+    ("compiler.obj.elf_dyn", "compiler"),
+    ("compiler.link.elf_dyn", "compiler"),
     ("compiler.link.pe", "compiler"),
     ("compiler.link.import", "compiler"),
     ("compiler.link.linker", "compiler"),
