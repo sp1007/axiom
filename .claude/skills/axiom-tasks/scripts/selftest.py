@@ -1285,6 +1285,12 @@ def test_g():
     check("G only a ci: commit or an accepted ci_fix task counts as the pushed fix of a red CI",
           out.strip() == "[True, False, False, True, False]", out)
 
+    code = ("import sys, urllib.error as u; sys.path.insert(0, %r); import ci_status as c\n"
+            "print([c.badge_state('<title>CI - %%s</title>' %% t) for t in ('passing', 'failing', 'no status')], c.badge_state('x'))"
+            % os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout
+    check("G the status badge is green only when it says passing", out.strip() == "[0, 1, 4] 4", out)
+
     pass_gate(g, "T010", ["compiler/a.ax"])
     stub = os.path.join(SCRIPTS, "ci_status.py")
     for code, word in ((1, "is red"), (4, "cannot be read")):
