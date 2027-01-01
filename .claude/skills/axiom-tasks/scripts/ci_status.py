@@ -13,6 +13,10 @@ nothing but the repository name of `origin`.
 Nobody waits for a running CI: a red run whose fix is pushed (a `ci:` commit or an accepted task with `ci_fix: true`) and
 still runs counts as "no result yet", and a running CI is red as soon as one of its jobs failed.
 
+When the address has no requests left (a cloud machine shares its address), the state comes from the status badge of the
+workflow, which GitHub serves without that limit: "passing" is green, "failing" is red (also while a fix runs), everything else
+is "cannot be read". The badge speaks of the newest finished run of the branch and names no commit.
+
 Exit codes: 0 green, 1 red, 3 no result yet (still running, cancelled by a newer push, fix on its way), 4 GitHub cannot be read,
 5 `origin` is no GitHub repository (there is no CI). `taskctl accept` refuses on 1 and 4.
 """
@@ -23,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -33,6 +38,22 @@ def get(repo, path):
     req = urllib.request.Request(API % (repo, path), headers={"User-Agent": "ci-status", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
+
+
+def badge_state(svg):
+    """0 green, 1 red, 4 unknown; the title of the badge reads `CI - passing`."""
+    m = re.search(r"<title>CI - ([a-z ]+)</title>", svg)
+    return {"passing": 0, "failing": 1}.get(m.group(1) if m else "", 4)
+
+
+def from_badge(repo, branch):
+    url = "https://github.com/%s/actions/workflows/ci.yml/badge.svg?branch=%s&event=push" % (repo, urllib.parse.quote(branch, safe=""))
+    req = urllib.request.Request(url, headers={"User-Agent": "ci-status", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        code = badge_state(r.read().decode("utf-8", "replace"))
+    print("CI %s: branch %s, newest finished run (status badge; the API has no requests left for this address)"
+          % ({0: "GREEN", 1: "RED"}.get(code, "UNKNOWN"), branch))
+    return code
 
 
 def line(run):
@@ -126,6 +147,14 @@ def main(argv=None):
             print("CI RUNNING: " + line(pending))
         if state == "none" and not pending:
             print("CI: no finished run")
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429) and not args.sha:
+            try:
+                return from_badge(m.group(1), b)
+            except (OSError, ValueError) as e2:
+                e = e2
+        print("CI UNKNOWN: %s" % e)
+        return 4
     except (OSError, ValueError, KeyError) as e:
         print("CI UNKNOWN: %s" % e)
         return 4
