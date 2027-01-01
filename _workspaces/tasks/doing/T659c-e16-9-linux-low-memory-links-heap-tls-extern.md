@@ -10,7 +10,7 @@ depends: []
 priority: 0
 status: doing
 attempts: 1
-paths: [compiler/driver/stages/build.ax, compiler/driver/target_linux.ax, compiler/elf, tests/build/low_memory, tests/run/low_memory]
+paths: [compiler/driver/stages/build.ax, compiler/driver/target_linux.ax, compiler/elf, tests/build/low_memory, tests/run/low_memory, tests/ci-hosted-linux.list]
 spec: [spec/SPEC-76-performance-contract.md, spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-012]
 started: 2027-01-01 07:27:05
@@ -58,3 +58,5 @@ Also in `d8bcd71f`:
 ## Log
 - 2027-01-01 created by the review of Claude
 - 2027-01-01 07:27:05 started (attempt 1) T659c-impl
+
+- 2027-01-01 architect: paths extended per BLOCKED round 0.

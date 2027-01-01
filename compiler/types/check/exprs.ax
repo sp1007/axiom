@@ -272,6 +272,10 @@ use compiler.types.typeck.loopenv_at
 use compiler.types.typeck.ptr_usizemap_insert
 use compiler.types.typeck.push_loop_env
 use compiler.types.typeck.push_var_state
+use compiler.types.typeck.tc_flow_free
+use compiler.types.typeck.tc_flow_merge
+use compiler.types.typeck.tc_flow_restore
+use compiler.types.typeck.tc_flow_snapshot
 use compiler.types.typeck.rawcap_at
 use compiler.types.typeck.report_typeck_diag
 use compiler.types.typeck.strid_at_const
@@ -315,13 +319,39 @@ fn check_if(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expected: TypeId) -> 
 
     let tblk: *mut HirBlock = unsafe { (*expr).block };
     let else_e: *mut HirExpr = unsafe { (*expr).else_branch };
+    // T599g (AXS-SEM-045): each arm starts from the state before the `if`; the state
+    // after it is the AND of the arms that can fall through, so `let x: i32` assigned
+    // in both arms is initialised afterwards and assigned in one arm only is not.
+    let flow_n = cx.vars_len;
+    let flow_before: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
     if (else_e as usize) == 0 {
-        check_block(mut_view(*cx), tblk, (TypeId { v: unit_v }));
+        let then_ty = check_block(mut_view(*cx), tblk, (TypeId { v: unit_v }));
+        if is_never(mut_view(*cx), (TypeId { v: then_ty.v })) {
+            tc_flow_restore(mut_view(*cx), flow_before, flow_n);
+        } else {
+            let flow_then: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
+            tc_flow_merge(mut_view(*cx), flow_before, flow_then, flow_n);
+            tc_flow_free(flow_then, flow_n);
+        }
+        tc_flow_free(flow_before, flow_n);
         return (TypeId { v: unit_v });
     }
     let then_ty = check_block(mut_view(*cx), tblk, (TypeId { v: expected.v }));
+    let flow_then: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
+    tc_flow_restore(mut_view(*cx), flow_before, flow_n);
     let exp_else = if expected.v != 0u32 { (TypeId { v: expected.v }) } else { (TypeId { v: then_ty.v }) };
     let else_ty = check_expr(mut_view(*cx), else_e, (TypeId { v: exp_else.v }));
+    let flow_else: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
+    if is_never(mut_view(*cx), (TypeId { v: then_ty.v })) && !is_never(mut_view(*cx), (TypeId { v: else_ty.v })) {
+        tc_flow_restore(mut_view(*cx), flow_else, flow_n);
+    } else if is_never(mut_view(*cx), (TypeId { v: else_ty.v })) && !is_never(mut_view(*cx), (TypeId { v: then_ty.v })) {
+        tc_flow_restore(mut_view(*cx), flow_then, flow_n);
+    } else {
+        tc_flow_merge(mut_view(*cx), flow_then, flow_else, flow_n);
+    }
+    tc_flow_free(flow_before, flow_n);
+    tc_flow_free(flow_then, flow_n);
+    tc_flow_free(flow_else, flow_n);
     if is_never(mut_view(*cx), (TypeId { v: then_ty.v })) { return (TypeId { v: else_ty.v }); }
     if is_error(mut_view(*cx), (TypeId { v: else_ty.v })) { return (TypeId { v: else_ty.v }); }
     resolve_ty(mut_view(*cx), (TypeId { v: then_ty.v }))
@@ -1320,7 +1350,15 @@ fn check_expr_flow_or_cast(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expect
         let lbl = unsafe { (*expr).label };
         push_loop_env(mut_view(*cx), (StrId { v: lbl.v }), (TypeId { v: 0u32 }));
         let blk: *mut HirBlock = unsafe { (*expr).block };
+        let flow_n = cx.vars_len;
+        let flow_before: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
         check_block(mut_view(*cx), blk, (TypeId { v: unit_v }));
+        // The body may run zero times or many: must-state is the entry state, but a
+        // binding assigned in the body is may-initialised after the loop.
+        let flow_body: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
+        tc_flow_merge(mut_view(*cx), flow_before, flow_body, flow_n);
+        tc_flow_free(flow_body, flow_n);
+        tc_flow_free(flow_before, flow_n);
         cx.loops_len = cx.loops_len - 1;
         cx.in_loop = old_loop;
         let le = unsafe { loopenv_at(cx.loops, cx.loops_len) };
@@ -1345,7 +1383,15 @@ fn check_expr_flow_or_cast(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expect
         let cond_e: *mut HirExpr = unsafe { (*expr).cond };
         let blk: *mut HirBlock = unsafe { (*expr).block };
         check_expr(mut_view(*cx), cond_e, (TypeId { v: bool_v }));
+        let flow_n = cx.vars_len;
+        let flow_before: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
         check_block(mut_view(*cx), blk, (TypeId { v: unit_v }));
+        // The body may run zero times or many: must-state is the entry state, but a
+        // binding assigned in the body is may-initialised after the loop.
+        let flow_body: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
+        tc_flow_merge(mut_view(*cx), flow_before, flow_body, flow_n);
+        tc_flow_free(flow_body, flow_n);
+        tc_flow_free(flow_before, flow_n);
         cx.loops_len = cx.loops_len - 1;
         cx.in_loop = old_loop;
         return (TypeId { v: unit_v });
@@ -1522,7 +1568,7 @@ fn check_expr_array_or_index(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expe
         let cnt_e: *mut HirExpr = unsafe { (*expr).count_expr };
         let elems_e: *mut HirExpr = unsafe { (*expr).elems };
         let mut expected_elem = (TypeId { v: 0u32 });
-        if expected.v != 0u32 && kind_of(mut_view(*cx), (TypeId { v: expected.v })) == TY_ARRAY {
+        if expected.v != 0u32 && (kind_of(mut_view(*cx), (TypeId { v: expected.v })) == TY_ARRAY || kind_of(mut_view(*cx), (TypeId { v: expected.v })) == TY_SLICE) {
             let r_exp = resolve_ty(mut_view(*cx), (TypeId { v: expected.v }));
             let et = unsafe { type_get(view((*cx.thir).interner), (TypeId { v: r_exp.v })) };
             if (et as usize) != 0 {
@@ -1659,8 +1705,15 @@ fn check_expr_match_or_view(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expec
         let mut first = true;
         let mut has_error = false;
         let mut any_never = false;
+        // T599g (AXS-SEM-045): every arm starts from the state before the `match`;
+        // afterwards a binding is initialised only when every arm that can fall
+        // through initialised it (a diverging arm counts for neither side).
+        let flow_n = cx.vars_len;
+        let flow_before: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
+        let mut flow_join: *mut u8 = 0 as *mut u8;
         let mut arm: *mut HirMatchArm = unsafe { (*expr).arms };
         while ((arm as usize) != 0) {
+            tc_flow_restore(mut_view(*cx), flow_before, flow_n);
             let apat: *mut HirPat = unsafe { (*arm).pat };
             let aguard: *mut HirExpr = unsafe { (*arm).guard };
             let abody: *mut HirExpr = unsafe { (*arm).body };
@@ -1670,6 +1723,18 @@ fn check_expr_match_or_view(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expec
                 check_expr(mut_view(*cx), aguard, (TypeId { v: bool_v }));
             }
             let arm_ty = check_expr(mut_view(*cx), abody, (TypeId { v: match_ty.v }));
+            if !is_never(mut_view(*cx), (TypeId { v: arm_ty.v })) {
+                if (flow_join as usize) == 0 {
+                    flow_join = tc_flow_snapshot(view(*cx), flow_n);
+                } else {
+                    let flow_arm: *mut u8 = tc_flow_snapshot(view(*cx), flow_n);
+                    tc_flow_merge(mut_view(*cx), flow_join, flow_arm, flow_n);
+                    tc_flow_free(flow_arm, flow_n);
+                    let flow_old: *mut u8 = flow_join;
+                    flow_join = tc_flow_snapshot(view(*cx), flow_n);
+                    tc_flow_free(flow_old, flow_n);
+                }
+            }
             if first && !is_error(mut_view(*cx), (TypeId { v: arm_ty.v })) {
                 if is_never(mut_view(*cx), (TypeId { v: arm_ty.v })) {
                     any_never = true;
@@ -1680,6 +1745,13 @@ fn check_expr_match_or_view(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expec
             }
             arm = unsafe { (*arm).next };
         }
+        if (flow_join as usize) != 0 {
+            tc_flow_restore(mut_view(*cx), flow_join, flow_n);
+            tc_flow_free(flow_join, flow_n);
+        } else {
+            tc_flow_restore(mut_view(*cx), flow_before, flow_n);
+        }
+        tc_flow_free(flow_before, flow_n);
         if first && any_never {
             // every arm that type-checked diverges
             match_ty.v = never_v;
@@ -1901,8 +1973,11 @@ pub fn check_expr_closure(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
         let old_ret = (TypeId { v: cx.return_type.v });
         let old_vars_len = cx.vars_len;
         let old_in_closure = cx.in_closure;
+        let old_closure_base = cx.flow_closure_base;
+        let flow_before: *mut u8 = tc_flow_snapshot(view(*cx), old_vars_len);
         cx.return_type.v = exp_ret.v;
         cx.in_closure = true;
+        cx.flow_closure_base = old_vars_len;
 
         p = unsafe { (*expr).params };
         while ((p as usize) != 0) {
@@ -1924,6 +1999,10 @@ pub fn check_expr_closure(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
         cx.return_type.v = old_ret.v;
         cx.vars_len = old_vars_len;
         cx.in_closure = old_in_closure;
+        cx.flow_closure_base = old_closure_base;
+        // Assignments inside the closure do not initialise the captured binding here.
+        tc_flow_restore(mut_view(*cx), flow_before, old_vars_len);
+        tc_flow_free(flow_before, old_vars_len);
 
         return finish_closure_item(
             mut_view(*cx),
@@ -2705,10 +2784,21 @@ fn check_stmt_assign(cx: mut_view<TypeckCtx>, s: *mut HirStmt) -> bool {
                 let vs = unsafe { varstate_at(cx.vars, i) };
                 if unsafe { (*vs).sym.v } == sym_v {
                     found_var = true;
-                    if unsafe { (*vs).is_init && !(*vs).is_mut } {
-                        unsafe { type_error(mut_view(*cx), view((*l_expr).span), AX_TYPE_ASSIGN_IMMUTABLE); }
+                    // T599g (AXS-SEM-045): a deferred `let` may be assigned once on
+                    // every path. Refuse when some path already assigned it
+                    // (`may_init`), when this assignment sits in a deeper loop than
+                    // the declaration (it can run a second time), or when a closure
+                    // captures the binding (it can be called any number of times).
+                    let captured = cx.in_closure && i < cx.flow_closure_base;
+                    if unsafe { !(*vs).is_mut } && (unsafe { (*vs).may_init } || cx.loops_len > unsafe { (*vs).decl_loop_depth } || captured) {
+                        if (cx.str_in as usize) != 0 {
+                            let nm = unsafe { interner_get(view(*cx.str_in), StrId { v: (*l_expr).path.name.v }) };
+                            unsafe { tc_receiver_error(mut_view(*cx), view((*l_expr).span), false, nm); }
+                        } else {
+                            unsafe { type_error(mut_view(*cx), view((*l_expr).span), AX_TYPE_ASSIGN_IMMUTABLE); }
+                        }
                     }
-                    unsafe { (*vs).is_init = true; }
+                    unsafe { (*vs).is_init = true; (*vs).may_init = true; }
                     break;
                 }
                 i = i + 1;
@@ -2837,7 +2927,7 @@ pub fn check_block(cx: mut_view<TypeckCtx>, block: *const HirBlock, expected: Ty
                     vi = vi - 1;
                     let vs = unsafe { varstate_at(cx.vars, vi) };
                     if unsafe { (*vs).sym.v } == unsafe { (*spat).symbol.v } {
-                        unsafe { (*vs).is_placed = true; (*vs).is_init = true; }
+                        unsafe { (*vs).is_placed = true; (*vs).is_init = true; (*vs).may_init = true; }
                         break;
                     }
                 }
@@ -2848,7 +2938,12 @@ pub fn check_block(cx: mut_view<TypeckCtx>, block: *const HirBlock, expected: Ty
             ty.v = unit_v;
         } else if sk == HIR_STMT_EXPR {
             let sexpr: *mut HirExpr = unsafe { (*s).expr };
-            let ety = check_expr(mut_view(*cx), sexpr, (TypeId { v: 0u32 }));
+            // T599g: the expected type reaches the end of a block, so a tail
+            // literal / `Option.None` / empty array / closure is checked against
+            // it instead of defaulting first and mismatching afterwards.
+            let is_tail = unsafe { (*s).next as usize } == 0 && !unsafe { (*s).has_semi };
+            let tail_expected = if is_tail { (TypeId { v: expected.v }) } else { (TypeId { v: 0u32 }) };
+            let ety = check_expr(mut_view(*cx), sexpr, (TypeId { v: tail_expected.v }));
             if is_never(mut_view(*cx), (TypeId { v: ety.v })) { diverges = true; }
             if unsafe { (*s).has_semi } {
                 ty.v = unit_v;

@@ -71,6 +71,7 @@ use compiler.types.types.TY_F16
 use compiler.types.types.TY_F32
 use compiler.types.types.TY_F64
 use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_NEVER
 use compiler.types.types.TY_PARAM
 use compiler.types.types.TY_PTR
 use compiler.types.types.TY_SLICE
@@ -118,6 +119,7 @@ use compiler.types.types.ptr_itemmap_init
 use compiler.types.types.ptr_itemmap_insert
 use compiler.types.types.ptr_typemap_insert
 use compiler.mir.mir.MirBb
+use compiler.mir.mir.MirLocalDecl
 use compiler.mir.mir.MirBbId
 use compiler.mir.mir.MirBody
 use compiler.mir.mir.MirConst
@@ -165,8 +167,9 @@ use compiler.mir.mir.MIR_RVALUE_REPEAT
 use compiler.mir.mir.MIR_RVALUE_UNARY_OP
 use compiler.mir.mir.MIR_RVALUE_USE
 use compiler.mir.mir.MIR_STMT_ASSIGN
-use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
 use compiler.mir.mir.MIR_STMT_ATOMIC
+use compiler.mir.mir.MIR_STMT_INLINE_ASM
+use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
 use compiler.mir.mir.MirInlineAsm
 use compiler.mir.mir.MIR_ATOMIC_STORE
 use compiler.mir.mir.MIR_ATOMIC_CMPXCHG
@@ -176,10 +179,12 @@ use compiler.mir.mir.MIR_VOLATILE_STORE
 use compiler.mir.mir.MIR_VOLATILE_COPY
 use compiler.mir.mir.MIR_VOLATILE_SET
 use compiler.mir.mir.MIR_UNALIGNED_STORE
+use compiler.mir.mir.MIR_TERM_ASSERT
 use compiler.mir.mir.MIR_TERM_CALL
 use compiler.mir.mir.MIR_TERM_DROP
 use compiler.mir.mir.MIR_TERM_GOTO
 use compiler.mir.mir.MIR_TERM_RETURN
+use compiler.mir.mir.MIR_TERM_UNREACHABLE
 use compiler.mir.mir.MIR_UNOP_BITNOT
 use compiler.mir.mir.MIR_UNOP_NEG
 use compiler.mir.mir.MIR_UNOP_NOT
@@ -196,9 +201,12 @@ use compiler.mir.mir.mir_local_at
 use compiler.mir.mir.mir_local_place
 use compiler.mir.mir.mir_mul_usize
 use compiler.mir.mir.mir_op_at
+use compiler.mir.mir.mir_stmt_at
+use compiler.mir.mir.mir_asm_operand_at
 use compiler.mir.mir.mir_place_append_proj
 use compiler.mir.mir.mir_proj_at
 use compiler.mir.mir.mir_term_zero
+use compiler.mir.drop.mir_proj_is_pat_index
 use compiler.mir.drop.mir_type_needs_drop_in
 
 use compiler.mir.lower.calls.mb_attrs_has_constant_time
@@ -3432,6 +3440,425 @@ pub fn mir_build_expr(
     mb_build_control_or_call_expr(mut_view(*b), expr, mut_view(*dest), has_dest);
 }
 
+// T599g (SPEC-03 AXS-SEM-045): a `never` value ends the path. `panic(..)` lowers to
+// an assert on a constant `false`, and a call of a `-> never` function (the user's
+// too) is given a destination and a successor block as if it returned. Both edges
+// are impossible, yet the ownership pass and the MIR verifier followed them and
+// reported the return place / join value as uninitialised. Prune them here, once
+// the body is built: the impossible successor becomes an `unreachable` block, the
+// destination of a `never` call becomes a fresh `never` temporary, and a `never`
+// operand left in the now-unreachable continuation is replaced by a constant of
+// the type that position expects, so no later pass has to special-case `never`.
+fn mb_ty_is_never(b: view<MirBuilder>, ty_v: u32) -> bool {
+    if ty_v == 0u32 {
+        return false;
+    }
+    let t: *mut AxType = unsafe { type_get(view((*b.thir).interner), (TypeId { v: ty_v })) };
+    (t as usize) != 0 && unsafe { (*t).kind } == TY_NEVER
+}
+
+fn mb_place_ty_v(b: view<MirBuilder>, place: view<MirPlace>) -> u32 {
+    if place.proj_count > 0 || (place.local.v as usize) >= unsafe { (*b.body).local_count } {
+        return 0u32;
+    }
+    let decl: *mut MirLocalDecl = unsafe { mir_local_at((*b.body).locals, place.local.v as usize) };
+    unsafe { (*decl).ty.v }
+}
+
+fn mb_operand_ty_v(b: view<MirBuilder>, op: view<MirOperand>) -> u32 {
+    if op.kind == MIR_OP_CONST {
+        return op.constant.ty.v;
+    }
+    mb_place_ty_v(b, view(op.place))
+}
+
+// Overwrite a `never` operand with a constant of `ty_v` (the continuation is
+// unreachable, so the value is never observed; the type must still check).
+fn mb_replace_never_op(b: view<MirBuilder>, op: *mut MirOperand, ty_v: u32) {
+    if ty_v == 0u32 || !mb_ty_is_never(b, mb_operand_ty_v(b, unsafe { view(*op) })) {
+        return;
+    }
+    unsafe {
+        (*op).kind = MIR_OP_CONST;
+        (*op).place = mir_local_place(0u32);
+        (*op).constant.ty.v = ty_v;
+        (*op).constant.kind = MIR_CONST_INT;
+        (*op).constant.val = 0u64;
+        (*op).constant.str_bytes = 0 as *const u8;
+        (*op).constant.str_len = 0;
+        (*op).constant.sym.v = 0u32;
+    }
+}
+
+// The fn/closure type of a call's function operand, or 0 when it is not known.
+fn mb_callee_ty_v(b: view<MirBuilder>, op: view<MirOperand>) -> u32 {
+    let ty_v = mb_operand_ty_v(b, op);
+    if ty_v == 0u32 {
+        return 0u32;
+    }
+    let t: *mut AxType = unsafe { type_get(view((*b.thir).interner), (TypeId { v: ty_v })) };
+    if (t as usize) == 0 {
+        return 0u32;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_FN || k == TY_CLOSURE {
+        return ty_v;
+    }
+    0u32
+}
+
+// T599g (SPEC-10 partial move): is `local` a pattern holder copied from a named
+// owned local, used only to extract parts? Its drop right after extraction would
+// drop the unextracted rest while the source binding still owns it (and may be
+// read afterwards), so that drop is redundant: the source's own drop at scope
+// end drops the rest once. A holder copied from a temporary keeps its drop, so
+// `let H { k, .. } = make()` still drops the rest of the temporary once.
+fn mb_holder_source(b: view<MirBuilder>, local: u32, out_source: *mut u32) -> bool {
+    if (local as usize) >= unsafe { (*b.body).local_count } {
+        return false;
+    }
+    let decl: *mut MirLocalDecl = unsafe { mir_local_at((*b.body).locals, local as usize) };
+    if unsafe { (*decl).kind } != MIR_LOCAL_TEMP || unsafe { (*decl).name.v } != 0u32 {
+        return false;
+    }
+    let mut source_named = false;
+    let mut has_extraction = false;
+    let bb_count = unsafe { (*b.body).bb_count };
+    let mut bi: usize = 0;
+    while bi < bb_count {
+        let bb: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, bi) };
+        bi = bi + 1;
+        let stmt_count = unsafe { (*bb).stmt_count };
+        let mut si: usize = 0;
+        while si < stmt_count {
+            let st: *mut MirStmt = unsafe { mir_stmt_at((*bb).stmts, si) };
+            si = si + 1;
+            if unsafe { (*st).kind } != MIR_STMT_ASSIGN {
+                // A non-assignment statement (inline asm, atomic) may read the
+                // whole temporary invisibly to this scan; never neutralise it.
+                let sk = unsafe { (*st).kind };
+                if sk == MIR_STMT_ATOMIC && (unsafe { (*st).place.local.v } == local ||
+                   unsafe { (*st).rvalue.use_op.place.local.v } == local) {
+                    return false;
+                }
+                if sk == MIR_STMT_INLINE_ASM {
+                    let ia = unsafe { (*st).inline_asm };
+                    if (ia as usize) != 0 {
+                        let mut oi: usize = 0;
+                        while oi < unsafe { (*ia).operand_count } {
+                            let mop = unsafe { mir_asm_operand_at((*ia).operands, oi) };
+                            if unsafe { (*mop).in_op.place.local.v } == local ||
+                               unsafe { (*mop).out_place.local.v } == local {
+                                return false;
+                            }
+                            oi = oi + 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if unsafe { (*st).place.local.v } == local && unsafe { (*st).place.proj_count } > 0 {
+                return false;
+            }
+            let rk = unsafe { (*st).rvalue.kind };
+            if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_UNARY_OP {
+                let op: *mut MirOperand = unsafe { address_of_mut((*st).rvalue.use_op) };
+                if unsafe { (*st).place.local.v } == local && unsafe { (*st).place.proj_count } == 0 {
+                    // The holder copy itself (`holder = copy source`): the source
+                    // must be a named owned local, not a temporary or a view, and
+                    // the holder is filled exactly once.
+                    if source_named || rk != MIR_RVALUE_USE || unsafe { (*op).place.proj_count } != 0 {
+                        return false;
+                    }
+                    let src_local = unsafe { (*op).place.local.v };
+                    if src_local == local || (src_local as usize) >= unsafe { (*b.body).local_count } {
+                        return false;
+                    }
+                    let src_decl: *mut MirLocalDecl = unsafe { mir_local_at((*b.body).locals, src_local as usize) };
+                    if unsafe { (*src_decl).kind } != MIR_LOCAL_USER && unsafe { (*src_decl).kind } != MIR_LOCAL_ARG {
+                        return false;
+                    }
+                    let src_ty_v = unsafe { (*src_decl).ty.v };
+                    let src_t: *mut AxType = unsafe { type_get(view((*b.thir).interner), (TypeId { v: src_ty_v })) };
+                    if (src_t as usize) != 0 && (unsafe { (*src_t).kind } == TY_VIEW || unsafe { (*src_t).kind } == TY_MUT_VIEW) {
+                        return false;
+                    }
+                    source_named = true;
+                    unsafe { *out_source = src_local; }
+                } else if unsafe { (*op).place.local.v } == local {
+                    if unsafe { (*op).place.proj_count } > 0 {
+                        has_extraction = true;
+                    }
+                    let mut j: usize = 0;
+                    while j < unsafe { (*op).place.proj_count } {
+                        let pr: *mut MirProjection = unsafe { mir_proj_at((*op).place.projs, j) };
+                        let pk = unsafe { (*pr).kind };
+                        // Only field extraction is rewritten: a downcast holder is
+                        // a match scrutinee whose binding initialisation the
+                        // ownership pass tracks through the holder itself.
+                        if pk != MIR_PROJ_FIELD &&
+                           !(pk == MIR_PROJ_INDEX && mir_proj_is_pat_index(unsafe { view(*b.body) }, unsafe { view(*pr) })) {
+                            return false;
+                        }
+                        j = j + 1;
+                    }
+                    if unsafe { (*op).place.proj_count } == 0 {
+                        // Whole copy into another temporary is still holder use.
+                        let dst_local = unsafe { (*st).place.local.v };
+                        if (dst_local as usize) >= unsafe { (*b.body).local_count } {
+                            return false;
+                        }
+                        let dst_decl: *mut MirLocalDecl = unsafe { mir_local_at((*b.body).locals, dst_local as usize) };
+                        if unsafe { (*dst_decl).kind } != MIR_LOCAL_TEMP {
+                            return false;
+                        }
+                    }
+                }
+            } else if rk == MIR_RVALUE_AGGREGATE {
+                let op_count = unsafe { (*st).rvalue.operand_count };
+                let mut oi: usize = 0;
+                while oi < op_count {
+                    let op: *mut MirOperand = unsafe { mir_op_at((*st).rvalue.operands, oi) };
+                    if unsafe { (*op).place.local.v } == local {
+                        return false;
+                    }
+                    oi = oi + 1;
+                }
+            }
+        }
+        if unsafe { (*bb).has_terminator } && unsafe { (*bb).terminator.kind } == MIR_TERM_CALL {
+            let arg_count = unsafe { (*bb).terminator.arg_count };
+            let mut ai: usize = 0;
+            while ai < arg_count {
+                let op: *mut MirOperand = unsafe { mir_op_at((*bb).terminator.args, ai) };
+                if unsafe { (*op).place.local.v } == local && unsafe { (*op).place.proj_count } == 0 {
+                    return false;
+                }
+                ai = ai + 1;
+            }
+        }
+    }
+    source_named && has_extraction
+}
+
+// T599g: drop terminators for temporaries are inserted by drop elaboration after
+// the builder, so removing the holder's drop here is not enough: elaboration would
+// still drop the holder's rest right after extraction and clear the source's flag.
+// Rewrite every extraction to read the source place directly and neutralise the
+// holder copy; elaboration then sees a partial move out of the source, whose rest
+// drops at the source's own scope end. A holder copied from a temporary is left
+// alone, so its rest still drops once right after extraction.
+fn mb_rewrite_holder_op(op: *mut MirOperand, holder: u32, source: u32) {
+    if unsafe { (*op).place.local.v } == holder {
+        unsafe { (*op).place.local.v = source; }
+    }
+}
+
+fn mb_rewrite_holders(b: mut_view<MirBuilder>) {
+    let local_count = unsafe { (*b.body).local_count };
+    let mut li: usize = 0;
+    while li < local_count {
+        let holder = li as u32;
+        li = li + 1;
+        let mut source: u32 = 0u32;
+        if !mb_holder_source(view(*b), holder, unsafe { address_of_mut(source) }) {
+            continue;
+        }
+        let bb_count = unsafe { (*b.body).bb_count };
+        let mut bi: usize = 0;
+        while bi < bb_count {
+            let bb: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, bi) };
+            bi = bi + 1;
+            let stmt_count = unsafe { (*bb).stmt_count };
+            let mut si: usize = 0;
+            while si < stmt_count {
+                let st: *mut MirStmt = unsafe { mir_stmt_at((*bb).stmts, si) };
+                si = si + 1;
+                if unsafe { (*st).kind } != MIR_STMT_ASSIGN {
+                    continue;
+                }
+                if unsafe { (*st).place.local.v } == holder && unsafe { (*st).place.proj_count } == 0 {
+                    unsafe { (*st).kind = MIR_STMT_STORAGE_DEAD; }
+                    continue;
+                }
+                let rk = unsafe { (*st).rvalue.kind };
+                if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_UNARY_OP || rk == MIR_RVALUE_REPEAT {
+                    let op: *mut MirOperand = unsafe { address_of_mut((*st).rvalue.use_op) };
+                    mb_rewrite_holder_op(op, holder, source);
+                } else if rk == MIR_RVALUE_BINARY_OP || rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+                    let lhs: *mut MirOperand = unsafe { address_of_mut((*st).rvalue.lhs) };
+                    let rhs: *mut MirOperand = unsafe { address_of_mut((*st).rvalue.rhs) };
+                    mb_rewrite_holder_op(lhs, holder, source);
+                    mb_rewrite_holder_op(rhs, holder, source);
+                } else if rk == MIR_RVALUE_AGGREGATE {
+                    let op_count = unsafe { (*st).rvalue.operand_count };
+                    let mut oi: usize = 0;
+                    while oi < op_count {
+                        let op: *mut MirOperand = unsafe { mir_op_at((*st).rvalue.operands, oi) };
+                        mb_rewrite_holder_op(op, holder, source);
+                        oi = oi + 1;
+                    }
+                } else if rk == MIR_RVALUE_REF {
+                    if unsafe { (*st).rvalue.place.local.v } == holder {
+                        unsafe { (*st).rvalue.place.local.v = source; }
+                    }
+                }
+            }
+            if unsafe { (*bb).has_terminator } {
+                let func_op: *mut MirOperand = unsafe { address_of_mut((*bb).terminator.func) };
+                mb_rewrite_holder_op(func_op, holder, source);
+                let discr_op: *mut MirOperand = unsafe { address_of_mut((*bb).terminator.discr) };
+                mb_rewrite_holder_op(discr_op, holder, source);
+                let cond_op: *mut MirOperand = unsafe { address_of_mut((*bb).terminator.cond) };
+                mb_rewrite_holder_op(cond_op, holder, source);
+                let arg_count = unsafe { (*bb).terminator.arg_count };
+                let mut ai: usize = 0;
+                while ai < arg_count {
+                    let arg_op: *mut MirOperand = unsafe { mir_op_at((*bb).terminator.args, ai) };
+                    mb_rewrite_holder_op(arg_op, holder, source);
+                    ai = ai + 1;
+                }
+            }
+        }
+    }
+}
+
+fn mb_prune_never_edges(b: mut_view<MirBuilder>) {
+    let mut drop_src: u32 = 0u32;
+    let never_v = unsafe { (*b.thir).interner.t_never.v };
+    let bb_count0 = unsafe { (*b.body).bb_count };
+    let mut unreach_bb: u32 = 0xFFFFFFFFu32;
+    let mut bi: usize = 0;
+    while bi < bb_count0 {
+        let bb: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, bi) };
+        // A `never` operand in an assignment takes the destination's type.
+        let stmt_count = unsafe { (*bb).stmt_count };
+        let mut si: usize = 0;
+        while si < stmt_count {
+            let st: *mut MirStmt = unsafe { mir_stmt_at((*bb).stmts, si) };
+            si = si + 1;
+            if unsafe { (*st).kind } != MIR_STMT_ASSIGN {
+                continue;
+            }
+            let dest_ty_v = mb_place_ty_v(view(*b), unsafe { view((*st).place) });
+            if dest_ty_v == 0u32 || mb_ty_is_never(view(*b), dest_ty_v) {
+                continue;
+            }
+            let rk = unsafe { (*st).rvalue.kind };
+            if rk == MIR_RVALUE_USE || rk == MIR_RVALUE_CAST || rk == MIR_RVALUE_UNARY_OP {
+                let op: *mut MirOperand = unsafe { address_of_mut((*st).rvalue.use_op) };
+                mb_replace_never_op(view(*b), op, dest_ty_v);
+            } else if rk == MIR_RVALUE_BINARY_OP || rk == MIR_RVALUE_OVERFLOWS_BINARY_OP {
+                let lhs: *mut MirOperand = unsafe { address_of_mut((*st).rvalue.lhs) };
+                let rhs: *mut MirOperand = unsafe { address_of_mut((*st).rvalue.rhs) };
+                mb_replace_never_op(view(*b), lhs, dest_ty_v);
+                mb_replace_never_op(view(*b), rhs, dest_ty_v);
+            } else if rk == MIR_RVALUE_AGGREGATE {
+                let op_count = unsafe { (*st).rvalue.operand_count };
+                let mut oi: usize = 0;
+                while oi < op_count {
+                    let op: *mut MirOperand = unsafe { mir_op_at((*st).rvalue.operands, oi) };
+                    // The element type is not recorded here; a constant of the
+                    // aggregate type would be wrong, so leave it: an aggregate
+                    // built from a `never` part sits in an unreachable block.
+                    let _ = op;
+                    oi = oi + 1;
+                }
+            }
+        }
+        if !(unsafe { (*bb).has_terminator }) {
+            bi = bi + 1;
+            continue;
+        }
+        let tk = unsafe { (*bb).terminator.kind };
+        if tk == MIR_TERM_DROP && unsafe { (*bb).terminator.drop_place.proj_count } == 0 &&
+           mb_holder_source(view(*b), unsafe { (*bb).terminator.drop_place.local.v }, unsafe { address_of_mut(drop_src) }) {
+            unsafe {
+                (*bb).terminator.kind = MIR_TERM_GOTO;
+                (*bb).terminator.goto_target.v = (*bb).terminator.drop_target.v;
+            }
+        } else if tk == MIR_TERM_ASSERT {
+            // Is the condition a known constant in this block?
+            let cond: *mut MirOperand = unsafe { address_of_mut((*bb).terminator.cond) };
+            let mut known = false;
+            let mut cond_val = false;
+            if unsafe { (*cond).kind } == MIR_OP_CONST {
+                known = true;
+                cond_val = unsafe { (*cond).constant.val } != 0u64;
+            } else if unsafe { (*cond).place.proj_count } == 0 {
+                let cond_local = unsafe { (*cond).place.local.v };
+                let mut sj: usize = 0;
+                while sj < stmt_count {
+                    let st: *mut MirStmt = unsafe { mir_stmt_at((*bb).stmts, sj) };
+                    sj = sj + 1;
+                    if unsafe { (*st).kind } == MIR_STMT_ASSIGN && unsafe { (*st).place.local.v } == cond_local &&
+                       unsafe { (*st).place.proj_count } == 0 {
+                        if unsafe { (*st).rvalue.kind } == MIR_RVALUE_USE &&
+                           unsafe { (*st).rvalue.use_op.kind } == MIR_OP_CONST {
+                            known = true;
+                            cond_val = unsafe { (*st).rvalue.use_op.constant.val } != 0u64;
+                        } else {
+                            known = false;
+                        }
+                    }
+                }
+            }
+            if known && cond_val != unsafe { (*bb).terminator.expected } {
+                if unreach_bb == 0xFFFFFFFFu32 {
+                    unreach_bb = mb_new_bb(mut_view(*b), false).v;
+                    let ubb: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, unreach_bb as usize) };
+                    unsafe {
+                        mir_term_zero(mut_view((*ubb).terminator), MIR_TERM_UNREACHABLE);
+                        (*ubb).has_terminator = true;
+                    }
+                }
+                // mb_new_bb may reallocate the block array; re-fetch before writing.
+                let bb2: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, bi) };
+                unsafe { (*bb2).terminator.assert_target.v = unreach_bb; }
+            }
+        } else if tk == MIR_TERM_CALL {
+            let func_op: *mut MirOperand = unsafe { address_of_mut((*bb).terminator.func) };
+            let callee_ty_v = mb_callee_ty_v(view(*b), unsafe { view(*func_op) });
+            if callee_ty_v != 0u32 {
+                let ct: *mut AxType = unsafe { type_get(view((*b.thir).interner), (TypeId { v: callee_ty_v })) };
+                // A `never` argument takes the parameter's type.
+                let arg_count = unsafe { (*bb).terminator.arg_count };
+                let param_count = unsafe { (*ct).param_count };
+                let mut ai: usize = 0;
+                while ai < arg_count && ai < param_count {
+                    let arg_op: *mut MirOperand = unsafe { mir_op_at((*bb).terminator.args, ai) };
+                    let param_ty_v = unsafe { (*typeid_at((*ct).param_types, ai)).v };
+                    mb_replace_never_op(view(*b), arg_op, param_ty_v);
+                    ai = ai + 1;
+                }
+                let ret_ty_v = unsafe { (*ct).ret_type.v };
+                if mb_ty_is_never(view(*b), ret_ty_v) {
+                    if unreach_bb == 0xFFFFFFFFu32 {
+                        unreach_bb = mb_new_bb(mut_view(*b), false).v;
+                        let ubb: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, unreach_bb as usize) };
+                        unsafe {
+                            mir_term_zero(mut_view((*ubb).terminator), MIR_TERM_UNREACHABLE);
+                            (*ubb).has_terminator = true;
+                        }
+                    }
+                    // mb_new_bb / mb_new_temp may reallocate; re-fetch the block.
+                    let bb2: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, bi) };
+                    let dest_ty_v = mb_place_ty_v(view(*b), unsafe { view((*bb2).terminator.destination) });
+                    if !mb_ty_is_never(view(*b), dest_ty_v) {
+                        let sp = unsafe { (*bb2).terminator.span };
+                        let tmp = mb_new_temp(mut_view(*b), (TypeId { v: never_v }), view(sp));
+                        let bb3: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, bi) };
+                        unsafe { (*bb3).terminator.destination = mir_local_place(tmp.v); }
+                    }
+                    let bb4: *mut MirBb = unsafe { mir_bb_at((*b.body).bbs, bi) };
+                    unsafe { (*bb4).terminator.call_target.v = unreach_bb; }
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    mb_rewrite_holders(mut_view(*b));
+}
 
 pub fn mir_build_fn_subst(
     arena: mut_view<Arena>,
@@ -3744,6 +4171,7 @@ pub fn mir_build_fn_subst(
     if (b.self_impl as usize) != 0 {
         mb_instantiate_default(view(b), func);
     }
+    mb_prune_never_edges(mut_view(b));
     body
 }
 
@@ -4371,5 +4799,6 @@ pub fn mir_build_expr_body(
             (*bb).has_terminator = true;
         }
     }
+    mb_prune_never_edges(mut_view(b));
     body
 }

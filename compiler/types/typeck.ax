@@ -293,7 +293,15 @@ pub struct NegCheck {
 pub struct VarState {
     pub sym: SymbolId,
     pub is_mut: bool,
+    // T599g (AXS-SEM-045): `is_init` is must-initialised (assigned on every path to
+    // here); `may_init` is assigned on some path. A deferred `let` may be assigned
+    // only while `may_init` is false, so `if b { x = 1 }` then `x = 2` is refused
+    // even though `x` is not must-initialised between the two.
     pub is_init: bool,
+    pub may_init: bool,
+    // Loop nesting at the declaration: assigning an immutable binding from a deeper
+    // loop can run a second time.
+    pub decl_loop_depth: usize,
     // T501 (REQ-OWNER-008): block-scope `@addr(E) let|static` fixed-address binding (valid operand of `static_addr`).
     pub is_placed: bool,
 }
@@ -353,6 +361,10 @@ pub struct TypeckCtx {
     pub len_reported: *mut usize,
     pub len_reported_len: usize,
     pub len_reported_cap: usize,
+    // T599g (SPEC-03 AXS-SEM-045): `flow_closure_base` is `vars_len` when the
+    // innermost enclosing closure was entered, so a binding below it is captured
+    // by that closure and assigning it there is refused.
+    pub flow_closure_base: usize,
 }
 
 // T454b: a call `recv.m(..)` / `Type.m(..)` that reaches several impls of ONE generic trait for the same Self
@@ -1645,9 +1657,54 @@ pub fn push_var_state(cx: mut_view<TypeckCtx>, sym: SymbolId, is_mut: bool, is_i
         (*e).sym.v = sym.v;
         (*e).is_mut = is_mut;
         (*e).is_init = is_init;
+        (*e).may_init = is_init;
+        (*e).decl_loop_depth = cx.loops_len;
         (*e).is_placed = false;
     }
     cx.vars_len = cx.vars_len + 1;
+}
+
+// T599g (SPEC-03 AXS-SEM-045): a snapshot of the must/may initialised flags of the
+// first `n` bindings, one byte each (bit 0 must, bit 1 may). Branches are checked
+// from the same snapshot and merged must-AND / may-OR, so a deferred `let` assigned
+// in every arm is initialised after the join, one assigned in only some arms is
+// may-initialised (a further assignment is refused, a read is left to the ownership
+// pass), and one assigned in no arm is untouched. The caller owns the snapshot and
+// frees it with `tc_flow_free` using the same `n`.
+pub fn tc_flow_snapshot(cx: view<TypeckCtx>, n: usize) -> *mut u8 {
+    let cap = if n > 0 { n } else { 1 };
+    let snap: *mut u8 = unsafe { heap_alloc_checked(cap, 1) as *mut u8 };
+    let mut i: usize = 0;
+    while i < n {
+        let vs: *mut VarState = unsafe { varstate_at(cx.vars, i) };
+        unsafe { *(snap + i) = (if (*vs).is_init { 1u8 } else { 0u8 }) | (if (*vs).may_init { 2u8 } else { 0u8 }); }
+        i = i + 1;
+    }
+    snap
+}
+
+pub fn tc_flow_restore(cx: mut_view<TypeckCtx>, snap: *const u8, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        let vs: *mut VarState = unsafe { varstate_at(cx.vars, i) };
+        unsafe { (*vs).is_init = *(snap + i) & 1u8 != 0u8; (*vs).may_init = *(snap + i) & 2u8 != 0u8; }
+        i = i + 1;
+    }
+}
+
+// Must-initialised becomes the AND and may-initialised the OR of the two snapshots.
+pub fn tc_flow_merge(cx: mut_view<TypeckCtx>, a: *const u8, b: *const u8, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        let vs: *mut VarState = unsafe { varstate_at(cx.vars, i) };
+        unsafe { (*vs).is_init = *(a + i) & *(b + i) & 1u8 != 0u8; (*vs).may_init = (*(a + i) | *(b + i)) & 2u8 != 0u8; }
+        i = i + 1;
+    }
+}
+
+pub fn tc_flow_free(snap: *mut u8, n: usize) {
+    let cap = if n > 0 { n } else { 1 };
+    unsafe { heap_free(snap, cap, 1); }
 }
 
 pub fn push_loop_env(cx: mut_view<TypeckCtx>, label: StrId, break_ty: TypeId) {
@@ -3617,6 +3674,7 @@ pub fn typeck_into(
         len_reported: 0 as *mut usize,
         len_reported_len: 0,
         len_reported_cap: 0,
+        flow_closure_base: 0,
     };
     type_vars_init(mut_view(cx.type_vars));
 
