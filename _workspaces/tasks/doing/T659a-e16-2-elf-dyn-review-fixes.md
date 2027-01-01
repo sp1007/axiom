@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T659, T660]
 priority: 0
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/link/elf_dyn, compiler/driver/target_linux.ax, compiler/elf/start.ax, tests/run/linux_dyn, tests/conformance/p16/e16_2_linux_elf_dyn]
 spec: [spec/SPEC-82-linux-elf-dynamic.md]
 covers: []
+started: 2027-01-01 01:06:54
+agent: T659a-impl
 ---
 # T659a — E16.2 — PIE and shared objects: lost libc output, unchecked symbols and libraries
 
@@ -52,3 +54,4 @@ Found in the review of T659 (`27a6159f`). Right already: `dlopen` + `dlsym` from
 
 ## Log
 - 2027-01-01 created by the review of Claude
+- 2027-01-01 01:06:54 started (attempt 1) T659a-impl

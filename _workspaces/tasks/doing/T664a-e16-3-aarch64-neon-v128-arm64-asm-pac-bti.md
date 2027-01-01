@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T662, T663, T534]
 priority: 108
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/target/aarch64, compiler/lir, tests/lir/aarch64_simd, tests/run/aarch64_asm]
 spec: [spec/SPEC-83-aarch64-linux.md, spec/decisions/ADR-0039-p12-p22-systems-web-zeroday-opengl-expansion.md]
 covers: [REQ-TGT-155, REQ-TGT-157]
+started: 2027-01-01 01:04:10
+agent: T664a-impl
 ---
 # T664a — E16.3 — AArch64 NEON (LirType.V128), ARM64 unsafe asm(...) & ARM64 PAC+BTI lowering
 
@@ -42,3 +44,4 @@ Implement AArch64 NEON vector instruction lowering for `LirType.V128`, ARM64 reg
 
 ## Log
 - 2026-11-09 23:10:00 created by axiom-architect (ADR-0039 P16 AArch64 NEON/PAC/BTI expansion)
+- 2027-01-01 01:04:10 started (attempt 1) T664a-impl

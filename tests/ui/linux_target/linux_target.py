@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What `--target x86_64-linux` refuses (T651b, SPEC-80 AXS-ELFS-058 and AXS-ELFS-059).
+"""What `--target x86_64-linux` refuses and accepts (T651b/T659, SPEC-80 AXS-ELFS-058 and AXS-ELFS-059).
 
 Usage: linux_target.py <compiler> <root> <tmp>
 
@@ -30,6 +30,18 @@ fn main() -> i32 {
     0
 }
 """, [], "aio_", 4),
+    "stack_protector": (PLAIN, ["--stack-protector", "strong"], "--stack-protector", 0),
+    "hardened": (PLAIN, ["--hardened"], "--stack-protector=none", 0),
+    "missing_upper_case_input": (PLAIN, ["absent.SO"], "absent.SO", 0),
+    "versioned_library": (PLAIN, ["libabsent.so.6"], "libabsent.so.6", 0),
+    "object_input": (PLAIN, ["extra.obj"], "shared-library or Windows object", 0),
+    "panic_unwind": (PLAIN, ["--panic", "unwind"], "--panic unwind", 0),
+}
+
+# T659: `--kind dll` is a shared object (ET_DYN) and `@link` declarations are
+# accepted (dynamic mode records DT_NEEDED; an unused declaration needs none).
+ACCEPTED_EXTRA = {
+    "kind_dll": (PLAIN, ["--kind", "dll"]),
     "link_declaration": ("""@link("kernel32")
 extern "system" {
     fn GetTickCount() -> u32
@@ -38,14 +50,7 @@ extern "system" {
 fn main() -> i32 {
     0
 }
-""", [], "@link", 0),
-    "stack_protector": (PLAIN, ["--stack-protector", "strong"], "--stack-protector", 0),
-    "hardened": (PLAIN, ["--hardened"], "--stack-protector=none", 0),
-    "missing_upper_case_input": (PLAIN, ["absent.SO"], "absent.SO", 0),
-    "versioned_library": (PLAIN, ["libabsent.so.6"], "libabsent.so.6", 0),
-    "object_input": (PLAIN, ["extra.obj"], "shared-library or Windows object", 0),
-    "panic_unwind": (PLAIN, ["--panic", "unwind"], "--panic unwind", 0),
-    "kind_dll": (PLAIN, ["--kind", "dll"], "artifact kinds", 0),
+""", []),
 }
 
 ACCEPTED = {
@@ -102,6 +107,19 @@ def main():
         code, out = compile_(["build", std] + LINUX + [src, "-o", "out"], d)
         if code != 0 or not os.path.isfile(os.path.join(d, "out")):
             die("%s: exit %s, output %r" % (name, code, out[-2000:]))
+        cases += 1
+
+    for name, (text, extra) in sorted(ACCEPTED_EXTRA.items()):
+        d, src = source(name, text)
+        code, out = compile_(["build", std] + LINUX + [src] + extra + ["-o", "out"], d)
+        if code != 0 or not os.path.isfile(os.path.join(d, "out")):
+            die("%s: exit %s, output %r" % (name, code, out[-2000:]))
+        with open(os.path.join(d, "out"), "rb") as f:
+            head = f.read(18)
+        if not head.startswith(b"\x7fELF"):
+            die("%s: output is not ELF: %r" % (name, head))
+        if name == "kind_dll" and head[16:18] != b"\x03\x00":
+            die("kind_dll: output is not ET_DYN: %r" % (head,))
         cases += 1
 
     d, src = source("commands", PLAIN)
