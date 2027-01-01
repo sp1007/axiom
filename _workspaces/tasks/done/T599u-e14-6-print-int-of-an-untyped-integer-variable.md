@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T599r]
 priority: 158
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/types, compiler/mir, compiler/own, tests/run/obvious_flow, tests/ui/obvious_flow]
 spec: [spec/requirements/OWNER.md, spec/SPEC-11-capability.md]
 covers: [REQ-OWNER-014]
+started: 2027-01-01 18:10:20
+finished: 2027-01-01 20:39:57
 ---
 # T599u — E14.6 — `print_int` of a variable without a type; the empty pattern
 
@@ -35,3 +37,5 @@ Two plain programs are refused (REQ-OWNER-014: the obvious way to write it is ri
 
 ## Log
 - 2027-01-02 created by the review of T599r
+- 2027-01-01 18:10:20 started (attempt 1) T599u-impl
+- 2027-01-01 20:39:57 accepted by QA -> done

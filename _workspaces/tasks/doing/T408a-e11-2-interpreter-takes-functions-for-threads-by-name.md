@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: []
 priority: 11
-status: todo
-attempts: 0
-paths: [compiler/interp, compiler/interp_opt, compiler/driver/opts.ax, tools/axtest.py, tests/conformance/p11/e11_2_atomics, tests/run/interp_call_order]
+status: doing
+attempts: 1
+paths: [compiler/interp, compiler/interp_opt, compiler/driver/opts.ax, tools/axtest.py, tests/conformance/p11/e11_2_atomics, tests/run/interp_call_order, tests/run/concurrency/atomics_oracle, tests/run/unsafe/oracle_ub]
 locks: [spec/SPEC-32-threads-sync.md]
 spec: [spec/SPEC-32-threads-sync.md, spec/SPEC-03-core-semantics.md]
 covers: [REQ-ATM-006]
+started: 2027-01-01 18:10:19
+agent: T408a-impl
 ---
 # T408a — E11.2 — The interpreter takes functions for threads, by name
 
@@ -39,3 +41,8 @@ No program asked for this, and native code runs the calls in order. Since the in
 
 ## Log
 - 2027-01-02 created by the review of T599r (found by a fuzzer whose functions were called `t0`, `t1`)
+- 2027-01-01 18:10:19 started (attempt 1) T408a-impl
+
+- 2027-01-02 architect: paths extended per BLOCKED round 0.
+
+- 2027-01-02 architect: paths extended per QA FAIL round 1.
