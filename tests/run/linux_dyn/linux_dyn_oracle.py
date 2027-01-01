@@ -20,6 +20,10 @@ extern "C" fn greet_add(a: i64, b: i64) -> i64 {
 extern "C" fn greet_mul(a: i64, b: i64) -> i64 {
     a * b
 }
+
+pub fn greet_not_exported(a: i64) -> i64 {
+    a + 100i64
+}
 """
 
 MAIN = """
@@ -33,9 +37,9 @@ extern "C" {
 @intrinsic fn address_of<T>(val: T) -> *const T { 0 as *const T }
 
 pub fn main() -> i32 {
-    let msg: Str = { "hello" };
+    let msg: Str = { "from-puts" };
     unsafe { let _ = puts(*(address_of(msg) as *const *const u8)); }
-    print("hello");
+    print("from-print");
     let v: i64 = unsafe { greet_add(40i64, 2i64) };
     if v != 42i64 {
         return 1i32;
@@ -83,7 +87,7 @@ def main():
              "-L", tmp, "-lgreet", "-lc", "-o", exe, main_src])
     if r.returncode != 0:
         fail("build PIE", r)
-    for path, want in ((so, ["DYN", "greet_add"]), (exe, ["DYN", "libc.so.6", "libgreet.so", "puts"])):
+    for path, want in ((so, ["DYN", "greet_add", "greet_mul"]), (exe, ["DYN", "libc.so.6", "libgreet.so", "puts"])):
         r = run(["readelf", "-d", "--dyn-syms", "-h", path])
         if "readelf: Error" in (r.stdout + r.stderr) or r.returncode != 0:
             fail("readelf %s" % path, r)
@@ -93,8 +97,8 @@ def main():
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = tmp
     r = run([exe], env=env)
-    if r.returncode != 0 or "hello" not in r.stdout:
-        fail("run PIE rc=%s" % r.returncode, r)
+    if r.returncode != 0 or r.stdout != "from-printfrom-puts\n":
+        fail("run PIE rc=%s stdout=%r" % (r.returncode, r.stdout), r)
     # Lazy binding regression (T659 QA round 2): .got.plt must not share
     # the RELRO page, or the resolver segfaults on first call.
     lazy = os.path.join(tmp, "prog_lazy")
@@ -104,8 +108,114 @@ def main():
     if r.returncode != 0:
         fail("build lazy PIE", r)
     r = run([lazy], env=env)
-    if r.returncode != 0 or "hello" not in r.stdout:
-        fail("run lazy PIE rc=%s" % r.returncode, r)
+    if r.returncode != 0 or r.stdout != "from-printfrom-puts\n":
+        fail("run lazy PIE rc=%s stdout=%r" % (r.returncode, r.stdout), r)
+
+    # Non-exported function must not be in .dynsym (T659a point 5).
+    r = run(["readelf", "--dyn-syms", "-W", so])
+    if "readelf: Error" in (r.stdout + r.stderr) or r.returncode != 0:
+        fail("readelf dyn-syms", r)
+    if "greet_not_exported" in r.stdout:
+        fail("non-exported greet_not_exported in .dynsym", r)
+    # Typo'd import is a build error naming the symbol (point 2).
+    typo_src = os.path.join(tmp, "typo.ax")
+    with open(typo_src, "w") as f:
+        f.write(MAIN.replace("greet_add", "greet_ad"))
+    r = run([compiler, "build", "--target", "x86_64-linux", "--pie",
+             "--std-root", os.path.join(root, "std"),
+             "-L", tmp, "-lgreet", "-lc", "-o", os.path.join(tmp, "typo"), typo_src])
+    if r.returncode == 0 or "greet_ad" not in (r.stdout + r.stderr):
+        fail("typo greet_ad not reported at build", r)
+    # Missing library is a build error (point 3).
+    r = run([compiler, "build", "--target", "x86_64-linux", "--pie",
+             "--std-root", os.path.join(root, "std"),
+             "-L", tmp, "-lnosuchxyz", "-lc", "-o", os.path.join(tmp, "nolib"), main_src])
+    if r.returncode == 0 or "nosuchxyz" not in (r.stdout + r.stderr):
+        fail("-lnosuchxyz not reported at build", r)
+    # Archive only: -lst with only libst.a links it statically (point 3).
+    import shutil
+    if shutil.which("gcc") and shutil.which("ar"):
+        st_c = os.path.join(tmp, "st.c")
+        with open(st_c, "w") as f:
+            f.write("long st_add(long a, long b) { return a + b; }\n")
+        st_o = os.path.join(tmp, "st.o")
+        r = run(["gcc", "-c", "-o", st_o, st_c])
+        if r.returncode != 0:
+            fail("gcc st.c", r)
+        r = run(["ar", "rcs", os.path.join(tmp, "libst.a"), st_o])
+        if r.returncode != 0:
+            fail("ar libst.a", r)
+        st_main = os.path.join(tmp, "stmain.ax")
+        with open(st_main, "w") as f:
+            f.write("""
+@link("c")
+extern "C" {
+    fn st_add(a: i64, b: i64) -> i64;
+}
+pub fn main() -> i32 {
+    if unsafe { st_add(40i64, 2i64) } != 42i64 {
+        return 1i32;
+    }
+    print("archive-ok");
+    0i32
+}
+""")
+        st_exe = os.path.join(tmp, "stprog")
+        r = run([compiler, "build", "--target", "x86_64-linux", "--pie",
+                 "--std-root", os.path.join(root, "std"),
+                 "-L", tmp, "-lst", "-lc", "-o", st_exe, st_main])
+        if r.returncode != 0:
+            fail("build archive-only PIE", r)
+        r = run(["readelf", "-d", "-W", st_exe])
+        if "readelf: Error" in (r.stdout + r.stderr) or "libst.so" in r.stdout:
+            fail("archive-only PIE has DT_NEEDED libst.so", r)
+        r = run([st_exe], env=env)
+        if r.returncode != 0 or r.stdout != "archive-ok":
+            fail("run archive-only PIE rc=%s stdout=%r" % (r.returncode, r.stdout), r)
+        # Data symbol through a C object: relative reference must go
+        # through the GOT, not the PLT entry (point 4).
+        data_c = os.path.join(tmp, "data.c")
+        with open(data_c, "w") as f:
+            f.write("long greet_value = 42;\n"
+                    "extern char **environ;\n"
+                    "long read_environ0(void) { return environ[0] != 0; }\n")
+        data_so = os.path.join(tmp, "libdata.so")
+        r = run(["gcc", "-shared", "-fPIC", "-o", data_so, data_c])
+        if r.returncode != 0:
+            fail("gcc libdata.so", r)
+        reader_c = os.path.join(tmp, "reader.c")
+        with open(reader_c, "w") as f:
+            f.write("extern long greet_value;\n"
+                    "long read_value(void) { return greet_value; }\n")
+        reader_o = os.path.join(tmp, "reader.o")
+        # No -fPIC: PC32 relative reference to the imported data symbol.
+        r = run(["gcc", "-c", "-fno-pic", "-o", reader_o, reader_c])
+        if r.returncode != 0:
+            fail("gcc reader.c", r)
+        data_main = os.path.join(tmp, "datamain.ax")
+        with open(data_main, "w") as f:
+            f.write("""
+@link("c")
+extern "C" {
+    fn read_value() -> i64;
+}
+pub fn main() -> i32 {
+    if unsafe { read_value() } != 42i64 {
+        return 1i32;
+    }
+    print("data-ok");
+    0i32
+}
+""")
+        data_exe = os.path.join(tmp, "dataprog")
+        r = run([compiler, "build", "--target", "x86_64-linux", "--pie",
+                 "--std-root", os.path.join(root, "std"),
+                 "-L", tmp, "-ldata", "-lc", "-o", data_exe, data_main, reader_o])
+        if r.returncode != 0:
+            fail("build data-symbol PIE", r)
+        r = run([data_exe], env=env)
+        if r.returncode != 0 or r.stdout != "data-ok":
+            fail("run data-symbol PIE rc=%s stdout=%r" % (r.returncode, r.stdout), r)
     print("LINUX-DYN-OK")
 
 

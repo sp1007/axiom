@@ -153,9 +153,9 @@ extern "C" {
 @intrinsic fn address_of<T>(val: T) -> *const T { 0 as *const T }
 
 pub fn main() -> i32 {
-    let msg: Str = { "hello" };
+    let msg: Str = { "from-puts" };
     unsafe { let _ = puts(*(address_of(msg) as *const *const u8)); }
-    print("hello");
+    print("from-print");
     let v: i64 = unsafe { greet_add(40i64, 2i64) };
     if v != 42i64 {
         return 1i32;

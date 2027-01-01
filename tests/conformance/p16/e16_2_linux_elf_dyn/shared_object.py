@@ -66,16 +66,16 @@ def main():
     s.check("greet_add" in syms and "greet_mul" in syms, "exports missing from .dynsym")
     for line in syms.splitlines():
         if "greet_hidden_helper" in line and "HIDDEN" not in line:
-            s.finding("internal symbol exported STV_DEFAULT, not STV_HIDDEN: " + line.strip())
+            s.check(False, "internal symbol exported STV_DEFAULT, not STV_HIDDEN: " + line.strip())
     # (a) Axiom PIE
     exe = s.build("main.ax", MAIN, "prog", ["--pie", "-L", s.tmp, "-lgreet", "-lc"])
     r = s.run_prog(exe)
-    s.check(r.returncode == 0 and b"hello" in r.stdout, "PIE->.so rc=%d" % r.returncode)
+    s.check(r.returncode == 0 and r.stdout == b"from-printfrom-puts\n", "PIE->.so rc=%d out=%r" % (r.returncode, r.stdout))
     # (b) dlopen via std.sys.linux_dl
     dl = s.build("dlmain.ax", DLOPEN_MAIN, "dlprog", ["--pie", "-lc"])
     r = s.run_prog(dl)
-    if b"hidden-resolvable" in r.stdout:
-        s.finding("dlopen resolves internal symbol greet_hidden_helper")
+    s.check(b"hidden-resolvable" not in r.stdout,
+            "dlopen resolves internal symbol greet_hidden_helper")
     s.check(r.returncode == 0 and b"dlopen-ok" in r.stdout,
             "dlopen rc=%d out=%r err=%r" % (r.returncode, r.stdout, r.stderr[-500:]))
     # (c) gcc C host

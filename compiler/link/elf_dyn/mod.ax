@@ -62,6 +62,7 @@ use compiler.obj.elf_dyn.STV_DEFAULT
 use compiler.obj.elf_dyn.R_X86_64_64
 use compiler.obj.elf_dyn.R_X86_64_RELATIVE
 use compiler.obj.elf_dyn.R_X86_64_GLOB_DAT
+use compiler.obj.elf_dyn.R_X86_64_COPY
 use compiler.obj.elf_dyn.R_X86_64_JUMP_SLOT
 use compiler.obj.elf_dyn.DT_NEEDED
 use compiler.obj.elf_dyn.DT_PLTRELSZ
@@ -114,6 +115,19 @@ pub struct ElfDynOptions {
     pub needed: *const *const u8,
     pub needed_count: usize,
     pub entry_name: *const u8,
+    // Defined dynamic symbols of the DT_NEEDED libraries (name + STT_* type),
+    // read from their .dynsym by the driver (T659a). A PIE import none of
+    // them defines is an undefined-symbol error, as in a static link; the
+    // type tells a data reference (GOT load) from a call (PLT).
+    pub known: *const *const u8,
+    pub known_types: *const u8,
+    pub known_sizes: *const u64,
+    pub known_count: usize,
+    // @export names from .drectve when the driver could read them; when
+    // export_known, only these globals are exported (T659a).
+    pub exports: *const *const u8,
+    pub export_count: usize,
+    pub export_known: bool,
 }
 
 const CLS_TEXT: u32 = 0u32;
@@ -321,6 +335,78 @@ fn dyn_name(name: *const u8) -> *const u8 {
     name
 }
 
+// STT_* type of a known library symbol, or 255 when no needed library defines it.
+fn known_type(opts: view<ElfDynOptions>, name: *const u8) -> u8 {
+    let mut i: usize = 0;
+    while i < opts.known_count {
+        let cur: *const u8 = unsafe { *(((opts.known as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        if pe_cstr_cmp(cur, name) == 0i32 {
+            return unsafe { *(opts.known_types + i) };
+        }
+        i = i + 1;
+    }
+    return 255u8;
+}
+
+fn known_size(opts: view<ElfDynOptions>, name: *const u8) -> u64 {
+    let mut i: usize = 0;
+    while i < opts.known_count {
+        let cur: *const u8 = unsafe { *(((opts.known as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        if pe_cstr_cmp(cur, name) == 0i32 {
+            return unsafe { *(((opts.known_sizes as usize) + coff_mul_usize(i, 8)) as *const u64) };
+        }
+        i = i + 1;
+    }
+    return 0u64;
+}
+
+fn in_export_list(opts: view<ElfDynOptions>, name: *const u8) -> bool {
+    let mut i: usize = 0;
+    while i < opts.export_count {
+        let cur: *const u8 = unsafe { *(((opts.exports as usize) + coff_mul_usize(i, size_of<*const u8>())) as *const *const u8) };
+        if pe_cstr_cmp(cur, name) == 0i32 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Linker-defined symbols a PIE may reference without a library definition.
+fn is_linker_defined(name: *const u8) -> bool {
+    return name_is(name, { "_end" }) || name_is(name, { "_edata" }) ||
+        name_is(name, { "__bss_start" }) || name_is(name, { "__data_start" }) ||
+        name_is(name, { "data_start" }) || name_is(name, { "_init" }) ||
+        name_is(name, { "_fini" }) || name_is(name, { "__init_array_start" }) ||
+        name_is(name, { "__init_array_end" }) || name_is(name, { "__preinit_array_start" }) ||
+        name_is(name, { "__preinit_array_end" });
+}
+
+fn report_named(diag: *mut DiagSink, pre: Str, name: *const u8, post: Str) {
+    let mut buf: [320]u8 = [0u8; 320];
+    let mut pos: usize = 0;
+    let pv: view<[u8]> = unsafe { *(address_of(pre) as *const view<[u8]>) };
+    let mut i: usize = 0;
+    while i < len(pv) && pos < 319 {
+        buf[pos] = pv[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    i = 0;
+    let nl: usize = cstr_len(name);
+    while i < nl && pos < 319 {
+        buf[pos] = unsafe { *(name + i) };
+        pos = pos + 1;
+        i = i + 1;
+    }
+    let qv: view<[u8]> = unsafe { *(address_of(post) as *const view<[u8]>) };
+    i = 0;
+    while i < len(qv) && pos < 319 {
+        buf[pos] = qv[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    linker_report_diag(diag, AX_LINK_BAD_OBJECT, unsafe { address_of(buf[0]) }, pos);
+}
+
 fn pad_to(out: mut_view<CoffBuf>, off: u64) {
     while (out.len as u64) < off {
         coff_buf_put_u8(mut_view(*out), 0u8);
@@ -387,12 +473,90 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
         let internal: bool = name_starts(nm, { "__ax_" }) || name_is(nm, { "axiom_panic" }) ||
             name_is(nm, { "_start" }) || name_is(nm, { "ax_main" });
         if (unsafe { (*g).defined }) && !(unsafe { (*g).is_absolute }) && !internal &&
-           (!opts.pie || is_exported(view(*ctx), nm)) {
+           (if opts.export_known { in_export_list(opts, nm) }
+            else if opts.pie { is_exported(view(*ctx), nm) } else { true }) {
             symlist_add(mut_view(exports), unsafe { (*g).name });
         }
         i = i + 1;
     }
     symlist_sort(mut_view(imports));
+    // T659a: a PIE import no DT_NEEDED library defines is a build error,
+    // not a run-time symbol lookup failure.
+    if opts.pie {
+        let mut ui: usize = 0;
+        let mut undef_ok: bool = true;
+        while ui < imports.count {
+            let nm: *const u8 = symlist_at(view(imports), ui);
+            if known_type(opts, nm) == 255u8 && !is_linker_defined(nm) {
+                linker_report_undefined_symbol(diag, nm);
+                undef_ok = false;
+            }
+            ui = ui + 1;
+        }
+        if !undef_ok {
+            free_u32(classes, ns);
+            return false;
+        }
+    }
+    // T659a: imported data referenced relative (not by lea) gets a copy
+    // slot + R_X86_64_COPY, as GNU ld does; a GOT load would yield the
+    // address, not the value. copy_off_of[i] is slot offset + 1, or 0.
+    let copy_off_of: *mut u32 = alloc_u32(imports.count);
+    let mut copy_total: u64 = 0u64;
+    let mut copy_count: u64 = 0u64;
+    i = 0;
+    while i < ctx.num_relocs {
+        let r: *mut PeReloc = linker_reloc_at(view(*ctx), i);
+        i = i + 1;
+        let kind: u16 = unsafe { (*r).reloc_type };
+        if kind < IMAGE_REL_AMD64_REL32 || kind > IMAGE_REL_AMD64_REL32_5 {
+            continue;
+        }
+        if (unsafe { (*r).dsec as usize }) != 0 || (unsafe { (*r).sym_name as usize }) == 0 {
+            continue;
+        }
+        let nm: *const u8 = dyn_name(unsafe { (*r).sym_name });
+        if known_type(opts, nm) != STT_OBJECT {
+            continue;
+        }
+        let g = linker_find_global(view(*ctx), unsafe { (*r).sym_name });
+        if (g as usize) != 0 && (unsafe { (*g).defined }) {
+            continue;
+        }
+        let src: *mut MergedSection = unsafe { (*r).sec };
+        let data: *mut u8 = unsafe { (*src).data };
+        let off: usize = (unsafe { (*r).offset }) as usize;
+        let mut is_lea: bool = false;
+        if (data as usize) != 0 && off >= 2 {
+            let op: u8 = unsafe { *(data + off - 2) };
+            let modrm: u8 = unsafe { *(data + off - 1) };
+            if op == 0x8Du8 && (modrm & 0xC7u8) == 0x05u8 {
+                is_lea = true;
+            }
+        }
+        if is_lea {
+            continue;
+        }
+        let idx: i64 = symlist_index(view(imports), nm);
+        if idx < 0i64 || (unsafe { *u32_at(copy_off_of, idx as usize) }) != 0u32 {
+            continue;
+        }
+        let mut sz: u64 = known_size(opts, nm);
+        if sz == 0u64 {
+            sz = 8u64;
+        }
+        if sz > 4096u64 {
+            report_named(diag,
+                { "x86_64-linux: imported data symbol `" }, nm,
+                { "` is too large for a copy relocation in a PIE; access it through a library function" });
+            free_u32(classes, ns);
+            return false;
+        }
+        copy_total = align_up(copy_total, 16u64);
+        unsafe { *u32_at(copy_off_of, idx as usize) = (copy_total as u32) + 1u32; }
+        copy_total = copy_total + sz;
+        copy_count = copy_count + 1u64;
+    }
     // Exports ordered by gnu.hash bucket (4 buckets) for .gnu.hash chains.
     let nbuckets: u32 = 4u32;
     let mut ei: usize = 1;
@@ -459,7 +623,7 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
 
     // Count dynamic relocs: RELATIVE/64 from absolute relocs in writable
     // sections; GLOB_DAT one per import; JUMP_SLOT one per import.
-    let mut n_rela_dyn: u64 = (imports.count as u64);
+    let mut n_rela_dyn: u64 = (imports.count as u64) + copy_count;
     i = 0;
     while i < ctx.num_relocs {
         let r: *mut PeReloc = linker_reloc_at(view(*ctx), i);
@@ -526,6 +690,9 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
     // the resolved slot (T659 QA round 2).
     let got_plt_off: u64 = if opts.lazy { align_up(cur, 0x1000u64) } else { cur };
     cur = got_plt_off + 24u64 + 8u64 * (imports.count as u64);
+    // Copy slots on their own page: writable, outside RELRO.
+    let copy_off: u64 = if copy_total != 0u64 { align_up(cur, 0x1000u64) } else { cur };
+    cur = copy_off + copy_total;
     i = 0;
     while i < ns {
         if (unsafe { *u32_at(classes, i) }) == CLS_DATA {
@@ -580,6 +747,7 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
             let mut target: u64 = 0u64;
             let mut is_import: bool = false;
             let mut import_idx: i64 = -1i64;
+            let mut import_name: *const u8 = 0 as *const u8;
             let dsec: *mut MergedSection = unsafe { (*r).dsec };
             if (dsec as usize) != 0 {
                 let mut di: usize = 0;
@@ -607,6 +775,7 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
                     }
                 } else {
                     is_import = true;
+                    import_name = dyn_name(nm);
                     import_idx = symlist_index(view(imports), dyn_name(nm));
                     if import_idx < 0i64 {
                         linker_report_undefined_symbol(diag, nm);
@@ -619,11 +788,35 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
             let off: usize = (unsafe { (*r).offset }) as usize;
             if ok && kind >= IMAGE_REL_AMD64_REL32 && kind <= IMAGE_REL_AMD64_REL32_5 {
                 let extra: i64 = (kind - IMAGE_REL_AMD64_REL32) as i64;
-                let dest: u64 = if is_import {
+                // T659a: a relative reference to imported data must not go
+                // to the PLT entry (that reads machine code). A load (or a
+                // lea, rewritten to a load) and an indirect call/jump go
+                // through the GOT slot; anything else is an error.
+                let mut dest: u64 = if is_import {
                     plt_off + 16u64 * (1u64 + (import_idx as u64))
                 } else { target };
+                if is_import && known_type(opts, import_name) == STT_OBJECT {
+                    let slot_plus: u32 = unsafe { *u32_at(copy_off_of, import_idx as usize) };
+                    if slot_plus != 0u32 {
+                        dest = copy_off + ((slot_plus - 1u32) as u64);
+                    } else if (data as usize) != 0 && off >= 2 &&
+                              (unsafe { *(data + off - 2) }) == 0x8Du8 &&
+                              ((unsafe { *(data + off - 1) }) & 0xC7u8) == 0x05u8 {
+                        // lea of imported data: load the address from the GOT.
+                        unsafe { *(data + off - 2) = 0x8Bu8; }
+                        dest = got_off + 8u64 * (import_idx as u64);
+                    } else {
+                        report_named(diag,
+                            { "x86_64-linux: relative reference to imported data symbol `" },
+                            import_name,
+                            { "` cannot be lowered in this instruction; load its address through a pointer or call a library function instead" });
+                        ok = false;
+                    }
+                }
                 let val: i64 = (dest as i64) + addend - (place as i64) - 4i64 - extra;
-                if val < -2147483648i64 || val > 2147483647i64 {
+                if !ok {
+                    // already reported above
+                } else if val < -2147483648i64 || val > 2147483647i64 {
                     report(diag, { "x86_64-linux: relocation out of range in ET_DYN link" });
                     ok = false;
                 } else if (data as usize) != 0 {
@@ -648,7 +841,39 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
                 report(diag, { "x86_64-linux: 32-bit absolute relocation forbidden in ET_DYN link (AX_LINK_TEXTREL_FORBIDDEN)" });
                 ok = false;
             } else if ok && kind == IMAGE_REL_AMD64_SECREL {
-                report(diag, { "x86_64-linux: TLS SECREL not supported in ET_DYN link yet" });
+                let mut tls_name: *const u8 = unsafe { (*r).sym_name };
+                if (tls_name as usize) == 0 {
+                    // The SECREL reloc points into .tls by section+offset;
+                    // name the global defined there.
+                    let mut gi: usize = 0;
+                    while gi < ctx.num_globals {
+                        let g = linker_global_at(view(*ctx), gi);
+                        if (unsafe { (*g).defined }) &&
+                           (unsafe { (*g).sec }) == (unsafe { (*r).dsec }) &&
+                           (unsafe { (*g).offset }) == (unsafe { (*r).doffset }) {
+                            tls_name = unsafe { (*g).name };
+                        }
+                        gi = gi + 1;
+                    }
+                }
+                if (tls_name as usize) != 0 && name_starts(tls_name, { ".Lconst_" }) {
+                    // .Lconst_<id>_<name>: show the source name.
+                    let mut di: usize = 8;
+                    while (unsafe { *(tls_name + di) }) >= 48u8 && (unsafe { *(tls_name + di) }) <= 57u8 {
+                        di = di + 1;
+                    }
+                    if (unsafe { *(tls_name + di) }) == 95u8 {
+                        tls_name = unsafe { tls_name + di + 1 };
+                    }
+                }
+                if (tls_name as usize) != 0 {
+                    report_named(diag,
+                        { "x86_64-linux: @thread_local variable `" },
+                        tls_name,
+                        { "` is not supported in a PIE/shared object yet; make it a plain static, or build a static executable instead of --pie/--kind dll" });
+                } else {
+                    report(diag, { "x86_64-linux: @thread_local variables are not supported in a PIE/shared object yet; make it a plain static, or build a static executable instead of --pie/--kind dll" });
+                }
                 ok = false;
             } else if ok && kind != 0u16 {
                 report(diag, { "x86_64-linux: unknown relocation kind in ET_DYN link" });
@@ -668,6 +893,15 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
         rela_put(mut_view(rela_other), got_off + 8u64 * (i as u64), (1u64 + (i as u64)) as u32, R_X86_64_GLOB_DAT, 0i64);
         i = i + 1;
     }
+    i = 0;
+    while i < imports.count {
+        let slot_plus: u32 = unsafe { *u32_at(copy_off_of, i) };
+        if slot_plus != 0u32 {
+            rela_put(mut_view(rela_other), copy_off + ((slot_plus - 1u32) as u64),
+                (1u64 + (i as u64)) as u32, R_X86_64_COPY, 0i64);
+        }
+        i = i + 1;
+    }
     put_buf(mut_view(rela_dyn), view(rela_other));
     coff_buf_free(mut_view(rela_other));
 
@@ -676,7 +910,17 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
     dynsym_put_undef(mut_view(dynsym));
     i = 0;
     while i < imports.count {
-        dynsym_put(mut_view(dynsym), unsafe { *u32_at(imp_name_off, i) }, STB_GLOBAL, STT_FUNC, STV_DEFAULT, 0u16, 0u64, 0u64);
+        let kt: u8 = known_type(opts, symlist_at(view(imports), i));
+        let ty: u8 = if kt == 255u8 { STT_FUNC } else { kt };
+        let slot_plus: u32 = unsafe { *u32_at(copy_off_of, i) };
+        if slot_plus != 0u32 {
+            let mut sz: u64 = known_size(opts, symlist_at(view(imports), i));
+            if sz == 0u64 { sz = 8u64; }
+            dynsym_put(mut_view(dynsym), unsafe { *u32_at(imp_name_off, i) }, STB_GLOBAL, ty, STV_DEFAULT,
+                13u16, copy_off + ((slot_plus - 1u32) as u64), sz);
+        } else {
+            dynsym_put(mut_view(dynsym), unsafe { *u32_at(imp_name_off, i) }, STB_GLOBAL, ty, STV_DEFAULT, 0u16, 0u64, 0u64);
+        }
         i = i + 1;
     }
     i = 0;
@@ -818,6 +1062,9 @@ pub fn elf_dyn_link(ctx: mut_view<LinkerContext>, opts: view<ElfDynOptions>, out
             }
             put_buf(mut_view(*out), view(gp));
             coff_buf_free(mut_view(gp));
+            if copy_total != 0u64 {
+                pad_to(mut_view(*out), copy_off + copy_total);
+            }
         }
         i = 0;
         while i < ns {

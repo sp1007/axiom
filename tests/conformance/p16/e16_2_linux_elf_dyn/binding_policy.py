@@ -30,7 +30,7 @@ def main():
     for exe in (eager, lazy):
         s.readelf(exe, ["-d", "-r", "-l", "-W"])
         r = s.run_prog(exe)
-        s.check(r.returncode == 0 and b"hello" in r.stdout,
+        s.check(r.returncode == 0 and r.stdout == b"from-printfrom-puts\n",
                 "%s rc=%d" % (exe, r.returncode))
     s.done()
 

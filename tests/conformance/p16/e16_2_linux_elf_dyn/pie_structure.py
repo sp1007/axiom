@@ -38,7 +38,7 @@ def main():
     s.check("libc.so.6" in text and "libgreet.so" in text, "DT_NEEDED missing")
     s.readelf(so, ["-d", "-r", "-l", "-W"])
     r = s.run_prog(exe)
-    s.check(r.returncode == 0 and b"hello" in r.stdout,
+    s.check(r.returncode == 0 and r.stdout == b"from-printfrom-puts\n",
             "PIE run rc=%d out=%r" % (r.returncode, r.stdout))
     s.done()
 

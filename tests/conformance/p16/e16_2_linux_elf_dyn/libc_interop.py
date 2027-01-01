@@ -87,7 +87,7 @@ def main():
     s.check("libcalc.so" in text and "libc.so.6" in text, "DT_NEEDED missing")
     s.check("JUMP_SLOT" in text or "GLOB_DAT" in text, "no PLT/GOT relocation")
     r = s.run_prog(exe)
-    s.check(r.returncode == 0 and b"interop-ok" in r.stdout,
+    s.check(r.returncode == 0 and r.stdout == b"interop-oklibc-ok\n",
             "interop rc=%d out=%r err=%r" % (r.returncode, r.stdout, r.stderr[-500:]))
     s.done()
 
