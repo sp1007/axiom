@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T664a, T664]
 priority: 0
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/aarch64, tests/encode/aarch64, tests/lir/aarch64_simd, tests/run/aarch64_asm]
 spec: [spec/SPEC-83-aarch64-linux.md]
 covers: []
 started: 2027-01-01 03:14:36
-agent: T664b-impl
+finished: 2027-01-01 03:38:50
 ---
 # T664b — E16.3 — AArch64 vectors: wrong source register in ZIP/UZP/TRN, missing .2D forms, PAC order
 
@@ -50,3 +50,4 @@ Found in the review of T664a (`8967d73f`) with
 ## Log
 - 2027-01-01 created by the review of Claude
 - 2027-01-01 03:14:36 started (attempt 1) T664b-impl
+- 2027-01-01 03:38:50 accepted by QA -> done

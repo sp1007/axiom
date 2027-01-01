@@ -1002,7 +1002,6 @@ pub fn a64_neon_plan(op: u8, lane_bits: u16, enabled_features: u64) -> A64NeonPl
     if op == A64_VEC_LD1 || op == A64_VEC_ST1 { family = 2u8; kind = if op == A64_VEC_LD1 { 1u8 } else { 0u8 } }
     if op == A64_VEC_DUP { family = 3u8; kind = 0u8 }
     if op >= A64_VEC_ZIP1 && op <= A64_VEC_TRN2 {
-        if (op == A64_VEC_TRN1 || op == A64_VEC_TRN2) && lane_bits == 64u16 { return reject }
         family = 4u8
         kind = op - A64_VEC_ZIP1
     }
@@ -1118,17 +1117,32 @@ pub fn a64_asm_clobbers_legal(gpr_mask: u32, vec_mask: u32, clobbers_sp: bool) -
     true
 }
 
-// --- PAC + BTI hardened plan (T664a) ---
+// --- PAC + BTI hardened plan (T664a, order fixed T664b) ---
 // Under --hardened with +bti, every function entry that can be
 // reached indirectly starts with BTI C (call target) or BTI J
 // (jump target); with +pauth, non-leaf functions sign LR with
-// PACIASP after the frame is set up and authenticate with AUTIASP
-// before RET. Without the feature bits nothing is emitted: the
-// hints would be NOPs and claiming hardening would be false.
+// PACIASP at the entry, before LR is stored and while SP is still
+// the entry SP, and authenticate with AUTIASP after LR is loaded
+// and SP is restored, before RET. PACIASP is itself a landing pad
+// for calls, so a call-only entry that signs needs no BTI C; a
+// jump entry still starts with BTI J/JC. Without the feature bits
+// nothing is emitted: the hints would be NOPs and claiming
+// hardening would be false. The step sequences are carried in the
+// plan (packed one step per byte, low byte first), not only here.
 pub const A64_BTI_NONE: u8 = 0u8
 pub const A64_BTI_C: u8 = 1u8
 pub const A64_BTI_J: u8 = 2u8
 pub const A64_BTI_JC: u8 = 3u8
+
+pub const A64_STEP_NONE: u8 = 0u8
+pub const A64_STEP_BTI: u8 = 1u8
+pub const A64_STEP_PAC_SIGN: u8 = 2u8
+pub const A64_STEP_FRAME_SETUP: u8 = 3u8
+pub const A64_STEP_STORE_LR: u8 = 4u8
+pub const A64_STEP_LOAD_LR: u8 = 5u8
+pub const A64_STEP_FRAME_TEARDOWN: u8 = 6u8
+pub const A64_STEP_PAC_AUTH: u8 = 7u8
+pub const A64_STEP_RET: u8 = 8u8
 
 @derive(Copy)
 pub struct A64HardenedPlan {
@@ -1136,22 +1150,52 @@ pub struct A64HardenedPlan {
     pub pac_sign: bool,
     pub pac_auth: bool,
     pub status: u8,
+    pub prologue_steps: u32,
+    pub prologue_count: u8,
+    pub epilogue_steps: u32,
+    pub epilogue_count: u8,
+}
+
+fn pack_steps(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a as u32) | ((b as u32) << 8u32) | ((c as u32) << 16u32) | ((d as u32) << 24u32)
 }
 
 pub fn a64_hardened_plan(hardened: bool, enabled_features: u64, is_leaf: bool, entry_via_call: bool, entry_via_jump: bool) -> A64HardenedPlan {
-    let none = A64HardenedPlan { bti: A64_BTI_NONE, pac_sign: false, pac_auth: false, status: A64_SEL_OK }
+    let plain_pro = pack_steps(A64_STEP_FRAME_SETUP, A64_STEP_STORE_LR, A64_STEP_NONE, A64_STEP_NONE)
+    let plain_epi = pack_steps(A64_STEP_LOAD_LR, A64_STEP_FRAME_TEARDOWN, A64_STEP_RET, A64_STEP_NONE)
+    let none = A64HardenedPlan { bti: A64_BTI_NONE, pac_sign: false, pac_auth: false, status: A64_SEL_OK, prologue_steps: plain_pro, prologue_count: 2u8, epilogue_steps: plain_epi, epilogue_count: 3u8 }
     if !hardened { return none }
     let has_bti = (enabled_features & 0x2000u64) != 0u64
     let has_pauth = (enabled_features & 0x1000u64) != 0u64
     if !has_bti && !has_pauth {
         // Hardening requested but no feature to implement it with:
         // refuse rather than emit NOP hints and claim protection.
-        return A64HardenedPlan { bti: A64_BTI_NONE, pac_sign: false, pac_auth: false, status: A64_SEL_REJECT }
+        return A64HardenedPlan { bti: A64_BTI_NONE, pac_sign: false, pac_auth: false, status: A64_SEL_REJECT, prologue_steps: plain_pro, prologue_count: 2u8, epilogue_steps: plain_epi, epilogue_count: 3u8 }
     }
+    let pac = has_pauth && !is_leaf
     let mut bti: u8 = A64_BTI_NONE
     if has_bti && entry_via_call && entry_via_jump { bti = A64_BTI_JC }
-    if has_bti && entry_via_call && !entry_via_jump { bti = A64_BTI_C }
+    if has_bti && entry_via_call && !entry_via_jump && !pac { bti = A64_BTI_C }
     if has_bti && entry_via_jump && !entry_via_call { bti = A64_BTI_J }
-    let pac = has_pauth && !is_leaf
-    A64HardenedPlan { bti: bti, pac_sign: pac, pac_auth: pac, status: A64_SEL_OK }
+    let mut pro: u32 = plain_pro
+    let mut pro_count: u8 = 2u8
+    if bti != A64_BTI_NONE && pac {
+        pro = pack_steps(A64_STEP_BTI, A64_STEP_PAC_SIGN, A64_STEP_FRAME_SETUP, A64_STEP_STORE_LR)
+        pro_count = 4u8
+    }
+    if bti != A64_BTI_NONE && !pac {
+        pro = pack_steps(A64_STEP_BTI, A64_STEP_FRAME_SETUP, A64_STEP_STORE_LR, A64_STEP_NONE)
+        pro_count = 3u8
+    }
+    if bti == A64_BTI_NONE && pac {
+        pro = pack_steps(A64_STEP_PAC_SIGN, A64_STEP_FRAME_SETUP, A64_STEP_STORE_LR, A64_STEP_NONE)
+        pro_count = 3u8
+    }
+    let mut epi: u32 = plain_epi
+    let mut epi_count: u8 = 3u8
+    if pac {
+        epi = pack_steps(A64_STEP_LOAD_LR, A64_STEP_FRAME_TEARDOWN, A64_STEP_PAC_AUTH, A64_STEP_RET)
+        epi_count = 4u8
+    }
+    A64HardenedPlan { bti: bti, pac_sign: pac, pac_auth: pac, status: A64_SEL_OK, prologue_steps: pro, prologue_count: pro_count, epilogue_steps: epi, epilogue_count: epi_count }
 }

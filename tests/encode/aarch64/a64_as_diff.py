@@ -140,15 +140,63 @@ for k,n in enumerate(('fadd','fsub','fmul','fdiv')):
     c(f'a64_enc_neon_fp3({k}u8,true,30u8,15u8,0u8)',f'{n} v30.2d,v15.2d,v0.2d')
     c(f'a64_enc_neon_fp3({k}u8,false,31u8,30u8,15u8)',f'{n} v31.4s,v30.4s,v15.4s')
 
+# Vector/hint forms (T664b) with even/odd register fields differing.
+T={8:('b',16),16:('h',8),32:('s',4),64:('d',2)}
+for l,(t,n) in T.items():
+    a=f'{n}{t}'
+    for ld,m in((1,'ld1'),(0,'st1')):
+        b='true' if ld else 'false'
+        c(f'a64_enc_ld1_st1({b},true,{l}u8,2u8,4u8,0u8,0u8)',f'{m} {{v2.{a}}},[x4]')
+        c(f'a64_enc_ld1_st1({b},true,{l}u8,3u8,4u8,1u8,0u8)',f'{m} {{v3.{a}}},[x4],#16')
+        c(f'a64_enc_ld1_st1({b},true,{l}u8,30u8,15u8,2u8,5u8)',f'{m} {{v30.{a}}},[x15],x5')
+        c(f'a64_enc_ld1_st1({b},false,{l}u8,2u8,4u8,0u8,0u8)',f'{m} {{v2.{n//2}{t}}},[x4]' if l!=64 else f'{m} {{v2.1d}},[x4]')
+    for k,m in enumerate(('zip1','zip2','uzp1','uzp2','trn1','trn2')):
+        c(f'a64_enc_neon_permute({k}u8,{l}u8,1u8,2u8,3u8)',f'{m} v1.{a},v2.{a},v3.{a}')
+        c(f'a64_enc_neon_permute({k}u8,{l}u8,30u8,15u8,0u8)',f'{m} v30.{a},v15.{a},v0.{a}')
+        c(f'a64_enc_neon_permute({k}u8,{l}u8,2u8,3u8,4u8)',f'{m} v2.{a},v3.{a},v4.{a}')
+    for k,m in enumerate(('add','sub','mul','and','orr','eor','bic','cmeq')):
+        ok=not((k==2 and l in(8,64)) or (3<=k<=6 and l!=8))
+        c(f'a64_enc_neon3({k}u8,true,{l}u8,1u8,2u8,3u8)',f'{m} v1.{a},v2.{a},v3.{a}' if ok else '!reject')
+        c(f'a64_enc_neon3({k}u8,true,{l}u8,30u8,15u8,0u8)',f'{m} v30.{a},v15.{a},v0.{a}' if ok else '!reject')
+c('a64_enc_neon_ext(1u8,2u8,3u8,5u8)','ext v1.16b,v2.16b,v3.16b,#5')
+c('a64_enc_neon_ext(30u8,15u8,0u8,15u8)','ext v30.16b,v15.16b,v0.16b,#15')
+c('a64_enc_neon_bsl(1u8,2u8,3u8)','bsl v1.16b,v2.16b,v3.16b')
+c('a64_enc_neon_bsl(30u8,15u8,0u8)','bsl v30.16b,v15.16b,v0.16b')
+for k,m in enumerate(('bti c','bti j','bti jc','paciasp','autiasp','pacibsp','autibsp')):
+    c(f'a64_enc_hint({k}u8)',m)
+# SP adjust / word bytes via wrappers appended to the probe source.
+c('sp_first(true,5000u32)','sub sp,sp,#4096')
+c('sp_second(true,5000u32)','sub sp,sp,#904')
+c('sp_first(false,16u32)','add sp,sp,#16')
+c('wb(0x11223344u32)','!reject')
+src+="""
+fn sp_first(is_sub: bool, amount: u32) -> A64Enc { a64_enc_sp_adjust(is_sub, amount).first }
+fn sp_second(is_sub: bool, amount: u32) -> A64Enc { a64_enc_sp_adjust(is_sub, amount).second }
+fn wb(word: u32) -> A64Enc {
+ let b = a64_enc_word_bytes(word)
+ if b[0] == 0x44u8 && b[1] == 0x33u8 && b[2] == 0x22u8 && b[3] == 0x11u8 {
+  return A64Enc { word: 0u32, error: 99u8 }
+ }
+ A64Enc { word: 0u32, error: 0u8 }
+}
+"""
+# Coverage gate: every pub fn a64_enc_* must appear in a case above.
+covered=set(re.findall(r'a64_enc_[a-z0-9_]+',' '.join(x for x,_ in C))) | {n for n in re.findall(r'a64_enc_[a-z0-9_]+',src) if src.count(n)>1}
+declared=set(re.findall(r'^pub fn (a64_enc_[a-z0-9_]+)',src,flags=re.M))
+missing=sorted(declared-covered)
+if missing:
+    print('encoder functions with no assembler comparison:',', '.join(missing)); raise SystemExit(1)
+
+
 import shutil,struct
 os.makedirs(WORK,exist_ok=True); os.chdir(WORK)
 asm=[a if a!='!reject' else 'nop' for _,a in C]
 open('t.s','w',newline='\n').write('.text\n'+'\n'.join(asm)+'\n')
 def assemble():
     if shutil.which('aarch64-linux-gnu-as'):
-        cmd=['aarch64-linux-gnu-as','-march=armv8.3-a','t.s','-o','t.o']
+        cmd=['aarch64-linux-gnu-as','-march=armv8.5-a+pauth+bti','t.s','-o','t.o']
     elif shutil.which('clang'):
-        cmd=['clang','--target=aarch64-linux-gnu','-march=armv8.3-a','-c','t.s','-o','t.o']
+        cmd=['clang','--target=aarch64-linux-gnu','-march=armv8.5-a+pauth+bti','-c','t.s','-o','t.o']
     else:
         return None
     r=subprocess.run(cmd,capture_output=True,text=True)
