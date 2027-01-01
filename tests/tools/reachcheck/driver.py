@@ -168,4 +168,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(newline="\n")  # exact stdout also on Windows
     raise SystemExit(main(sys.argv))
