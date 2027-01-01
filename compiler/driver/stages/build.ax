@@ -119,6 +119,7 @@ use compiler.obj.coff.SEC_CODE
 use compiler.obj.coff.objmodel_get_symbol_mut
 use compiler.obj.coff.SEC_RODATA
 use compiler.obj.coff.SEC_DIRECTIVE
+use compiler.obj.coff.SEC_TLS
 use compiler.obj.coff.SEC_FLAG_NONE
 use compiler.obj.coff.SEC_FLAG_EXEC
 use compiler.obj.coff.SEC_FLAG_READ
@@ -1903,7 +1904,10 @@ fn driver_emit_objmodel_filtered_ex(
         // SPEC-27 §5.2: Internal compiler temporaries, string literal pools, and anonymous constant
         // tables (`.L*`) must be module-private (`SYM_LOCAL` / `IMAGE_SYM_CLASS_STATIC`) when emitting
         // relocatable `.obj` / `.lib` artifacts or per-module objects, and intra-object references to
-        // local symbols must bind directly to the local definition.
+        // local symbols must bind directly to the local definition. A `@thread_local` static is not a
+        // temporary: its `.Lconst_<id>_<name>` definition lives only in its own module's object while
+        // other modules reference it by that name (T659d), so a defined symbol in a TLS section keeps
+        // its global linkage.
         if for_lib || for_obj || filter_fid_v != 0u32 {
             let mut def_cnt: usize = 0;
             let mut li: usize = 0;
@@ -1911,7 +1915,9 @@ fn driver_emit_objmodel_filtered_ex(
                 let lsym = unsafe { pipe_obj_symbol_at(obj.symbols, li) };
                 if (unsafe { (*lsym).section_id.v }) != 0u32 && (unsafe { (*lsym).name_len }) >= 2 {
                     let lptr = unsafe { (*lsym).name };
-                    if (lptr as usize) != 0 && (unsafe { *(lptr + 0) == 46u8 && *(lptr + 1) == 76u8 }) {
+                    let lsec: *mut Section = objmodel_get_section_mut(mut_view(*obj), unsafe { (*lsym).section_id });
+                    let in_tls: bool = (lsec as usize) != 0 && (unsafe { (*lsec).kind }) == SEC_TLS;
+                    if !in_tls && (lptr as usize) != 0 && (unsafe { *(lptr + 0) == 46u8 && *(lptr + 1) == 76u8 }) {
                         unsafe {
                             (*lsym).linkage = SYM_LOCAL;
                         }
@@ -2390,10 +2396,10 @@ fn pipe_find_target_fid_for_input(files: *const ProjectFile, file_count: usize, 
 
 // T651q: unit size is the wall-time knob of this mode. Every unit child
 // re-runs the front end over all module interfaces plus std (a fixed cost
-// that also dominates its peak: 232 MB at the old 650 KB cap, 236 MB ws_peak
-// at 1.3 MB on the compiler bundle), so larger units cut repeated front ends
-// almost for free in memory. 2 MB units keep the peak far under the 512 MB
-// B6 cap (SPEC-76 AXS-MEM-002) and bring the stage wall time to about twice
+// that also dominates its peak: 232 MB at the old 650 KB cap), so larger
+// units cut repeated front ends almost for free in memory. The shipped
+// 3.2 MB units keep the peak at 405.2 MB, far under the 512 MB B6 cap
+// (SPEC-76 AXS-MEM-002), and bring the wall time to 1.58x (CPU 1.78x) of
 // the default build instead of 4.4x at 650 KB.
 const LOW_MEM_UNIT_MAX_BYTES: usize = 3200000;
 
@@ -3235,6 +3241,11 @@ fn lm_weak_add(weak: *mut SymbolId, count: mut_view<usize>, sid: SymbolId) {
     *count = *count + 1;
 }
 
+fn lm_name_is(cand: view<StrView>, lit: Str) -> bool {
+    let s: StrView = pipe_detail_str_to_sv(lit);
+    sv_eq(cand, view(s))
+}
+
 fn lm_elf_weak_syms(
     arena: mut_view<Arena>,
     obj: view<ObjModel>,
@@ -3248,13 +3259,17 @@ fn lm_elf_weak_syms(
         align_of<SymbolId>()
     ) as *mut SymbolId;
     let mut count: usize = 0;
-    // Definitions the PE loader infers weak from the name alone.
+    // Definitions weak by name: `$`-mangled clones, `prelude_loaded`, runtime
+    // support (`__ax_*`, T659c) and the Linux std heap helpers, which every
+    // unit that uses the heap re-emits under plain names. A user definition
+    // of such a name is strong in `.axmeta` and removed below.
     let mut si: usize = 0;
     while si < obj.symbols_len {
         let sym: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, si) };
         if (unsafe { (*sym).linkage }) == SYM_GLOBAL && (unsafe { (*sym).section_id.v }) != 0u32 {
             let nm: *const u8 = unsafe { (*sym).name };
             let nlen: usize = unsafe { (*sym).name_len };
+            let cand = StrView { ptr: nm, len: nlen };
             let mut is_weak: bool = false;
             let mut k: usize = 0;
             while k < nlen {
@@ -3264,16 +3279,79 @@ fn lm_elf_weak_syms(
                 }
                 k = k + 1;
             }
-            if !is_weak && nlen == 14 {
-                let prel: StrView = pipe_detail_str_to_sv("prelude_loaded");
-                let cand = StrView { ptr: nm, len: nlen };
-                is_weak = sv_eq(view(cand), view(prel));
+            if !is_weak {
+                is_weak = lm_name_is(view(cand), "prelude_loaded") ||
+                    lm_name_is(view(cand), "heap_lock") ||
+                    lm_name_is(view(cand), "heap_unlock") ||
+                    lm_name_is(view(cand), "heap_note_grow") ||
+                    lm_name_is(view(cand), "heap_note_shrink") ||
+                    lm_name_is(view(cand), "load_word") ||
+                    lm_name_is(view(cand), "store_word") ||
+                    lm_name_is(view(cand), "round_up") ||
+                    lm_name_is(view(cand), "class_of") ||
+                    lm_name_is(view(cand), "class_size") ||
+                    lm_name_is(view(cand), "zero_range") ||
+                    lm_name_is(view(cand), "copy_block") ||
+                    lm_name_is(view(cand), "map_aligned") ||
+                    lm_name_is(view(cand), "take_span") ||
+                    lm_name_is(view(cand), "alloc_small") ||
+                    lm_name_is(view(cand), "alloc_large") ||
+                    lm_name_is(view(cand), "heap_request_ok") ||
+                    lm_name_is(view(cand), "alloc_block") ||
+                    lm_name_is(view(cand), "release_block") ||
+                    lm_name_is(view(cand), "remap_large") ||
+                    lm_name_is(view(cand), "note_resize");
+            }
+            if !is_weak && nlen > 5 && (unsafe { *nm }) == 95u8 && (unsafe { *(nm + 1) }) == 95u8 &&
+               (unsafe { *(nm + 2) }) == 97u8 && (unsafe { *(nm + 3) }) == 120u8 &&
+               (unsafe { *(nm + 4) }) == 95u8 {
+                is_weak = true;
             }
             if is_weak {
                 lm_weak_add(weak, mut_view(count), SymbolId { v: (si + 1) as u32 });
             }
         }
         si = si + 1;
+    }
+    // Defined globals by name (T659c): an undefined symbol of the same name
+    // may precede the definition, so a plain name lookup finds the wrong one.
+    let mut def_cap: usize = 16;
+    while def_cap < obj.symbols_len * 2 + 16 {
+        def_cap = def_cap * 2;
+    }
+    let def_mask: usize = def_cap - 1;
+    let def_tab: *mut u32 = arena_alloc_raw(
+        mut_view(*arena),
+        opts_mul_usize(def_cap, size_of<u32>()),
+        align_of<u32>()
+    ) as *mut u32;
+    pipe_zero_u32_slice(def_tab, def_cap);
+    let mut di: usize = 0;
+    while di < obj.symbols_len {
+        let dsym0: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, di) };
+        if (unsafe { (*dsym0).linkage }) == SYM_GLOBAL &&
+           (unsafe { (*dsym0).section_id.v }) != 0u32 &&
+           ((unsafe { (*dsym0).name }) as usize) != 0 &&
+           (unsafe { (*dsym0).name_len }) > 0 {
+            let d_ptr: *const u8 = unsafe { (*dsym0).name };
+            let d_len: usize = unsafe { (*dsym0).name_len };
+            let mut slot: usize = pipe_bytes_hash(d_ptr, d_len) & def_mask;
+            while true {
+                let cur_v: u32 = unsafe { *pipe_u32_at(def_tab, slot) };
+                if cur_v == 0u32 {
+                    unsafe { *pipe_u32_at(def_tab, slot) = (di + 1) as u32; }
+                    break;
+                }
+                let cur_sym: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, (cur_v - 1u32) as usize) };
+                let cur_sv = StrView { ptr: unsafe { (*cur_sym).name }, len: unsafe { (*cur_sym).name_len } };
+                let d_sv = StrView { ptr: d_ptr, len: d_len };
+                if sv_eq(view(cur_sv), view(d_sv)) {
+                    break;
+                }
+                slot = (slot + 1) & def_mask;
+            }
+        }
+        di = di + 1;
     }
     // `.axmeta` DEF entries with binding 1 (SYM_BIND_WEAK, SPEC-27).
     let mut sec_i: usize = 0;
@@ -3320,12 +3398,43 @@ fn lm_elf_weak_syms(
             if pos + 40 + str_total > raw_len {
                 return false;
             }
-            if entry_kind == 0u8 && binding == 1u8 && sym_len > 0 {
-                let sid: SymbolId = objmodel_find_symbol_bytes(obj, unsafe { eptr + 40 }, sym_len);
+            if entry_kind == 0u8 && sym_len > 0 {
+                let mut sid = SymbolId { v: 0u32 };
+                let name_ptr: *const u8 = unsafe { eptr + 40 };
+                let mut slot2: usize = pipe_bytes_hash(name_ptr, sym_len) & def_mask;
+                while true {
+                    let cur_v2: u32 = unsafe { *pipe_u32_at(def_tab, slot2) };
+                    if cur_v2 == 0u32 {
+                        break;
+                    }
+                    let cur_sym2: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, (cur_v2 - 1u32) as usize) };
+                    let cur_sv2 = StrView { ptr: unsafe { (*cur_sym2).name }, len: unsafe { (*cur_sym2).name_len } };
+                    let want_sv = StrView { ptr: name_ptr, len: sym_len };
+                    if sv_eq(view(cur_sv2), view(want_sv)) {
+                        sid = SymbolId { v: cur_v2 };
+                        break;
+                    }
+                    slot2 = (slot2 + 1) & def_mask;
+                }
                 if sid.v != 0u32 {
                     let dsym: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, (sid.v - 1u32) as usize) };
                     if (unsafe { (*dsym).linkage }) == SYM_GLOBAL && (unsafe { (*dsym).section_id.v }) != 0u32 {
-                        lm_weak_add(weak, mut_view(count), sid);
+                        if binding == 1u8 {
+                            lm_weak_add(weak, mut_view(count), sid);
+                        } else {
+                            // Strong user definition: never weak by name (T659c).
+                            let mut wi: usize = 0;
+                            while wi < count {
+                                let cur: SymbolId = unsafe { *(((weak as usize) + opts_mul_usize(wi, size_of<SymbolId>())) as *const SymbolId) };
+                                if cur.v == sid.v {
+                                    count = count - 1;
+                                    let last: SymbolId = unsafe { *(((weak as usize) + opts_mul_usize(count, size_of<SymbolId>())) as *const SymbolId) };
+                                    unsafe { *(((weak as usize) + opts_mul_usize(wi, size_of<SymbolId>())) as *mut SymbolId) = last; }
+                                    break;
+                                }
+                                wi = wi + 1;
+                            }
+                        }
                     }
                 }
             }

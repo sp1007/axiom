@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: []
 priority: 10
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tools/reachcheck.py, tools/reachcheck.allow, tests/tools/reachcheck, _workspaces/tasks/todo]
 locks: [spec/ROADMAP.md, .github/workflows/ci.yml]
 spec: [spec/SPEC-20-selfhost.md, _workspaces/reports/unreachable-modules/2027-01-01.txt]
 covers: [REQ-OPT-292]
+started: 2027-01-01 16:23:16
+agent: T798d-impl
 ---
 # T798d — E18.8 — Every compiler module is in `axiomc` or on a list with a task
 
@@ -44,3 +46,4 @@ The gates of P15, P18 and P19 are closed. Measured with `measure.py` beside the 
 ## Log
 - 2027-01-01 created by the review of the speed of drawing code
 - 2027-01-01 priority 15 -> 10 by decision of the owner
+- 2027-01-01 16:23:16 started (attempt 1) T798d-impl

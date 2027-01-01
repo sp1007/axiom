@@ -8,13 +8,13 @@ model: opus
 gate_model: opus
 depends: []
 priority: 0
-status: doing
+status: done
 attempts: 1
 paths: [compiler/driver/stages/build.ax, compiler/driver/target_linux.ax, compiler/elf, tests/build/low_memory, tests/run/low_memory, tests/ci-hosted-linux.list]
 spec: [spec/SPEC-76-performance-contract.md, spec/SPEC-80-linux-x86-64-elf-static.md]
 covers: [REQ-OWNER-012]
 started: 2027-01-01 07:27:05
-agent: T659c-impl
+finished: 2027-01-01 18:05:46
 ---
 # T659c — E16.9 — Linux `--low-memory` refuses every multi-module program that uses the heap
 
@@ -60,3 +60,4 @@ Also in `d8bcd71f`:
 - 2027-01-01 07:27:05 started (attempt 1) T659c-impl
 
 - 2027-01-01 architect: paths extended per BLOCKED round 0.
+- 2027-01-01 18:05:46 accepted by QA -> done
