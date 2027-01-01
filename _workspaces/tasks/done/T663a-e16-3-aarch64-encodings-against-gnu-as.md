@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T663]
 priority: 0
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/aarch64/encode, tests/encode/aarch64]
 spec: [spec/SPEC-83-aarch64-linux.md]
 covers: []
 started: 2027-01-01 01:06:56
-agent: T663a-impl
+finished: 2027-01-01 02:05:27
 ---
 # T663a — E16.3 — AArch64 encoder: 54 of 603 words differ from GNU as
 
@@ -51,3 +51,4 @@ The expected words in the probe are said to come from clang; these forms are mis
 ## Log
 - 2027-01-01 created by the review of Claude
 - 2027-01-01 01:06:56 started (attempt 1) T663a-impl
+- 2027-01-01 02:05:27 accepted by QA -> done
