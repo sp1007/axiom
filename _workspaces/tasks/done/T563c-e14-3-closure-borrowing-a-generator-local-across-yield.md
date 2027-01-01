@@ -9,11 +9,13 @@ gate_model: opus
 depends: []
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/own, compiler/mir/gen_lower.ax, compiler/mir/async_lower.ax, compiler/hir, spec/SPEC-62-generators.md, spec/diagnostics.md, tests/run/generators, tests/ui/generators, tests/run/closure_refill]
 spec: [spec/SPEC-62-generators.md]
 covers: [REQ-OWNER-014]
+started: 2027-01-01 07:57:25
+finished: 2027-01-01 09:10:48
 ---
 # T563c — E14.3 — A closure that borrows a generator local is kept across `yield` and reads dead stack memory
 
@@ -63,3 +65,5 @@ stack depth proves nothing, so a test calls `next` from two depths and moves the
 
 ## Log
 - 2027-01-01 created by the review of Claude
+- 2027-01-01 07:57:25 started (attempt 1) T563c-impl
+- 2027-01-01 09:10:48 accepted by QA -> done

@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: []
 priority: 1
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/lir, compiler/target/x86_64, compiler/obj, compiler/driver, tests/run/concurrency/tls, tests/driver]
 spec: [spec/SPEC-32-threads-sync.md]
 covers: [REQ-OWNER-014]
+started: 2027-01-01 07:27:07
+agent: T659d-impl
 ---
 # T659d — E11.3 — Windows TLS across modules; relative source path
 
@@ -39,3 +41,4 @@ Found in the review of T651q; both are older than it (the compiler of `main` at 
 
 ## Log
 - 2027-01-01 created by the review of Claude
+- 2027-01-01 07:27:07 started (attempt 1) T659d-impl
