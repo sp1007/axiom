@@ -8,11 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T313, T663]
 priority: 107
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [tests/conformance/p16/e16_3_aarch64_linux]
 spec: [spec/SPEC-83-aarch64-linux.md, 0193, tasks/0521, tasks/0784]
 covers: [REQ-TGT-155, REQ-TGT-156, REQ-TGT-157, REQ-TGT-158, REQ-TGT-159, REQ-TGT-160, REQ-TGT-161, REQ-TGT-162, REQ-TGT-163, REQ-TGT-164, REQ-TGT-165, REQ-OWNER-010]
+started: 2027-01-01 00:53:04
+agent: T664-impl
 ---
 # T664 — E16.3 — AArch64 Linux encoding, AAPCS64 ABI & QEMU/WSL-ARM64 execution conformance suite
 
@@ -41,3 +43,4 @@ Certify the E16.3 exit criterion (`ROADMAP.md` §3): `aarch64-linux` instruction
 ## Log
 - 2026-11-03 08:38:00 created by T216 (P16 phase planning)
 - 2026-12-08 17:02:17 covers += REQ-OWNER-010 (metadata only)
+- 2027-01-01 00:53:04 started (attempt 1) T664-impl
