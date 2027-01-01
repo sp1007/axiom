@@ -8,6 +8,7 @@ model: opus
 gate_model: opus
 depends: []
 priority: 0
+ci_fix: true
 status: todo
 attempts: 0
 paths: [compiler/mir, compiler/own, compiler/types/check, tests/run/obvious_flow, tests/ui/obvious_flow]
@@ -42,6 +43,18 @@ Found in the review of T599g (`051362ba` on `muse`), which is NOT imported into 
 4. `mb_rewrite_holders` and `mb_prune_never_edges` scan the whole body once per local and once per drop: a function of 8000 simple
    statements needs 48 s at -O0, before T599g 26 s; the compiler itself builds 10-15 % slower. One pass can collect the candidate holders
    (an unnamed temporary assigned from a whole user local), then one pass per body rewrites them.
+5. **CI is red from `051362ba` on** (first seen 2027-01-01, Windows and Linux). On the tree of `643c4553`:
+   - `run/closure_capture/form_destructure.ax`, `form_try.ax`, `ui/closure_capture/form_destructure_err.ax`, `form_try_err.ax`: point 1.
+     `?` on a captured value has the same double drop. Do not change the expected output.
+   - `conformance/p11/e11_2_atomics/litmus_rmw_counter_wrapping_and_spinlock.ax`: a correct program is refused. Every
+     `l.compare_exchange_weak(..).ok` reports `AX_INIT_USE_UNINIT` for `l` (`atomic_ok.ax`, wants `k`).
+   - `conformance/vs0/return_missing_value.ax`: `if a > 0 { return 1 }` as the last statement of `-> i32` now says `AX_TYPE_MISMATCH`
+     at the `if`; `AX_TYPE_RETURN` ("body can reach its end") says what is wrong. Keep the old error.
+   - `ui/enum/exhaustiveness_missing{,_multiple,_payload}.ax`: the type error moves from the `match` to each arm. The new place is
+     better; changing these expectations is right, with the reason in the report.
+   The rest of the CI list was not run here; read the CI log for all failed tests. The gate of T599g ran only its own tests and the
+   smoke list, which is why none of this was seen: a change of `compiler/types/check` or `compiler/own` runs all of `run/`, `ui/`
+   and `conformance/`.
 
 One rule covers 1-3: the source of a pattern is a *place*. The parts are read or moved from that place directly, through a field, a
 capture or a view; the holder exists only for a temporary. Moving a part out of a view is an error that says so.
@@ -57,6 +70,7 @@ Deferred `let`, `never`, expected types and partial moves of a local: 30 hand-wr
 - [ ] The same sources nested: a capture of a capture, a field of a view, a field of a capture, an array element with a constant index,
       `let`, `match`, `if let`, in a generator and in an `async fn`; drop counts exact.
 - [ ] The fuzzer extended with these sources (source inside a closure, behind a view, a field): 500 programs, 0 defects.
+- [ ] `atomic_ok.ax` runs, and the whole of `run/`, `ui/`, `conformance/` passes; CI of `muse` is green on both hosts.
 - [ ] `v_part.ax`: the decision is in SPEC-11, with a run or a UI test.
 - [ ] Compile time of an 8000-statement function is not above that of `fc7c09a1`; the self-build time is reported.
 - [ ] Report `_workspaces/reports/T599r-report.md` with exact `## Files changed`.
@@ -66,3 +80,4 @@ Deferred `let`, `never`, expected types and partial moves of a local: 30 hand-wr
 
 ## Log
 - 2027-01-01 created by the review of Claude
+- 2027-01-01 review of Claude: point 5 added from the red CI
