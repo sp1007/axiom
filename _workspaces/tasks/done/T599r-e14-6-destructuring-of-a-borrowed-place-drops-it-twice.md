@@ -9,11 +9,13 @@ gate_model: opus
 depends: []
 priority: 0
 ci_fix: true
-status: todo
-attempts: 0
-paths: [compiler/mir, compiler/own, compiler/types/check, tests/run/obvious_flow, tests/ui/obvious_flow]
+status: done
+attempts: 1
+started: 2027-01-01 10:14:44
+paths: [compiler/mir, compiler/own, compiler/types/check, tests/run/obvious_flow, tests/ui/obvious_flow, spec/SPEC-11-capability.md, tests/mir]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-11-capabilities.md]
 covers: [REQ-OWNER-014]
+finished: 2027-01-01 16:14:16
 ---
 # T599r — E14.6 — Destructuring a captured variable or a view drops the value twice
 
@@ -81,3 +83,6 @@ Deferred `let`, `never`, expected types and partial moves of a local: 30 hand-wr
 ## Log
 - 2027-01-01 created by the review of Claude
 - 2027-01-01 review of Claude: point 5 added from the red CI
+
+- 2027-01-01 architect: paths extended per QA FAIL round 0.
+- 2027-01-01 16:14:16 accepted by QA -> done

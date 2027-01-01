@@ -154,7 +154,10 @@ enforces them for owner-like types only.
    scrutinees follow AXS-DROP-009.
 5. **Patterns on a view value.** A scrutinee whose type is `view<E>` (`match view(p.r)`, `match p`) binds a `Copy` payload by
    copy and any other payload `F` as `view<F>`; with `mut_view<E>` every payload is bound as `mut_view<F>`. The bindings keep the root of the
-   scrutinee (AXS-CAP-010), and several bindings of one pattern are disjoint. Rules 4 and 5 hold for `match`, `if let`, `while let` and `let ... else`.
+   scrutinee (AXS-CAP-010), and several bindings of one pattern are disjoint. Rules 4 and 5 hold for `match`, `if let`, `while let`, `let ... else`
+   and a plain `let P = e;`: the source of a pattern is a place, read or moved from directly through a field, a closure capture or a view, so
+   `let W { a, .. } = view(w)` binds `a: view<R>` and drops nothing, and `let W { c, .. } = w` inside a closure that only reads the `Copy` part
+   `c` captures `w` by view and drops it once, in its owner (T599r).
 Raw-pointer places are not covered (`unsafe`, SPEC-50). [SPEC-50 AXS-UNS-007; ADR-0067 D2, D3; REQ-OWNER-013, REQ-CAP-012, REQ-CAP-018, REQ-CAP-024, REQ-EXP-077]
 
 ## 2. Requirements for MIR

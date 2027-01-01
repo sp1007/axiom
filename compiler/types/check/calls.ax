@@ -45,6 +45,7 @@ use compiler.diag.code.AX_TYPE_UNKNOWN
 use compiler.diag.code.AX_TYPE_UNKNOWN_FIELD
 use compiler.diag.code.AX_TYPE_UNALIGNED_PACKED_REF
 use compiler.diag.code.AX_TYPE_INVALID_IMAGE_ARG
+use compiler.lex.token.SUFFIX_NONE
 use compiler.lex.token.TOK_INT
 use compiler.lex.token.TOK_STR
 use compiler.lex.token.token_int_hi
@@ -60,7 +61,9 @@ use compiler.syntax.ast.BINOP_REM
 use compiler.syntax.ast.BINOP_SHL
 use compiler.syntax.ast.BINOP_SHR
 use compiler.syntax.ast.BINOP_SUB
+use compiler.syntax.ast.UNOP_BITNOT
 use compiler.syntax.ast.UNOP_DEREF
+use compiler.syntax.ast.UNOP_NEG
 use compiler.hir.hir.HIR_EXPR_ARRAY
 use compiler.hir.hir.HIR_EXPR_AWAIT
 use compiler.hir.hir.HIR_EXPR_YIELD
@@ -1010,6 +1013,77 @@ fn tc_tuple_struct_literal(cx: mut_view<TypeckCtx>, expr: *mut HirExpr) {
     }
 }
 
+// T599r: `print_int` accepts any integer type, so the `i64` expected type is
+// only a defaulting hint for unsuffixed literals (`print_int(if c { 5000000000 }
+// else { 0 })`). Passing it as a hard expected type refused already-typed
+// arguments (`print_int(255u8)`, `print_int(if c { 1i32 } else { 0i32 })`)
+// with AX_TYPE_MISMATCH. An argument is guidable when every tail position is
+// an unsuffixed integer literal (through `if`/`match`/block/unsafe/comptime
+// tails, unary `-`/`~`, and arithmetic of guidable operands) or a diverging
+// jump; anything with a concrete type of its own is checked with no expected
+// type and keeps that type.
+fn tc_print_int_guidable_block(block: *const HirBlock) -> bool {
+    if (block as usize) == 0 { return false; }
+    let mut s: *mut HirStmt = unsafe { (*block).stmts };
+    if (s as usize) == 0 { return false; }
+    let mut nxt: *mut HirStmt = unsafe { (*s).next };
+    while (nxt as usize) != 0 {
+        s = nxt;
+        nxt = unsafe { (*s).next };
+    }
+    if unsafe { (*s).kind } != HIR_STMT_EXPR { return false; }
+    if unsafe { (*s).has_semi } { return false; }
+    let tail: *mut HirExpr = unsafe { (*s).expr };
+    tc_print_int_guidable(tail)
+}
+
+fn tc_print_int_guidable(expr: *const HirExpr) -> bool {
+    if (expr as usize) == 0 { return false; }
+    let ek = unsafe { (*expr).kind };
+    if ek == HIR_EXPR_LITERAL {
+        return unsafe { (*expr).literal.kind } == TOK_INT &&
+            unsafe { (*expr).literal.suffix } == SUFFIX_NONE;
+    }
+    if ek == HIR_EXPR_JUMP { return true; }
+    if ek == HIR_EXPR_UNARY {
+        let op = unsafe { (*expr).op };
+        if op != UNOP_NEG && op != UNOP_BITNOT { return false; }
+        let inner: *mut HirExpr = unsafe { (*expr).inner };
+        return tc_print_int_guidable(inner);
+    }
+    if ek == HIR_EXPR_BINARY {
+        let op = unsafe { (*expr).op };
+        if op != BINOP_ADD && op != BINOP_SUB && op != BINOP_MUL && op != BINOP_DIV &&
+           op != BINOP_REM && op != BINOP_BITAND && op != BINOP_BITOR && op != BINOP_BITXOR {
+            return false;
+        }
+        let left: *mut HirExpr = unsafe { (*expr).left };
+        let right: *mut HirExpr = unsafe { (*expr).right };
+        return tc_print_int_guidable(left) && tc_print_int_guidable(right);
+    }
+    if ek == HIR_EXPR_IF {
+        let else_e: *mut HirExpr = unsafe { (*expr).else_branch };
+        if (else_e as usize) == 0 { return false; }
+        let blk: *mut HirBlock = unsafe { (*expr).block };
+        return tc_print_int_guidable_block(blk) && tc_print_int_guidable(else_e);
+    }
+    if ek == HIR_EXPR_MATCH {
+        let mut arm: *mut HirMatchArm = unsafe { (*expr).arms };
+        if (arm as usize) == 0 { return false; }
+        while (arm as usize) != 0 {
+            let body: *mut HirExpr = unsafe { (*arm).body };
+            if !tc_print_int_guidable(body) { return false; }
+            arm = unsafe { (*arm).next };
+        }
+        return true;
+    }
+    if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME {
+        let blk: *mut HirBlock = unsafe { (*expr).block };
+        return tc_print_int_guidable_block(blk);
+    }
+    false
+}
+
 fn check_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
     let callee: *mut HirExpr = unsafe { (*expr).callee };
     let args_head: *mut HirExpr = unsafe { (*expr).args };
@@ -1103,15 +1177,13 @@ fn check_call(cx: mut_view<TypeckCtx>, expr: *const HirExpr) -> TypeId {
     }
     if ck == TY_BUILTIN_PRINT_INT {
         if argc != 1 { return unsafe { type_error(mut_view(*cx), view((*callee).span), AX_TYPE_ARG_COUNT) }; }
-        // T599g: `print_int` takes an `i64`, so the expected type reaches a
-        // literal / `if` / `match` / block argument:
-        // `print_int(if c { 1 } else { 0 })` types the literals `i64`. Other
-        // arguments keep their own integer type (`print_int(self.id)` with an
-        // `i32` field stays accepted, as before).
-        let arg_kind = unsafe { (*args_head).kind };
+        // T599g/T599r: `print_int` accepts any integer type; `i64` is only a
+        // defaulting hint for guidable arguments (unsuffixed literals in tail
+        // position), so `print_int(if c { 1 } else { 0 })` types the literals
+        // `i64` while `print_int(255u8)` and
+        // `print_int(if c { 1i32 } else { 0i32 })` keep their own type.
         let i64_v = unsafe { (*cx.thir).interner.t_i64.v };
-        let exp_v = if arg_kind == HIR_EXPR_IF || arg_kind == HIR_EXPR_MATCH ||
-                       arg_kind == HIR_EXPR_BLOCK || arg_kind == HIR_EXPR_LITERAL { i64_v } else { 0u32 };
+        let exp_v = if tc_print_int_guidable(args_head) { i64_v } else { 0u32 };
         let raw_at = check_expr(mut_view(*cx), args_head, (TypeId { v: exp_v }));
         let arg_ty = resolve_ty(mut_view(*cx), (TypeId { v: raw_at.v }));
         if !is_error(mut_view(*cx), (TypeId { v: arg_ty.v })) {
