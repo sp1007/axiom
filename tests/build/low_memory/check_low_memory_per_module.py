@@ -87,6 +87,26 @@ def main():
     if p_exe.read_bytes() != (tmp / "three_mod_-O1_lm1.exe").read_bytes():
         fail("poison build output differs from non-poison --low-memory build")
 
+    # T651q: the other target's per-module leg from this host (cross-compile;
+    # the image is not run here): Windows target links COFF units into a PE,
+    # deterministically, with no leftover temp objects. On a Windows host the
+    # loop above already covers that leg natively and this is the same build.
+    win1 = tmp / "three_mod_win_lm1.exe"
+    win2 = tmp / "three_mod_win_lm2.exe"
+    for out in (win1, win2):
+        r_w = run([str(compiler), "build", "-O1", "--low-memory", "--target", "x86_64-windows",
+                   str(main_src), "-o", str(out)])
+        if r_w.returncode != 0 or not out.exists():
+            fail(f"windows-target --low-memory build failed ({r_w.returncode}): "
+                 f"{r_w.stderr.decode('utf-8', 'replace')}")
+    if win1.read_bytes()[:2] != b"MZ":
+        fail("windows-target --low-memory output is not a PE image")
+    if win1.read_bytes() != win2.read_bytes():
+        fail("windows-target --low-memory builds are not deterministic")
+    leftovers = list(tmp.glob("*.lm.*.obj"))
+    if leftovers:
+        fail(f"leftover temp objects after windows-target build: {[p.name for p in leftovers]}")
+
     print("low-memory per-module checks passed")
 
 

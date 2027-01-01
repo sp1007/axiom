@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: opus
-depends: [T319, T318a, T798d]
+depends: [T319, T318a, T798d, T821, T822, T823, T824, T825, T826]
 priority: 319
 status: todo
 attempts: 0
@@ -34,3 +34,5 @@ the phase counts as finished only with this task.
 
 ## Log
 - 2027-01-01 opened again by decision of the owner
+
+- 2027-01-01 T798d added connect tasks to depends: T821, T822, T823, T824, T825, T826

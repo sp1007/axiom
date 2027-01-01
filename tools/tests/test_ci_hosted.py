@@ -43,14 +43,14 @@ class FakeRepo(object):
         (self.root / "_workspaces" / "baseline-failures.txt").write_text(
             "# comment\n" + "".join("%s class:tag T000\n" % b for b in baseline))
 
-    def select(self, list_text, durations=None, bound_min=60.0, jobs=2, heavy_s=120.0):
+    def select(self, list_text, durations=None, bound_min=60.0, jobs=2, heavy_s=120.0, platform="windows"):
         import axtest
         import axtest_affected
         tests = axtest.discover(self.root / "tests")
         cl = ci_hosted.parse_list(list_text)
         baseline = ci_hosted.read_ids_file(self.root / "_workspaces" / "baseline-failures.txt")
         return ci_hosted.select_ids(self.root, tests, durations or {}, cl, baseline, heavy_s, jobs, bound_min,
-                                    axtest_affected)
+                                    axtest_affected, platform=platform)
 
     def test(self, tid):
         import axtest
@@ -90,13 +90,15 @@ class ParseTests(unittest.TestCase):
 
 
 class ExclusionTests(unittest.TestCase):
-    def check(self, rel, text, extra=None, baseline=(), excludes=(), smoke=("selfhost/light/l.ax",)):
+    def check(self, rel, text, extra=None, baseline=(), excludes=(), smoke=("selfhost/light/l.ax",),
+              platform="windows", explicit=False):
         files = {rel: text}
         files.update(extra or {})
         fr = FakeRepo(files)
         self.addCleanup(fr.close)
         tid = rel[len("tests/"):]
-        return ci_hosted.exclusion(fr.test(tid), set(baseline), set(smoke), set(excludes))
+        return ci_hosted.exclusion(fr.test(tid), set(baseline), set(smoke), set(excludes),
+                                   platform=platform, explicit=explicit)
 
     def test_perf_is_excluded(self):
         self.assertEqual(self.check("tests/perf/q.ax", RUN_OK), "perf/**")
@@ -136,6 +138,52 @@ class ExclusionTests(unittest.TestCase):
         why = self.check("tests/link/o.test", "cmd: python {test_dir}/o.py {compiler}\nexit: 0\n", extra=files)
         self.assertIsNone(why)
 
+    def test_linux_explicit_id_may_use_runner_tools(self):
+        for body in ("run(['gcc', '-shared', 'x.c'])\n", "run(['readelf', '-d', 'x'])\n",
+                     "run(['clang', '--target=aarch64-linux-gnu', '-c', 't.s'])\n",
+                     "import shutil\nshutil.which('ld')\n"):
+            files = {"tests/link/o.py": body}
+            why = self.check("tests/link/o.test", "cmd: python {test_dir}/o.py {compiler}\nexit: 0\n",
+                             extra=files, platform="linux", explicit=True)
+            self.assertIsNone(why, body)
+
+    def test_linux_group_expansion_still_excludes_runner_tools(self):
+        files = {"tests/link/o.py": "run(['objdump', '-d', 'x'])\n"}
+        why = self.check("tests/link/o.test", "cmd: python {test_dir}/o.py {compiler}\nexit: 0\n",
+                         extra=files, platform="linux", explicit=False)
+        self.assertTrue(why.startswith("host tool"), why)
+
+    def test_windows_explicit_id_still_excludes_runner_tools(self):
+        files = {"tests/link/o.py": "run(['gcc', '-shared', 'x.c'])\n"}
+        why = self.check("tests/link/o.test", "cmd: python {test_dir}/o.py {compiler}\nexit: 0\n",
+                         extra=files, platform="windows", explicit=True)
+        self.assertTrue(why.startswith("host tool"), why)
+
+    def test_linux_explicit_id_unguarded_wsl_qemu_mingw_excluded(self):
+        for body, tool in (("run(['wsl.exe', 'ls'])\n", "wsl"), ("run(['qemu-aarch64', 'a'])\n", "qemu"),
+                           ("run(['x86_64-w64-mingw32-gcc', 'x.c'])\n", "mingw"),
+                           ("run(['objdump.exe', '-d', 'x'])\n", "objdump.exe")):
+            files = {"tests/link/o.py": body}
+            why = self.check("tests/link/o.test", "cmd: python {test_dir}/o.py {compiler}\nexit: 0\n",
+                             extra=files, platform="linux", explicit=True)
+            self.assertTrue(why and tool in why, (body, why))
+
+    def test_linux_explicit_id_guarded_optional_leg_is_kept(self):
+        body = ("import shutil\nqemu = shutil.which('qemu-aarch64')\n"
+                "print('NOT-CHECKED qemu-aarch64') if qemu is None else run([qemu, 'a'])\n")
+        files = {"tests/link/o.py": body}
+        why = self.check("tests/link/o.test", "cmd: python {test_dir}/o.py {compiler}\nexit: 0\n",
+                         extra=files, platform="linux", explicit=True)
+        self.assertIsNone(why)
+
+    def test_linux_explicit_skip_unless_runner_tool(self):
+        why = self.check("tests/link/t.test", "skip-unless: tool gcc\ncmd: {compiler} version\nexit: 0\n",
+                         platform="linux", explicit=True)
+        self.assertIsNone(why)
+        why = self.check("tests/link/t.test", "skip-unless: tool wsl\ncmd: {compiler} version\nexit: 0\n",
+                         platform="linux", explicit=True)
+        self.assertEqual(why, "host tool wsl")
+
     def test_plain_run_test_is_kept(self):
         self.assertIsNone(self.check("tests/run/k.ax", RUN_OK))
 
@@ -156,6 +204,18 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(sel.excluded.get("baseline-failure"), 1)
         self.assertEqual(sel.excluded.get("host tool gcc"), 1)
         self.assertEqual(sel.ids, sorted(set(sel.ids)))
+
+    def test_linux_explicit_host_tool_id_selected_group_id_dropped(self):
+        fr = FakeRepo({"tests/link/o.py": "run(['readelf', '-d', 'x'])\n",
+                       "tests/link/o.test": "cmd: python {test_dir}/o.py {compiler}\nexit: 0\n",
+                       "tests/link/p.py": "run(['objdump', '-d', 'x'])\n",
+                       "tests/link/p.test": "cmd: python {test_dir}/p.py {compiler}\nexit: 0\n",
+                       "tests/link/plain.ax": RUN_OK})
+        self.addCleanup(fr.close)
+        sel = fr.select(ALWAYS + "id: link/o.test\ngroup: link\n", platform="linux")
+        self.assertEqual(sel.problems, [])
+        self.assertIn("link/o.test", sel.ids)
+        self.assertNotIn("link/p.test", sel.ids)
 
     def test_selection_is_deterministic(self):
         fr = FakeRepo({})
@@ -247,6 +307,24 @@ class RealRepoTests(unittest.TestCase):
         rc, out = self.run_main(["--check", "--root", str(REPO)])
         self.assertEqual(rc, 0, out)
         self.assertIn("CI-HOSTED CHECK OK", out)
+
+    def test_committed_linux_list_checks_clean_and_names_dynamic_suites(self):
+        rc, out = self.run_main(["--check", "--root", str(REPO),
+                                 "--list-file", str(REPO / "tests" / "ci-hosted-linux.list")])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CI-HOSTED CHECK OK", out)
+        rc, out = self.run_main(["--dry-run", "--root", str(REPO),
+                                 "--list-file", str(REPO / "tests" / "ci-hosted-linux.list")])
+        self.assertEqual(rc, 0, out)
+        ids = [l for l in out.splitlines() if l and not l.startswith("CI-HOSTED")]
+        for must in ("conformance/p16/e16_2_linux_elf_dyn/binding_policy.test",
+                     "conformance/p16/e16_2_linux_elf_dyn/libc_interop.test",
+                     "conformance/p16/e16_2_linux_elf_dyn/pie_structure.test",
+                     "conformance/p16/e16_2_linux_elf_dyn/shared_object.test",
+                     "conformance/p16/e16_3_aarch64_linux/e16_3_conformance.test",
+                     "run/linux_dyn/linux_dyn.test",
+                     "encode/aarch64/a64_as_diff.test"):
+            self.assertIn(must, ids)
 
     def test_dry_run_lists_no_perf_and_no_baseline_id(self):
         rc, out = self.run_main(["--dry-run", "--root", str(REPO)])

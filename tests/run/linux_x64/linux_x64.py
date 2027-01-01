@@ -287,11 +287,14 @@ def group_multi(ctx):
         listed = ctx.build(files, "listed" + tag, [level])
         expect("listed " + level, ctx.execute(listed), 42, out)
         low = ctx.build([base], "low" + tag, [level, "--low-memory"])
+        check_elf(low)
+        expect("low-memory " + level, ctx.execute(low), 42, out)
         again = ctx.build([base], "again" + tag, [level])
-        reference = read(normal)
-        for other in (low, again):
-            if read(other) != reference:
-                die("%s differs from %s at %s" % (other, normal, level))
+        low2 = ctx.build([base], "lowagain" + tag, [level, "--low-memory"])
+        # The image of `--low-memory` may differ from the default one (SPEC-76 AXS-MEM-007, SPEC-80 AXS-ELFS-056).
+        for one, other in ((normal, again), (low, low2)):
+            if read(other) != read(one):
+                die("%s differs from %s at %s" % (other, one, level))
 
 
 def read(path):

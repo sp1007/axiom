@@ -22,6 +22,7 @@ use compiler.source.span.Span
 use compiler.diag.code.AX_TARGET_UNSUPPORTED_OP
 use compiler.diag.code.AX_IO_WRITE_FAILED
 use compiler.diag.code.AX_LINK_BAD_OBJECT
+use compiler.diag.code.AX_LINK_UNDEFINED_SYMBOL
 use compiler.link.pe.AX_LINK_BAD_ARCHIVE
 use compiler.link.pe.AX_LINK_LIBRARY_NOT_FOUND
 use compiler.diag.code.DiagCode
@@ -1217,6 +1218,13 @@ pub fn linux_check_object(
                 if synth_mmap {
                     continue;
                 }
+                // T659c: an `extern "C"` definition in another unit (`--low-memory`)
+                // is this program's own function, not a foreign import.
+                let ext_item = lx_item_of_symbol(mut_view(*arena), interner, hir, str_in, head, mut_view(items), view(bare));
+                if (ext_item as usize) != 0 && (unsafe { (*ext_item).abi.v }) != 0u32 &&
+                   (unsafe { (*ext_item).body as usize }) != 0 {
+                    continue;
+                }
                 what = LX_FOREIGN;
             } else if lx_sv_starts(view(name), "__ax_host_") {
                 bare = StrView { ptr: unsafe { name.ptr + 10 }, len: name.len - 10 };
@@ -1636,9 +1644,25 @@ fn lx_lower_elf_relocs(m: mut_view<ObjModel>, path: view<StrView>, sink: *mut Di
 }
 
 // The variable of an object that this compiler wrote: its thread-local data is in `.tls`, which the image writer lays out.
+// A reference from another unit (`--low-memory`) is undefined here; the `.axmeta` section marks the object as ours,
+// and the definition in its own unit carries the `.tls` data (T659c).
 fn lx_is_axiom_tls_symbol(m: view<ObjModel>, sym_v: u32) -> bool {
     let s = objmodel_get_symbol(m, SymbolId { v: sym_v });
     if (s as usize) == 0 {
+        return false;
+    }
+    if (unsafe { (*s).section_id.v }) == 0u32 {
+        let mut i: usize = 0;
+        while i < m.sections_len {
+            let sec = objmodel_get_section(m, SectionId { v: (i + 1) as u32 });
+            i = i + 1;
+            if (sec as usize) != 0 {
+                let nm = StrView { ptr: unsafe { (*sec).name }, len: unsafe { (*sec).name_len } };
+                if lx_sv_is(view(nm), ".axmeta") {
+                    return true;
+                }
+            }
+        }
         return false;
     }
     let sec = objmodel_get_section(m, SectionId { v: unsafe { (*s).section_id.v } });
@@ -2174,6 +2198,94 @@ fn lx_dyn_soname(arena: mut_view<Arena>, name: view<StrView>) -> *const u8 {
     return buf as *const u8;
 }
 
+
+// T659b: in a static link an unresolved @link import (m$sqrt) is reported
+// by what the user wrote, not by the internal mangled name, with the
+// dynamic spelling that links it. False when any was reported.
+fn lx_check_static_link_imports(ctx: view<LinkerContext>, sink: *mut DiagSink) -> bool {
+    let mut ok: bool = true;
+    let mut ri: usize = 0;
+    while ri < ctx.num_relocs {
+        let rel: *const PeReloc = ((ctx.relocs as usize) + opts_mul_usize(ri, size_of<PeReloc>())) as *const PeReloc;
+        ri = ri + 1;
+        let sym: *const u8 = unsafe { (*rel).sym_name };
+        if (sym as usize) == 0 || (unsafe { (*rel).dsec as usize }) != 0 {
+            continue;
+        }
+        let mut dollar: usize = 0;
+        let mut di: usize = 0;
+        while (unsafe { *(sym + di) }) != 0u8 {
+            if (unsafe { *(sym + di) }) == 36u8 && dollar == 0 {
+                dollar = di;
+            }
+            di = di + 1;
+        }
+        if dollar == 0 || di == dollar + 1 {
+            continue;
+        }
+        // KERNEL32.dll$f is an extern without @link, defined by the runtime
+        // stubs or reported as itself; only @link("<lib>") names land here.
+        let mut has_dot: bool = false;
+        let mut ci: usize = 0;
+        while ci < dollar {
+            if (unsafe { *(sym + ci) }) == 46u8 {
+                has_dot = true;
+            }
+            ci = ci + 1;
+        }
+        if has_dot {
+            continue;
+        }
+        let g: *mut GlobalSymbol = linker_find_global(ctx, sym);
+        if (g as usize) != 0 && (unsafe { (*g).defined }) {
+            continue;
+        }
+        // Report each import once.
+        let mut seen: bool = false;
+        let mut pi: usize = 0;
+        while pi + 1 < ri && !seen {
+            let prev: *const PeReloc = ((ctx.relocs as usize) + opts_mul_usize(pi, size_of<PeReloc>())) as *const PeReloc;
+            pi = pi + 1;
+            let psym: *const u8 = unsafe { (*prev).sym_name };
+            if (psym as usize) != 0 && (unsafe { (*prev).dsec as usize }) == 0 {
+                let mut eq: bool = true;
+                let mut ei: usize = 0;
+                while eq {
+                    let a: u8 = unsafe { *(sym + ei) };
+                    let b: u8 = unsafe { *(psym + ei) };
+                    if a != b {
+                        eq = false;
+                    } else if a == 0u8 {
+                        seen = true;
+                        eq = false;
+                    }
+                    ei = ei + 1;
+                }
+            }
+        }
+        if seen {
+            continue;
+        }
+        ok = false;
+        if (sink as usize) != 0 {
+            let lib = StrView { ptr: sym, len: dollar };
+            let name = StrView { ptr: unsafe { sym + dollar + 1 }, len: di - dollar - 1 };
+            let mut msg = diag_buf_new();
+            lx_push_lit(mut_view(msg), "`");
+            lx_push(mut_view(msg), view(name));
+            lx_push_lit(mut_view(msg), "` from library `");
+            lx_push(mut_view(msg), view(lib));
+            lx_push_lit(mut_view(msg), "` (@link(\"");
+            lx_push(mut_view(msg), view(lib));
+            lx_push_lit(mut_view(msg), "\")) cannot be linked statically; build with `--pie -l");
+            lx_push(mut_view(msg), view(lib));
+            lx_push_lit(mut_view(msg), "` to link it dynamically");
+            lx_report(unsafe { mut_view(*sink) }, AX_LINK_UNDEFINED_SYMBOL, lx_no_span(), view(msg));
+            diag_buf_free(mut_view(msg));
+        }
+    }
+    ok
+}
 
 // T659a: alias a mangled @link name (st$st_add) to the plain definition an
 // archive member or C object provided, so relocations resolve locally
@@ -2713,6 +2825,11 @@ pub fn linux_link_with_inputs(
                     lx_push_lit(mut_view(msg), ".so or lib");
                     lx_push(mut_view(msg), view(lname));
                     lx_push_lit(mut_view(msg), ".a in the -L directories or system library directories");
+                    if is_sys {
+                        lx_push_lit(mut_view(msg), "; for a cross build, put `lib");
+                        lx_push(mut_view(msg), view(lname));
+                        lx_push_lit(mut_view(msg), ".so` in a directory given with `-L`");
+                    }
                     lx_report(unsafe { mut_view(*sink) }, AX_LINK_LIBRARY_NOT_FOUND, lx_no_span(), view(msg));
                     diag_buf_free(mut_view(msg));
                 }
@@ -2802,10 +2919,12 @@ pub fn linux_link_with_inputs(
                 };
                 ok = elf_dyn_link(mut_view(ctx), view(dyn_opts), mut_view(*out), sink);
             }
-        } else {
+        } else if lx_check_static_link_imports(view(ctx), sink) {
             let mut opts = elf_link_options_default();
             opts.stack_reserve = stack_reserve;
             ok = elf_link_to_buf(mut_view(ctx), view(opts), mut_view(*out), sink);
+        } else {
+            ok = false;
         }
     }
     lx_link_state_free(mut_view(lx_state));

@@ -44,6 +44,7 @@ use compiler.hir.hir.HIR_EXPR_PATH
 use compiler.hir.hir.HIR_EXPR_TRY
 use compiler.hir.hir.HIR_EXPR_UNSAFE
 use compiler.hir.hir.HIR_EXPR_WHILE
+use compiler.hir.hir.HIR_PAT_ARRAY
 use compiler.hir.hir.HIR_PAT_OR
 use compiler.hir.hir.HIR_STMT_ASSIGN
 use compiler.hir.hir.HIR_STMT_EXPR
@@ -121,6 +122,7 @@ use compiler.traits.mono.type_contains_param
 use compiler.mir.mir.MirBbId
 use compiler.mir.mir.MirBody
 use compiler.mir.mir.MirConst
+use compiler.mir.mir.MirLocalDecl
 use compiler.mir.mir.MirLocalId
 use compiler.mir.mir.MirOperand
 use compiler.mir.mir.MirPlace
@@ -170,6 +172,9 @@ use compiler.mir.mir.mir_op_at
 use compiler.mir.mir.mir_operand_zero
 use compiler.mir.mir.mir_proj_at
 use compiler.mir.mir.mir_term_zero
+use compiler.mir.drop.MIR_SCRUTINEE_HOLDER_TEMP
+use compiler.mir.drop.MIR_SCRUTINEE_SNAPSHOT_TEMP
+use compiler.mir.drop.mir_drop_place_type
 use compiler.mir.drop.mir_type_needs_drop_in
 
 use compiler.mir.builder.MirBuilder
@@ -1765,6 +1770,7 @@ fn mb_build_match_loop_jump_try_closure_expr(
         let mut in_place_scrut = false;
         let mut behind_kind: u8 = PAT_VIEW_NONE;
         let mut moving_guard = false;
+        let mut snapshot_scrut = false;
         let first_temp = unsafe { (*b.body).local_count };
         if scrut_is_view_val {
             // T588 (SPEC-11 AXS-CAP-012 rule 5): when the scrutinee is a local place of type
@@ -1788,10 +1794,17 @@ fn mb_build_match_loop_jump_try_closure_expr(
                 // T588 rule 4: a place behind a view is matched in place. A `Copy` value, or a drop-free one that a guard may
                 // write, is read once. When a guard moves a binding, the temporary gives AX_MOVE_USE_AFTER_MOVE at the guard.
                 moving_guard = mb_match_has_moving_guard(mut_view(*b), expr, (TypeId { v: scrut_ty.v }));
-                if !moving_guard && (needs_drop || !mb_match_wants_snapshot(mut_view(*b), expr, (TypeId { v: scrut_ty.v }))) {
+                let wants_snapshot = !moving_guard && !needs_drop &&
+                    mb_match_wants_snapshot(mut_view(*b), expr, (TypeId { v: scrut_ty.v }));
+                if !moving_guard && (needs_drop || !wants_snapshot) {
                     scrut_pl = mb_build_scrutinee_place(mut_view(*b), place_expr, view(scrut_sp));
                     in_place_scrut = true;
                     behind_kind = bk;
+                } else if wants_snapshot {
+                    // T599r: mark the snapshot temporary below, so the holder
+                    // rewrite does not read the live place again after a
+                    // guard wrote it.
+                    snapshot_scrut = true;
                 }
             } else if needs_drop && mb_expr_is_local_place(view(*b), scrut_expr) {
                 // T445a (ADR-0047 §2): a variable with a destructor is matched in place, a drop-free one never.
@@ -1803,12 +1816,26 @@ fn mb_build_match_loop_jump_try_closure_expr(
                     scrut_pl = cand_pl;
                     in_place_scrut = true;
                 }
+            } else if !needs_drop {
+                // ADR-0047 D2: a drop-free variable is never matched in place. The copy drops nothing, and a guard may
+                // write the variable, so the holder rewrite must leave it alone.
+                snapshot_scrut = true;
             }
         }
         if !in_place_scrut {
             let scrut_loc = mb_new_temp(mut_view(*b), (TypeId {
                 v: scrut_ty.v
             }), view(sp));
+            let scrut_decl: *mut MirLocalDecl = unsafe {
+                mir_local_at((*b.body).locals, scrut_loc.v as usize)
+            };
+            unsafe {
+                (*scrut_decl).const_sym.v = if snapshot_scrut {
+                    MIR_SCRUTINEE_SNAPSHOT_TEMP
+                } else {
+                    MIR_SCRUTINEE_HOLDER_TEMP
+                };
+            }
             scrut_pl = mir_local_place(scrut_loc.v);
             mir_build_expr(mut_view(*b), scrut_expr, mut_view(scrut_pl), true);
         }
@@ -2601,7 +2628,19 @@ fn mb_build_match_loop_jump_try_closure_expr(
 
         b.curr_bb.v = bb_resume.v;
         b.is_diverged = false;
-        if has_dest {
+        // T563d: `yield` produces unit, but as the tail of a loop/`if`/`match`
+        // body its destination is that construct's place (a `never` loop temp,
+        // a break-value place, or the generator return place that gen_lower
+        // turns into `Option<Y>`). Storing unit there is a type mismatch;
+        // the construct's other paths assign the destination, or it is unread.
+        let dest_ty_v: u32 = if has_dest {
+            unsafe { mir_drop_place_type(view(*b.body), view(*b.thir), view(*dest)).v }
+        } else {
+            0u32
+        };
+        let yield_dest_is_unit: bool = has_dest && dest.local.v != 0u32 &&
+            dest_ty_v == (unsafe { (*b.thir).interner.t_unit.v });
+        if yield_dest_is_unit {
             let mut rv = MirRvalue {
                 kind: MIR_RVALUE_USE,
                 use_op: MirOperand {
@@ -2990,6 +3029,60 @@ pub fn mir_build_stmt(b: mut_view<MirBuilder>, stmt: *mut HirStmt) {
                     }), MirBbId {
                         v: 0u32
                     });
+                    // T599r: `let [x, ..] = a` — the unbound remainder is
+                    // the pattern's, and drops at the end of the block
+                    // before the bindings (remainder first-to-last, then
+                    // the bindings in reverse order), after the bindings
+                    // are used. The holder temporary's drop node would
+                    // otherwise be cleaned up right after this statement,
+                    // dropping the remainder before the binding is read;
+                    // leaving it to the source's own scope-end drop puts
+                    // the bindings first. Move the holder's drop node to
+                    // the head of the drop chain and mark it
+                    // non-temporary, so the statement cleanup leaves it
+                    // for the block end.
+                    // In a `gen fn` / `async fn` the remainder temporary
+                    // must not live across a suspension: it drops at the
+                    // statement cleanup instead, remainder first-to-last
+                    // before the bindings are used or moved
+                    // (`gen_array_pattern_move`: `let [x, ..] = a;
+                    // eat(x); yield` drops 2, 3, then 1).
+                    if !b.is_suspendable_body && (pat as usize) != 0 &&
+                       unsafe { (*pat).kind } == HIR_PAT_ARRAY {
+                        let mut has_rest = false;
+                        let mut el: *mut HirPat = unsafe { (*pat).elems };
+                        while (el as usize) != 0 {
+                            if unsafe { (*el).has_rest } {
+                                has_rest = true;
+                            }
+                            el = unsafe { (*el).next };
+                        }
+                        if has_rest {
+                            let mut prev: *mut MirDropNode = 0 as *mut MirDropNode;
+                            let mut curr: *mut MirDropNode = b.current_drops;
+                            while (curr as usize) != 0 {
+                                let nxt: *mut MirDropNode = unsafe { (*curr).next };
+                                if unsafe { (*curr).is_temp } &&
+                                   unsafe { (*curr).place.local.v } == tmp.v &&
+                                   unsafe { (*curr).place.proj_count } == 0 {
+                                    if (prev as usize) != 0 {
+                                        unsafe { (*prev).next = nxt; }
+                                    } else {
+                                        b.current_drops = nxt;
+                                    }
+                                    unsafe {
+                                        (*curr).is_temp = false;
+                                        (*curr).next = b.current_drops;
+                                    }
+                                    b.current_drops = curr;
+                                    curr = 0 as *mut MirDropNode;
+                                } else {
+                                    prev = curr;
+                                    curr = nxt;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -3340,6 +3433,7 @@ pub fn mir_build_closure(
         self_ty_v: 0u32,
         is_const_body: false,
         suspend_point_count: 0u32,
+        is_suspendable_body: false,
         let_else_match: 0 as *const HirExpr,
         let_else_rest: 0 as *const HirStmt,
         guard_places: 0 as *mut MirGuardPlaceEntry,

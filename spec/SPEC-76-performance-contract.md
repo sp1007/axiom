@@ -446,13 +446,17 @@ phóng khi giai đoạn tiêu thụ cuối cùng xong; sinh mã từng hàm, lin
 - **AXS-MEM-006 — Streaming link.** The PE linker lays out from section sizes and writes, patches and frees section data
   incrementally; the in-memory `*_to_buf` API is built on the same writer; output bytes are unchanged. (T786)
 - **AXS-MEM-007 — `--low-memory`.** One job, streaming link, MIR released at -O1 with inline summaries, small arena
-  chunks, per-module compilation through the SPEC-27 separate-compilation contract; wall time ≤ 2 × default. (T788, T789)
+  chunks, per-module compilation through the SPEC-27 separate-compilation contract; wall time ≤ 2 × default.
+  Per-module units link as COFF objects on Windows and as ELF objects on Linux (T651q); `--pie`, `--lazy-plt`,
+  Linux `--panic unwind`, the Linux stack protector and Linux `@link` libraries keep the single-process path,
+  which owns those checks and diagnostics. (T788, T789, T651q)
 - **AXS-MEM-008 — `--max-memory <bytes>`.** Exceeding the limit in `heap_peak_bytes` stops compilation at the next phase
   boundary with `AX_DRIVER_MEMORY_LIMIT` (`data.stage`, `data.limit`, `data.current`); deterministic. (T788)
 - **AXS-MEM-009 — Memory-aware tooling.** `axtest`/`taskgate` choose `-j` from available RAM and per-test recorded peaks;
   heavy self-build stages never run concurrently. (T780)
 - **AXS-MEM-010 — Output invariance.** Memory work never changes output bytes (fixed point and run corpus), except
-  per-module low-memory builds, which have their own fixed point. (all E18.8 tasks)
+  per-module low-memory builds, which have their own fixed point: the `--low-memory` image is not required to equal
+  the default image, only to reproduce itself stage over stage and to behave identically. (all E18.8 tasks, T651q)
 - **AXS-MEM-011 — Compact data.** Hot IR nodes use 32-bit ids instead of pointers where the node outlives a phase;
   strings and types are interned once; growable buffers are trimmed at phase end. (T787)
 - **AXS-MEM-012 — Comptime cache bound.** The comptime cache has a byte cap (default 64 MB, LRU) that never changes

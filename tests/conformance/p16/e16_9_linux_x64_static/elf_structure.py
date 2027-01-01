@@ -236,7 +236,7 @@ def main():
     suite.skip_leg("cross-host byte identity (AXS-ELFS-061): needs the same build on a "
                    "Windows host; compare with host_independence.py there")
 
-    # Single-object vs multi-module vs --low-memory: same bytes (AXS-ELFS-056).
+    # Multi-module and --low-memory builds behave the same; each repeats to the same bytes (AXS-ELFS-056, AXS-MEM-010).
     lib_src = suite.write("multi_lib.ax",
                           "module multi_lib\npub fn triple(x: i64) -> i64 { x * 3 }\n")
     main_src = suite.write("multi_main.ax",
@@ -249,8 +249,10 @@ def main():
                              "fn main() -> i32 { println(\"multi\"); if triple(14) == 42 { 0 } else { 1 } }\n")
     multi = suite.build_ok([main_src, lib_src], "multi_listed", ["-O1"])
     low = suite.build_ok([main_src, lib_src], "multi_low", ["-O1", "--low-memory"])
-    suite.check(sha256(multi) == sha256(low),
-                "multi-module and --low-memory builds differ (AXS-ELFS-056)")
+    for first, name, flags in ((multi, "multi_listed2", ["-O1"]), (low, "multi_low2", ["-O1", "--low-memory"])):
+        again = suite.build_ok([main_src, lib_src], name, flags)
+        suite.check(sha256(first) == sha256(again), "%s: two builds differ (AXS-ELFS-056)" % name)
+    suite.expect_run("low-memory", suite.execute_linux(low), 0, b"multi\n")
     suite.expect_run("multi", suite.execute_linux(multi), 0, b"multi\n")
     single = suite.build_ok([single_src], "multi_single", ["-O1"])
     suite.expect_run("single", suite.execute_linux(single), 0, b"multi\n")

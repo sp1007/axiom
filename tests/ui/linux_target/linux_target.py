@@ -183,6 +183,42 @@ def main():
             die("json %s: exit %s, output %r" % (target, code, out[-2000:]))
         cases += 1
 
+    # T659b: a static link of an @link import names the function and the
+    # library the user wrote, never the internal m$sqrt, and says what to
+    # write instead; a missing system library says where a cross build
+    # puts libc.so.
+    d, src = source("link_static", """@link("m")
+extern "C" {
+    fn sqrt(x: f64) -> f64
+}
+
+fn main() -> i32 {
+    if sqrt(16.0) == 4.0 { 0 } else { 1 }
+}
+""")
+    code, out = compile_(["build", std] + LINUX + [src, "-o", "out"], d)
+    want = (b"error[AX_LINK_UNDEFINED_SYMBOL]: `sqrt` from library `m` (@link(\"m\")) "
+            b"cannot be linked statically; build with `--pie -lm` to link it dynamically")
+    if code != 1 or want not in out or b"m$sqrt" in out:
+        die("link_static: exit %s, output %r" % (code, out[-2000:]))
+    if os.path.exists(os.path.join(d, "out")):
+        die("link_static: an output file was written")
+    cases += 1
+
+    d, src = source("link_missing_libc", PLAIN)
+    empty = os.path.join(d, "empty")
+    os.makedirs(empty, exist_ok=True)
+    code, out = compile_(["build", std] + LINUX + [src, "--pie", "-L", empty, "-lc", "-o", "out"], d)
+    # On a Linux host libc is found in the system directories and the
+    # build succeeds; the exact text is checked where it is not found.
+    if code != 0:
+        want = (b"library not found for `-lc`: no libc.so or libc.a in the -L directories "
+                b"or system library directories; for a cross build, put `libc.so` in a "
+                b"directory given with `-L`")
+        if code != 1 or want not in out:
+            die("link_missing_libc: exit %s, output %r" % (code, out[-2000:]))
+    cases += 1
+
     print("LINUX-TARGET PASS %d cases" % cases)
 
 

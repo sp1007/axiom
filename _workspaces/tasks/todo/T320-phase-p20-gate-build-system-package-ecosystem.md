@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: opus
-depends: [T220, T316, T318a, T850, T851, T852, T853, T854, T855, T856, T857, T858, T859, T860, T861, T862, T863, T864, T865, T866, T867, T868, T869, T870, T871, T872, T873, T874, T875, T876, T877, T878, T879, T880, T881, T798d]
+depends: [T220, T316, T318a, T850, T851, T852, T853, T854, T855, T856, T857, T858, T859, T860, T861, T862, T863, T864, T865, T866, T867, T868, T869, T870, T871, T872, T873, T874, T875, T876, T877, T878, T879, T880, T881, T798d, T882]
 priority: 320
 status: todo
 attempts: 0
@@ -41,3 +41,5 @@ requirements mapped to the phase are implemented.
 - 2026-10-06 02:23:58 covers += REQ-ECO-8734, REQ-ECO-8736 (metadata only)
 - 2026-10-06 02:24:26 covers += REQ-PKG-022 (metadata only)
 - 2026-11-03 10:12:00 updated by T220 (wired T316, T318, and all 28 P20 tasks T850–T877 into depends and SPEC-110..SPEC-116 into spec)
+
+- 2027-01-01 T798d added connect tasks to depends: T882

@@ -114,10 +114,12 @@ use compiler.obj.coff.coff_buf_with_capacity
 use compiler.obj.coff.coff_buf_free
 use compiler.obj.coff.coff_buf_put_bytes
 use compiler.obj.coff.SectionId
+use compiler.obj.coff.Section
 use compiler.obj.coff.SEC_CODE
 use compiler.obj.coff.objmodel_get_symbol_mut
 use compiler.obj.coff.SEC_RODATA
 use compiler.obj.coff.SEC_DIRECTIVE
+use compiler.obj.coff.SEC_TLS
 use compiler.obj.coff.SEC_FLAG_NONE
 use compiler.obj.coff.SEC_FLAG_EXEC
 use compiler.obj.coff.SEC_FLAG_READ
@@ -221,6 +223,8 @@ use compiler.driver.target_linux.linux_is_foreign_input
 use compiler.driver.target_linux.linux_is_elf_obj_or_archive
 use compiler.driver.target_linux.linux_entry_needs_stub
 use compiler.elf.object.elf_obj_write_to_buf
+use compiler.elf.object.elf_obj_write_to_buf_ext
+use compiler.elf.object.ElfGroupSpec
 use compiler.elf.archive.GnuArMemberInput
 use compiler.elf.archive.gnu_ar_write_to_buf
 use compiler.driver.opts.HARDEN_STACK_PROTECTOR
@@ -1900,7 +1904,10 @@ fn driver_emit_objmodel_filtered_ex(
         // SPEC-27 §5.2: Internal compiler temporaries, string literal pools, and anonymous constant
         // tables (`.L*`) must be module-private (`SYM_LOCAL` / `IMAGE_SYM_CLASS_STATIC`) when emitting
         // relocatable `.obj` / `.lib` artifacts or per-module objects, and intra-object references to
-        // local symbols must bind directly to the local definition.
+        // local symbols must bind directly to the local definition. A `@thread_local` static is not a
+        // temporary: its `.Lconst_<id>_<name>` definition lives only in its own module's object while
+        // other modules reference it by that name (T659d), so a defined symbol in a TLS section keeps
+        // its global linkage.
         if for_lib || for_obj || filter_fid_v != 0u32 {
             let mut def_cnt: usize = 0;
             let mut li: usize = 0;
@@ -1908,7 +1915,9 @@ fn driver_emit_objmodel_filtered_ex(
                 let lsym = unsafe { pipe_obj_symbol_at(obj.symbols, li) };
                 if (unsafe { (*lsym).section_id.v }) != 0u32 && (unsafe { (*lsym).name_len }) >= 2 {
                     let lptr = unsafe { (*lsym).name };
-                    if (lptr as usize) != 0 && (unsafe { *(lptr + 0) == 46u8 && *(lptr + 1) == 76u8 }) {
+                    let lsec: *mut Section = objmodel_get_section_mut(mut_view(*obj), unsafe { (*lsym).section_id });
+                    let in_tls: bool = (lsec as usize) != 0 && (unsafe { (*lsec).kind }) == SEC_TLS;
+                    if !in_tls && (lptr as usize) != 0 && (unsafe { *(lptr + 0) == 46u8 && *(lptr + 1) == 76u8 }) {
                         unsafe {
                             (*lsym).linkage = SYM_LOCAL;
                         }
@@ -2159,6 +2168,62 @@ fn pipe_basename_in_arena(arena: mut_view<Arena>, path_sv: view<StrView>) -> Str
     arena_clone_sv(mut_view(*arena), view(sub))
 }
 
+// T659b: DT_SONAME of a Linux shared object (SPEC-82 AXS-ELFD-004). An
+// output already named `lib<stem>.so` (or versioned `lib<stem>.so.<ver>`)
+// keeps its basename; any other output name maps to `lib<stem>.so`.
+fn pipe_linux_soname_in_arena(arena: mut_view<Arena>, out_path: view<StrView>) -> *const u8 {
+    let base = pipe_basename_in_arena(mut_view(*arena), out_path);
+    if base.len == 0 || (base.ptr as usize) == 0 {
+        return 0 as *const u8;
+    }
+    let mut i: usize = 0;
+    while i + 2 < base.len {
+        if (unsafe { *(base.ptr + i) }) == 46u8 &&
+           (unsafe { *(base.ptr + i + 1) }) == 115u8 &&
+           (unsafe { *(base.ptr + i + 2) }) == 111u8 &&
+           (i + 3 == base.len || (unsafe { *(base.ptr + i + 3) }) == 46u8) {
+            return pipe_sv_to_cstr_in_arena(mut_view(*arena), view(base));
+        }
+        i = i + 1;
+    }
+    let mut stem_len: usize = base.len;
+    let mut j: usize = base.len;
+    while j > 0 {
+        j = j - 1;
+        if (unsafe { *(base.ptr + j) }) == 46u8 {
+            if j > 0 {
+                stem_len = j;
+            }
+            break;
+        }
+    }
+    let has_lib: bool = stem_len >= 3 &&
+        (unsafe { *base.ptr }) == 108u8 &&
+        (unsafe { *(base.ptr + 1) }) == 105u8 &&
+        (unsafe { *(base.ptr + 2) }) == 98u8;
+    let prefix_len: usize = if has_lib { 0 } else { 3 };
+    let dst: *mut u8 = arena_alloc_raw(mut_view(*arena), prefix_len + stem_len + 4, 1);
+    if !has_lib {
+        unsafe {
+            *(dst + 0) = 108u8; // 'l'
+            *(dst + 1) = 105u8; // 'i'
+            *(dst + 2) = 98u8; // 'b'
+        }
+    }
+    let mut k: usize = 0;
+    while k < stem_len {
+        unsafe { *(dst + prefix_len + k) = *(base.ptr + k); }
+        k = k + 1;
+    }
+    unsafe {
+        *(dst + prefix_len + stem_len + 0) = 46u8;  // '.'
+        *(dst + prefix_len + stem_len + 1) = 115u8; // 's'
+        *(dst + prefix_len + stem_len + 2) = 111u8; // 'o'
+        *(dst + prefix_len + stem_len + 3) = 0u8;
+    }
+    dst as *const u8
+}
+
 fn pipe_collect_attr_libs(ctx: mut_view<PipelineCtx>, out_count: mut_view<usize>) -> *mut *const u8 {
     *out_count = 0;
     let mut cap: usize = 0;
@@ -2329,7 +2394,14 @@ fn pipe_find_target_fid_for_input(files: *const ProjectFile, file_count: usize, 
 // destroyed before the next unit begins. Finally, the streaming PE linker links all `.obj` files
 // from disk directly to the output executable and removes the temporary `.obj` files.
 
-const LOW_MEM_UNIT_MAX_BYTES: usize = 650000;
+// T651q: unit size is the wall-time knob of this mode. Every unit child
+// re-runs the front end over all module interfaces plus std (a fixed cost
+// that also dominates its peak: 232 MB at the old 650 KB cap), so larger
+// units cut repeated front ends almost for free in memory. The shipped
+// 3.2 MB units keep the peak at 405.2 MB, far under the 512 MB B6 cap
+// (SPEC-76 AXS-MEM-002), and bring the wall time to 1.58x (CPU 1.78x) of
+// the default build instead of 4.4x at 650 KB.
+const LOW_MEM_UNIT_MAX_BYTES: usize = 3200000;
 
 struct LmModuleRec {
     pub disk_path: StrView,
@@ -3142,6 +3214,239 @@ fn lm_scan_attr_libs_in_text(
     }
 }
 
+// T651q: the weak definitions of one unit object, for the ELF writer. The COFF
+// link learns weakness from `.axmeta` (SPEC-27) plus the `$`-name and
+// `prelude_loaded` inference in the PE loader; an ELF object must carry it as
+// `STB_WEAK` or the parent Linux link sees duplicate strong symbols for every
+// std/generic definition several units emit. False on a malformed `.axmeta`
+// (fail closed: a unit object without its weak marks would mislink).
+fn lm_read_u32_le(ptr: *const u8, off: usize) -> u32 {
+    let b0: u32 = unsafe { *(ptr + off) } as u32;
+    let b1: u32 = unsafe { *(ptr + off + 1) } as u32;
+    let b2: u32 = unsafe { *(ptr + off + 2) } as u32;
+    let b3: u32 = unsafe { *(ptr + off + 3) } as u32;
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn lm_weak_add(weak: *mut SymbolId, count: mut_view<usize>, sid: SymbolId) {
+    let mut i: usize = 0;
+    while i < *count {
+        let cur: SymbolId = unsafe { *(((weak as usize) + opts_mul_usize(i, size_of<SymbolId>())) as *const SymbolId) };
+        if cur.v == sid.v {
+            return;
+        }
+        i = i + 1;
+    }
+    unsafe { *(((weak as usize) + opts_mul_usize(*count, size_of<SymbolId>())) as *mut SymbolId) = sid; }
+    *count = *count + 1;
+}
+
+fn lm_name_is(cand: view<StrView>, lit: Str) -> bool {
+    let s: StrView = pipe_detail_str_to_sv(lit);
+    sv_eq(cand, view(s))
+}
+
+fn lm_elf_weak_syms(
+    arena: mut_view<Arena>,
+    obj: view<ObjModel>,
+    weak_out: mut_view<*mut SymbolId>,
+    count_out: mut_view<usize>
+) -> bool {
+    let cap: usize = obj.symbols_len + 1;
+    let weak: *mut SymbolId = arena_alloc_raw(
+        mut_view(*arena),
+        opts_mul_usize(cap, size_of<SymbolId>()),
+        align_of<SymbolId>()
+    ) as *mut SymbolId;
+    let mut count: usize = 0;
+    // Definitions weak by name: `$`-mangled clones, `prelude_loaded`, runtime
+    // support (`__ax_*`, T659c) and the Linux std heap helpers, which every
+    // unit that uses the heap re-emits under plain names. A user definition
+    // of such a name is strong in `.axmeta` and removed below.
+    let mut si: usize = 0;
+    while si < obj.symbols_len {
+        let sym: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, si) };
+        if (unsafe { (*sym).linkage }) == SYM_GLOBAL && (unsafe { (*sym).section_id.v }) != 0u32 {
+            let nm: *const u8 = unsafe { (*sym).name };
+            let nlen: usize = unsafe { (*sym).name_len };
+            let cand = StrView { ptr: nm, len: nlen };
+            let mut is_weak: bool = false;
+            let mut k: usize = 0;
+            while k < nlen {
+                if (unsafe { *(nm + k) }) == 36u8 {
+                    is_weak = true;
+                    break;
+                }
+                k = k + 1;
+            }
+            if !is_weak {
+                is_weak = lm_name_is(view(cand), "prelude_loaded") ||
+                    lm_name_is(view(cand), "heap_lock") ||
+                    lm_name_is(view(cand), "heap_unlock") ||
+                    lm_name_is(view(cand), "heap_note_grow") ||
+                    lm_name_is(view(cand), "heap_note_shrink") ||
+                    lm_name_is(view(cand), "load_word") ||
+                    lm_name_is(view(cand), "store_word") ||
+                    lm_name_is(view(cand), "round_up") ||
+                    lm_name_is(view(cand), "class_of") ||
+                    lm_name_is(view(cand), "class_size") ||
+                    lm_name_is(view(cand), "zero_range") ||
+                    lm_name_is(view(cand), "copy_block") ||
+                    lm_name_is(view(cand), "map_aligned") ||
+                    lm_name_is(view(cand), "take_span") ||
+                    lm_name_is(view(cand), "alloc_small") ||
+                    lm_name_is(view(cand), "alloc_large") ||
+                    lm_name_is(view(cand), "heap_request_ok") ||
+                    lm_name_is(view(cand), "alloc_block") ||
+                    lm_name_is(view(cand), "release_block") ||
+                    lm_name_is(view(cand), "remap_large") ||
+                    lm_name_is(view(cand), "note_resize");
+            }
+            if !is_weak && nlen > 5 && (unsafe { *nm }) == 95u8 && (unsafe { *(nm + 1) }) == 95u8 &&
+               (unsafe { *(nm + 2) }) == 97u8 && (unsafe { *(nm + 3) }) == 120u8 &&
+               (unsafe { *(nm + 4) }) == 95u8 {
+                is_weak = true;
+            }
+            if is_weak {
+                lm_weak_add(weak, mut_view(count), SymbolId { v: (si + 1) as u32 });
+            }
+        }
+        si = si + 1;
+    }
+    // Defined globals by name (T659c): an undefined symbol of the same name
+    // may precede the definition, so a plain name lookup finds the wrong one.
+    let mut def_cap: usize = 16;
+    while def_cap < obj.symbols_len * 2 + 16 {
+        def_cap = def_cap * 2;
+    }
+    let def_mask: usize = def_cap - 1;
+    let def_tab: *mut u32 = arena_alloc_raw(
+        mut_view(*arena),
+        opts_mul_usize(def_cap, size_of<u32>()),
+        align_of<u32>()
+    ) as *mut u32;
+    pipe_zero_u32_slice(def_tab, def_cap);
+    let mut di: usize = 0;
+    while di < obj.symbols_len {
+        let dsym0: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, di) };
+        if (unsafe { (*dsym0).linkage }) == SYM_GLOBAL &&
+           (unsafe { (*dsym0).section_id.v }) != 0u32 &&
+           ((unsafe { (*dsym0).name }) as usize) != 0 &&
+           (unsafe { (*dsym0).name_len }) > 0 {
+            let d_ptr: *const u8 = unsafe { (*dsym0).name };
+            let d_len: usize = unsafe { (*dsym0).name_len };
+            let mut slot: usize = pipe_bytes_hash(d_ptr, d_len) & def_mask;
+            while true {
+                let cur_v: u32 = unsafe { *pipe_u32_at(def_tab, slot) };
+                if cur_v == 0u32 {
+                    unsafe { *pipe_u32_at(def_tab, slot) = (di + 1) as u32; }
+                    break;
+                }
+                let cur_sym: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, (cur_v - 1u32) as usize) };
+                let cur_sv = StrView { ptr: unsafe { (*cur_sym).name }, len: unsafe { (*cur_sym).name_len } };
+                let d_sv = StrView { ptr: d_ptr, len: d_len };
+                if sv_eq(view(cur_sv), view(d_sv)) {
+                    break;
+                }
+                slot = (slot + 1) & def_mask;
+            }
+        }
+        di = di + 1;
+    }
+    // `.axmeta` DEF entries with binding 1 (SYM_BIND_WEAK, SPEC-27).
+    let mut sec_i: usize = 0;
+    while sec_i < obj.sections_len {
+        let sec: *mut Section = objmodel_get_section_mut(mut_view(*obj), SectionId { v: (sec_i + 1) as u32 });
+        sec_i = sec_i + 1;
+        if (sec as usize) == 0 || (unsafe { (*sec).name_len }) != 7 {
+            continue;
+        }
+        let sname = StrView { ptr: unsafe { (*sec).name }, len: 7 };
+        let want: StrView = pipe_detail_str_to_sv(".axmeta");
+        if !sv_eq(view(sname), view(want)) {
+            continue;
+        }
+        let raw: *const u8 = unsafe { (*sec).bytes } as *const u8;
+        let raw_len: usize = unsafe { (*sec).bytes_len };
+        if raw_len < 24 || (raw as usize) == 0 {
+            return false;
+        }
+        if (unsafe { *raw }) != 65u8 || (unsafe { *(raw + 1) }) != 88u8 ||
+           (unsafe { *(raw + 2) }) != 77u8 || (unsafe { *(raw + 3) }) != 49u8 {
+            return false;
+        }
+        let obj_nlen: usize = lm_read_u32_le(raw, 12) as usize;
+        let trip_len: usize = lm_read_u32_le(raw, 16) as usize;
+        let num_entries: usize = lm_read_u32_le(raw, 20) as usize;
+        if 24 + obj_nlen + trip_len > raw_len {
+            return false;
+        }
+        let mut pos: usize = 24 + obj_nlen + trip_len;
+        let mut ei: usize = 0;
+        while ei < num_entries {
+            if pos + 40 > raw_len {
+                return false;
+            }
+            let eptr: *const u8 = unsafe { raw + pos };
+            let sym_len: usize = lm_read_u32_le(eptr, 0) as usize;
+            let dem_len: usize = lm_read_u32_le(eptr, 4) as usize;
+            let sig_len: usize = lm_read_u32_le(eptr, 8) as usize;
+            let rfn_len: usize = lm_read_u32_le(eptr, 12) as usize;
+            let entry_kind: u8 = unsafe { *(eptr + 16) };
+            let binding: u8 = unsafe { *(eptr + 17) };
+            let str_total: usize = sym_len + dem_len + sig_len + rfn_len;
+            if pos + 40 + str_total > raw_len {
+                return false;
+            }
+            if entry_kind == 0u8 && sym_len > 0 {
+                let mut sid = SymbolId { v: 0u32 };
+                let name_ptr: *const u8 = unsafe { eptr + 40 };
+                let mut slot2: usize = pipe_bytes_hash(name_ptr, sym_len) & def_mask;
+                while true {
+                    let cur_v2: u32 = unsafe { *pipe_u32_at(def_tab, slot2) };
+                    if cur_v2 == 0u32 {
+                        break;
+                    }
+                    let cur_sym2: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, (cur_v2 - 1u32) as usize) };
+                    let cur_sv2 = StrView { ptr: unsafe { (*cur_sym2).name }, len: unsafe { (*cur_sym2).name_len } };
+                    let want_sv = StrView { ptr: name_ptr, len: sym_len };
+                    if sv_eq(view(cur_sv2), view(want_sv)) {
+                        sid = SymbolId { v: cur_v2 };
+                        break;
+                    }
+                    slot2 = (slot2 + 1) & def_mask;
+                }
+                if sid.v != 0u32 {
+                    let dsym: *mut ObjSymbol = unsafe { pipe_obj_symbol_at(obj.symbols, (sid.v - 1u32) as usize) };
+                    if (unsafe { (*dsym).linkage }) == SYM_GLOBAL && (unsafe { (*dsym).section_id.v }) != 0u32 {
+                        if binding == 1u8 {
+                            lm_weak_add(weak, mut_view(count), sid);
+                        } else {
+                            // Strong user definition: never weak by name (T659c).
+                            let mut wi: usize = 0;
+                            while wi < count {
+                                let cur: SymbolId = unsafe { *(((weak as usize) + opts_mul_usize(wi, size_of<SymbolId>())) as *const SymbolId) };
+                                if cur.v == sid.v {
+                                    count = count - 1;
+                                    let last: SymbolId = unsafe { *(((weak as usize) + opts_mul_usize(count, size_of<SymbolId>())) as *const SymbolId) };
+                                    unsafe { *(((weak as usize) + opts_mul_usize(wi, size_of<SymbolId>())) as *mut SymbolId) = last; }
+                                    break;
+                                }
+                                wi = wi + 1;
+                            }
+                        }
+                    }
+                }
+            }
+            pos = pos + 40 + str_total;
+            ei = ei + 1;
+        }
+    }
+    *weak_out = weak;
+    *count_out = count;
+    true
+}
+
 // Spawns an isolated child process of the current compiler executable with `AXIOM_LM_UNIT_IDX=<ui>`
 // so the OS reclaims 100% of per-unit heap allocations (including typeck tables) when the unit finishes.
 fn lm_spawn_unit_child(
@@ -3442,6 +3747,27 @@ fn driver_build_low_memory_per_module(
             ui0 = ui0 + 1;
         }
 
+        // T651q: on Linux the parent link below cannot honour `@link` libs or
+        // COFF inputs; fall through to the single-process path, which owns
+        // those diagnostics, instead of silently dropping them.
+        if ctx.target.os == TARGET_OS_LINUX && attr_lib_count > 0 {
+            pipe_poison_and_destroy_arena(mut_view(link_arena), poison);
+            pipe_poison_and_destroy_arena(mut_view(lm_arena), poison);
+            return false;
+        }
+        if ctx.target.os == TARGET_OS_LINUX {
+            let mut xpi: usize = 1;
+            while xpi < dopts.pos_argc {
+                let xarg = sv_slot_get(dopts.pos_args as *const StrView, xpi);
+                if sv_is_obj_or_archive(view(xarg)) && !linux_is_elf_obj_or_archive(view(xarg)) {
+                    pipe_poison_and_destroy_arena(mut_view(link_arena), poison);
+                    pipe_poison_and_destroy_arena(mut_view(lm_arena), poison);
+                    return false;
+                }
+                xpi = xpi + 1;
+            }
+        }
+
         // Release all source texts before spawning child processes.
         pipe_poison_and_destroy_arena(mut_view(lm_arena), poison);
 
@@ -3497,7 +3823,71 @@ fn driver_build_low_memory_per_module(
             let stack_res: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 1048576u32);
             let guard_cf_exe = (hardening_flags & HARDEN_CET) != 0u32;
             let sink_ptr = unsafe { ptr_from_mut(mut_view(ctx.sess.diag_sink)) };
-            if !pe_link_multi_objs_and_libs_to_file_hardened(
+            if ctx.target.os == TARGET_OS_LINUX {
+                // T651q: unit children wrote ELF objects; link them (plus any
+                // user `.o`/`.a` inputs and `-L`/`-l` archives) through the
+                // same Linux linker as the single-process path, with an empty
+                // ObjModel as the first input.
+                let mut lx_extra_count: usize = 0;
+                let mut xci: usize = 1;
+                while xci < dopts.pos_argc {
+                    let xarg = sv_slot_get(dopts.pos_args as *const StrView, xci);
+                    if linux_is_elf_obj_or_archive(view(xarg)) {
+                        lx_extra_count = lx_extra_count + 1;
+                    }
+                    xci = xci + 1;
+                }
+                let lx_extras = arena_alloc_raw(
+                    mut_view(link_arena),
+                    opts_mul_usize(unit_count + lx_extra_count + 1, size_of<StrView>()),
+                    align_of<StrView>()
+                ) as *mut StrView;
+                let mut lx_n: usize = 0;
+                let mut lui: usize = 0;
+                while lui < unit_count {
+                    let op = sv_slot_get(temp_obj_svs as *const StrView, lui);
+                    sv_slot_set(lx_extras, lx_n, view(op));
+                    lx_n = lx_n + 1;
+                    lui = lui + 1;
+                }
+                let mut lpi: usize = 1;
+                while lpi < dopts.pos_argc {
+                    let larg = sv_slot_get(dopts.pos_args as *const StrView, lpi);
+                    if linux_is_elf_obj_or_archive(view(larg)) {
+                        sv_slot_set(lx_extras, lx_n, view(larg));
+                        lx_n = lx_n + 1;
+                    }
+                    lpi = lpi + 1;
+                }
+                let linux_stack: u32 = driver_parse_u32_decimal(view(dopts.stack_reserve), 0u32);
+                let mut empty_obj = objmodel_new();
+                let mut img_buf = coff_buf_with_capacity(0);
+                if !linux_link_with_inputs(
+                    mut_view(empty_obj),
+                    mut_view(link_arena),
+                    lx_extras as *const StrView,
+                    lx_n,
+                    dopts.lib_dirs as *const StrView,
+                    dopts.lib_dir_count,
+                    dopts.lib_names as *const StrView,
+                    dopts.lib_name_count,
+                    0 as *const u8,
+                    false,
+                    linux_stack as u64,
+                    false,
+                    false,
+                    false,
+                    0 as *const u8,
+                    mut_view(img_buf),
+                    sink_ptr
+                ) {
+                    rc = AX_EXIT_DIAG;
+                } else if !linux_write_image(view(img_buf), view(out_path_link), mut_view(ctx.sess.diag_sink)) {
+                    rc = AX_EXIT_DIAG;
+                }
+                coff_buf_free(mut_view(img_buf));
+                objmodel_free(mut_view(empty_obj));
+            } else if !pe_link_multi_objs_and_libs_to_file_hardened(
                 0 as *const ObjModel,
                 0 as *const *const u8,
                 0 as *const usize,
@@ -3796,7 +4186,26 @@ fn driver_build_low_memory_per_module(
                 let obj_path = lm_make_temp_obj_path(mut_view(lm_arena), view(out_path), ui);
                 sv_slot_set(temp_obj_svs, ui, view(obj_path));
                 let mut obj_buf = coff_buf_with_capacity(1024);
-                if !pipe_model_to_coff(unsafe { mut_view(*uctx_ptr) }, view(mod_obj), mut_view(obj_buf)) {
+                // T651q: a Linux unit is an ELF object for the parent link, with
+                // its weak definitions marked `STB_WEAK` (see `lm_elf_weak_syms`).
+                let mut obj_emit_ok: bool = false;
+                if ctx.target.os == TARGET_OS_LINUX {
+                    let mut weak_syms: *mut SymbolId = 0 as *mut SymbolId;
+                    let mut weak_count: usize = 0;
+                    if lm_elf_weak_syms(mut_view(lm_arena), view(mod_obj), mut_view(weak_syms), mut_view(weak_count)) {
+                        obj_emit_ok = elf_obj_write_to_buf_ext(
+                            view(mod_obj),
+                            weak_syms as *const SymbolId,
+                            weak_count,
+                            0 as *const ElfGroupSpec,
+                            0,
+                            mut_view(obj_buf)
+                        );
+                    }
+                } else {
+                    obj_emit_ok = pipe_model_to_coff(unsafe { mut_view(*uctx_ptr) }, view(mod_obj), mut_view(obj_buf));
+                }
+                if !obj_emit_ok {
                     rc = AX_EXIT_DIAG;
                 } else if !pe_write_buf_to_path_bytes(view(obj_buf), obj_path.ptr, obj_path.len) {
                     pipe_report_io_write_failed(unsafe { mut_view(*uctx_ptr) }, view(obj_path));
@@ -3963,7 +4372,12 @@ pub fn driver_execute_build_into_ctx(
        !sv_ends_with_mir(view(dopts.input_file)) &&
        dopts.emit_kind != EMIT_OBJ &&
        dopts.format_kind != FORMAT_BIN &&
-       ctx.target.os != TARGET_OS_LINUX &&
+       // T651q: the per-module path links Linux units as ELF objects; PIE /
+       // lazy binding and `--panic unwind` keep the single-process path,
+       // which owns those checks and diagnostics.
+       !dopts.pie && !dopts.lazy_plt &&
+       (ctx.target.os != TARGET_OS_LINUX || ctx.eff_panic_strategy == PANIC_STRATEGY_ABORT) &&
+       (ctx.target.os != TARGET_OS_LINUX || (driver_hardening_flags(dopts) & HARDEN_STACK_PROTECTOR) == 0u32) &&
        (!dopts.has_explicit_kind || dopts.artifact_kind == ARTIFACT_EXE) {
         let mut lm_rc: i32 = AX_EXIT_OK;
         if driver_build_low_memory_per_module(mut_view(*ctx), dopts, mut_view(*out_buf), mut_view(*err_buf), mut_view(lm_rc)) {
@@ -4522,6 +4936,11 @@ pub fn driver_execute_build_into_ctx(
                         }
                         lxi = lxi + 1;
                     }
+                    let dyn_soname: *const u8 = if eff_kind == ARTIFACT_DLL {
+                        pipe_linux_soname_in_arena(mut_view(ctx.backend_arena), view(out_path))
+                    } else {
+                        0 as *const u8
+                    };
                     if !linux_link_with_inputs(
                         mut_view(obj),
                         mut_view(ctx.backend_arena),
@@ -4537,7 +4956,7 @@ pub fn driver_execute_build_into_ctx(
                         dopts.pie,
                         eff_kind == ARTIFACT_DLL,
                         dopts.lazy_plt,
-                        0 as *const u8,
+                        dyn_soname,
                         mut_view(pe_buf),
                         sink_ptr
                     ) {
