@@ -35,6 +35,13 @@ Nothing was imported: T558y blocks the whole chain from T558o on. Compiler for t
 - **T660** (`895bd51e`, tests only; read, not run): `libc_interop.py` writes `libc-ok` with `puts` and never looks for it, so the lost
   output of T659 passes there too. Added to T659a.
 
+## Third scan: T663z, T663a, T664a, T664
+- **T663z**: right; no case of `ui/linux_target` was dropped. CI of `muse` green at `a43c89ff`.
+- **T663a**: right, 603 forms agree with GNU `as` (`fcmp` with zero is a separate function now).
+- **T664a**: 27 of 87 new vector words differ: `zip/uzp/trn` read the wrong register for an even first source, `.2d` forms are
+  missing, and the PAC order is wrong in the plan. Task T664b (priority 0) with the script. Not wired into a build yet.
+- **T664** (tests only; read, not run): says honestly what it cannot check (`NOT-CHECKED`); its first leg misses the vector encoders.
+
 ## Checks of the `main` fix
 - Seeded build: fixed point `f1ab3f13066e7929`. `axiom0 build` of the bundle: rc 0.
 - Broad pass: TOTAL 10936, PASS 10912, FAIL 0, SKIP 24 (now with `selfhost/link`, `selfhost/obj_link_driver`, `selfhost/driver`).
@@ -49,4 +56,5 @@ Nothing was imported: T558y blocks the whole chain from T558o on. Compiler for t
 Chưa nhập gì vào `main` vì T558x còn lỗi: hai closure ghi lại hai thành viên của cùng một biến thì mất một lượt drop, kể cả khi
 không có panic (task T558y). T659 mất dữ liệu `puts` khi stdout là ống dẫn và không báo ký hiệu hay thư viện sai (T659a). T663 sai
 54 trên 603 mã lệnh so với assembler thật (T663a). T678a đạt.
+T663a đã sửa đúng; T664a lại sai thanh ghi nguồn ở `zip/uzp/trn` (T664b).
 CI của `main` đỏ vì runtime Windows không dành trước stack để xử lý tràn stack. Đã sửa cho luồng chính và luồng phụ, kèm hai phép thử.
