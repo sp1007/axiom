@@ -57,10 +57,11 @@ def main():
     so = s.build("greet.ax", GREET, "libgreet.so", ["--kind", "dll"])
     elf = parse_elf(so)
     s.check(elf["e_type"] == 3, ".so e_type != ET_DYN")
-    if DT_SONAME in elf["dynamic"]:
-        s.cases += 1
-    else:
-        s.finding("DT_SONAME absent in Axiom .so (AXS-ELFD-004)")
+    s.check(DT_SONAME in elf["dynamic"],
+            "DT_SONAME absent in Axiom .so (AXS-ELFD-004)")
+    dyn = s.readelf(so, ["-d", "-W"])
+    s.check("Library soname: [libgreet.so]" in dyn,
+            "DT_SONAME != libgreet.so (AXS-ELFD-004):\n" + dyn)
     syms = s.readelf(so, ["--dyn-syms", "-W"])
     s.check("greet_add" in syms and "greet_mul" in syms, "exports missing from .dynsym")
     for line in syms.splitlines():

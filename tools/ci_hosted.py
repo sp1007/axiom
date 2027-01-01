@@ -29,7 +29,13 @@ error of the list, reported by --check):
     exclude: lines                   ids named in the list (measured heavy: --check reports an id whose recorded
                                      duration exceeds --heavy-s seconds and is not listed, when durations.json exists)
     host tools                       `skip-unless: tool <x>` tests, and `cmd:` tests whose script mentions GNU ld/gcc/
-                                     clang/objdump/WSL/QEMU (tools a hosted runner does not give the test)
+                                     clang/objdump/WSL/QEMU (tools a hosted runner does not give the test). Group and
+                                     smoke expansion stays that conservative on every platform, so relaxing a tool
+                                     never pulls in unmeasured ids; an explicitly named `always:`/`id:` test is the
+                                     measured decision, and on Linux it may use the ubuntu runner's own tools
+                                     (gcc/clang/readelf/objdump/ld/as/ar/objcopy) and tools its script guards with
+                                     `which(...)`/`linux_tool(...)` (an optional leg that reports NOT-CHECKED when
+                                     absent, e.g. qemu-aarch64). WSL/QEMU/MinGW/`*.exe` tools stay excluded.
     non-host target                  a `target:` directive naming another OS/arch (on Windows: linux/elf/...;
                                      on Linux: windows/win64/pe/coff/...)
     axiom0-internal                  `requires: axiom0-internal` (they test the C axiom0, not the compiler under test)
@@ -64,6 +70,8 @@ DEFAULT_BOUND_MIN = 60.0
 DEFAULT_HEAVY_S = 120.0
 
 # Host tools a hosted runner gives a test no guarantee about (GNU binutils/GCC/Clang, WSL, QEMU).
+# The ubuntu-latest Linux runner does provide these; they are allowed only for explicitly named ids (see above).
+LINUX_RUNNER_TOOLS = frozenset(("gcc", "clang", "readelf", "objdump", "ld", "as", "ar", "objcopy"))
 HOST_TOOL_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:wsl(?:\.exe)?|qemu[-_a-z0-9]*|objdump(?:\.exe)?|gcc(?:\.exe)?|clang(?:\+\+)?(?:\.exe)?"
     r"|x86_64-w64-mingw32[-a-z0-9]*|readelf|ld\.lld|lld-link)(?![A-Za-z0-9_-])", re.I)
@@ -71,6 +79,8 @@ HOST_TOOL_RE = re.compile(
 LD_COMMAND_RE = re.compile(r"""(?:["']|which\(|^\s*)(?:ld|ld\.exe)["'\s)]""", re.M)
 NON_WINDOWS_TARGET_RE = re.compile(r"linux|elf|aarch64|arm64|riscv|wasm|darwin|macos|qemu", re.I)
 NON_LINUX_TARGET_RE = re.compile(r"\b(?:windows|win64|pe|coff|aarch64|arm64|riscv|wasm|darwin|macos|qemu)\b", re.I)
+# An availability guard in an oracle script: the leg using that tool is optional (NOT-CHECKED when absent).
+TOOL_GUARD_RE = re.compile(r"""(?:which|linux_tool)\(\s*["']([A-Za-z0-9_.-]+)["']""")
 SCRIPT_TOKEN_RE = re.compile(r"[\w{}./-]+\.(?:py|sh|ps1)\b")
 
 
@@ -165,17 +175,54 @@ def script_texts(test):
     return texts
 
 
-def mentions_host_tool(texts):
+def tool_family(name):
+    """Normalize a mentioned tool name to its family (`qemu-aarch64` -> `qemu`, `clang++` -> `clang`).
+
+    A `.exe` name keeps its suffix: `objdump.exe` is not the Linux runner's objdump."""
+    n = name.lower()
+    if n.endswith(".exe"):
+        return n
+    if n.startswith("qemu"):
+        return "qemu"
+    if "mingw" in n:
+        return "mingw"
+    if n.startswith("clang"):
+        return "clang"
+    if n.startswith("gcc"):
+        return "gcc"
+    return n
+
+
+def host_tools_mentioned(texts):
+    """Host-tool families a test script mentions (comment lines dropped: prose must not exclude a test)."""
+    tools = set()
     for t in texts:
-        # drop `#`/`//` comment lines: prose such as "no GNU ld here" must not exclude a test
         body = "\n".join(l for l in t.splitlines() if not l.lstrip().startswith(("#", "//")))
-        if HOST_TOOL_RE.search(body) or LD_COMMAND_RE.search(body):
-            return True
-    return False
+        tools.update(tool_family(m.group(0)) for m in HOST_TOOL_RE.finditer(body))
+        if LD_COMMAND_RE.search(body):
+            tools.add("ld")
+    return tools
 
 
-def exclusion(test, baseline, smoke_ids, listed_excludes=(), platform="windows"):
-    """Reason why the id may not run on the hosted runner, or None."""
+def host_tools_guarded(texts):
+    """Tool families whose use the script guards with `which(...)`/`linux_tool(...)` (optional legs)."""
+    tools = set()
+    for t in texts:
+        body = "\n".join(l for l in t.splitlines() if not l.lstrip().startswith(("#", "//")))
+        tools.update(tool_family(m.group(1)) for m in TOOL_GUARD_RE.finditer(body))
+    return tools
+
+
+def mentions_host_tool(texts):
+    return bool(host_tools_mentioned(texts))
+
+
+def exclusion(test, baseline, smoke_ids, listed_excludes=(), platform="windows", explicit=False):
+    """Reason why the id may not run on the hosted runner, or None.
+
+    `explicit` is an `always:`/`id:` line naming this test: on Linux such a test may use the runner's
+    own tools and availability-guarded optional legs. Group/smoke expansion (`explicit=False`) keeps
+    the conservative host-tool exclusion on every platform, so no unmeasured id is pulled in."""
     tid = test.id
     if tid.startswith("perf/"):
         return "perf/**"
@@ -192,12 +239,19 @@ def exclusion(test, baseline, smoke_ids, listed_excludes=(), platform="windows")
             return "non-linux target"
         if platform != "linux" and NON_WINDOWS_TARGET_RE.search(test.target):
             return "non-windows target"
+    runner_tools = LINUX_RUNNER_TOOLS if (explicit and platform == "linux") else frozenset()
     for what, name in test.skip_unless:
-        if what == "tool":
+        if what == "tool" and tool_family(name) not in runner_tools:
             return "host tool %s" % name
     if test.kind == "exec" or test.dirs.get("cmd"):
-        if mentions_host_tool(script_texts(test)):
-            return "host tool (GNU ld/gcc/clang/objdump/WSL/QEMU)"
+        texts = script_texts(test)
+        mentioned = host_tools_mentioned(texts)
+        if mentioned:
+            if not runner_tools:
+                return "host tool (GNU ld/gcc/clang/objdump/WSL/QEMU)"
+            unavailable = sorted(mentioned - runner_tools - host_tools_guarded(texts))
+            if unavailable:
+                return "host tool %s (not on the Linux runner, unguarded)" % "/".join(unavailable)
     return None
 
 
@@ -247,8 +301,8 @@ def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, a
         if tid not in by_id:
             sel.problems.append("%s: line %d: exclude of unknown test id %s" % (list_label, ln, tid))
 
-    def excl(tid):
-        return exclusion(by_id[tid], baseline, smoke_ids, listed_excludes, platform=platform)
+    def excl(tid, explicit=False):
+        return exclusion(by_id[tid], baseline, smoke_ids, listed_excludes, platform=platform, explicit=explicit)
 
     # explicit ids: must exist and must not be excluded (a list error, not a silent drop)
     for kind, entries in (("always", cl.always), ("id", cl.ids)):
@@ -256,7 +310,7 @@ def select_ids(root, tests, durations, cl, baseline, heavy_s, jobs, bound_min, a
             if tid not in by_id:
                 sel.problems.append("%s: line %d: unknown test id %s" % (list_label, ln, tid))
                 continue
-            why = excl(tid)
+            why = excl(tid, explicit=True)
             if why:
                 sel.problems.append("%s: line %d: %s %s is excluded by rule `%s`" % (list_label, ln, kind, tid, why))
                 continue
