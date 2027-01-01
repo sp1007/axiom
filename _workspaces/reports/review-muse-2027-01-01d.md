@@ -22,3 +22,11 @@ the task file of T659b from the board.
 ## Tóm tắt
 Chưa nhập T651q. Tốc độ và bộ nhớ đạt (1,4 lần, 334 MB), nhưng trên Linux `--low-memory` không build được chương trình nhiều module
 có dùng heap, trong khi `main` build được. Mở T659c (ưu tiên 0) kèm phép thử, và T659d cho hai lỗi cũ.
+
+## Addendum 14:55 — red Windows CI of `d8bcd71f`
+The failed test is `run/closure_refill/unwind_gen.ax [interp]`. It fails at random, also with the compiler of `main`, which the import
+of T558o brought in and the review did not notice. The cause is older and wider: a closure that borrows a generator local lives across
+`yield` and reads a dead stack frame; the simplest counter prints `11 78 78` natively. T563c (priority 0, `ci_fix`) holds it.
+
+CI Windows đỏ không do T651q. Nguyên nhân là lỗi có sẵn trên `main`: closure mượn biến cục bộ của generator qua `yield` thì đọc vùng
+stack đã chết. Mở T563c (ưu tiên 0).
