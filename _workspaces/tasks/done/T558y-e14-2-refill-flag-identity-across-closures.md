@@ -8,13 +8,13 @@ model: opus
 gate_model: opus
 depends: [T558x]
 priority: 0
-status: doing
+status: done
 attempts: 1
 paths: [compiler/mir/drop.ax, compiler/own/unsafe.ax, tests/run/closure_refill]
 spec: [spec/SPEC-54-panic-unwinding.md]
 covers: []
 started: 2027-01-01 01:06:51
-agent: T558y-impl
+finished: 2027-01-01 03:28:37
 ---
 # T558y — E14.2 — Closures that refill members of one variable share or split their drop flags
 
@@ -70,3 +70,4 @@ owner; if they stay refused, refuse with the ordinary ownership error that names
 ## Log
 - 2027-01-01 created by the review of Claude
 - 2027-01-01 01:06:51 started (attempt 1) T558y-impl
+- 2027-01-01 03:28:37 accepted by QA -> done

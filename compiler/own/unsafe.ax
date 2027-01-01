@@ -250,6 +250,9 @@ use compiler.mir.mir.mir_op_at
 use compiler.traits.mono.MonoEngine
 use compiler.mir.builder.mir_build_fn_subst
 use compiler.mir.drop.drop_needs_cache_reset
+use compiler.mir.drop.drop_refill_flag_active
+use compiler.mir.drop.drop_refill_flag_conflict
+use compiler.mir.drop.drop_refill_flag_sym
 use compiler.own.init.own_capture_moves
 use compiler.traits.solver.satisfies_bound
 use compiler.mir.mir.MirTerminator
@@ -9740,23 +9743,14 @@ fn capture_sync_dups(env: view<CaptureEnv>, sink: mut_view<DiagSink>, src: *cons
 // T558o: a capture refilled on every normal path but empty if a panic lands between the move and
 // the refill (`MOVED_BY_PANIC`) gets a hidden flag capture under `--panic unwind`: an extra
 // `mut_view<bool>` capture appended after the real captures, pointing at the owner's drop flag
-// for the captured place. Its symbol is the owner's symbol with the top bit set; the MIR builder
+// for the captured place. T558y: its symbol is the top bit OR the index of the place's entry
+// in the refill flag table next to the type interner (`drop_refill_flag_sym` in mir/drop.ax),
+// keyed by (owner symbol, projection chain), so every closure refilling the same place shares
+// one flag local and different places never do, whatever the owner symbol. The MIR builder
 // resolves it to the flag local (or, in a nested closure, to the enclosing flag capture), and
 // drop elaboration adopts that local as the place's drop flag. The closure body clears it before
 // the move, re-arms it on the refill, and panics at entry when it is clear (the closure counts
 // as used up after a caught panic; SPEC-54 says nothing about this case).
-fn refill_flag_sym(owner_v: u32, place_hash: u32) -> u32 {
-    // T558x: one flag per guarded place. A single guarded place keeps the plain
-    // owner|top-bit symbol; several places of one variable each get a symbol carrying a
-    // 15-bit hash of the projection chain above the owner's low 16 bits, so two closures
-    // refilling the same place share one flag local and different places never do
-    // (hash collisions among one closure's places are refused in refill_apply_cand).
-    if place_hash == 0u32 {
-        owner_v | 0x80000000u32
-    } else {
-        0x80000000u32 | (place_hash << 16) | owner_v
-    }
-}
 
 fn capture_flag_index(t: *const AxType, want: u32) -> usize {
     let n = unsafe { (*t).capture_count };
@@ -10222,25 +10216,15 @@ fn capture_propagate_flag(env: view<CaptureEnv>, sink: mut_view<DiagSink>, inner
 // T558x: the distinct places of one captured variable a closure refills, as projection
 // chains (field name ids / tuple indices) rooted at the owner symbol, in scan order.
 // One hidden flag guards each place; overlapping places (one a prefix of another),
-// more than 16 places, a chain deeper than 32, or a hash collision between distinct
-// places cannot be guarded and the refill form is refused (capture stays CAP_MOVE).
+// more than 16 places, or a chain deeper than 32 cannot be guarded and the refill form
+// is refused (capture stays CAP_MOVE). T558y: the same refusal covers a place that
+// overlaps a place another applied closure refills (`drop_refill_flag_conflict`).
 struct RefillPlaces {
     owner_v: u32,
     count: usize,
     bad: bool,
     lens: [16]usize,
     elems: [512]u32,
-}
-
-fn refill_place_hash(elems: *const u32, start: usize, len: usize) -> u32 {
-    let mut h: u64 = 2166136261u64;
-    let mut i: usize = 0;
-    while i < len {
-        h = ((h ^ ((unsafe { *(elems + (start + i)) }) as u64)) * 16777619u64) & 0xffffffffu64;
-        i = i + 1;
-    }
-    let v = ((h >> 16) & 0x7fffu64) as u32;
-    if v == 0u32 { 1u32 } else { v }
 }
 
 fn refill_places_add(ctx: mut_view<RefillPlaces>, left: *const HirExpr) {
@@ -10380,23 +10364,6 @@ fn refill_scan_places(t: *mut AxType, owner_v: u32) -> RefillPlaces {
     if (def as usize) != 0 && (unsafe { (*def).body as usize }) != 0 {
         refill_places_block(mut_view(ctx), unsafe { (*def).body as *const HirBlock }, 0);
     }
-    if ctx.count > 1 {
-        if owner_v >= 65536u32 {
-            ctx.bad = true;
-        }
-        let mut a: usize = 0;
-        while a < ctx.count {
-            let ha = refill_place_hash(unsafe { address_of(ctx.elems[0]) }, a * 32, ctx.lens[a]);
-            let mut b: usize = a + 1;
-            while b < ctx.count {
-                if refill_place_hash(unsafe { address_of(ctx.elems[0]) }, b * 32, ctx.lens[b]) == ha {
-                    ctx.bad = true;
-                }
-                b = b + 1;
-            }
-            a = a + 1;
-        }
-    }
     ctx
 }
 
@@ -10424,35 +10391,59 @@ fn refill_apply_cand(
             } else {
                 RefillPlaces { owner_v: owner_v, count: 0, bad: false, lens: [0; 16], elems: [0u32; 512] }
             };
-            if to_view && places.bad {
+            let np = if places.count == 0 { 1 } else { places.count };
+            if to_view && fl == 2u8 {
                 // Unguardable refill form: leave the capture CAP_MOVE so the ordinary
-                // move-out refusal reports it, as before T558o.
-                i = i + 1;
-                continue;
+                // move-out refusal reports it, as before T558o. T558y: that includes a
+                // place overlapping one another applied closure refills (whole variable
+                // here, a member there), which no pair of flags can describe.
+                let mut bad = places.bad;
+                let mut pi: usize = 0;
+                while pi < np && !bad {
+                    let elems_ptr: *const u32 = unsafe { address_of(places.elems[pi * 32]) };
+                    let len = if places.count == 0 { 0 } else { places.lens[pi] };
+                    if drop_refill_flag_conflict(unsafe { view(*env.thir) }, owner_v, elems_ptr, len) ||
+                       drop_refill_flag_sym(unsafe { view(*env.thir) }, owner_v, elems_ptr, len) == 0u32 {
+                        bad = true;
+                    }
+                    pi = pi + 1;
+                }
+                if bad {
+                    i = i + 1;
+                    continue;
+                }
             }
             capture_set_trial(env, mut_view(*sink), t, i, target);
             changed = true;
             if fl == 2u8 {
-                let np = if places.count == 0 { 1 } else { places.count };
                 let mut pi: usize = 0;
                 while pi < np {
-                    let hash = if places.count <= 1 {
-                        0u32
-                    } else {
-                        refill_place_hash(unsafe { address_of(places.elems[0]) }, pi * 32, places.lens[pi])
-                    };
-                    let flag_sym = refill_flag_sym(owner_v, hash);
-                    if to_view {
-                        capture_append_flag(env, t, flag_sym);
-                        if has_dup_defs {
-                            capture_flag_sync_dups(env, t, flag_sym, true);
-                        }
-                        capture_propagate_flag(env, mut_view(*sink), t, owner_v, flag_sym, has_dup_defs, true, cand as *mut RefillCand);
-                    } else {
-                        capture_propagate_flag(env, mut_view(*sink), t, owner_v, flag_sym, has_dup_defs, false, cand as *mut RefillCand);
-                        capture_remove_flag(env, t, flag_sym);
-                        if has_dup_defs {
-                            capture_flag_sync_dups(env, t, flag_sym, false);
+                    let elems_ptr: *const u32 = unsafe { address_of(places.elems[pi * 32]) };
+                    let len = if places.count == 0 { 0 } else { places.lens[pi] };
+                    // T558y: the table gives this place its one flag symbol, the same
+                    // in every closure refilling it, however many places each refills.
+                    let flag_sym = drop_refill_flag_sym(unsafe { view(*env.thir) }, owner_v, elems_ptr, len);
+                    if flag_sym != 0u32 {
+                        if to_view {
+                            let present = capture_flag_index(t as *const AxType, flag_sym) < (unsafe { (*t).capture_count });
+                            if !present {
+                                drop_refill_flag_active(unsafe { view(*env.thir) }, flag_sym, true);
+                            }
+                            capture_append_flag(env, t, flag_sym);
+                            if has_dup_defs {
+                                capture_flag_sync_dups(env, t, flag_sym, true);
+                            }
+                            capture_propagate_flag(env, mut_view(*sink), t, owner_v, flag_sym, has_dup_defs, true, cand as *mut RefillCand);
+                        } else {
+                            let present = capture_flag_index(t as *const AxType, flag_sym) < (unsafe { (*t).capture_count });
+                            capture_propagate_flag(env, mut_view(*sink), t, owner_v, flag_sym, has_dup_defs, false, cand as *mut RefillCand);
+                            capture_remove_flag(env, t, flag_sym);
+                            if has_dup_defs {
+                                capture_flag_sync_dups(env, t, flag_sym, false);
+                            }
+                            if present {
+                                drop_refill_flag_active(unsafe { view(*env.thir) }, flag_sym, false);
+                            }
                         }
                     }
                     pi = pi + 1;
