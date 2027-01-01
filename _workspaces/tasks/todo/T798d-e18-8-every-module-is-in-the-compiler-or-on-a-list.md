@@ -1,6 +1,6 @@
 ---
 id: T798d
-title: E18.8 — Every compiler module is in `axiomc` or on a list with a task: about 154,000 of 446,000 lines are not
+title: E18.8 — Every compiler module is in `axiomc` or on a list with a task: 154,000 of 450,000 lines are not
 phase: P18-compiler-architecture-2-0
 owner: axiom-architect
 reviewer: axiom-qa
@@ -19,7 +19,7 @@ covers: [REQ-OPT-292]
 
 ## Goal
 Tasks were accepted because their modules pass tests as separate programs, although nothing in `axiomc` calls them. `axiomc fmt`, `lsp`, `doc`, `test`, `pkg`, `abi`, `sdk`, `trust`, `workspace`, `refactor` and `explain` all end with `unknown command` (tried 2027-01-01), and the program still calls itself `axiom0` there.
-The gates of P15, P18 and P19 are closed. The measurement is by function names (`measure.py` beside the list), so it is an estimate.
+The gates of P15, P18 and P19 are closed. Measured with `measure.py` beside the list: the module list of the build, and the functions in the built source. By the phase of the task that added the file: P15 66,200 lines, P18 29,700, P19 27,800, P20 22,300, P16 7,200 (back ends in work), others 1,000. All those tasks are `done`.
 
 ## Scope
 - `tools/reachcheck.py`: from `compiler/main.ax` (or the root of the build) follow `use` to all modules, and compare with the files under `compiler/`. A module that is not reached must stand in `tools/reachcheck.allow` with a task id that is not `done`. Anything else is an error. In CI and in the task gate.
