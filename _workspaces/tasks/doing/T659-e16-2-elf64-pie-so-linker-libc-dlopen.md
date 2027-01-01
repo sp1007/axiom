@@ -10,7 +10,7 @@ depends: [T313, T651, T658]
 priority: 102
 status: doing
 attempts: 1
-paths: [compiler/link/elf_dyn, std/sys/linux_dl, tests/run/linux_dyn, tests/selfhost/link, compiler/obj/elf_dyn, compiler/target/x64/pic, tests/obj/elf_dyn, tests/selfhost/obj, compiler/driver, tests/selfhost/driver, tests/perf/memory]
+paths: [compiler/link/elf_dyn, std/sys/linux_dl, tests/run/linux_dyn, tests/selfhost/link, compiler/obj/elf_dyn, compiler/target/x64/pic, tests/obj/elf_dyn, tests/selfhost/obj, compiler/driver, tests/selfhost/driver, tests/perf/memory, tests/ui/linux_c_abi, tests/run/linux_c_abi]
 spec: [spec/SPEC-82-linux-elf-dynamic.md, 0164, 0197, 0217, tasks/0369, tasks/0563]
 covers: [REQ-TGT-182, REQ-TGT-183, REQ-TGT-184, REQ-TGT-307, REQ-TGT-308]
 started: 2026-12-31 20:30:28
