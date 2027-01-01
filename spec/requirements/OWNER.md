@@ -27,6 +27,8 @@ New owner requirements are appended here with the next id.
 
 | REQ-OWNER-015 | targets | v1-full | Axiom development can move to Linux Ubuntu x86-64 as early as possible: `axiomc` makes executable files that run on Ubuntu, and `axiomc` itself runs on Ubuntu, compiles itself there, and gives the same output as on Windows. After cloning the repository on Ubuntu, the same commands as on Windows build the compiler, run the tests and handle tasks, with no extra knowledge needed. This work comes before other work that does not repair memory safety or silently wrong code | owner 2026-12-23 ("tôi muốn ưu tiên task tạo file chạy, bộ biên dịch chạy được trên linux ubuntu để tiếp tục phát coding trên linux") | T066a, T066b, T651, T651a, T651b, T651c, T651d, T651e, T651f, T651g, T651h, T651i, T651j, T651k, T652 |
 
+| REQ-OWNER-016 | gui | post-v1 | The GUI library gives users the greatest possible freedom to customise: nothing that the library draws is closed to change, for the developer of an application and for its end user (layout, theme, parts of widgets, own widgets, commands, keys). At the least, the 16 reference screens of Agent Painter (`D:\projects\agent_painter\docs\base\designs\mockups`) and the 3 EON OS desktop screens (`D:\projects\os`) can be built with it | owner 2027-01-01; ADR-0071 | EPIC(E24.2) |
+
 Note: rows referencing tasks will be completed with `covers:` entries by T111.
 
 Status note 2026-10-01 (audit 2026-09-30, ADR-0002..0006): no owner requirement was dropped,

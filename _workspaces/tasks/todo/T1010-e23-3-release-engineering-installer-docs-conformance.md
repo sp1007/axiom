@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: sonnet
-depends: [T223, T311, T312, T313, T314, T315, T316, T317, T318, T319, T320, T321, T322, T1008, T1009]
+depends: [T223, T311, T312, T313, T314, T315a, T316, T317, T318a, T319a, T320, T321, T322, T1008, T1009]
 priority: 241
 status: todo
 attempts: 0

@@ -38,5 +38,6 @@ the roadmap is invented.
 - Implementing anything; tasks of other phases.
 
 ## Notes
+- E24.2 (GUI): direction, order of work and acceptance are fixed in ADR-0071 (REQ-OWNER-016).
 - Critical board task (priority < 10): runs alone.
 - DEFERRED: post-v1 ecosystem. Starts only when the project owner explicitly schedules it (`taskctl.py unblock T224`). The autopilot must not unblock it.

@@ -106,11 +106,11 @@ P0 foundation+traceability → P1 kernel → P2 frontend → P3 semantic core (o
 | P12 numeric & SIMD | T450–T480 | T212 | T312 | P10 |
 | P13 low-level & security | T500–T535 | T213 | T313 | P10 |
 | P14 language completion: comptime 2.0, reflection, generators, dyn | T058, T550–T574 | T214 | T314 | P10 |
-| P15 optimizer 2.0 + regalloc | T063, T064, T600–T629 | T215 | T315 | P10 (E15.5 needs P12) |
+| P15 optimizer 2.0 + regalloc | T063, T064, T600–T629 | T215 | T315, again T315a | P10 (E15.5 needs P12) |
 | P16 targets & platforms | T066, T066a–T066c, T650–T699, T651a–T651p, T664a, T668a, T675a, T699a–T699k (E16.14, not gated) | T216 | T316 | P13 (except E16.9: P10, ADR-0068) |
 | P17 debugging & introspection | T068, T700–T734 | T217 | T317 | P16 |
-| P18 compiler architecture 2.0 + Windows artifact kinds | T067, T750–T776, T778–T790, T793–T795, T799, T799a–T799o (E18.8, gated by T313/T314/T316/T323) | T218 | T318 | P10 |
-| P19 developer tooling | T800–T819 | T219 | T319 | P18 |
+| P18 compiler architecture 2.0 + Windows artifact kinds | T067, T750–T776, T778–T790, T793–T795, T799, T799a–T799o (E18.8, gated by T313/T314/T316/T323) | T218 | T318, again T318a | P10 |
+| P19 developer tooling | T800–T819 | T219 | T319, again T319a | P18 |
 | P20 build & packages | T850–T881 | T220 | T320 | P16, P18 |
 | P21 std completion | T900–T949 | T221 | T321 | P11, P13 |
 | P22 GPU & heterogeneous | T950–T992 | T222 | T322 | P11, P12, P16, E21.6 |
@@ -206,7 +206,7 @@ Exit: freestanding program boots without std; UB/safety conformance suite.
   Src ADR-0036, T141 QA N3. *(T570–T572)*
 - **E14.6 Ownership soundness fixes** — defects found by the P14 gates: moves out of views and array elements, `match` on a
   view scrutinee, trait default bodies, operator results, own-stage time, tuple-struct patterns, const-generic arrays, associated types.
-  Src SPEC-10 SPEC-11 SPEC-50, ADR-0067, ADR-0069. *(T588–T599, T588a–T588c, T599a–T599h)*
+  Src SPEC-10 SPEC-11 SPEC-50, ADR-0067, ADR-0069. *(T588–T599, T588a–T588c, T599a–T599h, T599s, T599t)*
 Exit: derive(Debug/Eq/Hash/Serialize-style) implemented via reflection in std; generator tests.
 
 ### P15 — Optimizer 2.0
@@ -375,7 +375,8 @@ Application-domain libraries from the corpus, catalogued as `post-v1` requiremen
 extraction; `EPIC(E24.n)` in the catalogue). Planning task T224 and gate T324 are created
 **deferred** and only start when the project owner explicitly schedules them.
 - **E24.1 AI serving & agents** — model serving runtimes, agent frameworks.
-- **E24.2 GUI & windowing** — windowing, widgets, input, text rendering.
+- **E24.2 GUI & windowing** — windowing, widgets, input, text rendering; the user can customise everything that is drawn, and the 16 Agent Painter
+  screens and 3 EON OS desktop screens are the reference. Direction, order of work and acceptance: ADR-0071 (REQ-OWNER-016).
 - **E24.3 Audio & media** — audio graphs, codecs, media pipelines.
 - **E24.4 Graphics** — rendering engines and scene runtimes on top of P22.
 - **E24.5 Scientific computing & ML** — tensors, linear algebra, training runtimes.
@@ -509,3 +510,7 @@ Exit (phase): defined by T224 per epic when the owner schedules P24.
 | 2026-12-25 | Open findings become tasks (architect, arch-findings-1225; ADR-0069). Memory safety and silent wrong results, before the Linux tasks: T599d (10: `'\u{0}'` is 117), T558m (10: closures with views reach threads), T534a (10: unknown asm lines vanish), T558n (10: fixed limits that end a check in silence), T651n (11: runtime names on Windows, lane panic), T651p (11: file table address in the environment), T799o (11: casts from a first field). After the Linux tasks (REQ-OWNER-015), because the compiler refuses or crashes instead of making wrong code: T651o (14), T599e (14, method lookup tiers), T599f (14), T599g (15), T558o (15), T558p (15), T599h (16). Re-ordered: T558e 178 -> 13 (before T599e); T593 += T558l, whose scope now follows AXS-OWN-008; T699c += T534a; T799f += T799o. T313, T314, T316 gate the new tasks. New rules: SPEC-03 AXS-SEM-048, SPEC-10 AXS-OWN-009; SPEC-03 AXS-SEM-045 and SPEC-61 AXS-RFL-021 amended. No requirement dropped. |
 | 2026-12-26 | Unblock T558i (architect, unblock-T558i; ADR-0070). T558i keeps only the safety part: a capture mode may change from view to owned, never back, so the search for ways out of the frame is dropped; depends += T799p, `paths` += `compiler/mir/drop.ax`. New T558q (opus, 10: a `Drop` that reads a view is a use of it; HEAD reads a dropped value; does not wait for T558i). New T558r (opus, 14: `w = step(w)` in a closure called often; after T558i, T558m, T558n, T558q). T558m gets the route through a `Drop` impl, T558o depends += T558r, T314 depends += T558q, T558r. No requirement dropped. |
 | 2026-12-28 | Unblock T559 (architect, unblock-T559): third round on the same code (128-bit defaults, identity of `Default`); SPEC-61 AXS-RFL-024 gets the text format and the member rules. Findings of the T559 and T588 gates that also occur at HEAD become tasks. Memory safety: T588a (opus, 11: writes through a `view`, an immutable binding or a guard), T588b (opus, 11: the `Drop` of an enum is never called). Correct programs refused: T588c (sonnet / opus, 16), T559d (sonnet, 178: `@derive` without helper imports). |
+| 2027-01-01 | GUI direction (ADR-0071, REQ-OWNER-016): E24.2 gets its principles, order of work and acceptance; P24 and T224 stay deferred. New tasks for what the sketches found missing in the language: T599s (a `mut_view` parameter can be passed on more than once), T599t (`Vec` with methods, index and `for`) | owner request |
+| 2027-01-01 | Speed of float code, found while measuring the GUI sketch against C (`_workspaces/reports/ui-speed/`): T798a (16: `f32` values go through integer registers, 1071 useless groups for 1510 float instructions), T798b (17: one-line functions and small float structs), T461d (18: `sin_f32` about 130 times slower than C). ADR-0071 gets D7: speed is designed in and measured from the first step. The GUI itself stays in P24 | owner: 15.6 s for one picture is a serious problem for a GUI |
+| 2027-01-01 | Much of the compiler source is not in the compiler (`_workspaces/reports/unreachable-modules/`, estimate by function names): about 154,000 of 446,000 lines, among them 62,000 of the 75,600 lines of `compiler/opt`. So the exit criteria of P15 hold for the modules, not for `axiomc -O2`, and commands of P19 such as `fmt` and `lsp` are unknown to `axiomc`. T798d (15: check and list with owners), T798c (17: one pipeline for `-O2`, tasks to connect the passes). The correction belongs to T798c and T798d | review after the owner's remark that this is a problem of the optimiser |
+| 2027-01-01 | The gates of P15, P18 and P19 are open again: T315a, T318a, T319a. T315, T318 and T319 stay in `done` as a record (29 finished tasks depend on T318). P23 waits for the new gates; T320 also waits for T318a and T798d. T798d gets priority 10, before new features | decision of the owner |
