@@ -1,0 +1,41 @@
+---
+id: T798d
+title: E18.8 — Every compiler module is in `axiomc` or on a list with a task: about 154,000 of 446,000 lines are not
+phase: P18-compiler-architecture-2-0
+owner: axiom-architect
+reviewer: axiom-qa
+model: opus
+gate_model: opus
+depends: []
+priority: 15
+status: todo
+attempts: 0
+paths: [tools/reachcheck.py, tools/reachcheck.allow, tests/tools/reachcheck, _workspaces/tasks/todo]
+locks: [spec/ROADMAP.md, .github/workflows/ci.yml]
+spec: [spec/SPEC-20-selfhost.md, _workspaces/reports/unreachable-modules/2027-01-01.txt]
+covers: [REQ-OPT-292]
+---
+# T798d — E18.8 — Every compiler module is in `axiomc` or on a list with a task
+
+## Goal
+Tasks were accepted because their modules pass tests as separate programs, although nothing in `axiomc` calls them. `axiomc fmt`, `lsp`, `doc`, `test`, `pkg`, `abi`, `sdk`, `trust`, `workspace`, `refactor` and `explain` all end with `unknown command` (tried 2027-01-01), and the program still calls itself `axiom0` there.
+The gates of P15, P18 and P19 are closed. The measurement is by function names (`measure.py` beside the list), so it is an estimate.
+
+## Scope
+- `tools/reachcheck.py`: from `compiler/main.ax` (or the root of the build) follow `use` to all modules, and compare with the files under `compiler/`. A module that is not reached must stand in `tools/reachcheck.allow` with a task id that is not `done`. Anything else is an error. In CI and in the task gate.
+  It says "reached by `use`"; a second list names public entry points that nobody calls, as information.
+- Go through the modules that are not reached: back ends in work (AArch64, RISC-V, WebAssembly) keep their tasks; for the rest decide connect, later, or remove. Commands that are promised and written (`fmt`, `lsp`, `test`, `doc`, `pkg`, `explain`) get a task each that ends with the command working in the real `axiomc`,
+  tested through that program. If all of it does not fit into the memory of the self-build, a second executable (`axiom-tools`) is allowed; say why.
+- The rule for later: the acceptance of a task that adds a module to `compiler/` is shown through `axiomc` itself, or the module goes on the list with the task that connects it. Put the sentence into `.claude/agents/axiom-qa.md` and the template of `axiom-tasks` through the orchestrator (propose the text in the report).
+- A correction in the change log of ROADMAP: which exit criteria of P15, P18 and P19 are not met by the shipped program.
+
+## Acceptance
+- [ ] `python tools/reachcheck.py` ends with 0 on the tree; a test adds an unused module and a list entry with a finished task, and both are errors.
+- [ ] Every entry of the list has an open task; the new tasks pass `taskctl.py lint` and `validate`.
+- [ ] Report `_workspaces/reports/T798d-report.md` with the table of all modules not reached and the decision for each, and exact `## Files changed`.
+
+## Out of scope
+- Connecting the modules (the new tasks), the optimiser (T798c). `docs/`, `bootstrap/axiom0/`.
+
+## Log
+- 2027-01-01 created by the review of the speed of drawing code

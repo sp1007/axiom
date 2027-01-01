@@ -20,7 +20,9 @@ Chủ dự án muốn thư viện giao diện cho **tuỳ biến tối đa, có 
 6. **Ngôn ngữ còn thiếu:** truyền tiếp `mut_view` nhiều lần (T599s), `v.push(x)`, `v[i]`, `for x in v` (T599t), `dyn Trait` (T058, T567–T569).
 7. **EON OS** đòi thêm: kính mờ, phát sáng, tấm nghiêng 3D, cửa sổ nổi, và GUI chạy được khi *chính nó là* màn hình nền của hệ điều hành, không có Windows hay
    Linux bên dưới. Mẫu `glass.ax` đã vẽ được các hiệu ứng này bằng Axiom hôm nay, chỉ dùng CPU.
-8. **Tiêu chí xong:** 16 màn hình và 3 màn hình EON chạy thật bằng Axiom, và một người dùng cuối tự đổi được SCR01 thành SCR03 mà không sửa code.
+8. **Tốc độ là yêu cầu từ đầu (D7):** chỉ vẽ lại phần đổi, giữ sẵn ảnh nền đã làm mờ, GPU vẽ chính, CPU là dự phòng. Mã máy Axiom hiện chậm hơn C 6–10 lần ở loại việc này
+   và `sin` chậm khoảng 130 lần: T798a, T798b, T461d.
+9. **Tiêu chí xong:** 16 màn hình và 3 màn hình EON chạy thật bằng Axiom, và một người dùng cuối tự đổi được SCR01 thành SCR03 mà không sửa code.
 
 ## Context
 
@@ -135,14 +137,28 @@ fn inspector(ui: mut_view<Ui>, m: mut_view<Material>) {
   version; adding them later would change every widget.
 - **Plug-ins** use `std.component` (E20.7) with granted capabilities. Themes and layouts never need a plug-in.
 
+### D7 — Speed is designed in, and measured from U1
+
+A frame has 16.7 ms at 60 Hz and 8.3 ms at 120 Hz, for everything. Measured at 1280 x 720 on one thread (`_workspaces/reports/ui-speed/`): six glass panels take 156 ms in Axiom at `-O2` and 15.5 ms in C;
+the blur of a whole picture 494 and 79 ms. So two things are needed, and neither replaces the other: better machine code (T798a, T798b, T461d), and a design that does not draw everything again, because even C misses the
+frame on one thread.
+
+1. **Draw only what changed.** Each frame has a list of changed rectangles; nothing changed means no frame. Slint does this in its software renderer.
+2. **The GPU draws a few kinds of shapes:** rounded rectangle with border and gradient, shadow, glyph from an atlas, icon, picture, path. Each kind is one shader, and all shapes of a kind go in one call. GPUI, the library of the editor Zed, is built
+   this way: a distance function for rounded rectangles, a formula instead of a blur for their shadows. Own shaders of the user (D2 level 4) are one more kind.
+3. **Blur is kept.** The blurred background is made at a quarter of the size or less, and only again where the background changed. A moving window over a still wallpaper costs one lookup for each pixel.
+4. **The software canvas** works in tiles on several threads with SIMD, as Vello CPU does (its authors report little gain above four threads), and uses a plain tint instead of glass by default.
+5. **Describing and layout** have a budget as well: 2 ms for SCR03. No heap allocation in a frame in which nothing but the pointer moves.
+6. From U1 on a test measures every step, and the numbers are part of each report. A step that misses its budget is not accepted.
+
 ## Proof on the language of today
 
 `_workspaces/reports/ui-direction/`, compiler of `main` at `59554751`, interpreter and native `-O0`/`-O1`:
 - `model.ax` runs: the layout is data, a user layer overrides a style, and one painter is replaced at run time (D2 level 3, D3).
 - `nested_blocks.ax` runs: nested blocks that change the document (D5), but each pass-on is spelled `mut_view(*ui)`.
 - `glass.ax` runs: frosted glass, gradient borders, shadow, glow, ring gauges, graphs and turned panels, on the processor only; `-O0` and `-O1` give the same picture
-  (`glass.png`, 1280 x 720, check sum 757702231). It contains no text and no input, and is no measure of speed: 15.6 s at `-O1`. Much of that is probably the
-  background, which uses `sin_f32`: 1.4 µs for one call (3 million calls take 4.35 s; the same loop with `sqrt_f32` 0.11 s). Shape code must not call it for each pixel.
+  (`glass.png`, 1280 x 720, check sum 757702231). It contains no text and no input. It takes 15.6 s at `-O1`: nearly all of it is
+  `sin_f32` in the background; the effects themselves take 0.8 s. See D7.
 - Refused today: `nested_blocks_wanted.ax` (T599s) and `vec_wanted.ax` (T599t). `dyn Trait` is refused too (T058, T567–T569); the library needs it for lists of different
   widgets, the application does not.
 
@@ -162,11 +178,14 @@ fn inspector(ui: mut_view<Ui>, m: mut_view<Material>) {
 | A `mut` parameter is passed on as often as needed, and the parameter of a block needs no type | the same wish as T599s |
 | No `dyn`; closures with captures cannot be stored | its GUI works without both, so `dyn` (U0) is useful for Axiom but need not block U1 and U2 |
 
+Rust libraries, read the same day: [GPUI](https://zed.dev/blog/videogame) and [Slint's partial renderer](https://github.com/slint-ui/slint/blob/master/internal/core/partial_renderer.rs) in the source, [Vello CPU](https://docs.rs/crate/vello_cpu/0.1.0/source/README.md) in its documentation.
+Their speed was not measured here. Slint's code is under the GPL or its own licences: ideas only.
+
 ## Order of work (when the owner schedules E24.2)
 
 | Step | Result | Needs |
 |---|---|---|
-| U0 language | the sketch above compiles | T599s, T599t, T058, T567–T569 |
+| U0 language | the sketch above compiles | T599s, T599t, T058, T567–T569; for speed T798a, T798b, T461d |
 | U1 window and software canvas | a window with text, pictures, scale factor, input on Windows and Linux | U0; not P22 |
 | U2 core | description, kept tree, layout, focus, keys, input method, accessibility tree, commands | U1, T904–T907 (Unicode) |
 | U3 style and parts | D2 levels 1–3, layers, text form, basic widgets | U2 |
