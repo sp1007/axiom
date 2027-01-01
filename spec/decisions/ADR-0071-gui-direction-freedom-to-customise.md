@@ -1,12 +1,13 @@
 # ADR-0071 — GUI direction: everything the library draws can be changed, by the developer and by the end user
 
 Status: accepted as direction (2027-01-01; request of the project owner, REQ-OWNER-016). Nothing is scheduled: epic E24.2 stays in the deferred phase P24
-until the owner schedules it. Names and signatures below are a sketch; the specification task of E24.2 fixes them.
+until the owner schedules it (confirmed by the owner on 2027-01-01: direction only, no work now). Names and signatures below are a sketch; the specification task of E24.2 fixes them.
 Revisit: when T058, T599s and T973 are done, and after the first rebuilt reference screen.
 
 ## Tóm tắt
 
-Chủ dự án muốn thư viện giao diện cho **tuỳ biến tối đa, có cảm giác tự do**, và ít nhất phải dựng lại được 16 màn hình tham khảo của Agent Painter.
+Chủ dự án muốn thư viện giao diện cho **tuỳ biến tối đa, có cảm giác tự do**, và ít nhất phải dựng lại được
+16 màn hình tham khảo của Agent Painter và 3 màn hình desktop của EON OS.
 
 1. **Không có widget "đóng kín".** Nút, thanh trượt, bảng, node graph của thư viện chỉ dùng API công khai. Thứ gì thư viện vẽ được thì người dùng thư viện
    cũng vẽ được.
@@ -17,7 +18,9 @@ Chủ dự án muốn thư viện giao diện cho **tuỳ biến tối đa, có 
 4. **Mọi hành động là một lệnh có tên.** Nút, menu, phím tắt, bảng lệnh, script và AI agent cùng gọi một lệnh.
 5. **Cách viết:** mô tả giao diện bằng hàm và khối lồng nhau trên dữ liệu thường của ứng dụng; thư viện tự nhớ trạng thái và chỉ vẽ lại phần đổi.
 6. **Ngôn ngữ còn thiếu:** truyền tiếp `mut_view` nhiều lần (T599s), `v.push(x)`, `v[i]`, `for x in v` (T599t), `dyn Trait` (T058, T567–T569).
-7. **Tiêu chí xong:** 16 màn hình chạy thật bằng Axiom, và một người dùng cuối tự đổi được SCR01 thành SCR03 mà không sửa code.
+7. **EON OS** đòi thêm: kính mờ, phát sáng, tấm nghiêng 3D, cửa sổ nổi, và GUI chạy được khi *chính nó là* màn hình nền của hệ điều hành, không có Windows hay
+   Linux bên dưới. Mẫu `glass.ax` đã vẽ được các hiệu ứng này bằng Axiom hôm nay, chỉ dùng CPU.
+8. **Tiêu chí xong:** 16 màn hình và 3 màn hình EON chạy thật bằng Axiom, và một người dùng cuối tự đổi được SCR01 thành SCR03 mà không sửa code.
 
 ## Context
 
@@ -40,6 +43,21 @@ Chủ dự án muốn thư viện giao diện cho **tuỳ biến tối đa, có 
 | Chat with a plan, approval buttons, streamed text | 01, 03, 11 |
 | Theme, density, accent colour, interface scale, font size, icon style, language, key map, pen pressure | 16 |
 | Long work with progress and cancel | 10, 15 |
+
+### What the EON OS desktop needs as well
+
+Reference: three pictures in `D:\projects\os` (`EON OS_ Thành phố tương lai lơ lửng.png`, the same file as `screen.png`; `Giao diện máy tính EON tương lai.png`;
+`Giao diện tương lai EON Beyond Today.png`). They show a whole desktop, not one application.
+
+| Ability | Seen in |
+|---|---|
+| Frosted glass: a panel shows what is behind it, blurred and tinted, over a moving or still background | every panel |
+| Gradient borders, soft shadow, outer glow that follows a shape, reflection | panels, active workspace, dock |
+| Panels turned in space, in a row or around a stage, still clickable | workspace switcher |
+| Free windows: move, resize, stack, focus, minimise to the dock | files, browser, monitor |
+| Dock, side bar, search field over everything, notifications, clock and status icons | all three |
+| Ring gauges and live graphs; calendar; music player; weather; assistant with pictures in the answer | widgets |
+| Content of other programs inside a window | browser, video |
 
 ## Decision
 
@@ -105,6 +123,12 @@ fn inspector(ui: mut_view<Ui>, m: mut_view<Material>) {
 ### D6 — Ground
 - **Drawing:** a 2D canvas (paths, gradients, shadows, clips, pictures, text) with two back ends from the start: the software one (exact pictures in CI, machines without
   a GPU) and the GPU one on P22. The viewport of the application is a texture or a render pass inside the same frame.
+- **Layers and effects:** a panel can ask for the picture behind it (blur, tint, any shader), cast shadow and glow, and be placed in space; input follows the same
+  transform. An effect is a style value, so an end user can change or turn off glass. Cost: the blurred background is kept while it does not change; with "less
+  transparency", on battery or on the software canvas the same style falls back to a plain tint.
+- **Two hosts:** as a guest the library opens windows of Windows, Linux or macOS. As the *host* it is the desktop itself: it owns the screen, and the windows are panels
+  that show surfaces of other processes. The core therefore asks a small platform interface for a surface, input events, a clock and a clipboard, and calls no operating system directly; it
+  builds without `std` parts that need one (REQ-OWNER-011). A foreign surface is only a picture: its process cannot read the screen or the keys of others.
 - **Text:** shaping, font fallback, selection and input methods belong to the core, not to a later version. Test text is Vietnamese: `Xin chào thế giới`,
   composed and decomposed, typed with Telex through the input method of Windows.
 - **Scale, several windows, accessibility:** any scale factor, panels that leave the main window, and an accessibility tree are in the core data model from the first
@@ -116,6 +140,9 @@ fn inspector(ui: mut_view<Ui>, m: mut_view<Material>) {
 `_workspaces/reports/ui-direction/`, compiler of `main` at `59554751`, interpreter and native `-O0`/`-O1`:
 - `model.ax` runs: the layout is data, a user layer overrides a style, and one painter is replaced at run time (D2 level 3, D3).
 - `nested_blocks.ax` runs: nested blocks that change the document (D5), but each pass-on is spelled `mut_view(*ui)`.
+- `glass.ax` runs: frosted glass, gradient borders, shadow, glow, ring gauges, graphs and turned panels, on the processor only; `-O0` and `-O1` give the same picture
+  (`glass.png`, 1280 x 720, check sum 757702231). It contains no text and no input, and is no measure of speed: 15.6 s at `-O1`. Much of that is probably the
+  background, which uses `sin_f32`: 1.4 µs for one call (3 million calls take 4.35 s; the same loop with `sqrt_f32` 0.11 s). Shape code must not call it for each pixel.
 - Refused today: `nested_blocks_wanted.ax` (T599s) and `vec_wanted.ax` (T599t). `dyn Trait` is refused too (T058, T567–T569); the library needs it for lists of different
   widgets, the application does not.
 
@@ -131,8 +158,9 @@ fn inspector(ui: mut_view<Ui>, m: mut_view<Material>) {
 | U5 rich widgets | node graph, colour, table, tree, grid, curves: SCR05, SCR12 | U3 |
 | U6 GPU canvas and viewport | SCR04, SCR06 | U3, T971–T975 |
 | U7 Customise mode, the remaining screens | acceptance below | U4–U6 |
+| U8 desktop shell | the EON screens: first as one full-screen program on Windows and Linux, then as host without an operating system under it | U6; the host part needs the kernel work of REQ-OWNER-011 |
 
-U1–U5 do not wait for the GPU phase, so this part could start early if the owner wants it.
+U1–U5 do not wait for the GPU phase. The owner keeps all of it in P24 for now.
 
 ## Acceptance of the direction
 1. Each of the 16 screens exists as an Axiom program with working controls (viewport contents may be a picture), checked against its description file, and by
@@ -141,7 +169,10 @@ U1–U5 do not wait for the GPU phase, so this part could start early if the own
    save, restart, get the same result, reset one item, then reset all.
 3. The CI check of D1 is green.
 4. Three widgets that the library does not have (UV editor, histogram, chromaticity diagram) are written outside the library.
-5. Budgets, to be confirmed by measurement in U2: no work while idle; 60 frames per second while dragging a split of SCR03 and while panning a graph of 1,000 nodes.
+5. The three EON screens exist as one full-screen Axiom program: windows move and stack over the glass, the workspace switcher turns and can be clicked, and the end user
+   can change the wallpaper, glass strength, dock and side bar. The wallpaper is a picture file.
+6. Budgets, to be confirmed by measurement in U2: no work while idle; 60 frames per second while dragging a split of SCR03 and while panning a graph of 1,000 nodes,
+   and while dragging a glass window over the EON desktop with the GPU canvas.
 
 ## Consequences
 - D1 makes the public interface larger and the first widgets slower to write.

@@ -376,7 +376,7 @@ extraction; `EPIC(E24.n)` in the catalogue). Planning task T224 and gate T324 ar
 **deferred** and only start when the project owner explicitly schedules them.
 - **E24.1 AI serving & agents** — model serving runtimes, agent frameworks.
 - **E24.2 GUI & windowing** — windowing, widgets, input, text rendering; the user can customise everything that is drawn, and the 16 Agent Painter
-  screens are the reference. Direction, order of work and acceptance: ADR-0071 (REQ-OWNER-016).
+  screens and 3 EON OS desktop screens are the reference. Direction, order of work and acceptance: ADR-0071 (REQ-OWNER-016).
 - **E24.3 Audio & media** — audio graphs, codecs, media pipelines.
 - **E24.4 Graphics** — rendering engines and scene runtimes on top of P22.
 - **E24.5 Scientific computing & ML** — tensors, linear algebra, training runtimes.
