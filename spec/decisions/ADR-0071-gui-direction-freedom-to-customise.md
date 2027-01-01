@@ -1,0 +1,149 @@
+# ADR-0071 — GUI direction: everything the library draws can be changed, by the developer and by the end user
+
+Status: accepted as direction (2027-01-01; request of the project owner, REQ-OWNER-016). Nothing is scheduled: epic E24.2 stays in the deferred phase P24
+until the owner schedules it. Names and signatures below are a sketch; the specification task of E24.2 fixes them.
+Revisit: when T058, T599s and T973 are done, and after the first rebuilt reference screen.
+
+## Tóm tắt
+
+Chủ dự án muốn thư viện giao diện cho **tuỳ biến tối đa, có cảm giác tự do**, và ít nhất phải dựng lại được 16 màn hình tham khảo của Agent Painter.
+
+1. **Không có widget "đóng kín".** Nút, thanh trượt, bảng, node graph của thư viện chỉ dùng API công khai. Thứ gì thư viện vẽ được thì người dùng thư viện
+   cũng vẽ được.
+2. **Bốn mức tuỳ biến, chỉ trả giá cho mức đang dùng:** đổi token (màu, khoảng cách, chữ) → đổi style theo loại/trạng thái → thay một *phần* của widget
+   (ví dụ chỉ núm của slider) → tự vẽ widget mới, kể cả bằng shader. Thay hình dáng không làm mất bàn phím, focus, undo, trợ năng.
+3. **Bố cục, theme, phím tắt, menu, thanh công cụ đều là dữ liệu**, lưu file văn bản, xếp lớp: thư viện < ứng dụng < theme < workspace < người dùng cuối.
+   "Khôi phục mặc định" là xoá mục ở lớp trên; cập nhật ứng dụng không làm mất tuỳ biến của người dùng.
+4. **Mọi hành động là một lệnh có tên.** Nút, menu, phím tắt, bảng lệnh, script và AI agent cùng gọi một lệnh.
+5. **Cách viết:** mô tả giao diện bằng hàm và khối lồng nhau trên dữ liệu thường của ứng dụng; thư viện tự nhớ trạng thái và chỉ vẽ lại phần đổi.
+6. **Ngôn ngữ còn thiếu:** truyền tiếp `mut_view` nhiều lần (T599s), `v.push(x)`, `v[i]`, `for x in v` (T599t), `dyn Trait` (T058, T567–T569).
+7. **Tiêu chí xong:** 16 màn hình chạy thật bằng Axiom, và một người dùng cuối tự đổi được SCR01 thành SCR03 mà không sửa code.
+
+## Context
+
+- ROADMAP has one line for the GUI (E24.2). The corpus in `docs/base` contains no normative GUI design, so there is nothing to contradict.
+- Reference: the 16 screens in `D:\projects\agent_painter\docs\base\designs\mockups` (outside this repository; `SELECTION.md` there lists the shared tokens). That
+  product plans Rust with egui and wgpu today. The pictures are generated: they differ in details and contain misspelt labels, so they are a list of
+  abilities, not a pixel reference.
+- "User" means two people: the developer who writes an application in Axiom, and the end user of that application. SCR03 and SCR16 are about the second.
+
+### What the 16 screens need
+
+| Ability | Screens |
+|---|---|
+| Docked panels: split, join, tabs, drag with drop target, close, lock; named workspaces with presets, save, reset | 01, 03, all others as fixed layouts |
+| Node graph: pan, zoom, wires coloured by type, widgets and pictures inside nodes, minimap, groups | 01, 03, 05, 08, 09 |
+| 3D viewport drawn by the application, with widgets, gizmo and brush cursor on top | 01, 03, 04, 06, 07, 08, 10, 11 |
+| 2D canvas of its own: UV islands, histogram, chromaticity diagram, texture preview | 05, 07, 09, 14 |
+| Inspector: sliders with numbers, numeric fields with units, colour, drop-down, switch, sections that fold | 01, 03–11, 13, 14, 16 |
+| Tree with icons and per-row buttons; sortable table with progress; large picture grid with filter tags | 01, 02, 04, 10, 11, 12, 15 |
+| Chat with a plan, approval buttons, streamed text | 01, 03, 11 |
+| Theme, density, accent colour, interface scale, font size, icon style, language, key map, pen pressure | 16 |
+| Long work with progress and cancel | 10, 15 |
+
+## Decision
+
+### D1 — No sealed widget
+Every widget of the library is written with the public interface only and lives in a package of its own on top of the core. A check in CI builds the widget
+package as an outside package; it fails when a widget uses something a user cannot use. This is the one rule that keeps the freedom real over time.
+
+### D2 — Four levels, each one keeps what is below it
+
+| Level | What the user changes | Who can do it | Example |
+|---|---|---|---|
+| 1 Token | named values: colour, space, radius, font, duration | end user, developer | accent from violet to cyan |
+| 2 Style | the look of a kind, a variant, a state, one place | end user, developer | tabs as pills (SCR01) or underlined (SCR03) |
+| 3 Part | one named part of a widget, drawn or built differently | developer, plug-in | slider filled behind the number (SCR09) |
+| 4 Own widget | layout, input and drawing, with the 2D canvas or a shader | developer, plug-in | UV editor, chromaticity diagram |
+
+Behaviour is separate from appearance: a slider is a behaviour (value, range, drag, keys, accessibility role, undo step) plus parts (`track`, `fill`, `thumb`,
+`value`). Replacing a part keeps the behaviour. An own widget can use a behaviour alone.
+
+### D3 — What the end user changes is data, in layers
+Layout of windows and docks, theme, style rules, key map, menus and tool bars are values with a text form. Layers, lowest first: library, application, theme
+package, workspace, end user. A lookup takes the highest layer that has an entry.
+- Reset removes entries of the top layer; it never has to know the old value.
+- Entries have stable names, not positions. After an update of the application an entry with an unknown name is kept in the file and ignored.
+- These files are read as untrusted input: limits on size and depth, no code in them, and a broken file gives a message and the layer below, never a crash.
+- A change shows at once. The library brings a *Customise* mode (pick anything on screen, see its name, tokens and rules, change them, save to a layer), which
+  makes names and rules visible instead of something to remember (REQ-OWNER-014).
+
+The application can lock a part (for example an approval button); by default everything is open.
+
+### D4 — Commands
+An action is a command with a name, a title, a condition and a function. Buttons, menus, keys, the command palette, scripts and an AI agent start commands the
+same way. So a user can place any action anywhere, and bind any key. Undo is recorded at the command, in the application's document.
+
+### D5 — The way of writing
+
+| Option | For | Against |
+|---|---|---|
+| Immediate (egui) | shortest code, state stays in the application | layout in one pass, work every frame, weak accessibility and animation |
+| Retained objects (Qt) | mature model, cheap when idle | state twice, objects that point at each other fight with ownership |
+| Signals (SolidJS, Leptos) | small updates | new rules to remember (what is tracked), long-lived captures |
+| **Described each time, kept inside (chosen)** | reads like immediate, state stays in plain structs; layout in two passes, idle costs nothing | the library needs names for things in lists |
+
+The application gives a function that describes the interface from its own data. The library compares the description with the tree it keeps, and lays out and
+draws only what changed. Identity comes from the place in the code plus a key in lists; a list whose items move without a key gives a clear message.
+Work with huge content (1,284 assets, large graphs) describes only the visible part.
+
+Sketch (needs T599s and closure parameter types taken from the call; it does not compile today):
+
+```axiom
+fn inspector(ui: mut_view<Ui>, m: mut_view<Material>) {
+    ui.section("Surface", |ui| {
+        ui.slider("Roughness", mut_view(m.roughness), 0.0..1.0)
+        ui.slider("Metallic", mut_view(m.metallic), 0.0..1.0).part("thumb", diamond_thumb)
+        ui.color("Base color", mut_view(m.base_color))
+        if ui.button("Bake").clicked() {
+            ui.run("bake.start")
+        }
+    })
+}
+```
+
+### D6 — Ground
+- **Drawing:** a 2D canvas (paths, gradients, shadows, clips, pictures, text) with two back ends from the start: the software one (exact pictures in CI, machines without
+  a GPU) and the GPU one on P22. The viewport of the application is a texture or a render pass inside the same frame.
+- **Text:** shaping, font fallback, selection and input methods belong to the core, not to a later version. Test text is Vietnamese: `Xin chào thế giới`,
+  composed and decomposed, typed with Telex through the input method of Windows.
+- **Scale, several windows, accessibility:** any scale factor, panels that leave the main window, and an accessibility tree are in the core data model from the first
+  version; adding them later would change every widget.
+- **Plug-ins** use `std.component` (E20.7) with granted capabilities. Themes and layouts never need a plug-in.
+
+## Proof on the language of today
+
+`_workspaces/reports/ui-direction/`, compiler of `main` at `59554751`, interpreter and native `-O0`/`-O1`:
+- `model.ax` runs: the layout is data, a user layer overrides a style, and one painter is replaced at run time (D2 level 3, D3).
+- `nested_blocks.ax` runs: nested blocks that change the document (D5), but each pass-on is spelled `mut_view(*ui)`.
+- Refused today: `nested_blocks_wanted.ax` (T599s) and `vec_wanted.ax` (T599t). `dyn Trait` is refused too (T058, T567–T569); the library needs it for lists of different
+  widgets, the application does not.
+
+## Order of work (when the owner schedules E24.2)
+
+| Step | Result | Needs |
+|---|---|---|
+| U0 language | the sketch above compiles | T599s, T599t, T058, T567–T569 |
+| U1 window and software canvas | a window with text, pictures, scale factor, input on Windows and Linux | U0; not P22 |
+| U2 core | description, kept tree, layout, focus, keys, input method, accessibility tree, commands | U1, T904–T907 (Unicode) |
+| U3 style and parts | D2 levels 1–3, layers, text form, basic widgets | U2 |
+| U4 workspaces | docking, several windows, presets: SCR03 | U3 |
+| U5 rich widgets | node graph, colour, table, tree, grid, curves: SCR05, SCR12 | U3 |
+| U6 GPU canvas and viewport | SCR04, SCR06 | U3, T971–T975 |
+| U7 Customise mode, the remaining screens | acceptance below | U4–U6 |
+
+U1–U5 do not wait for the GPU phase, so this part could start early if the owner wants it.
+
+## Acceptance of the direction
+1. Each of the 16 screens exists as an Axiom program with working controls (viewport contents may be a picture), checked against its description file, and by
+   picture comparison with its own approved output, not with the generated mockup.
+2. Starting from SCR01, without changing code: dock the panels as in SCR03, change accent, density and tab style, move a command to another tool bar, bind a key,
+   save, restart, get the same result, reset one item, then reset all.
+3. The CI check of D1 is green.
+4. Three widgets that the library does not have (UV editor, histogram, chromaticity diagram) are written outside the library.
+5. Budgets, to be confirmed by measurement in U2: no work while idle; 60 frames per second while dragging a split of SCR03 and while panning a graph of 1,000 nodes.
+
+## Consequences
+- D1 makes the public interface larger and the first widgets slower to write.
+- Names of parts, tokens and commands become a compatibility promise; the specification needs a rule for renaming.
+- A very free end user can make an unusable screen: reset must always be reachable by a fixed key that cannot be rebound.

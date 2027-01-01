@@ -206,7 +206,7 @@ Exit: freestanding program boots without std; UB/safety conformance suite.
   Src ADR-0036, T141 QA N3. *(T570–T572)*
 - **E14.6 Ownership soundness fixes** — defects found by the P14 gates: moves out of views and array elements, `match` on a
   view scrutinee, trait default bodies, operator results, own-stage time, tuple-struct patterns, const-generic arrays, associated types.
-  Src SPEC-10 SPEC-11 SPEC-50, ADR-0067, ADR-0069. *(T588–T599, T588a–T588c, T599a–T599h)*
+  Src SPEC-10 SPEC-11 SPEC-50, ADR-0067, ADR-0069. *(T588–T599, T588a–T588c, T599a–T599h, T599s, T599t)*
 Exit: derive(Debug/Eq/Hash/Serialize-style) implemented via reflection in std; generator tests.
 
 ### P15 — Optimizer 2.0
@@ -375,7 +375,8 @@ Application-domain libraries from the corpus, catalogued as `post-v1` requiremen
 extraction; `EPIC(E24.n)` in the catalogue). Planning task T224 and gate T324 are created
 **deferred** and only start when the project owner explicitly schedules them.
 - **E24.1 AI serving & agents** — model serving runtimes, agent frameworks.
-- **E24.2 GUI & windowing** — windowing, widgets, input, text rendering.
+- **E24.2 GUI & windowing** — windowing, widgets, input, text rendering; the user can customise everything that is drawn, and the 16 Agent Painter
+  screens are the reference. Direction, order of work and acceptance: ADR-0071 (REQ-OWNER-016).
 - **E24.3 Audio & media** — audio graphs, codecs, media pipelines.
 - **E24.4 Graphics** — rendering engines and scene runtimes on top of P22.
 - **E24.5 Scientific computing & ML** — tensors, linear algebra, training runtimes.
@@ -509,3 +510,4 @@ Exit (phase): defined by T224 per epic when the owner schedules P24.
 | 2026-12-25 | Open findings become tasks (architect, arch-findings-1225; ADR-0069). Memory safety and silent wrong results, before the Linux tasks: T599d (10: `'\u{0}'` is 117), T558m (10: closures with views reach threads), T534a (10: unknown asm lines vanish), T558n (10: fixed limits that end a check in silence), T651n (11: runtime names on Windows, lane panic), T651p (11: file table address in the environment), T799o (11: casts from a first field). After the Linux tasks (REQ-OWNER-015), because the compiler refuses or crashes instead of making wrong code: T651o (14), T599e (14, method lookup tiers), T599f (14), T599g (15), T558o (15), T558p (15), T599h (16). Re-ordered: T558e 178 -> 13 (before T599e); T593 += T558l, whose scope now follows AXS-OWN-008; T699c += T534a; T799f += T799o. T313, T314, T316 gate the new tasks. New rules: SPEC-03 AXS-SEM-048, SPEC-10 AXS-OWN-009; SPEC-03 AXS-SEM-045 and SPEC-61 AXS-RFL-021 amended. No requirement dropped. |
 | 2026-12-26 | Unblock T558i (architect, unblock-T558i; ADR-0070). T558i keeps only the safety part: a capture mode may change from view to owned, never back, so the search for ways out of the frame is dropped; depends += T799p, `paths` += `compiler/mir/drop.ax`. New T558q (opus, 10: a `Drop` that reads a view is a use of it; HEAD reads a dropped value; does not wait for T558i). New T558r (opus, 14: `w = step(w)` in a closure called often; after T558i, T558m, T558n, T558q). T558m gets the route through a `Drop` impl, T558o depends += T558r, T314 depends += T558q, T558r. No requirement dropped. |
 | 2026-12-28 | Unblock T559 (architect, unblock-T559): third round on the same code (128-bit defaults, identity of `Default`); SPEC-61 AXS-RFL-024 gets the text format and the member rules. Findings of the T559 and T588 gates that also occur at HEAD become tasks. Memory safety: T588a (opus, 11: writes through a `view`, an immutable binding or a guard), T588b (opus, 11: the `Drop` of an enum is never called). Correct programs refused: T588c (sonnet / opus, 16), T559d (sonnet, 178: `@derive` without helper imports). |
+| 2027-01-01 | GUI direction (ADR-0071, REQ-OWNER-016): E24.2 gets its principles, order of work and acceptance; P24 and T224 stay deferred. New tasks for what the sketches found missing in the language: T599s (a `mut_view` parameter can be passed on more than once), T599t (`Vec` with methods, index and `for`) | owner request |
