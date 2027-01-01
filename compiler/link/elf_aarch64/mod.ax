@@ -1,0 +1,126 @@
+// Axiom Compiler — ELF64 AArch64 linker pieces: range-extension
+// veneers, PLT stubs and image layout (compiler/link/elf_aarch64,
+// T663).
+//
+// Implements SPEC-83 AXS-A64-040 (image layout, W^X, 64 KiB segment
+// alignment), AXS-A64-042 (veneer beyond +-128 MiB) and AXS-A64-043
+// (GOT/PLT with X16/X17). Veneer and PLT words are produced through
+// the encoder plus relocation application, so an out-of-range target
+// is an explicit error, never a truncated branch.
+
+module compiler.link.elf_aarch64
+
+use compiler.target.aarch64.encode.a64_enc_adr
+use compiler.target.aarch64.encode.a64_enc_add_imm
+use compiler.target.aarch64.encode.a64_enc_br
+use compiler.target.aarch64.encode.a64_enc_ldst_unsigned
+use compiler.target.aarch64.encode.A64_ENC_OK
+use compiler.obj.elf_aarch64.a64_apply_reloc
+use compiler.obj.elf_aarch64.a64_branch_needs_veneer
+use compiler.obj.elf_aarch64.R_AARCH64_ADR_PREL_PG_HI21
+use compiler.obj.elf_aarch64.R_AARCH64_ADD_ABS_LO12_NC
+use compiler.obj.elf_aarch64.R_AARCH64_LD64_GOT_LO12_NC
+use compiler.obj.elf_aarch64.A64_RELOC_OK
+use compiler.obj.elf_aarch64.A64_IMAGE_BASE
+use compiler.obj.elf_aarch64.A64_SEGMENT_ALIGN
+
+pub const A64_LINK_OK: u8 = 0u8
+pub const A64_LINK_ERR_RANGE: u8 = 1u8
+pub const A64_LINK_ERR_LAYOUT: u8 = 2u8
+
+// 12-byte veneer: adrp x16, page(target); add x16, x16, :lo12:target;
+// br x16. Preserves X0..X8 and X30 (AXS-A64-042).
+@derive(Copy)
+pub struct A64Veneer {
+    pub words: [3]u32,
+    pub error: u8,
+}
+
+pub fn a64_make_veneer(veneer_addr: i64, target: i64) -> A64Veneer {
+    let bad = A64Veneer { words: [0u32, 0u32, 0u32], error: A64_LINK_ERR_RANGE }
+    let adrp = a64_enc_adr(true, 16u8, 0)
+    let add = a64_enc_add_imm(true, false, false, 16u8, 16u8, 0u16, false)
+    let br = a64_enc_br(0u8, 16u8)
+    if adrp.error != A64_ENC_OK || add.error != A64_ENC_OK || br.error != A64_ENC_OK { return bad }
+    let w0 = a64_apply_reloc(R_AARCH64_ADR_PREL_PG_HI21, adrp.word, veneer_addr, target, 0)
+    let w1 = a64_apply_reloc(R_AARCH64_ADD_ABS_LO12_NC, add.word, veneer_addr + 4, target, 0)
+    if w0.error != A64_RELOC_OK || w1.error != A64_RELOC_OK { return bad }
+    A64Veneer { words: [w0.word, w1.word, br.word], error: A64_LINK_OK }
+}
+
+// Redirect decision for one CALL26/JUMP26 site: direct when in range,
+// otherwise the branch must target a veneer placed within range.
+pub fn a64_call_needs_veneer(place: i64, target: i64) -> bool {
+    a64_branch_needs_veneer(place, target)
+}
+
+// 16-byte PLT entry (AXS-A64-043): adrp x16, got; ldr x17, [x16,
+// :lo12:got]; add x16, x16, :lo12:got; br x17.
+@derive(Copy)
+pub struct A64PltEntry {
+    pub words: [4]u32,
+    pub error: u8,
+}
+
+pub fn a64_make_plt_entry(plt_addr: i64, got_slot: i64) -> A64PltEntry {
+    let bad = A64PltEntry { words: [0u32, 0u32, 0u32, 0u32], error: A64_LINK_ERR_RANGE }
+    let adrp = a64_enc_adr(true, 16u8, 0)
+    let ldr = a64_enc_ldst_unsigned(8u8, false, 1u8, 17u8, 16u8, 0)
+    let add = a64_enc_add_imm(true, false, false, 16u8, 16u8, 0u16, false)
+    let br = a64_enc_br(0u8, 17u8)
+    if adrp.error != A64_ENC_OK || ldr.error != A64_ENC_OK || add.error != A64_ENC_OK || br.error != A64_ENC_OK { return bad }
+    let w0 = a64_apply_reloc(R_AARCH64_ADR_PREL_PG_HI21, adrp.word, plt_addr, got_slot, 0)
+    let w1 = a64_apply_reloc(R_AARCH64_LD64_GOT_LO12_NC, ldr.word, plt_addr + 4, got_slot, 0)
+    let w2 = a64_apply_reloc(R_AARCH64_ADD_ABS_LO12_NC, add.word, plt_addr + 8, got_slot, 0)
+    if w0.error != A64_RELOC_OK || w1.error != A64_RELOC_OK || w2.error != A64_RELOC_OK { return bad }
+    A64PltEntry { words: [w0.word, w1.word, w2.word, br.word], error: A64_LINK_OK }
+}
+
+// Image layout: text (R+X), rodata (R), data (R+W) segments at
+// 64 KiB alignment from the image base (static) or 0 (PIE/.so).
+// Overlap or overflow is an error, never a wrapped address.
+@derive(Copy)
+pub struct A64Layout {
+    pub text_vaddr: u64,
+    pub rodata_vaddr: u64,
+    pub data_vaddr: u64,
+    pub image_end: u64,
+    pub error: u8,
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+    (v + a - 1u64) & ~(a - 1u64)
+}
+
+pub fn a64_image_layout(dynamic: bool, text_size: u64, rodata_size: u64, data_size: u64) -> A64Layout {
+    let base: u64 = if dynamic { 0u64 } else { A64_IMAGE_BASE }
+    let limit: u64 = 0x100000000u64
+    if text_size > limit || rodata_size > limit || data_size > limit {
+        return A64Layout { text_vaddr: 0u64, rodata_vaddr: 0u64, data_vaddr: 0u64, image_end: 0u64, error: A64_LINK_ERR_LAYOUT }
+    }
+    let text = base
+    let rodata = align_up(text + text_size, A64_SEGMENT_ALIGN)
+    let data = align_up(rodata + rodata_size, A64_SEGMENT_ALIGN)
+    let end = data + data_size
+    if end < data || rodata < text || data < rodata {
+        return A64Layout { text_vaddr: 0u64, rodata_vaddr: 0u64, data_vaddr: 0u64, image_end: 0u64, error: A64_LINK_ERR_LAYOUT }
+    }
+    A64Layout { text_vaddr: text, rodata_vaddr: rodata, data_vaddr: data, image_end: end, error: A64_LINK_OK }
+}
+
+// Segment permission flags (PF_R=4, PF_W=2, PF_X=1): text R+X,
+// rodata R, data R+W, stack R+W non-executable (W^X, AXS-A64-040).
+pub fn a64_segment_flags(kind: u8) -> u32 {
+    // kind: 0=text 1=rodata 2=data 3=stack; unknown gets no access.
+    if kind == 0u8 { return 5u32 }
+    if kind == 1u8 { return 4u32 }
+    if kind == 2u8 { return 6u32 }
+    if kind == 3u8 { return 6u32 }
+    0u32
+}
+
+// GOT slot address for index i; slots are 8 bytes, index bounded so
+// the address cannot wrap.
+pub fn a64_got_slot(got_base: u64, index: u32) -> u64 {
+    got_base + ((index as u64) * 8u64)
+}

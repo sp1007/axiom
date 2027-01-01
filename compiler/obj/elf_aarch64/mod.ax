@@ -1,0 +1,209 @@
+// Axiom Compiler — ELF64 EM_AARCH64 object records and relocation
+// application (compiler/obj/elf_aarch64, T663).
+//
+// Implements SPEC-83 AXS-A64-040 (ELF64 layout constants) and
+// AXS-A64-041 (canonical relocation table). Relocation application is
+// a pure function over the instruction word: out-of-range or
+// misaligned results are explicit errors, never truncated fields.
+// Unknown relocation types are rejected by default.
+
+module compiler.obj.elf_aarch64
+
+use compiler.obj.coff.CoffBuf
+use compiler.obj.coff.coff_buf_put_u8
+use compiler.obj.coff.coff_buf_put_u16
+use compiler.obj.coff.coff_buf_put_u32
+use compiler.obj.coff.coff_buf_put_u64
+
+pub const EM_AARCH64: u16 = 183u16
+pub const ELFCLASS64: u8 = 2u8
+pub const ELFDATA2LSB: u8 = 1u8
+pub const ET_REL: u16 = 1u16
+pub const ET_EXEC: u16 = 2u16
+pub const ET_DYN: u16 = 3u16
+pub const A64_IMAGE_BASE: u64 = 0x400000u64
+pub const A64_SEGMENT_ALIGN: u64 = 0x10000u64
+pub const A64_INTERP: u8 = 47u8
+
+pub const R_AARCH64_NONE: u32 = 0u32
+pub const R_AARCH64_ABS64: u32 = 257u32
+pub const R_AARCH64_ABS32: u32 = 258u32
+pub const R_AARCH64_PREL32: u32 = 261u32
+pub const R_AARCH64_ADR_PREL_LO21: u32 = 274u32
+pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275u32
+pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277u32
+pub const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278u32
+pub const R_AARCH64_JUMP26: u32 = 282u32
+pub const R_AARCH64_CALL26: u32 = 283u32
+pub const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284u32
+pub const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285u32
+pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286u32
+pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299u32
+pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311u32
+pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312u32
+pub const R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: u32 = 541u32
+pub const R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: u32 = 542u32
+pub const R_AARCH64_TLSLE_ADD_TPREL_HI12: u32 = 549u32
+pub const R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: u32 = 551u32
+pub const R_AARCH64_GLOB_DAT: u32 = 1025u32
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026u32
+pub const R_AARCH64_RELATIVE: u32 = 1027u32
+pub const R_AARCH64_TLS_TPREL: u32 = 1030u32
+
+pub const A64_RELOC_OK: u8 = 0u8
+pub const A64_RELOC_ERR_RANGE: u8 = 1u8
+pub const A64_RELOC_ERR_ALIGN: u8 = 2u8
+pub const A64_RELOC_ERR_UNKNOWN: u8 = 3u8
+
+@derive(Copy)
+pub struct A64RelocResult {
+    pub word: u32,
+    pub error: u8,
+}
+
+fn rok(word: u32) -> A64RelocResult {
+    A64RelocResult { word: word, error: A64_RELOC_OK }
+}
+
+fn rerr(code: u8) -> A64RelocResult {
+    A64RelocResult { word: 0u32, error: code }
+}
+
+fn page_of(v: i64) -> i64 {
+    v & ~0xFFF
+}
+
+// ADRP page delta shared by ADR_PREL_PG_HI21 / ADR_GOT_PAGE /
+// TLSIE_ADR_GOTTPREL_PAGE21: target is S+A (or the GOT slot address).
+fn apply_adrp(word: u32, place: i64, target: i64) -> A64RelocResult {
+    let delta = (page_of(target) - page_of(place)) / 4096
+    if delta < -1048576 || delta > 1048575 { return rerr(A64_RELOC_ERR_RANGE) }
+    let v = (delta & 0x1FFFFF) as u32
+    let cleared = word & ~0x60FFFFE0u32
+    rok(cleared | ((v & 3u32) << 29u32) | (((v >> 2u32) & 0x7FFFFu32) << 5u32))
+}
+
+fn apply_lo12(word: u32, target: i64, scale: i64) -> A64RelocResult {
+    let lo = target & 0xFFF
+    if (lo % scale) != 0 { return rerr(A64_RELOC_ERR_ALIGN) }
+    let field = (lo / scale) as u32
+    rok((word & ~0x003FFC00u32) | (field << 10u32))
+}
+
+fn apply_branch26(word: u32, place: i64, target: i64) -> A64RelocResult {
+    let delta = target - place
+    if (delta & 3) != 0 { return rerr(A64_RELOC_ERR_ALIGN) }
+    if delta < -134217728 || delta > 134217724 { return rerr(A64_RELOC_ERR_RANGE) }
+    rok((word & ~0x03FFFFFFu32) | (((delta / 4) & 0x3FFFFFF) as u32))
+}
+
+// Apply one static relocation to an instruction word. `symbol` is S
+// (or the GOT slot address G for GOT forms), `addend` is A, `place`
+// is P. ABS64/ABS32/PREL32 patch data, not an instruction; use
+// a64_reloc_data_value for those.
+pub fn a64_apply_reloc(rtype: u32, word: u32, place: i64, symbol: i64, addend: i64) -> A64RelocResult {
+    let target = symbol + addend
+    if rtype == R_AARCH64_NONE { return rok(word) }
+    if rtype == R_AARCH64_ADR_PREL_LO21 {
+        let delta = target - place
+        if delta < -1048576 || delta > 1048575 { return rerr(A64_RELOC_ERR_RANGE) }
+        let v = (delta & 0x1FFFFF) as u32
+        let cleared = word & ~0x60FFFFE0u32
+        return rok(cleared | ((v & 3u32) << 29u32) | (((v >> 2u32) & 0x7FFFFu32) << 5u32))
+    }
+    if rtype == R_AARCH64_ADR_PREL_PG_HI21 || rtype == R_AARCH64_ADR_GOT_PAGE || rtype == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 {
+        return apply_adrp(word, place, target)
+    }
+    if rtype == R_AARCH64_ADD_ABS_LO12_NC || rtype == R_AARCH64_LDST8_ABS_LO12_NC {
+        return apply_lo12(word, target, 1)
+    }
+    if rtype == R_AARCH64_LDST16_ABS_LO12_NC { return apply_lo12(word, target, 2) }
+    if rtype == R_AARCH64_LDST32_ABS_LO12_NC { return apply_lo12(word, target, 4) }
+    if rtype == R_AARCH64_LDST64_ABS_LO12_NC || rtype == R_AARCH64_LD64_GOT_LO12_NC || rtype == R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC {
+        return apply_lo12(word, target, 8)
+    }
+    if rtype == R_AARCH64_LDST128_ABS_LO12_NC { return apply_lo12(word, target, 16) }
+    if rtype == R_AARCH64_CALL26 || rtype == R_AARCH64_JUMP26 {
+        return apply_branch26(word, place, target)
+    }
+    if rtype == R_AARCH64_TLSLE_ADD_TPREL_HI12 {
+        // symbol carries the TP-relative offset of the TLS variable.
+        if target < 0 || target >= 16777216 { return rerr(A64_RELOC_ERR_RANGE) }
+        let field = ((target >> 12) & 0xFFF) as u32
+        return rok((word & ~0x003FFC00u32) | (field << 10u32))
+    }
+    if rtype == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC {
+        if target < 0 { return rerr(A64_RELOC_ERR_RANGE) }
+        return apply_lo12(word, target, 1)
+    }
+    rerr(A64_RELOC_ERR_UNKNOWN)
+}
+
+// Data relocation value (ABS64/ABS32/PREL32 and dynamic forms).
+// error is set when the value does not fit the field.
+@derive(Copy)
+pub struct A64DataReloc {
+    pub value: u64,
+    pub error: u8,
+}
+
+pub fn a64_reloc_data_value(rtype: u32, place: i64, symbol: i64, addend: i64) -> A64DataReloc {
+    let target = symbol + addend
+    if rtype == R_AARCH64_ABS64 || rtype == R_AARCH64_GLOB_DAT || rtype == R_AARCH64_JUMP_SLOT || rtype == R_AARCH64_RELATIVE || rtype == R_AARCH64_TLS_TPREL {
+        return A64DataReloc { value: target as u64, error: A64_RELOC_OK }
+    }
+    if rtype == R_AARCH64_ABS32 {
+        if target < -2147483648 || target > 4294967295 { return A64DataReloc { value: 0u64, error: A64_RELOC_ERR_RANGE } }
+        return A64DataReloc { value: (target & 0xFFFFFFFF) as u64, error: A64_RELOC_OK }
+    }
+    if rtype == R_AARCH64_PREL32 {
+        let delta = target - place
+        if delta < -2147483648 || delta > 2147483647 { return A64DataReloc { value: 0u64, error: A64_RELOC_ERR_RANGE } }
+        return A64DataReloc { value: (delta & 0xFFFFFFFF) as u64, error: A64_RELOC_OK }
+    }
+    A64DataReloc { value: 0u64, error: A64_RELOC_ERR_UNKNOWN }
+}
+
+// True when a CALL26/JUMP26 target needs a range-extension veneer
+// (AXS-A64-042): |S+A-P| beyond the imm26 field.
+pub fn a64_branch_needs_veneer(place: i64, target: i64) -> bool {
+    let delta = target - place
+    delta < -134217728 || delta > 134217724
+}
+
+// Elf64_Rela record (24 bytes): r_offset, r_info=(sym<<32)|type, r_addend.
+pub fn a64_put_rela(buf: mut_view<CoffBuf>, offset: u64, sym: u32, rtype: u32, addend: i64) {
+    coff_buf_put_u64(mut_view(*buf), offset)
+    coff_buf_put_u64(mut_view(*buf), ((sym as u64) << 32u64) | (rtype as u64))
+    coff_buf_put_u64(mut_view(*buf), addend as u64)
+}
+
+// Elf64_Ehdr (64 bytes) for EM_AARCH64, little-endian, e_flags=0.
+pub fn a64_put_ehdr(buf: mut_view<CoffBuf>, etype: u16, entry: u64, phoff: u64, shoff: u64, phnum: u16, shnum: u16, shstrndx: u16) {
+    coff_buf_put_u8(mut_view(*buf), 0x7Fu8)
+    coff_buf_put_u8(mut_view(*buf), 69u8)
+    coff_buf_put_u8(mut_view(*buf), 76u8)
+    coff_buf_put_u8(mut_view(*buf), 70u8)
+    coff_buf_put_u8(mut_view(*buf), ELFCLASS64)
+    coff_buf_put_u8(mut_view(*buf), ELFDATA2LSB)
+    coff_buf_put_u8(mut_view(*buf), 1u8)
+    coff_buf_put_u8(mut_view(*buf), 0u8)
+    let mut i: usize = 0
+    while i < 8 {
+        coff_buf_put_u8(mut_view(*buf), 0u8)
+        i = i + 1
+    }
+    coff_buf_put_u16(mut_view(*buf), etype)
+    coff_buf_put_u16(mut_view(*buf), EM_AARCH64)
+    coff_buf_put_u32(mut_view(*buf), 1u32)
+    coff_buf_put_u64(mut_view(*buf), entry)
+    coff_buf_put_u64(mut_view(*buf), phoff)
+    coff_buf_put_u64(mut_view(*buf), shoff)
+    coff_buf_put_u32(mut_view(*buf), 0u32)
+    coff_buf_put_u16(mut_view(*buf), 64u16)
+    coff_buf_put_u16(mut_view(*buf), 56u16)
+    coff_buf_put_u16(mut_view(*buf), phnum)
+    coff_buf_put_u16(mut_view(*buf), 64u16)
+    coff_buf_put_u16(mut_view(*buf), shnum)
+    coff_buf_put_u16(mut_view(*buf), shstrndx)
+}
