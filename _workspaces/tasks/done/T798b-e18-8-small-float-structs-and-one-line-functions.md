@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T798a, T798c]
 priority: 17
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/opt, compiler/mir, compiler/lir, compiler/target/x64, tools/bench/vs_c, tests/run/small_structs, tests/perf/small_structs]
 spec: [spec/SPEC-73-inlining-specialization-devirt.md, spec/SPEC-74-auto-vectorization.md, _workspaces/reports/ui-speed/README.md]
 covers: [REQ-OPT-292]
+started: 2027-01-01 23:36:13
+finished: 2027-01-02 01:17:26
 ---
 # T798b — E18.8 — One-line functions and small structs of floats cost nothing at `-O2`
 
@@ -37,3 +39,5 @@ fields go through memory. Blur is not faster at `-O2` than at `-O1` (494 and 454
 
 ## Log
 - 2027-01-01 created from the measurement for the GUI direction (ADR-0071)
+- 2027-01-01 23:36:13 started (attempt 1) T798b-impl
+- 2027-01-02 01:17:26 accepted by QA -> done

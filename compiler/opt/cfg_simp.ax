@@ -32,6 +32,8 @@ use compiler.mir.mir.MIR_TERM_UNREACHABLE
 use compiler.mir.mir.MIR_TERM_DROP
 use compiler.mir.mir.MIR_TERM_CALL
 use compiler.mir.mir.MIR_TERM_ASSERT
+use compiler.mir.mir.MIR_TERM_SUSPEND
+use compiler.mir.mir.MIR_TERM_YIELD
 use compiler.mir.mir.mir_mul_usize
 use compiler.mir.mir.mir_bb_at
 use compiler.mir.mir.mir_bb_id_at
@@ -445,6 +447,276 @@ pub fn opt_cfg_merge_linear_blocks(body: mut_view<MirBody>, arena: mut_view<Aren
     total_changed
 }
 
+// T798b: the `k`-th successor of a terminator, or MIR_BB_NONE when there is none.
+// Unwind edges count only when they name a real block (0 / MIR_BB_NONE mean none).
+fn opt_cfg_succ_at(bb: *mut MirBb, k: usize, bb_count: usize) -> u32 {
+    let has_term = unsafe { (*bb).has_terminator };
+    if !has_term {
+        return MIR_BB_NONE;
+    }
+    let tk = unsafe { (*bb).terminator.kind };
+    if tk == MIR_TERM_GOTO {
+        if k == 0 {
+            return unsafe { (*bb).terminator.goto_target.v };
+        }
+        return MIR_BB_NONE;
+    }
+    if tk == MIR_TERM_SWITCH_INT {
+        let sc = unsafe { (*bb).terminator.switch_count };
+        let targets = unsafe { (*bb).terminator.targets };
+        if k < sc {
+            if (targets as usize) == 0 {
+                return MIR_BB_NONE;
+            }
+            return unsafe { (*mir_bb_id_at(targets, k)).v };
+        }
+        if k == sc {
+            return unsafe { (*bb).terminator.otherwise.v };
+        }
+        return MIR_BB_NONE;
+    }
+    if tk == MIR_TERM_DROP {
+        if k == 0 {
+            return unsafe { (*bb).terminator.drop_target.v };
+        }
+        if k == 1 {
+            let du_v = unsafe { (*bb).terminator.drop_unwind.v };
+            if opt_is_valid_unwind(du_v, bb_count) {
+                return du_v;
+            }
+        }
+        return MIR_BB_NONE;
+    }
+    if tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND || tk == MIR_TERM_YIELD {
+        if k == 0 {
+            return unsafe { (*bb).terminator.call_target.v };
+        }
+        if k == 1 {
+            let cu_v = unsafe { (*bb).terminator.call_unwind.v };
+            if opt_is_valid_unwind(cu_v, bb_count) {
+                return cu_v;
+            }
+        }
+        return MIR_BB_NONE;
+    }
+    if tk == MIR_TERM_ASSERT {
+        if k == 0 {
+            return unsafe { (*bb).terminator.assert_target.v };
+        }
+        if k == 1 {
+            let au_v = unsafe { (*bb).terminator.assert_unwind.v };
+            if opt_is_valid_unwind(au_v, bb_count) {
+                return au_v;
+            }
+        }
+        return MIR_BB_NONE;
+    }
+    MIR_BB_NONE
+}
+
+fn opt_cfg_succ_count(bb: *mut MirBb) -> usize {
+    let has_term = unsafe { (*bb).has_terminator };
+    if !has_term {
+        return 0;
+    }
+    let tk = unsafe { (*bb).terminator.kind };
+    if tk == MIR_TERM_GOTO {
+        return 1;
+    }
+    if tk == MIR_TERM_SWITCH_INT {
+        return unsafe { (*bb).terminator.switch_count } + 1;
+    }
+    if tk == MIR_TERM_DROP || tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND || tk == MIR_TERM_YIELD || tk == MIR_TERM_ASSERT {
+        return 2;
+    }
+    0
+}
+
+fn opt_cfg_remap_id(v: u32, map: *mut u32, bb_count: usize) -> u32 {
+    if v != MIR_BB_NONE && (v as usize) < bb_count {
+        return unsafe { *opt_u32_at(map, v as usize) };
+    }
+    v
+}
+
+fn opt_cfg_remap_unwind(v: u32, map: *mut u32, bb_count: usize) -> u32 {
+    if opt_is_valid_unwind(v, bb_count) {
+        return unsafe { *opt_u32_at(map, v as usize) };
+    }
+    v
+}
+
+// T798b: renumber blocks in reverse postorder (entry first, unreachable last in
+// old order). MIR lowering allocates a merge block before the arms that jump to
+// it, so a plain `if`/`else` chain contains gotos to lower-numbered blocks that
+// are not loop backedges; the -O2 inliner's loop heuristic read those as loops
+// and refused to inline branchy one-line functions (`get` in glass_timed's
+// blur_line). In reverse postorder every non-loop edge of a reducible CFG goes
+// forward, so a backward goto/switch edge is a real loop backedge. Only block
+// order and terminator targets change; statements, spans and cleanup flags move
+// with their block.
+//
+// Renumber only when the inliner's own metric (backward goto / switch-otherwise
+// edges) reaches its refusal threshold of 2: bodies below it keep their block
+// order, so the `-O1` pipeline's MIR text stays byte-identical to axiom0 for
+// them (`tests/selfhost/opt/qa_opt_pipeline.ax` compares it exactly).
+pub fn opt_cfg_renumber_rpo(body: mut_view<MirBody>, arena: mut_view<Arena>) -> bool {
+    let bb_count = body.bb_count;
+    if bb_count <= 1 || (body.bbs as usize) == 0 {
+        return false;
+    }
+    let mut backward: usize = 0;
+    let mut bi: usize = 0;
+    while bi < bb_count {
+        let bb = unsafe { mir_bb_at(body.bbs, bi) };
+        if unsafe { (*bb).has_terminator } {
+            let tk = unsafe { (*bb).terminator.kind };
+            if tk == MIR_TERM_GOTO {
+                if ((unsafe { (*bb).terminator.goto_target.v }) as usize) <= bi {
+                    backward = backward + 1;
+                }
+            } else if tk == MIR_TERM_SWITCH_INT {
+                if ((unsafe { (*bb).terminator.otherwise.v }) as usize) <= bi {
+                    backward = backward + 1;
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    if backward <= 1 {
+        return false;
+    }
+    let state = arena_alloc_raw(mut_view(*arena), bb_count, 1);
+    let post = arena_alloc_raw(mut_view(*arena), mir_mul_usize(bb_count, size_of<u32>()), 4) as *mut u32;
+    let stack_bb = arena_alloc_raw(mut_view(*arena), mir_mul_usize(bb_count, size_of<u32>()), 4) as *mut u32;
+    let stack_k = arena_alloc_raw(mut_view(*arena), mir_mul_usize(bb_count, size_of<u32>()), 4) as *mut u32;
+    let mut i: usize = 0;
+    while i < bb_count {
+        unsafe { *opt_u8_at(state, i) = 0u8 };
+        i = i + 1;
+    }
+    let mut post_n: usize = 0;
+    let mut sp: usize = 0;
+    unsafe {
+        *opt_u8_at(state, 0) = 1u8;
+        *opt_u32_at(stack_bb, 0) = 0u32;
+        *opt_u32_at(stack_k, 0) = 0u32;
+    }
+    sp = 1;
+    while sp > 0 {
+        let top: usize = sp - 1;
+        let cur = unsafe { *opt_u32_at(stack_bb, top) } as usize;
+        let k = unsafe { *opt_u32_at(stack_k, top) } as usize;
+        let bb = unsafe { mir_bb_at(body.bbs, cur) };
+        let succ_v = opt_cfg_succ_at(bb, k, bb_count);
+        if k >= opt_cfg_succ_count(bb) {
+            // Successor list exhausted; invalid (MIR_BB_NONE) entries inside
+            // the list are skipped below, not treated as the end.
+            unsafe { *opt_u8_at(state, cur) = 2u8 };
+            unsafe { *opt_u32_at(post, post_n) = cur as u32 };
+            post_n = post_n + 1;
+            sp = sp - 1;
+        } else {
+            unsafe { *opt_u32_at(stack_k, top) = (k + 1) as u32 };
+            if succ_v != MIR_BB_NONE && (succ_v as usize) < bb_count {
+                let st = unsafe { *opt_u8_at(state, succ_v as usize) };
+                if st == 0u8 {
+                    unsafe {
+                        *opt_u8_at(state, succ_v as usize) = 1u8;
+                        *opt_u32_at(stack_bb, sp) = succ_v;
+                        *opt_u32_at(stack_k, sp) = 0u32;
+                    }
+                    sp = sp + 1;
+                }
+            }
+        }
+    }
+    // order[new] = old; map[old] = new.
+    let order = arena_alloc_raw(mut_view(*arena), mir_mul_usize(bb_count, size_of<u32>()), 4) as *mut u32;
+    let map = arena_alloc_raw(mut_view(*arena), mir_mul_usize(bb_count, size_of<u32>()), 4) as *mut u32;
+    let mut new_n: usize = 0;
+    let mut r: usize = post_n;
+    while r > 0 {
+        r = r - 1;
+        let old = unsafe { *opt_u32_at(post, r) };
+        unsafe {
+            *opt_u32_at(order, new_n) = old;
+            *opt_u32_at(map, old as usize) = new_n as u32;
+        }
+        new_n = new_n + 1;
+    }
+    i = 0;
+    while i < bb_count {
+        let st = unsafe { *opt_u8_at(state, i) };
+        if st == 0u8 {
+            unsafe {
+                *opt_u32_at(order, new_n) = i as u32;
+                *opt_u32_at(map, i) = new_n as u32;
+            }
+            new_n = new_n + 1;
+        }
+        i = i + 1;
+    }
+    let mut identity: bool = true;
+    i = 0;
+    while i < bb_count {
+        if unsafe { *opt_u32_at(order, i) } != (i as u32) {
+            identity = false;
+        }
+        i = i + 1;
+    }
+    if identity {
+        return false;
+    }
+    let copy = arena_alloc_raw(mut_view(*arena), mir_mul_usize(bb_count, size_of<MirBb>()), 8) as *mut MirBb;
+    i = 0;
+    while i < bb_count {
+        let src_bb = unsafe { mir_bb_at(body.bbs, i) };
+        let dst_bb = unsafe { mir_bb_at(copy, i) };
+        unsafe { *dst_bb = *src_bb };
+        i = i + 1;
+    }
+    i = 0;
+    while i < bb_count {
+        let old = unsafe { *opt_u32_at(order, i) } as usize;
+        let src_bb = unsafe { mir_bb_at(copy, old) };
+        let dst_bb = unsafe { mir_bb_at(body.bbs, i) };
+        unsafe {
+            *dst_bb = *src_bb;
+            (*dst_bb).id.v = i as u32;
+            let tk = (*dst_bb).terminator.kind;
+            if (*dst_bb).has_terminator {
+                if tk == MIR_TERM_GOTO {
+                    (*dst_bb).terminator.goto_target.v = opt_cfg_remap_id((*dst_bb).terminator.goto_target.v, map, bb_count);
+                } else if tk == MIR_TERM_SWITCH_INT {
+                    let sc = (*dst_bb).terminator.switch_count;
+                    let targets = (*dst_bb).terminator.targets;
+                    if sc > 0 && (targets as usize) != 0 {
+                        let mut j: usize = 0;
+                        while j < sc {
+                            let slot = mir_bb_id_at(targets, j);
+                            (*slot).v = opt_cfg_remap_id((*slot).v, map, bb_count);
+                            j = j + 1;
+                        }
+                    }
+                    (*dst_bb).terminator.otherwise.v = opt_cfg_remap_id((*dst_bb).terminator.otherwise.v, map, bb_count);
+                } else if tk == MIR_TERM_DROP {
+                    (*dst_bb).terminator.drop_target.v = opt_cfg_remap_id((*dst_bb).terminator.drop_target.v, map, bb_count);
+                    (*dst_bb).terminator.drop_unwind.v = opt_cfg_remap_unwind((*dst_bb).terminator.drop_unwind.v, map, bb_count);
+                } else if tk == MIR_TERM_CALL || tk == MIR_TERM_SUSPEND || tk == MIR_TERM_YIELD {
+                    (*dst_bb).terminator.call_target.v = opt_cfg_remap_id((*dst_bb).terminator.call_target.v, map, bb_count);
+                    (*dst_bb).terminator.call_unwind.v = opt_cfg_remap_unwind((*dst_bb).terminator.call_unwind.v, map, bb_count);
+                } else if tk == MIR_TERM_ASSERT {
+                    (*dst_bb).terminator.assert_target.v = opt_cfg_remap_id((*dst_bb).terminator.assert_target.v, map, bb_count);
+                    (*dst_bb).terminator.assert_unwind.v = opt_cfg_remap_unwind((*dst_bb).terminator.assert_unwind.v, map, bb_count);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
 pub fn opt_cfg_simplify_in_arena(body: mut_view<MirBody>, scratch: mut_view<Arena>) -> bool {
     let mut total_changed: bool = false;
     let mut pass_changed: bool = true;
@@ -455,6 +727,9 @@ pub fn opt_cfg_simplify_in_arena(body: mut_view<MirBody>, scratch: mut_view<Aren
         if pass_changed {
             total_changed = true;
         }
+    }
+    if opt_cfg_renumber_rpo(mut_view(*body), mut_view(*scratch)) {
+        total_changed = true;
     }
     total_changed
 }
@@ -484,6 +759,9 @@ pub fn opt_cfg_simplify_with_merge(body: mut_view<MirBody>, arena: mut_view<Aren
         if pass_changed {
             total_changed = true;
         }
+    }
+    if opt_cfg_renumber_rpo(mut_view(*body), mut_view(*arena)) {
+        total_changed = true;
     }
     total_changed
 }
