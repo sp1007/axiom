@@ -230,3 +230,9 @@ agent.
 Authority: `spec/decisions/` → `spec/SPEC-01-lexical.md`, `spec/SPEC-02-grammar.md` → this skill →
 `docs/base`. If this summary and the specs disagree, the specs win and the architect corrects the
 summary.
+
+## Imports in programs, examples and tests
+
+Import the module and write its name at the use: `use std.io`, then `io.println("a")`, `io.File`; `use std.io as out` renames it.
+Import single names only where a name is used very often, and then as a group: `use compiler.hir.hir.{HirExpr, HirItem}`.
+Exception: sources that axiom0 compiles (`compiler/`, the parts of `std/` in the bundles) keep one full name per line until T588n is done. There is no `use a.b.*`.

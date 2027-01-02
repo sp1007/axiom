@@ -22,6 +22,7 @@ REQ-OWNER-017: typing `.` after a value shows what can be done with it. On `main
 ## Scope
 - `tools/std_methods_check.py`: lists every public free function whose first parameter is a type of std (also through `view`, `mut_view`) or a built-in type, and which has no method that does the same. Exit 1 when one is not on the list `spec/requirements/std-free-functions.txt`, where each line has its reason.
 - Add the missing methods, module by module, collections, text, files and time first. The name is short (`push`, not `vec_push`) and the same for the same thing everywhere: `len`, `is_empty`, `push`, `pop`, `insert`, `remove`, `get`, `contains`, `clear`, `iter`. Constructors are `Type.new()`, `Type.with_capacity(n)`, `Type.from(x)`.
+- Names read well after their module, because programs import modules (`use std.fs`, T588n): `fs.read(path)`, not `fs.fs_read(path)`; `env.args()` where people look for it (it is `std.process.args` today). The old names stay as `pub use` or thin calls for the code that has them. The check also lists public names that repeat the name of their module.
 - The free functions stay where the compiler or old code uses them. A method calls the function; no second implementation.
 - What belongs to no value stays free: `min(a, b)`, `swap`, `println`.
 - The check runs in CI next to `tools/reachcheck.py`.
@@ -34,3 +35,4 @@ REQ-OWNER-017: typing `.` after a value shows what can be done with it. On `main
 
 ## Log
 - 2027-01-02 created at the request of the owner
+- 2027-01-02 names without the module name in front
