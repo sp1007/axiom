@@ -1,0 +1,3760 @@
+diff --git a/compiler/abi/win64.ax b/compiler/abi/win64.ax
+index aaf240b9..0db2b369 100644
+--- a/compiler/abi/win64.ax
++++ b/compiler/abi/win64.ax
+@@ -20,6 +20,8 @@ use compiler.types.types.TY_I128
+ use compiler.types.types.TY_U128
+ use compiler.types.types.TY_F32
+ use compiler.types.types.TY_F64
++use compiler.types.types.TY_STRUCT
++use compiler.types.types.TY_TUPLE
+ use compiler.types.types.TY_VECTOR
+ use compiler.types.types.TY_MASK
+ use compiler.types.types.TYPEID_F32
+@@ -113,6 +115,118 @@ pub const WIN64_VEC128_ALIGN: u32 = 16u32;
+ pub const WIN64_VEC256_ALIGN: u32 = 32u32;
+ pub const WIN64_STACK_SLOT_SIZE: u32 = 8u32;
+ pub const WIN64_MAX_REG_ARGS: u32 = 4u32;
++pub const WIN64_MAX_XMM_FLOAT_STRUCT_ARGS: u32 = 6u32;
++
++// Matching `compiler.abi.sysv64` constants for XMM register / pair passing & returning (no circular import).
++const WIN64_LOC_XMM_REG: u32 = 4u32;
++const WIN64_LOC_XMM_PAIR: u32 = 5u32;
++const WIN64_RET_PACK_REG: u8 = 2u8;
++const WIN64_RET_PACK_PAIR: u8 = 3u8;
++
++fn win64_pack_xmm_reg(reg: u32, sz: u32) -> u32 {
++    (reg & 0xFFu32) | ((sz & 0xFFu32) << 8u32)
++}
++
++fn win64_pack_xmm_pair(reg0: u32, reg1: u32, sz: u32) -> u32 {
++    (reg0 & 0xFFu32) | ((reg1 & 0xFFu32) << 8u32) | ((sz & 0xFFu32) << 16u32)
++}
++
++fn win64_pack_ret_meta(kind: u8, reg0: u32, reg1: u32, sz: u32) -> u32 {
++    (kind as u32) | ((reg0 & 0xFFu32) << 8u32) | ((reg1 & 0xFFu32) << 16u32) | ((sz & 0xFFu32) << 24u32)
++}
++
++fn win64_is_all_float_fields(ty: TypeId, interner: view<TypeInterner>, depth: u32) -> bool {
++    if ty.v == 0u32 || depth > 16u32 {
++        return false;
++    }
++    let t = type_get(interner, ty);
++    if (t as usize) == 0 {
++        return false;
++    }
++    let k = unsafe { (*t).kind };
++    if k == TY_F32 || k == TY_F64 {
++        return true;
++    }
++    if k != TY_STRUCT && k != TY_TUPLE {
++        return false;
++    }
++    let fields = unsafe { (*t).fields };
++    let fcnt = unsafe { (*t).field_count };
++    if (fields as usize) == 0 || fcnt == 0 {
++        return false;
++    }
++    let mut found = false;
++    let mut fi: usize = 0;
++    while fi < fcnt {
++        let fty = unsafe { *typeid_at(fields, fi) };
++        if type_size(fty, interner) != 0u32 {
++            if !win64_is_all_float_fields(fty, interner, depth + 1u32) {
++                return false;
++            }
++            found = true;
++        }
++        fi = fi + 1;
++    }
++    found
++}
++
++// T798h (E18.8): True for a struct/tuple of size 1..=16 bytes whose non-zero fields are all `f32`/`f64`.
++pub fn win64_is_small_float_struct(ty: TypeId, interner: view<TypeInterner>) -> bool {
++    if ty.v == 0u32 {
++        return false;
++    }
++    let t = type_get(interner, ty);
++    if (t as usize) == 0 {
++        return false;
++    }
++    let k = unsafe { (*t).kind };
++    if k != TY_STRUCT && k != TY_TUPLE {
++        return false;
++    }
++    let sz = type_size(ty, interner);
++    if sz == 0u32 || sz > 16u32 {
++        return false;
++    }
++    win64_is_all_float_fields(ty, interner, 0u32)
++}
++
++// True when an Axiom-internal (`abi.v == 0`) function/closure signature takes or returns a small float struct.
++pub fn win64_fn_uses_float_struct_abi(fn_ty: *const AxType, interner: view<TypeInterner>) -> bool {
++    if (fn_ty as usize) == 0 {
++        return false;
++    }
++    let mut fty = fn_ty;
++    if (unsafe { (*fty).kind }) == TY_CLOSURE {
++        let fn_ty_id = unsafe { (*fty).fn_type };
++        if fn_ty_id.v != 0u32 {
++            fty = type_get(interner, fn_ty_id) as *const AxType;
++            if (fty as usize) == 0 {
++                return false;
++            }
++        }
++    }
++    if (unsafe { (*fty).kind }) != TY_FN || (unsafe { (*fty).abi.v }) != 0u32 {
++        return false;
++    }
++    let ret_tid = unsafe { (*fty).ret_type };
++    if win64_is_small_float_struct(ret_tid, interner) {
++        return true;
++    }
++    let pcnt = unsafe { (*fty).param_count };
++    let ptypes = unsafe { (*fty).param_types };
++    if (ptypes as usize) == 0 {
++        return false;
++    }
++    let mut i: usize = 0;
++    while i < pcnt {
++        let ptid = unsafe { *typeid_at(ptypes, i) };
++        if win64_is_small_float_struct(ptid, interner) {
++            return true;
++        }
++        i = i + 1;
++    }
++    false
++}
+ pub const WIN64_RET_REG: u32 = 0u32;
+ pub const WIN64_CALLEE_SAVED_COUNT: u32 = 7u32;
+ pub const WIN64_CALLEE_SAVED_BYTES: u32 = 56u32;
+@@ -516,14 +630,29 @@ pub fn win64_classify_ex(
+         }
+     }
+ 
+-    let ret_in_mem = win64_needs_indirect(ret_size);
++    let use_fstruct_abi: bool = !variadic && k == TY_FN && unsafe { win64_fn_uses_float_struct_abi(fty, view(*interner)) };
++    let ret_is_fstruct: bool = use_fstruct_abi && unsafe { win64_is_small_float_struct(TypeId { v: ret_ty_v }, view(*interner)) };
++    let ret_in_mem = if ret_is_fstruct { false } else { win64_needs_indirect(ret_size) };
+     let ret_align = unsafe { win64_vector_slot_align(TypeId { v: ret_ty_v }, view(*interner)) };
+     if ret_align > sig.max_arg_align {
+         sig.max_arg_align = ret_align;
+     }
+-    if ret_in_mem {
++    let mut gpr_idx: u32 = 0u32;
++    let mut xmm_idx: u32 = 0u32;
++    if ret_is_fstruct {
++        sig.ret.ty = TypeId { v: ret_ty_v };
++        sig.ret.align = ret_align;
++        if ret_size <= 8u32 {
++            let pk = win64_pack_xmm_reg(WIN64_REG_XMM0, ret_size);
++            sig.ret.loc = AbiLoc { kind: WIN64_LOC_XMM_REG, reg: pk, offset: pk };
++        } else {
++            let pk = win64_pack_xmm_pair(WIN64_REG_XMM0, WIN64_REG_XMM0 + 1u32, ret_size);
++            sig.ret.loc = AbiLoc { kind: WIN64_LOC_XMM_PAIR, reg: pk, offset: pk };
++        }
++    } else if ret_in_mem {
+         let sret_reg = WIN64_ARG_REGS[arg_idx as usize];
+         arg_idx = arg_idx + 1u32;
++        gpr_idx = gpr_idx + 1u32;
+         sig.ret.ty = TypeId { v: ret_ty_v };
+         sig.ret.loc = abi_loc_indirect_reg(sret_reg);
+         sig.ret.align = ret_align;
+@@ -566,7 +695,6 @@ pub fn win64_classify_ex(
+             psize = 8u32;
+         }
+ 
+-        let in_mem = win64_needs_indirect(psize);
+         let p_align = unsafe { win64_vector_slot_align(TypeId { v: pty_v }, view(*interner)) };
+         if p_align > sig.max_arg_align {
+             sig.max_arg_align = p_align;
+@@ -577,6 +705,59 @@ pub fn win64_classify_ex(
+             (*arg_ptr).align = p_align;
+         }
+ 
++        if use_fstruct_abi {
++            let p_is_fstruct = unsafe { win64_is_small_float_struct(p_tid, view(*interner)) };
++            let p_is_float = unsafe { win64_is_float_type(p_tid, view(*interner)) };
++            if p_is_fstruct {
++                if psize <= 8u32 && xmm_idx < WIN64_MAX_XMM_FLOAT_STRUCT_ARGS {
++                    let pk = win64_pack_xmm_reg(WIN64_REG_XMM0 + xmm_idx, psize);
++                    xmm_idx = xmm_idx + 1u32;
++                    unsafe { (*arg_ptr).loc = AbiLoc { kind: WIN64_LOC_XMM_REG, reg: pk, offset: pk }; }
++                } else if psize > 8u32 && xmm_idx + 2u32 <= WIN64_MAX_XMM_FLOAT_STRUCT_ARGS {
++                    let pk = win64_pack_xmm_pair(WIN64_REG_XMM0 + xmm_idx, WIN64_REG_XMM0 + xmm_idx + 1u32, psize);
++                    xmm_idx = xmm_idx + 2u32;
++                    unsafe { (*arg_ptr).loc = AbiLoc { kind: WIN64_LOC_XMM_PAIR, reg: pk, offset: pk }; }
++                } else if gpr_idx < WIN64_MAX_REG_ARGS {
++                    let reg = WIN64_ARG_REGS[gpr_idx as usize];
++                    gpr_idx = gpr_idx + 1u32;
++                    unsafe { (*arg_ptr).loc = abi_loc_indirect_reg(reg); }
++                } else {
++                    unsafe { (*arg_ptr).loc = abi_loc_indirect_stack(stack_offset); }
++                    stack_offset = stack_offset + WIN64_STACK_SLOT_SIZE;
++                }
++            } else if p_is_float {
++                if xmm_idx < WIN64_MAX_XMM_FLOAT_STRUCT_ARGS {
++                    let reg = WIN64_REG_XMM0 + xmm_idx;
++                    xmm_idx = xmm_idx + 1u32;
++                    unsafe { (*arg_ptr).loc = abi_loc_reg(reg); }
++                } else {
++                    unsafe { (*arg_ptr).loc = abi_loc_stack(stack_offset); }
++                    stack_offset = stack_offset + WIN64_STACK_SLOT_SIZE;
++                }
++            } else if win64_needs_indirect(psize) {
++                if gpr_idx < WIN64_MAX_REG_ARGS {
++                    let reg = WIN64_ARG_REGS[gpr_idx as usize];
++                    gpr_idx = gpr_idx + 1u32;
++                    unsafe { (*arg_ptr).loc = abi_loc_indirect_reg(reg); }
++                } else {
++                    unsafe { (*arg_ptr).loc = abi_loc_indirect_stack(stack_offset); }
++                    stack_offset = stack_offset + WIN64_STACK_SLOT_SIZE;
++                }
++            } else {
++                if gpr_idx < WIN64_MAX_REG_ARGS {
++                    let reg = WIN64_ARG_REGS[gpr_idx as usize];
++                    gpr_idx = gpr_idx + 1u32;
++                    unsafe { (*arg_ptr).loc = abi_loc_reg(reg); }
++                } else {
++                    unsafe { (*arg_ptr).loc = abi_loc_stack(stack_offset); }
++                    stack_offset = stack_offset + WIN64_STACK_SLOT_SIZE;
++                }
++            }
++            i = i + 1;
++            continue;
++        }
++
++        let in_mem = win64_needs_indirect(psize);
+         if in_mem {
+             if arg_idx < WIN64_MAX_REG_ARGS {
+                 let reg = WIN64_ARG_REGS[arg_idx as usize];
+@@ -650,8 +831,17 @@ pub fn lir_lower_abi_in_arena(
+     }
+ 
+     let sig = abi_classify(abi, fn_ty, interner, mut_view(*arena));
++    let mut def_ret_pack: u32 = 0u32;
++    if sig.ret.loc.kind == WIN64_LOC_XMM_REG {
++        let pk = sig.ret.loc.reg;
++        def_ret_pack = win64_pack_ret_meta(WIN64_RET_PACK_REG, pk & 0xFFu32, 0u32, (pk >> 8u32) & 0xFFu32);
++    } else if sig.ret.loc.kind == WIN64_LOC_XMM_PAIR {
++        let pk = sig.ret.loc.reg;
++        def_ret_pack = win64_pack_ret_meta(WIN64_RET_PACK_PAIR, pk & 0xFFu32, (pk >> 8u32) & 0xFFu32, (pk >> 16u32) & 0xFFu32);
++    }
+     let mut max_align: u32 = sig.max_arg_align;
+     unsafe {
++        (*body).abi_ret_pack = def_ret_pack;
+         (*body).frame_req.max_outgoing_args_bytes = sig.shadow_space;
+         (*body).frame_req.requires_16_byte_alignment = true;
+         if (*body).frame_req.max_slot_align > max_align {
+@@ -780,6 +970,21 @@ pub fn lir_lower_abi_in_arena(
+                         }
+                     }
+                 }
++            } else if kind == LIR_INST_CALL {
++                if (interner as usize) != 0 {
++                    let callee_ty_id = unsafe { (*inst).callee_ty };
++                    let callee = unsafe { type_get(view(*interner), callee_ty_id) as *const AxType };
++                    if (callee as usize) != 0 {
++                        let call_sig = abi_classify(abi, callee, interner, mut_view(*arena));
++                        if call_sig.ret.loc.kind == WIN64_LOC_XMM_REG {
++                            let pk = call_sig.ret.loc.reg;
++                            unsafe { (*inst).index = win64_pack_ret_meta(WIN64_RET_PACK_REG, pk & 0xFFu32, 0u32, (pk >> 8u32) & 0xFFu32); }
++                        } else if call_sig.ret.loc.kind == WIN64_LOC_XMM_PAIR {
++                            let pk = call_sig.ret.loc.reg;
++                            unsafe { (*inst).index = win64_pack_ret_meta(WIN64_RET_PACK_PAIR, pk & 0xFFu32, (pk >> 8u32) & 0xFFu32, (pk >> 16u32) & 0xFFu32); }
++                        }
++                    }
++                }
+             } else if kind == LIR_INST_ABI_RESULT {
+                 let mut call_inst: *mut LirInst = 0 as *mut LirInst;
+                 let mut j: usize = i;
+diff --git a/compiler/driver/opts.ax b/compiler/driver/opts.ax
+index 85a581b9..b5bebed3 100644
+--- a/compiler/driver/opts.ax
++++ b/compiler/driver/opts.ax
+@@ -205,6 +205,7 @@ pub const EMIT_MEMSSA: u32 = 13u32;
+ pub const EMIT_ASYNC_LAYOUT: u32 = 14u32;
+ pub const EMIT_SPECIALIZE: u32 = 15u32;
+ pub const EMIT_COMPTIME_STATS: u32 = 16u32;
++pub const EMIT_OPT_STATS: u32 = 17u32;
+ 
+ pub const STAGE_SOURCE: u32 = 0u32;
+ pub const STAGE_LEX: u32 = 1u32;
+@@ -1333,6 +1334,7 @@ pub fn driver_find_emitter(name: view<StrView>) -> u32 {
+     if sv_eq_table(name, 1023, 12) { return EMIT_ASYNC_LAYOUT; }
+     if sv_eq_table(name, 1035, 10) { return EMIT_SPECIALIZE; }
+     if opts_sv_is(name, "comptime-stats") { return EMIT_COMPTIME_STATS; }
++    if opts_sv_is(name, "opt-stats") { return EMIT_OPT_STATS; }
+     EMIT_NONE
+ }
+ 
+@@ -1362,6 +1364,7 @@ pub struct DriverOptions {
+     pub opt_O0: bool,
+     pub opt_O1: bool,
+     pub opt_O2: bool,
++    pub opt_remarks: bool,
+     pub verify_each: bool,
+     pub run_interp: bool,
+     pub target: StrView,
+@@ -1510,6 +1513,7 @@ pub fn driver_options_new() -> DriverOptions {
+         opt_O0: false,
+         opt_O1: false,
+         opt_O2: false,
++        opt_remarks: false,
+         verify_each: false,
+         run_interp: false,
+         target: sv_empty(),
+@@ -1585,6 +1589,7 @@ pub fn driver_options_init(dopts: mut_view<DriverOptions>) {
+     dopts.opt_O0 = false;
+     dopts.opt_O1 = false;
+     dopts.opt_O2 = false;
++    dopts.opt_remarks = false;
+     dopts.verify_each = false;
+     dopts.run_interp = false;
+     sv_clear(mut_view(dopts.target));
+@@ -2645,6 +2650,7 @@ pub fn driver_parse_options(
+                 dopts.opt_O0 = true;
+                 dopts.opt_O1 = false;
+                 dopts.opt_O2 = false;
++    dopts.opt_remarks = false;
+                 i = i + 1;
+                 continue;
+             }
+@@ -2656,6 +2662,7 @@ pub fn driver_parse_options(
+                 dopts.opt_O0 = false;
+                 dopts.opt_O1 = true;
+                 dopts.opt_O2 = false;
++    dopts.opt_remarks = false;
+                 i = i + 1;
+                 continue;
+             }
+@@ -2699,6 +2706,15 @@ pub fn driver_parse_options(
+                 i = i + 1;
+                 continue;
+             }
++            if opts_sv_is(view(name_sv), "--opt-remarks") {
++                if has_eq {
++                    err_bool_takes_no_arg(mut_view(*err_out), view(name_sv));
++                    return AX_EXIT_USAGE;
++                }
++                dopts.opt_remarks = true;
++                i = i + 1;
++                continue;
++            }
+             if sv_is_opt_low_memory(view(name_sv)) {
+                 if has_eq {
+                     err_bool_takes_no_arg(mut_view(*err_out), view(name_sv));
+diff --git a/compiler/driver/pipeline.ax b/compiler/driver/pipeline.ax
+index cf69df6d..a988beaa 100644
+--- a/compiler/driver/pipeline.ax
++++ b/compiler/driver/pipeline.ax
+@@ -118,6 +118,7 @@ use compiler.driver.opts.CMD_RUN
+ use compiler.driver.opts.STAGE_OWN
+ use compiler.driver.opts.STAGE_INTERP
+ use compiler.driver.opts.ARTIFACT_EXE
++use compiler.driver.opts.EMIT_OPT_STATS
+ use compiler.driver.opts.CMD_NONE
+ use compiler.driver.opts.driver_format_usage
+ use compiler.driver.opts.driver_append_format_usage
+@@ -806,6 +807,7 @@ pub fn pipeline_ctx_apply_opts(ctx: mut_view<PipelineCtx>, dopts: view<DriverOpt
+         ctx.dep_file_requested = true;
+     }
+     ctx.opt_o2 = dopts.opt_O2;
++    ctx.opt_remarks = dopts.opt_remarks || dopts.emit_kind == EMIT_OPT_STATS;
+     ctx.target = driver_target(view(dopts.target));
+     sv_copy_to(mut_view(ctx.target_name), view(dopts.target));
+     ctx.cfg_debug_assertions = !dopts.opt_O1 && !dopts.opt_O2;
+@@ -1721,6 +1723,16 @@ pub struct PipelineCtx {
+     // T788 (ADR-0064 D5, SPEC-76 AXS-MEM-007/008): `--low-memory` and `--max-memory` state.
+     pub low_memory: bool,
+     pub opt_o2: bool,
++    pub opt_remarks: bool,
++    pub sroa_runs: u32,
++    pub sroa_changed: u32,
++    pub sroa_scalarized: u32,
++    pub sroa_leaves: u32,
++    pub sroa_rvo: u32,
++    pub sroa_nrvo: u32,
++    pub sroa_copy_prop: u32,
++    pub sroa_move_prop: u32,
++    pub sroa_blocked: u32,
+     pub low_mem_applied: bool,
+     pub max_memory_bytes: u64,
+     pub mem_limit_hit: bool,
+@@ -1844,6 +1856,16 @@ pub fn pipeline_ctx_init(ctx: mut_view<PipelineCtx>) {
+     ctx.own_after_reset_cap = 0u64;
+     ctx.low_memory = false;
+     ctx.opt_o2 = false;
++    ctx.opt_remarks = false;
++    ctx.sroa_runs = 0u32;
++    ctx.sroa_changed = 0u32;
++    ctx.sroa_scalarized = 0u32;
++    ctx.sroa_leaves = 0u32;
++    ctx.sroa_rvo = 0u32;
++    ctx.sroa_nrvo = 0u32;
++    ctx.sroa_copy_prop = 0u32;
++    ctx.sroa_move_prop = 0u32;
++    ctx.sroa_blocked = 0u32;
+     ctx.low_mem_applied = false;
+     ctx.max_memory_bytes = 0u64;
+     ctx.mem_limit_hit = false;
+diff --git a/compiler/driver/stages/build.ax b/compiler/driver/stages/build.ax
+index 2835aa2f..3625316b 100644
+--- a/compiler/driver/stages/build.ax
++++ b/compiler/driver/stages/build.ax
+@@ -5223,6 +5223,27 @@ pub fn driver_execute_build_into_ctx(
+         format_pass_time(mut_view(*out_buf), 9u32, build_elapsed);
+         format_build_sub_times(mut_view(*out_buf), view(*ctx), build_elapsed);
+     }
++    if ctx.opt_remarks {
++        mem_push_lit(mut_view(*out_buf), "opt-remarks: sroa runs=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_runs);
++        mem_push_lit(mut_view(*out_buf), " changed=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_changed);
++        mem_push_lit(mut_view(*out_buf), " scalarized=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_scalarized);
++        mem_push_lit(mut_view(*out_buf), " leaves=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_leaves);
++        mem_push_lit(mut_view(*out_buf), " rvo=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_rvo);
++        mem_push_lit(mut_view(*out_buf), " nrvo=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_nrvo);
++        mem_push_lit(mut_view(*out_buf), " copy_prop=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_copy_prop);
++        mem_push_lit(mut_view(*out_buf), " move_prop=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_move_prop);
++        mem_push_lit(mut_view(*out_buf), " blocked=");
++        diag_buf_push_u32(mut_view(*out_buf), ctx.sroa_blocked);
++        diag_buf_push_byte(mut_view(*out_buf), 10u8);
++    }
+ 
+     if rc == AX_EXIT_DIAG && !session_has_errors(view(ctx.sess)) {
+         pipe_report_silent_diag_ice(mut_view(*ctx));
+diff --git a/compiler/driver/stages/objemit.ax b/compiler/driver/stages/objemit.ax
+index 935206be..85dc8bd7 100644
+--- a/compiler/driver/stages/objemit.ax
++++ b/compiler/driver/stages/objemit.ax
+@@ -170,6 +170,9 @@ use compiler.opt.opt_pe_inline_call
+ use compiler.opt.opt_pe_const_propagate
+ use compiler.opt.opt_run_with_merge
+ use compiler.opt.opt_run_o2_in_arena
++use compiler.opt.opt_run_o2_in_arena_with_stats
++use compiler.opt.sroa.SroaStats
++use compiler.opt.sroa.sroa_stats_zero
+ use compiler.opt.opt_o2_devirt_closure_calls
+ use compiler.opt.PE_MAX_STMTS
+ use compiler.opt.PE_MAX_BBS
+@@ -310,6 +313,7 @@ use compiler.driver.stages.frontend.pipe_sv_starts_with
+ @intrinsic fn size_of<T>() -> usize { 0 }
+ @intrinsic fn align_of<T>() -> usize { 0 }
+ @intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
++@intrinsic unsafe fn address_of_mut<T>(val: T) -> *mut T { 0 as *mut T }
+ 
+ pub fn pipe_str_in_arena(arena: mut_view<Arena>, off: usize, n: usize) -> StrView {
+     let buf = arena_alloc_raw(mut_view(*arena), n + 1, 1);
+@@ -1337,13 +1341,12 @@ fn pipe_o2_inline_calls(
+             caller_it
+         );
+         let _ = opt_pe_const_propagate(unsafe { mut_view(*body) }, mut_view(*body_arena));
+-        opt_run_o2_in_arena(
++        pipe_run_o2_with_remarks(
++            mut_view(*ctx),
+             unsafe { mut_view(*body) },
+             thir_ptr as *const Thir,
+             mut_view(*body_arena),
+             mut_view(*opt_scratch),
+-            mut_view(ctx.sess.diag_sink),
+-            false,
+             caller_it
+         );
+         round = round + 1u32;
+@@ -1351,6 +1354,36 @@ fn pipe_o2_inline_calls(
+     total_done
+ }
+ 
++fn pipe_run_o2_with_remarks(
++    ctx: mut_view<PipelineCtx>,
++    body: mut_view<MirBody>,
++    thir: *const Thir,
++    body_arena: mut_view<Arena>,
++    opt_scratch: mut_view<Arena>,
++    fn_item: *const HirItem
++) {
++    let mut st = sroa_stats_zero();
++    opt_run_o2_in_arena_with_stats(
++        mut_view(*body),
++        thir,
++        mut_view(*body_arena),
++        mut_view(*opt_scratch),
++        mut_view(ctx.sess.diag_sink),
++        false,
++        fn_item,
++        unsafe { address_of_mut(st) as *mut SroaStats }
++    );
++    ctx.sroa_runs = ctx.sroa_runs + st.pass_runs;
++    ctx.sroa_changed = ctx.sroa_changed + st.pass_changes;
++    ctx.sroa_scalarized = ctx.sroa_scalarized + st.sroa_aggregates_scalarized;
++    ctx.sroa_leaves = ctx.sroa_leaves + st.sroa_leaves_created;
++    ctx.sroa_rvo = ctx.sroa_rvo + st.rvo_promotions;
++    ctx.sroa_nrvo = ctx.sroa_nrvo + st.nrvo_promotions;
++    ctx.sroa_copy_prop = ctx.sroa_copy_prop + st.copy_propagations;
++    ctx.sroa_move_prop = ctx.sroa_move_prop + st.move_propagations;
++    ctx.sroa_blocked = ctx.sroa_blocked + st.sroa_blocked_count;
++}
++
+ // Builds the MIR of one function item for the object writer: MIR build, constant promotion, drop elaboration
+ // plus ownership re-verification, optional -O1 and call-type resolution. Null when the item has no body.
+ // T784 (ADR-0064 D3): non-prebuilt bodies are built into their own per-body `body_arena` (and optimizer scratch
+@@ -1394,15 +1427,26 @@ pub fn pipe_build_item_body(
+                     it as *const HirItem
+                 );
+                 if ctx.opt_o2 {
+-                    opt_run_o2_in_arena(
++                    let mut pre_st = sroa_stats_zero();
++                    opt_run_o2_in_arena_with_stats(
+                         unsafe { mut_view(*pre) },
+                         thir_ptr as *const Thir,
+                         mut_view(ctx.mir_arena),
+                         mut_view(*opt_scratch),
+                         mut_view(ctx.sess.diag_sink),
+                         false,
+-                        it as *const HirItem
++                        it as *const HirItem,
++                        unsafe { address_of_mut(pre_st) as *mut SroaStats }
+                     );
++                    ctx.sroa_runs = ctx.sroa_runs + pre_st.pass_runs;
++                    ctx.sroa_changed = ctx.sroa_changed + pre_st.pass_changes;
++                    ctx.sroa_scalarized = ctx.sroa_scalarized + pre_st.sroa_aggregates_scalarized;
++                    ctx.sroa_leaves = ctx.sroa_leaves + pre_st.sroa_leaves_created;
++                    ctx.sroa_rvo = ctx.sroa_rvo + pre_st.rvo_promotions;
++                    ctx.sroa_nrvo = ctx.sroa_nrvo + pre_st.nrvo_promotions;
++                    ctx.sroa_copy_prop = ctx.sroa_copy_prop + pre_st.copy_propagations;
++                    ctx.sroa_move_prop = ctx.sroa_move_prop + pre_st.move_propagations;
++                    ctx.sroa_blocked = ctx.sroa_blocked + pre_st.sroa_blocked_count;
+                 }
+             }
+             backend_resolve_body_call_types(unsafe { mut_view(*pre) }, view(ctx.hir), view(ctx.thir));
+@@ -1522,13 +1566,12 @@ pub fn pipe_build_item_body(
+                 str_in_ptr,
+                 db_ptr
+             );
+-            opt_run_o2_in_arena(
++            pipe_run_o2_with_remarks(
++                mut_view(*ctx),
+                 unsafe { mut_view(*body) },
+                 thir_ptr as *const Thir,
+                 mut_view(*body_arena),
+                 mut_view(*opt_scratch),
+-                mut_view(ctx.sess.diag_sink),
+-                false,
+                 it as *const HirItem
+             );
+         }
+diff --git a/compiler/lir/builder.ax b/compiler/lir/builder.ax
+index ec2fe245..527c25dc 100644
+--- a/compiler/lir/builder.ax
++++ b/compiler/lir/builder.ax
+@@ -192,6 +192,7 @@ use compiler.types.layout.type_enum_field_offset
+ use compiler.types.layout.type_field_offset
+ use compiler.types.layout.type_size
+ use compiler.abi.sysv64.sysv64_fn_ty_is_sysv
++use compiler.abi.win64.win64_fn_uses_float_struct_abi
+ use compiler.mir.mir.MirBb
+ use compiler.mir.mir.MirBbId
+ use compiler.mir.mir.MirBody
+@@ -9482,9 +9483,10 @@ pub fn lir_lower_ext_opt_sysv(
+             if (fty as usize) != 0 && (unsafe { (*fty).kind }) == TY_FN {
+                 let usize_ty = unsafe { (*b.interner).t_usize.v };
+                 let def_is_sysv = sysv_target && unsafe { sysv64_fn_ty_is_sysv(fty as *const AxType, view(*b.interner), str_in) };
++                let def_uses_fstruct = !def_is_sysv && unsafe { win64_fn_uses_float_struct_abi(fty as *const AxType, view(*b.interner)) };
+                 let pcnt = unsafe { (*fty).param_count };
+                 let ptypes = unsafe { (*fty).param_types };
+-                if def_is_sysv && pcnt > 0 {
++                if (def_is_sysv || def_uses_fstruct) && pcnt > 0 {
+                     // AXS-ELFS-018: materialize ALL incoming SysV ABI_ARG captures BEFORE emitting
+                     // any `emit_store`, because `emit_store` clobbers `RAX`/`RCX` (and `RCX` holds
+                     // the 4th SysV integer argument).
+diff --git a/compiler/lir/lir.ax b/compiler/lir/lir.ax
+index 6a3b96f7..f30822d5 100644
+--- a/compiler/lir/lir.ax
++++ b/compiler/lir/lir.ax
+@@ -467,6 +467,9 @@ pub struct LirBody {
+     pub mv_tag: u8,
+     pub mv_name_ptr: *const u8,
+     pub mv_name_len: usize,
++    // T798h: Packed return-in-XMM metadata for Axiom-internal small float struct returns on Win64
++    // (same bit layout as `sysv_ret_pack`: kind | (reg0 << 8) | (reg1 << 16) | (size << 24); 0 = standard).
++    pub abi_ret_pack: u32,
+ }
+ 
+ pub struct LirConstEntry {
+@@ -660,6 +663,7 @@ pub fn lir_body_reset(body: mut_view<LirBody>, arena_ptr: *mut Arena) {
+     body.mv_tag = 0u8;
+     body.mv_name_ptr = 0 as *const u8;
+     body.mv_name_len = 0;
++    body.abi_ret_pack = 0u32;
+ }
+ 
+ pub fn lir_body_new(arena: mut_view<Arena>) -> *mut LirBody {
+diff --git a/compiler/opt/devirt/mod.ax b/compiler/opt/devirt/mod.ax
+index e6f32f12..2e847e41 100644
+--- a/compiler/opt/devirt/mod.ax
++++ b/compiler/opt/devirt/mod.ax
+@@ -88,7 +88,7 @@ use compiler.opt.passmgr.passmgr_snapshot_body
+ use compiler.opt.sroa.SroaDecisionLog
+ use compiler.opt.sroa.SroaStats
+ use compiler.opt.sroa.sroa_verify_mir_body_complete
+-use compiler.opt.sroa.sroa_verify_postconditions_arg_aware
++use compiler.opt.inline.sroa_verify_postconditions_arg_aware
+ use compiler.opt.inline.ANALYSIS_CALL_GRAPH
+ use compiler.opt.inline.ANALYSIS_MASK_CALL_GRAPH
+ use compiler.opt.inline.CallEdge
+diff --git a/compiler/opt/inline/mod.ax b/compiler/opt/inline/mod.ax
+index 9b4f5e63..36353896 100644
+--- a/compiler/opt/inline/mod.ax
++++ b/compiler/opt/inline/mod.ax
+@@ -149,8 +149,12 @@ use compiler.mir.mir.mir_stmt_at
+ use compiler.mir.mir.mir_stmt_new
+ use compiler.mir.mir.mir_stmt_reset
+ use compiler.mir.mir.mir_term_reset
++use compiler.mir.mir.MIR_VIEW_MUT
+ use compiler.mir.mir.mir_u64_at
++use compiler.verify.verifier.verify_mir
++use compiler.verify.verifier.verify_safe_type_get
+ use compiler.opt.optir.ANALYSIS_ALIAS_INFO
++use compiler.opt.optir.ANALYSIS_ESCAPE_INFO
+ use compiler.opt.optir.CERTAINTY_PROVEN
+ use compiler.opt.optir.CERTAINTY_UNKNOWN
+ use compiler.opt.optir.EFFECT_ALLOCATES
+@@ -163,13 +167,19 @@ use compiler.opt.optir.EFFECT_READS_MEM
+ use compiler.opt.optir.EFFECT_UNKNOWN
+ use compiler.opt.optir.EFFECT_VOLATILE
+ use compiler.opt.optir.EFFECT_WRITES_MEM
++use compiler.opt.optir.OPT_INST_ADDR_OF
++use compiler.opt.optir.OPT_INST_STORE
+ use compiler.opt.optir.OptBbId
+ use compiler.opt.optir.OptBody
+ use compiler.opt.optir.OptInstId
+ use compiler.opt.optir.OptValueId
++use compiler.opt.optir.PROP_NO_ALIAS
++use compiler.opt.optir.PROP_NO_ESCAPE
+ use compiler.opt.optir.PROP_PURE_CALL
+ use compiler.opt.optir.opt_block_at
++use compiler.opt.optir.opt_inst_at
+ use compiler.opt.optir.opt_prov_at
++use compiler.opt.optir.opt_typeid_at
+ use compiler.opt.optir.optir_build_from_mir
+ use compiler.opt.optir.optir_build_from_verified_mir
+ use compiler.opt.optir.optir_reconstruct_mir
+@@ -183,6 +193,8 @@ use compiler.opt.effects.effect_no_panic_certainty
+ use compiler.opt.effects.effect_pure_certainty
+ use compiler.opt.effects.effect_read_only_certainty
+ use compiler.opt.effects.effect_summary_empty
++use compiler.opt.escape.ESCAPE_NO_ESCAPE
++use compiler.opt.escape.ESCAPE_RETURN_ESCAPE
+ use compiler.opt.escape.ESC_EXTERNAL
+ use compiler.opt.escape.ESC_GLOBAL_MASK
+ use compiler.opt.escape.ESC_NONE
+@@ -191,6 +203,7 @@ use compiler.opt.escape.EscapeInfo
+ use compiler.opt.escape.EscapeSummaryTable
+ use compiler.opt.escape.FunctionEscapeSummary
+ use compiler.opt.escape.escape_build_info
++use compiler.opt.escape.escape_local_at
+ use compiler.opt.escape.escape_summary_init
+ use compiler.opt.escape.escape_summary_table_register
+ use compiler.opt.passmgr.ANALYSIS_MASK_ALIAS_INFO
+@@ -202,13 +215,25 @@ use compiler.opt.passmgr.ANALYSIS_MASK_LOOP_INFO
+ use compiler.opt.passmgr.ANALYSIS_MASK_MEMORY_SSA
+ use compiler.opt.passmgr.ANALYSIS_MASK_RANGE_INFO
+ use compiler.opt.passmgr.ANALYSIS_MASK_SSA
++use compiler.opt.passmgr.CONTRACT_ERR_CAPABILITY_PROMOTION
++use compiler.opt.passmgr.CONTRACT_ERR_POSTCOND_CFG_DOM
++use compiler.opt.passmgr.CONTRACT_ERR_POSTCOND_EFFECTS
++use compiler.opt.passmgr.CONTRACT_ERR_POSTCOND_MIR_VERIFY
+ use compiler.opt.passmgr.CONTRACT_OK
+ use compiler.opt.passmgr.OPT_PROFILE_BALANCED_O1
+ use compiler.opt.passmgr.OPT_PROFILE_DEBUG_O0
+ use compiler.opt.passmgr.OPT_PROFILE_SIZE_OS
+ use compiler.opt.passmgr.OPT_PROFILE_SPEED_O2
++use compiler.opt.passmgr.PASS_GVN_CSE
+ use compiler.opt.passmgr.PASS_LOWER_MIR
+ use compiler.opt.passmgr.POSTCOND_ALL
++use compiler.opt.passmgr.POSTCOND_CAPABILITY_PRESERVED
++use compiler.opt.passmgr.POSTCOND_CFG_VALID
++use compiler.opt.passmgr.POSTCOND_DOM_VALID
++use compiler.opt.passmgr.POSTCOND_EFFECTS_PRESERVED
++use compiler.opt.passmgr.POSTCOND_MEMSSA_VALID
++use compiler.opt.passmgr.POSTCOND_SSA_VALID
++use compiler.opt.passmgr.POSTCOND_VERIFIED_MIR
+ use compiler.opt.passmgr.PROP_MASK_NO_ALIAS
+ use compiler.opt.passmgr.PROP_MASK_NO_ESCAPE
+ use compiler.opt.passmgr.PROP_MASK_PURE_CALL
+@@ -216,24 +241,35 @@ use compiler.opt.passmgr.PROP_MASK_REACHABLE
+ use compiler.opt.passmgr.PassManager
+ use compiler.opt.passmgr.TransformationContract
+ use compiler.opt.passmgr.opt_budget_for_profile
++use compiler.opt.passmgr.passmgr_contract_for_pass
+ use compiler.opt.passmgr.passmgr_ensure_analyses
+ use compiler.opt.passmgr.passmgr_init
+ use compiler.opt.passmgr.passmgr_invalidate_analyses
+ use compiler.opt.passmgr.passmgr_mark_all_valid_from_lowering
+ use compiler.opt.passmgr.passmgr_rollback_body
+ use compiler.opt.passmgr.passmgr_snapshot_body
++use compiler.opt.passmgr.passmgr_verify_postconditions
+ use compiler.opt.const_fold.opt_const_fold
+ use compiler.opt.cfg_simp.opt_cfg_simplify_with_merge
+ use compiler.opt.dce.opt_dce_in_arena
++use compiler.opt.sroa.PASS_COPY_MOVE_SROA
++use compiler.opt.sroa.SROA_ESC_ADDR_OBSERVABLE
++use compiler.opt.sroa.SROA_ESC_ESCAPED
++use compiler.opt.sroa.SROA_ESC_NRVO_DISALLOWED
++use compiler.opt.sroa.SROA_ESC_VOLATILE_MMIO_PINNED
++use compiler.opt.sroa.SROA_NONE_IDX
+ use compiler.opt.sroa.SroaDecisionLog
++use compiler.opt.sroa.SroaEscapeSummary
++use compiler.opt.sroa.SroaInfo
+ use compiler.opt.sroa.SroaStats
+ use compiler.opt.sroa.sroa_ensure_fn_item_for_mir
+-use compiler.opt.sroa.sroa_optimize_mir_in_place
++use compiler.opt.sroa.sroa_mir_effective_arg_count
+ use compiler.opt.sroa.sroa_print
+ use compiler.opt.sroa.sroa_stats_zero
++use compiler.opt.sroa.sroa_transform_mir
+ use compiler.opt.sroa.sroa_type_is_copy
+ use compiler.opt.sroa.sroa_verify_mir_body_complete
+-use compiler.opt.sroa.sroa_verify_postconditions_arg_aware
++use compiler.opt.sroa.sroa_verify_mir_definite_init
+ 
+ @intrinsic fn size_of<T>() -> usize { 0 }
+ @intrinsic fn align_of<T>() -> usize { 0 }
+@@ -3723,3 +3759,543 @@ pub fn inline_print(
+         sroa_print(unsafe { view(*sroa_stats) }, unsafe { view(*sroa_log) }, mut_view(*out));
+     }
+ }
++
++// =============================================================================
++// SROA PassManager & EscapeInfo Wrappers (moved from compiler.opt.sroa under ADR-0072 Wave 1a)
++// =============================================================================
++
++pub fn sroa_contract() -> TransformationContract {
++    TransformationContract {
++        pass_id: PASS_COPY_MOVE_SROA,
++        required_analyses: ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS | ANALYSIS_MASK_SSA |
++                           ANALYSIS_MASK_MEMORY_SSA | ANALYSIS_MASK_ALIAS_INFO |
++                           ANALYSIS_MASK_EFFECT_INFO | ANALYSIS_MASK_ESCAPE_INFO,
++        required_proofs: PROP_MASK_NO_ESCAPE | PROP_MASK_NO_ALIAS,
++        preserved_analyses: ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS,
++        invalidated_analyses: ANALYSIS_MASK_SSA | ANALYSIS_MASK_MEMORY_SSA | ANALYSIS_MASK_ALIAS_INFO |
++                              ANALYSIS_MASK_ESCAPE_INFO | ANALYSIS_MASK_RANGE_INFO,
++        preserved_properties: PROP_MASK_REACHABLE | PROP_MASK_NO_ALIAS | PROP_MASK_PURE_CALL,
++        postconditions: POSTCOND_ALL,
++    }
++}
++
++fn sroa_escape_summary_from_info(esc_info: *const EscapeInfo, arena: mut_view<Arena>) -> *const SroaEscapeSummary {
++    if (esc_info as usize) == 0 {
++        return 0 as *const SroaEscapeSummary;
++    }
++    let cnt = unsafe { (*esc_info).local_count };
++    let locs = unsafe { (*esc_info).locals };
++    if cnt == 0 || (locs as usize) == 0 {
++        return 0 as *const SroaEscapeSummary;
++    }
++    let flags = arena_alloc_raw(mut_view(*arena), cnt, 1);
++    let mut i: usize = 0;
++    while i < cnt {
++        let elp = unsafe { escape_local_at(locs, i) };
++        let mut f: u8 = 0u8;
++        if (unsafe { (*elp).is_fixed_mmio }) || (unsafe { (*elp).is_volatile_atomic }) ||
++           (unsafe { (*elp).is_zero_copy_pinned }) {
++            f = f | SROA_ESC_VOLATILE_MMIO_PINNED;
++        }
++        if (unsafe { (*elp).address_observable }) || (unsafe { (*elp).stable_address }) ||
++           (unsafe { (*elp).borrow_taken }) {
++            f = f | SROA_ESC_ADDR_OBSERVABLE;
++        }
++        if (unsafe { (*elp).has_active_view_escape }) ||
++           ((unsafe { (*elp).ind_escape }) != 0u16) ||
++           ((unsafe { (*elp).alloc_site_idx }) != SROA_NONE_IDX &&
++            (unsafe { (*elp).escape_class }) != ESCAPE_NO_ESCAPE) {
++            f = f | SROA_ESC_ESCAPED;
++        }
++        let ecls = unsafe { (*elp).escape_class };
++        if ecls != ESCAPE_RETURN_ESCAPE && ecls != ESCAPE_NO_ESCAPE {
++            f = f | SROA_ESC_NRVO_DISALLOWED;
++        }
++        unsafe { *(flags + i) = f; }
++        i = i + 1;
++    }
++    let sum = arena_alloc_raw(mut_view(*arena), size_of<SroaEscapeSummary>(), align_of<SroaEscapeSummary>()) as *mut SroaEscapeSummary;
++    unsafe {
++        (*sum).flags = flags as *const u8;
++        (*sum).local_count = cnt;
++    }
++    sum as *const SroaEscapeSummary
++}
++
++fn sroa_opt_body_has_args(body: view<OptBody>) -> bool {
++    if body.arg_count > 0 {
++        return true;
++    }
++    if (body.orig_mir as usize) != 0 {
++        return sroa_mir_effective_arg_count(unsafe { view(*body.orig_mir) }) > 0;
++    }
++    false
++}
++
++fn sroa_verify_body_capabilities(body: view<OptBody>) -> bool {
++    let mut b: usize = 0;
++    while b < body.bb_count && (body.blocks as usize) != 0 {
++        let bb = unsafe { opt_block_at(body.blocks, b) };
++        if unsafe { (*bb).is_reachable } {
++            let icnt = unsafe { (*bb).inst_count };
++            let insts = unsafe { (*bb).insts };
++            let mut i: usize = 0;
++            while i < icnt {
++                let inst = unsafe { opt_inst_at(insts, i) };
++                let opc = unsafe { (*inst).opcode };
++                let dlv = (unsafe { (*inst).place.local.v }) as usize;
++                if dlv < body.local_count && (body.local_tys as usize) != 0 && (body.thir as usize) != 0 {
++                    let lty = unsafe { *opt_typeid_at(body.local_tys, dlv) };
++                    let lt = verify_safe_type_get(unsafe { view((*body.thir).interner) }, lty);
++                    if (lt as usize) != 0 && (unsafe { (*lt).kind }) == TY_VIEW {
++                        if (unsafe { (*inst).place.view_kind }) == MIR_VIEW_MUT {
++                            return false;
++                        }
++                        if opc == OPT_INST_STORE && (unsafe { (*inst).place.proj_count }) > 0 {
++                            return false;
++                        }
++                    }
++                }
++                let rlv = (unsafe { (*inst).rhs_place.local.v }) as usize;
++                if rlv < body.local_count && (body.local_tys as usize) != 0 && (body.thir as usize) != 0 {
++                    let rty = unsafe { *opt_typeid_at(body.local_tys, rlv) };
++                    let rt = verify_safe_type_get(unsafe { view((*body.thir).interner) }, rty);
++                    if (rt as usize) != 0 && (unsafe { (*rt).kind }) == TY_VIEW {
++                        if (unsafe { (*inst).rhs_place.view_kind }) == MIR_VIEW_MUT {
++                            return false;
++                        }
++                        if opc == OPT_INST_ADDR_OF && (unsafe { (*inst).sub_op }) == MIR_VIEW_MUT {
++                            return false;
++                        }
++                    }
++                }
++                i = i + 1;
++            }
++        }
++        b = b + 1;
++    }
++    true
++}
++
++pub fn sroa_verify_postconditions_arg_aware(
++    pm: mut_view<PassManager>,
++    body: mut_view<OptBody>,
++    pass_id: u16,
++    arena: mut_view<Arena>,
++    sink: mut_view<DiagSink>
++) -> u8 {
++    if !sroa_opt_body_has_args(view(*body)) {
++        let pm_pass: u16 = if pass_id == PASS_COPY_MOVE_SROA { PASS_GVN_CSE } else { pass_id };
++        return passmgr_verify_postconditions(mut_view(*pm), mut_view(*body), pm_pass, mut_view(*arena), mut_view(*sink));
++    }
++    let contract = if pass_id == PASS_COPY_MOVE_SROA {
++        sroa_contract()
++    } else {
++        passmgr_contract_for_pass(pass_id)
++    };
++    pm.verify_run_count = pm.verify_run_count + 1u32;
++
++    if (contract.postconditions & (POSTCOND_CFG_VALID | POSTCOND_DOM_VALID | POSTCOND_SSA_VALID | POSTCOND_MEMSSA_VALID)) != 0u32 {
++        let inv_mask = contract.invalidated_analyses & (ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS | ANALYSIS_MASK_SSA | ANALYSIS_MASK_MEMORY_SSA);
++        if inv_mask != 0u32 {
++            passmgr_ensure_analyses(mut_view(*pm), mut_view(*body), mut_view(*arena), inv_mask);
++        }
++        if !optir_verify_contract(view(*body)) {
++            pm.verify_fail_count = pm.verify_fail_count + 1u32;
++            pm.last_verify_status = CONTRACT_ERR_POSTCOND_CFG_DOM;
++            return CONTRACT_ERR_POSTCOND_CFG_DOM;
++        }
++    }
++
++    if (contract.postconditions & POSTCOND_CAPABILITY_PRESERVED) != 0u32 {
++        if !sroa_verify_body_capabilities(view(*body)) {
++            pm.verify_fail_count = pm.verify_fail_count + 1u32;
++            pm.last_verify_status = CONTRACT_ERR_CAPABILITY_PROMOTION;
++            return CONTRACT_ERR_CAPABILITY_PROMOTION;
++        }
++    }
++
++    if (contract.postconditions & POSTCOND_EFFECTS_PRESERVED) != 0u32 {
++        let cur_eff = effect_infer_body(mut_view(*body), mut_view(*arena), pm.budget.max_symbolic_steps);
++        let cur_vol = cur_eff.volatile_count;
++        let cur_ato = cur_eff.atomic_count;
++        let cur_io = cur_eff.io_count;
++        let cur_drp = cur_eff.drop_count;
++        pm.last_effect_summary = cur_eff;
++        if pm.has_baseline_effects {
++            let base_vol = pm.baseline_effect_summary.volatile_count;
++            let base_ato = pm.baseline_effect_summary.atomic_count;
++            let base_io = pm.baseline_effect_summary.io_count;
++            let base_drp = pm.baseline_effect_summary.drop_count;
++            if cur_vol < base_vol || cur_ato < base_ato || cur_io < base_io || cur_drp < base_drp {
++                pm.verify_fail_count = pm.verify_fail_count + 1u32;
++                pm.last_verify_status = CONTRACT_ERR_POSTCOND_EFFECTS;
++                return CONTRACT_ERR_POSTCOND_EFFECTS;
++            }
++        }
++    }
++
++    if (contract.postconditions & POSTCOND_VERIFIED_MIR) != 0u32 {
++        let rec_mir = arena_alloc_raw(mut_view(*arena), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
++        if !optir_reconstruct_mir(view(*body), unsafe { mut_view(*rec_mir) }, mut_view(*arena)) {
++            pm.verify_fail_count = pm.verify_fail_count + 1u32;
++            pm.last_verify_status = CONTRACT_ERR_POSTCOND_MIR_VERIFY;
++            return CONTRACT_ERR_POSTCOND_MIR_VERIFY;
++        }
++        let prev_errs = sink.errors;
++        let ok = sroa_verify_mir_body_complete(unsafe { view(*rec_mir) }, body.thir, mut_view(*arena), mut_view(*sink));
++        if !ok || sink.errors != prev_errs {
++            pm.verify_fail_count = pm.verify_fail_count + 1u32;
++            pm.last_verify_status = CONTRACT_ERR_POSTCOND_MIR_VERIFY;
++            return CONTRACT_ERR_POSTCOND_MIR_VERIFY;
++        }
++    }
++
++    pm.last_verify_status = CONTRACT_OK;
++    CONTRACT_OK
++}
++
++pub fn sroa_run_pass_internal(
++    pm: mut_view<PassManager>,
++    body: mut_view<OptBody>,
++    call_table: *const EffectCallTable,
++    summary_table: *const EscapeSummaryTable,
++    out_info: mut_view<*mut SroaInfo>,
++    stats: mut_view<SroaStats>,
++    log: *mut SroaDecisionLog,
++    force_verify_fail: bool,
++    arena: mut_view<Arena>,
++    sink: mut_view<DiagSink>
++) -> bool {
++    *out_info = 0 as *mut SroaInfo;
++    if pm.budget.profile == OPT_PROFILE_DEBUG_O0 {
++        return false;
++    }
++    let contract = sroa_contract();
++    passmgr_ensure_analyses(mut_view(*pm), mut_view(*body), mut_view(*arena), contract.required_analyses);
++
++    let pre_body_ptr = arena_alloc_raw(mut_view(*arena), size_of<OptBody>(), align_of<OptBody>()) as *mut OptBody;
++    let pre_stats_ptr = arena_alloc_raw(mut_view(*arena), size_of<SroaStats>(), align_of<SroaStats>()) as *mut SroaStats;
++    unsafe {
++        *pre_body_ptr = *body;
++        *pre_stats_ptr = *stats;
++    }
++    let snap = passmgr_snapshot_body(view(*body), mut_view(*arena));
++    let pre_rev = pm.ir_revision;
++    let pre_valid = pm.valid_analyses;
++    let pre_base_flags = pm.baseline_effect_summary.flags;
++    let pre_has_base = pm.has_baseline_effects;
++    let pre_log_cnt: usize = if (log as usize) != 0 { unsafe { (*log).count } } else { 0 };
++    let pre_sink_errs = sink.errors;
++
++    stats.pass_runs = stats.pass_runs + 1u32;
++
++    let esc_info = escape_build_info(view(*body), call_table, summary_table, mut_view(*arena));
++    let esc_sum = sroa_escape_summary_from_info(esc_info as *const EscapeInfo, mut_view(*arena));
++    let work_mir = arena_alloc_raw(mut_view(*arena), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
++    if !optir_reconstruct_mir(view(*body), unsafe { mut_view(*work_mir) }, mut_view(*arena)) {
++        return false;
++    }
++
++    let mut s_info: *mut SroaInfo = 0 as *mut SroaInfo;
++    let changed = sroa_transform_mir(
++        unsafe { mut_view(*work_mir) },
++        body.thir,
++        esc_sum,
++        mut_view(s_info),
++        mut_view(*stats),
++        log,
++        mut_view(*arena)
++    );
++    *out_info = s_info;
++
++    if changed {
++        let mir_ok = sroa_verify_mir_body_complete(
++            unsafe { view(*work_mir) },
++            body.thir,
++            mut_view(*arena),
++            mut_view(*sink)
++        );
++        if !mir_ok || sink.errors != pre_sink_errs {
++            sink.errors = pre_sink_errs;
++            unsafe {
++                *body = *pre_body_ptr;
++                *stats = *pre_stats_ptr;
++                stats.pass_runs = (*pre_stats_ptr).pass_runs + 1u32;
++                stats.pass_rollbacks = (*pre_stats_ptr).pass_rollbacks + 1u32;
++            }
++            passmgr_rollback_body(mut_view(*body), view(snap), mut_view(*arena));
++            pm.ir_revision = pre_rev;
++            pm.valid_analyses = pre_valid;
++            pm.baseline_effect_summary.flags = pre_base_flags;
++            pm.has_baseline_effects = pre_has_base;
++            if (log as usize) != 0 {
++                unsafe { (*log).count = pre_log_cnt; }
++            }
++            return false;
++        }
++
++        let new_ob = optir_build_from_verified_mir(unsafe { view(*work_mir) }, body.thir, mut_view(*arena));
++        if (new_ob as usize) == 0 {
++            unsafe {
++                *body = *pre_body_ptr;
++                *stats = *pre_stats_ptr;
++                stats.pass_runs = (*pre_stats_ptr).pass_runs + 1u32;
++                stats.pass_rollbacks = (*pre_stats_ptr).pass_rollbacks + 1u32;
++            }
++            passmgr_rollback_body(mut_view(*body), view(snap), mut_view(*arena));
++            pm.ir_revision = pre_rev;
++            pm.valid_analyses = pre_valid;
++            if (log as usize) != 0 {
++                unsafe { (*log).count = pre_log_cnt; }
++            }
++            return false;
++        }
++
++        let mut pi: usize = 0;
++        let pre_prov_cnt = unsafe { (*pre_body_ptr).provenance_count };
++        let pre_provs = unsafe { (*pre_body_ptr).provenance };
++        while pi < pre_prov_cnt && (pre_provs as usize) != 0 {
++            let pp = unsafe { opt_prov_at(pre_provs, pi) };
++            optir_record_provenance(
++                unsafe { mut_view(*new_ob) },
++                mut_view(*arena),
++                unsafe { (*pp).prop_kind },
++                unsafe { (*pp).certainty },
++                unsafe { (*pp).source_analysis },
++                unsafe { (*pp).subject_val },
++                unsafe { (*pp).aux_val },
++                unsafe { (*pp).at_bb },
++                unsafe { (*pp).at_inst },
++                unsafe { (*pp).pass_id }
++            );
++            pi = pi + 1;
++        }
++        optir_record_provenance(
++            unsafe { mut_view(*new_ob) },
++            mut_view(*arena),
++            PROP_NO_ESCAPE,
++            CERTAINTY_PROVEN,
++            ANALYSIS_ESCAPE_INFO,
++            OptValueId { v: 0u32 },
++            OptValueId { v: 0u32 },
++            OptBbId { v: 0u32 },
++            OptInstId { v: 0u32 },
++            PASS_COPY_MOVE_SROA
++        );
++        optir_record_provenance(
++            unsafe { mut_view(*new_ob) },
++            mut_view(*arena),
++            PROP_NO_ALIAS,
++            CERTAINTY_PROVEN,
++            ANALYSIS_ALIAS_INFO,
++            OptValueId { v: 0u32 },
++            OptValueId { v: 0u32 },
++            OptBbId { v: 0u32 },
++            OptInstId { v: 0u32 },
++            PASS_COPY_MOVE_SROA
++        );
++
++        *body = unsafe { *new_ob };
++        pm.ir_revision = pre_rev + 1u32;
++        stats.pass_changes = stats.pass_changes + 1u32;
++        passmgr_invalidate_analyses(mut_view(*pm), contract.invalidated_analyses);
++        let re_mask = ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS | ANALYSIS_MASK_SSA | ANALYSIS_MASK_MEMORY_SSA;
++        passmgr_ensure_analyses(mut_view(*pm), mut_view(*body), mut_view(*arena), re_mask);
++
++        if force_verify_fail && body.bb_count > 0 && (body.blocks as usize) != 0 {
++            let bb0 = unsafe { opt_block_at(body.blocks, 0) };
++            unsafe { (*bb0).pred_count = 999999; }
++        }
++    }
++
++    if pm.budget.verify_each {
++        let vstatus = sroa_verify_postconditions_arg_aware(
++            mut_view(*pm),
++            mut_view(*body),
++            PASS_COPY_MOVE_SROA,
++            mut_view(*arena),
++            mut_view(*sink)
++        );
++        if vstatus != CONTRACT_OK || !optir_verify_contract(view(*body)) {
++            sink.errors = pre_sink_errs;
++            unsafe {
++                *body = *pre_body_ptr;
++                *stats = *pre_stats_ptr;
++                stats.pass_runs = (*pre_stats_ptr).pass_runs + 1u32;
++                stats.pass_rollbacks = (*pre_stats_ptr).pass_rollbacks + 1u32;
++            }
++            passmgr_rollback_body(mut_view(*body), view(snap), mut_view(*arena));
++            pm.ir_revision = pre_rev;
++            pm.valid_analyses = pre_valid;
++            pm.baseline_effect_summary.flags = pre_base_flags;
++            pm.has_baseline_effects = pre_has_base;
++            if (log as usize) != 0 {
++                unsafe { (*log).count = pre_log_cnt; }
++            }
++            return false;
++        }
++    }
++
++    changed
++}
++
++pub fn sroa_run_pass(
++    pm: mut_view<PassManager>,
++    body: mut_view<OptBody>,
++    call_table: *const EffectCallTable,
++    summary_table: *const EscapeSummaryTable,
++    stats: mut_view<SroaStats>,
++    log: *mut SroaDecisionLog,
++    arena: mut_view<Arena>,
++    sink: mut_view<DiagSink>
++) -> bool {
++    let mut unused_info: *mut SroaInfo = 0 as *mut SroaInfo;
++    sroa_run_pass_internal(
++        mut_view(*pm),
++        mut_view(*body),
++        call_table,
++        summary_table,
++        mut_view(unused_info),
++        mut_view(*stats),
++        log,
++        false,
++        mut_view(*arena),
++        mut_view(*sink)
++    )
++}
++
++pub fn sroa_optimize_mir_in_place(
++    mir_body: mut_view<MirBody>,
++    thir: *const Thir,
++    call_table: *const EffectCallTable,
++    summary_table: *const EscapeSummaryTable,
++    stats: mut_view<SroaStats>,
++    log: *mut SroaDecisionLog,
++    arena: mut_view<Arena>,
++    sink: mut_view<DiagSink>,
++    fn_item: *const HirItem
++) -> bool {
++    let prev_errs = sink.errors;
++    let eff_fn = sroa_ensure_fn_item_for_mir(view(*mir_body), fn_item, mut_view(*arena));
++    let obody = optir_build_from_mir(view(*mir_body), thir, mut_view(*arena), mut_view(*sink), eff_fn);
++    let mut esc_info: *mut EscapeInfo = 0 as *mut EscapeInfo;
++    if (obody as usize) != 0 && sink.errors == prev_errs {
++        esc_info = escape_build_info(unsafe { view(*obody) }, call_table, summary_table, mut_view(*arena));
++    } else {
++        sink.errors = prev_errs;
++    }
++    let esc_sum = sroa_escape_summary_from_info(esc_info as *const EscapeInfo, mut_view(*arena));
++
++    let mut unused_info: *mut SroaInfo = 0 as *mut SroaInfo;
++    let changed = sroa_transform_mir(
++        mut_view(*mir_body),
++        thir,
++        esc_sum,
++        mut_view(unused_info),
++        mut_view(*stats),
++        log,
++        mut_view(*arena)
++    );
++    if changed {
++        let _ = opt_const_fold(mut_view(*mir_body), thir);
++        let _ = opt_cfg_simplify_with_merge(mut_view(*mir_body), mut_view(*arena));
++        let _ = opt_dce_in_arena(mut_view(*mir_body), mut_view(*arena));
++    }
++    changed
++}
++
++pub fn sroa_optimize_mir_body(
++    mir_body: mut_view<MirBody>,
++    thir: *const Thir,
++    profile: u8,
++    verify_each: bool,
++    call_table: *const EffectCallTable,
++    summary_table: *const EscapeSummaryTable,
++    stats: mut_view<SroaStats>,
++    log: *mut SroaDecisionLog,
++    arena: mut_view<Arena>,
++    sink: mut_view<DiagSink>,
++    fn_item: *const HirItem
++) -> bool {
++    *stats = sroa_stats_zero();
++    let prev_errs = sink.errors;
++    let eff_fn = sroa_ensure_fn_item_for_mir(view(*mir_body), fn_item, mut_view(*arena));
++    if (fn_item as usize) == 0 && (eff_fn as usize) != 0 {
++        if !sroa_verify_mir_definite_init(view(*mir_body), thir, mut_view(*arena)) {
++            return false;
++        }
++    }
++
++    let obody = optir_build_from_mir(view(*mir_body), thir, mut_view(*arena), mut_view(*sink), eff_fn);
++    if (obody as usize) == 0 || sink.errors != prev_errs {
++        return false;
++    }
++
++    let pm_ptr = arena_alloc_raw(mut_view(*arena), size_of<PassManager>(), align_of<PassManager>()) as *mut PassManager;
++    let budget = opt_budget_for_profile(profile, verify_each);
++    passmgr_init(unsafe { mut_view(*pm_ptr) }, budget, mut_view(*arena));
++    passmgr_mark_all_valid_from_lowering(unsafe { mut_view(*pm_ptr) }, unsafe { mut_view(*obody) }, mut_view(*arena));
++
++    if profile == OPT_PROFILE_DEBUG_O0 {
++        if verify_each {
++            let vst = sroa_verify_postconditions_arg_aware(unsafe { mut_view(*pm_ptr) }, unsafe { mut_view(*obody) }, PASS_LOWER_MIR, mut_view(*arena), mut_view(*sink));
++            return vst == CONTRACT_OK;
++        }
++        return true;
++    }
++
++    let _did_change = sroa_run_pass(
++        unsafe { mut_view(*pm_ptr) },
++        unsafe { mut_view(*obody) },
++        call_table,
++        summary_table,
++        mut_view(*stats),
++        log,
++        mut_view(*arena),
++        mut_view(*sink)
++    );
++    if (unsafe { (*pm_ptr).last_verify_status }) != CONTRACT_OK {
++        return false;
++    }
++
++    let rec_mir = arena_alloc_raw(mut_view(*arena), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
++    if !optir_reconstruct_mir(unsafe { view(*obody) }, unsafe { mut_view(*rec_mir) }, mut_view(*arena)) {
++        return false;
++    }
++
++    if stats.pass_changes > 0u32 {
++        let _ = opt_const_fold(unsafe { mut_view(*rec_mir) }, thir);
++        let _ = opt_cfg_simplify_with_merge(unsafe { mut_view(*rec_mir) }, mut_view(*arena));
++        let _ = opt_dce_in_arena(unsafe { mut_view(*rec_mir) }, mut_view(*arena));
++    }
++
++    let exit_fn = sroa_ensure_fn_item_for_mir(unsafe { view(*rec_mir) }, fn_item, mut_view(*arena));
++    verify_mir(unsafe { view(*rec_mir) }, thir, mut_view(*sink), exit_fn);
++    if sink.errors != prev_errs {
++        return false;
++    }
++    if (fn_item as usize) == 0 && (exit_fn as usize) != 0 {
++        if !sroa_verify_mir_definite_init(unsafe { view(*rec_mir) }, thir, mut_view(*arena)) {
++            return false;
++        }
++    }
++
++    unsafe {
++        mir_body.sym.v = (*rec_mir).sym.v;
++        mir_body.fn_sym.v = (*rec_mir).fn_sym.v;
++        mir_body.fn_name.v = (*rec_mir).fn_name.v;
++        mir_body.span.file.v = (*rec_mir).span.file.v;
++        mir_body.span.start = (*rec_mir).span.start;
++        mir_body.span.end = (*rec_mir).span.end;
++        mir_body.locals = (*rec_mir).locals;
++        mir_body.local_count = (*rec_mir).local_count;
++        mir_body.local_cap = (*rec_mir).local_cap;
++        mir_body.arg_count = (*rec_mir).arg_count;
++        mir_body.bbs = (*rec_mir).bbs;
++        mir_body.bb_count = (*rec_mir).bb_count;
++        mir_body.bb_cap = (*rec_mir).bb_cap;
++        mir_body.drop_flag_count = (*rec_mir).drop_flag_count;
++    }
++    true
++}
+diff --git a/compiler/opt/ipa/mod.ax b/compiler/opt/ipa/mod.ax
+index be634685..5639fd6f 100644
+--- a/compiler/opt/ipa/mod.ax
++++ b/compiler/opt/ipa/mod.ax
+@@ -152,11 +152,11 @@ use compiler.opt.cfg_simp.opt_cfg_simplify_with_merge
+ use compiler.opt.dce.opt_dce_in_arena
+ use compiler.opt.sroa.SroaDecisionLog
+ use compiler.opt.sroa.SroaStats
+-use compiler.opt.sroa.sroa_optimize_mir_in_place
++use compiler.opt.inline.sroa_optimize_mir_in_place
+ use compiler.opt.sroa.sroa_stats_zero
+ use compiler.opt.sroa.sroa_type_is_copy
+ use compiler.opt.sroa.sroa_verify_mir_body_complete
+-use compiler.opt.sroa.sroa_verify_postconditions_arg_aware
++use compiler.opt.inline.sroa_verify_postconditions_arg_aware
+ use compiler.opt.inline.ANALYSIS_CALL_GRAPH
+ use compiler.opt.inline.ANALYSIS_MASK_CALL_GRAPH
+ use compiler.opt.inline.CallEdge
+diff --git a/compiler/opt/lto/mod.ax b/compiler/opt/lto/mod.ax
+index 62f15307..765273f9 100644
+--- a/compiler/opt/lto/mod.ax
++++ b/compiler/opt/lto/mod.ax
+@@ -91,7 +91,7 @@ use compiler.opt.passmgr.passmgr_snapshot_body
+ use compiler.opt.sroa.SroaDecisionLog
+ use compiler.opt.sroa.SroaStats
+ use compiler.opt.sroa.sroa_stats_zero
+-use compiler.opt.sroa.sroa_verify_postconditions_arg_aware
++use compiler.opt.inline.sroa_verify_postconditions_arg_aware
+ use compiler.opt.inline.ANALYSIS_CALL_GRAPH
+ use compiler.opt.inline.ANALYSIS_MASK_CALL_GRAPH
+ use compiler.opt.inline.CallGraph
+diff --git a/compiler/opt/mod.ax b/compiler/opt/mod.ax
+index 8a91ba76..ce0654ef 100644
+--- a/compiler/opt/mod.ax
++++ b/compiler/opt/mod.ax
+@@ -103,6 +103,12 @@ use compiler.mir.mir.mir_stmt_reset
+ use compiler.mir.mir.mir_term_reset
+ use compiler.mir.mir.mir_u64_at
+ use compiler.mir.mir.mir_op_move_local
++use compiler.opt.sroa.SroaDecisionLog
++use compiler.opt.sroa.SroaEscapeSummary
++use compiler.opt.sroa.SroaInfo
++use compiler.opt.sroa.SroaStats
++use compiler.opt.sroa.sroa_stats_zero
++use compiler.opt.sroa.sroa_transform_mir
+ 
+ pub use compiler.opt.const_fold.opt_type_bits
+ pub use compiler.opt.const_fold.opt_type_is_signed
+@@ -3263,229 +3269,6 @@ fn o2_fold_ref_deref(
+     changed
+ }
+ 
+-// T799t: Fuses `_tmp = aggregate(...); _dst = copy/move _tmp` into `_dst = aggregate(...)` when `_tmp`
+-// is a single-def, single-use temporary. Eliminates redundant 8B aggregate copies (and store-forwarding
+-// stalls) left behind after inlining `Option<T>` / small-struct returning functions.
+-fn o2_fuse_agg_copy(body: mut_view<MirBody>, scratch: mut_view<Arena>) -> bool {
+-    let n = body.local_count;
+-    let bc = body.bb_count;
+-    if n == 0 || bc == 0 || (body.bbs as usize) == 0 {
+-        return false;
+-    }
+-    let uses = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+-    let defs = arena_alloc_raw(mut_view(*scratch), n << 2, 4) as *mut u32;
+-    let mut l: usize = 0;
+-    while l < n {
+-        unsafe {
+-            *pe_u32_at(uses, l) = 0u32;
+-            *pe_u32_at(defs, l) = 0u32;
+-        }
+-        l = l + 1;
+-    }
+-    let mut b: usize = 0;
+-    while b < bc {
+-        let bb = unsafe { mir_bb_at(body.bbs, b) };
+-        let mut s: usize = 0;
+-        while s < (unsafe { (*bb).stmt_count }) {
+-            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+-            let sk = unsafe { (*st).kind };
+-            if sk == MIR_STMT_ASSIGN {
+-                let dl = (unsafe { (*st).place.local.v }) as usize;
+-                if dl < n {
+-                    unsafe {
+-                        let dp = pe_u32_at(defs, dl);
+-                        *dp = *dp + 1u32;
+-                    }
+-                    if (unsafe { (*st).place.proj_count }) != 0 {
+-                        unsafe {
+-                            let up = pe_u32_at(uses, dl);
+-                            *up = *up + 2u32;
+-                        }
+-                    }
+-                }
+-                opt_count_rvalue_uses(unsafe { view((*st).rvalue) }, uses, n);
+-            } else if sk != MIR_STMT_STORAGE_LIVE && sk != MIR_STMT_STORAGE_DEAD {
+-                let dl = (unsafe { (*st).place.local.v }) as usize;
+-                if dl < n {
+-                    unsafe {
+-                        let up = pe_u32_at(uses, dl);
+-                        *up = *up + 2u32;
+-                    }
+-                }
+-            }
+-            s = s + 1;
+-        }
+-        if (unsafe { (*bb).has_terminator }) {
+-            let tk = unsafe { (*bb).terminator.kind };
+-            if tk == MIR_TERM_SWITCH_INT {
+-                opt_count_operand_uses(unsafe { view((*bb).terminator.discr) }, uses, n);
+-            } else if tk == MIR_TERM_ASSERT {
+-                opt_count_operand_uses(unsafe { view((*bb).terminator.cond) }, uses, n);
+-            } else if tk == MIR_TERM_CALL {
+-                opt_count_operand_uses(unsafe { view((*bb).terminator.func) }, uses, n);
+-                let mut a: usize = 0;
+-                while a < (unsafe { (*bb).terminator.arg_count }) && (unsafe { (*bb).terminator.args as usize }) != 0 {
+-                    let ao = unsafe { mir_op_at((*bb).terminator.args, a) };
+-                    opt_count_operand_uses(unsafe { view(*ao) }, uses, n);
+-                    a = a + 1;
+-                }
+-                if (unsafe { (*bb).terminator.has_destination }) {
+-                    let cl = (unsafe { (*bb).terminator.destination.local.v }) as usize;
+-                    if cl < n {
+-                        unsafe {
+-                            let dp = pe_u32_at(defs, cl);
+-                            *dp = *dp + 2u32;
+-                        }
+-                    }
+-                }
+-            } else if tk == MIR_TERM_DROP {
+-                let dl = (unsafe { (*bb).terminator.drop_place.local.v }) as usize;
+-                if dl < n {
+-                    unsafe {
+-                        let up = pe_u32_at(uses, dl);
+-                        *up = *up + 2u32;
+-                    }
+-                }
+-            }
+-        }
+-        b = b + 1;
+-    }
+-
+-    let mut changed = false;
+-    b = 0;
+-    while b < bc {
+-        let bb = unsafe { mir_bb_at(body.bbs, b) };
+-        let scnt = unsafe { (*bb).stmt_count };
+-        if scnt < 2 {
+-            b = b + 1;
+-            continue;
+-        }
+-        let mut s: usize = 0;
+-        let mut wi: usize = 0;
+-        while s < scnt {
+-            let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+-            let mut fused = false;
+-            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
+-               (unsafe { (*st).place.proj_count }) == 0 &&
+-               (unsafe { (*st).rvalue.kind }) == MIR_RVALUE_AGGREGATE {
+-                let tmp_l = (unsafe { (*st).place.local.v }) as usize;
+-                if tmp_l > 0 && tmp_l < n &&
+-                   (unsafe { (*mir_local_at(body.locals, tmp_l)).kind }) == MIR_LOCAL_TEMP &&
+-                   (unsafe { *pe_u32_at(defs, tmp_l) }) == 1u32 &&
+-                   (unsafe { *pe_u32_at(uses, tmp_l) }) == 1u32 {
+-                    // Scan forward across StorageLive/StorageDead markers to find `_dst = copy/move _tmp`.
+-                    let mut s2 = s + 1;
+-                    while s2 < scnt {
+-                        let k2 = unsafe { (*mir_stmt_at((*bb).stmts, s2)).kind };
+-                        if k2 == MIR_STMT_STORAGE_LIVE || k2 == MIR_STMT_STORAGE_DEAD {
+-                            s2 = s2 + 1;
+-                            continue;
+-                        }
+-                        break;
+-                    }
+-                    if s2 < scnt {
+-                        let st2 = unsafe { mir_stmt_at((*bb).stmts, s2) };
+-                        if (unsafe { (*st2).kind }) == MIR_STMT_ASSIGN &&
+-                           (unsafe { (*st2).place.proj_count }) == 0 &&
+-                           (unsafe { (*st2).rvalue.kind }) == MIR_RVALUE_USE {
+-                            let uk = unsafe { (*st2).rvalue.use_op.kind };
+-                            if (uk == MIR_OP_COPY || uk == MIR_OP_MOVE) &&
+-                               (unsafe { (*st2).rvalue.use_op.place.proj_count }) == 0 &&
+-                               ((unsafe { (*st2).rvalue.use_op.place.local.v }) as usize) == tmp_l {
+-                                let dst_l = unsafe { (*st2).place.local.v };
+-                                let mut dst_safe = (dst_l as usize) < n &&
+-                                    (unsafe { (*mir_local_at(body.locals, dst_l as usize)).ty.v }) ==
+-                                    (unsafe { (*mir_local_at(body.locals, tmp_l)).ty.v });
+-                                if dst_safe {
+-                                    // Verify `dst_l` has no StorageLive/StorageDead marker between `s` and `s2`.
+-                                    let mut mk = s + 1;
+-                                    while mk < s2 {
+-                                        if (unsafe { (*mir_stmt_at((*bb).stmts, mk)).storage_local.v }) == dst_l {
+-                                            dst_safe = false;
+-                                            break;
+-                                        }
+-                                        mk = mk + 1;
+-                                    }
+-                                }
+-                                if dst_safe {
+-                                    // Verify `dst_l` is not referenced by any operand of `(*st).rvalue`.
+-                                    let oc = unsafe { (*st).rvalue.operand_count };
+-                                    let mut oi: usize = 0;
+-                                    while oi < oc && (unsafe { (*st).rvalue.operands as usize }) != 0 {
+-                                        let op = unsafe { mir_op_at((*st).rvalue.operands, oi) };
+-                                        let opk = unsafe { (*op).kind };
+-                                        if opk == MIR_OP_COPY || opk == MIR_OP_MOVE {
+-                                            if (unsafe { (*op).place.local.v }) == dst_l {
+-                                                dst_safe = false;
+-                                                break;
+-                                            }
+-                                            let pc = unsafe { (*op).place.proj_count };
+-                                            let mut pi: usize = 0;
+-                                            while pi < pc && (unsafe { (*op).place.projs as usize }) != 0 {
+-                                                let pr = unsafe { mir_proj_at((*op).place.projs, pi) };
+-                                                let prk = unsafe { (*pr).kind };
+-                                                if prk == MIR_PROJ_INDEX && (unsafe { (*pr).index_local.v }) == dst_l {
+-                                                    dst_safe = false;
+-                                                    break;
+-                                                }
+-                                                if prk == MIR_PROJ_SUB_SLICE {
+-                                                    if ((unsafe { (*pr).has_from }) && (unsafe { (*pr).from_local.v }) == dst_l) ||
+-                                                       ((unsafe { (*pr).has_to }) && (unsafe { (*pr).to_local.v }) == dst_l) {
+-                                                        dst_safe = false;
+-                                                        break;
+-                                                    }
+-                                                }
+-                                                pi = pi + 1;
+-                                            }
+-                                            if !dst_safe { break; }
+-                                        }
+-                                        oi = oi + 1;
+-                                    }
+-                                }
+-                                if dst_safe {
+-                                    unsafe { (*st).place.local.v = dst_l; }
+-                                    if wi != s {
+-                                        let dst_st = unsafe { mir_stmt_at((*bb).stmts, wi) };
+-                                        mir_copy_stmt(unsafe { mut_view(*dst_st) }, unsafe { view(*st) });
+-                                    }
+-                                    wi = wi + 1;
+-                                    // Preserve any intervening StorageLive/StorageDead markers (except for tmp_l).
+-                                    let mut k = s + 1;
+-                                    while k < s2 {
+-                                        let m_st = unsafe { mir_stmt_at((*bb).stmts, k) };
+-                                        if ((unsafe { (*m_st).storage_local.v }) as usize) != tmp_l {
+-                                            if wi != k {
+-                                                let dst_st = unsafe { mir_stmt_at((*bb).stmts, wi) };
+-                                                mir_copy_stmt(unsafe { mut_view(*dst_st) }, unsafe { view(*m_st) });
+-                                            }
+-                                            wi = wi + 1;
+-                                        }
+-                                        k = k + 1;
+-                                    }
+-                                    s = s2 + 1;
+-                                    fused = true;
+-                                    changed = true;
+-                                }
+-                            }
+-                        }
+-                    }
+-                }
+-            }
+-            if !fused {
+-                if wi != s {
+-                    let dst_st = unsafe { mir_stmt_at((*bb).stmts, wi) };
+-                    mir_copy_stmt(unsafe { mut_view(*dst_st) }, unsafe { view(*st) });
+-                }
+-                wi = wi + 1;
+-                s = s + 1;
+-            }
+-        }
+-        unsafe { (*bb).stmt_count = wi; }
+-        b = b + 1;
+-    }
+-    changed
+-}
+-
+ // T799t: Jump-threads `goto bb_match` when `bb` constructs `_d = aggregate(variant#v, ...)` and
+ // `bb_match` immediately dispatches on `discriminant(_d)` via `switchInt` (with a dead tag temp).
+ fn o2_thread_enum_switch(body: mut_view<MirBody>, scratch: mut_view<Arena>) -> bool {
+@@ -3609,20 +3392,17 @@ fn o2_thread_enum_switch(body: mut_view<MirBody>, scratch: mut_view<Arena>) -> b
+     changed
+ }
+ 
+-// Runs the `-O2` MIR optimization pipeline on top of `-O1`:
+-//   1. Constant div/rem overflow folding and always-true `MIR_TERM_ASSERT` folding.
+-//   2. Extended CFG simplification with single-predecessor linear block merging (`opt_cfg_simplify_with_merge`).
+-//   3. Intra-block identity-cast elimination, scalar CSE, and copy propagation (`o2_local_cse_and_copy_prop`).
+-//   4. Dominating `<` guard propagation (`o2_prop_lt_guards`) for bounds-check and loop-counter overflow removal.
+-//   5. Follow-up constant folding, CFG merging, and DCE.
+-pub fn opt_run_o2_in_arena(
++// Runs the `-O2` MIR optimization pipeline on top of `-O1`, including canonical `compiler.opt.sroa`
++// (ADR-0072 Wave 1a, T798h). When `sroa_stats` is non-null, accumulates deterministic SROA counters.
++pub fn opt_run_o2_in_arena_with_stats(
+     body: mut_view<MirBody>,
+     thir: *const Thir,
+     body_arena: mut_view<Arena>,
+     opt_scratch: mut_view<Arena>,
+     sink: mut_view<DiagSink>,
+     verify_each: bool,
+-    fn_item: *const HirItem
++    fn_item: *const HirItem,
++    sroa_stats: *mut SroaStats
+ ) {
+     if body.bb_count == 0 {
+         return;
+@@ -3636,7 +3416,30 @@ pub fn opt_run_o2_in_arena(
+         let c4 = o2_fold_const_asserts(mut_view(*body));
+         let c5 = opt_cfg_simplify_with_merge(mut_view(*body), mut_view(*body_arena));
+         let c5b = o2_fold_ref_deref(mut_view(*body), thir, mut_view(*opt_scratch));
+-        let c5c = o2_fuse_agg_copy(mut_view(*body), mut_view(*opt_scratch));
++        let mut s_info: *mut SroaInfo = 0 as *mut SroaInfo;
++        let mut local_sroa = sroa_stats_zero();
++        let c5c = sroa_transform_mir(
++            mut_view(*body),
++            thir,
++            0 as *const SroaEscapeSummary,
++            mut_view(s_info),
++            mut_view(local_sroa),
++            0 as *mut SroaDecisionLog,
++            mut_view(*body_arena)
++        );
++        if (sroa_stats as usize) != 0 {
++            unsafe {
++                (*sroa_stats).pass_runs = (*sroa_stats).pass_runs + 1u32;
++                if c5c { (*sroa_stats).pass_changes = (*sroa_stats).pass_changes + 1u32; }
++                (*sroa_stats).sroa_aggregates_scalarized = (*sroa_stats).sroa_aggregates_scalarized + local_sroa.sroa_aggregates_scalarized;
++                (*sroa_stats).sroa_leaves_created = (*sroa_stats).sroa_leaves_created + local_sroa.sroa_leaves_created;
++                (*sroa_stats).rvo_promotions = (*sroa_stats).rvo_promotions + local_sroa.rvo_promotions;
++                (*sroa_stats).nrvo_promotions = (*sroa_stats).nrvo_promotions + local_sroa.nrvo_promotions;
++                (*sroa_stats).copy_propagations = (*sroa_stats).copy_propagations + local_sroa.copy_propagations;
++                (*sroa_stats).move_propagations = (*sroa_stats).move_propagations + local_sroa.move_propagations;
++                (*sroa_stats).sroa_blocked_count = (*sroa_stats).sroa_blocked_count + local_sroa.sroa_blocked_count;
++            }
++        }
+         let c5d = o2_thread_enum_switch(mut_view(*body), mut_view(*opt_scratch));
+         let c6 = o2_local_cse_and_copy_prop(mut_view(*body), thir, mut_view(*opt_scratch));
+         let c6b = o2_licm_mir(mut_view(*body), mut_view(*body_arena), mut_view(*opt_scratch));
+@@ -3651,3 +3454,24 @@ pub fn opt_run_o2_in_arena(
+         round = round + 1u32;
+     }
+ }
++
++pub fn opt_run_o2_in_arena(
++    body: mut_view<MirBody>,
++    thir: *const Thir,
++    body_arena: mut_view<Arena>,
++    opt_scratch: mut_view<Arena>,
++    sink: mut_view<DiagSink>,
++    verify_each: bool,
++    fn_item: *const HirItem
++) {
++    opt_run_o2_in_arena_with_stats(
++        mut_view(*body),
++        thir,
++        mut_view(*body_arena),
++        mut_view(*opt_scratch),
++        mut_view(*sink),
++        verify_each,
++        fn_item,
++        0 as *mut SroaStats
++    );
++}
+diff --git a/compiler/opt/pgo/mod.ax b/compiler/opt/pgo/mod.ax
+index 586b7dfc..e6713595 100644
+--- a/compiler/opt/pgo/mod.ax
++++ b/compiler/opt/pgo/mod.ax
+@@ -67,7 +67,7 @@ use compiler.opt.passmgr.TransformationContract
+ use compiler.opt.passmgr.passmgr_ensure_analyses
+ use compiler.opt.passmgr.passmgr_rollback_body
+ use compiler.opt.passmgr.passmgr_snapshot_body
+-use compiler.opt.sroa.sroa_verify_postconditions_arg_aware
++use compiler.opt.inline.sroa_verify_postconditions_arg_aware
+ use compiler.opt.inline.CallGraph
+ use compiler.opt.inline.INLINE_NONE_IDX
+ use compiler.opt.inline.callgraph_find_node_idx
+diff --git a/compiler/opt/sroa/mod.ax b/compiler/opt/sroa/mod.ax
+index 3993ab5d..0899edfe 100644
+--- a/compiler/opt/sroa/mod.ax
++++ b/compiler/opt/sroa/mod.ax
+@@ -35,6 +35,9 @@ use compiler.types.types.TY_CHAR
+ use compiler.types.types.TY_CLOSURE
+ use compiler.types.types.TY_ENUM
+ use compiler.types.types.TY_ERROR
++use compiler.types.types.TY_F16
++use compiler.types.types.TY_F32
++use compiler.types.types.TY_F64
+ use compiler.types.types.TY_FN
+ use compiler.types.types.TY_I8
+ use compiler.types.types.TY_I16
+@@ -42,6 +45,7 @@ use compiler.types.types.TY_I32
+ use compiler.types.types.TY_I64
+ use compiler.types.types.TY_I128
+ use compiler.types.types.TY_ISIZE
++use compiler.types.types.TY_MASK
+ use compiler.types.types.TY_MUT_VIEW
+ use compiler.types.types.TY_NEVER
+ use compiler.types.types.TY_PTR
+@@ -56,12 +60,14 @@ use compiler.types.types.TY_U64
+ use compiler.types.types.TY_U128
+ use compiler.types.types.TY_UNIT
+ use compiler.types.types.TY_USIZE
++use compiler.types.types.TY_VECTOR
+ use compiler.types.types.TY_VIEW
+ use compiler.types.types.capture_at
+ use compiler.types.types.type_get
+ use compiler.types.types.typeid_at
+ use compiler.types.types.typeid_ptr_at
+ use compiler.types.types.usize_at
++use compiler.types.layout.type_size
+ use compiler.mir.mir.MIR_BB_NONE
+ use compiler.mir.mir.MIR_CONST_BOOL
+ use compiler.mir.mir.MIR_CONST_INT
+@@ -92,7 +98,9 @@ use compiler.mir.mir.MIR_RVALUE_REPEAT
+ use compiler.mir.mir.MIR_RVALUE_UNARY_OP
+ use compiler.mir.mir.MIR_RVALUE_USE
+ use compiler.mir.mir.MIR_STMT_ASSIGN
++use compiler.mir.mir.MIR_STMT_ATOMIC
+ use compiler.mir.mir.MIR_STMT_DROP
++use compiler.mir.mir.MIR_STMT_INLINE_ASM
+ use compiler.mir.mir.MIR_STMT_STORAGE_DEAD
+ use compiler.mir.mir.MIR_STMT_STORAGE_LIVE
+ use compiler.mir.mir.MIR_TERM_ASSERT
+@@ -130,111 +138,44 @@ use compiler.mir.mir.mir_op_const_int
+ use compiler.mir.mir.mir_op_copy_local
+ use compiler.mir.mir.mir_op_move_local
+ use compiler.mir.mir.mir_proj_at
++use compiler.mir.mir.mir_rvalue_is_simd
+ use compiler.mir.mir.mir_rvalue_reset
+ use compiler.mir.mir.mir_stmt_at
+ use compiler.mir.mir.mir_stmt_new
+ use compiler.mir.mir.mir_stmt_reset
+ use compiler.mir.mir.mir_term_reset
+ use compiler.verify.verifier.verify_mir
+-use compiler.verify.verifier.verify_safe_type_get
+-use compiler.opt.optir.ANALYSIS_ALIAS_INFO
+-use compiler.opt.optir.ANALYSIS_CFG
+-use compiler.opt.optir.ANALYSIS_DOMINATORS
+-use compiler.opt.optir.ANALYSIS_ESCAPE_INFO
+-use compiler.opt.optir.ANALYSIS_MEMORY_SSA
+-use compiler.opt.optir.ANALYSIS_SSA
+-use compiler.opt.optir.CERTAINTY_PROVEN
+-use compiler.opt.optir.OPT_INST_ADDR_OF
+-use compiler.opt.optir.OPT_INST_STORE
+-use compiler.opt.optir.OptBbId
+-use compiler.opt.optir.OptBody
+-use compiler.opt.optir.OptInstId
+-use compiler.opt.optir.OptValueId
+-use compiler.opt.optir.PROP_NO_ALIAS
+-use compiler.opt.optir.PROP_NO_ESCAPE
+-use compiler.opt.optir.opt_block_at
+-use compiler.opt.optir.opt_inst_at
+-use compiler.opt.optir.opt_prov_at
+-use compiler.opt.optir.opt_typeid_at
+-use compiler.opt.optir.optir_build_from_mir
+-use compiler.opt.optir.optir_build_from_verified_mir
+-use compiler.opt.optir.optir_reconstruct_mir
+-use compiler.opt.optir.optir_record_provenance
+-use compiler.opt.optir.optir_verify_contract
+-use compiler.opt.effects.EffectCallTable
+-use compiler.opt.effects.effect_infer_body
+-use compiler.opt.passmgr.ANALYSIS_MASK_ALIAS_INFO
+-use compiler.opt.passmgr.ANALYSIS_MASK_CFG
+-use compiler.opt.passmgr.ANALYSIS_MASK_DOMINATORS
+-use compiler.opt.passmgr.ANALYSIS_MASK_EFFECT_INFO
+-use compiler.opt.passmgr.ANALYSIS_MASK_ESCAPE_INFO
+-use compiler.opt.passmgr.ANALYSIS_MASK_MEMORY_SSA
+-use compiler.opt.passmgr.ANALYSIS_MASK_RANGE_INFO
+-use compiler.opt.passmgr.ANALYSIS_MASK_SSA
+-use compiler.opt.passmgr.CONTRACT_ERR_CAPABILITY_PROMOTION
+-use compiler.opt.passmgr.CONTRACT_ERR_POSTCOND_CFG_DOM
+-use compiler.opt.passmgr.CONTRACT_ERR_POSTCOND_EFFECTS
+-use compiler.opt.passmgr.CONTRACT_ERR_POSTCOND_MIR_VERIFY
+-use compiler.opt.passmgr.CONTRACT_OK
+-use compiler.opt.passmgr.OPT_PROFILE_DEBUG_O0
+-use compiler.opt.passmgr.PASS_GVN_CSE
+-use compiler.opt.passmgr.PASS_LOWER_MIR
+-use compiler.opt.passmgr.POSTCOND_ALL
+-use compiler.opt.passmgr.POSTCOND_CAPABILITY_PRESERVED
+-use compiler.opt.passmgr.POSTCOND_CFG_VALID
+-use compiler.opt.passmgr.POSTCOND_DOM_VALID
+-use compiler.opt.passmgr.POSTCOND_EFFECTS_PRESERVED
+-use compiler.opt.passmgr.POSTCOND_MEMSSA_VALID
+-use compiler.opt.passmgr.POSTCOND_SSA_VALID
+-use compiler.opt.passmgr.POSTCOND_VERIFIED_MIR
+-use compiler.opt.passmgr.PROP_MASK_NO_ALIAS
+-use compiler.opt.passmgr.PROP_MASK_NO_ESCAPE
+-use compiler.opt.passmgr.PROP_MASK_PURE_CALL
+-use compiler.opt.passmgr.PROP_MASK_REACHABLE
+-use compiler.opt.passmgr.PassManager
+-use compiler.opt.passmgr.TransformationContract
+-use compiler.opt.passmgr.analysis_bit
+-use compiler.opt.passmgr.opt_budget_for_profile
+-use compiler.opt.passmgr.passmgr_contract_for_pass
+-use compiler.opt.passmgr.passmgr_ensure_analyses
+-use compiler.opt.passmgr.passmgr_init
+-use compiler.opt.passmgr.passmgr_invalidate_analyses
+-use compiler.opt.passmgr.passmgr_mark_all_valid_from_lowering
+-use compiler.opt.passmgr.passmgr_rollback_body
+-use compiler.opt.passmgr.passmgr_snapshot_body
+-use compiler.opt.passmgr.passmgr_verify_postconditions
+-use compiler.opt.escape.ESCAPE_NO_ESCAPE
+-use compiler.opt.escape.ESCAPE_RETURN_ESCAPE
+-use compiler.opt.escape.EscapeInfo
+-use compiler.opt.escape.EscapeSummaryTable
+-use compiler.opt.escape.escape_build_info
+-use compiler.opt.escape.escape_local_at
+-use compiler.opt.escape.escape_type_byte_size
+-use compiler.opt.const_fold.opt_const_fold
+-use compiler.opt.dce.opt_dce_in_arena
+-use compiler.opt.cfg_simp.opt_cfg_simplify_with_merge
+ 
+ @intrinsic fn size_of<T>() -> usize { 0 }
+ @intrinsic fn align_of<T>() -> usize { 0 }
+ @intrinsic unsafe fn ptr_copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {}
+ 
+-// --- Pass Identifier & TransformationContract (`SPEC-73 AXS-INL-034.1`) ---
++// --- Pass Identifier & Decoupled Escape Summary (`ADR-0072 Wave 1a`) ---
+ 
+ pub const PASS_COPY_MOVE_SROA: u16 = 13u16;
+ 
+-pub fn sroa_contract() -> TransformationContract {
+-    TransformationContract {
+-        pass_id: PASS_COPY_MOVE_SROA,
+-        required_analyses: ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS | ANALYSIS_MASK_SSA |
+-                           ANALYSIS_MASK_MEMORY_SSA | ANALYSIS_MASK_ALIAS_INFO |
+-                           ANALYSIS_MASK_EFFECT_INFO | ANALYSIS_MASK_ESCAPE_INFO,
+-        required_proofs: PROP_MASK_NO_ESCAPE | PROP_MASK_NO_ALIAS,
+-        preserved_analyses: ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS,
+-        invalidated_analyses: ANALYSIS_MASK_SSA | ANALYSIS_MASK_MEMORY_SSA | ANALYSIS_MASK_ALIAS_INFO |
+-                              ANALYSIS_MASK_ESCAPE_INFO | ANALYSIS_MASK_RANGE_INFO,
+-        preserved_properties: PROP_MASK_REACHABLE | PROP_MASK_NO_ALIAS | PROP_MASK_PURE_CALL,
+-        postconditions: POSTCOND_ALL,
++// Per-local escape summary flags populated by `compiler.opt.escape` when connected (`Wave 5`),
++// or passed as null during standalone `-O2` MIR SROA (`Wave 1a`).
++pub const SROA_ESC_VOLATILE_MMIO_PINNED: u8 = 1u8;
++pub const SROA_ESC_ADDR_OBSERVABLE: u8 = 2u8;
++pub const SROA_ESC_ESCAPED: u8 = 4u8;
++pub const SROA_ESC_NRVO_DISALLOWED: u8 = 8u8;
++
++pub struct SroaEscapeSummary {
++    pub flags: *const u8,
++    pub local_count: usize,
++}
++
++fn sroa_esc_flags_for(esc: *const SroaEscapeSummary, local_idx: usize) -> u8 {
++    if (esc as usize) == 0 {
++        return 0u8;
+     }
++    let cnt = unsafe { (*esc).local_count };
++    let fl = unsafe { (*esc).flags };
++    if local_idx >= cnt || (fl as usize) == 0 {
++        return 0u8;
++    }
++    unsafe { *(fl + local_idx) }
+ }
+ 
+ // --- SROA, Copy/Move Propagation, and RVO/NRVO Constants (`SPEC-73 §3, §9.2`) ---
+@@ -503,6 +444,7 @@ fn sroa_type_is_copy_depth(thir: *const Thir, ty: TypeId, depth: u32) -> bool {
+     if tk == TY_UNIT || tk == TY_NEVER || tk == TY_BOOL || tk == TY_CHAR ||
+        tk == TY_I8 || tk == TY_I16 || tk == TY_I32 || tk == TY_I64 || tk == TY_I128 || tk == TY_ISIZE ||
+        tk == TY_U8 || tk == TY_U16 || tk == TY_U32 || tk == TY_U64 || tk == TY_U128 || tk == TY_USIZE ||
++       tk == TY_F16 || tk == TY_F32 || tk == TY_F64 || tk == TY_VECTOR || tk == TY_MASK ||
+        tk == TY_PTR || tk == TY_FN || tk == TY_VIEW || tk == TY_STR || tk == TY_SLICE {
+         return true;
+     }
+@@ -742,7 +684,7 @@ fn sroa_rvalue_uses_local(rv: view<MirRvalue>, loc_v: u32) -> bool {
+     if rvk == MIR_RVALUE_REF || rvk == MIR_RVALUE_LEN || rvk == MIR_RVALUE_DISCRIMINANT {
+         return sroa_place_uses_local(view(rv.place), loc_v);
+     }
+-    if rvk == MIR_RVALUE_AGGREGATE {
++    if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+         let mut i: usize = 0;
+         while i < rv.operand_count && (rv.operands as usize) != 0 {
+             let op_p = unsafe { mir_op_at(rv.operands, i) };
+@@ -829,9 +771,12 @@ fn sroa_count_local_defs(mir: view<MirBody>, loc_v: u32) -> u32 {
+         let mut s: usize = 0;
+         while s < (unsafe { (*bb).stmt_count }) {
+             let st = unsafe { mir_stmt_at((*bb).stmts, s) };
+-            if (unsafe { (*st).kind }) == MIR_STMT_ASSIGN &&
++            let sk = unsafe { (*st).kind };
++            if (sk == MIR_STMT_ASSIGN || sk == MIR_STMT_ATOMIC) &&
+                (unsafe { (*st).place.local.v }) == loc_v {
+                 defs = defs + 1u32;
++            } else if sk == MIR_STMT_INLINE_ASM {
++                defs = defs + 2u32;
+             }
+             s = s + 1;
+         }
+@@ -887,7 +832,7 @@ fn sroa_count_local_uses(mir: view<MirBody>, loc_v: u32) -> u32 {
+                     if sroa_place_uses_local(view(rv.place), loc_v) {
+                         uses = uses + 1u32;
+                     }
+-                } else if rvk == MIR_RVALUE_AGGREGATE {
++                } else if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+                     let mut oi: usize = 0;
+                     while oi < rv.operand_count && (rv.operands as usize) != 0 {
+                         let op_p = unsafe { mir_op_at(rv.operands, oi) };
+@@ -901,6 +846,21 @@ fn sroa_count_local_uses(mir: view<MirBody>, loc_v: u32) -> u32 {
+                 if sroa_place_uses_local(unsafe { view((*st).place) }, loc_v) {
+                     uses = uses + 1u32;
+                 }
++            } else if sk == MIR_STMT_ATOMIC {
++                if sroa_place_proj_uses_local(unsafe { view((*st).place) }, loc_v) {
++                    uses = uses + 1u32;
++                }
++                if sroa_operand_uses_local(unsafe { view((*st).rvalue.use_op) }, loc_v) {
++                    uses = uses + 1u32;
++                }
++                if sroa_operand_uses_local(unsafe { view((*st).rvalue.lhs) }, loc_v) {
++                    uses = uses + 1u32;
++                }
++                if sroa_operand_uses_local(unsafe { view((*st).rvalue.rhs) }, loc_v) {
++                    uses = uses + 1u32;
++                }
++            } else if sk == MIR_STMT_INLINE_ASM {
++                uses = uses + 2u32;
+             }
+             s = s + 1;
+         }
+@@ -1044,7 +1004,7 @@ fn sroa_replace_local_in_stmt_reads(
+             st.rvalue.place.local.v = to_op.place.local.v;
+             cnt = cnt + 1u32;
+         }
+-    } else if rvk == MIR_RVALUE_AGGREGATE {
++    } else if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+         let mut i: usize = 0;
+         while i < st.rvalue.operand_count && (st.rvalue.operands as usize) != 0 {
+             let op_p = unsafe { mir_op_at(st.rvalue.operands, i) };
+@@ -1107,6 +1067,9 @@ fn sroa_replace_local_in_term_reads(
+ 
+ fn sroa_stmt_modifies_or_kills_local(st: view<MirStmt>, loc_v: u32, is_cap: bool) -> bool {
+     let sk = st.kind;
++    if sk == MIR_STMT_ATOMIC || sk == MIR_STMT_INLINE_ASM {
++        return true;
++    }
+     if sk == MIR_STMT_STORAGE_DEAD {
+         if st.storage_local.v == loc_v {
+             return true;
+@@ -1141,7 +1104,7 @@ fn sroa_stmt_modifies_or_kills_local(st: view<MirStmt>, loc_v: u32, is_cap: bool
+                 return true;
+             }
+         }
+-        if rvk == MIR_RVALUE_AGGREGATE {
++        if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+             let mut i: usize = 0;
+             while i < st.rvalue.operand_count && (st.rvalue.operands as usize) != 0 {
+                 let op_p = unsafe { mir_op_at(st.rvalue.operands, i) };
+@@ -1159,7 +1122,7 @@ fn sroa_stmt_modifies_or_kills_local(st: view<MirStmt>, loc_v: u32, is_cap: bool
+ pub fn sroa_copy_move_propagate_mir(
+     mir: mut_view<MirBody>,
+     thir: *const Thir,
+-    esc_info: *const EscapeInfo,
++    esc_info: *const SroaEscapeSummary,
+     stats: mut_view<SroaStats>,
+     log: *mut SroaDecisionLog,
+     arena: mut_view<Arena>
+@@ -1182,10 +1145,8 @@ pub fn sroa_copy_move_propagate_mir(
+                 let dst_loc = unsafe { (*st).place.local.v };
+                 let dst_ty = TypeId { v: unsafe { (*mir_local_at(mir.locals, dst_loc as usize)).ty.v } };
+                 let dst_obs: bool = if (esc_info as usize) != 0 && (dst_loc as usize) < (unsafe { (*esc_info).local_count }) {
+-                    let dlp = unsafe { escape_local_at((*esc_info).locals, dst_loc as usize) };
+-                    (unsafe { (*dlp).address_observable }) || (unsafe { (*dlp).stable_address }) ||
+-                    (unsafe { (*dlp).is_fixed_mmio }) || (unsafe { (*dlp).is_volatile_atomic }) ||
+-                    (unsafe { (*dlp).is_zero_copy_pinned }) || (unsafe { (*dlp).borrow_taken })
++                    let df = sroa_esc_flags_for(esc_info, dst_loc as usize);
++                    (df & (SROA_ESC_ADDR_OBSERVABLE | SROA_ESC_VOLATILE_MMIO_PINNED)) != 0u8
+                 } else {
+                     sroa_local_is_borrowed_in_mir(view(*mir), dst_loc)
+                 };
+@@ -1233,10 +1194,8 @@ pub fn sroa_copy_move_propagate_mir(
+                             if src_loc != dst_loc && (src_loc as usize) < mir.local_count {
+                                 let src_ty = TypeId { v: unsafe { (*mir_local_at(mir.locals, src_loc as usize)).ty.v } };
+                                 let src_obs: bool = if (esc_info as usize) != 0 && (src_loc as usize) < (unsafe { (*esc_info).local_count }) {
+-                                    let slp = unsafe { escape_local_at((*esc_info).locals, src_loc as usize) };
+-                                    (unsafe { (*slp).address_observable }) || (unsafe { (*slp).stable_address }) ||
+-                                    (unsafe { (*slp).is_fixed_mmio }) || (unsafe { (*slp).is_volatile_atomic }) ||
+-                                    (unsafe { (*slp).is_zero_copy_pinned }) || (unsafe { (*slp).borrow_taken })
++                                    let sf = sroa_esc_flags_for(esc_info, src_loc as usize);
++                                    (sf & (SROA_ESC_ADDR_OBSERVABLE | SROA_ESC_VOLATILE_MMIO_PINNED)) != 0u8
+                                 } else {
+                                     sroa_local_is_borrowed_in_mir(view(*mir), src_loc)
+                                 };
+@@ -1737,10 +1696,64 @@ fn sroa_check_operand_access_for_local(
+     SROA_BLOCK_NONE
+ }
+ 
++fn sroa_place_is_split_safe(pl: view<MirPlace>, loc_v: u32) -> bool {
++    if pl.local.v == loc_v || pl.drop_flag != MIR_DROP_FLAG_NONE {
++        return false;
++    }
++    if sroa_place_proj_uses_local(pl, loc_v) {
++        return false;
++    }
++    let mut i: usize = 0;
++    while i < pl.proj_count && (pl.projs as usize) != 0 {
++        let pk = unsafe { (*mir_proj_at(pl.projs, i)).kind };
++        if pk != MIR_PROJ_FIELD && pk != MIR_PROJ_DEREF {
++            return false;
++        }
++        i = i + 1;
++    }
++    true
++}
++
++fn sroa_place_append_field(
++    out: mut_view<MirPlace>,
++    base_pl: view<MirPlace>,
++    field_idx: u32,
++    arena: mut_view<Arena>
++) {
++    mir_copy_place(mut_view(*out), base_pl);
++    let old_cnt = base_pl.proj_count;
++    let new_cnt = old_cnt + 1;
++    let new_projs = arena_alloc_raw(
++        mut_view(*arena),
++        sroa_mul_usize(new_cnt, size_of<MirProjection>()),
++        align_of<MirProjection>()
++    ) as *mut MirProjection;
++    let mut i: usize = 0;
++    while i < old_cnt && (base_pl.projs as usize) != 0 {
++        let src_p = unsafe { mir_proj_at(base_pl.projs, i) };
++        let dst_p = unsafe { mir_proj_at(new_projs, i) };
++        mir_copy_proj(unsafe { mut_view(*dst_p) }, unsafe { view(*src_p) });
++        i = i + 1;
++    }
++    let last_p = unsafe { mir_proj_at(new_projs, old_cnt) };
++    unsafe {
++        (*last_p).kind = MIR_PROJ_FIELD;
++        (*last_p).field_idx = field_idx;
++        (*last_p).variant_idx = 0u32;
++        (*last_p).index_local = MirLocalId { v: 0u32 };
++        (*last_p).from_local = MirLocalId { v: 0u32 };
++        (*last_p).to_local = MirLocalId { v: 0u32 };
++        (*last_p).has_from = false;
++        (*last_p).has_to = false;
++    }
++    out.projs = new_projs;
++    out.proj_count = new_cnt;
++}
++
+ pub fn sroa_build_info(
+     mir: view<MirBody>,
+     thir: *const Thir,
+-    esc_info: *const EscapeInfo,
++    esc_info: *const SroaEscapeSummary,
+     arena: mut_view<Arena>
+ ) -> *mut SroaInfo {
+     let info_ptr = arena_alloc_raw(mut_view(*arena), size_of<SroaInfo>(), align_of<SroaInfo>()) as *mut SroaInfo;
+@@ -1772,9 +1785,11 @@ pub fn sroa_build_info(
+         } else {
+             0u32
+         };
+-        let mut sz_ok = false;
+-        let mut sz_al: u64 = 1u64;
+-        let sz_b = escape_type_byte_size(thir, TypeId { v: lty_v }, mut_view(sz_ok), mut_view(sz_al));
++        let sz_b: u64 = if (thir as usize) != 0 && lty_v != 0u32 {
++            (unsafe { type_size(TypeId { v: lty_v }, view((*thir).interner)) }) as u64
++        } else {
++            0u64
++        };
+         let ak = sroa_type_agg_kind(thir, TypeId { v: lty_v });
+         let rec_leaves = sroa_count_recursive_leaves(thir, TypeId { v: lty_v });
+ 
+@@ -1807,17 +1822,12 @@ pub fn sroa_build_info(
+         // 1. Check EscapeInfo & observability barriers (`SPEC-73 AXS-INL-011.1` rules 1-3)
+         let mut blk_reason = SROA_BLOCK_NONE;
+         if (esc_info as usize) != 0 && l < (unsafe { (*esc_info).local_count }) {
+-            let elp = unsafe { escape_local_at((*esc_info).locals, l) };
+-            if (unsafe { (*elp).is_fixed_mmio }) || (unsafe { (*elp).is_volatile_atomic }) ||
+-               (unsafe { (*elp).is_zero_copy_pinned }) {
++            let ef = sroa_esc_flags_for(esc_info, l);
++            if (ef & SROA_ESC_VOLATILE_MMIO_PINNED) != 0u8 {
+                 blk_reason = SROA_BLOCK_VOLATILE_MMIO_PINNED;
+-            } else if (unsafe { (*elp).address_observable }) || (unsafe { (*elp).stable_address }) ||
+-                      (unsafe { (*elp).borrow_taken }) {
++            } else if (ef & SROA_ESC_ADDR_OBSERVABLE) != 0u8 {
+                 blk_reason = SROA_BLOCK_ADDR_OBSERVABLE;
+-            } else if (unsafe { (*elp).has_active_view_escape }) ||
+-                      ((unsafe { (*elp).ind_escape }) != 0u16) ||
+-                      ((unsafe { (*elp).alloc_site_idx }) != SROA_NONE_IDX &&
+-                       (unsafe { (*elp).escape_class }) != ESCAPE_NO_ESCAPE) {
++            } else if (ef & SROA_ESC_ESCAPED) != 0u8 {
+                 blk_reason = SROA_BLOCK_ESCAPE;
+             }
+         }
+@@ -1850,6 +1860,9 @@ pub fn sroa_build_info(
+         }
+ 
+         // 3. Scan all MIR statements & terminators for access legality (`AXS-INL-011.1` rules 4-5)
++        let can_split_copy = (ak == SROA_AGG_STRUCT || ak == SROA_AGG_TUPLE) &&
++                             !sroa_type_is_linear_capability(thir, TypeId { v: lty_v }, 0u32) &&
++                             !sroa_local_has_drop_in_mir(mir, l as u32);
+         let mut has_any_use_or_def = false;
+         let mut has_proj_or_agg = false;
+         let loc_v = l as u32;
+@@ -1865,6 +1878,27 @@ pub fn sroa_build_info(
+                     let rv = unsafe { view((*st).rvalue) };
+                     let rvk = rv.kind;
+ 
++                    // Whole-aggregate struct/tuple copy: `L = copy/move P` or `P = copy/move L`
++                    let is_split_load = can_split_copy &&
++                                        dst.local.v == loc_v && dst.proj_count == 0 &&
++                                        dst.drop_flag == MIR_DROP_FLAG_NONE &&
++                                        rvk == MIR_RVALUE_USE &&
++                                        (rv.use_op.kind == MIR_OP_COPY || rv.use_op.kind == MIR_OP_MOVE) &&
++                                        sroa_place_is_split_safe(view(rv.use_op.place), loc_v);
++                    let is_split_store = can_split_copy &&
++                                         sroa_place_is_split_safe(dst, loc_v) &&
++                                         rvk == MIR_RVALUE_USE &&
++                                         (rv.use_op.kind == MIR_OP_COPY || rv.use_op.kind == MIR_OP_MOVE) &&
++                                         rv.use_op.place.local.v == loc_v &&
++                                         rv.use_op.place.proj_count == 0 &&
++                                         rv.use_op.place.drop_flag == MIR_DROP_FLAG_NONE;
++                    if is_split_load || is_split_store {
++                        has_any_use_or_def = true;
++                        has_proj_or_agg = true;
++                        s = s + 1;
++                        continue;
++                    }
++
+                     // Check if LHS is whole-aggregate assignment `L = Aggregate(...)` or `L = Repeat(...)`
+                     let is_whole_agg_init = dst.local.v == loc_v && dst.proj_count == 0 &&
+                                             dst.drop_flag == MIR_DROP_FLAG_NONE &&
+@@ -1923,7 +1957,7 @@ pub fn sroa_build_info(
+                             let r1 = sroa_check_operand_access_for_local(mir, loc_v, ak, imm_limit, view(rv.lhs), mut_view(has_proj_or_agg));
+                             let r2 = sroa_check_operand_access_for_local(mir, loc_v, ak, imm_limit, view(rv.rhs), mut_view(has_proj_or_agg));
+                             blk_reason = if r1 != SROA_BLOCK_NONE { r1 } else { r2 };
+-                        } else if rvk == MIR_RVALUE_AGGREGATE {
++                        } else if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+                             let mut oi: usize = 0;
+                             while oi < rv.operand_count && (rv.operands as usize) != 0 && blk_reason == SROA_BLOCK_NONE {
+                                 let op_p = unsafe { mir_op_at(rv.operands, oi) };
+@@ -1950,6 +1984,15 @@ pub fn sroa_build_info(
+                     } else if sroa_place_proj_uses_local(dpl, loc_v) {
+                         blk_reason = SROA_BLOCK_OPAQUE_WHOLE_USE;
+                     }
++                } else if sk == MIR_STMT_ATOMIC {
++                    if sroa_place_uses_local(unsafe { view((*st).place) }, loc_v) ||
++                       sroa_operand_uses_local(unsafe { view((*st).rvalue.use_op) }, loc_v) ||
++                       sroa_operand_uses_local(unsafe { view((*st).rvalue.lhs) }, loc_v) ||
++                       sroa_operand_uses_local(unsafe { view((*st).rvalue.rhs) }, loc_v) {
++                        blk_reason = SROA_BLOCK_OPAQUE_WHOLE_USE;
++                    }
++                } else if sk == MIR_STMT_INLINE_ASM {
++                    blk_reason = SROA_BLOCK_OPAQUE_WHOLE_USE;
+                 }
+                 s = s + 1;
+             }
+@@ -2347,6 +2390,57 @@ fn sroa_scalarize_single_local(
+             }
+ 
+             if sk == MIR_STMT_ASSIGN {
++                // Handle whole-aggregate struct/tuple copy splitting: `L = copy/move P` and `P = copy/move L`
++                if (plan.agg_kind == SROA_AGG_STRUCT || plan.agg_kind == SROA_AGG_TUPLE) &&
++                   st.rvalue.kind == MIR_RVALUE_USE &&
++                   (st.rvalue.use_op.kind == MIR_OP_COPY || st.rvalue.use_op.kind == MIR_OP_MOVE) {
++                    if st.place.local.v == loc_v && st.place.proj_count == 0 &&
++                       sroa_place_is_split_safe(view(st.rvalue.use_op.place), loc_v) {
++                        let op_k = st.rvalue.use_op.kind;
++                        let mut fi: usize = 0;
++                        while fi < cnt && (base + fi) < info.leaf_count {
++                            let lf = unsafe { sroa_leaf_at(info.leaves, base + fi) };
++                            let mut fst = mir_stmt_new(MIR_STMT_ASSIGN);
++                            mir_stmt_reset(mut_view(fst), MIR_STMT_ASSIGN, view(st.span));
++                            fst.place = mir_local_place(unsafe { (*lf).leaf_local });
++                            mir_rvalue_reset(mut_view(fst.rvalue), MIR_RVALUE_USE);
++                            fst.rvalue.use_op.kind = op_k;
++                            sroa_place_append_field(mut_view(fst.rvalue.use_op.place), view(st.rvalue.use_op.place), fi as u32, mut_view(*arena));
++                            mir_bb_push_stmt(unsafe { mut_view(*bb) }, mut_view(*arena), view(fst));
++                            unsafe { *sroa_bool_at(moved_leaves, fi) = false; }
++                            fi = fi + 1;
++                        }
++                        s = s + 1;
++                        continue;
++                    }
++                    if st.place.local.v != loc_v &&
++                       sroa_place_is_split_safe(view(st.place), loc_v) &&
++                       st.rvalue.use_op.place.local.v == loc_v &&
++                       st.rvalue.use_op.place.proj_count == 0 {
++                        let op_k = st.rvalue.use_op.kind;
++                        let mut fi: usize = 0;
++                        while fi < cnt && (base + fi) < info.leaf_count {
++                            let lf = unsafe { sroa_leaf_at(info.leaves, base + fi) };
++                            let mut fst = mir_stmt_new(MIR_STMT_ASSIGN);
++                            mir_stmt_reset(mut_view(fst), MIR_STMT_ASSIGN, view(st.span));
++                            sroa_place_append_field(mut_view(fst.place), view(st.place), fi as u32, mut_view(*arena));
++                            mir_rvalue_reset(mut_view(fst.rvalue), MIR_RVALUE_USE);
++                            fst.rvalue.use_op = if op_k == MIR_OP_MOVE {
++                                mir_op_move_local(unsafe { (*lf).leaf_local })
++                            } else {
++                                mir_op_copy_local(unsafe { (*lf).leaf_local })
++                            };
++                            mir_bb_push_stmt(unsafe { mut_view(*bb) }, mut_view(*arena), view(fst));
++                            if op_k == MIR_OP_MOVE {
++                                unsafe { *sroa_bool_at(moved_leaves, fi) = true; }
++                            }
++                            fi = fi + 1;
++                        }
++                        s = s + 1;
++                        continue;
++                    }
++                }
++
+                 // Rewrite RHS uses of `loc_v` projections first
+                 let rvk = st.rvalue.kind;
+                 if rvk == MIR_RVALUE_DISCRIMINANT && st.rvalue.place.local.v == loc_v &&
+@@ -2383,7 +2477,7 @@ fn sroa_scalarize_single_local(
+                 } else if sroa_rvalue_has_bin_ops(rvk) {
+                     let _ = sroa_rewrite_operand_place(view(*mir), view(*plan), view(*info), mut_view(st.rvalue.lhs), mut_view(*arena));
+                     let _ = sroa_rewrite_operand_place(view(*mir), view(*plan), view(*info), mut_view(st.rvalue.rhs), mut_view(*arena));
+-                } else if rvk == MIR_RVALUE_AGGREGATE {
++                } else if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+                     let mut oi: usize = 0;
+                     while oi < st.rvalue.operand_count && (st.rvalue.operands as usize) != 0 {
+                         let op_p = unsafe { mir_op_at(st.rvalue.operands, oi) };
+@@ -2562,7 +2656,7 @@ fn sroa_scalarize_single_local(
+ pub fn sroa_scalarize_aggregates_mir(
+     mir: mut_view<MirBody>,
+     thir: *const Thir,
+-    esc_info: *const EscapeInfo,
++    esc_info: *const SroaEscapeSummary,
+     out_first_info: mut_view<*mut SroaInfo>,
+     stats: mut_view<SroaStats>,
+     log: *mut SroaDecisionLog,
+@@ -2572,14 +2666,14 @@ pub fn sroa_scalarize_aggregates_mir(
+     let mut level: u32 = 0u32;
+     while level < 4u32 {
+         // Run copy/move propagation before each SROA level so intermediate aggregate moves (`inner -> outer.f0`) coalesce
+-        if sroa_copy_move_propagate_mir(mut_view(*mir), thir, if level == 0u32 { esc_info } else { 0 as *const EscapeInfo }, mut_view(*stats), log, mut_view(*arena)) {
++        if sroa_copy_move_propagate_mir(mut_view(*mir), thir, if level == 0u32 { esc_info } else { 0 as *const SroaEscapeSummary }, mut_view(*stats), log, mut_view(*arena)) {
+             any_changed = true;
+         }
+ 
+         let cur_info = sroa_build_info(
+             view(*mir),
+             thir,
+-            if level == 0u32 { esc_info } else { 0 as *const EscapeInfo },
++            if level == 0u32 { esc_info } else { 0 as *const SroaEscapeSummary },
+             mut_view(*arena)
+         );
+         if level == 0u32 {
+@@ -2626,7 +2720,7 @@ pub fn sroa_scalarize_aggregates_mir(
+     }
+ 
+     if any_changed {
+-        let _ = sroa_copy_move_propagate_mir(mut_view(*mir), thir, 0 as *const EscapeInfo, mut_view(*stats), log, mut_view(*arena));
++        let _ = sroa_copy_move_propagate_mir(mut_view(*mir), thir, 0 as *const SroaEscapeSummary, mut_view(*stats), log, mut_view(*arena));
+     }
+     any_changed
+ }
+@@ -3017,7 +3111,7 @@ fn sroa_try_nrvo_for_local(
+                 } else if (rvk == MIR_RVALUE_LEN || rvk == MIR_RVALUE_DISCRIMINANT) &&
+                           (unsafe { (*st).rvalue.place.local.v }) == cand {
+                     unsafe { (*st).rvalue.place.local.v = 0u32; }
+-                } else if rvk == MIR_RVALUE_AGGREGATE {
++                } else if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+                     let mut ao: usize = 0;
+                     while ao < (unsafe { (*st).rvalue.operand_count }) && (unsafe { (*st).rvalue.operands as usize }) != 0 {
+                         let op_p = unsafe { mir_op_at((*st).rvalue.operands, ao) };
+@@ -3075,7 +3169,7 @@ fn sroa_try_nrvo_for_local(
+ pub fn sroa_apply_rvo_nrvo_mir(
+     mir: mut_view<MirBody>,
+     thir: *const Thir,
+-    esc_info: *const EscapeInfo,
++    esc_info: *const SroaEscapeSummary,
+     info: *mut SroaInfo,
+     stats: mut_view<SroaStats>,
+     log: *mut SroaDecisionLog,
+@@ -3103,12 +3197,8 @@ pub fn sroa_apply_rvo_nrvo_mir(
+                lty_v == ret_ty_v {
+                 let mut esc_ok = true;
+                 if (esc_info as usize) != 0 && l < (unsafe { (*esc_info).local_count }) {
+-                    let elp = unsafe { escape_local_at((*esc_info).locals, l) };
+-                    let ecls = unsafe { (*elp).escape_class };
+-                    if (ecls != ESCAPE_RETURN_ESCAPE && ecls != ESCAPE_NO_ESCAPE) ||
+-                       (unsafe { (*elp).address_observable }) || (unsafe { (*elp).stable_address }) ||
+-                       (unsafe { (*elp).borrow_taken }) || (unsafe { (*elp).is_fixed_mmio }) ||
+-                       (unsafe { (*elp).is_volatile_atomic }) || (unsafe { (*elp).is_zero_copy_pinned }) {
++                    let ef = sroa_esc_flags_for(esc_info, l);
++                    if (ef & (SROA_ESC_NRVO_DISALLOWED | SROA_ESC_ADDR_OBSERVABLE | SROA_ESC_VOLATILE_MMIO_PINNED)) != 0u8 {
+                         esc_ok = false;
+                     }
+                 } else if sroa_local_is_borrowed_in_mir(view(*mir), l as u32) {
+@@ -3130,7 +3220,7 @@ pub fn sroa_apply_rvo_nrvo_mir(
+ 
+ // --- Section 4: `PassManager` Verification, Rollback, & Orchestration (`SPEC-73 AXS-INL-034.1`) ---
+ 
+-fn sroa_mir_effective_arg_count(mir: view<MirBody>) -> usize {
++pub fn sroa_mir_effective_arg_count(mir: view<MirBody>) -> usize {
+     let mut argc = mir.arg_count;
+     if argc + 1 > mir.local_count {
+         argc = if mir.local_count > 0 { mir.local_count - 1 } else { 0 };
+@@ -3153,16 +3243,6 @@ fn sroa_mir_effective_arg_count(mir: view<MirBody>) -> usize {
+     argc
+ }
+ 
+-fn sroa_opt_body_has_args(body: view<OptBody>) -> bool {
+-    if body.arg_count > 0 {
+-        return true;
+-    }
+-    if (body.orig_mir as usize) != 0 {
+-        return sroa_mir_effective_arg_count(unsafe { view(*body.orig_mir) }) > 0;
+-    }
+-    false
+-}
+-
+ pub fn sroa_ensure_fn_item_for_mir(
+     mir: view<MirBody>,
+     fn_item: *const HirItem,
+@@ -3263,7 +3343,10 @@ fn sroa_mir_return_is_unit_or_error(mir: view<MirBody>, thir: *const Thir) -> bo
+         return false;
+     }
+     let loc0_ty = TypeId { v: unsafe { (*mir_local_at(mir.locals, 0)).ty.v } };
+-    let ret_t = verify_safe_type_get(unsafe { view((*thir).interner) }, loc0_ty);
++    if (loc0_ty.v as usize) >= (unsafe { (*thir).interner.len }) {
++        return true;
++    }
++    let ret_t = type_get(unsafe { view((*thir).interner) }, loc0_ty);
+     if (ret_t as usize) == 0 {
+         return true;
+     }
+@@ -3503,7 +3586,7 @@ pub fn sroa_verify_mir_definite_init(mir: view<MirBody>, thir: *const Thir, aren
+                             return false;
+                         }
+                     }
+-                } else if rvk == MIR_RVALUE_AGGREGATE {
++                } else if rvk == MIR_RVALUE_AGGREGATE || mir_rvalue_is_simd(rvk) {
+                     let mut ao: usize = 0;
+                     while ao < rv.operand_count && (rv.operands as usize) != 0 {
+                         let op_p = unsafe { mir_op_at(rv.operands, ao) };
+@@ -3602,133 +3685,10 @@ pub fn sroa_verify_mir_body_complete(
+     true
+ }
+ 
+-fn sroa_verify_body_capabilities(body: view<OptBody>) -> bool {
+-    let mut b: usize = 0;
+-    while b < body.bb_count && (body.blocks as usize) != 0 {
+-        let bb = unsafe { opt_block_at(body.blocks, b) };
+-        if unsafe { (*bb).is_reachable } {
+-            let icnt = unsafe { (*bb).inst_count };
+-            let insts = unsafe { (*bb).insts };
+-            let mut i: usize = 0;
+-            while i < icnt {
+-                let inst = unsafe { opt_inst_at(insts, i) };
+-                let opc = unsafe { (*inst).opcode };
+-                let dlv = (unsafe { (*inst).place.local.v }) as usize;
+-                if dlv < body.local_count && (body.local_tys as usize) != 0 && (body.thir as usize) != 0 {
+-                    let lty = unsafe { *opt_typeid_at(body.local_tys, dlv) };
+-                    let lt = verify_safe_type_get(unsafe { view((*body.thir).interner) }, lty);
+-                    if (lt as usize) != 0 && (unsafe { (*lt).kind }) == TY_VIEW {
+-                        if (unsafe { (*inst).place.view_kind }) == MIR_VIEW_MUT {
+-                            return false;
+-                        }
+-                        if opc == OPT_INST_STORE && (unsafe { (*inst).place.proj_count }) > 0 {
+-                            return false;
+-                        }
+-                    }
+-                }
+-                let rlv = (unsafe { (*inst).rhs_place.local.v }) as usize;
+-                if rlv < body.local_count && (body.local_tys as usize) != 0 && (body.thir as usize) != 0 {
+-                    let rty = unsafe { *opt_typeid_at(body.local_tys, rlv) };
+-                    let rt = verify_safe_type_get(unsafe { view((*body.thir).interner) }, rty);
+-                    if (rt as usize) != 0 && (unsafe { (*rt).kind }) == TY_VIEW {
+-                        if (unsafe { (*inst).rhs_place.view_kind }) == MIR_VIEW_MUT {
+-                            return false;
+-                        }
+-                        if opc == OPT_INST_ADDR_OF && (unsafe { (*inst).sub_op }) == MIR_VIEW_MUT {
+-                            return false;
+-                        }
+-                    }
+-                }
+-                i = i + 1;
+-            }
+-        }
+-        b = b + 1;
+-    }
+-    true
+-}
+-
+-pub fn sroa_verify_postconditions_arg_aware(
+-    pm: mut_view<PassManager>,
+-    body: mut_view<OptBody>,
+-    pass_id: u16,
+-    arena: mut_view<Arena>,
+-    sink: mut_view<DiagSink>
+-) -> u8 {
+-    if !sroa_opt_body_has_args(view(*body)) {
+-        let pm_pass: u16 = if pass_id == PASS_COPY_MOVE_SROA { PASS_GVN_CSE } else { pass_id };
+-        return passmgr_verify_postconditions(mut_view(*pm), mut_view(*body), pm_pass, mut_view(*arena), mut_view(*sink));
+-    }
+-    let contract = if pass_id == PASS_COPY_MOVE_SROA {
+-        sroa_contract()
+-    } else {
+-        passmgr_contract_for_pass(pass_id)
+-    };
+-    pm.verify_run_count = pm.verify_run_count + 1u32;
+-
+-    if (contract.postconditions & (POSTCOND_CFG_VALID | POSTCOND_DOM_VALID | POSTCOND_SSA_VALID | POSTCOND_MEMSSA_VALID)) != 0u32 {
+-        let inv_mask = contract.invalidated_analyses & (ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS | ANALYSIS_MASK_SSA | ANALYSIS_MASK_MEMORY_SSA);
+-        if inv_mask != 0u32 {
+-            passmgr_ensure_analyses(mut_view(*pm), mut_view(*body), mut_view(*arena), inv_mask);
+-        }
+-        if !optir_verify_contract(view(*body)) {
+-            pm.verify_fail_count = pm.verify_fail_count + 1u32;
+-            pm.last_verify_status = CONTRACT_ERR_POSTCOND_CFG_DOM;
+-            return CONTRACT_ERR_POSTCOND_CFG_DOM;
+-        }
+-    }
+-
+-    if (contract.postconditions & POSTCOND_CAPABILITY_PRESERVED) != 0u32 {
+-        if !sroa_verify_body_capabilities(view(*body)) {
+-            pm.verify_fail_count = pm.verify_fail_count + 1u32;
+-            pm.last_verify_status = CONTRACT_ERR_CAPABILITY_PROMOTION;
+-            return CONTRACT_ERR_CAPABILITY_PROMOTION;
+-        }
+-    }
+-
+-    if (contract.postconditions & POSTCOND_EFFECTS_PRESERVED) != 0u32 {
+-        let cur_eff = effect_infer_body(mut_view(*body), mut_view(*arena), pm.budget.max_symbolic_steps);
+-        let cur_vol = cur_eff.volatile_count;
+-        let cur_ato = cur_eff.atomic_count;
+-        let cur_io = cur_eff.io_count;
+-        let cur_drp = cur_eff.drop_count;
+-        pm.last_effect_summary = cur_eff;
+-        if pm.has_baseline_effects {
+-            let base_vol = pm.baseline_effect_summary.volatile_count;
+-            let base_ato = pm.baseline_effect_summary.atomic_count;
+-            let base_io = pm.baseline_effect_summary.io_count;
+-            let base_drp = pm.baseline_effect_summary.drop_count;
+-            if cur_vol < base_vol || cur_ato < base_ato || cur_io < base_io || cur_drp < base_drp {
+-                pm.verify_fail_count = pm.verify_fail_count + 1u32;
+-                pm.last_verify_status = CONTRACT_ERR_POSTCOND_EFFECTS;
+-                return CONTRACT_ERR_POSTCOND_EFFECTS;
+-            }
+-        }
+-    }
+-
+-    if (contract.postconditions & POSTCOND_VERIFIED_MIR) != 0u32 {
+-        let rec_mir = arena_alloc_raw(mut_view(*arena), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
+-        if !optir_reconstruct_mir(view(*body), unsafe { mut_view(*rec_mir) }, mut_view(*arena)) {
+-            pm.verify_fail_count = pm.verify_fail_count + 1u32;
+-            pm.last_verify_status = CONTRACT_ERR_POSTCOND_MIR_VERIFY;
+-            return CONTRACT_ERR_POSTCOND_MIR_VERIFY;
+-        }
+-        let prev_errs = sink.errors;
+-        let ok = sroa_verify_mir_body_complete(unsafe { view(*rec_mir) }, body.thir, mut_view(*arena), mut_view(*sink));
+-        if !ok || sink.errors != prev_errs {
+-            pm.verify_fail_count = pm.verify_fail_count + 1u32;
+-            pm.last_verify_status = CONTRACT_ERR_POSTCOND_MIR_VERIFY;
+-            return CONTRACT_ERR_POSTCOND_MIR_VERIFY;
+-        }
+-    }
+-
+-    pm.last_verify_status = CONTRACT_OK;
+-    CONTRACT_OK
+-}
+-
+ pub fn sroa_transform_mir(
+     mir: mut_view<MirBody>,
+     thir: *const Thir,
+-    esc_info: *const EscapeInfo,
++    esc_info: *const SroaEscapeSummary,
+     out_info: mut_view<*mut SroaInfo>,
+     stats: mut_view<SroaStats>,
+     log: *mut SroaDecisionLog,
+@@ -3748,7 +3708,7 @@ pub fn sroa_transform_mir(
+     }
+ 
+     // 3. Re-check RVO / NRVO after SROA and copy/move propagation
+-    if sroa_apply_rvo_nrvo_mir(mut_view(*mir), thir, 0 as *const EscapeInfo, first_info, mut_view(*stats), log, mut_view(*arena)) {
++    if sroa_apply_rvo_nrvo_mir(mut_view(*mir), thir, 0 as *const SroaEscapeSummary, first_info, mut_view(*stats), log, mut_view(*arena)) {
+         changed = true;
+     }
+ 
+@@ -3759,350 +3719,6 @@ pub fn sroa_transform_mir(
+     changed
+ }
+ 
+-pub fn sroa_run_pass_internal(
+-    pm: mut_view<PassManager>,
+-    body: mut_view<OptBody>,
+-    call_table: *const EffectCallTable,
+-    summary_table: *const EscapeSummaryTable,
+-    out_info: mut_view<*mut SroaInfo>,
+-    stats: mut_view<SroaStats>,
+-    log: *mut SroaDecisionLog,
+-    force_verify_fail: bool,
+-    arena: mut_view<Arena>,
+-    sink: mut_view<DiagSink>
+-) -> bool {
+-    *out_info = 0 as *mut SroaInfo;
+-    if pm.budget.profile == OPT_PROFILE_DEBUG_O0 {
+-        return false;
+-    }
+-    let contract = sroa_contract();
+-    passmgr_ensure_analyses(mut_view(*pm), mut_view(*body), mut_view(*arena), contract.required_analyses);
+-
+-    let pre_body_ptr = arena_alloc_raw(mut_view(*arena), size_of<OptBody>(), align_of<OptBody>()) as *mut OptBody;
+-    let pre_stats_ptr = arena_alloc_raw(mut_view(*arena), size_of<SroaStats>(), align_of<SroaStats>()) as *mut SroaStats;
+-    unsafe {
+-        *pre_body_ptr = *body;
+-        *pre_stats_ptr = *stats;
+-    }
+-    let snap = passmgr_snapshot_body(view(*body), mut_view(*arena));
+-    let pre_rev = pm.ir_revision;
+-    let pre_valid = pm.valid_analyses;
+-    let pre_base_flags = pm.baseline_effect_summary.flags;
+-    let pre_has_base = pm.has_baseline_effects;
+-    let pre_log_cnt: usize = if (log as usize) != 0 { unsafe { (*log).count } } else { 0 };
+-    let pre_sink_errs = sink.errors;
+-
+-    stats.pass_runs = stats.pass_runs + 1u32;
+-
+-    let esc_info = escape_build_info(view(*body), call_table, summary_table, mut_view(*arena));
+-    let work_mir = arena_alloc_raw(mut_view(*arena), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
+-    if !optir_reconstruct_mir(view(*body), unsafe { mut_view(*work_mir) }, mut_view(*arena)) {
+-        return false;
+-    }
+-
+-    let mut s_info: *mut SroaInfo = 0 as *mut SroaInfo;
+-    let changed = sroa_transform_mir(
+-        unsafe { mut_view(*work_mir) },
+-        body.thir,
+-        esc_info as *const EscapeInfo,
+-        mut_view(s_info),
+-        mut_view(*stats),
+-        log,
+-        mut_view(*arena)
+-    );
+-    *out_info = s_info;
+-
+-    if changed {
+-        let mir_ok = sroa_verify_mir_body_complete(
+-            unsafe { view(*work_mir) },
+-            body.thir,
+-            mut_view(*arena),
+-            mut_view(*sink)
+-        );
+-        if !mir_ok || sink.errors != pre_sink_errs {
+-            sink.errors = pre_sink_errs;
+-            unsafe {
+-                *body = *pre_body_ptr;
+-                *stats = *pre_stats_ptr;
+-                stats.pass_runs = (*pre_stats_ptr).pass_runs + 1u32;
+-                stats.pass_rollbacks = (*pre_stats_ptr).pass_rollbacks + 1u32;
+-            }
+-            passmgr_rollback_body(mut_view(*body), view(snap), mut_view(*arena));
+-            pm.ir_revision = pre_rev;
+-            pm.valid_analyses = pre_valid;
+-            pm.baseline_effect_summary.flags = pre_base_flags;
+-            pm.has_baseline_effects = pre_has_base;
+-            if (log as usize) != 0 {
+-                unsafe { (*log).count = pre_log_cnt; }
+-            }
+-            return false;
+-        }
+-
+-        let new_ob = optir_build_from_verified_mir(unsafe { view(*work_mir) }, body.thir, mut_view(*arena));
+-        if (new_ob as usize) == 0 {
+-            unsafe {
+-                *body = *pre_body_ptr;
+-                *stats = *pre_stats_ptr;
+-                stats.pass_runs = (*pre_stats_ptr).pass_runs + 1u32;
+-                stats.pass_rollbacks = (*pre_stats_ptr).pass_rollbacks + 1u32;
+-            }
+-            passmgr_rollback_body(mut_view(*body), view(snap), mut_view(*arena));
+-            pm.ir_revision = pre_rev;
+-            pm.valid_analyses = pre_valid;
+-            if (log as usize) != 0 {
+-                unsafe { (*log).count = pre_log_cnt; }
+-            }
+-            return false;
+-        }
+-
+-        let mut pi: usize = 0;
+-        let pre_prov_cnt = unsafe { (*pre_body_ptr).provenance_count };
+-        let pre_provs = unsafe { (*pre_body_ptr).provenance };
+-        while pi < pre_prov_cnt && (pre_provs as usize) != 0 {
+-            let pp = unsafe { opt_prov_at(pre_provs, pi) };
+-            optir_record_provenance(
+-                unsafe { mut_view(*new_ob) },
+-                mut_view(*arena),
+-                unsafe { (*pp).prop_kind },
+-                unsafe { (*pp).certainty },
+-                unsafe { (*pp).source_analysis },
+-                unsafe { (*pp).subject_val },
+-                unsafe { (*pp).aux_val },
+-                unsafe { (*pp).at_bb },
+-                unsafe { (*pp).at_inst },
+-                unsafe { (*pp).pass_id }
+-            );
+-            pi = pi + 1;
+-        }
+-        optir_record_provenance(
+-            unsafe { mut_view(*new_ob) },
+-            mut_view(*arena),
+-            PROP_NO_ESCAPE,
+-            CERTAINTY_PROVEN,
+-            ANALYSIS_ESCAPE_INFO,
+-            OptValueId { v: 0u32 },
+-            OptValueId { v: 0u32 },
+-            OptBbId { v: 0u32 },
+-            OptInstId { v: 0u32 },
+-            PASS_COPY_MOVE_SROA
+-        );
+-        optir_record_provenance(
+-            unsafe { mut_view(*new_ob) },
+-            mut_view(*arena),
+-            PROP_NO_ALIAS,
+-            CERTAINTY_PROVEN,
+-            ANALYSIS_ALIAS_INFO,
+-            OptValueId { v: 0u32 },
+-            OptValueId { v: 0u32 },
+-            OptBbId { v: 0u32 },
+-            OptInstId { v: 0u32 },
+-            PASS_COPY_MOVE_SROA
+-        );
+-
+-        *body = unsafe { *new_ob };
+-        pm.ir_revision = pre_rev + 1u32;
+-        stats.pass_changes = stats.pass_changes + 1u32;
+-        passmgr_invalidate_analyses(mut_view(*pm), contract.invalidated_analyses);
+-        let re_mask = ANALYSIS_MASK_CFG | ANALYSIS_MASK_DOMINATORS | ANALYSIS_MASK_SSA | ANALYSIS_MASK_MEMORY_SSA;
+-        passmgr_ensure_analyses(mut_view(*pm), mut_view(*body), mut_view(*arena), re_mask);
+-
+-        if force_verify_fail && body.bb_count > 0 && (body.blocks as usize) != 0 {
+-            let bb0 = unsafe { opt_block_at(body.blocks, 0) };
+-            unsafe { (*bb0).pred_count = 999999; }
+-        }
+-    }
+-
+-    if pm.budget.verify_each {
+-        let vstatus = sroa_verify_postconditions_arg_aware(
+-            mut_view(*pm),
+-            mut_view(*body),
+-            PASS_COPY_MOVE_SROA,
+-            mut_view(*arena),
+-            mut_view(*sink)
+-        );
+-        if vstatus != CONTRACT_OK || !optir_verify_contract(view(*body)) {
+-            sink.errors = pre_sink_errs;
+-            unsafe {
+-                *body = *pre_body_ptr;
+-                *stats = *pre_stats_ptr;
+-                stats.pass_runs = (*pre_stats_ptr).pass_runs + 1u32;
+-                stats.pass_rollbacks = (*pre_stats_ptr).pass_rollbacks + 1u32;
+-            }
+-            passmgr_rollback_body(mut_view(*body), view(snap), mut_view(*arena));
+-            pm.ir_revision = pre_rev;
+-            pm.valid_analyses = pre_valid;
+-            pm.baseline_effect_summary.flags = pre_base_flags;
+-            pm.has_baseline_effects = pre_has_base;
+-            if (log as usize) != 0 {
+-                unsafe { (*log).count = pre_log_cnt; }
+-            }
+-            return false;
+-        }
+-    }
+-
+-    changed
+-}
+-
+-pub fn sroa_run_pass(
+-    pm: mut_view<PassManager>,
+-    body: mut_view<OptBody>,
+-    call_table: *const EffectCallTable,
+-    summary_table: *const EscapeSummaryTable,
+-    stats: mut_view<SroaStats>,
+-    log: *mut SroaDecisionLog,
+-    arena: mut_view<Arena>,
+-    sink: mut_view<DiagSink>
+-) -> bool {
+-    let mut unused_info: *mut SroaInfo = 0 as *mut SroaInfo;
+-    sroa_run_pass_internal(
+-        mut_view(*pm),
+-        mut_view(*body),
+-        call_table,
+-        summary_table,
+-        mut_view(unused_info),
+-        mut_view(*stats),
+-        log,
+-        false,
+-        mut_view(*arena),
+-        mut_view(*sink)
+-    )
+-}
+-
+-pub fn sroa_optimize_mir_in_place(
+-    mir_body: mut_view<MirBody>,
+-    thir: *const Thir,
+-    call_table: *const EffectCallTable,
+-    summary_table: *const EscapeSummaryTable,
+-    stats: mut_view<SroaStats>,
+-    log: *mut SroaDecisionLog,
+-    arena: mut_view<Arena>,
+-    sink: mut_view<DiagSink>,
+-    fn_item: *const HirItem
+-) -> bool {
+-    let prev_errs = sink.errors;
+-    let eff_fn = sroa_ensure_fn_item_for_mir(view(*mir_body), fn_item, mut_view(*arena));
+-    let obody = optir_build_from_mir(view(*mir_body), thir, mut_view(*arena), mut_view(*sink), eff_fn);
+-    let mut esc_info: *mut EscapeInfo = 0 as *mut EscapeInfo;
+-    if (obody as usize) != 0 && sink.errors == prev_errs {
+-        esc_info = escape_build_info(unsafe { view(*obody) }, call_table, summary_table, mut_view(*arena));
+-    } else {
+-        sink.errors = prev_errs;
+-    }
+-
+-    let mut unused_info: *mut SroaInfo = 0 as *mut SroaInfo;
+-    let changed = sroa_transform_mir(
+-        mut_view(*mir_body),
+-        thir,
+-        esc_info as *const EscapeInfo,
+-        mut_view(unused_info),
+-        mut_view(*stats),
+-        log,
+-        mut_view(*arena)
+-    );
+-    if changed {
+-        let _ = opt_const_fold(mut_view(*mir_body), thir);
+-        let _ = opt_cfg_simplify_with_merge(mut_view(*mir_body), mut_view(*arena));
+-        let _ = opt_dce_in_arena(mut_view(*mir_body), mut_view(*arena));
+-    }
+-    changed
+-}
+-
+-pub fn sroa_optimize_mir_body(
+-    mir_body: mut_view<MirBody>,
+-    thir: *const Thir,
+-    profile: u8,
+-    verify_each: bool,
+-    call_table: *const EffectCallTable,
+-    summary_table: *const EscapeSummaryTable,
+-    stats: mut_view<SroaStats>,
+-    log: *mut SroaDecisionLog,
+-    arena: mut_view<Arena>,
+-    sink: mut_view<DiagSink>,
+-    fn_item: *const HirItem
+-) -> bool {
+-    *stats = sroa_stats_zero();
+-    let prev_errs = sink.errors;
+-    let eff_fn = sroa_ensure_fn_item_for_mir(view(*mir_body), fn_item, mut_view(*arena));
+-    if (fn_item as usize) == 0 && (eff_fn as usize) != 0 {
+-        if !sroa_verify_mir_definite_init(view(*mir_body), thir, mut_view(*arena)) {
+-            return false;
+-        }
+-    }
+-
+-    let obody = optir_build_from_mir(view(*mir_body), thir, mut_view(*arena), mut_view(*sink), eff_fn);
+-    if (obody as usize) == 0 || sink.errors != prev_errs {
+-        return false;
+-    }
+-
+-    let pm_ptr = arena_alloc_raw(mut_view(*arena), size_of<PassManager>(), align_of<PassManager>()) as *mut PassManager;
+-    let budget = opt_budget_for_profile(profile, verify_each);
+-    passmgr_init(unsafe { mut_view(*pm_ptr) }, budget, mut_view(*arena));
+-    passmgr_mark_all_valid_from_lowering(unsafe { mut_view(*pm_ptr) }, unsafe { mut_view(*obody) }, mut_view(*arena));
+-
+-    if profile == OPT_PROFILE_DEBUG_O0 {
+-        if verify_each {
+-            let vst = sroa_verify_postconditions_arg_aware(unsafe { mut_view(*pm_ptr) }, unsafe { mut_view(*obody) }, PASS_LOWER_MIR, mut_view(*arena), mut_view(*sink));
+-            return vst == CONTRACT_OK;
+-        }
+-        return true;
+-    }
+-
+-    let _did_change = sroa_run_pass(
+-        unsafe { mut_view(*pm_ptr) },
+-        unsafe { mut_view(*obody) },
+-        call_table,
+-        summary_table,
+-        mut_view(*stats),
+-        log,
+-        mut_view(*arena),
+-        mut_view(*sink)
+-    );
+-    if (unsafe { (*pm_ptr).last_verify_status }) != CONTRACT_OK {
+-        return false;
+-    }
+-
+-    let rec_mir = arena_alloc_raw(mut_view(*arena), size_of<MirBody>(), align_of<MirBody>()) as *mut MirBody;
+-    if !optir_reconstruct_mir(unsafe { view(*obody) }, unsafe { mut_view(*rec_mir) }, mut_view(*arena)) {
+-        return false;
+-    }
+-
+-    // Run post-SROA constant fold + CFG simplify + DCE cleanup on reconstructed MIR if modified
+-    if stats.pass_changes > 0u32 {
+-        let _ = opt_const_fold(unsafe { mut_view(*rec_mir) }, thir);
+-        let _ = opt_cfg_simplify_with_merge(unsafe { mut_view(*rec_mir) }, mut_view(*arena));
+-        let _ = opt_dce_in_arena(unsafe { mut_view(*rec_mir) }, mut_view(*arena));
+-    }
+-
+-    let exit_fn = sroa_ensure_fn_item_for_mir(unsafe { view(*rec_mir) }, fn_item, mut_view(*arena));
+-    verify_mir(unsafe { view(*rec_mir) }, thir, mut_view(*sink), exit_fn);
+-    if sink.errors != prev_errs {
+-        return false;
+-    }
+-    if (fn_item as usize) == 0 && (exit_fn as usize) != 0 {
+-        if !sroa_verify_mir_definite_init(unsafe { view(*rec_mir) }, thir, mut_view(*arena)) {
+-            return false;
+-        }
+-    }
+-
+-    unsafe {
+-        mir_body.sym.v = (*rec_mir).sym.v;
+-        mir_body.fn_sym.v = (*rec_mir).fn_sym.v;
+-        mir_body.fn_name.v = (*rec_mir).fn_name.v;
+-        mir_body.span.file.v = (*rec_mir).span.file.v;
+-        mir_body.span.start = (*rec_mir).span.start;
+-        mir_body.span.end = (*rec_mir).span.end;
+-        mir_body.locals = (*rec_mir).locals;
+-        mir_body.local_count = (*rec_mir).local_count;
+-        mir_body.local_cap = (*rec_mir).local_cap;
+-        mir_body.arg_count = (*rec_mir).arg_count;
+-        mir_body.bbs = (*rec_mir).bbs;
+-        mir_body.bb_count = (*rec_mir).bb_count;
+-        mir_body.bb_cap = (*rec_mir).bb_cap;
+-        mir_body.drop_flag_count = (*rec_mir).drop_flag_count;
+-    }
+-    true
+-}
+-
+ // --- Deterministic `--emit=inline` SROA / RVO / NRVO Decision Formatter (`SPEC-73 §9.2, AXS-INL-035`) ---
+ 
+ const SROA_PRINT_DATA: [164]u8 = [
+diff --git a/compiler/target/x64/isel.ax b/compiler/target/x64/isel.ax
+index ff93097e..8cad37eb 100644
+--- a/compiler/target/x64/isel.ax
++++ b/compiler/target/x64/isel.ax
+@@ -3396,14 +3396,20 @@ fn isel_f_load_x(
+     v: u32,
+     fsz: u8
+ ) {
++    let rv = isel_f_resolve(ctxp, v);
+     if (ctxp as usize) != 0 {
++        let hfc = unsafe { (*ctxp).vreg_hoisted_fconst };
++        if (hfc as usize) != 0 && (rv as usize) < (unsafe { (*ctxp).vreg_count }) &&
++           (unsafe { *(((hfc as usize) + (rv as usize)) as *mut u8) }) != 0u8 {
++            isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, xmm, slot_offset + rv, 0);
++            return;
++        }
+         let mut cval: i64 = 0i64;
+         if unsafe { isel_vreg_const(view(*ctxp), lir, interner, v, mut_view(cval)) } {
+             isel_fconst_x(mut_view(*mi), mut_view(*mbb), fsz, xmm, cval, REG_RAX);
+             return;
+         }
+     }
+-    let rv = isel_f_resolve(ctxp, v);
+     isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, xmm, slot_offset + rv, 0);
+ }
+ 
+@@ -5307,7 +5313,7 @@ fn isel_raw_lower_abi(cx: *mut RawIselCtx, inst: *const LirInst, interner: view<
+                 let vty = isel_cx_vreg_ty(cx as *const RawIselCtx, val_v);
+                 let is_indirect_sz = sz == 3u32 || sz == 5u32 || sz == 6u32 || sz == 7u32 || sz > 8u32;
+                 unsafe {
+-                    if is_indirect_sz && !isel_sysv_arg_is_addr(vty, interner) {
++                    if (is_indirect_sz || reg0 >= 16) && !isel_sysv_arg_is_addr(vty, interner) {
+                         isel_sysv_load_frame_to_reg(mut_view(*mi), mut_view(*mbb), reg0, slot_offset + val_v, 0, sz);
+                     } else if is_indirect_sz {
+                         isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, REG_RAX, slot_offset + val_v, 0);
+@@ -5400,7 +5406,7 @@ fn isel_raw_lower_abi(cx: *mut RawIselCtx, inst: *const LirInst, interner: view<
+                     }
+                 }
+             }
+-            if ret_ty.v != 0u32 {
++            if ret_ty.v != 0u32 && (sysv_ret_pack & 0xFFu32) == 0u32 {
+                 let ret_size = x64_cached_type_size(ret_ty, interner);
+                 if isel_type_is_ret_in_mem(ret_size) {
+                     unsafe {
+@@ -5437,7 +5443,7 @@ fn isel_raw_lower_abi(cx: *mut RawIselCtx, inst: *const LirInst, interner: view<
+                 }
+             }
+         }
+-        if is_sysv_call && dst_addr_v != LIR_VREG_NONE {
++        if (is_sysv_call || (sysv_ret_pack & 0xFFu32) != 0u32) && dst_addr_v != LIR_VREG_NONE {
+             let r_kind = (sysv_ret_pack & 0xFFu32) as u8;
+             let r_reg0 = ((sysv_ret_pack >> 8u32) & 0xFFu32) as i32;
+             let r_reg1 = ((sysv_ret_pack >> 16u32) & 0xFFu32) as i32;
+@@ -5718,8 +5724,9 @@ pub fn x64_isel_raw_sysv_in_arena(
+     arena: mut_view<Arena>,
+     lir: view<LirBody>,
+     interner: view<TypeInterner>,
+-    sysv_ret_pack: u32
++    sysv_ret_pack_in: u32
+ ) -> *mut X64MIBody {
++    let sysv_ret_pack = if sysv_ret_pack_in != 0u32 { sysv_ret_pack_in } else { lir.abi_ret_pack };
+     let mi = x64_mi_body_new(mut_view(*arena), lir.bb_count);
+     unsafe {
+         (*mi).shadow_space = lir.frame_req.max_outgoing_args_bytes;
+@@ -6205,6 +6212,7 @@ struct IselOptCtx {
+     vreg_const_state: *mut u8,
+     vreg_const_val: *mut i64,
+     vreg_precomputed: *mut u8,
++    vreg_hoisted_fconst: *mut u8,
+     bb_skip_store: *mut u32,
+     // T799t: per-bb written byte mask for promoted slot 0 (<= 8B return assembly in register).
+     slot0_bb_mask: *mut u8,
+@@ -6827,18 +6835,23 @@ fn isel_emit_load_vreg(
+ ) {
+     let vu = v as usize;
+     if x64_reg_is_xmm(reg) {
+-        // T459: no `mov xmm, imm`; materialise a constant float argument through RAX.
+-        let mut xval: i64 = 0i64;
+-        if isel_vreg_const(ctx, lir, interner, v, mut_view(xval)) {
+-            isel_fconst_x(mut_view(*mi), mut_view(*mbb), 8u8, reg, xval, REG_RAX);
+-            return;
+-        }
+         let xrv = if vu < ctx.vreg_count {
+             let xal = unsafe { *(((ctx.vreg_alias as usize) + (vu << 2)) as *mut u32) };
+             if xal == LIR_VREG_NONE { v } else { isel_resolve_vreg(ctx, xal) }
+         } else {
+             v
+         };
++        if (ctx.vreg_hoisted_fconst as usize) != 0 && (xrv as usize) < ctx.vreg_count &&
++           (unsafe { *(((ctx.vreg_hoisted_fconst as usize) + (xrv as usize)) as *mut u8) }) != 0u8 {
++            isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, reg, ctx.slot_offset + xrv, 0);
++            return;
++        }
++        // T459: no `mov xmm, imm`; materialise a constant float argument through RAX.
++        let mut xval: i64 = 0i64;
++        if isel_vreg_const(ctx, lir, interner, v, mut_view(xval)) {
++            isel_fconst_x(mut_view(*mi), mut_view(*mbb), 8u8, reg, xval, REG_RAX);
++            return;
++        }
+         isel_mi_rf(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, reg, ctx.slot_offset + xrv, 0);
+         return;
+     }
+@@ -7248,6 +7261,10 @@ fn isel_sysv_store_reg_to_mem(
+         return;
+     }
+     let sz = if size > 8u32 { 8u32 } else { size };
++    if src_reg >= 16 && (sz == 4u32 || sz == 8u32) {
++        isel_mi_mr_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, sz as u8, base_reg, REG_NONE, 1u8, disp, src_reg);
++        return;
++    }
+     let mut use_reg = src_reg;
+     if src_reg >= 16 {
+         isel_mov_rr_sz(mut_view(*mi), mut_view(*mbb), 8u8, REG_R11, src_reg);
+@@ -7284,6 +7301,10 @@ fn isel_sysv_load_mem_to_reg(
+         return;
+     }
+     let sz = if size > 8u32 { 8u32 } else { size };
++    if dst_reg >= 16 && (sz == 4u32 || sz == 8u32) {
++        isel_mi_rm_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, sz as u8, dst_reg, base_reg, REG_NONE, 1u8, disp);
++        return;
++    }
+     let target_gpr = if dst_reg >= 16 { REG_R11 } else { dst_reg };
+     if sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32 {
+         isel_mi_rm_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, sz as u8, target_gpr, base_reg, REG_NONE, 1u8, disp);
+@@ -7382,6 +7403,10 @@ fn isel_sysv_store_reg_to_frame(
+         return;
+     }
+     let sz = if size > 8u32 { 8u32 } else { size };
++    if src_reg >= 16 && (sz == 4u32 || sz == 8u32) {
++        isel_mi_fr_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, sz as u8, slot_id, disp, src_reg);
++        return;
++    }
+     let mut use_reg = src_reg;
+     if src_reg >= 16 {
+         isel_mov_rr_sz(mut_view(*mi), mut_view(*mbb), 8u8, REG_R11, src_reg);
+@@ -7418,6 +7443,10 @@ fn isel_sysv_load_frame_to_reg(
+         return;
+     }
+     let sz = if size > 8u32 { 8u32 } else { size };
++    if dst_reg >= 16 && (sz == 4u32 || sz == 8u32) {
++        isel_mi_rf_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, sz as u8, dst_reg, slot_id, disp);
++        return;
++    }
+     let target_gpr = if dst_reg >= 16 { REG_R11 } else { dst_reg };
+     if sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32 {
+         isel_mi_rf_sz(mut_view(*mi), mut_view(*mbb), X64_MI_MOV, sz as u8, target_gpr, slot_id, disp);
+@@ -7547,7 +7576,7 @@ fn isel_opt_lower_abi_call_inst(
+                 let reg0 = (loc_ro & 0xFFu32) as i32;
+                 let sz = (loc_ro >> 8u32) & 0xFFu32;
+                 let is_indirect_sz = sz == 3u32 || sz == 5u32 || sz == 6u32 || sz == 7u32 || sz > 8u32;
+-                if is_indirect_sz && !val_is_addr {
++                if (is_indirect_sz || reg0 >= 16) && !val_is_addr {
+                     isel_sysv_load_frame_to_reg(mut_view(*mi), mut_view(*mbb), reg0, val_slot, 0, sz);
+                 } else if is_indirect_sz {
+                     isel_emit_load_vreg(ctx, lir, interner, mut_view(*mi), mut_view(*mbb), REG_RAX, val_v);
+@@ -7619,7 +7648,7 @@ fn isel_opt_lower_abi_call_inst(
+                         }
+                     }
+                 }
+-                if r_ty_id.v != 0u32 {
++                if r_ty_id.v != 0u32 && (sysv_ret_pack & 0xFFu32) == 0u32 {
+                     let r_sz = x64_cached_type_size(r_ty_id, interner);
+                     call_ret_in_mem = isel_type_is_ret_in_mem(r_sz);
+                 }
+@@ -7657,7 +7686,7 @@ fn isel_opt_lower_abi_call_inst(
+                 unsafe { (*call_mi_r).call_abi = sysv_call_abi; }
+             }
+         }
+-        if is_sysv_call && dst_addr_v != LIR_VREG_NONE {
++        if (is_sysv_call || (sysv_ret_pack & 0xFFu32) != 0u32) && dst_addr_v != LIR_VREG_NONE {
+             let r_kind = (sysv_ret_pack & 0xFFu32) as u8;
+             let r_reg0 = ((sysv_ret_pack >> 8u32) & 0xFFu32) as i32;
+             let r_reg1 = ((sysv_ret_pack >> 16u32) & 0xFFu32) as i32;
+@@ -10258,8 +10287,9 @@ pub fn x64_isel_opt_sysv_in_arena(
+     lir: view<LirBody>,
+     interner: view<TypeInterner>,
+     opt_enabled: bool,
+-    sysv_ret_pack: u32
++    sysv_ret_pack_in: u32
+ ) -> *mut X64MIBody {
++    let sysv_ret_pack = if sysv_ret_pack_in != 0u32 { sysv_ret_pack_in } else { lir.abi_ret_pack };
+     if !opt_enabled {
+         return x64_isel_raw_sysv_in_arena(mut_view(*arena), lir, interner, sysv_ret_pack);
+     }
+@@ -10313,6 +10343,7 @@ pub fn x64_isel_opt_sysv_in_arena(
+     let pred_cnt = arena_alloc_raw(mut_view(*arena), b_alloc << 2, 4) as *mut u32;
+     let bb_skip = arena_alloc_raw(mut_view(*arena), b_alloc, 1) as *mut u8;
+     let vreg_precomputed = arena_alloc_raw(mut_view(*arena), v_alloc, 1) as *mut u8;
++    let vreg_hoisted_fconst = arena_alloc_raw(mut_view(*arena), v_alloc, 1) as *mut u8;
+     let bb_skip_store = arena_alloc_raw(mut_view(*arena), b_alloc << 2, 4) as *mut u32;
+     let slot0_bb_mask = arena_alloc_raw(mut_view(*arena), b_alloc, 1) as *mut u8;
+ 
+@@ -10329,6 +10360,7 @@ pub fn x64_isel_opt_sysv_in_arena(
+             *(((cross_bb as usize) + vi) as *mut u8) = 0u8;
+             *(((vreg_alias as usize) + off4) as *mut u32) = LIR_VREG_NONE;
+             *(((vreg_precomputed as usize) + vi) as *mut u8) = 0u8;
++            *(((vreg_hoisted_fconst as usize) + vi) as *mut u8) = 0u8;
+         }
+         vi = vi + 1;
+     }
+@@ -10406,6 +10438,7 @@ pub fn x64_isel_opt_sysv_in_arena(
+         vreg_const_state: 0 as *mut u8,
+         vreg_const_val: 0 as *mut i64,
+         vreg_precomputed: vreg_precomputed,
++        vreg_hoisted_fconst: vreg_hoisted_fconst,
+         bb_skip_store: bb_skip_store,
+         slot0_bb_mask: slot0_bb_mask,
+     };
+@@ -10427,6 +10460,119 @@ pub fn x64_isel_opt_sysv_in_arena(
+     ctx.vreg_const_state = vreg_const_state;
+     ctx.vreg_const_val = vreg_const_val;
+ 
++    // T798h (E18.8): Hoist non-zero float constants used inside loops into bb0 so linear scan
++    // keeps them in XMM registers across the loop instead of `mov eax, imm; movd` per iteration.
++    let mut hoist_cnt: usize = 0;
++    let mut hoist_vregs: [12]u32 = [0u32; 12];
++    let mut hoist_bits: [12]i64 = [0i64; 12];
++    let mut hoist_fsz: [12]u8 = [0u8; 12];
++    if bcnt > 1 && (unsafe { *(((pred_cnt as usize)) as *mut u32) }) == 0u32 {
++        let bb_in_loop = arena_alloc_raw(mut_view(*arena), b_alloc, 1) as *mut u8;
++        let mut lb_i: usize = 0;
++        while lb_i < bcnt {
++            unsafe { *(((bb_in_loop as usize) + lb_i) as *mut u8) = 0u8; }
++            lb_i = lb_i + 1;
++        }
++        lb_i = 0;
++        while lb_i < bcnt {
++            if (unsafe { *(((bb_skip as usize) + lb_i) as *mut u8) }) == 0u8 {
++                let lbb_l = unsafe { lir_bb_at(lir.bbs, lb_i) };
++                let tk = unsafe { (*lbb_l).term.kind };
++                let mut back_t: usize = bcnt;
++                if tk == LIR_TERM_JMP {
++                    let jt = (unsafe { (*lbb_l).term.jmp_target.v }) as usize;
++                    if jt <= lb_i { back_t = jt; }
++                } else if tk == LIR_TERM_JCC {
++                    let tt = (unsafe { (*lbb_l).term.then_target.v }) as usize;
++                    let et = (unsafe { (*lbb_l).term.else_target.v }) as usize;
++                    if tt <= lb_i && tt < back_t { back_t = tt; }
++                    if et <= lb_i && et < back_t { back_t = et; }
++                }
++                if back_t <= lb_i {
++                    let mut k_b = back_t;
++                    while k_b <= lb_i {
++                        unsafe { *(((bb_in_loop as usize) + k_b) as *mut u8) = 1u8; }
++                        k_b = k_b + 1;
++                    }
++                }
++            }
++            lb_i = lb_i + 1;
++        }
++        // Collect up to 12 distinct non-zero float constants from loop BBs.
++        lb_i = 0;
++        while lb_i < bcnt {
++            if (unsafe { *(((bb_in_loop as usize) + lb_i) as *mut u8) }) != 0u8 &&
++               (unsafe { *(((bb_skip as usize) + lb_i) as *mut u8) }) == 0u8 {
++                let lbb_l = unsafe { lir_bb_at(lir.bbs, lb_i) };
++                let ic_l = unsafe { (*lbb_l).inst_count };
++                let mut ii_l: usize = 0;
++                while ii_l < ic_l {
++                    let ins_l = unsafe { lir_inst_at((*lbb_l).insts, ii_l) };
++                    if (unsafe { (*ins_l).kind }) == LIR_INST_CONST {
++                        let dv = unsafe { (*ins_l).dest.v };
++                        let dvu = dv as usize;
++                        if dvu < vcnt && (unsafe { *(((def_cnt as usize) + (dvu << 2)) as *mut u32) }) == 1u32 {
++                            let fsz = x64_float_size(isel_vreg_ty(lir, dv), interner);
++                            let cbits = (unsafe { (*ins_l).const_val }) as i64;
++                            if fsz != 0u8 && cbits != 0i64 {
++                                let mut found_h: usize = hoist_cnt;
++                                let mut hi: usize = 0;
++                                while hi < hoist_cnt {
++                                    if hoist_fsz[hi] == fsz && hoist_bits[hi] == cbits {
++                                        found_h = hi;
++                                        break;
++                                    }
++                                    hi = hi + 1;
++                                }
++                                if found_h == hoist_cnt && hoist_cnt < 12 {
++                                    hoist_vregs[hoist_cnt] = dv;
++                                    hoist_bits[hoist_cnt] = cbits;
++                                    hoist_fsz[hoist_cnt] = fsz;
++                                    hoist_cnt = hoist_cnt + 1;
++                                    unsafe {
++                                        *(((vreg_hoisted_fconst as usize) + dvu) as *mut u8) = 1u8;
++                                        *(((vreg_precomputed as usize) + dvu) as *mut u8) = 1u8;
++                                        *(((vreg_alias as usize) + (dvu << 2)) as *mut u32) = LIR_VREG_NONE;
++                                    }
++                                }
++                            }
++                        }
++                    }
++                    ii_l = ii_l + 1;
++                }
++            }
++            lb_i = lb_i + 1;
++        }
++        // Alias all identical float LIR_INST_CONSTs across the function to their hoisted vreg.
++        if hoist_cnt > 0 {
++            let mut vi_h: usize = 0;
++            while vi_h < vcnt {
++                if (unsafe { *(((def_cnt as usize) + (vi_h << 2)) as *mut u32) }) == 1u32 &&
++                   (unsafe { *(((vreg_hoisted_fconst as usize) + vi_h) as *mut u8) }) == 0u8 {
++                    let ins_h = unsafe { *(((def_inst as usize) + (vi_h << 3)) as *mut *mut LirInst) };
++                    if (ins_h as usize) != 0 && (unsafe { (*ins_h).kind }) == LIR_INST_CONST {
++                        let fsz = x64_float_size(isel_vreg_ty(lir, vi_h as u32), interner);
++                        let cbits = (unsafe { (*ins_h).const_val }) as i64;
++                        if fsz != 0u8 && cbits != 0i64 {
++                            let mut hi: usize = 0;
++                            while hi < hoist_cnt {
++                                if hoist_fsz[hi] == fsz && hoist_bits[hi] == cbits {
++                                    unsafe {
++                                        *(((vreg_alias as usize) + (vi_h << 2)) as *mut u32) = hoist_vregs[hi];
++                                        *(((vreg_precomputed as usize) + vi_h) as *mut u8) = 1u8;
++                                    }
++                                    break;
++                                }
++                                hi = hi + 1;
++                            }
++                        }
++                    }
++                }
++                vi_h = vi_h + 1;
++            }
++        }
++    }
++
+     let lbb_sz = size_of<LirBb>();
+     let mbb_sz = size_of<X64MIBb>();
+     let linst_sz = size_of<LirInst>();
+@@ -10463,6 +10609,31 @@ pub fn x64_isel_opt_sysv_in_arena(
+         }
+ 
+         let icnt = unsafe { (*lbb).inst_count };
++        let mut last_abi_arg_idx: usize = icnt;
++        if b == 0 && hoist_cnt > 0 {
++            let mut ai_scan: usize = 0;
++            while ai_scan < icnt {
++                let ai_inst = unsafe { lir_inst_at((*lbb).insts, ai_scan) };
++                let ai_k = unsafe { (*ai_inst).kind };
++                if ai_k == LIR_INST_CALL {
++                    break;
++                }
++                if ai_k == LIR_INST_ABI_ARG && (unsafe { (*ai_inst).dest.v }) != LIR_VREG_NONE {
++                    last_abi_arg_idx = ai_scan;
++                }
++                ai_scan = ai_scan + 1;
++            }
++            if last_abi_arg_idx == icnt {
++                let mut hi: usize = 0;
++                while hi < hoist_cnt {
++                    unsafe {
++                        isel_fconst_x(mut_view(*mi), mut_view(*mbb), hoist_fsz[hi], REG_XMM0, hoist_bits[hi], REG_RAX);
++                        isel_f_store_x(mut_view(*mi), mut_view(*mbb), slot_offset, hoist_vregs[hi], REG_XMM0);
++                    }
++                    hi = hi + 1;
++                }
++            }
++        }
+         let mut inst_addr = unsafe { (*lbb).insts as usize };
+         let mut i: usize = 0;
+         while i < icnt {
+@@ -10470,6 +10641,16 @@ pub fn x64_isel_opt_sysv_in_arena(
+             unsafe {
+                 isel_opt_lower_inst(view(ctx), lir, interner, mut_view(*mi), mut_view(*mbb), b as u32, i, inst);
+             }
++            if b == 0 && hoist_cnt > 0 && i == last_abi_arg_idx {
++                let mut hi: usize = 0;
++                while hi < hoist_cnt {
++                    unsafe {
++                        isel_fconst_x(mut_view(*mi), mut_view(*mbb), hoist_fsz[hi], REG_XMM0, hoist_bits[hi], REG_RAX);
++                        isel_f_store_x(mut_view(*mi), mut_view(*mbb), slot_offset, hoist_vregs[hi], REG_XMM0);
++                    }
++                    hi = hi + 1;
++                }
++            }
+             inst_addr = inst_addr + linst_sz;
+             i = i + 1;
+         }
+diff --git a/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_oracle.py b/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_oracle.py
+index 3bf67d5a..b6ab8307 100644
+--- a/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_oracle.py
++++ b/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_oracle.py
+@@ -373,7 +373,6 @@ def assemble_e15_4_probe(root: str, probe_template_path: pathlib.Path) -> str:
+         ("compiler.opt.alias", "compiler"),
+         ("compiler.opt.memopt", "compiler"),
+         ("compiler.opt.escape", "compiler"),
+-        ("compiler.opt.sroa", "compiler"),
+         ("compiler.opt.inline", "compiler"),
+         ("compiler.opt.ipa", "compiler"),
+         ("compiler.opt.devirt", "compiler"),
+diff --git a/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_probe.ax.in b/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_probe.ax.in
+index bb83f665..8443ffbc 100644
+--- a/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_probe.ax.in
++++ b/tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_probe.ax.in
+@@ -78,12 +78,12 @@ use compiler.opt.sroa.SROA_DECISION_SCALARIZED
+ use compiler.opt.sroa.SroaDecisionLog
+ use compiler.opt.sroa.SroaInfo
+ use compiler.opt.sroa.SroaStats
+-use compiler.opt.sroa.sroa_contract
++use compiler.opt.inline.sroa_contract
+ use compiler.opt.sroa.sroa_log_new
+-use compiler.opt.sroa.sroa_optimize_mir_body
++use compiler.opt.inline.sroa_optimize_mir_body
+ use compiler.opt.sroa.sroa_print
+ use compiler.opt.sroa.sroa_record_at
+-use compiler.opt.sroa.sroa_run_pass_internal
++use compiler.opt.inline.sroa_run_pass_internal
+ use compiler.opt.sroa.sroa_stats_zero
+ use compiler.opt.inline.ANALYSIS_MASK_CALL_GRAPH
+ use compiler.opt.inline.CallEdge
+diff --git a/tests/conformance/p15/e15_6_lto_pgo_gc/e15_6_lto_pgo_gc_oracle.py b/tests/conformance/p15/e15_6_lto_pgo_gc/e15_6_lto_pgo_gc_oracle.py
+index 1b2c3162..8d437e20 100644
+--- a/tests/conformance/p15/e15_6_lto_pgo_gc/e15_6_lto_pgo_gc_oracle.py
++++ b/tests/conformance/p15/e15_6_lto_pgo_gc/e15_6_lto_pgo_gc_oracle.py
+@@ -300,7 +300,6 @@ def assemble_e15_6_probe(root: str, probe_template_path: pathlib.Path) -> str:
+         ("compiler.opt.alias", "compiler"),
+         ("compiler.opt.memopt", "compiler"),
+         ("compiler.opt.escape", "compiler"),
+-        ("compiler.opt.sroa", "compiler"),
+         ("compiler.opt.inline", "compiler"),
+         ("compiler.opt.ipa", "compiler"),
+         ("compiler.opt.devirt", "compiler"),
+diff --git a/tests/opt/inline_target_features/opt_inline_tf_oracle.py b/tests/opt/inline_target_features/opt_inline_tf_oracle.py
+index 9aec3ec5..bb9e3796 100644
+--- a/tests/opt/inline_target_features/opt_inline_tf_oracle.py
++++ b/tests/opt/inline_target_features/opt_inline_tf_oracle.py
+@@ -159,7 +159,6 @@ def assemble_probe(root: str, probe_template_path: pathlib.Path) -> str:
+         ("compiler.opt.alias", "compiler"),
+         ("compiler.opt.memopt", "compiler"),
+         ("compiler.opt.escape", "compiler"),
+-        ("compiler.opt.sroa", "compiler"),
+         ("compiler.opt.inline", "compiler"),
+     ]
+     opt_modules = list(got.PIPELINE_MODULES)
+diff --git a/tests/opt2/opt2_sroa_inline_oracle.py b/tests/opt2/opt2_sroa_inline_oracle.py
+index 9e991e64..39931528 100644
+--- a/tests/opt2/opt2_sroa_inline_oracle.py
++++ b/tests/opt2/opt2_sroa_inline_oracle.py
+@@ -254,7 +254,6 @@ def assemble_opt2_probe(root: str, probe_template_path: pathlib.Path) -> str:
+         ("compiler.opt.alias", "compiler"),
+         ("compiler.opt.memopt", "compiler"),
+         ("compiler.opt.escape", "compiler"),
+-        ("compiler.opt.sroa", "compiler"),
+         ("compiler.opt.inline", "compiler"),
+     ]
+     modules_src = bc.assemble_compiler_modules(opt2_modules, root=root)
+diff --git a/tests/opt2/opt2_sroa_inline_probe.ax.in b/tests/opt2/opt2_sroa_inline_probe.ax.in
+index d33411e8..e973a13e 100644
+--- a/tests/opt2/opt2_sroa_inline_probe.ax.in
++++ b/tests/opt2/opt2_sroa_inline_probe.ax.in
+@@ -74,12 +74,12 @@ use compiler.opt.sroa.SROA_DECISION_SCALARIZED
+ use compiler.opt.sroa.SroaDecisionLog
+ use compiler.opt.sroa.SroaInfo
+ use compiler.opt.sroa.SroaStats
+-use compiler.opt.sroa.sroa_contract
++use compiler.opt.inline.sroa_contract
+ use compiler.opt.sroa.sroa_log_new
+-use compiler.opt.sroa.sroa_optimize_mir_body
++use compiler.opt.inline.sroa_optimize_mir_body
+ use compiler.opt.sroa.sroa_print
+ use compiler.opt.sroa.sroa_record_at
+-use compiler.opt.sroa.sroa_run_pass_internal
++use compiler.opt.inline.sroa_run_pass_internal
+ use compiler.opt.sroa.sroa_stats_zero
+ use compiler.opt.inline.ANALYSIS_MASK_CALL_GRAPH
+ use compiler.opt.inline.CallEdge
+diff --git a/tests/run/opt_ipa_devirt/opt_ipa_devirt_oracle.py b/tests/run/opt_ipa_devirt/opt_ipa_devirt_oracle.py
+index f39aa558..36332de4 100644
+--- a/tests/run/opt_ipa_devirt/opt_ipa_devirt_oracle.py
++++ b/tests/run/opt_ipa_devirt/opt_ipa_devirt_oracle.py
+@@ -198,7 +198,6 @@ def assemble_opt_ipa_devirt_probe(root: str, probe_template_path: pathlib.Path)
+         ("compiler.opt.alias", "compiler"),
+         ("compiler.opt.memopt", "compiler"),
+         ("compiler.opt.escape", "compiler"),
+-        ("compiler.opt.sroa", "compiler"),
+         ("compiler.opt.inline", "compiler"),
+         ("compiler.opt.ipa", "compiler"),
+         ("compiler.opt.devirt", "compiler"),
+diff --git a/tests/run/opt_lto/opt_lto_oracle.py b/tests/run/opt_lto/opt_lto_oracle.py
+index 5a08d7c4..a2a78681 100644
+--- a/tests/run/opt_lto/opt_lto_oracle.py
++++ b/tests/run/opt_lto/opt_lto_oracle.py
+@@ -205,7 +205,6 @@ def assemble_opt_lto_probe(root: str, probe_template_path: pathlib.Path) -> str:
+         ("compiler.opt.alias", "compiler"),
+         ("compiler.opt.memopt", "compiler"),
+         ("compiler.opt.escape", "compiler"),
+-        ("compiler.opt.sroa", "compiler"),
+         ("compiler.opt.inline", "compiler"),
+         ("compiler.opt.ipa", "compiler"),
+         ("compiler.opt.devirt", "compiler"),
+diff --git a/tests/run/opt_pgo_gc/opt_pgo_gc_oracle.py b/tests/run/opt_pgo_gc/opt_pgo_gc_oracle.py
+index 11b11ebc..34c21cfa 100644
+--- a/tests/run/opt_pgo_gc/opt_pgo_gc_oracle.py
++++ b/tests/run/opt_pgo_gc/opt_pgo_gc_oracle.py
+@@ -154,7 +154,6 @@ def assemble_opt_pgo_gc_probe(root: str, probe_template_path: pathlib.Path) -> s
+         ("compiler.opt.alias", "compiler"),
+         ("compiler.opt.memopt", "compiler"),
+         ("compiler.opt.escape", "compiler"),
+-        ("compiler.opt.sroa", "compiler"),
+         ("compiler.opt.inline", "compiler"),
+         ("compiler.opt.pgo", "compiler"),
+     ]
+diff --git a/tests/run/small_structs/float_structs_1_to_5.ax b/tests/run/small_structs/float_structs_1_to_5.ax
+new file mode 100644
+index 00000000..6f9a9032
+--- /dev/null
++++ b/tests/run/small_structs/float_structs_1_to_5.ax
+@@ -0,0 +1,106 @@
++// test: run
++// exit: 0
++// stdout: 1500 3500 6600 10900 16500 7250 15500 24750 11250 10900
++// T798h (E18.8): 1 to 5 f32 and 1 to 3 f64 structs passed and returned across calls.
++
++@derive(Copy)
++struct F1 { a: f32 }
++
++@derive(Copy)
++struct F2 { a: f32, b: f32 }
++
++@derive(Copy)
++struct F3 { r: f32, g: f32, b: f32 }
++
++@derive(Copy)
++struct F4 { x: f32, y: f32, z: f32, w: f32 }
++
++@derive(Copy)
++struct F5 { a: f32, b: f32, c: f32, d: f32, e: f32 }
++
++@derive(Copy)
++struct D1 { a: f64 }
++
++@derive(Copy)
++struct D2 { a: f64, b: f64 }
++
++@derive(Copy)
++struct D3 { a: f64, b: f64, c: f64 }
++
++@derive(Copy)
++struct MixF { a: f32, b: f64 }
++
++@inline(never)
++fn add_f1(x: F1, y: F1) -> F1 { F1 { a: x.a + y.a } }
++
++@inline(never)
++fn add_f2(x: F2, y: F2) -> F2 { F2 { a: x.a + y.a, b: x.b + y.b } }
++
++@inline(never)
++fn add_f3(x: F3, y: F3, k: f32) -> F3 {
++    F3 { r: x.r + y.r * k, g: x.g + y.g * k, b: x.b + y.b * k }
++}
++
++@inline(never)
++fn add_f4(x: F4, y: F4) -> F4 {
++    F4 { x: x.x + y.x, y: x.y + y.y, z: x.z + y.z, w: x.w + y.w }
++}
++
++@inline(never)
++fn add_f5(x: F5, y: F5) -> F5 {
++    F5 { a: x.a + y.a, b: x.b + y.b, c: x.c + y.c, d: x.d + y.d, e: x.e + y.e }
++}
++
++@inline(never)
++fn add_d1(x: D1, y: D1) -> D1 { D1 { a: x.a + y.a } }
++
++@inline(never)
++fn add_d2(x: D2, y: D2) -> D2 { D2 { a: x.a + y.a, b: x.b + y.b } }
++
++@inline(never)
++fn add_d3(x: D3, y: D3) -> D3 { D3 { a: x.a + y.a, b: x.b + y.b, c: x.c + y.c } }
++
++@inline(never)
++fn add_mixf(x: MixF, y: MixF) -> MixF { MixF { a: x.a + y.a, b: x.b + y.b } }
++
++// Spill test: 4 x F3 (8 XMM slots > 6 volatile XMMs on Win64) + integer arg.
++@inline(never)
++fn sum_4_f3(a: F3, b: F3, c: F3, d: F3, scale: i32) -> F3 {
++    let s = scale as f32;
++    F3 {
++        r: (a.r + b.r + c.r + d.r) * s,
++        g: (a.g + b.g + c.g + d.g) * s,
++        b: (a.b + b.b + c.b + d.b) * s,
++    }
++}
++
++fn main() -> i32 {
++    let r1 = add_f1(F1 { a: 0.5f32 }, F1 { a: 1.0f32 });
++    let r2 = add_f2(F2 { a: 1.0f32, b: 0.5f32 }, F2 { a: 1.5f32, b: 0.5f32 });
++    let r3 = add_f3(F3 { r: 1.0f32, g: 2.0f32, b: 3.0f32 }, F3 { r: 0.1f32, g: 0.2f32, b: 0.3f32 }, 1.0f32);
++    let r4 = add_f4(F4 { x: 1.0f32, y: 2.0f32, z: 3.0f32, w: 4.0f32 }, F4 { x: 0.1f32, y: 0.2f32, z: 0.3f32, w: 0.3f32 });
++    let r5 = add_f5(F5 { a: 1.0f32, b: 2.0f32, c: 3.0f32, d: 4.0f32, e: 5.0f32 }, F5 { a: 0.1f32, b: 0.2f32, c: 0.3f32, d: 0.4f32, e: 0.5f32 });
++    let rd1 = add_d1(D1 { a: 3.25f64 }, D1 { a: 4.0f64 });
++    let rd2 = add_d2(D2 { a: 5.0f64, b: 6.25f64 }, D2 { a: 2.0f64, b: 2.25f64 });
++    let rd3 = add_d3(D3 { a: 7.0f64, b: 8.0f64, c: 9.25f64 }, D3 { a: 0.25f64, b: 0.25f64, c: 0.0f64 });
++    let rm = add_mixf(MixF { a: 1.25f32, b: 5.0f64 }, MixF { a: 2.0f32, b: 3.0f64 });
++    let rs = sum_4_f3(
++        F3 { r: 0.5f32, g: 0.5f32, b: 0.5f32 },
++        F3 { r: 0.5f32, g: 1.0f32, b: 0.5f32 },
++        F3 { r: 0.5f32, g: 0.5f32, b: 0.5f32 },
++        F3 { r: 0.25f32, g: 0.0f32, b: 0.2f32 },
++        2
++    );
++
++    print_int(((r1.a * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((r2.a + r2.b) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((r3.r + r3.g + r3.b) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((r4.x + r4.y + r4.z + r4.w) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((r5.a + r5.b + r5.c + r5.d + r5.e) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int(((rd1.a * 1000.0f64) + 0.5f64) as i64); print(" ");
++    print_int((((rd2.a + rd2.b) * 1000.0f64) + 0.5f64) as i64); print(" ");
++    print_int((((rd3.a + rd3.b + rd3.c) * 1000.0f64) + 0.5f64) as i64); print(" ");
++    print_int((((rm.a as f64 + rm.b) * 1000.0f64) + 0.5f64) as i64); print(" ");
++    print_int((((rs.r + rs.g + rs.b) * 1000.0f32) + 0.5f32) as i64);
++    0
++}
+diff --git a/tests/run/small_structs/fn_ptr_closure_recursion.ax b/tests/run/small_structs/fn_ptr_closure_recursion.ax
+new file mode 100644
+index 00000000..9db77a71
+--- /dev/null
++++ b/tests/run/small_structs/fn_ptr_closure_recursion.ax
+@@ -0,0 +1,66 @@
++// test: run
++// exit: 0
++// stdout: 15000 7500 11250 9000
++// T798h (E18.8): Recursion, Axiom function pointers, closures, and extern "C" boundary with small float structs.
++
++@derive(Copy)
++struct Color { r: f32, g: f32, b: f32 }
++
++@inline(never)
++fn rec_color(n: i32, step: Color) -> Color {
++    if n <= 0 {
++        return Color { r: 0.0f32, g: 0.0f32, b: 0.0f32 };
++    }
++    let prev = rec_color(n - 1, step);
++    Color { r: prev.r + step.r, g: prev.g + step.g, b: prev.b + step.b }
++}
++
++@inline(never)
++fn mix_color(a: Color, b: Color, t: f32) -> Color {
++    Color {
++        r: a.r + (b.r - a.r) * t,
++        g: a.g + (b.g - a.g) * t,
++        b: a.b + (b.b - a.b) * t,
++    }
++}
++
++@inline(never)
++fn apply_fn_ptr(f: fn(Color, Color, f32) -> Color, a: Color, b: Color, t: f32) -> Color {
++    f(a, b, t)
++}
++
++@inline(never)
++extern "C" fn c_abi_color_add(a: Color, b: Color) -> Color {
++    Color { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
++}
++
++@inline(never)
++fn apply_c_fn_ptr(f: extern "C" fn(Color, Color) -> Color, a: Color, b: Color) -> Color {
++    f(a, b)
++}
++
++fn main() -> i32 {
++    let r_rec = rec_color(5, Color { r: 0.5f32, g: 1.0f32, b: 1.5f32 });
++    let r_fp = apply_fn_ptr(
++        mix_color,
++        Color { r: 1.0f32, g: 2.0f32, b: 3.0f32 },
++        Color { r: 2.0f32, g: 3.0f32, b: 4.0f32 },
++        0.5f32
++    );
++    let bias = Color { r: 0.25f32, g: 0.5f32, b: 0.5f32 };
++    let cl = |c: Color| -> Color {
++        Color { r: c.r * 2.0f32 + bias.r, g: c.g * 2.0f32 + bias.g, b: c.b * 2.0f32 + bias.b }
++    };
++    let r_cl = cl(Color { r: 1.0f32, g: 1.5f32, b: 2.5f32 });
++    let r_c = apply_c_fn_ptr(
++        c_abi_color_add,
++        Color { r: 1.0f32, g: 2.0f32, b: 3.0f32 },
++        Color { r: 0.5f32, g: 1.0f32, b: 1.5f32 }
++    );
++
++    print_int((((r_rec.r + r_rec.g + r_rec.b) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((r_fp.r + r_fp.g + r_fp.b) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((r_cl.r + r_cl.g + r_cl.b) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((r_c.r + r_c.g + r_c.b) * 1000.0f32) + 0.5f32) as i64);
++    0
++}
+diff --git a/tests/run/small_structs/mixed_nested_mut_view.ax b/tests/run/small_structs/mixed_nested_mut_view.ax
+new file mode 100644
+index 00000000..216896f1
+--- /dev/null
++++ b/tests/run/small_structs/mixed_nested_mut_view.ax
+@@ -0,0 +1,74 @@
++// test: run
++// exit: 0
++// stdout: 15500 22750 8500 14000 9250
++// T798h (E18.8): Mixed int/float structs, nested float structs, and mut_view mutation.
++
++@derive(Copy)
++struct MixFI { a: f32, b: i32 }
++
++@derive(Copy)
++struct MixIFI { x: i32, y: f32, z: i32 }
++
++@derive(Copy)
++struct Vec2 { x: f32, y: f32 }
++
++@derive(Copy)
++struct Nested3 { xy: Vec2, z: f32 }
++
++@derive(Copy)
++struct Nested4 { lo: Vec2, hi: Vec2 }
++
++@inline(never)
++fn step_mixfi(m: MixFI, k: f32) -> MixFI {
++    MixFI { a: m.a + k, b: m.b + 10 }
++}
++
++@inline(never)
++fn step_mixifi(m: MixIFI, d: f32) -> MixIFI {
++    MixIFI { x: m.x + 2, y: m.y + d, z: m.z + 5 }
++}
++
++@inline(never)
++fn combine_nested3(a: Nested3, b: Nested3) -> Nested3 {
++    Nested3 {
++        xy: Vec2 { x: a.xy.x + b.xy.x, y: a.xy.y + b.xy.y },
++        z: a.z + b.z,
++    }
++}
++
++@inline(never)
++fn combine_nested4(a: Nested4, b: Nested4) -> Nested4 {
++    Nested4 {
++        lo: Vec2 { x: a.lo.x + b.lo.x, y: a.lo.y + b.lo.y },
++        hi: Vec2 { x: a.hi.x + b.hi.x, y: a.hi.y + b.hi.y },
++    }
++}
++
++@inline(never)
++fn mutate_nested3(dst: mut_view<Nested3>, delta: Nested3) {
++    dst.xy.x = dst.xy.x + delta.xy.x;
++    dst.xy.y = dst.xy.y + delta.xy.y;
++    dst.z = dst.z + delta.z;
++}
++
++fn main() -> i32 {
++    let m1 = step_mixfi(MixFI { a: 2.5f32, b: 3 }, 0.0f32);
++    let m2 = step_mixifi(MixIFI { x: 4, y: 1.75f32, z: 10 }, 0.0f32);
++    let n3 = combine_nested3(
++        Nested3 { xy: Vec2 { x: 1.5f32, y: 2.0f32 }, z: 3.0f32 },
++        Nested3 { xy: Vec2 { x: 0.5f32, y: 1.0f32 }, z: 0.5f32 }
++    );
++    let n4 = combine_nested4(
++        Nested4 { lo: Vec2 { x: 1.0f32, y: 2.0f32 }, hi: Vec2 { x: 3.0f32, y: 4.0f32 } },
++        Nested4 { lo: Vec2 { x: 1.0f32, y: 1.0f32 }, hi: Vec2 { x: 1.0f32, y: 1.0f32 } }
++    );
++    let mut acc = Nested3 { xy: Vec2 { x: 1.0f32, y: 2.0f32 }, z: 3.0f32 };
++    mutate_nested3(mut_view(acc), Nested3 { xy: Vec2 { x: 1.25f32, y: 1.0f32 }, z: 1.0f32 });
++
++    print_int((((m1.a + (m1.b as f32)) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int(((((m2.x + m2.z) as f32 + m2.y) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((n3.xy.x + n3.xy.y + n3.z) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((n4.lo.x + n4.lo.y + n4.hi.x + n4.hi.y) * 1000.0f32) + 0.5f32) as i64); print(" ");
++    print_int((((acc.xy.x + acc.xy.y + acc.z) * 1000.0f32) + 0.5f32) as i64);
++    0
++}
+diff --git a/tests/run/small_structs/opt2_sroa_float_loop.ax b/tests/run/small_structs/opt2_sroa_float_loop.ax
+new file mode 100644
+index 00000000..1c196d18
+--- /dev/null
++++ b/tests/run/small_structs/opt2_sroa_float_loop.ax
+@@ -0,0 +1,51 @@
++// test: run
++// exit: 0
++// stdout: 27120
++// T798h (E18.8): Loop over Color structs exercising SROA aggregate splitting and loop float constants.
++use std.alloc.vec.Vec
++use std.alloc.vec.vec_new
++use std.alloc.vec.vec_push
++use std.alloc.vec.vec_get_mut_ptr
++
++@derive(Copy)
++struct Color { r: f32, g: f32, b: f32 }
++
++fn mix(a: Color, b: Color, t: f32) -> Color {
++    Color {
++        r: a.r + (b.r - a.r) * t,
++        g: a.g + (b.g - a.g) * t,
++        b: a.b + (b.b - a.b) * t,
++    }
++}
++
++fn main() -> i32 {
++    let mut store: Vec<Color> = vec_new();
++    let n: i32 = 32;
++    let mut i: i32 = 0;
++    while i < n {
++        vec_push(mut_view(store), Color {
++            r: (i as f32) * 0.01f32,
++            g: (i as f32) * 0.02f32,
++            b: (i as f32) * 0.03f32,
++        });
++        i += 1;
++    }
++    let px: *mut Color = unsafe { vec_get_mut_ptr(mut_view(store), 0) };
++    let tint = Color { r: 0.10f32, g: 0.20f32, b: 0.30f32 };
++    let mut acc_r: f32 = 0.0f32;
++    let mut acc_g: f32 = 0.0f32;
++    let mut acc_b: f32 = 0.0f32;
++    let mut k: i32 = 0;
++    while k < n {
++        let c = unsafe { *(px + (k as usize)) };
++        let m = mix(c, tint, 0.25f32);
++        unsafe { *(px + (k as usize)) = m; }
++        let c2 = unsafe { *(px + (k as usize)) };
++        acc_r = acc_r + c2.r;
++        acc_g = acc_g + c2.g;
++        acc_b = acc_b + c2.b;
++        k += 1;
++    }
++    print_int((((acc_r + acc_g + acc_b) * 1000.0f32) + 0.5f32) as i64);
++    0
++}
+diff --git a/tests/run/small_structs/unwind_small_float_structs.ax b/tests/run/small_structs/unwind_small_float_structs.ax
+new file mode 100644
+index 00000000..dc1b946a
+--- /dev/null
++++ b/tests/run/small_structs/unwind_small_float_structs.ax
+@@ -0,0 +1,45 @@
++// test: run
++// flags: --panic unwind
++// exit: 0
++// stdout: d7 err d7 ok6000
++// T798h (E18.8): Small float structs passed/returned across unwinding with Drop guards.
++use std.thread.spawn
++use std.core.result.Result
++use std.core.panics.panic
++
++@derive(Copy)
++struct Color { r: f32, g: f32, b: f32 }
++
++struct Guard { id: i32 }
++
++impl Drop for Guard {
++    fn drop(self: mut_view<Guard>) {
++        print("d");
++        print_int(self.id as i64);
++        print(" ");
++    }
++}
++
++@inline(never)
++fn step_color(c: Color, fail: bool) -> Color {
++    let _g = Guard { id: 7 };
++    if fail {
++        panic("color boom");
++    }
++    Color { r: c.r + 1.0f32, g: c.g + 2.0f32, b: c.b + 3.0f32 }
++}
++
++fn main() -> i32 {
++    let h = spawn(|| -> i32 {
++        let c = step_color(Color { r: 1.0f32, g: 2.0f32, b: 3.0f32 }, true);
++        (c.r * 1000.0f32) as i32
++    });
++    match h.join() {
++        Result.Ok(_) => print("ok "),
++        Result.Err(_) => print("err "),
++    }
++    let ok_c = step_color(Color { r: 0.0f32, g: 0.0f32, b: 0.0f32 }, false);
++    print("ok");
++    print_int((((ok_c.r + ok_c.g + ok_c.b) * 1000.0f32) + 0.5f32) as i64);
++    0
++}
+diff --git a/tests/selfhost/backend/gen_backend_tests.py b/tests/selfhost/backend/gen_backend_tests.py
+index cd2506c1..8d8aef94 100644
+--- a/tests/selfhost/backend/gen_backend_tests.py
++++ b/tests/selfhost/backend/gen_backend_tests.py
+@@ -88,6 +88,7 @@ MODULES = [
+     ("compiler.opt.const_fold", "compiler"),
+     ("compiler.opt.dce", "compiler"),
+     ("compiler.opt.cfg_simp", "compiler"),
++    ("compiler.opt.sroa", "compiler"),
+     ("compiler.opt", "compiler"),
+     ("compiler.lir.lir", "compiler"),
+     ("compiler.abi.win64", "compiler"),
+diff --git a/tests/selfhost/bundle_common.py b/tests/selfhost/bundle_common.py
+index 11069edb..01f014cd 100644
+--- a/tests/selfhost/bundle_common.py
++++ b/tests/selfhost/bundle_common.py
+@@ -1544,6 +1544,7 @@ FULL_MODULE_ORDER = [
+     "compiler.opt.const_fold",
+     "compiler.opt.dce",
+     "compiler.opt.cfg_simp",
++    "compiler.opt.sroa",
+     "compiler.opt",
+     "compiler.interp.value",
+     "compiler.interp.frame",
+diff --git a/tests/selfhost/driver/gen_driver_tests.py b/tests/selfhost/driver/gen_driver_tests.py
+index 65a0686d..5df5e160 100644
+--- a/tests/selfhost/driver/gen_driver_tests.py
++++ b/tests/selfhost/driver/gen_driver_tests.py
+@@ -123,6 +123,7 @@ FULL_MODULES = [
+     ("compiler.opt.const_fold", "compiler"),
+     ("compiler.opt.dce", "compiler"),
+     ("compiler.opt.cfg_simp", "compiler"),
++    ("compiler.opt.sroa", "compiler"),
+     ("compiler.opt", "compiler"),
+     ("compiler.opt.optir", "compiler"),
+     ("compiler.interp.value", "compiler"),
+diff --git a/tests/selfhost/interp_opt/gen_interp_opt_tests.py b/tests/selfhost/interp_opt/gen_interp_opt_tests.py
+index 2999e0a7..e17de64f 100644
+--- a/tests/selfhost/interp_opt/gen_interp_opt_tests.py
++++ b/tests/selfhost/interp_opt/gen_interp_opt_tests.py
+@@ -108,6 +108,7 @@ FULL_MODULES = [
+     ("compiler.opt.const_fold", "compiler"),
+     ("compiler.opt.dce", "compiler"),
+     ("compiler.opt.cfg_simp", "compiler"),
++    ("compiler.opt.sroa", "compiler"),
+     ("compiler.opt", "compiler"),
+     ("compiler.interp.value", "compiler"),
+     ("compiler.interp.oracle", "compiler"),
+diff --git a/tests/selfhost/opt/gen_opt_tests.py b/tests/selfhost/opt/gen_opt_tests.py
+index 9b3fdd1c..75e92abe 100644
+--- a/tests/selfhost/opt/gen_opt_tests.py
++++ b/tests/selfhost/opt/gen_opt_tests.py
+@@ -29,6 +29,7 @@ CORE_MODULES = [
+     ("compiler.syntax.ast", "compiler"),
+     ("compiler.hir.hir", "compiler"),
+     ("compiler.types.types", "compiler"),
++    ("compiler.types.layout", "compiler"),
+     ("compiler.mir.mir", "compiler"),
+     ("compiler.mir.drop", "compiler"),
+     ("compiler.own.cap", "compiler"),
+@@ -37,6 +38,7 @@ CORE_MODULES = [
+     ("compiler.opt.const_fold", "compiler"),
+     ("compiler.opt.dce", "compiler"),
+     ("compiler.opt.cfg_simp", "compiler"),
++    ("compiler.opt.sroa", "compiler"),
+     ("compiler.opt", "compiler"),
+     ("compiler.opt.optir", "compiler"),
+     ("compiler.opt.effects", "compiler"),
+@@ -94,6 +96,7 @@ PIPELINE_MODULES = [
+     ("compiler.opt.const_fold", "compiler"),
+     ("compiler.opt.dce", "compiler"),
+     ("compiler.opt.cfg_simp", "compiler"),
++    ("compiler.opt.sroa", "compiler"),
+     ("compiler.opt", "compiler"),
+     ("compiler.opt.optir", "compiler"),
+     ("compiler.opt.effects", "compiler"),
+diff --git a/tools/reachcheck.allow b/tools/reachcheck.allow
+index 692e8e46..82b03b39 100644
+--- a/tools/reachcheck.allow
++++ b/tools/reachcheck.allow
+@@ -85,7 +85,6 @@ compiler/opt/passmgr/mod.ax T798i  # connect in Wave 1b (ADR-0072); see T798i
+ compiler/opt/pgo/mod.ax T798p  # connect in Wave 6 (ADR-0072); see T798p
+ compiler/opt/scalar/mod.ax T798l  # connect in Wave 3a (ADR-0072); see T798l
+ compiler/opt/slp/mod.ax T798n  # connect in Wave 4 (ADR-0072); see T798n
+-compiler/opt/sroa/mod.ax T798h  # connect in Wave 1a (ADR-0072); see T798h
+ compiler/opt/vectorize/mod.ax T798n  # connect in Wave 4 (ADR-0072); see T798n
+ compiler/own/mod.ax T798g  # connect or remove; see T798g
+ compiler/own_mir_verify/mod.ax T798g  # connect or remove; see T798g
