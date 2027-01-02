@@ -14,8 +14,8 @@ paths: [compiler/target/x64, compiler/mir, compiler/lir, compiler/opt, compiler/
 locks: [_workspaces/baseline-failures.txt]
 spec: [spec/decisions/ADR-0041-complete-suite-baseline-and-test-cache.md]
 covers: [REQ-OPT-292]
-started: 2027-01-02 03:39:20
-finished: 2027-01-02 07:59:37
+started: 2027-01-02 14:43:46
+finished: 2027-01-02 16:20:12
 ---
 # T799v — E18.8 — `-O1` build time ratio of 600 to 150 units is above 5: find the non-linear part
 
@@ -51,5 +51,5 @@ alone and failed once in a loaded sweep (T588-report.md, round 2). Four alternat
 ## Log
 - 2026-12-28 created by axiom-architect (full sweep 18, HEAD df6737fc; `_workspaces/reports/fullrun-18.md`)
 - 2026-12-28 architect: scope += `build_scaling.test` (-O0), which failed once under load (T588-report.md)
-- 2027-01-02 03:39:20 started (attempt 1) T799v-impl
-- 2027-01-02 07:59:37 accepted by QA -> done
+- 2027-01-02 14:43:46 started (attempt 1) T799v-impl
+- 2027-01-02 16:20:12 accepted by QA -> done

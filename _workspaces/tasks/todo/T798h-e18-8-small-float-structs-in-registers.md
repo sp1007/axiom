@@ -11,9 +11,11 @@ priority: 17
 status: todo
 attempts: 0
 paths: [compiler/opt, compiler/lir, compiler/target/x64, compiler/abi, compiler/driver/stages, tests/run/small_structs, tools/bench/vs_c]
-locks: [tools/reachcheck.allow]
+locks: [tools/reachcheck.allow, compiler/driver/opts.ax, compiler/driver/pipeline.ax, tests/opt2/opt2_sroa_inline_probe.ax.in, tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_probe.ax.in, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/bundle_common.py, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_oracle.py, tests/conformance/p15/e15_6_lto_pgo_gc/e15_6_lto_pgo_gc_oracle.py, tests/opt/inline_target_features/opt_inline_tf_oracle.py, tests/opt2/opt2_sroa_inline_oracle.py, tests/run/opt_ipa_devirt/opt_ipa_devirt_oracle.py, tests/run/opt_lto/opt_lto_oracle.py, tests/run/opt_pgo_gc/opt_pgo_gc_oracle.py]
 spec: [spec/decisions/ADR-0072-o2-optimizer-pipeline-and-p15-connection.md, spec/SPEC-73-inlining-specialization-devirt.md, spec/SPEC-77-regalloc-machine-opt.md, _workspaces/reports/ui-speed/README.md]
 covers: [REQ-OPT-292]
+started: 2027-01-02 16:47:30
+unblocks: 2
 ---
 # T798h — E18.8 — A small struct of floats lives in registers, not in memory
 
@@ -43,3 +45,11 @@ Under **ADR-0072** (Wave 1a), this task is also the first Phase 15 pass connecti
 ## Log
 - 2027-01-02 created by the review of T798a, T798b and T599b
 - 2027-01-02 updated by T798c (ADR-0072 Wave 1a): owns `compiler/opt/sroa/mod.ax` connection & reachcheck removal
+- 2027-01-02 16:20:36 started (attempt 1) T798h-impl
+- 2027-01-02 16:36:53 requeue: 429 quota exhausted (resets ~2h05m) (infrastructure failure: attempt refunded)
+- 2027-01-02 16:39:39 started (attempt 1) T798h-impl
+- 2027-01-02 16:44:31 block: needs paths/locks for tests/opt2/opt2_sroa_inline_probe.ax.in, tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_probe.ax.in, compiler/driver/opts.ax, compiler/driver/pipeline.ax
+- 2027-01-02 16:45:36 unblocked (cycle 1) added locks for compiler/driver/opts.ax, compiler/driver/pipeline.ax, and two sroa probe tests
+- 2027-01-02 16:47:31 started (attempt 1) T798h-impl
+- 2027-01-02 17:09:43 block: needs locks for selfhost bundle generators listing compiler.opt submodules (sroa)
+- 2027-01-02 17:11:48 unblocked (cycle 2) --note added locks for 5 selfhost bundle generators and 7 opt oracle scripts listing compiler.opt.sroa
