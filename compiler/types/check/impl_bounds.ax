@@ -1,0 +1,574 @@
+// T558h (E14.2): check the bounds of a generic impl where the impl is used
+// (operators, method calls, and index expressions).
+module compiler.types.check.impl_bounds
+
+use compiler.kernel.arena.arena_alloc_raw
+use compiler.kernel.id.FileId
+use compiler.kernel.id.StrId
+use compiler.kernel.id.TypeId
+use compiler.kernel.interner.StrView
+use compiler.kernel.interner.interner_get
+use compiler.source.span.Span
+use compiler.diag.code.AX_TRAIT_UNSATISFIED_BOUND
+use compiler.diag.code.DiagCode
+use compiler.diag.code.diag_code_severity
+use compiler.diag.emitter.DiagDataEntry
+use compiler.diag.emitter.DiagFix
+use compiler.diag.emitter.DiagLabel
+use compiler.diag.emitter.DiagSink
+use compiler.diag.emitter.Diagnostic
+use compiler.diag.emitter.diag_sink_report
+use compiler.diag.format.DiagBuffer
+use compiler.diag.format.diag_buf_free
+use compiler.diag.format.diag_buf_new
+use compiler.diag.format.diag_buf_push_byte
+use compiler.diag.format.diag_buf_push_bytes
+use compiler.diag.format.diag_buf_push_u64
+use compiler.hir.derive.hir_derive_is_generated_impl
+use compiler.hir.hir.HIR_EXPR_BINARY
+use compiler.hir.hir.HIR_EXPR_INDEX
+use compiler.hir.hir.HIR_EXPR_METHOD_CALL
+use compiler.hir.hir.HIR_ITEM_IMPL
+use compiler.hir.hir.HIR_ITEM_TRAIT
+use compiler.hir.hir.HirExpr
+use compiler.hir.hir.HirGenericParam
+use compiler.hir.hir.HirGenericParams
+use compiler.hir.hir.HirItem
+use compiler.hir.hir.HirType
+use compiler.types.types.AxType
+use compiler.types.types.TY_ARRAY
+use compiler.types.types.TY_ASSOC
+use compiler.types.types.TY_BOOL
+use compiler.types.types.TY_CHAR
+use compiler.types.types.TY_ENUM
+use compiler.types.types.TY_ERROR
+use compiler.types.types.TY_F16
+use compiler.types.types.TY_F32
+use compiler.types.types.TY_F64
+use compiler.types.types.TY_I128
+use compiler.types.types.TY_I16
+use compiler.types.types.TY_I32
+use compiler.types.types.TY_I64
+use compiler.types.types.TY_I8
+use compiler.types.types.TY_INT_VAR
+use compiler.types.types.TY_ISIZE
+use compiler.types.types.TY_MUT_VIEW
+use compiler.types.types.TY_PARAM
+use compiler.types.types.TY_PTR
+use compiler.types.types.TY_SLICE
+use compiler.types.types.TY_STR
+use compiler.types.types.TY_STRUCT
+use compiler.types.types.TY_TUPLE
+use compiler.types.types.TY_U128
+use compiler.types.types.TY_U16
+use compiler.types.types.TY_U32
+use compiler.types.types.TY_U64
+use compiler.types.types.TY_U8
+use compiler.types.types.TY_UNIT
+use compiler.types.types.TY_USIZE
+use compiler.types.types.TY_VAR
+use compiler.types.types.TY_VIEW
+use compiler.types.types.ptr_itemmap_get
+use compiler.types.types.ptr_itemmap_insert
+use compiler.types.types.type_get
+use compiler.types.types.typeid_at
+use compiler.types.types.usize_at
+use compiler.traits.solver.ImplBoundFailure
+use compiler.traits.solver.check_impl_use_bounds
+use compiler.traits.solver.find_trait_impl_for_target
+use compiler.traits.solver.hir_item_is_package_type
+use compiler.traits.solver.hir_type_path_name_sv
+use compiler.traits.solver.impl_index_member_owner
+use compiler.types.typeck.SLOT_OCCUPIED
+use compiler.types.typeck.TC_SELF_PARAM_INDEX
+use compiler.types.typeck.TypeckCtx
+use compiler.types.typeck.tc_buf_copy_to_arena
+use compiler.types.typeck.tc_buf_push_str
+use compiler.types.typeck.thir_get_expr_type
+use compiler.types.typeck.thir_get_item_type
+use compiler.types.check.coercion.resolve_ty
+use compiler.types.check.items.tc_item_generic_count
+
+@intrinsic fn size_of<T>() -> usize { 0 }
+@intrinsic fn align_of<T>() -> usize { 0 }
+@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
+
+fn ib_item_ptr_at(vals: *mut *const HirItem, idx: usize) -> *mut *const HirItem {
+    let off = ((idx as isize) * (size_of<*const HirItem>() as isize)) as usize;
+    ((vals as usize) + off) as *mut *const HirItem
+}
+
+fn ib_sv_eq_lit(sv: view<StrView>, lit: Str) -> bool {
+    let raw: StrView = unsafe { *(address_of(lit) as *const StrView) };
+    if sv.len != raw.len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < sv.len {
+        if unsafe { *(sv.ptr + i) != *(raw.ptr + i) } {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn ib_trait_is_derivable(tr_name: view<StrView>) -> bool {
+    ib_sv_eq_lit(tr_name, "PartialEq") ||
+    ib_sv_eq_lit(tr_name, "Eq") ||
+    ib_sv_eq_lit(tr_name, "Ord") ||
+    ib_sv_eq_lit(tr_name, "Hash") ||
+    ib_sv_eq_lit(tr_name, "Clone") ||
+    ib_sv_eq_lit(tr_name, "Default") ||
+    ib_sv_eq_lit(tr_name, "Debug") ||
+    ib_sv_eq_lit(tr_name, "Serialize") ||
+    ib_sv_eq_lit(tr_name, "Deserialize")
+}
+
+fn ib_push_sv(buf: mut_view<DiagBuffer>, sv: view<StrView>) {
+    if sv.len > 0 && (sv.ptr as usize) != 0 {
+        diag_buf_push_bytes(mut_view(*buf), sv.ptr, sv.len);
+    }
+}
+
+fn ib_param_name_sv(
+    cx: view<TypeckCtx>,
+    pidx: u32,
+    fallback_nv: u32,
+    scope_fn: *const HirItem,
+    scope_impl: *const HirItem
+) -> StrView {
+    if (cx.str_in as usize) != 0 {
+        let mut cur_idx: u32 = 0u32;
+        let mut r: usize = 0;
+        while r < 2 {
+            let it_p = if r == 0 {
+                if (scope_impl as usize) != 0 && (scope_impl as usize) != (scope_fn as usize) {
+                    scope_impl
+                } else {
+                    0 as *const HirItem
+                }
+            } else {
+                scope_fn
+            };
+            if (it_p as usize) != 0 {
+                let gps: *mut HirGenericParams = unsafe { (*it_p).generic_params };
+                let mut gp: *mut HirGenericParam = if (gps as usize) != 0 { unsafe { (*gps).params } } else { 0 as *mut HirGenericParam };
+                while (gp as usize) != 0 {
+                    if cur_idx == pidx && (unsafe { (*gp).name.v }) != 0u32 {
+                        let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: (*gp).name.v }) };
+                        if sv.len > 0 {
+                            return sv;
+                        }
+                    }
+                    cur_idx = cur_idx + 1u32;
+                    gp = unsafe { (*gp).next };
+                }
+            }
+            r = r + 1;
+        }
+        if fallback_nv != 0u32 {
+            let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: fallback_nv }) };
+            if sv.len > 0 {
+                return sv;
+            }
+        }
+    }
+    StrView { ptr: 0 as *const u8, len: 0 }
+}
+
+fn ib_format_ty(
+    cx: view<TypeckCtx>,
+    ty: TypeId,
+    scope_fn: *const HirItem,
+    scope_impl: *const HirItem,
+    buf: mut_view<DiagBuffer>,
+    depth: usize
+) {
+    if ty.v == 0u32 || depth > 8 {
+        tc_buf_push_str(mut_view(*buf), "_");
+        return;
+    }
+    let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: ty.v }) };
+    if (t as usize) == 0 {
+        tc_buf_push_str(mut_view(*buf), "_");
+        return;
+    }
+    let k = unsafe { (*t).kind };
+    if k == TY_UNIT { tc_buf_push_str(mut_view(*buf), "()"); return; }
+    if k == TY_BOOL { tc_buf_push_str(mut_view(*buf), "bool"); return; }
+    if k == TY_CHAR { tc_buf_push_str(mut_view(*buf), "char"); return; }
+    if k == TY_STR { tc_buf_push_str(mut_view(*buf), "Str"); return; }
+    if k == TY_I8 { tc_buf_push_str(mut_view(*buf), "i8"); return; }
+    if k == TY_I16 { tc_buf_push_str(mut_view(*buf), "i16"); return; }
+    if k == TY_I32 { tc_buf_push_str(mut_view(*buf), "i32"); return; }
+    if k == TY_I64 { tc_buf_push_str(mut_view(*buf), "i64"); return; }
+    if k == TY_I128 { tc_buf_push_str(mut_view(*buf), "i128"); return; }
+    if k == TY_ISIZE { tc_buf_push_str(mut_view(*buf), "isize"); return; }
+    if k == TY_U8 { tc_buf_push_str(mut_view(*buf), "u8"); return; }
+    if k == TY_U16 { tc_buf_push_str(mut_view(*buf), "u16"); return; }
+    if k == TY_U32 { tc_buf_push_str(mut_view(*buf), "u32"); return; }
+    if k == TY_U64 { tc_buf_push_str(mut_view(*buf), "u64"); return; }
+    if k == TY_U128 { tc_buf_push_str(mut_view(*buf), "u128"); return; }
+    if k == TY_USIZE { tc_buf_push_str(mut_view(*buf), "usize"); return; }
+    if k == TY_F16 { tc_buf_push_str(mut_view(*buf), "f16"); return; }
+    if k == TY_F32 { tc_buf_push_str(mut_view(*buf), "f32"); return; }
+    if k == TY_F64 { tc_buf_push_str(mut_view(*buf), "f64"); return; }
+    if k == TY_ARRAY {
+        diag_buf_push_byte(mut_view(*buf), 91u8);
+        diag_buf_push_u64(mut_view(*buf), unsafe { (*t).array_len });
+        diag_buf_push_byte(mut_view(*buf), 93u8);
+        ib_format_ty(cx, TypeId { v: unsafe { (*t).elem.v } }, scope_fn, scope_impl, mut_view(*buf), depth + 1);
+        return;
+    }
+    if k == TY_SLICE {
+        diag_buf_push_byte(mut_view(*buf), 91u8);
+        ib_format_ty(cx, TypeId { v: unsafe { (*t).elem.v } }, scope_fn, scope_impl, mut_view(*buf), depth + 1);
+        diag_buf_push_byte(mut_view(*buf), 93u8);
+        return;
+    }
+    if k == TY_TUPLE {
+        diag_buf_push_byte(mut_view(*buf), 40u8);
+        let fc = unsafe { (*t).field_count };
+        let fp = unsafe { (*t).fields };
+        let mut i: usize = 0;
+        while i < fc && (fp as usize) != 0 {
+            if i > 0 { tc_buf_push_str(mut_view(*buf), ", "); }
+            ib_format_ty(cx, TypeId { v: unsafe { (*typeid_at(fp, i)).v } }, scope_fn, scope_impl, mut_view(*buf), depth + 1);
+            i = i + 1;
+        }
+        diag_buf_push_byte(mut_view(*buf), 41u8);
+        return;
+    }
+    if k == TY_VIEW || k == TY_MUT_VIEW {
+        if k == TY_MUT_VIEW {
+            tc_buf_push_str(mut_view(*buf), "mut_view<");
+        } else {
+            tc_buf_push_str(mut_view(*buf), "view<");
+        }
+        ib_format_ty(cx, TypeId { v: unsafe { (*t).pointee.v } }, scope_fn, scope_impl, mut_view(*buf), depth + 1);
+        diag_buf_push_byte(mut_view(*buf), 62u8);
+        return;
+    }
+    if k == TY_PTR {
+        if unsafe { (*t).is_mut } {
+            tc_buf_push_str(mut_view(*buf), "*mut ");
+        } else {
+            tc_buf_push_str(mut_view(*buf), "*const ");
+        }
+        ib_format_ty(cx, TypeId { v: unsafe { (*t).pointee.v } }, scope_fn, scope_impl, mut_view(*buf), depth + 1);
+        return;
+    }
+    if k == TY_PARAM {
+        let pidx = unsafe { (*t).param_index };
+        if pidx == TC_SELF_PARAM_INDEX {
+            tc_buf_push_str(mut_view(*buf), "Self");
+            return;
+        }
+        let sv = ib_param_name_sv(cx, pidx, unsafe { (*t).name.v }, scope_fn, scope_impl);
+        if sv.len > 0 {
+            ib_push_sv(mut_view(*buf), view(sv));
+            return;
+        }
+        tc_buf_push_str(mut_view(*buf), "T");
+        return;
+    }
+    if k == TY_ASSOC {
+        ib_format_ty(cx, TypeId { v: unsafe { (*t).pointee.v } }, scope_fn, scope_impl, mut_view(*buf), depth + 1);
+        diag_buf_push_byte(mut_view(*buf), 46u8);
+        let nv = unsafe { (*t).name.v };
+        if nv != 0u32 && (cx.str_in as usize) != 0 {
+            let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: nv }) };
+            if sv.len > 0 {
+                ib_push_sv(mut_view(*buf), view(sv));
+                return;
+            }
+        }
+        tc_buf_push_str(mut_view(*buf), "Item");
+        return;
+    }
+    if k == TY_STRUCT || k == TY_ENUM {
+        let def = unsafe { (*t).def };
+        if (def as usize) != 0 && (cx.str_in as usize) != 0 {
+            let nv = unsafe { (*def).name.v };
+            if nv != 0u32 {
+                let sv = unsafe { interner_get(view(*cx.str_in), StrId { v: nv }) };
+                if sv.len > 0 {
+                    ib_push_sv(mut_view(*buf), view(sv));
+                    let ac = unsafe { (*t).arg_count };
+                    let aptr = unsafe { (*t).args };
+                    if ac > 0 && (aptr as usize) != 0 {
+                        diag_buf_push_byte(mut_view(*buf), 60u8);
+                        let mut i: usize = 0;
+                        while i < ac {
+                            if i > 0 { tc_buf_push_str(mut_view(*buf), ", "); }
+                            ib_format_ty(cx, TypeId { v: unsafe { (*typeid_at(aptr, i)).v } }, scope_fn, scope_impl, mut_view(*buf), depth + 1);
+                            i = i + 1;
+                        }
+                        diag_buf_push_byte(mut_view(*buf), 62u8);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    tc_buf_push_str(mut_view(*buf), "_");
+}
+
+fn ib_emit_diag(
+    cx: mut_view<TypeckCtx>,
+    sp: Span,
+    fail: view<ImplBoundFailure>,
+    cfn: *const HirItem,
+    cimpl: *const HirItem
+) {
+    if (cx.sink as usize) == 0 || (cx.str_in as usize) == 0 || (cx.db as usize) == 0 {
+        return;
+    }
+    let sink: *mut DiagSink = cx.sink;
+    let tr_name = if (fail.bound as usize) != 0 {
+        unsafe { hir_type_path_name_sv(fail.bound, view(*cx.str_in), view(*cx.db)) }
+    } else {
+        StrView { ptr: 0 as *const u8, len: 0 }
+    };
+
+    let mut msg_buf = diag_buf_new();
+    tc_buf_push_str(mut_view(msg_buf), "type `");
+    ib_format_ty(view(*cx), TypeId { v: fail.arg_ty.v }, cfn, cimpl, mut_view(msg_buf), 0);
+    tc_buf_push_str(mut_view(msg_buf), "` does not implement `");
+    if tr_name.len > 0 {
+        ib_push_sv(mut_view(msg_buf), view(tr_name));
+    } else {
+        tc_buf_push_str(mut_view(msg_buf), "Trait");
+    }
+    tc_buf_push_str(mut_view(msg_buf), "`, required by ");
+    if (fail.req_impl as usize) != 0 {
+        let rtp: *mut HirType = unsafe { (*fail.req_impl).trait_path };
+        if (rtp as usize) != 0 {
+            let impl_tr_sv = unsafe { hir_type_path_name_sv(rtp as *const HirType, view(*cx.str_in), view(*cx.db)) };
+            tc_buf_push_str(mut_view(msg_buf), "`");
+            ib_push_sv(mut_view(msg_buf), view(impl_tr_sv));
+            tc_buf_push_str(mut_view(msg_buf), "` impl for `");
+        } else {
+            tc_buf_push_str(mut_view(msg_buf), "`impl` for `");
+        }
+        let self_ty_id = unsafe { thir_get_item_type(view(*cx.thir), fail.req_impl) };
+        ib_format_ty(view(*cx), TypeId { v: self_ty_id.v }, 0 as *const HirItem, fail.req_impl, mut_view(msg_buf), 0);
+        tc_buf_push_str(mut_view(msg_buf), "`");
+    } else {
+        tc_buf_push_str(mut_view(msg_buf), "generic impl");
+    }
+    let msg_sv = unsafe { tc_buf_copy_to_arena(mut_view((*sink).arena), view(msg_buf)) };
+    diag_buf_free(mut_view(msg_buf));
+
+    let mut helps_ptr: *mut StrView = 0 as *mut StrView;
+    let mut help_count: usize = 0;
+    let t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: fail.arg_ty.v }) };
+    if (t as usize) != 0 && tr_name.len > 0 {
+        let tk = unsafe { (*t).kind };
+        if (tk == TY_STRUCT || tk == TY_ENUM) {
+            let def = unsafe { (*t).def };
+            if (def as usize) != 0 && unsafe { hir_item_is_package_type(def as *const HirItem, view(*cx.str_in)) } {
+                let dnv = unsafe { (*def).name.v };
+                let def_sv = if dnv != 0u32 {
+                    unsafe { interner_get(view(*cx.str_in), StrId { v: dnv }) }
+                } else {
+                    StrView { ptr: 0 as *const u8, len: 0 }
+                };
+                if def_sv.len > 0 {
+                    let mut hbuf = diag_buf_new();
+                    if ib_trait_is_derivable(view(tr_name)) {
+                        tc_buf_push_str(mut_view(hbuf), "add `@derive(");
+                        ib_push_sv(mut_view(hbuf), view(tr_name));
+                        tc_buf_push_str(mut_view(hbuf), ")` to `");
+                        ib_push_sv(mut_view(hbuf), view(def_sv));
+                        tc_buf_push_str(mut_view(hbuf), "`");
+                    } else {
+                        tc_buf_push_str(mut_view(hbuf), "implement `");
+                        ib_push_sv(mut_view(hbuf), view(tr_name));
+                        tc_buf_push_str(mut_view(hbuf), "` for `");
+                        ib_push_sv(mut_view(hbuf), view(def_sv));
+                        tc_buf_push_str(mut_view(hbuf), "`");
+                    }
+                    let help_sv = unsafe { tc_buf_copy_to_arena(mut_view((*sink).arena), view(hbuf)) };
+                    diag_buf_free(mut_view(hbuf));
+                    helps_ptr = unsafe { arena_alloc_raw(mut_view((*sink).arena), size_of<StrView>(), align_of<StrView>()) as *mut StrView };
+                    unsafe { *helps_ptr = help_sv; }
+                    help_count = 1;
+                }
+            }
+        } else if tk == TY_PARAM {
+            let psv = ib_param_name_sv(view(*cx), unsafe { (*t).param_index }, unsafe { (*t).name.v }, cfn, cimpl);
+            if psv.len > 0 {
+                let mut hbuf = diag_buf_new();
+                tc_buf_push_str(mut_view(hbuf), "consider restricting type parameter `");
+                ib_push_sv(mut_view(hbuf), view(psv));
+                tc_buf_push_str(mut_view(hbuf), "` with `");
+                ib_push_sv(mut_view(hbuf), view(psv));
+                tc_buf_push_str(mut_view(hbuf), ": ");
+                ib_push_sv(mut_view(hbuf), view(tr_name));
+                tc_buf_push_str(mut_view(hbuf), "`");
+                let help_sv = unsafe { tc_buf_copy_to_arena(mut_view((*sink).arena), view(hbuf)) };
+                diag_buf_free(mut_view(hbuf));
+                helps_ptr = unsafe { arena_alloc_raw(mut_view((*sink).arena), size_of<StrView>(), align_of<StrView>()) as *mut StrView };
+                unsafe { *helps_ptr = help_sv; }
+                help_count = 1;
+            }
+        }
+    }
+
+    let code = DiagCode { v: AX_TRAIT_UNSATISFIED_BOUND };
+    let d = Diagnostic {
+        code: code,
+        severity: diag_code_severity(code),
+        message: msg_sv,
+        primary: Span { file: FileId { v: sp.file.v }, start: sp.start, end: sp.end },
+        labels: 0 as *mut DiagLabel,
+        label_count: 0,
+        notes: 0 as *mut StrView,
+        note_count: 0,
+        helps: helps_ptr,
+        help_count: help_count,
+        fixes: 0 as *mut DiagFix,
+        fix_count: 0,
+        data: 0 as *mut DiagDataEntry,
+        data_count: 0,
+    };
+    unsafe { diag_sink_report(mut_view(*sink), view(d)); }
+}
+
+fn ib_strip_to_base_ty(cx: mut_view<TypeckCtx>, raw_ty: TypeId) -> TypeId {
+    let mut cur = resolve_ty(mut_view(*cx), TypeId { v: raw_ty.v });
+    let mut t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: cur.v }) };
+    while (t as usize) != 0 && (unsafe { (*t).kind } == TY_VIEW || unsafe { (*t).kind } == TY_MUT_VIEW || unsafe { (*t).kind } == TY_PTR) {
+        let pt_v = unsafe { (*t).pointee.v };
+        cur = resolve_ty(mut_view(*cx), TypeId { v: pt_v });
+        t = unsafe { type_get(view((*cx.thir).interner), TypeId { v: cur.v }) };
+    }
+    cur
+}
+
+fn ib_target_ty_for_impl(cx: mut_view<TypeckCtx>, enc_impl: *const HirItem, raw_recv_ty: TypeId) -> TypeId {
+    let r_recv = resolve_ty(mut_view(*cx), TypeId { v: raw_recv_ty.v });
+    let impl_self_ty = unsafe { thir_get_item_type(view(*cx.thir), enc_impl) };
+    if impl_self_ty.v != 0u32 {
+        let st = unsafe { type_get(view((*cx.thir).interner), TypeId { v: impl_self_ty.v }) };
+        if (st as usize) != 0 {
+            let sk = unsafe { (*st).kind };
+            if sk == TY_VIEW || sk == TY_MUT_VIEW || sk == TY_PTR {
+                let rt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: r_recv.v }) };
+                if (rt as usize) != 0 && unsafe { (*rt).kind } == sk {
+                    return r_recv;
+                }
+            }
+        }
+    }
+    ib_strip_to_base_ty(mut_view(*cx), r_recv)
+}
+
+pub fn tc_check_impl_use_bounds(cx: mut_view<TypeckCtx>) {
+    if (cx.hir as usize) == 0 || (cx.thir as usize) == 0 || (cx.sink as usize) == 0 ||
+       (cx.str_in as usize) == 0 || (cx.db as usize) == 0 {
+        return;
+    }
+    // Pre-insert keys 1 and 3 so in-loop updates never trigger a rehash of `expr_methods`.
+    unsafe {
+        ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), 1usize, 0 as *const HirItem);
+        ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), 3usize, 0 as *const HirItem);
+    }
+    let cap = unsafe { (*cx.thir).expr_methods.cap };
+    let states = unsafe { (*cx.thir).expr_methods.states };
+    let keys = unsafe { (*cx.thir).expr_methods.keys };
+    let vals = unsafe { (*cx.thir).expr_methods.vals };
+    let mut i: usize = 0;
+    while i < cap {
+        if unsafe { *(states + i) } == SLOT_OCCUPIED {
+            let key = unsafe { *usize_at(keys, i) };
+            if (key & 7usize) == 0usize && key >= 8usize {
+                let ex = key as *const HirExpr;
+                let method_item = unsafe { *ib_item_ptr_at(vals, i) };
+                if (method_item as usize) != 0 {
+                    let ek = unsafe { (*ex).kind };
+                    if ek == HIR_EXPR_BINARY || ek == HIR_EXPR_METHOD_CALL || ek == HIR_EXPR_INDEX {
+                        let cfn_ptr = unsafe { ptr_itemmap_get(view((*cx.thir).expr_methods), key | 1usize) };
+                        let cimpl_ptr = unsafe { ptr_itemmap_get(view((*cx.thir).expr_methods), key | 3usize) };
+                        let cfn = if (cfn_ptr as usize) != 0 { unsafe { *cfn_ptr } } else { 0 as *const HirItem };
+                        let cimpl = if (cimpl_ptr as usize) != 0 { unsafe { *cimpl_ptr } } else { 0 as *const HirItem };
+                        if (cimpl as usize) == 0 || !hir_derive_is_generated_impl(cimpl) {
+                            let recv_e: *mut HirExpr = if ek == HIR_EXPR_BINARY {
+                                unsafe { (*ex).left }
+                            } else if ek == HIR_EXPR_METHOD_CALL {
+                                unsafe { (*ex).receiver }
+                            } else {
+                                unsafe { (*ex).base }
+                            };
+                            if (recv_e as usize) != 0 {
+                                let raw_recv_ty = unsafe { thir_get_expr_type(view(*cx.thir), recv_e as *const HirExpr) };
+                                if raw_recv_ty.v != 0u32 {
+                                    let base_ty = ib_strip_to_base_ty(mut_view(*cx), TypeId { v: raw_recv_ty.v });
+                                    let bt = unsafe { type_get(view((*cx.thir).interner), TypeId { v: base_ty.v }) };
+                                    if (bt as usize) != 0 {
+                                        let bk = unsafe { (*bt).kind };
+                                        if bk != TY_ERROR && bk != TY_VAR && bk != TY_INT_VAR {
+                                            let owner = unsafe { impl_index_member_owner(view(*cx.hir), view(*cx.thir), method_item) };
+                                            let mut enc_impl: *const HirItem = 0 as *const HirItem;
+                                            if (owner as usize) != 0 {
+                                                let ok = unsafe { (*owner).kind };
+                                                if ok == HIR_ITEM_IMPL {
+                                                    enc_impl = owner;
+                                                } else if ok == HIR_ITEM_TRAIT && bk != TY_PARAM {
+                                                    enc_impl = unsafe {
+                                                        find_trait_impl_for_target(
+                                                            view(*cx.hir),
+                                                            view(*cx.thir),
+                                                            owner,
+                                                            TypeId { v: base_ty.v },
+                                                            view(*cx.str_in),
+                                                            view(*cx.db)
+                                                        )
+                                                    };
+                                                }
+                                            }
+                                            if (enc_impl as usize) != 0 &&
+                                               unsafe { (*enc_impl).kind } == HIR_ITEM_IMPL &&
+                                               tc_item_generic_count(enc_impl) > 0 {
+                                                let target_ty = ib_target_ty_for_impl(mut_view(*cx), enc_impl, TypeId { v: raw_recv_ty.v });
+                                                unsafe {
+                                                    ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), 1usize, cfn);
+                                                    ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), 3usize, cimpl);
+                                                }
+                                                let fail = unsafe {
+                                                    check_impl_use_bounds(
+                                                        view(*cx.hir),
+                                                        view(*cx.thir),
+                                                        enc_impl,
+                                                        TypeId { v: target_ty.v },
+                                                        view(*cx.str_in),
+                                                        view(*cx.db)
+                                                    )
+                                                };
+                                                unsafe {
+                                                    ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), 1usize, 0 as *const HirItem);
+                                                    ptr_itemmap_insert(mut_view((*cx.thir).expr_methods), 3usize, 0 as *const HirItem);
+                                                }
+                                                if fail.failed {
+                                                    let sp = Span {
+                                                        file: FileId { v: unsafe { (*ex).span.file.v } },
+                                                        start: unsafe { (*ex).span.start },
+                                                        end: unsafe { (*ex).span.end },
+                                                    };
+                                                    ib_emit_diag(mut_view(*cx), sp, view(fail), cfn, cimpl);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
