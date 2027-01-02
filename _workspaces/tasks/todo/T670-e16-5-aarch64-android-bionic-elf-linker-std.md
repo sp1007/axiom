@@ -13,6 +13,7 @@ attempts: 0
 paths: [compiler/target/aarch64/android, compiler/link/elf_android, std/sys/android, tests/obj/android, tests/selfhost/link]
 spec: [spec/SPEC-85-android-aarch64-jni.md, 0198, 0220, tasks/0453]
 covers: [REQ-TGT-073, REQ-TGT-076, REQ-TGT-077, REQ-TGT-078]
+started: 2027-01-02 19:16:53
 ---
 # T670 — E16.5 — aarch64-android target descriptor, 16 KiB page-aligned Bionic ELF PIE/.so linker & std.sys.android
 
@@ -43,3 +44,6 @@ Implement the `aarch64-android` target descriptor, NDK-free Bionic ELF64 PIE/`.s
 
 ## Log
 - 2026-11-03 08:40:00 created by T216 (P16 phase planning)
+- 2027-01-02 19:16:53 started (attempt 1) T670-impl
+- 2027-01-02 20:06:30 requeue: 429 quota exhausted (resets ~3h36m) (infrastructure failure: attempt refunded)
+- 2027-01-02 implemented (STATUS: COMPLETE), no QA yet. The work is in `_workspaces/parked/local-0102/T670.patch` (base `944750f6`) with its report: start with `git apply` of it, then read it critically and go on

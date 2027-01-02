@@ -1,0 +1,2044 @@
+diff --git a/compiler/link/elf_android/mod.ax b/compiler/link/elf_android/mod.ax
+new file mode 100644
+index 00000000..3fb35c9a
+--- /dev/null
++++ b/compiler/link/elf_android/mod.ax
+@@ -0,0 +1,770 @@
++// Axiom Compiler — Android Bionic ELF64 PIE/.so linker specialization
++// (compiler/link/elf_android/mod.ax, T670).
++//
++// Implements SPEC-85 AXS-ANDR-010..015:
++// - Mandatory ET_DYN (3) for both PIE executables (--kind exe) and
++//   shared libraries (--kind dll, lib<stem>.so)
++// - 16 KiB (0x4000) PT_LOAD alignment, strict W^X 3-segment layout
++//   (PF_R, PF_R|PF_X, PF_R|PF_W), PT_GNU_RELRO + DT_BIND_NOW + DF_1_NOW,
++//   PT_GNU_STACK (PF_R|PF_W)
++// - PT_INTERP = "/system/bin/linker64\0" (21 bytes) + DF_1_PIE for PIE;
++//   DT_SONAME for .so
++// - .note.android.ident 152-byte binary note (NT_ANDROID_TYPE_IDENT=1,
++//   "Android\0", api_level, "r27c", "axiomc-hermetic") + parser accepting
++//   24-byte and 152-byte input notes
++// - NDK-free built-in Bionic stub symbol catalog for libc.so, libm.so,
++//   libdl.so, liblog.so with api_min checking (AX_TARGET_API_LEVEL_TOO_LOW)
++// - Private Android platform library rejection (AX_LINK_ANDROID_PRIVATE_LIB)
++// - Bionic TLS mode selection (rejecting __tls_get_addr)
++// - Post-encoding verify_android_elf_image validator
++
++module compiler.link.elf_android
++
++use compiler.kernel.interner.StrView
++use compiler.obj.coff.CoffBuf
++use compiler.obj.coff.coff_buf_put_u8
++use compiler.obj.coff.coff_buf_put_u32
++use compiler.obj.coff.coff_buf_put_u64
++use compiler.obj.elf_aarch64.EM_AARCH64
++use compiler.obj.elf_aarch64.ELFCLASS64
++use compiler.obj.elf_aarch64.ELFDATA2LSB
++use compiler.obj.elf_aarch64.ET_DYN
++use compiler.obj.elf_aarch64.a64_put_ehdr
++use compiler.target.aarch64.android.ANDROID_API_DEFAULT
++use compiler.target.aarch64.android.android_api_is_valid
++
++@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
++
++fn sv_of_str(s: str) -> StrView {
++    unsafe { *(address_of(s) as *const StrView) }
++}
++
++// --- ELF64 program header & dynamic constants ---
++
++pub const PT_NULL: u32 = 0u32
++pub const PT_LOAD: u32 = 1u32
++pub const PT_DYNAMIC: u32 = 2u32
++pub const PT_INTERP: u32 = 3u32
++pub const PT_NOTE: u32 = 4u32
++pub const PT_PHDR: u32 = 6u32
++pub const PT_GNU_STACK: u32 = 0x6474E551u32
++pub const PT_GNU_RELRO: u32 = 0x6474E552u32
++
++pub const PF_X: u32 = 1u32
++pub const PF_W: u32 = 2u32
++pub const PF_R: u32 = 4u32
++
++pub const DT_NULL: i64 = 0
++pub const DT_NEEDED: i64 = 1
++pub const DT_STRTAB: i64 = 5
++pub const DT_SYMTAB: i64 = 6
++pub const DT_STRSZ: i64 = 10
++pub const DT_SYMENT: i64 = 11
++pub const DT_SONAME: i64 = 14
++pub const DT_BIND_NOW: i64 = 24
++pub const DT_FLAGS: i64 = 30
++pub const DT_FLAGS_1: i64 = 0x6FFFFFFB
++
++pub const DF_BIND_NOW: u64 = 0x8u64
++pub const DF_1_NOW: u64 = 0x1u64
++pub const DF_1_PIE: u64 = 0x08000000u64
++
++pub const ANDROID_LOAD_ALIGN: u64 = 0x4000u64
++pub const ANDROID_NOTE_SIZE: u64 = 152u64
++pub const ANDROID_NOTE_TYPE_IDENT: u32 = 1u32
++pub const ANDROID_INTERP_LEN: u64 = 21u64
++
++pub const ANDROID_TLS_IE: u8 = 0u8
++pub const ANDROID_TLS_TLSDESC: u8 = 1u8
++pub const ANDROID_TLS_PTHREAD_KEY: u8 = 2u8
++
++// --- Error codes ---
++
++pub const ANDR_LINK_OK: u8 = 0u8
++pub const ANDR_LINK_ERR_API_TOO_LOW: u8 = 1u8
++pub const ANDR_LINK_ERR_PRIVATE_LIB: u8 = 2u8
++pub const ANDR_LINK_ERR_LIB_NOT_FOUND: u8 = 3u8
++pub const ANDR_LINK_ERR_TEXTREL: u8 = 4u8
++pub const ANDR_LINK_ERR_TLS_GET_ADDR: u8 = 5u8
++pub const ANDR_LINK_ERR_BAD_NOTE: u8 = 6u8
++pub const ANDR_LINK_ERR_VERIFY: u8 = 7u8
++pub const ANDR_LINK_ERR_LAYOUT: u8 = 8u8
++
++// --- Built-in Bionic stub symbol kinds ---
++
++pub const STUB_FUNC: u8 = 0u8
++pub const STUB_OBJECT: u8 = 1u8
++
++@derive(Copy)
++pub struct BionicStub {
++    pub soname: str,
++    pub symbol: str,
++    pub version_tag: str,
++    pub kind: u8,
++    pub api_min: u32,
++}
++
++// Deterministic NDK-free Bionic public stub catalog (AXS-ANDR-013).
++pub const BIONIC_STUB_COUNT: usize = 66
++
++pub const BIONIC_STUBS: [66]BionicStub = [
++    // libc.so (LIBC)
++    BionicStub { soname: "libc.so", symbol: "__libc_init", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "__errno", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "malloc", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "calloc", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "realloc", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "free", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "posix_memalign", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "openat", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "read", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "write", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "pread64", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "pwrite64", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "lseek64", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "close", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "fstat", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "fstatat", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "opendir", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "readdir", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "closedir", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "socket", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "bind", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "listen", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "accept4", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "connect", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "sendto", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "recvfrom", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "setsockopt", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "shutdown", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "epoll_create1", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "epoll_ctl", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "epoll_pwait", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "clock_gettime", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "arc4random_buf", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "getrandom", version_tag: "LIBC_P", kind: 0u8, api_min: 28u32 },
++    BionicStub { soname: "libc.so", symbol: "memfd_create", version_tag: "LIBC_R", kind: 0u8, api_min: 30u32 },
++    BionicStub { soname: "libc.so", symbol: "pthread_create", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "pthread_join", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "pthread_detach", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "pthread_key_create", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "pthread_getspecific", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "pthread_setspecific", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "abort", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "exit", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "_exit", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "memcpy", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "memmove", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "memset", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "memcmp", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "strlen", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libc.so", symbol: "syscall", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    // libm.so (LIBC)
++    BionicStub { soname: "libm.so", symbol: "sqrt", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libm.so", symbol: "sqrtf", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libm.so", symbol: "sin", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libm.so", symbol: "cos", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libm.so", symbol: "tan", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libm.so", symbol: "exp", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libm.so", symbol: "log", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libm.so", symbol: "pow", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    // libdl.so (LIBC)
++    BionicStub { soname: "libdl.so", symbol: "dlopen", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libdl.so", symbol: "dlsym", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libdl.so", symbol: "dlclose", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libdl.so", symbol: "dlerror", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "libdl.so", symbol: "android_dlopen_ext", version_tag: "LIBC", kind: 0u8, api_min: 21u32 },
++    // liblog.so (LIBLOG)
++    BionicStub { soname: "liblog.so", symbol: "__android_log_write", version_tag: "LIBLOG", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "liblog.so", symbol: "__android_log_print", version_tag: "LIBLOG", kind: 0u8, api_min: 21u32 },
++    BionicStub { soname: "liblog.so", symbol: "__android_log_assert", version_tag: "LIBLOG", kind: 0u8, api_min: 21u32 },
++]
++
++// Non-NDK private Android platform libraries blocked by linker namespaces (AXS-ANDR-014).
++const PRIVATE_LIB_COUNT: usize = 9
++fn private_lib_at(i: usize) -> str {
++    if i == 0 { return "libart.so" }
++    if i == 1 { return "libbinder.so" }
++    if i == 2 { return "libcutils.so" }
++    if i == 3 { return "libutils.so" }
++    if i == 4 { return "libgui.so" }
++    if i == 5 { return "libui.so" }
++    if i == 6 { return "libhidlbase.so" }
++    if i == 7 { return "libcrypto.so" }
++    if i == 8 { return "libssl.so" }
++    ""
++}
++
++unsafe fn cstr_eq_bytes(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
++    if a_len != b_len {
++        return false
++    }
++    let mut i: usize = 0
++    while i < a_len {
++        if *(a + i) != *(b + i) {
++            return false
++        }
++        i = i + 1
++    }
++    true
++}
++
++@derive(Copy)
++pub struct BionicLookupResult {
++    pub found_index: i32,
++    pub required_api: u32,
++    pub error: u8,
++}
++
++fn bionic_stub_symbol(i: usize) -> str {
++    if i == 0 { return "__libc_init" }
++    if i == 1 { return "__errno" }
++    if i == 2 { return "malloc" }
++    if i == 3 { return "calloc" }
++    if i == 4 { return "realloc" }
++    if i == 5 { return "free" }
++    if i == 6 { return "posix_memalign" }
++    if i == 7 { return "openat" }
++    if i == 8 { return "read" }
++    if i == 9 { return "write" }
++    if i == 10 { return "pread64" }
++    if i == 11 { return "pwrite64" }
++    if i == 12 { return "lseek64" }
++    if i == 13 { return "close" }
++    if i == 14 { return "fstat" }
++    if i == 15 { return "fstatat" }
++    if i == 16 { return "opendir" }
++    if i == 17 { return "readdir" }
++    if i == 18 { return "closedir" }
++    if i == 19 { return "socket" }
++    if i == 20 { return "bind" }
++    if i == 21 { return "listen" }
++    if i == 22 { return "accept4" }
++    if i == 23 { return "connect" }
++    if i == 24 { return "sendto" }
++    if i == 25 { return "recvfrom" }
++    if i == 26 { return "setsockopt" }
++    if i == 27 { return "shutdown" }
++    if i == 28 { return "epoll_create1" }
++    if i == 29 { return "epoll_ctl" }
++    if i == 30 { return "epoll_pwait" }
++    if i == 31 { return "clock_gettime" }
++    if i == 32 { return "arc4random_buf" }
++    if i == 33 { return "getrandom" }
++    if i == 34 { return "memfd_create" }
++    if i == 35 { return "pthread_create" }
++    if i == 36 { return "pthread_join" }
++    if i == 37 { return "pthread_detach" }
++    if i == 38 { return "pthread_key_create" }
++    if i == 39 { return "pthread_getspecific" }
++    if i == 40 { return "pthread_setspecific" }
++    if i == 41 { return "abort" }
++    if i == 42 { return "exit" }
++    if i == 43 { return "_exit" }
++    if i == 44 { return "memcpy" }
++    if i == 45 { return "memmove" }
++    if i == 46 { return "memset" }
++    if i == 47 { return "memcmp" }
++    if i == 48 { return "strlen" }
++    if i == 49 { return "syscall" }
++    if i == 50 { return "sqrt" }
++    if i == 51 { return "sqrtf" }
++    if i == 52 { return "sin" }
++    if i == 53 { return "cos" }
++    if i == 54 { return "tan" }
++    if i == 55 { return "exp" }
++    if i == 56 { return "log" }
++    if i == 57 { return "pow" }
++    if i == 58 { return "dlopen" }
++    if i == 59 { return "dlsym" }
++    if i == 60 { return "dlclose" }
++    if i == 61 { return "dlerror" }
++    if i == 62 { return "android_dlopen_ext" }
++    if i == 63 { return "__android_log_write" }
++    if i == 64 { return "__android_log_print" }
++    if i == 65 { return "__android_log_assert" }
++    ""
++}
++
++fn bionic_stub_api_min(i: usize) -> u32 {
++    if i == 33 { return 28u32 } // getrandom
++    if i == 34 { return 30u32 } // memfd_create
++    21u32
++}
++
++// Look up a symbol in the built-in Bionic stub catalog and verify api_min <= target_api.
++pub unsafe fn android_lookup_bionic_symbol(
++    sym_ptr: *const u8,
++    sym_len: usize,
++    target_api: u32,
++) -> BionicLookupResult {
++    let tls_get_addr = sv_of_str("__tls_get_addr")
++    if cstr_eq_bytes(sym_ptr, sym_len, tls_get_addr.ptr, tls_get_addr.len) {
++        return BionicLookupResult { found_index: -1, required_api: 0u32, error: ANDR_LINK_ERR_TLS_GET_ADDR }
++    }
++    let mut i: usize = 0
++    while i < BIONIC_STUB_COUNT {
++        let sv = sv_of_str(bionic_stub_symbol(i))
++        if cstr_eq_bytes(sym_ptr, sym_len, sv.ptr, sv.len) {
++            let req = bionic_stub_api_min(i)
++            if req > target_api {
++                return BionicLookupResult { found_index: i as i32, required_api: req, error: ANDR_LINK_ERR_API_TOO_LOW }
++            }
++            return BionicLookupResult { found_index: i as i32, required_api: req, error: ANDR_LINK_OK }
++        }
++        i = i + 1
++    }
++    BionicLookupResult { found_index: -1, required_api: 0u32, error: ANDR_LINK_ERR_LIB_NOT_FOUND }
++}
++
++// Check if a library name (either "libbinder.so" or short "binder") is a private Android library.
++pub unsafe fn android_check_library_allowed(
++    lib_ptr: *const u8,
++    lib_len: usize,
++    allow_private: bool,
++) -> u8 {
++    let mut i: usize = 0
++    while i < PRIVATE_LIB_COUNT {
++        let sv = sv_of_str(private_lib_at(i))
++        // Match full "lib<name>.so"
++        if cstr_eq_bytes(lib_ptr, lib_len, sv.ptr, sv.len) {
++            if allow_private {
++                return ANDR_LINK_OK
++            }
++            return ANDR_LINK_ERR_PRIVATE_LIB
++        }
++        // Match short "<name>" (strip leading "lib" and trailing ".so")
++        if sv.len > 6 && cstr_eq_bytes(lib_ptr, lib_len, sv.ptr + 3, sv.len - 6) {
++            if allow_private {
++                return ANDR_LINK_OK
++            }
++            return ANDR_LINK_ERR_PRIVATE_LIB
++        }
++        i = i + 1
++    }
++    ANDR_LINK_OK
++}
++
++// Bionic TLS mode selection (AXS-ANDR-015).
++pub fn android_select_tls_mode(api_level: u32, is_pie: bool) -> u8 {
++    if is_pie {
++        return ANDROID_TLS_IE
++    }
++    if api_level >= 29u32 {
++        return ANDROID_TLS_TLSDESC
++    }
++    ANDROID_TLS_PTHREAD_KEY
++}
++
++// Reject text relocations in ET_DYN PIE/.so (AXS-ANDR-011).
++pub fn android_check_textrel(target_seg_flags: u32, is_dynamic_reloc: bool) -> u8 {
++    if is_dynamic_reloc && (target_seg_flags & PF_W) == 0u32 {
++        return ANDR_LINK_ERR_TEXTREL
++    }
++    ANDR_LINK_OK
++}
++
++// --- .note.android.ident writer & reader (AXS-ANDR-012) ---
++
++fn put_padded_ascii(buf: mut_view<CoffBuf>, s: str, width: usize) {
++    let sv = sv_of_str(s)
++    let mut i: usize = 0
++    while i < width {
++        let b: u8 = if i < sv.len {
++            unsafe { *(sv.ptr + i) }
++        } else {
++            0u8
++        }
++        coff_buf_put_u8(mut_view(*buf), b)
++        i = i + 1
++    }
++}
++
++// Emit exact 152-byte .note.android.ident section payload.
++pub fn android_put_ident_note(buf: mut_view<CoffBuf>, api_level: u32) {
++    coff_buf_put_u32(mut_view(*buf), 8u32)
++    coff_buf_put_u32(mut_view(*buf), 132u32)
++    coff_buf_put_u32(mut_view(*buf), ANDROID_NOTE_TYPE_IDENT)
++    put_padded_ascii(mut_view(*buf), "Android", 8)
++    coff_buf_put_u32(mut_view(*buf), api_level)
++    put_padded_ascii(mut_view(*buf), "r27c", 64)
++    put_padded_ascii(mut_view(*buf), "axiomc-hermetic", 64)
++}
++
++unsafe fn read_u32_le(p: *const u8) -> u32 {
++    (*(p + 0) as u32) | ((*(p + 1) as u32) << 8u32) | ((*(p + 2) as u32) << 16u32) | ((*(p + 3) as u32) << 24u32)
++}
++
++unsafe fn read_u16_le(p: *const u8) -> u16 {
++    (*(p + 0) as u16) | ((*(p + 1) as u16) << 8u16)
++}
++
++unsafe fn read_u64_le(p: *const u8) -> u64 {
++    (read_u32_le(p) as u64) | ((read_u32_le(p + 4) as u64) << 32u64)
++}
++
++@derive(Copy)
++pub struct AndroidNoteInfo {
++    pub api_level: u32,
++    pub descsz: u32,
++    pub error: u8,
++}
++
++// Parse .note.android.ident accepting both 24-byte (descsz=4) and 152-byte (descsz=132).
++// Rejects if recorded api_level > max_target_api (AX_TARGET_API_LEVEL_TOO_LOW).
++pub unsafe fn android_parse_ident_note(
++    data: *const u8,
++    data_len: usize,
++    max_target_api: u32,
++) -> AndroidNoteInfo {
++    let bad = AndroidNoteInfo { api_level: 0u32, descsz: 0u32, error: ANDR_LINK_ERR_BAD_NOTE }
++    if data_len < 24 {
++        return bad
++    }
++    let namesz = read_u32_le(data)
++    let descsz = read_u32_le(data + 4)
++    let ntype = read_u32_le(data + 8)
++    if namesz != 8u32 || ntype != ANDROID_NOTE_TYPE_IDENT {
++        return bad
++    }
++    if descsz != 4u32 && descsz != 132u32 {
++        return bad
++    }
++    if data_len < (20 + (descsz as usize)) {
++        return bad
++    }
++    let expected_name = sv_of_str("Android")
++    if !cstr_eq_bytes(data + 12, 7, expected_name.ptr, expected_name.len) || *(data + 19) != 0u8 {
++        return bad
++    }
++    let api = read_u32_le(data + 20)
++    if api > max_target_api {
++        return AndroidNoteInfo { api_level: api, descsz: descsz, error: ANDR_LINK_ERR_API_TOO_LOW }
++    }
++    AndroidNoteInfo { api_level: api, descsz: descsz, error: ANDR_LINK_OK }
++}
++
++// --- ELF64 program header & dynamic entry writers ---
++
++pub fn android_put_phdr(
++    buf: mut_view<CoffBuf>,
++    ptype: u32,
++    pflags: u32,
++    offset: u64,
++    vaddr: u64,
++    filesz: u64,
++    memsz: u64,
++    align: u64,
++) {
++    coff_buf_put_u32(mut_view(*buf), ptype)
++    coff_buf_put_u32(mut_view(*buf), pflags)
++    coff_buf_put_u64(mut_view(*buf), offset)
++    coff_buf_put_u64(mut_view(*buf), vaddr)
++    coff_buf_put_u64(mut_view(*buf), vaddr)
++    coff_buf_put_u64(mut_view(*buf), filesz)
++    coff_buf_put_u64(mut_view(*buf), memsz)
++    coff_buf_put_u64(mut_view(*buf), align)
++}
++
++fn put_dyn(buf: mut_view<CoffBuf>, tag: i64, val: u64) {
++    coff_buf_put_u64(mut_view(*buf), tag as u64)
++    coff_buf_put_u64(mut_view(*buf), val)
++}
++
++fn pad_to(buf: mut_view<CoffBuf>, target_len: usize) {
++    while buf.len < target_len {
++        coff_buf_put_u8(mut_view(*buf), 0u8)
++    }
++}
++
++// Emit a complete, 16 KiB page-aligned Bionic ELF64 ET_DYN PIE or .so image.
++// Segment 0 (PF_R): Ehdr, Phdrs, PT_INTERP (PIE), .note.android.ident, .dynstr
++// Segment 1 (PF_R|PF_X): .text (supplied code bytes or default RET stub)
++// Segment 2 (PF_R|PF_W): .dynamic (covered by PT_GNU_RELRO, padded to 0x4000) + .data
++pub unsafe fn android_emit_elf_image(
++    buf: mut_view<CoffBuf>,
++    is_pie: bool,
++    api_level: u32,
++    soname: str,
++    code_ptr: *const u8,
++    code_len: usize,
++) -> u8 {
++    if !android_api_is_valid(api_level) {
++        return ANDR_LINK_ERR_LAYOUT
++    }
++    let effective_api = if api_level == 0u32 { ANDROID_API_DEFAULT } else { api_level }
++
++    // Program header count:
++    // PIE: PHDR, INTERP, LOAD(R), LOAD(RX), LOAD(RW), DYNAMIC, NOTE, GNU_STACK, GNU_RELRO = 9
++    // .so: LOAD(R), LOAD(RX), LOAD(RW), DYNAMIC, NOTE, GNU_STACK, GNU_RELRO = 7
++    let phnum: u16 = if is_pie { 9u16 } else { 7u16 }
++    let phoff: u64 = 64u64
++    let phsize: u64 = (phnum as u64) * 56u64
++
++    // Segment 0 (PF_R) layout starting at offset 0
++    let interp_off: u64 = phoff + phsize
++    let note_off: u64 = if is_pie {
++        ((interp_off + ANDROID_INTERP_LEN) + 3u64) & ~3u64
++    } else {
++        (interp_off + 3u64) & ~3u64
++    }
++    let dynstr_off: u64 = note_off + ANDROID_NOTE_SIZE
++
++    // Build .dynstr contents deterministically:
++    // offset 0: ""
++    // offset 1: "libc.so\0" (8 bytes)
++    // offset 9: "liblog.so\0" (10 bytes)
++    // offset 19: soname + "\0" (if !is_pie)
++    let libc_off: u64 = 1u64
++    let liblog_off: u64 = 9u64
++    let soname_off: u64 = 19u64
++    let soname_sv = sv_of_str(soname)
++    let soname_len: u64 = if is_pie { 0u64 } else { soname_sv.len as u64 }
++    let dynstr_size: u64 = if is_pie { 19u64 } else { 19u64 + soname_len + 1u64 }
++    let seg0_filesz: u64 = dynstr_off + dynstr_size
++
++    // Segment 1 (PF_R | PF_X) at 16 KiB boundary 0x4000
++    let text_off: u64 = ANDROID_LOAD_ALIGN
++    let actual_code_len: u64 = if code_len > 0 { code_len as u64 } else { 4u64 }
++
++    // Segment 2 (PF_R | PF_W) at 16 KiB boundary 0x8000
++    let seg2_off: u64 = ANDROID_LOAD_ALIGN * 2u64
++    let dyn_off: u64 = seg2_off
++    // .dynamic entries:
++    // NEEDED libc.so, NEEDED liblog.so, (SONAME), STRTAB, STRSZ, BIND_NOW, FLAGS, FLAGS_1, NULL
++    let dyn_entries: u64 = if is_pie { 8u64 } else { 9u64 }
++    let dyn_size: u64 = dyn_entries * 16u64
++    let seg2_filesz: u64 = ANDROID_LOAD_ALIGN
++
++    let entry: u64 = if is_pie { text_off } else { 0u64 }
++
++    // Emit Elf64_Ehdr
++    a64_put_ehdr(mut_view(*buf), ET_DYN, entry, phoff, 0u64, phnum, 0u16, 0u16)
++
++    // Emit Elf64_Phdr table
++    if is_pie {
++        android_put_phdr(mut_view(*buf), PT_PHDR, PF_R, phoff, phoff, phsize, phsize, 8u64)
++        android_put_phdr(mut_view(*buf), PT_INTERP, PF_R, interp_off, interp_off, ANDROID_INTERP_LEN, ANDROID_INTERP_LEN, 1u64)
++    }
++    android_put_phdr(mut_view(*buf), PT_LOAD, PF_R, 0u64, 0u64, seg0_filesz, seg0_filesz, ANDROID_LOAD_ALIGN)
++    android_put_phdr(mut_view(*buf), PT_LOAD, PF_R | PF_X, text_off, text_off, actual_code_len, actual_code_len, ANDROID_LOAD_ALIGN)
++    android_put_phdr(mut_view(*buf), PT_LOAD, PF_R | PF_W, seg2_off, seg2_off, seg2_filesz, seg2_filesz, ANDROID_LOAD_ALIGN)
++    android_put_phdr(mut_view(*buf), PT_DYNAMIC, PF_R | PF_W, dyn_off, dyn_off, dyn_size, dyn_size, 8u64)
++    android_put_phdr(mut_view(*buf), PT_NOTE, PF_R, note_off, note_off, ANDROID_NOTE_SIZE, ANDROID_NOTE_SIZE, 4u64)
++    android_put_phdr(mut_view(*buf), PT_GNU_STACK, PF_R | PF_W, 0u64, 0u64, 0u64, 0u64, 16u64)
++    android_put_phdr(mut_view(*buf), PT_GNU_RELRO, PF_R, seg2_off, seg2_off, ANDROID_LOAD_ALIGN, ANDROID_LOAD_ALIGN, 1u64)
++
++    // Emit PT_INTERP string for PIE
++    if is_pie {
++        let interp = sv_of_str("/system/bin/linker64")
++        let mut i: usize = 0
++        while i < interp.len {
++            coff_buf_put_u8(mut_view(*buf), *(interp.ptr + i))
++            i = i + 1
++        }
++        coff_buf_put_u8(mut_view(*buf), 0u8)
++    }
++
++    // Pad to .note.android.ident and emit 152-byte note
++    pad_to(mut_view(*buf), note_off as usize)
++    android_put_ident_note(mut_view(*buf), effective_api)
++
++    // Emit .dynstr
++    coff_buf_put_u8(mut_view(*buf), 0u8)
++    let s_libc = sv_of_str("libc.so")
++    let mut i: usize = 0
++    while i < s_libc.len {
++        coff_buf_put_u8(mut_view(*buf), *(s_libc.ptr + i))
++        i = i + 1
++    }
++    coff_buf_put_u8(mut_view(*buf), 0u8)
++    let s_log = sv_of_str("liblog.so")
++    i = 0
++    while i < s_log.len {
++        coff_buf_put_u8(mut_view(*buf), *(s_log.ptr + i))
++        i = i + 1
++    }
++    coff_buf_put_u8(mut_view(*buf), 0u8)
++    if !is_pie {
++        i = 0
++        while i < soname_sv.len {
++            coff_buf_put_u8(mut_view(*buf), *(soname_sv.ptr + i))
++            i = i + 1
++        }
++        coff_buf_put_u8(mut_view(*buf), 0u8)
++    }
++
++    // Pad to Segment 1 (0x4000) and emit .text
++    pad_to(mut_view(*buf), text_off as usize)
++    if code_len > 0 {
++        i = 0
++        while i < code_len {
++            coff_buf_put_u8(mut_view(*buf), *(code_ptr + i))
++            i = i + 1
++        }
++    } else {
++        // Default A64 RET (0xD65F03C0)
++        coff_buf_put_u32(mut_view(*buf), 0xD65F03C0u32)
++    }
++
++    // Pad to Segment 2 (0x8000) and emit .dynamic
++    pad_to(mut_view(*buf), seg2_off as usize)
++    put_dyn(mut_view(*buf), DT_NEEDED, libc_off)
++    put_dyn(mut_view(*buf), DT_NEEDED, liblog_off)
++    if !is_pie {
++        put_dyn(mut_view(*buf), DT_SONAME, soname_off)
++    }
++    put_dyn(mut_view(*buf), DT_STRTAB, dynstr_off)
++    put_dyn(mut_view(*buf), DT_STRSZ, dynstr_size)
++    put_dyn(mut_view(*buf), DT_BIND_NOW, 0u64)
++    put_dyn(mut_view(*buf), DT_FLAGS, DF_BIND_NOW)
++    let flags1: u64 = if is_pie { DF_1_PIE | DF_1_NOW } else { DF_1_NOW }
++    put_dyn(mut_view(*buf), DT_FLAGS_1, flags1)
++    put_dyn(mut_view(*buf), DT_NULL, 0u64)
++
++    // Pad Segment 2 to full 16 KiB RELRO boundary
++    pad_to(mut_view(*buf), (seg2_off + seg2_filesz) as usize)
++
++    ANDR_LINK_OK
++}
++
++// Post-encoding structural validator for Android ELF64 images (AXS-ANDR-011).
++pub unsafe fn verify_android_elf_image(
++    data: *const u8,
++    data_len: usize,
++    expect_pie: bool,
++    expect_api: u32,
++) -> u8 {
++    if data_len < 64 {
++        return ANDR_LINK_ERR_VERIFY
++    }
++    // ELF magic, ELFCLASS64, ELFDATA2LSB
++    if *(data + 0) != 0x7Fu8 || *(data + 1) != 69u8 || *(data + 2) != 76u8 || *(data + 3) != 70u8 {
++        return ANDR_LINK_ERR_VERIFY
++    }
++    if *(data + 4) != ELFCLASS64 || *(data + 5) != ELFDATA2LSB {
++        return ANDR_LINK_ERR_VERIFY
++    }
++    let etype = read_u16_le(data + 16)
++    let emach = read_u16_le(data + 18)
++    if etype != ET_DYN || emach != EM_AARCH64 {
++        return ANDR_LINK_ERR_VERIFY
++    }
++    let phoff = read_u64_le(data + 32)
++    let phentsize = read_u16_le(data + 54) as u64
++    let phnum = read_u16_le(data + 56) as u64
++    if phentsize != 56u64 || phnum == 0u64 {
++        return ANDR_LINK_ERR_VERIFY
++    }
++    if (phoff + phnum * 56u64) > (data_len as u64) {
++        return ANDR_LINK_ERR_VERIFY
++    }
++
++    let mut load_count: u32 = 0u32
++    let mut saw_interp = false
++    let mut saw_note = false
++    let mut saw_relro = false
++    let mut saw_stack = false
++    let mut saw_dyn = false
++
++    let mut i: u64 = 0u64
++    while i < phnum {
++        let p = data + ((phoff + i * 56u64) as usize)
++        let ptype = read_u32_le(p)
++        let pflags = read_u32_le(p + 4)
++        let offset = read_u64_le(p + 8)
++        let vaddr = read_u64_le(p + 16)
++        let filesz = read_u64_le(p + 32)
++        let align = read_u64_le(p + 48)
++
++        if ptype == PT_LOAD {
++            load_count = load_count + 1u32
++            if align != ANDROID_LOAD_ALIGN {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            if ((vaddr - offset) % ANDROID_LOAD_ALIGN) != 0u64 {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            // W^X invariant: no segment may be both writable and executable
++            if (pflags & PF_W) != 0u32 && (pflags & PF_X) != 0u32 {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            if (offset + filesz) > (data_len as u64) {
++                return ANDR_LINK_ERR_VERIFY
++            }
++        } else if ptype == PT_INTERP {
++            saw_interp = true
++            let want = sv_of_str("/system/bin/linker64")
++            if filesz != ANDROID_INTERP_LEN || (offset + filesz) > (data_len as u64) {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            if !cstr_eq_bytes(data + (offset as usize), want.len, want.ptr, want.len) || *(data + ((offset + 20u64) as usize)) != 0u8 {
++                return ANDR_LINK_ERR_VERIFY
++            }
++        } else if ptype == PT_NOTE {
++            if (offset + filesz) > (data_len as u64) {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            let info = android_parse_ident_note(data + (offset as usize), filesz as usize, expect_api)
++            if info.error != ANDR_LINK_OK || info.api_level != expect_api {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            saw_note = true
++        } else if ptype == PT_GNU_RELRO {
++            saw_relro = true
++        } else if ptype == PT_GNU_STACK {
++            if (pflags & PF_X) != 0u32 {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            saw_stack = true
++        } else if ptype == PT_DYNAMIC {
++            saw_dyn = true
++            if (offset + filesz) > (data_len as u64) {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            let mut j: u64 = 0u64
++            let mut has_bind_now = false
++            let mut has_flags1 = false
++            let mut has_soname = false
++            let mut has_dt_pie = false
++            while (j + 16u64) <= filesz {
++                let dp = data + ((offset + j) as usize)
++                let dtag = read_u64_le(dp) as i64
++                let dval = read_u64_le(dp + 8)
++                if dtag == DT_NULL {
++                    break
++                }
++                if dtag == DT_BIND_NOW {
++                    has_bind_now = true
++                } else if dtag == DT_FLAGS_1 {
++                    has_flags1 = (dval & DF_1_NOW) != 0u64
++                    has_dt_pie = (dval & DF_1_PIE) != 0u64
++                } else if dtag == DT_SONAME {
++                    has_soname = true
++                } else if dtag == 22 {
++                    // DT_TEXTREL (22) is forbidden
++                    return ANDR_LINK_ERR_TEXTREL
++                }
++                j = j + 16u64
++            }
++            if !has_bind_now || !has_flags1 {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            if expect_pie && !has_dt_pie {
++                return ANDR_LINK_ERR_VERIFY
++            }
++            if !expect_pie && (!has_soname || has_dt_pie) {
++                return ANDR_LINK_ERR_VERIFY
++            }
++        }
++        i = i + 1u64
++    }
++
++    if load_count < 3u32 || !saw_note || !saw_relro || !saw_stack || !saw_dyn {
++        return ANDR_LINK_ERR_VERIFY
++    }
++    if expect_pie != saw_interp {
++        return ANDR_LINK_ERR_VERIFY
++    }
++    ANDR_LINK_OK
++}
+diff --git a/compiler/target/aarch64/android/mod.ax b/compiler/target/aarch64/android/mod.ax
+new file mode 100644
+index 00000000..a17b87bb
+--- /dev/null
++++ b/compiler/target/aarch64/android/mod.ax
+@@ -0,0 +1,369 @@
++// Axiom Compiler — aarch64-android TargetDesc specialization
++// (compiler/target/aarch64/android/mod.ax, T670).
++//
++// Implements SPEC-85 AXS-ANDR-001..009:
++// - Canonical target identity (`aarch64-android`, aliases
++//   `aarch64-linux-android` and `aarch64-linux-android<N>`)
++// - Android API level tracking (default 29, valid range 21..99)
++// - Mandatory ET_DYN image format for both PIE executables and .so
++// - 128-bit TargetFingerprint incorporating api_level (lo/hi u64)
++// - Strict X18/W18 ShadowCallStack reservation and verify_mc check
++// - Rejects non-canonical `extern "android"` / `extern "JNI"` ABIs
++// - CPU vs GPU @addr_space isolation check
++//
++// Reuses Arch.AArch64 and CallConv.Aapcs64 from compiler.target.desc
++// without duplicating ISA tables.
++
++module compiler.target.aarch64.android
++
++use compiler.kernel.hash.ax_hash_combine
++use compiler.kernel.interner.StrView
++use compiler.target.desc.Mask128
++
++@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
++
++fn sv_of_str(s: str) -> StrView {
++    unsafe { *(address_of(s) as *const StrView) }
++}
++use compiler.target.desc.ARCH_AARCH64
++use compiler.target.desc.OS_ANDROID
++use compiler.target.desc.ENV_ANDROID
++use compiler.target.desc.CALL_CONV_AAPCS64
++use compiler.target.desc.IMAGE_ELF_DYN
++use compiler.target.desc.OBJECT_ELF
++use compiler.target.desc.ARCHIVE_GNU_AR
++use compiler.target.desc.TARGET_AARCH64_ANDROID
++
++pub const ANDROID_API_DEFAULT: u32 = 29u32
++pub const ANDROID_API_MIN: u32 = 21u32
++pub const ANDROID_API_MAX: u32 = 99u32
++
++pub const ANDROID_PAGE_SIZE: u32 = 16384u32
++pub const ANDROID_ADRP_PAGE_SIZE: u32 = 4096u32
++pub const ANDROID_PTR_BITS: u16 = 64u16
++pub const ANDROID_STACK_ALIGN: u16 = 16u16
++pub const ANDROID_RED_ZONE_BYTES: u16 = 0u16
++
++pub const ANDROID_X18_HW_ENC: u8 = 18u8
++pub const ANDROID_SP_HW_ENC: u8 = 31u8
++
++pub const ANDROID_FEATURE_FP: u64 = 0x1u64
++pub const ANDROID_FEATURE_NEON: u64 = 0x2u64
++pub const ANDROID_BASELINE_FEATURES: u64 = 0x3u64
++
++pub const ANDR_OK: u8 = 0u8
++pub const ANDR_ERR_UNKNOWN_TARGET: u8 = 1u8
++pub const ANDR_ERR_INVALID_API: u8 = 2u8
++pub const ANDR_ERR_API_CONFLICT: u8 = 3u8
++pub const ANDR_ERR_UNKNOWN_ABI: u8 = 4u8
++pub const ANDR_ERR_X18_SCS: u8 = 5u8
++pub const ANDR_ERR_ADDR_SPACE: u8 = 6u8
++
++pub const ANDR_ARTIFACT_EXE_PIE: u8 = 0u8
++pub const ANDR_ARTIFACT_OBJ: u8 = 1u8
++pub const ANDR_ARTIFACT_STATIC_LIB: u8 = 2u8
++pub const ANDR_ARTIFACT_SHARED_LIB: u8 = 3u8
++
++@derive(Copy)
++pub struct AndroidTargetDesc {
++    pub target_id: u8,
++    pub arch: u8,
++    pub os: u8,
++    pub env: u8,
++    pub call_conv: u8,
++    pub object_format: u8,
++    pub archive_format: u8,
++    pub exe_image_format: u8,
++    pub dll_image_format: u8,
++    pub ptr_bits: u16,
++    pub stack_align: u16,
++    pub red_zone_bytes: u16,
++    pub max_page_size: u32,
++    pub adrp_page_size: u32,
++    pub api_level: u32,
++    pub x18_reserved: bool,
++    pub baseline_features: u64,
++    pub features: u64,
++}
++
++@derive(Copy)
++pub struct AndroidTargetParseResult {
++    pub desc: AndroidTargetDesc,
++    pub error: u8,
++}
++
++pub fn android_target_default() -> AndroidTargetDesc {
++    AndroidTargetDesc {
++        target_id: TARGET_AARCH64_ANDROID,
++        arch: ARCH_AARCH64,
++        os: OS_ANDROID,
++        env: ENV_ANDROID,
++        call_conv: CALL_CONV_AAPCS64,
++        object_format: OBJECT_ELF,
++        archive_format: ARCHIVE_GNU_AR,
++        exe_image_format: IMAGE_ELF_DYN,
++        dll_image_format: IMAGE_ELF_DYN,
++        ptr_bits: ANDROID_PTR_BITS,
++        stack_align: ANDROID_STACK_ALIGN,
++        red_zone_bytes: ANDROID_RED_ZONE_BYTES,
++        max_page_size: ANDROID_PAGE_SIZE,
++        adrp_page_size: ANDROID_ADRP_PAGE_SIZE,
++        api_level: ANDROID_API_DEFAULT,
++        x18_reserved: true,
++        baseline_features: ANDROID_BASELINE_FEATURES,
++        features: ANDROID_BASELINE_FEATURES,
++    }
++}
++
++pub fn android_api_is_valid(api_level: u32) -> bool {
++    api_level >= ANDROID_API_MIN && api_level <= ANDROID_API_MAX
++}
++
++pub fn android_target_with_api(api_level: u32) -> AndroidTargetParseResult {
++    let mut desc = android_target_default()
++    if !android_api_is_valid(api_level) {
++        return AndroidTargetParseResult { desc: desc, error: ANDR_ERR_INVALID_API }
++    }
++    desc.api_level = api_level
++    AndroidTargetParseResult { desc: desc, error: ANDR_OK }
++}
++
++unsafe fn bytes_eq_n(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
++    if a_len != b_len {
++        return false
++    }
++    let mut i: usize = 0
++    while i < a_len {
++        if *(a + i) != *(b + i) {
++            return false
++        }
++        i = i + 1
++    }
++    true
++}
++
++// Parse canonical `aarch64-android`, `aarch64-linux-android`, or
++// `aarch64-linux-android<N>`, combined with optional `flag_api`
++// (0 means --android-api was not passed).
++pub unsafe fn android_parse_target(
++    triple: *const u8,
++    triple_len: usize,
++    flag_api: u32,
++) -> AndroidTargetParseResult {
++    let bad_target = AndroidTargetParseResult {
++        desc: android_target_default(),
++        error: ANDR_ERR_UNKNOWN_TARGET,
++    }
++    let bad_api = AndroidTargetParseResult {
++        desc: android_target_default(),
++        error: ANDR_ERR_INVALID_API,
++    }
++    let conflict = AndroidTargetParseResult {
++        desc: android_target_default(),
++        error: ANDR_ERR_API_CONFLICT,
++    }
++
++    let canon = sv_of_str("aarch64-android")
++    let canon_len: usize = canon.len
++    let alias = sv_of_str("aarch64-linux-android")
++    let alias_len: usize = alias.len
++
++    let mut parsed_api: u32 = 0u32
++    let mut matched = false
++
++    if bytes_eq_n(triple, triple_len, canon.ptr, canon_len) {
++        matched = true
++    } else if triple_len >= alias_len && bytes_eq_n(triple, alias_len, alias.ptr, alias_len) {
++        matched = true
++        if triple_len > alias_len {
++            let mut i: usize = alias_len
++            let mut acc: u32 = 0u32
++            while i < triple_len {
++                let c = *(triple + i)
++                if c < 48u8 || c > 57u8 {
++                    return bad_api
++                }
++                if acc > 1000u32 {
++                    return bad_api
++                }
++                acc = acc * 10u32 + ((c - 48u8) as u32)
++                i = i + 1
++            }
++            if !android_api_is_valid(acc) {
++                return bad_api
++            }
++            parsed_api = acc
++        }
++    }
++
++    if !matched {
++        return bad_target
++    }
++
++    if flag_api != 0u32 && !android_api_is_valid(flag_api) {
++        return bad_api
++    }
++
++    if parsed_api != 0u32 && flag_api != 0u32 && parsed_api != flag_api {
++        return conflict
++    }
++
++    let final_api = if flag_api != 0u32 {
++        flag_api
++    } else if parsed_api != 0u32 {
++        parsed_api
++    } else {
++        ANDROID_API_DEFAULT
++    }
++
++    android_target_with_api(final_api)
++}
++
++// 128-bit TargetFingerprint incorporating api_level and features (AXS-ANDR-001).
++// Stored as Mask128 (lo/hi u64) for compatibility with frozen axiom0.
++pub fn android_target_fingerprint(desc: AndroidTargetDesc) -> Mask128 {
++    let mut lo: u64 = 0x5A414E44524F4944u64
++    lo = ax_hash_combine(lo, desc.target_id as u64)
++    lo = ax_hash_combine(lo, desc.arch as u64)
++    lo = ax_hash_combine(lo, desc.os as u64)
++    lo = ax_hash_combine(lo, desc.env as u64)
++    lo = ax_hash_combine(lo, desc.call_conv as u64)
++    lo = ax_hash_combine(lo, desc.max_page_size as u64)
++    lo = ax_hash_combine(lo, desc.api_level as u64)
++    lo = ax_hash_combine(lo, desc.features)
++
++    let mut hi: u64 = 0xA64B1091C31F0001u64
++    hi = ax_hash_combine(hi, desc.exe_image_format as u64)
++    hi = ax_hash_combine(hi, desc.dll_image_format as u64)
++    hi = ax_hash_combine(hi, if desc.x18_reserved { 1u64 } else { 0u64 })
++    hi = ax_hash_combine(hi, desc.api_level as u64 * 0x9E3779B9u64)
++    hi = ax_hash_combine(hi, desc.features ^ (desc.api_level as u64))
++
++    Mask128 { lo: lo, hi: hi }
++}
++
++// Artifact image format: ET_DYN is mandatory for both exe (PIE) and dll (.so).
++pub fn android_artifact_image_format(kind: u8) -> u8 {
++    if kind == ANDR_ARTIFACT_EXE_PIE || kind == ANDR_ARTIFACT_SHARED_LIB {
++        return IMAGE_ELF_DYN
++    }
++    0xFFu8
++}
++
++pub fn android_artifact_needs_interp(kind: u8) -> bool {
++    kind == ANDR_ARTIFACT_EXE_PIE
++}
++
++pub fn android_artifact_needs_soname(kind: u8) -> bool {
++    kind == ANDR_ARTIFACT_SHARED_LIB
++}
++
++// Validate extern ABI string: only "C" is permitted on aarch64-android.
++// "android" and "JNI" are explicitly forbidden (AXS-ANDR-004, AX_FFI_UNKNOWN_ABI).
++pub unsafe fn android_validate_extern_abi(abi: *const u8, abi_len: usize) -> u8 {
++    let c_abi = sv_of_str("C")
++    if bytes_eq_n(abi, abi_len, c_abi.ptr, c_abi.len) {
++        return ANDR_OK
++    }
++    ANDR_ERR_UNKNOWN_ABI
++}
++
++// Strict X18 reservation for Android ShadowCallStack (AXS-ANDR-005).
++pub fn android_reg_is_x18(hw_enc: u8) -> bool {
++    hw_enc == ANDROID_X18_HW_ENC
++}
++
++pub fn android_reg_is_allocatable(hw_enc: u8) -> bool {
++    if hw_enc == ANDROID_X18_HW_ENC {
++        return false
++    }
++    if hw_enc == ANDROID_SP_HW_ENC {
++        return false
++    }
++    if hw_enc == 16u8 || hw_enc == 17u8 {
++        return false
++    }
++    if hw_enc == 29u8 || hw_enc == 30u8 {
++        return false
++    }
++    hw_enc < 31u8
++}
++
++// Verify a Machine IR register operand does not reference X18/W18 on aarch64-android.
++pub fn android_verify_mc_reg(hw_enc: u8) -> u8 {
++    if hw_enc == ANDROID_X18_HW_ENC {
++        return ANDR_ERR_X18_SCS
++    }
++    ANDR_OK
++}
++
++// Verify an encoded A64 instruction word does not touch X18/W18 in Rd/Rn/Rm.
++// Checks common data-processing, load/store, and branch-register forms.
++pub fn android_verify_mc_word(word: u32) -> u8 {
++    let rd = (word & 0x1Fu32) as u8
++    let rn = ((word >> 5u32) & 0x1Fu32) as u8
++    let rm = ((word >> 16u32) & 0x1Fu32) as u8
++
++    // BR / BLR / RET: 1101 0110 0... Rn 000000
++    if (word & 0xFE000000u32) == 0xD6000000u32 {
++        if rn == ANDROID_X18_HW_ENC {
++            return ANDR_ERR_X18_SCS
++        }
++        return ANDR_OK
++    }
++    // B / BL unconditional immediate: no GPR operands.
++    if (word & 0x7C000000u32) == 0x14000000u32 {
++        return ANDR_OK
++    }
++    // NOP / DMB / DSB / ISB / SVC / BRK system hints (no GPR operand).
++    if word == 0xD503201Fu32 || (word & 0xFFE0001Fu32) == 0xD4000001u32 {
++        return ANDR_OK
++    }
++    // MOVZ / MOVN / MOVK / ADR / ADRP: checks Rd only.
++    if (word & 0x1F800000u32) == 0x12800000u32 || (word & 0x1F000000u32) == 0x10000000u32 {
++        if rd == ANDROID_X18_HW_ENC {
++            return ANDR_ERR_X18_SCS
++        }
++        return ANDR_OK
++    }
++    // Data processing immediate (ADD/SUB/AND/ORR/EOR/BFM imm): checks Rd and Rn.
++    if (word & 0x1C000000u32) == 0x10000000u32 {
++        if rd == ANDROID_X18_HW_ENC || rn == ANDROID_X18_HW_ENC {
++            return ANDR_ERR_X18_SCS
++        }
++        return ANDR_OK
++    }
++    // Data processing register (ADD/SUB/LOGICAL reg): checks Rd, Rn, Rm.
++    if (word & 0x0E000000u32) == 0x0A000000u32 {
++        if rd == ANDROID_X18_HW_ENC || rn == ANDROID_X18_HW_ENC || rm == ANDROID_X18_HW_ENC {
++            return ANDR_ERR_X18_SCS
++        }
++        return ANDR_OK
++    }
++    // Load/Store unsigned offset (LDR/STR): checks Rt (rd) and Rn.
++    if (word & 0x3B000000u32) == 0x39000000u32 {
++        if rd == ANDROID_X18_HW_ENC || rn == ANDROID_X18_HW_ENC {
++            return ANDR_ERR_X18_SCS
++        }
++        return ANDR_OK
++    }
++    // LDP / STP pair: checks Rt (rd), Rt2 ((word>>10)&31), Rn.
++    if (word & 0x3A000000u32) == 0x28000000u32 {
++        let rt2 = ((word >> 10u32) & 0x1Fu32) as u8
++        if rd == ANDROID_X18_HW_ENC || rn == ANDROID_X18_HW_ENC || rt2 == ANDROID_X18_HW_ENC {
++            return ANDR_ERR_X18_SCS
++        }
++        return ANDR_OK
++    }
++    ANDR_OK
++}
++
++// Address-space isolation (AXS-ANDR-009, REQ-TGT-078):
++// CPU Bionic virtual addresses are address space 0. Non-zero GPU/compute
++// address spaces must never be implicitly cast to or aliased with CPU space 0.
++pub fn android_validate_addr_space(src_space: u32, dst_space: u32) -> u8 {
++    if src_space != dst_space {
++        return ANDR_ERR_ADDR_SPACE
++    }
++    ANDR_OK
++}
+diff --git a/std/sys/android/mod.ax b/std/sys/android/mod.ax
+new file mode 100644
+index 00000000..0a5a24e7
+--- /dev/null
++++ b/std/sys/android/mod.ax
+@@ -0,0 +1,183 @@
++// Axiom Standard Library — Android Bionic platform layer
++// (std/sys/android/mod.ax, T670).
++//
++// Implements SPEC-85 AXS-ANDR-016 (SPEC-04 AXS-EXT-110 __ax_host_* contract):
++// - Allocator (malloc/calloc/realloc/free/posix_memalign)
++// - Thread-local errno via Bionic __errno() (not glibc __errno_location)
++// - Filesystem/FD I/O via openat (AT_FDCWD=-100) and Linux ARM64 O_* flags
++// - Time (clock_gettime), entropy (arc4random_buf / getrandom)
++// - Dynamic loading (dlopen/dlsym/dlclose/dlerror)
++// - Android logcat integration (__android_log_write, tag "axiom")
++// - X18-safe 160-byte stackful fiber context (no X18 slot)
++
++module std.sys.android
++
++pub const AT_FDCWD: i32 = -100
++
++// Linux ARM64 open(2) flags (distinct from x86_64)
++pub const O_RDONLY: i32 = 0
++pub const O_WRONLY: i32 = 1
++pub const O_RDWR: i32 = 2
++pub const O_CREAT: i32 = 0x40
++pub const O_EXCL: i32 = 0x80
++pub const O_TRUNC: i32 = 0x200
++pub const O_APPEND: i32 = 0x400
++pub const O_NONBLOCK: i32 = 0x800
++pub const O_DIRECTORY: i32 = 0x4000
++pub const O_NOFOLLOW: i32 = 0x8000
++pub const O_DIRECT: i32 = 0x10000
++pub const O_LARGEFILE: i32 = 0x20000
++pub const O_CLOEXEC: i32 = 0x80000
++
++// clock_gettime(2) clock IDs
++pub const CLOCK_REALTIME: i32 = 0
++pub const CLOCK_MONOTONIC: i32 = 1
++pub const CLOCK_BOOTTIME: i32 = 7
++
++// Linux ARM64 syscall numbers
++pub const SYS_EXIT_GROUP: i64 = 94
++pub const SYS_FUTEX: i64 = 98
++
++// Android logcat priorities (<android/log.h>)
++pub const ANDROID_LOG_VERBOSE: i32 = 2
++pub const ANDROID_LOG_DEBUG: i32 = 3
++pub const ANDROID_LOG_INFO: i32 = 4
++pub const ANDROID_LOG_WARN: i32 = 5
++pub const ANDROID_LOG_ERROR: i32 = 6
++pub const ANDROID_LOG_FATAL: i32 = 7
++
++pub const AXIOM_LOG_TAG: str = "axiom"
++const AXIOM_LOG_TAG_CSTR: [6]u8 = [97u8, 120u8, 105u8, 111u8, 109u8, 0u8]
++
++// 168-byte AAPCS64 stackful fiber context saving [X19..X28, X29, X30, SP, D8..D15]
++// (21 8-byte slots). Strictly excludes X18 (Android ShadowCallStack, AXS-ANDR-005).
++@repr(C)
++pub struct AndroidFiberContext {
++    pub x19_x28: [10]u64,
++    pub fp: u64,
++    pub lr: u64,
++    pub sp: u64,
++    pub d8_d15: [8]u64,
++}
++
++@repr(C)
++pub struct Timespec {
++    pub tv_sec: i64,
++    pub tv_nsec: i64,
++}
++
++extern "C" {
++    fn __errno() -> *mut i32
++    fn malloc(size: usize) -> *mut u8
++    fn calloc(nmemb: usize, size: usize) -> *mut u8
++    fn realloc(ptr: *mut u8, size: usize) -> *mut u8
++    fn free(ptr: *mut u8)
++    fn posix_memalign(memptr: *mut *mut u8, alignment: usize, size: usize) -> i32
++    fn openat(dirfd: i32, pathname: *const u8, flags: i32, mode: u32) -> i32
++    fn read(fd: i32, buf: *mut u8, count: usize) -> isize
++    fn write(fd: i32, buf: *const u8, count: usize) -> isize
++    fn pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> isize
++    fn pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -> isize
++    fn lseek64(fd: i32, offset: i64, whence: i32) -> i64
++    fn close(fd: i32) -> i32
++    fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32
++    fn arc4random_buf(buf: *mut u8, nbytes: usize)
++    fn dlopen(filename: *const u8, flag: i32) -> *mut u8
++    fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8
++    fn dlclose(handle: *mut u8) -> i32
++    fn dlerror() -> *const u8
++    fn __android_log_write(prio: i32, tag: *const u8, text: *const u8) -> i32
++}
++
++pub unsafe fn android_errno() -> i32 {
++    let p = __errno()
++    if p == (0 as *mut i32) {
++        return 0
++    }
++    *p
++}
++
++pub unsafe fn android_alloc(size: usize) -> *mut u8 {
++    malloc(size)
++}
++
++pub unsafe fn android_calloc(count: usize, size: usize) -> *mut u8 {
++    calloc(count, size)
++}
++
++pub unsafe fn android_realloc(ptr: *mut u8, size: usize) -> *mut u8 {
++    realloc(ptr, size)
++}
++
++pub unsafe fn android_free(ptr: *mut u8) {
++    free(ptr)
++}
++
++pub unsafe fn android_openat(dirfd: i32, path_cstr: *const u8, flags: i32, mode: u32) -> i32 {
++    openat(dirfd, path_cstr, flags, mode)
++}
++
++pub unsafe fn android_read(fd: i32, buf: *mut u8, count: usize) -> isize {
++    read(fd, buf, count)
++}
++
++pub unsafe fn android_write(fd: i32, buf: *const u8, count: usize) -> isize {
++    write(fd, buf, count)
++}
++
++pub unsafe fn android_close(fd: i32) -> i32 {
++    close(fd)
++}
++
++pub unsafe fn android_clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32 {
++    clock_gettime(clk_id, tp)
++}
++
++pub unsafe fn android_random_bytes(buf: *mut u8, len: usize) {
++    arc4random_buf(buf, len)
++}
++
++pub unsafe fn android_dlopen(name_cstr: *const u8, flags: i32) -> *mut u8 {
++    dlopen(name_cstr, flags)
++}
++
++pub unsafe fn android_dlsym(handle: *mut u8, sym_cstr: *const u8) -> *mut u8 {
++    dlsym(handle, sym_cstr)
++}
++
++pub unsafe fn android_dlclose(handle: *mut u8) -> i32 {
++    dlclose(handle)
++}
++
++pub unsafe fn android_dlerror() -> *const u8 {
++    dlerror()
++}
++
++pub unsafe fn android_log_write(prio: i32, tag_cstr: *const u8, msg_cstr: *const u8) -> i32 {
++    __android_log_write(prio, tag_cstr, msg_cstr)
++}
++
++pub unsafe fn android_log_error(msg_cstr: *const u8) -> i32 {
++    __android_log_write(ANDROID_LOG_ERROR, &AXIOM_LOG_TAG_CSTR[0], msg_cstr)
++}
++
++pub unsafe fn android_log_fatal(msg_cstr: *const u8) -> i32 {
++    __android_log_write(ANDROID_LOG_FATAL, &AXIOM_LOG_TAG_CSTR[0], msg_cstr)
++}
++
++// Host-interface hooks (SPEC-04 AXS-EXT-110 / SPEC-85 AXS-ANDR-016)
++pub unsafe fn __ax_host_alloc(size: usize) -> *mut u8 {
++    malloc(size)
++}
++
++pub unsafe fn __ax_host_free(ptr: *mut u8) {
++    free(ptr)
++}
++
++pub unsafe fn __ax_host_write_stderr(buf: *const u8, len: usize) -> isize {
++    write(2, buf, len)
++}
++
++pub unsafe fn __ax_host_log(prio: i32, msg_cstr: *const u8) -> i32 {
++    __android_log_write(prio, &AXIOM_LOG_TAG_CSTR[0], msg_cstr)
++}
+diff --git a/tests/obj/android/android_target_elf.test b/tests/obj/android/android_target_elf.test
+new file mode 100644
+index 00000000..8c7ac0d0
+--- /dev/null
++++ b/tests/obj/android/android_target_elf.test
+@@ -0,0 +1,4 @@
++cmd: python {test_dir}/android_target_elf_oracle.py {compiler} {build} {tmp} {root}
++exit: 0
++timeout: 300
++stdout: ANDROID-TARGET-ELF-OK\n
+diff --git a/tests/obj/android/android_target_elf_oracle.py b/tests/obj/android/android_target_elf_oracle.py
+new file mode 100644
+index 00000000..f9fec75d
+--- /dev/null
++++ b/tests/obj/android/android_target_elf_oracle.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python3
++"""Oracle for T670: aarch64-android TargetDesc & 16 KiB Bionic ELF64 linker.
++
++Assembles the real compiler modules `compiler.target.aarch64.android` and
++`compiler.link.elf_android` (plus kernel/obj/target.desc dependencies) with
++`android_target_elf_probe.ax.in` and executes under `--interp`,
++`-O0 --verify-each`, and `-O1 --verify-each` for byte-identical parity.
++"""
++
++from __future__ import annotations
++
++import pathlib
++import subprocess
++import sys
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++SELFHOST_DIR = ROOT / "tests" / "selfhost"
++if str(SELFHOST_DIR) not in sys.path:
++    sys.path.insert(0, str(SELFHOST_DIR))
++
++import bundle_common as bc  # noqa: E402
++
++BUNDLE_MODULES = [
++    ("compiler.kernel.arena", "compiler"),
++    ("compiler.kernel.hash", "compiler"),
++    ("compiler.kernel.id", "compiler"),
++    ("compiler.kernel.interner", "compiler"),
++    ("compiler.obj.coff", "compiler"),
++    ("compiler.obj.elf_aarch64", "compiler"),
++    ("compiler.target.desc", "compiler"),
++    ("compiler.target.aarch64.android", "compiler"),
++    ("compiler.link.elf_android", "compiler"),
++]
++
++PROBE = "android_target_elf_probe.ax.in"
++EXPECTED_STDOUT = (
++    "probe[android-target] ok\n"
++    "probe[android-x18-abi-addrspace] ok\n"
++    "probe[android-elf-pie-so] ok\n"
++    "probe[android-bionic-policy] ok\n"
++    "ANDROID-TARGET-ELF-PROBE-PASS\n"
++)
++
++
++def run_cmd(cmd, cwd):
++    return subprocess.run(
++        cmd,
++        cwd=str(cwd),
++        text=True,
++        encoding="utf-8",
++        errors="replace",
++        capture_output=True,
++        check=False,
++    )
++
++
++def main() -> int:
++    if len(sys.argv) < 2:
++        print("usage: android_target_elf_oracle.py <axiomc> [build] [tmp] [root]", file=sys.stderr)
++        return 2
++    axiomc = pathlib.Path(sys.argv[1]).resolve()
++    case_dir = pathlib.Path(__file__).resolve().parent
++    if not axiomc.is_file():
++        print(f"missing compiler binary: {axiomc}", file=sys.stderr)
++        return 2
++
++    errors = []
++    with tempfile.TemporaryDirectory(prefix="axiom_android_elf_") as td:
++        tmp_path = pathlib.Path(td)
++        bundle_path = tmp_path / "probe_bundle.ax"
++        host_target = "x86_64-linux" if sys.platform.startswith("linux") else "x86_64-windows"
++        prelude = bc.build_prelude_text(
++            include_sym_pad=True,
++            include_std_sys=True,
++            root=str(ROOT),
++            target=host_target,
++        )
++        modules_text = bc.assemble_compiler_modules(BUNDLE_MODULES, root=str(ROOT))
++        probe_text = (case_dir / PROBE).read_text(encoding="utf-8")
++        bundle_path.write_text(
++            prelude + "\n" + modules_text + "\n// ---probe---\n\n" + probe_text,
++            encoding="utf-8",
++        )
++
++        # 1. --interp
++        r = run_cmd([str(axiomc), "run", "--interp", "--std-root", str(ROOT / "std"), str(bundle_path)], tmp_path)
++        if r.returncode != 0:
++            errors.append(f"--interp exit {r.returncode}: {r.stdout}\n{r.stderr}")
++        elif r.stdout.replace("\r\n", "\n") != EXPECTED_STDOUT:
++            errors.append(f"--interp stdout mismatch:\nGOT:\n{r.stdout}\nWANT:\n{EXPECTED_STDOUT}")
++
++        # 2. Native -O0 --verify-each and -O1 --verify-each
++        for opt in ("-O0", "-O1"):
++            out_exe = tmp_path / f"probe_{opt[1:]}.exe"
++            rb = run_cmd(
++                [
++                    str(axiomc), "build", opt, "--verify-each",
++                    "--std-root", str(ROOT / "std"),
++                    "-o", str(out_exe),
++                    str(bundle_path),
++                ],
++                tmp_path,
++            )
++            if rb.returncode != 0:
++                errors.append(f"build {opt} exit {rb.returncode}: {rb.stdout}\n{rb.stderr}")
++                continue
++            rr = run_cmd([str(out_exe)], tmp_path)
++            if rr.returncode != 0:
++                errors.append(f"run {opt} exit {rr.returncode}: {rr.stdout}\n{rr.stderr}")
++            elif rr.stdout.replace("\r\n", "\n") != EXPECTED_STDOUT:
++                errors.append(f"run {opt} stdout mismatch:\nGOT:\n{rr.stdout}\nWANT:\n{EXPECTED_STDOUT}")
++
++    if errors:
++        for e in errors:
++            print(e, file=sys.stderr)
++        return 1
++    sys.stdout.buffer.write(b"ANDROID-TARGET-ELF-OK\n")
++    sys.stdout.buffer.flush()
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/obj/android/android_target_elf_probe.ax.in b/tests/obj/android/android_target_elf_probe.ax.in
+new file mode 100644
+index 00000000..fdba14da
+--- /dev/null
++++ b/tests/obj/android/android_target_elf_probe.ax.in
+@@ -0,0 +1,226 @@
++// Probe exercising compiler.target.aarch64.android and compiler.link.elf_android (T670).
++module main
++
++use compiler.kernel.interner.StrView
++use compiler.obj.coff.coff_buf_new
++use compiler.obj.coff.coff_buf_free
++use compiler.target.desc.ARCH_AARCH64
++use compiler.target.desc.OS_ANDROID
++use compiler.target.desc.ENV_ANDROID
++use compiler.target.desc.CALL_CONV_AAPCS64
++use compiler.target.desc.IMAGE_ELF_DYN
++use compiler.target.desc.TARGET_AARCH64_ANDROID
++use compiler.target.aarch64.android.ANDR_OK
++use compiler.target.aarch64.android.ANDR_ERR_UNKNOWN_TARGET
++use compiler.target.aarch64.android.ANDR_ERR_INVALID_API
++use compiler.target.aarch64.android.ANDR_ERR_API_CONFLICT
++use compiler.target.aarch64.android.ANDR_ERR_UNKNOWN_ABI
++use compiler.target.aarch64.android.ANDR_ERR_X18_SCS
++use compiler.target.aarch64.android.ANDR_ERR_ADDR_SPACE
++use compiler.target.aarch64.android.ANDR_ARTIFACT_EXE_PIE
++use compiler.target.aarch64.android.ANDR_ARTIFACT_SHARED_LIB
++use compiler.target.aarch64.android.android_target_default
++use compiler.target.aarch64.android.android_target_with_api
++use compiler.target.aarch64.android.android_parse_target
++use compiler.target.aarch64.android.android_target_fingerprint
++use compiler.target.aarch64.android.android_artifact_image_format
++use compiler.target.aarch64.android.android_artifact_needs_interp
++use compiler.target.aarch64.android.android_artifact_needs_soname
++use compiler.target.aarch64.android.android_validate_extern_abi
++use compiler.target.aarch64.android.android_reg_is_x18
++use compiler.target.aarch64.android.android_reg_is_allocatable
++use compiler.target.aarch64.android.android_verify_mc_reg
++use compiler.target.aarch64.android.android_verify_mc_word
++use compiler.target.aarch64.android.android_validate_addr_space
++use compiler.link.elf_android.PF_R
++use compiler.link.elf_android.PF_W
++use compiler.link.elf_android.PF_X
++use compiler.link.elf_android.ANDROID_TLS_IE
++use compiler.link.elf_android.ANDROID_TLS_TLSDESC
++use compiler.link.elf_android.ANDROID_TLS_PTHREAD_KEY
++use compiler.link.elf_android.ANDR_LINK_OK
++use compiler.link.elf_android.ANDR_LINK_ERR_API_TOO_LOW
++use compiler.link.elf_android.ANDR_LINK_ERR_PRIVATE_LIB
++use compiler.link.elf_android.ANDR_LINK_ERR_TEXTREL
++use compiler.link.elf_android.ANDR_LINK_ERR_TLS_GET_ADDR
++use compiler.link.elf_android.android_lookup_bionic_symbol
++use compiler.link.elf_android.android_check_library_allowed
++use compiler.link.elf_android.android_select_tls_mode
++use compiler.link.elf_android.android_check_textrel
++use compiler.link.elf_android.android_put_ident_note
++use compiler.link.elf_android.android_parse_ident_note
++use compiler.link.elf_android.android_emit_elf_image
++use compiler.link.elf_android.verify_android_elf_image
++
++@intrinsic unsafe fn address_of<T>(val: T) -> *const T { 0 as *const T }
++
++fn fail(code: i32) -> i32 {
++    print("FAIL\n")
++    return code
++}
++
++fn sv_ptr(s: str) -> *const u8 {
++    let raw: StrView = unsafe { *(address_of(s) as *const StrView) }
++    raw.ptr
++}
++
++fn sv_len(s: str) -> usize {
++    let raw: StrView = unsafe { *(address_of(s) as *const StrView) }
++    raw.len
++}
++
++fn main() -> i32 {
++    // 1. Default TargetDesc & API level invariants (AXS-ANDR-001..004)
++    let def = android_target_default()
++    if def.target_id != TARGET_AARCH64_ANDROID { return fail(1) }
++    if def.arch != ARCH_AARCH64 || def.os != OS_ANDROID || def.env != ENV_ANDROID { return fail(2) }
++    if def.call_conv != CALL_CONV_AAPCS64 { return fail(3) }
++    if def.exe_image_format != IMAGE_ELF_DYN || def.dll_image_format != IMAGE_ELF_DYN { return fail(4) }
++    if def.max_page_size != 16384u32 || def.adrp_page_size != 4096u32 { return fail(5) }
++    if def.api_level != 29u32 || !def.x18_reserved || def.red_zone_bytes != 0u16 { return fail(6) }
++
++    // 2. Triple parsing: canonical, alias, alias+API, and negative cases
++    unsafe {
++        let p1 = android_parse_target(sv_ptr("aarch64-android"), sv_len("aarch64-android"), 0u32)
++        if p1.error != ANDR_OK || p1.desc.api_level != 29u32 { return fail(10) }
++
++        let p2 = android_parse_target(sv_ptr("aarch64-linux-android"), sv_len("aarch64-linux-android"), 35u32)
++        if p2.error != ANDR_OK || p2.desc.api_level != 35u32 { return fail(11) }
++
++        let p3 = android_parse_target(sv_ptr("aarch64-linux-android26"), sv_len("aarch64-linux-android26"), 0u32)
++        if p3.error != ANDR_OK || p3.desc.api_level != 26u32 { return fail(12) }
++
++        let p4 = android_parse_target(sv_ptr("aarch64-linux-android26"), sv_len("aarch64-linux-android26"), 26u32)
++        if p4.error != ANDR_OK || p4.desc.api_level != 26u32 { return fail(13) }
++
++        // Negative: API < 21, API > 99, non-digit suffix, conflict, unknown triple
++        let n1 = android_parse_target(sv_ptr("aarch64-android"), sv_len("aarch64-android"), 20u32)
++        if n1.error != ANDR_ERR_INVALID_API { return fail(14) }
++        let n2 = android_parse_target(sv_ptr("aarch64-android"), sv_len("aarch64-android"), 100u32)
++        if n2.error != ANDR_ERR_INVALID_API { return fail(15) }
++        let n3 = android_parse_target(sv_ptr("aarch64-linux-android19"), sv_len("aarch64-linux-android19"), 0u32)
++        if n3.error != ANDR_ERR_INVALID_API { return fail(16) }
++        let n4 = android_parse_target(sv_ptr("aarch64-linux-androidxx"), sv_len("aarch64-linux-androidxx"), 0u32)
++        if n4.error != ANDR_ERR_INVALID_API { return fail(17) }
++        let n5 = android_parse_target(sv_ptr("aarch64-linux-android26"), sv_len("aarch64-linux-android26"), 29u32)
++        if n5.error != ANDR_ERR_API_CONFLICT { return fail(18) }
++        let n6 = android_parse_target(sv_ptr("x86_64-linux"), sv_len("x86_64-linux"), 0u32)
++        if n6.error != ANDR_ERR_UNKNOWN_TARGET { return fail(19) }
++    }
++
++    // 3. TargetFingerprint distinguishes api_level
++    let fp29 = android_target_fingerprint(def)
++    let d35 = android_target_with_api(35u32)
++    let fp35 = android_target_fingerprint(d35.desc)
++    if fp29.lo == fp35.lo && fp29.hi == fp35.hi { return fail(20) }
++    let fp29b = android_target_fingerprint(def)
++    if fp29.lo != fp29b.lo || fp29.hi != fp29b.hi { return fail(21) }
++    print("probe[android-target] ok\n")
++
++    // 4. Artifact taxonomy, extern ABI check, X18 reservation, addr_space isolation
++    if android_artifact_image_format(ANDR_ARTIFACT_EXE_PIE) != IMAGE_ELF_DYN { return fail(30) }
++    if android_artifact_image_format(ANDR_ARTIFACT_SHARED_LIB) != IMAGE_ELF_DYN { return fail(31) }
++    if !android_artifact_needs_interp(ANDR_ARTIFACT_EXE_PIE) { return fail(32) }
++    if android_artifact_needs_interp(ANDR_ARTIFACT_SHARED_LIB) { return fail(33) }
++    if !android_artifact_needs_soname(ANDR_ARTIFACT_SHARED_LIB) { return fail(34) }
++    unsafe {
++        if android_validate_extern_abi(sv_ptr("C"), sv_len("C")) != ANDR_OK { return fail(35) }
++        if android_validate_extern_abi(sv_ptr("android"), sv_len("android")) != ANDR_ERR_UNKNOWN_ABI { return fail(36) }
++        if android_validate_extern_abi(sv_ptr("JNI"), sv_len("JNI")) != ANDR_ERR_UNKNOWN_ABI { return fail(37) }
++    }
++    if !android_reg_is_x18(18u8) || android_reg_is_allocatable(18u8) { return fail(38) }
++    if !android_reg_is_allocatable(19u8) || android_reg_is_allocatable(16u8) { return fail(39) }
++    if android_verify_mc_reg(18u8) != ANDR_ERR_X18_SCS { return fail(40) }
++    if android_verify_mc_reg(19u8) != ANDR_OK { return fail(41) }
++    // Encoded A64: ADD X18, X0, #1 = 0x91000412; ADD X19, X0, #1 = 0x91000413; BR X18 = 0xD61F0240; NOP = 0xD503201F
++    if android_verify_mc_word(0x91000412u32) != ANDR_ERR_X18_SCS { return fail(42) }
++    if android_verify_mc_word(0x91000413u32) != ANDR_OK { return fail(43) }
++    if android_verify_mc_word(0xD61F0240u32) != ANDR_ERR_X18_SCS { return fail(44) }
++    if android_verify_mc_word(0xD503201Fu32) != ANDR_OK { return fail(45) }
++    // GPU vs CPU @addr_space isolation
++    if android_validate_addr_space(0u32, 0u32) != ANDR_OK { return fail(46) }
++    if android_validate_addr_space(1u32, 0u32) != ANDR_ERR_ADDR_SPACE { return fail(47) }
++    if android_validate_addr_space(0u32, 3u32) != ANDR_ERR_ADDR_SPACE { return fail(48) }
++    print("probe[android-x18-abi-addrspace] ok\n")
++
++    // 5. Emit & verify PIE executable (ET_DYN, 16 KiB PT_LOAD, PT_INTERP, .note.android.ident, RELRO)
++    let mut pie_buf = coff_buf_new()
++    let mut so_buf = coff_buf_new()
++    unsafe {
++        let rc_pie = android_emit_elf_image(mut_view(pie_buf), true, 29u32, "", 0 as *const u8, 0)
++        if rc_pie != ANDR_LINK_OK { return fail(50) }
++        if verify_android_elf_image(pie_buf.ptr, pie_buf.len, true, 29u32) != ANDR_LINK_OK { return fail(51) }
++        // Wrong mode or wrong API must fail verifier
++        if verify_android_elf_image(pie_buf.ptr, pie_buf.len, false, 29u32) == ANDR_LINK_OK { return fail(52) }
++        if verify_android_elf_image(pie_buf.ptr, pie_buf.len, true, 26u32) == ANDR_LINK_OK { return fail(53) }
++
++        let rc_so = android_emit_elf_image(mut_view(so_buf), false, 29u32, "libhello.so", 0 as *const u8, 0)
++        if rc_so != ANDR_LINK_OK { return fail(54) }
++        if verify_android_elf_image(so_buf.ptr, so_buf.len, false, 29u32) != ANDR_LINK_OK { return fail(55) }
++        if verify_android_elf_image(so_buf.ptr, so_buf.len, true, 29u32) == ANDR_LINK_OK { return fail(56) }
++
++        // Check e_type/e_machine directly and corrupt PT_LOAD p_align to verify rejection
++        *(pie_buf.ptr + 16) = 2u8 // ET_EXEC forbidden
++        if verify_android_elf_image(pie_buf.ptr, pie_buf.len, true, 29u32) == ANDR_LINK_OK { return fail(57) }
++        *(pie_buf.ptr + 16) = 3u8
++        if verify_android_elf_image(pie_buf.ptr, pie_buf.len, true, 29u32) != ANDR_LINK_OK { return fail(58) }
++        // Corrupt PHDR[2] p_align (4 KiB instead of 16 KiB)
++        let ph2_align_off: usize = 64 + (2 * 56) + 48
++        *(pie_buf.ptr + ph2_align_off) = 0u8
++        *(pie_buf.ptr + ph2_align_off + 1) = 0x10u8 // 0x1000
++        if verify_android_elf_image(pie_buf.ptr, pie_buf.len, true, 29u32) == ANDR_LINK_OK { return fail(59) }
++
++        // Verify note payload size == 152 and parser handles both 152-byte and 24-byte notes
++        let mut note_buf = coff_buf_new()
++        android_put_ident_note(mut_view(note_buf), 31u32)
++        if note_buf.len != 152 { return fail(60) }
++        let ni1 = android_parse_ident_note(note_buf.ptr, note_buf.len, 35u32)
++        if ni1.error != ANDR_LINK_OK || ni1.api_level != 31u32 || ni1.descsz != 132u32 { return fail(61) }
++        let ni2 = android_parse_ident_note(note_buf.ptr, note_buf.len, 29u32)
++        if ni2.error != ANDR_LINK_ERR_API_TOO_LOW { return fail(62) }
++        // 24-byte minimal note
++        *(note_buf.ptr + 4) = 4u8
++        let ni3 = android_parse_ident_note(note_buf.ptr, 24, 35u32)
++        if ni3.error != ANDR_LINK_OK || ni3.api_level != 31u32 || ni3.descsz != 4u32 { return fail(63) }
++        coff_buf_free(mut_view(note_buf))
++    }
++    print("probe[android-elf-pie-so] ok\n")
++
++    // 6. Bionic stub catalog, API gating, private libs, textrel, TLS mode
++    unsafe {
++        let r1 = android_lookup_bionic_symbol(sv_ptr("malloc"), sv_len("malloc"), 21u32)
++        if r1.error != ANDR_LINK_OK || r1.required_api != 21u32 { return fail(70) }
++        let r2 = android_lookup_bionic_symbol(sv_ptr("__android_log_write"), sv_len("__android_log_write"), 21u32)
++        if r2.error != ANDR_LINK_OK { return fail(71) }
++        let r3 = android_lookup_bionic_symbol(sv_ptr("memfd_create"), sv_len("memfd_create"), 26u32)
++        if r3.error != ANDR_LINK_ERR_API_TOO_LOW || r3.required_api != 30u32 { return fail(72) }
++        let r4 = android_lookup_bionic_symbol(sv_ptr("memfd_create"), sv_len("memfd_create"), 30u32)
++        if r4.error != ANDR_LINK_OK { return fail(73) }
++        let r5 = android_lookup_bionic_symbol(sv_ptr("getrandom"), sv_len("getrandom"), 27u32)
++        if r5.error != ANDR_LINK_ERR_API_TOO_LOW || r5.required_api != 28u32 { return fail(74) }
++        let r6 = android_lookup_bionic_symbol(sv_ptr("__tls_get_addr"), sv_len("__tls_get_addr"), 35u32)
++        if r6.error != ANDR_LINK_ERR_TLS_GET_ADDR { return fail(75) }
++        let r7 = android_lookup_bionic_symbol(sv_ptr("dlopen"), sv_len("dlopen"), 21u32)
++        if r7.error != ANDR_LINK_OK { return fail(76) }
++        let r8 = android_lookup_bionic_symbol(sv_ptr("sqrt"), sv_len("sqrt"), 21u32)
++        if r8.error != ANDR_LINK_OK { return fail(77) }
++
++        if android_check_library_allowed(sv_ptr("libc.so"), sv_len("libc.so"), false) != ANDR_LINK_OK { return fail(80) }
++        if android_check_library_allowed(sv_ptr("libbinder.so"), sv_len("libbinder.so"), false) != ANDR_LINK_ERR_PRIVATE_LIB { return fail(81) }
++        if android_check_library_allowed(sv_ptr("binder"), sv_len("binder"), false) != ANDR_LINK_ERR_PRIVATE_LIB { return fail(82) }
++        if android_check_library_allowed(sv_ptr("libart.so"), sv_len("libart.so"), false) != ANDR_LINK_ERR_PRIVATE_LIB { return fail(83) }
++        if android_check_library_allowed(sv_ptr("libbinder.so"), sv_len("libbinder.so"), true) != ANDR_LINK_OK { return fail(84) }
++    }
++    if android_check_textrel(PF_R, true) != ANDR_LINK_ERR_TEXTREL { return fail(85) }
++    if android_check_textrel(PF_R | PF_X, true) != ANDR_LINK_ERR_TEXTREL { return fail(86) }
++    if android_check_textrel(PF_R | PF_W, true) != ANDR_LINK_OK { return fail(87) }
++    if android_select_tls_mode(29u32, true) != ANDROID_TLS_IE { return fail(88) }
++    if android_select_tls_mode(29u32, false) != ANDROID_TLS_TLSDESC { return fail(89) }
++    if android_select_tls_mode(26u32, false) != ANDROID_TLS_PTHREAD_KEY { return fail(90) }
++    print("probe[android-bionic-policy] ok\n")
++
++    coff_buf_free(mut_view(pie_buf))
++    coff_buf_free(mut_view(so_buf))
++    print("ANDROID-TARGET-ELF-PROBE-PASS\n")
++    return 0
++}
+diff --git a/tests/selfhost/link/android_elf_link.test b/tests/selfhost/link/android_elf_link.test
+new file mode 100644
+index 00000000..e1888f6c
+--- /dev/null
++++ b/tests/selfhost/link/android_elf_link.test
+@@ -0,0 +1,4 @@
++cmd: python {test_dir}/android_elf_link_oracle.py {compiler} {build} {tmp} {root}
++exit: 0
++timeout: 300
++stdout: ANDROID-ELF-LINK-OK\n
+diff --git a/tests/selfhost/link/android_elf_link_oracle.py b/tests/selfhost/link/android_elf_link_oracle.py
+new file mode 100644
+index 00000000..bb131055
+--- /dev/null
++++ b/tests/selfhost/link/android_elf_link_oracle.py
+@@ -0,0 +1,252 @@
++#!/usr/bin/env python3
++"""Independent binary ELF64 parser oracle for T670 (aarch64-android PIE & .so).
++
++Runs the real `compiler.link.elf_android` emitter (via `--interp` and native
++`-O1 --verify-each`) to dump both an ET_DYN PIE executable (API 29) and an
++ET_DYN shared library `libaxiom_test.so` (API 35), verifies byte-identical
++determinism across interp and native, and independently parses the raw ELF64
++bytes with Python `struct` to verify SPEC-85 AXS-ANDR-010..012.
++"""
++
++from __future__ import annotations
++
++import pathlib
++import struct
++import subprocess
++import sys
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++SELFHOST_DIR = ROOT / "tests" / "selfhost"
++if str(SELFHOST_DIR) not in sys.path:
++    sys.path.insert(0, str(SELFHOST_DIR))
++
++import bundle_common as bc  # noqa: E402
++
++BUNDLE_MODULES = [
++    ("compiler.kernel.arena", "compiler"),
++    ("compiler.kernel.hash", "compiler"),
++    ("compiler.kernel.id", "compiler"),
++    ("compiler.kernel.interner", "compiler"),
++    ("compiler.obj.coff", "compiler"),
++    ("compiler.obj.elf_aarch64", "compiler"),
++    ("compiler.target.desc", "compiler"),
++    ("compiler.target.aarch64.android", "compiler"),
++    ("compiler.link.elf_android", "compiler"),
++]
++
++PROBE = "android_elf_link_probe.ax.in"
++
++PT_LOAD = 1
++PT_DYNAMIC = 2
++PT_INTERP = 3
++PT_NOTE = 4
++PT_PHDR = 6
++PT_GNU_STACK = 0x6474E551
++PT_GNU_RELRO = 0x6474E552
++
++PF_X = 1
++PF_W = 2
++PF_R = 4
++
++DT_NULL = 0
++DT_NEEDED = 1
++DT_STRTAB = 5
++DT_STRSZ = 10
++DT_SONAME = 14
++DT_TEXTREL = 22
++DT_BIND_NOW = 24
++DT_FLAGS = 30
++DT_FLAGS_1 = 0x6FFFFFFB
++
++DF_BIND_NOW = 0x8
++DF_1_NOW = 0x1
++DF_1_PIE = 0x08000000
++
++
++def run_cmd(cmd, cwd):
++    return subprocess.run(
++        cmd,
++        cwd=str(cwd),
++        text=True,
++        encoding="utf-8",
++        errors="replace",
++        capture_output=True,
++        check=False,
++    )
++
++
++def verify_elf64_bytes(raw: bytes, expect_pie: bool, expect_api: int, expect_soname: str | None) -> None:
++    assert len(raw) >= 64, f"image too short: {len(raw)}"
++    assert raw[:4] == b"\x7fELF", f"bad magic: {raw[:4]!r}"
++    assert raw[4] == 2, f"not ELFCLASS64: {raw[4]}"
++    assert raw[5] == 1, f"not ELFDATA2LSB: {raw[5]}"
++    assert raw[6] == 1, f"not EV_CURRENT: {raw[6]}"
++    assert raw[7] == 0, f"unexpected EI_OSABI: {raw[7]}"
++
++    e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags, e_ehsize, e_phentsize, e_phnum = struct.unpack_from(
++        "<HHIQQQIHHH", raw, 16
++    )
++    assert e_type == 3, f"expected ET_DYN (3), got {e_type}"
++    assert e_machine == 183, f"expected EM_AARCH64 (183), got {e_machine}"
++    assert e_version == 1
++    assert e_ehsize == 64
++    assert e_phentsize == 56
++    if expect_pie:
++        assert e_entry != 0, "PIE must have non-zero entry point"
++    else:
++        assert e_entry == 0, ".so must have e_entry == 0"
++
++    phdrs = []
++    for i in range(e_phnum):
++        off = e_phoff + i * 56
++        phdrs.append(struct.unpack_from("<IIQQQQQQ", raw, off))
++
++    loads = [p for p in phdrs if p[0] == PT_LOAD]
++    assert len(loads) == 3, f"expected 3 PT_LOAD segments, got {len(loads)}"
++    for p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align in loads:
++        assert p_align == 0x4000, f"PT_LOAD p_align must be 16 KiB (0x4000), got {hex(p_align)}"
++        assert (p_vaddr - p_offset) % 0x4000 == 0, "PT_LOAD vaddr-offset not 16 KiB congruent"
++        assert not ((p_flags & PF_W) and (p_flags & PF_X)), f"W^X violated: flags={p_flags}"
++        assert p_offset + p_filesz <= len(raw), "PT_LOAD extends past EOF"
++
++    interps = [p for p in phdrs if p[0] == PT_INTERP]
++    if expect_pie:
++        assert len(interps) == 1
++        _, _, off, _, _, fsz, _, _ = interps[0]
++        assert raw[off : off + fsz] == b"/system/bin/linker64\x00", f"bad PT_INTERP: {raw[off:off+fsz]!r}"
++        assert any(p[0] == PT_PHDR for p in phdrs), "PIE missing PT_PHDR"
++    else:
++        assert len(interps) == 0, ".so must not have PT_INTERP"
++
++    notes = [p for p in phdrs if p[0] == PT_NOTE]
++    assert len(notes) == 1, "expected 1 PT_NOTE"
++    _, _, noff, _, _, nfsz, _, nalign = notes[0]
++    assert nalign == 4 and nfsz == 152
++    note = raw[noff : noff + nfsz]
++    namesz, descsz, ntype = struct.unpack_from("<III", note, 0)
++    assert (namesz, descsz, ntype) == (8, 132, 1), f"bad note header: {(namesz, descsz, ntype)}"
++    assert note[12:20] == b"Android\x00"
++    (note_api,) = struct.unpack_from("<I", note, 20)
++    assert note_api == expect_api, f"note api mismatch: got {note_api}, want {expect_api}"
++    ndk_ver = note[24:88].split(b"\x00", 1)[0]
++    ndk_build = note[88:152].split(b"\x00", 1)[0]
++    assert ndk_ver == b"r27c", f"bad ndk_version: {ndk_ver!r}"
++    assert ndk_build == b"axiomc-hermetic", f"bad ndk_build_number: {ndk_build!r}"
++
++    relros = [p for p in phdrs if p[0] == PT_GNU_RELRO]
++    assert len(relros) == 1, "missing PT_GNU_RELRO"
++    stacks = [p for p in phdrs if p[0] == PT_GNU_STACK]
++    assert len(stacks) == 1 and stacks[0][1] == (PF_R | PF_W), f"bad PT_GNU_STACK: {stacks}"
++
++    dyns = [p for p in phdrs if p[0] == PT_DYNAMIC]
++    assert len(dyns) == 1
++    _, _, doff, _, _, dfsz, _, _ = dyns[0]
++    entries = []
++    for pos in range(0, dfsz, 16):
++        tag, val = struct.unpack_from("<qQ", raw, doff + pos)
++        if tag == DT_NULL:
++            break
++        entries.append((tag, val))
++    tags = dict((t, v) for t, v in entries)
++    assert DT_TEXTREL not in tags, "DT_TEXTREL is forbidden"
++    assert DT_BIND_NOW in tags, "missing DT_BIND_NOW"
++    assert (tags.get(DT_FLAGS, 0) & DF_BIND_NOW) != 0, "missing DF_BIND_NOW"
++    flags1 = tags.get(DT_FLAGS_1, 0)
++    assert (flags1 & DF_1_NOW) != 0, "missing DF_1_NOW"
++    if expect_pie:
++        assert (flags1 & DF_1_PIE) != 0, "PIE missing DF_1_PIE"
++    else:
++        assert (flags1 & DF_1_PIE) == 0, ".so must not set DF_1_PIE"
++
++    strtab_off = tags[DT_STRTAB]
++    strtab_sz = tags[DT_STRSZ]
++    strtab = raw[strtab_off : strtab_off + strtab_sz]
++
++    def read_str(idx: int) -> str:
++        end = strtab.index(b"\x00", idx)
++        return strtab[idx:end].decode("ascii")
++
++    needed = [read_str(v) for t, v in entries if t == DT_NEEDED]
++    assert needed == ["libc.so", "liblog.so"], f"unexpected DT_NEEDED: {needed}"
++    if expect_soname is not None:
++        assert DT_SONAME in tags, ".so missing DT_SONAME"
++        assert read_str(tags[DT_SONAME]) == expect_soname
++    else:
++        assert DT_SONAME not in tags, "PIE must not have DT_SONAME"
++
++
++def parse_dumps(stdout: str) -> dict[str, bytes]:
++    out: dict[str, bytes] = {}
++    for line in stdout.replace("\r\n", "\n").splitlines():
++        if ":" in line:
++            k, v = line.split(":", 1)
++            out[k] = bytes.fromhex(v)
++    return out
++
++
++def main() -> int:
++    if len(sys.argv) < 2:
++        print("usage: android_elf_link_oracle.py <axiomc> [build] [tmp] [root]", file=sys.stderr)
++        return 2
++    axiomc = pathlib.Path(sys.argv[1]).resolve()
++    case_dir = pathlib.Path(__file__).resolve().parent
++    if not axiomc.is_file():
++        print(f"missing compiler binary: {axiomc}", file=sys.stderr)
++        return 2
++
++    errors = []
++    with tempfile.TemporaryDirectory(prefix="axiom_android_link_") as td:
++        tmp_path = pathlib.Path(td)
++        bundle_path = tmp_path / "probe_bundle.ax"
++        host_target = "x86_64-linux" if sys.platform.startswith("linux") else "x86_64-windows"
++        prelude = bc.build_prelude_text(
++            include_sym_pad=True,
++            include_std_sys=True,
++            root=str(ROOT),
++            target=host_target,
++        )
++        modules_text = bc.assemble_compiler_modules(BUNDLE_MODULES, root=str(ROOT))
++        probe_text = (case_dir / PROBE).read_text(encoding="utf-8")
++        bundle_path.write_text(
++            prelude + "\n" + modules_text + "\n// ---probe---\n\n" + probe_text,
++            encoding="utf-8",
++        )
++
++        ri = run_cmd([str(axiomc), "run", "--interp", "--std-root", str(ROOT / "std"), str(bundle_path)], tmp_path)
++        if ri.returncode != 0:
++            errors.append(f"--interp exit {ri.returncode}: {ri.stdout}\n{ri.stderr}")
++        else:
++            dumps_i = parse_dumps(ri.stdout)
++            try:
++                assert "PIE" in dumps_i and "SO" in dumps_i
++                verify_elf64_bytes(dumps_i["PIE"], expect_pie=True, expect_api=29, expect_soname=None)
++                verify_elf64_bytes(dumps_i["SO"], expect_pie=False, expect_api=35, expect_soname="libaxiom_test.so")
++            except AssertionError as exc:
++                errors.append(f"ELF verification failed: {exc}")
++
++            out_exe = tmp_path / "dump_o1.exe"
++            rb = run_cmd(
++                [str(axiomc), "build", "-O1", "--verify-each", "--std-root", str(ROOT / "std"), "-o", str(out_exe), str(bundle_path)],
++                tmp_path,
++            )
++            if rb.returncode != 0:
++                errors.append(f"build -O1 exit {rb.returncode}: {rb.stdout}\n{rb.stderr}")
++            else:
++                rr = run_cmd([str(out_exe)], tmp_path)
++                if rr.returncode != 0:
++                    errors.append(f"run -O1 exit {rr.returncode}: {rr.stdout}\n{rr.stderr}")
++                elif rr.stdout.replace("\r\n", "\n") != ri.stdout.replace("\r\n", "\n"):
++                    errors.append("native -O1 ELF bytes differ from --interp (non-deterministic!)")
++
++    if errors:
++        for e in errors:
++            print(e, file=sys.stderr)
++        return 1
++    sys.stdout.buffer.write(b"ANDROID-ELF-LINK-OK\n")
++    sys.stdout.buffer.flush()
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/selfhost/link/android_elf_link_probe.ax.in b/tests/selfhost/link/android_elf_link_probe.ax.in
+new file mode 100644
+index 00000000..d87f1d5d
+--- /dev/null
++++ b/tests/selfhost/link/android_elf_link_probe.ax.in
+@@ -0,0 +1,58 @@
++// Emits PIE and .so images as raw hex to stdout so Python can independently
++// parse and verify the binary ELF64 headers, segments, note, and .dynamic table (T670).
++module main
++
++use compiler.obj.coff.coff_buf_new
++use compiler.obj.coff.coff_buf_free
++use compiler.link.elf_android.ANDR_LINK_OK
++use compiler.link.elf_android.android_emit_elf_image
++
++fn print_nibble(n: u8) {
++    if n == 0u8 { print("0") }
++    else if n == 1u8 { print("1") }
++    else if n == 2u8 { print("2") }
++    else if n == 3u8 { print("3") }
++    else if n == 4u8 { print("4") }
++    else if n == 5u8 { print("5") }
++    else if n == 6u8 { print("6") }
++    else if n == 7u8 { print("7") }
++    else if n == 8u8 { print("8") }
++    else if n == 9u8 { print("9") }
++    else if n == 10u8 { print("a") }
++    else if n == 11u8 { print("b") }
++    else if n == 12u8 { print("c") }
++    else if n == 13u8 { print("d") }
++    else if n == 14u8 { print("e") }
++    else { print("f") }
++}
++
++fn print_hex_byte(b: u8) {
++    print_nibble((b >> 4u8) & 0xFu8)
++    print_nibble(b & 0xFu8)
++}
++
++fn dump_elf(label: str, is_pie: bool, api: u32, soname: str) -> i32 {
++    let mut buf = coff_buf_new()
++    let rc = unsafe { android_emit_elf_image(mut_view(buf), is_pie, api, soname, 0 as *const u8, 0) }
++    if rc != ANDR_LINK_OK {
++        unsafe { coff_buf_free(mut_view(buf)) }
++        return 1
++    }
++    print(label)
++    print(":")
++    let mut i: usize = 0
++    while i < buf.len {
++        let b = unsafe { *(buf.ptr + i) }
++        print_hex_byte(b)
++        i = i + 1
++    }
++    print("\n")
++    unsafe { coff_buf_free(mut_view(buf)) }
++    return 0
++}
++
++fn main() -> i32 {
++    if dump_elf("PIE", true, 29u32, "") != 0 { return 1 }
++    if dump_elf("SO", false, 35u32, "libaxiom_test.so") != 0 { return 2 }
++    return 0
++}

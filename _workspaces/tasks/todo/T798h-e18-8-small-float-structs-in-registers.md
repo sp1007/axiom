@@ -8,15 +8,14 @@ model: opus
 gate_model: opus
 depends: [T798b, T798c]
 priority: 17
-status: doing
-attempts: 1
+status: todo
+attempts: 0
 paths: [compiler/opt, compiler/lir, compiler/target/x64, compiler/abi, compiler/driver/stages, tests/run/small_structs, tools/bench/vs_c]
 locks: [tools/reachcheck.allow, compiler/driver/opts.ax, compiler/driver/pipeline.ax, tests/opt2/opt2_sroa_inline_probe.ax.in, tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_probe.ax.in, tests/selfhost/driver/gen_driver_tests.py, tests/selfhost/bundle_common.py, tests/selfhost/backend/gen_backend_tests.py, tests/selfhost/interp_opt/gen_interp_opt_tests.py, tests/selfhost/opt/gen_opt_tests.py, tests/conformance/p15/e15_4_inline_specialize_devirt/e15_4_inline_specialize_devirt_oracle.py, tests/conformance/p15/e15_6_lto_pgo_gc/e15_6_lto_pgo_gc_oracle.py, tests/opt/inline_target_features/opt_inline_tf_oracle.py, tests/opt2/opt2_sroa_inline_oracle.py, tests/run/opt_ipa_devirt/opt_ipa_devirt_oracle.py, tests/run/opt_lto/opt_lto_oracle.py, tests/run/opt_pgo_gc/opt_pgo_gc_oracle.py]
 spec: [spec/decisions/ADR-0072-o2-optimizer-pipeline-and-p15-connection.md, spec/SPEC-73-inlining-specialization-devirt.md, spec/SPEC-77-regalloc-machine-opt.md, _workspaces/reports/ui-speed/README.md]
 covers: [REQ-OPT-292]
 started: 2027-01-02 17:12:46
 unblocks: 2
-agent: T798h-impl
 ---
 # T798h — E18.8 — A small struct of floats lives in registers, not in memory
 
@@ -55,3 +54,5 @@ Under **ADR-0072** (Wave 1a), this task is also the first Phase 15 pass connecti
 - 2027-01-02 17:09:43 block: needs locks for selfhost bundle generators listing compiler.opt submodules (sroa)
 - 2027-01-02 17:11:48 unblocked (cycle 2) --note added locks for 5 selfhost bundle generators and 7 opt oracle scripts listing compiler.opt.sroa
 - 2027-01-02 17:12:46 started (attempt 1) T798h-impl
+- 2027-01-02 20:06:28 requeue: 429 quota exhausted (resets ~3h36m) (infrastructure failure: attempt refunded)
+- 2027-01-02 partly done: opt, abi, isel written, no stage-3 build and no speed numbers yet. The work is in `_workspaces/parked/local-0102/T798h.patch` (base `944750f6`) with its report: start with `git apply` of it, then read it critically and go on
