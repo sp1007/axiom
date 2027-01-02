@@ -8,13 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T599r, T798a]
 priority: 12
-status: doing
+status: done
 attempts: 1
 paths: [compiler/target/x64, compiler/lir, tests/encode/naked_body, tests/run/never_call, compiler/backend/session.ax, tests/encode/axiom, _workspaces/baseline-failures.txt]
 spec: [spec/SPEC-03-core-semantics.md]
 covers: [REQ-OWNER-014]
 started: 2027-01-02 01:49:13
-agent: T599v-impl
+finished: 2027-01-02 03:38:38
 ---
 # T599v — E14.6 — The code after a call of a `-> never` function is a trap
 
@@ -40,3 +40,4 @@ Before T599g the caller returned. `encode/naked_body/naked_body.test` fails: `nb
 - 2027-01-02 01:49:13 started (attempt 1) T599v-impl
 
 - 2027-01-02 architect: paths extended per BLOCKED.
+- 2027-01-02 03:38:38 accepted by QA -> done

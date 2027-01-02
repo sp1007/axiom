@@ -444,6 +444,7 @@ pub use compiler.target.x64.encode.X64_MI_PUSH
 pub use compiler.target.x64.encode.X64_MI_POP
 pub use compiler.target.x64.encode.X64_MI_SETCC
 pub use compiler.target.x64.encode.X64_MI_RET
+pub use compiler.target.x64.encode.X64_MI_UD2
 pub use compiler.target.x64.encode.X64_MI_CMOVCC
 pub use compiler.target.x64.encode.X64_MI_XCHG
 pub use compiler.target.x64.encode.X64_MI_LOCK_XADD
@@ -504,6 +505,7 @@ pub use compiler.target.x64.encode.AX_X64_MI_PUSH
 pub use compiler.target.x64.encode.AX_X64_MI_POP
 pub use compiler.target.x64.encode.AX_X64_MI_SETCC
 pub use compiler.target.x64.encode.AX_X64_MI_RET
+pub use compiler.target.x64.encode.AX_X64_MI_UD2
 pub use compiler.target.x64.encode.AX_X64_MI_CMOVCC
 pub use compiler.target.x64.encode.AX_X64_MI_XCHG
 pub use compiler.target.x64.encode.AX_X64_MI_LOCK_XADD
@@ -5621,6 +5623,85 @@ fn isel_sysv_emit_return(
     }
 }
 
+// T599v: LIR basic blocks control flow can enter, as a `bb_count`-byte 0/1 array in the arena: the
+// entry block, every terminator successor, and every unwind landing pad. A block no jump, call
+// continuation or unwinder reaches (the return block after a `loop {}`, the code after a `-> never`
+// call that the continuation jumps over) is left out entirely; a reachable block that ends in
+// `unreachable` ends in `ud2` instead of falling through into the next function.
+fn isel_reachable_bbs(arena: mut_view<Arena>, lir: view<LirBody>) -> *mut u8 {
+    let reach: *mut u8 = arena_alloc_raw(mut_view(*arena), lir.bb_count, 1) as *mut u8;
+    let mut z: usize = 0;
+    while z < lir.bb_count {
+        unsafe { *(reach + z) = 0u8; }
+        z = z + 1;
+    }
+    if lir.bb_count == 0 {
+        return reach;
+    }
+    unsafe { *reach = 1u8; }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut b: usize = 0;
+        while b < lir.bb_count {
+            let lbb: *mut LirBb = unsafe { lir_bb_at(lir.bbs, b) };
+            if unsafe { (*lbb).landing_pad } && (unsafe { *(reach + b) }) == 0u8 {
+                unsafe { *(reach + b) = 1u8; }
+                changed = true;
+            }
+            if (unsafe { *(reach + b) }) != 0u8 {
+                let icnt = unsafe { (*lbb).inst_count };
+                let mut i: usize = 0;
+                while i < icnt {
+                    let inst: *mut LirInst = unsafe { lir_inst_at((*lbb).insts, i) };
+                    let uwb = unsafe { (*inst).unwind_bb } as usize;
+                    if uwb != 0 && uwb < lir.bb_count && (unsafe { *(reach + uwb) }) == 0u8 {
+                        unsafe { *(reach + uwb) = 1u8; }
+                        changed = true;
+                    }
+                    i = i + 1;
+                }
+                let tk = unsafe { (*lbb).term.kind };
+                let mut succ0: i64 = -1i64;
+                let mut succ1: i64 = -1i64;
+                if tk == LIR_TERM_JMP {
+                    succ0 = unsafe { (*lbb).term.jmp_target.v } as i64;
+                } else if tk == LIR_TERM_JCC {
+                    succ0 = unsafe { (*lbb).term.then_target.v } as i64;
+                    succ1 = unsafe { (*lbb).term.else_target.v } as i64;
+                } else if tk == LIR_TERM_ASSERT {
+                    succ0 = unsafe { (*lbb).term.assert_target.v } as i64;
+                } else if tk == LIR_TERM_SWITCH {
+                    succ0 = unsafe { (*lbb).term.otherwise.v } as i64;
+                    let sc = unsafe { (*lbb).term.count };
+                    let mut k: usize = 0;
+                    while k < sc {
+                        let tp = unsafe { lir_switch_target_at((*lbb).term.targets, k) };
+                        let tv = unsafe { (*tp).target.v } as usize;
+                        if tv < lir.bb_count && (unsafe { *(reach + tv) }) == 0u8 {
+                            unsafe { *(reach + tv) = 1u8; }
+                            changed = true;
+                        }
+                        k = k + 1;
+                    }
+                }
+                if succ0 >= 0i64 && (succ0 as usize) < lir.bb_count &&
+                   (unsafe { *(reach + (succ0 as usize)) }) == 0u8 {
+                    unsafe { *(reach + (succ0 as usize)) = 1u8; }
+                    changed = true;
+                }
+                if succ1 >= 0i64 && (succ1 as usize) < lir.bb_count &&
+                   (unsafe { *(reach + (succ1 as usize)) }) == 0u8 {
+                    unsafe { *(reach + (succ1 as usize)) = 1u8; }
+                    changed = true;
+                }
+            }
+            b = b + 1;
+        }
+    }
+    reach
+}
+
 pub fn x64_isel_raw_in_arena(
     arena: mut_view<Arena>,
     lir: view<LirBody>,
@@ -5661,6 +5742,7 @@ pub fn x64_isel_raw_sysv_in_arena(
         slot_offset: slot_offset,
     };
     let pcx = unsafe { address_of_mut(raw_cx) as *mut RawIselCtx };
+    let reach: *mut u8 = isel_reachable_bbs(mut_view(*arena), lir);
 
     let mut b: usize = 0;
     while b < lir.bb_count {
@@ -5669,6 +5751,10 @@ pub fn x64_isel_raw_sysv_in_arena(
         unsafe {
             x64_mi_bb_reset(mut_view(*mbb), b as u32);
             (*pcx).mbb = mbb;
+        }
+        if (unsafe { *(reach + b) }) == 0u8 {
+            b = b + 1;
+            continue;
         }
 
         if b == 0 && callee_ret_in_mem {
@@ -6050,6 +6136,10 @@ pub fn x64_isel_raw_sysv_in_arena(
                     }
                     isel_mi_0(mut_view(*mi), mut_view(*mbb), X64_MI_RET);
                 }
+            }
+        } else if term_kind == LIR_TERM_UNREACHABLE {
+            unsafe {
+                isel_mi_0(mut_view(*mi), mut_view(*mbb), X64_MI_UD2);
             }
         }
 
@@ -10145,6 +10235,8 @@ fn isel_opt_lower_terminator(
             }
             isel_mi_0(mut_view(*mi), mut_view(*mbb), X64_MI_RET);
         }
+    } else if term_kind == LIR_TERM_UNREACHABLE {
+        isel_mi_0(mut_view(*mi), mut_view(*mbb), X64_MI_UD2);
     }
 }
 
@@ -10269,6 +10361,16 @@ pub fn x64_isel_opt_sysv_in_arena(
             *(((slot0_bb_mask as usize) + bi) as *mut u8) = 0u8;
         }
         bi = bi + 1;
+    }
+    // T599v: a block no jump, call continuation or unwinder reaches is left out (see
+    // `isel_reachable_bbs`); a reachable `unreachable` block ends in `ud2`.
+    let reach: *mut u8 = isel_reachable_bbs(mut_view(*arena), lir);
+    let mut ri: usize = 0;
+    while ri < bcnt {
+        if (unsafe { *(reach + ri) }) == 0u8 {
+            unsafe { *(((bb_skip as usize) + ri) as *mut u8) = 1u8; }
+        }
+        ri = ri + 1;
     }
 
     let mut ctx = IselOptCtx {
