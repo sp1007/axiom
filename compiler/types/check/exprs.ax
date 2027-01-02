@@ -107,6 +107,8 @@ use compiler.hir.hir.HIR_TYPE_VIEW
 use compiler.hir.hir.HIR_VIS_PRIVATE
 use compiler.hir.hir.HIR_VIS_PUB_MODULE
 use compiler.hir.hir.HIR_VIS_PUB_PACKAGE
+use compiler.hir.hir.HIR_ASM_OP_IN
+use compiler.hir.hir.HirAsmOperand
 use compiler.hir.hir.HirAttr
 use compiler.hir.hir.HirAttrArg
 use compiler.hir.hir.HirBlock
@@ -165,6 +167,7 @@ use compiler.types.types.TY_U128
 use compiler.types.types.TY_U32
 use compiler.types.types.TY_U64
 use compiler.types.types.TY_USIZE
+use compiler.types.types.TY_VAR
 use compiler.types.types.TY_VIEW
 use compiler.types.types.Thir
 use compiler.types.types.capture_at
@@ -235,6 +238,7 @@ use compiler.types.check.coercion.is_intlike
 use compiler.types.check.coercion.is_never
 use compiler.types.check.coercion.kind_of
 use compiler.types.check.coercion.new_int_var
+use compiler.types.check.coercion.new_ty_var
 use compiler.types.check.coercion.peek_arith_tree_int_type
 use compiler.types.check.coercion.resolve_ty
 use compiler.types.check.items.tc_addr_stmt_const
@@ -632,6 +636,20 @@ fn scan_expr_captures(
         let in_e: *mut HirExpr = unsafe { (*expr).inner };
         let is_m = unsafe { (*expr).is_mut };
         scan_expr_captures(mut_view(*cx), in_e, mut_view(*inner), caps, mut_view(*cap_count), is_m, false);
+    } else if ek == HIR_EXPR_UNSAFE && unsafe { (*expr).is_inline_asm } {
+        // T558p: an asm operand names a place of the enclosing function:
+        // `in(..)` reads it, `out(..)`/`inout(..)` write it. Without this the
+        // variable was not captured at all and the verifier refused the
+        // operand (`AX_VERIFY_INLINE_ASM`) on correct code.
+        let mut aop: *mut HirAsmOperand = unsafe { (*expr).asm_operands };
+        while ((aop as usize) != 0) {
+            let aexpr: *mut HirExpr = unsafe { (*aop).expr };
+            let awrites = unsafe { (*aop).kind } != HIR_ASM_OP_IN;
+            if (aexpr as usize) != 0 {
+                scan_expr_captures(mut_view(*cx), aexpr, mut_view(*inner), caps, mut_view(*cap_count), awrites, false);
+            }
+            aop = unsafe { (*aop).next };
+        }
     } else if ek == HIR_EXPR_BLOCK || ek == HIR_EXPR_UNSAFE || ek == HIR_EXPR_COMPTIME || ek == HIR_EXPR_LOOP {
         let blk: *mut HirBlock = unsafe { (*expr).block };
         scan_block_captures(mut_view(*cx), blk, mut_view(*inner), caps, mut_view(*cap_count));
@@ -1936,7 +1954,26 @@ pub fn check_expr_closure(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
                 } else {
                     true
                 };
-                if !mutated && is_c {
+                // T558p: a captured `view<T>`/`mut_view<T>` parameter keeps its
+                // own type as the capture type, even when the body writes
+                // through it (`v.x = ..`). Wrapping it in another `mut_view`
+                // made the environment take `&mut` of the immutable parameter
+                // binding, which the verifier refused; with the capture type
+                // `mut_view<T>` itself the environment borrows `&mut (*v)`.
+                // The mode stays `CAP_MUT_VIEW`, so the closure still does
+                // not satisfy `Fn`.
+                let base_kind = kind_of(mut_view(*cx), (TypeId { v: base_ty_v }));
+                if mutated && base_kind == TY_MUT_VIEW {
+                    unsafe {
+                        (*cc).mode = CAP_MUT_VIEW;
+                        (*cc).ty.v = base_ty_v;
+                    }
+                } else if !mutated && base_kind == TY_VIEW {
+                    unsafe {
+                        (*cc).mode = CAP_VIEW;
+                        (*cc).ty.v = base_ty_v;
+                    }
+                } else if !mutated && is_c {
                     unsafe {
                         (*cc).mode = CAP_COPY;
                         (*cc).ty.v = base_ty_v;
@@ -2011,6 +2048,15 @@ pub fn check_expr_closure(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
             exp_ret.v = unsafe { (*exp_t).ret_type.v };
         }
 
+        // T558p: with no declared or expected result type, `return e` in the body
+        // still has a result type to infer: a fresh variable that the tail and
+        // every `return` unify with, instead of checking `e` against unit.
+        let inferred_ret = exp_ret.v == 0u32;
+        if inferred_ret {
+            let rv = unsafe { new_ty_var(mut_view(*cx), view((*expr).span)) };
+            exp_ret.v = rv.v;
+        }
+
         let old_ret = (TypeId { v: cx.return_type.v });
         let old_vars_len = cx.vars_len;
         let old_in_closure = cx.in_closure;
@@ -2036,6 +2082,33 @@ pub fn check_expr_closure(cx: mut_view<TypeckCtx>, expr: *const HirExpr, expecte
             r_body = resolve_ty(mut_view(*cx), (TypeId { v: r_body.v }));
         }
         body_ty.v = r_body.v;
+        // T558p: a body that diverges on every path (`{ return 5; }`, both arms
+        // returning, `loop { return 5 }`) has type `never`; the closure result
+        // type is the declared/expected/inferred one, not `never`. Using
+        // `never` for the lifted item made the verifier reject the assignment
+        // to the return place (`AX_VERIFY_TYPE_MISMATCH` on correct code).
+        if is_never(mut_view(*cx), (TypeId { v: body_ty.v })) {
+            let r_exp = resolve_ty(mut_view(*cx), (TypeId { v: exp_ret.v }));
+            if kind_of(mut_view(*cx), (TypeId { v: r_exp.v })) == TY_INT_VAR {
+                let _ = unify_ty(mut_view(*cx), (TypeId { v: r_exp.v }), (TypeId { v: i32_v }));
+                body_ty = resolve_ty(mut_view(*cx), (TypeId { v: r_exp.v }));
+            } else if kind_of(mut_view(*cx), (TypeId { v: r_exp.v })) != TY_VAR {
+                body_ty.v = r_exp.v;
+            }
+            // An unresolved inferred variable stays `never`: the body diverges
+            // without giving a value back (`|| { loop {} }`).
+        } else if inferred_ret {
+            // The tail and the `return`s unified with the inferred variable;
+            // if it resolved to something else (a `return` value), that is the
+            // result type. An unresolved variable keeps the tail type.
+            let r_exp = resolve_ty(mut_view(*cx), (TypeId { v: exp_ret.v }));
+            if kind_of(mut_view(*cx), (TypeId { v: r_exp.v })) == TY_INT_VAR {
+                let _ = unify_ty(mut_view(*cx), (TypeId { v: r_exp.v }), (TypeId { v: i32_v }));
+                body_ty = resolve_ty(mut_view(*cx), (TypeId { v: r_exp.v }));
+            } else if kind_of(mut_view(*cx), (TypeId { v: r_exp.v })) != TY_VAR {
+                body_ty.v = r_exp.v;
+            }
+        }
 
         cx.return_type.v = old_ret.v;
         cx.vars_len = old_vars_len;

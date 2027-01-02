@@ -8,11 +8,13 @@ model: sonnet
 gate_model: opus
 depends: [T558i, T558j, T599g]
 priority: 15
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [compiler/types/check, compiler/traits/solver.ax, compiler/mir/builder.ax, compiler/interp, compiler/own, compiler/driver/pipeline.ax, tests/run/closure_forms, tests/ui/closure_forms]
 spec: [spec/SPEC-10-ownership.md, spec/SPEC-03-core-semantics.md]
 covers: [REQ-OWNER-014]
+started: 2027-01-02 02:09:37
+finished: 2027-01-02 03:25:57
 ---
 # T558p — E14.2 — Correct closures are refused with internal errors: `return` at the end, `Fn` parameters, several callable bounds
 
@@ -47,3 +49,5 @@ covers: [REQ-OWNER-014]
 
 ## Log
 - 2026-12-25 created by architect (arch-findings-1225; found by T558i and its checks, and by the check of T799g)
+- 2027-01-02 02:09:37 started (attempt 1) T558p-impl
+- 2027-01-02 03:25:57 accepted by QA -> done
