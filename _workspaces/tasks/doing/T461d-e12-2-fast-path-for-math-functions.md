@@ -8,11 +8,13 @@ model: opus
 gate_model: opus
 depends: [T798a]
 priority: 18
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [std/math, tests/run/math_fast, tests/conformance/p12, tests/perf/math_fast]
 spec: [spec/SPEC-41-floating-point.md, _workspaces/reports/ui-speed/README.md]
 covers: [REQ-OWNER-014]
+started: 2027-01-02 14:43:48
+agent: T461d-impl
 ---
 # T461d — E12.2 — `sin_f32` and the other math functions get a fast path
 
@@ -36,3 +38,4 @@ covers: [REQ-OWNER-014]
 
 ## Log
 - 2027-01-01 created from the measurement for the GUI direction (ADR-0071)
+- 2027-01-02 14:43:48 started (attempt 1) T461d-impl
