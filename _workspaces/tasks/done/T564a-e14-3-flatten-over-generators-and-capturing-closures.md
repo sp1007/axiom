@@ -8,12 +8,13 @@ model: opus
 gate_model: opus
 depends: [T564]
 priority: 100
-status: todo
-attempts: 0
+status: done
+attempts: 1
 paths: [std/iter, compiler/types/check, compiler/traits, compiler/mir/lower, compiler/mir/gen_lower.ax, compiler/verify/verifier.ax, tests/run/iter_gen, tests/ui/iter_gen]
 spec: [spec/SPEC-62-generators.md]
 covers: []
-started: 2027-01-02 16:47:31
+started: 2027-01-02 13:25:38
+finished: 2027-01-02 14:40:16
 ---
 # T564a — E14.3 — `flatten` over a generator of generators, and capturing closures in the `std.iter` adapters
 
@@ -47,3 +48,5 @@ Found in the review of T564 (`bca1b186`). Programs in `_workspaces/reports/T564a
 - 2027-01-02 16:47:31 started (attempt 1) T564a-impl
 - 2027-01-02 20:21:14 requeue: quota exhausted; the change is parked (infrastructure failure: attempt refunded)
 - 2027-01-02 implemented (STATUS: COMPLETE), QA had not finished. The work is in `_workspaces/parked/local-0102/T564a.patch` (base `944750f6`) with its report: start with `git apply` of it, then read it critically and go on
+- 2027-01-02 13:25:38 started (attempt 1) T564a-impl
+- 2027-01-02 14:40:16 accepted by QA -> done
