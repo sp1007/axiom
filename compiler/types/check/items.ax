@@ -247,6 +247,7 @@ use compiler.types.typeck.fre_sv_eq_str
 use compiler.types.typeck.intern_enum_ty
 use compiler.types.typeck.intern_fn_ty_full
 use compiler.types.typeck.intern_struct_ty
+use compiler.types.check.exprs.tc_gen_collect_yield_block
 use compiler.types.check.coercion.is_error
 use compiler.types.check.coercion.kind_of
 use compiler.types.check.coercion.new_ty_var
@@ -5582,6 +5583,108 @@ fn tc_record_copy_assoc_scope(cx: mut_view<TypeckCtx>, f_it: *const HirItem, par
     }
 }
 
+// T564a: number of nested abstract `Yield<...>` layers inside a `gen fn`'s yielded type.
+fn tc_gen_abstract_yield_depth(cx: view<TypeckCtx>, it: *const HirItem) -> usize {
+    if (it as usize) == 0 || (unsafe { (*it).kind }) != HIR_ITEM_FN || !(unsafe { (*it).is_gen }) {
+        return 0;
+    }
+    let fn_ty_id = unsafe { thir_get_item_type(view(*cx.thir), it) };
+    if fn_ty_id.v == 0u32 {
+        return 0;
+    }
+    let fn_ty = unsafe { type_get(view((*cx.thir).interner), TypeId { v: fn_ty_id.v }) };
+    if (fn_ty as usize) == 0 || (unsafe { (*fn_ty).kind }) != TY_FN {
+        return 0;
+    }
+    let coro_id_v = unsafe { (*fn_ty).ret_type.v };
+    let coro_ty = unsafe { type_get(view((*cx.thir).interner), TypeId { v: coro_id_v }) };
+    if (coro_ty as usize) == 0 || (unsafe { (*coro_ty).kind }) != TY_COROUTINE {
+        return 0;
+    }
+    let mut depth: usize = 0;
+    let mut cur_v = unsafe { (*coro_ty).ret_type.v };
+    while cur_v != 0u32 && depth < 16 {
+        let ct = unsafe { type_get(view((*cx.thir).interner), TypeId { v: cur_v }) };
+        if (ct as usize) == 0 || (unsafe { (*ct).kind }) != TY_COROUTINE || (unsafe { (*ct).def as usize }) != 0 {
+            break;
+        }
+        depth = depth + 1;
+        cur_v = unsafe { (*ct).ret_type.v };
+    }
+    depth
+}
+
+// T564a: when a `gen fn` is annotated with an abstract inner generator type
+// (e.g. `-> Yield<Yield<T>>`), refine its yielded type to the concrete generator
+// state machine yielded by its body so `flatten(gg())` dispatches statically.
+fn tc_refine_gen_abstract_yield(cx: mut_view<TypeckCtx>, it: *mut HirItem, body_blk: *mut HirBlock) {
+    if (it as usize) == 0 || (body_blk as usize) == 0 || !(unsafe { (*it).is_gen }) {
+        return;
+    }
+    if tc_gen_abstract_yield_depth(view(*cx), it as *const HirItem) == 0 {
+        return;
+    }
+    let mut concrete = TypeId { v: 0u32 };
+    let mut conflict = false;
+    tc_gen_collect_yield_block(mut_view(*cx), body_blk, mut_view(concrete), mut_view(conflict));
+    if conflict || concrete.v == 0u32 {
+        return;
+    }
+    let r_conc = resolve_ty(mut_view(*cx), TypeId { v: concrete.v });
+    let ct = unsafe { type_get(view((*cx.thir).interner), TypeId { v: r_conc.v }) };
+    if (ct as usize) == 0 || (unsafe { (*ct).kind }) != TY_COROUTINE || (unsafe { (*ct).def as usize }) == 0 {
+        return;
+    }
+    let fn_ty_id = unsafe { thir_get_item_type(view(*cx.thir), it as *const HirItem) };
+    if fn_ty_id.v == 0u32 {
+        return;
+    }
+    let fn_ty = unsafe { type_get(view((*cx.thir).interner), TypeId { v: fn_ty_id.v }) };
+    if (fn_ty as usize) == 0 || (unsafe { (*fn_ty).kind }) != TY_FN {
+        return;
+    }
+    let coro_id_v = unsafe { (*fn_ty).ret_type.v };
+    let coro_ty = unsafe { type_get(view((*cx.thir).interner), TypeId { v: coro_id_v }) };
+    if (coro_ty as usize) == 0 || (unsafe { (*coro_ty).kind }) != TY_COROUTINE {
+        return;
+    }
+    let cdef = unsafe { (*coro_ty).def };
+    let cargs = unsafe { (*coro_ty).args };
+    let cacnt = unsafe { (*coro_ty).arg_count };
+    let is_u = unsafe { (*fn_ty).is_unsafe };
+    let abi_v = unsafe { (*fn_ty).abi.v };
+    let ptypes = unsafe { (*fn_ty).param_types };
+    let pcnt = unsafe { (*fn_ty).param_count };
+    let new_coro = unsafe {
+        intern_coroutine_ty(
+            mut_view((*cx.thir).interner),
+            cdef,
+            TypeId { v: r_conc.v },
+            cargs,
+            cacnt
+        )
+    };
+    let new_fn_ty = unsafe {
+        intern_fn_ty_full(
+            mut_view((*cx.thir).interner),
+            is_u,
+            StrId { v: abi_v },
+            ptypes,
+            pcnt,
+            TypeId { v: new_coro.v },
+            it
+        )
+    };
+    unsafe { thir_set_item_type(mut_view(*cx.thir), it, TypeId { v: new_fn_ty.v }); }
+    let isym = unsafe { (*it).symbol };
+    if isym.v != 0u32 {
+        let prev_sym = unsafe { thir_get_symbol_type(view(*cx.thir), SymbolId { v: isym.v }) };
+        if prev_sym.v != 0u32 {
+            unsafe { thir_set_sym_type(mut_view(*cx.thir), SymbolId { v: isym.v }, TypeId { v: new_fn_ty.v }); }
+        }
+    }
+}
+
 fn check_item_body(cx: mut_view<TypeckCtx>, it: *mut HirItem, parent_impl: *const HirItem) {
     if (it as usize) == 0 {
         return;
@@ -5670,6 +5773,9 @@ fn check_item_body(cx: mut_view<TypeckCtx>, it: *mut HirItem, parent_impl: *cons
             tc_select_pending_trait_impls(mut_view(*cx));
             default_int_vars(mut_view(*cx));
             check_literal_ranges(mut_view(*cx));
+            if unsafe { (*it).is_gen } {
+                tc_refine_gen_abstract_yield(mut_view(*cx), it, body_blk);
+            }
             unsafe {
                 (*cx.thir).interner.copy_assoc_args = saved_ca_args;
                 (*cx.thir).interner.copy_assoc_count = saved_ca_cnt;
@@ -6722,6 +6828,56 @@ pub fn typeck_pass1b_and_2(
         }
     }
 
+    // Pass 2a (T564a): Check `gen fn` bodies that return abstract `Yield<Yield<...>>`
+    // before their callers (innermost nesting depth first), so their concrete yielded
+    // generator type is known when callers invoke `flatten(gg())` regardless of item order.
+    let mut prechecked_cap: usize = 0;
+    let mut prechecked_len: usize = 0;
+    let mut prechecked: *mut usize = 0 as *mut usize;
+    let mut gen_depth: usize = 1;
+    while gen_depth <= 8 {
+        top_it = hir_file.items;
+        while ((top_it as usize) != 0) {
+            let tk = unsafe { (*top_it).kind };
+            if tk == HIR_ITEM_FN {
+                let sym_v = unsafe { (*top_it).symbol.v };
+                if !(sym_v >= 0x40000000u32 && sym_v < 0x50000000u32) {
+                    let orig_m = find_orig_impl_member_with_thir(hir_file, thir_ptr as *const Thir, top_it);
+                    if (orig_m as usize) == 0 && tc_gen_abstract_yield_depth(view(*cx), top_it as *const HirItem) == gen_depth {
+                        cx.current_impl = 0 as *const HirItem;
+                        cx.self_ty.v = 0u32;
+                        check_item_body(mut_view(*cx), top_it, 0 as *const HirItem);
+                        if prechecked_len == prechecked_cap {
+                            let new_cap = if prechecked_cap == 0 { 8 } else { mul_usize(prechecked_cap, 2) };
+                            let new_arr = unsafe {
+                                arena_alloc_raw(
+                                    mut_view((*cx.thir).interner.arena),
+                                    mul_usize(new_cap, size_of<usize>()),
+                                    align_of<usize>()
+                                ) as *mut usize
+                            };
+                            if prechecked_len > 0 {
+                                unsafe {
+                                    ptr_copy_nonoverlapping<u8>(
+                                        prechecked as *const u8,
+                                        new_arr as *mut u8,
+                                        mul_usize(prechecked_len, size_of<usize>())
+                                    );
+                                }
+                            }
+                            prechecked = new_arr;
+                            prechecked_cap = new_cap;
+                        }
+                        unsafe { *usize_at(prechecked, prechecked_len) = top_it as usize; }
+                        prechecked_len = prechecked_len + 1;
+                    }
+                }
+            }
+            top_it = unsafe { (*top_it).next };
+        }
+        gen_depth = gen_depth + 1;
+    }
+
     // Pass 2: Typecheck function, method, and const bodies.
     top_it = hir_file.items;
     while ((top_it as usize) != 0) {
@@ -6729,6 +6885,19 @@ pub fn typeck_pass1b_and_2(
         if tk == HIR_ITEM_FN {
             let sym_v = unsafe { (*top_it).symbol.v };
             if sym_v >= 0x40000000u32 && sym_v < 0x50000000u32 {
+                top_it = unsafe { (*top_it).next };
+                continue;
+            }
+            let mut already_checked = false;
+            let mut pi: usize = 0;
+            while pi < prechecked_len {
+                if unsafe { *usize_at(prechecked, pi) } == (top_it as usize) {
+                    already_checked = true;
+                    break;
+                }
+                pi = pi + 1;
+            }
+            if already_checked {
                 top_it = unsafe { (*top_it).next };
                 continue;
             }
