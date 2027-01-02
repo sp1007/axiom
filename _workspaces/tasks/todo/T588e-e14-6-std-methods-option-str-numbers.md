@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [std/core/option.ax, std/core/result.ax, std/text, std/core/num.ax, std/core/float.ax, tests/run/std_methods]
 spec: [spec/SPEC-03-core-semantics.md]
-covers: [REQ-OWNER-014]
+covers: [REQ-OWNER-014, REQ-OWNER-017]
 ---
 # T588e — E14.6 — Methods people expect on `Option`, `Result`, `str`, `String` and numbers
 

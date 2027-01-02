@@ -12,7 +12,7 @@ status: todo
 attempts: 0
 paths: [std/alloc/vec.ax, std/alloc, std/core, tests/run/vec_methods, tests/ui/vec_methods]
 spec: [spec/SPEC-11-capability.md, spec/SPEC-03-core-semantics.md]
-covers: [REQ-OWNER-014]
+covers: [REQ-OWNER-014, REQ-OWNER-017]
 ---
 # T588d — E14.6 — `Vec` has methods: `Vec.new()`, `v.push(x)`, `v.pop()`, `v.len()`
 
