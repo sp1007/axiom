@@ -107,8 +107,10 @@ EXACT = {
     "nb_loop_asm": bytes.fromhex("90e9faffffff"),
     "nb_asm_loop": bytes.fromhex("90e9fbffffff"),
     "nb_loop_break_asm": bytes.fromhex("90c3c3"),
-    "nb_call_never_tail": CALL + b"\xc3",
-    "nb_call_never_stmt": CALL + b"\xc3",
+    # T599v: after a `-> never` call the continuation is `unreachable`, which traps with `ud2`
+    # (0F 0B) instead of returning: a callee that returns after all must not fall through.
+    "nb_call_never_tail": CALL + bytes.fromhex("0f0b"),
+    "nb_call_never_stmt": CALL + bytes.fromhex("0f0b"),
     "nb_call_unit_stmt": CALL + b"\xc3\xc3",
     "nb_continue": bytes.fromhex("e9fbffffff"),
     "nb_asm_ret": b"\xc3\xc3",

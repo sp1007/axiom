@@ -4965,6 +4965,9 @@ fn once_check_use(c: mut_view<UnsafeChecker>, key: *const HirExpr, call: *const 
                 once_report(mut_view(*c), key, f, clos_v, true);
                 return;
             }
+            if a_v != 0u32 && once_check_trait_use(mut_view(*c), key, f, parent, gp as *const HirGenericParam, idx, a_v) {
+                return;
+            }
             idx = idx + 1;
             gp = unsafe { (*gp).next };
         }
@@ -4983,6 +4986,364 @@ fn once_bound_lost(c: mut_view<UnsafeChecker>, f: *const HirItem, parent: *const
     }
     *clos_v = s.hit;
     !once_bounds_hold(view(env), f, parent, gp, a_v)
+}
+
+// T558p: a trait bound can hide the once-only closure one level down:
+// `drive<T: Tw>(t: T)` with `impl<F: FnOnce<R>> Tw for S<F>` whose `tw`
+// calls `self.f` twice, used with an `S<closure>` whose closure gives a
+// captured value away. The bound holds (the closure is `FnOnce`), so
+// `once_bound_lost` is silent, and the instance was only checked by
+// `run`/`build`: `check` accepted what they refused. Ask the impl method
+// that this use actually calls whether its `FnOnce` parameter may be a
+// once-only closure, and report at the second call.
+fn once_check_trait_use(
+    c: mut_view<UnsafeChecker>,
+    key: *const HirExpr,
+    f: *const HirItem,
+    parent: *const HirItem,
+    gp: *const HirGenericParam,
+    gp_idx: usize,
+    a_v: u32
+) -> bool {
+    if (c.sink as usize) == 0 || (c.hir as usize) == 0 {
+        return false;
+    }
+    let env = once_env(view(*c));
+    // The concrete type, unwrapped from views.
+    let mut t: *mut AxType = capture_ty(view(env), a_v);
+    let mut hops: usize = 0;
+    while (t as usize) != 0 && hops < 8 &&
+          ((unsafe { (*t).kind }) == TY_VIEW || (unsafe { (*t).kind }) == TY_MUT_VIEW || (unsafe { (*t).kind }) == TY_PTR) {
+        t = capture_ty(view(env), unsafe { (*t).pointee.v });
+        hops = hops + 1;
+    }
+    if (t as usize) == 0 || ((unsafe { (*t).kind }) != TY_STRUCT && (unsafe { (*t).kind }) != TY_ENUM) {
+        return false;
+    }
+    let head_def: *const HirItem = unsafe { (*t).def };
+    if (head_def as usize) == 0 {
+        return false;
+    }
+    let head_name = conc_get_name_sv(view(*c), unsafe { (*head_def).name.v });
+    if head_name.len == 0 {
+        return false;
+    }
+    // Method names this use calls on a value of the parameter type.
+    let mut names: [8]u32 = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let mut name_count: usize = 0;
+    let f_body: *mut HirBlock = unsafe { (*f).body };
+    if (f_body as usize) != 0 {
+        once_scan_method_names_block(view(*c), f_body, gp_idx, mut_view(names), mut_view(name_count));
+    }
+    if name_count == 0 {
+        return false;
+    }
+    // Every trait bound of the parameter, on the parameter and in `where`.
+    let mut round: usize = 0;
+    while round < 3 {
+        let mut bounds: *const HirType = 0 as *const HirType;
+        if round == 0 {
+            bounds = unsafe { (*gp).bounds as *const HirType };
+        }
+        round = round + 1;
+        if round > 1 {
+            // Rounds 2 and 3 walk the `where` clauses below instead.
+            let it = if round == 2 { f } else { parent };
+            if (it as usize) == 0 {
+                continue;
+            }
+            let wc = unsafe { (*it).where_clause as *const HirWhereClause };
+            let mut wp = if (wc as usize) != 0 { unsafe { (*wc).preds as *const HirWherePred } } else { 0 as *const HirWherePred };
+            while (wp as usize) != 0 {
+                if capture_where_names(wp, gp) &&
+                   once_check_trait_bounds(mut_view(*c), key, t, head_name, view(names), name_count, unsafe { (*wp).bounds as *const HirType }) {
+                    return true;
+                }
+                wp = unsafe { (*wp).next as *const HirWherePred };
+            }
+            continue;
+        }
+        if (bounds as usize) != 0 &&
+           once_check_trait_bounds(mut_view(*c), key, t, head_name, view(names), name_count, bounds) {
+            return true;
+        }
+    }
+    false
+}
+
+// One bound list of `once_check_trait_use`: for each trait bound, the impl
+// of that trait for the concrete head type, and whether a method this use
+// calls may call its `FnOnce` parameter more than once.
+fn once_check_trait_bounds(
+    c: mut_view<UnsafeChecker>,
+    key: *const HirExpr,
+    t: *mut AxType,
+    head_name: StrView,
+    names: view<[8]u32>,
+    name_count: usize,
+    bounds: *const HirType
+) -> bool {
+    let env = once_env(view(*c));
+    let mut b: *const HirType = bounds;
+    while (b as usize) != 0 {
+        let cur: *const HirType = b;
+        b = unsafe { (*b).next as *const HirType };
+        if (unsafe { (*cur).kind }) != HIR_TYPE_PATH || (unsafe { (*cur).path.name.v }) == 0u32 {
+            continue;
+        }
+        let trait_name = conc_get_name_sv(view(*c), unsafe { (*cur).path.name.v });
+        if trait_name.len == 0 || simd_sv_is(view(trait_name), "FnOnce") || simd_sv_is(view(trait_name), "Fn") ||
+           simd_sv_is(view(trait_name), "FnMut") || simd_sv_is(view(trait_name), "Callable") {
+            continue;
+        }
+        let mut it: *const HirItem = unsafe { (*c.hir).items as *const HirItem };
+        while (it as usize) != 0 {
+            let impl_it: *const HirItem = it;
+            it = unsafe { (*it).next as *const HirItem };
+            if (unsafe { (*impl_it).kind }) != HIR_ITEM_IMPL || (unsafe { (*impl_it).is_negative }) ||
+               (unsafe { (*impl_it).trait_path as usize }) == 0 || (unsafe { (*impl_it).self_type as usize }) == 0 {
+                continue;
+            }
+            let tp: *const HirType = unsafe { (*impl_it).trait_path as *const HirType };
+            let st: *const HirType = unsafe { (*impl_it).self_type as *const HirType };
+            if (unsafe { (*tp).kind }) != HIR_TYPE_PATH || (unsafe { (*st).kind }) != HIR_TYPE_PATH {
+                continue;
+            }
+            let impl_trait = conc_get_name_sv(view(*c), unsafe { (*tp).path.name.v });
+            let impl_head = conc_get_name_sv(view(*c), unsafe { (*st).path.name.v });
+            if !sv_eq(view(impl_trait), view(trait_name)) || !sv_eq(view(impl_head), view(head_name)) {
+                continue;
+            }
+            if once_check_impl_once(mut_view(*c), key, t, impl_it, st, names, name_count) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn once_check_impl_once(
+    c: mut_view<UnsafeChecker>,
+    key: *const HirExpr,
+    t: *mut AxType,
+    impl_it: *const HirItem,
+    st: *const HirType,
+    names: view<[8]u32>,
+    name_count: usize
+) -> bool {
+    let env = once_env(view(*c));
+    let gps = unsafe { (*impl_it).generic_params as *const HirGenericParams };
+    if (gps as usize) == 0 {
+        return false;
+    }
+    let mut gp: *mut HirGenericParam = unsafe { (*gps).params };
+    let mut j: usize = 0;
+    while (gp as usize) != 0 {
+        let cur_gp: *mut HirGenericParam = gp;
+        gp = unsafe { (*gp).next };
+        let idx = j;
+        j = j + 1;
+        let mut k = capture_callable(view(env), unsafe { (*cur_gp).bounds as *const HirType });
+        k = k | capture_where(view(env), impl_it, cur_gp as *const HirGenericParam);
+        if (k & (CALL_ONCE | CALL_ANY)) == 0u8 || (k & CALL_OFTEN) != 0u8 {
+            continue;
+        }
+        // The type this parameter stands for in the concrete type: the
+        // self type `S<F>` names it at one argument position.
+        let arg_v = once_impl_arg_for(view(*c), t, st, cur_gp as *const HirGenericParam);
+        if arg_v == 0u32 {
+            continue;
+        }
+        let mut clos_v: u32 = 0u32;
+        if own_closure_is_once(view(env), arg_v) {
+            clos_v = arg_v;
+        } else {
+            let mut s = unsafe { holds_ctx(address_of_mut(c.once_clean), address_of_mut(c.once_raised)) };
+            if holds_owned(view(env), mut_view(s), arg_v) {
+                clos_v = s.hit;
+            }
+        }
+        if clos_v == 0u32 {
+            continue;
+        }
+        let mut m: *const HirItem = unsafe { (*impl_it).members as *const HirItem };
+        while (m as usize) != 0 {
+            let method: *const HirItem = m;
+            m = unsafe { (*m).next as *const HirItem };
+            if (unsafe { (*method).kind }) != HIR_ITEM_FN || (unsafe { (*method).body as usize }) == 0 {
+                continue;
+            }
+            let m_name_v = unsafe { (*method).name.v };
+            let mut called = false;
+            let mut ni: usize = 0;
+            while ni < name_count {
+                if (*names)[ni] == m_name_v {
+                    called = true;
+                }
+                ni = ni + 1;
+            }
+            if !called {
+                continue;
+            }
+            let mut sp = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+            let ok = unsafe { own_param_called_once_at(view(env), mut_view(*c.sink), mut_view(c.once_cache), method, idx, 0, mut_view(sp)) };
+            if !ok {
+                if sp.file.v == 0u32 {
+                    sp = unsafe { conc_copy_span(view((*key).span)) };
+                }
+                once_report_at(mut_view(*c), sp, method, clos_v, false);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The argument of the concrete type `t` at the position where the impl
+// self type `st` names the parameter `gp`, or 0.
+fn once_impl_arg_for(c: view<UnsafeChecker>, t: *mut AxType, st: *const HirType, gp: *const HirGenericParam) -> u32 {
+    let hga: *mut HirGenericArgs = unsafe { (*st).path.generic_args };
+    if (hga as usize) == 0 {
+        return 0u32;
+    }
+    let gp_name_v = unsafe { (*gp).name.v };
+    let mut ga: *mut HirGenericArg = unsafe { (*hga).args };
+    let mut pos: usize = 0;
+    while (ga as usize) != 0 {
+        let gty: *mut HirType = unsafe { (*ga).ty };
+        if (gty as usize) != 0 && (unsafe { (*gty).kind }) == HIR_TYPE_PATH &&
+           (unsafe { (*gty).path.generic_args as usize }) == 0 &&
+           (unsafe { (*gty).path.name.v }) == gp_name_v && pos < (unsafe { (*t).arg_count }) {
+            return unsafe { (*typeid_at((*t).args, pos)).v };
+        }
+        ga = unsafe { (*ga).next };
+        pos = pos + 1;
+    }
+    0u32
+}
+
+// Method names called on a value of the generic parameter `gp_idx`.
+fn once_scan_method_names_block(
+    c: view<UnsafeChecker>,
+    block: *const HirBlock,
+    gp_idx: usize,
+    names: mut_view<[8]u32>,
+    name_count: mut_view<usize>
+) {
+    if (block as usize) == 0 {
+        return;
+    }
+    let mut s: *mut HirStmt = unsafe { (*block).stmts };
+    while (s as usize) != 0 {
+        let cur: *mut HirStmt = s;
+        s = unsafe { (*s).next };
+        let e1: *mut HirExpr = unsafe { (*cur).expr };
+        let e2: *mut HirExpr = unsafe { (*cur).left };
+        let e3: *mut HirExpr = unsafe { (*cur).right };
+        if (e1 as usize) != 0 { once_scan_method_names_expr(c, e1, gp_idx, mut_view(*names), mut_view(*name_count)); }
+        if (e2 as usize) != 0 { once_scan_method_names_expr(c, e2, gp_idx, mut_view(*names), mut_view(*name_count)); }
+        if (e3 as usize) != 0 { once_scan_method_names_expr(c, e3, gp_idx, mut_view(*names), mut_view(*name_count)); }
+        let els: *mut HirBlock = unsafe { (*cur).else_block };
+        if (els as usize) != 0 { once_scan_method_names_block(c, els, gp_idx, mut_view(*names), mut_view(*name_count)); }
+    }
+}
+
+fn once_scan_method_names_expr(
+    c: view<UnsafeChecker>,
+    expr: *const HirExpr,
+    gp_idx: usize,
+    names: mut_view<[8]u32>,
+    name_count: mut_view<usize>
+) {
+    if (expr as usize) == 0 {
+        return;
+    }
+    if (unsafe { (*expr).kind }) == HIR_EXPR_METHOD_CALL {
+        let recv: *mut HirExpr = unsafe { (*expr).receiver };
+        if (recv as usize) != 0 && once_expr_is_param(c, recv, gp_idx) {
+            let mn_v = unsafe { (*expr).method_name.v };
+            if mn_v != 0u32 && *name_count < 8 {
+                let mut seen = false;
+                let mut i: usize = 0;
+                while i < *name_count {
+                    if (*names)[i] == mn_v { seen = true; }
+                    i = i + 1;
+                }
+                if !seen {
+                    (*names)[*name_count] = mn_v;
+                    *name_count = *name_count + 1;
+                }
+            }
+        }
+    }
+    let blk: *mut HirBlock = unsafe { (*expr).block };
+    if (blk as usize) != 0 { once_scan_method_names_block(c, blk, gp_idx, mut_view(*names), mut_view(*name_count)); }
+    let mut arm: *mut HirMatchArm = unsafe { (*expr).arms };
+    while (arm as usize) != 0 {
+        let guard: *mut HirExpr = unsafe { (*arm).guard };
+        let abody: *mut HirExpr = unsafe { (*arm).body };
+        if (guard as usize) != 0 { once_scan_method_names_expr(c, guard, gp_idx, mut_view(*names), mut_view(*name_count)); }
+        if (abody as usize) != 0 { once_scan_method_names_expr(c, abody, gp_idx, mut_view(*names), mut_view(*name_count)); }
+        arm = unsafe { (*arm).next };
+    }
+    let mut fld: *mut HirFieldInit = unsafe { (*expr).fields };
+    while (fld as usize) != 0 {
+        let fe: *mut HirExpr = unsafe { (*fld).expr };
+        if (fe as usize) != 0 { once_scan_method_names_expr(c, fe, gp_idx, mut_view(*names), mut_view(*name_count)); }
+        fld = unsafe { (*fld).next };
+    }
+    once_scan_child(c, unsafe { (*expr).left }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).right }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).inner }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).body }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).cond }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).else_branch }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).base }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).callee }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).receiver }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).index_arg }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).iter }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).start_expr }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).end_expr }, gp_idx, mut_view(*names), mut_view(*name_count));
+    once_scan_child(c, unsafe { (*expr).count_expr }, gp_idx, mut_view(*names), mut_view(*name_count));
+    let mut a: *mut HirExpr = unsafe { (*expr).args };
+    while (a as usize) != 0 {
+        once_scan_method_names_expr(c, a, gp_idx, mut_view(*names), mut_view(*name_count));
+        a = unsafe { (*a).next };
+    }
+    let mut e: *mut HirExpr = unsafe { (*expr).elems };
+    while (e as usize) != 0 {
+        once_scan_method_names_expr(c, e, gp_idx, mut_view(*names), mut_view(*name_count));
+        e = unsafe { (*e).next };
+    }
+}
+
+fn once_scan_child(
+    c: view<UnsafeChecker>,
+    child: *mut HirExpr,
+    gp_idx: usize,
+    names: mut_view<[8]u32>,
+    name_count: mut_view<usize>
+) {
+    if (child as usize) != 0 {
+        once_scan_method_names_expr(c, child, gp_idx, mut_view(*names), mut_view(*name_count));
+    }
+}
+
+fn once_expr_is_param(c: view<UnsafeChecker>, expr: *const HirExpr, gp_idx: usize) -> bool {
+    let ty = unsafe_get_expr_ty(c, expr);
+    if ty.v == 0u32 {
+        return false;
+    }
+    let env = once_env(view(*c));
+    let mut t: *mut AxType = capture_ty(view(env), ty.v);
+    let mut hops: usize = 0;
+    while (t as usize) != 0 && hops < 8 &&
+          ((unsafe { (*t).kind }) == TY_VIEW || (unsafe { (*t).kind }) == TY_MUT_VIEW || (unsafe { (*t).kind }) == TY_PTR) {
+        t = capture_ty(view(env), unsafe { (*t).pointee.v });
+        hops = hops + 1;
+    }
+    (t as usize) != 0 && (unsafe { (*t).kind }) == TY_PARAM && ((unsafe { (*t).param_index }) as usize) == gp_idx
 }
 
 fn once_bounds_hold(env: view<CaptureEnv>, f: *const HirItem, parent: *const HirItem, gp: *const HirGenericParam, a_v: u32) -> bool {
@@ -5075,10 +5436,14 @@ fn once_check_type_bounds(c: mut_view<UnsafeChecker>, expr: *const HirExpr) {
 }
 
 fn once_report(c: mut_view<UnsafeChecker>, key: *const HirExpr, f: *const HirItem, clos_v: u32, by_bound: bool) {
+    let sp = unsafe { conc_copy_span(view((*key).span)) };
+    once_report_at(mut_view(*c), sp, f, clos_v, by_bound);
+}
+
+fn once_report_at(c: mut_view<UnsafeChecker>, sp: Span, f: *const HirItem, clos_v: u32, by_bound: bool) {
     if (c.sink as usize) == 0 || c.suppress_branch_diags {
         return;
     }
-    let sp = unsafe { conc_copy_span(view((*key).span)) };
     let code_v = if by_bound { AX_TRAIT_UNSATISFIED_BOUND } else { AX_MOVE_USE_AFTER_MOVE };
     // The body of an impl member is visited as a top-level item and as a member.
     let mut di: usize = 0;
@@ -8172,6 +8537,14 @@ const ONCE_NO: u32 = 2u32;
 // May a value of the generic parameter `idx` of `f` be a closure that can be called only once? The answer is the ownership
 // check of the body of `f`, made as if a call consumed the value. `cache`: answers by function and parameter.
 pub fn own_param_called_once(env: view<CaptureEnv>, sink: mut_view<DiagSink>, cache: mut_view<PtrU32Map>, f: *const HirItem, idx: usize, depth: usize) -> bool {
+    let mut sp = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+    own_param_called_once_at(env, mut_view(*sink), mut_view(*cache), f, idx, depth, mut_view(sp))
+}
+
+// As `own_param_called_once`; when it answers no because the body itself
+// uses the value up, `sp_out` receives the span of that use (the second
+// call), so the report can point there. A cached answer has no span.
+pub fn own_param_called_once_at(env: view<CaptureEnv>, sink: mut_view<DiagSink>, cache: mut_view<PtrU32Map>, f: *const HirItem, idx: usize, depth: usize, sp_out: mut_view<Span>) -> bool {
     if (f as usize) == 0 || (unsafe { (*f).kind }) != HIR_ITEM_FN || (unsafe { (*f).body as usize }) == 0 {
         // A trait method: the check of the instance decides.
         return true;
@@ -8191,9 +8564,15 @@ pub fn own_param_called_once(env: view<CaptureEnv>, sink: mut_view<DiagSink>, ca
     let mut ok = true;
     if (body as usize) != 0 {
         ok = !once_lent_to_closure(env, body, idx) && once_calls_ok(env, mut_view(*sink), mut_view(*cache), body, idx, depth);
-        if ok && once_body_moves_twice(env, mut_view(*sink), f, body, type_param_copy_bit(idx as u32)) {
+        if ok && once_body_moves_twice_at(env, mut_view(*sink), f, body, type_param_copy_bit(idx as u32), mut_view(*sp_out)) {
             // An error that the body has for every argument belongs to the function, not to this use of it.
-            ok = once_body_moves_twice(env, mut_view(*sink), f, body, 0u32);
+            let mut sp_any = Span { file: FileId { v: 0u32 }, start: 0u32, end: 0u32 };
+            ok = once_body_moves_twice_at(env, mut_view(*sink), f, body, 0u32, mut_view(sp_any));
+            if ok {
+                sp_out.file.v = 0u32;
+                sp_out.start = 0u32;
+                sp_out.end = 0u32;
+            }
         }
     }
     arena_destroy(mut_view(arena));
@@ -8204,7 +8583,8 @@ pub fn own_param_called_once(env: view<CaptureEnv>, sink: mut_view<DiagSink>, ca
 }
 
 // Does the ownership check of `body` find a use after a move when calls use up the parameters `once_params`?
-fn once_body_moves_twice(env: view<CaptureEnv>, sink: mut_view<DiagSink>, f: *const HirItem, body: *mut MirBody, once_params: u32) -> bool {
+// `sp_out` receives the span of the first such use.
+fn once_body_moves_twice_at(env: view<CaptureEnv>, sink: mut_view<DiagSink>, f: *const HirItem, body: *mut MirBody, once_params: u32, sp_out: mut_view<Span>) -> bool {
     let errors = sink.errors;
     let warnings = sink.warnings;
     let n0 = sink.len;
@@ -8217,8 +8597,15 @@ fn once_body_moves_twice(env: view<CaptureEnv>, sink: mut_view<DiagSink>, f: *co
     let mut found = false;
     let mut i = n0;
     while i < sink.len {
-        let d = unsafe { ((sink.diags as usize) + mul_usize(i, size_of<Diagnostic>())) as *const Diagnostic };
-        found = found || (unsafe { (*d).code.v }) == AX_MOVE_USE_AFTER_MOVE;
+        let d: *const Diagnostic = unsafe { ((sink.diags as usize) + mul_usize(i, size_of<Diagnostic>())) as *const Diagnostic };
+        if (unsafe { (*d).code.v }) == AX_MOVE_USE_AFTER_MOVE {
+            if !found {
+                sp_out.file.v = unsafe { (*d).primary.file.v };
+                sp_out.start = unsafe { (*d).primary.start };
+                sp_out.end = unsafe { (*d).primary.end };
+            }
+            found = true;
+        }
         i = i + 1;
     }
     sink.len = n0;
