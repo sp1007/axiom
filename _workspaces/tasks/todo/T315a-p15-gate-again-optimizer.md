@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: opus
-depends: [T315, T461d, T798a, T798b, T798c]
+depends: [T315, T461d, T798a, T798b, T798c, T798h, T798i, T798j, T798k, T798l, T798m, T798n, T798o]
 priority: 315
 status: todo
 attempts: 0
@@ -34,3 +34,4 @@ the phase counts as finished only with this task.
 
 ## Log
 - 2027-01-01 opened again by decision of the owner
+- 2027-01-02 T798c (ADR-0072): depends += T798h..T798o, the connect-or-remove tasks for every `compiler/opt` module.

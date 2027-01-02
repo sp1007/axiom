@@ -8,12 +8,14 @@ model: opus
 gate_model: opus
 depends: [T798a]
 priority: 17
-status: todo
-attempts: 0
-paths: [spec/decisions, _workspaces/tasks/todo]
+status: doing
+attempts: 1
+paths: [spec/decisions, _workspaces/tasks/todo, tools/reachcheck.allow]
 locks: [spec/ROADMAP.md, spec/INDEX.md, spec/SPEC-70-optir-ssa-memoryssa.md]
 spec: [spec/SPEC-70-optir-ssa-memoryssa.md, spec/SPEC-25-pass-contracts-proof-carrying-ir.md, _workspaces/reports/ui-speed/README.md, _workspaces/reports/unreachable-modules/2027-01-01.txt]
 covers: [REQ-OPT-292]
+started: 2027-01-02 04:15:36
+agent: T798c-impl
 ---
 # T798c — E18.8 — The optimiser of P15 is not in the compiler
 
@@ -38,3 +40,6 @@ An ADR that decides, from measurements:
 
 ## Log
 - 2027-01-01 created by the review of the speed of drawing code
+- 2027-01-02 04:15:36 started (attempt 1) T798c-impl
+
+- 2027-01-02 architect: paths extended per QA FAIL.
