@@ -543,6 +543,23 @@ struct DropNeedsCache {
     refill_entries: *mut RefillFlagEntry,
     refill_count: usize,
     refill_cap: usize,
+    // T799v: index from a closure body's symbol to the first interned closure type with
+    // that `fn_sym` (the type `drop_collect_flag_adopts` used to find by scanning every
+    // interned type for every body: bodies x types, the quadratic part of `mir_drop`).
+    // Open addressing on `clos_keys`; `clos_states` is 1 = `clos_vals` holds the type id,
+    // 2 = known to have no closure type (a full scan found none), 3 = unknown (the type
+    // that held the symbol was rebound to a mono instance, see
+    // `drop_closure_ty_fn_sym_changed`; the next lookup rescans). A symbol with no entry
+    // has no closure type among the types scanned so far: `clos_filled` is the highest
+    // type id folded into the index, and every lookup first folds in the types interned
+    // since, so a closure type interned later is still found. Like `copy_states` this is
+    // a fact about interned types and survives the cache key changes above.
+    clos_keys: *mut u32,
+    clos_vals: *mut u32,
+    clos_states: *mut u8,
+    clos_cap: usize,
+    clos_count: usize,
+    clos_filled: usize,
 }
 
 // T799i: invalidate every cached needs-drop answer in O(1). On epoch wrap the epoch array is
@@ -616,6 +633,12 @@ fn drop_get_needs_cache(
             (*c).refill_entries = 0 as *mut RefillFlagEntry;
             (*c).refill_count = 0;
             (*c).refill_cap = 0;
+            (*c).clos_keys = 0 as *mut u32;
+            (*c).clos_vals = 0 as *mut u32;
+            (*c).clos_states = 0 as *mut u8;
+            (*c).clos_cap = 0;
+            (*c).clos_count = 0;
+            (*c).clos_filled = 0;
             (*slot_ty).fields = c as *mut TypeId;
         }
     } else if (unsafe { (*c).hir_head as usize }) != (hir_head as usize) ||
@@ -675,6 +698,12 @@ fn drop_refill_cache(thir: view<Thir>) -> *mut DropNeedsCache {
             (*c).refill_entries = 0 as *mut RefillFlagEntry;
             (*c).refill_count = 0;
             (*c).refill_cap = 0;
+            (*c).clos_keys = 0 as *mut u32;
+            (*c).clos_vals = 0 as *mut u32;
+            (*c).clos_states = 0 as *mut u8;
+            (*c).clos_cap = 0;
+            (*c).clos_count = 0;
+            (*c).clos_filled = 0;
             (*slot_ty).fields = c as *mut TypeId;
         }
     }
@@ -894,6 +923,245 @@ fn drop_copy_fill(c: *mut DropNeedsCache, thir: view<Thir>, str_in: view<StrInte
     }
     unsafe {
         (*c).copy_filled = n;
+    }
+}
+
+// T799v: the closure-type index in `DropNeedsCache` (see the field comment there).
+// States: 1 = positive (`clos_vals` is the type id), 2 = no closure type (full scan),
+// 3 = unknown (rebound, rescan on next lookup). No entry = no closure type among the
+// types folded in so far, which every lookup extends to the whole interner first.
+fn drop_clos_state_at(c: *mut DropNeedsCache, slot: usize) -> u8 {
+    unsafe { *((((*c).clos_states) as usize + slot) as *mut u8) }
+}
+
+// T799v round 1: 32-bit multiplicative avalanche (stays within u64 so it cannot trap and
+// distributes sequential IDs uniformly across all mask bits, unlike `>> 32` with a 32-bit multiplier).
+fn drop_clos_hash(sym: u32) -> usize {
+    let mut h: u64 = ((sym as u64) * 2654435761u64) & 0xFFFFFFFFu64;
+    h = ((h ^ (h >> 16u64)) * 2246822519u64) & 0xFFFFFFFFu64;
+    (h ^ (h >> 13u64)) as usize
+}
+
+// The slot holding `sym`, or the empty slot it would go in. `clos_cap` must be non-zero
+// and the table must not be full (callers grow at 70% load).
+fn drop_clos_slot(c: *mut DropNeedsCache, sym: u32) -> usize {
+    let cap = unsafe { (*c).clos_cap };
+    let mask = cap - 1;
+    let mut i = drop_clos_hash(sym) & mask;
+    while true {
+        if drop_clos_state_at(c, i) == 0u8 {
+            return i;
+        }
+        if (unsafe { *u32_at((*c).clos_keys, i) }) == sym {
+            return i;
+        }
+        i = (i + 1) & mask;
+    }
+    0
+}
+
+fn drop_clos_grow(c: *mut DropNeedsCache, thir: view<Thir>) {
+    let cur_cap = unsafe { (*c).clos_cap };
+    let new_cap: usize = if cur_cap == 0 { 64 } else { cur_cap + cur_cap };
+    let arena = unsafe { address_of(thir.interner.arena) as *mut Arena };
+    let new_keys = unsafe {
+        arena_alloc_raw(mut_view(*arena), mir_mul_usize(new_cap, size_of<u32>()), align_of<u32>()) as *mut u32
+    };
+    let new_vals = unsafe {
+        arena_alloc_raw(mut_view(*arena), mir_mul_usize(new_cap, size_of<u32>()), align_of<u32>()) as *mut u32
+    };
+    let new_states = unsafe { arena_alloc_raw(mut_view(*arena), new_cap, 1) };
+    drop_zero_u8(new_states, new_cap);
+    let old_keys: *mut u32 = unsafe { (*c).clos_keys };
+    let old_vals: *mut u32 = unsafe { (*c).clos_vals };
+    let old_states: *mut u8 = unsafe { (*c).clos_states };
+    unsafe {
+        (*c).clos_keys = new_keys;
+        (*c).clos_vals = new_vals;
+        (*c).clos_states = new_states;
+        (*c).clos_cap = new_cap;
+        (*c).clos_count = 0;
+    }
+    let mut i: usize = 0;
+    while i < cur_cap {
+        let st = unsafe { *((old_states as usize + i) as *mut u8) };
+        if st != 0u8 {
+            let key = unsafe { *u32_at(old_keys, i) };
+            let slot = drop_clos_slot(c, key);
+            unsafe {
+                *u32_at(new_keys, slot) = key;
+                *u32_at(new_vals, slot) = *u32_at(old_vals, i);
+                *((new_states as usize + slot) as *mut u8) = st;
+                (*c).clos_count = (*c).clos_count + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn drop_clos_put(c: *mut DropNeedsCache, thir: view<Thir>, sym: u32, val: u32, state: u8) {
+    if sym == 0u32 {
+        return;
+    }
+    if (unsafe { (*c).clos_cap }) > 0 {
+        let slot = drop_clos_slot(c, sym);
+        if drop_clos_state_at(c, slot) != 0u8 {
+            unsafe {
+                *u32_at((*c).clos_vals, slot) = val;
+                *((((*c).clos_states) as usize + slot) as *mut u8) = state;
+            }
+            return;
+        }
+    }
+    if (unsafe { (*c).clos_cap }) == 0 ||
+       ((unsafe { (*c).clos_count }) + 1) * 10 >= (unsafe { (*c).clos_cap }) * 7 {
+        drop_clos_grow(c, thir);
+    }
+    let slot = drop_clos_slot(c, sym);
+    unsafe {
+        *u32_at((*c).clos_keys, slot) = sym;
+        *u32_at((*c).clos_vals, slot) = val;
+        *((((*c).clos_states) as usize + slot) as *mut u8) = state;
+        (*c).clos_count = (*c).clos_count + 1;
+    }
+}
+
+// Fold every type interned since the last fold into the index, in id order, so the
+// first closure type for a symbol stays the one a full scan would have found. A symbol
+// recorded as having no closure type is replaced when one is interned later.
+fn drop_clos_extend(c: *mut DropNeedsCache, thir: view<Thir>) {
+    let n = thir.interner.len;
+    if n < (unsafe { (*c).clos_filled }) {
+        // The interner shrank (a different THIR behind the same scratch slot): the index
+        // describes types that no longer exist, so drop it and fold from the start.
+        if (unsafe { (*c).clos_cap }) > 0 {
+            drop_zero_u8(unsafe { (*c).clos_states }, unsafe { (*c).clos_cap });
+        }
+        unsafe {
+            (*c).clos_count = 0;
+            (*c).clos_filled = 0;
+        }
+    }
+    let mut id_v: usize = (unsafe { (*c).clos_filled }) + 1;
+    while id_v <= n {
+        let t = drop_type_get(thir, TypeId { v: id_v as u32 });
+        if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE {
+            let sym = unsafe { (*t).fn_sym };
+            if sym != 0u32 {
+                let mut known = false;
+                if (unsafe { (*c).clos_cap }) > 0 {
+                    let slot = drop_clos_slot(c, sym);
+                    let st = drop_clos_state_at(c, slot);
+                    known = st == 1u8 || st == 3u8;
+                }
+                if !known {
+                    drop_clos_put(c, thir, sym, id_v as u32, 1u8);
+                }
+            }
+        }
+        id_v = id_v + 1;
+    }
+    unsafe {
+        (*c).clos_filled = n;
+    }
+}
+
+// The first interned closure type whose `fn_sym` is `sym`, by the original full scan.
+fn drop_scan_closure_ty(thir: view<Thir>, sym: u32) -> u32 {
+    let mut id_v: u32 = 1u32;
+    while (id_v as usize) <= thir.interner.len {
+        let t = drop_type_get(thir, TypeId { v: id_v });
+        if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE &&
+           (unsafe { (*t).fn_sym }) == sym {
+            return id_v;
+        }
+        id_v = id_v + 1u32;
+    }
+    0u32
+}
+
+// The closure type of the body with symbol `sym`, or null when it is not a closure
+// body. With a cache this is the index above; without one (a synthetic THIR) it is
+// the full scan the index replaces.
+fn drop_closure_ty_for_sym(thir: view<Thir>, cache: *mut DropNeedsCache, sym: u32) -> *mut AxType {
+    if sym == 0u32 {
+        return 0 as *mut AxType;
+    }
+    if (cache as usize) == 0 {
+        let id_v = drop_scan_closure_ty(thir, sym);
+        if id_v == 0u32 {
+            return 0 as *mut AxType;
+        }
+        return drop_type_get(thir, TypeId { v: id_v });
+    }
+    drop_clos_extend(cache, thir);
+    if (unsafe { (*cache).clos_cap }) > 0 {
+        let slot = drop_clos_slot(cache, sym);
+        let st = drop_clos_state_at(cache, slot);
+        if st == 2u8 {
+            return 0 as *mut AxType;
+        }
+        if st == 1u8 {
+            let id_v = unsafe { *u32_at((*cache).clos_vals, slot) };
+            let t = drop_type_get(thir, TypeId { v: id_v });
+            if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE &&
+               (unsafe { (*t).fn_sym }) == sym {
+                return t;
+            }
+        }
+        if st != 0u8 {
+            // Unknown (rebound) or a stale positive: rescan once and record the answer.
+            let id_v = drop_scan_closure_ty(thir, sym);
+            drop_clos_put(cache, thir, sym, id_v, if id_v != 0u32 { 1u8 } else { 2u8 });
+            if id_v == 0u32 {
+                return 0 as *mut AxType;
+            }
+            return drop_type_get(thir, TypeId { v: id_v });
+        }
+    }
+    0 as *mut AxType
+}
+
+// The per-compile cache if one already exists, without creating it.
+fn drop_peek_cache(thir: view<Thir>) -> *mut DropNeedsCache {
+    let thir_ptr = unsafe { address_of(thir.interner.arena.head) as usize };
+    if thir_ptr == 0 || thir.interner.t_u128.v != 0x3FFF0129u32 || (thir.interner.scratch as usize) == 0 {
+        return 0 as *mut DropNeedsCache;
+    }
+    let slot_ty = ((thir.interner.scratch as usize) + mir_mul_usize(2, size_of<AxType>())) as *mut AxType;
+    (unsafe { (*slot_ty).fields }) as *mut DropNeedsCache
+}
+
+// T799v: `compiler/mir/builder.ax` rebinds a generic closure type from its lifted item
+// symbol to the mono instance symbol (`mb_bind_closure_mono_in_ty`). Keep the index
+// exact across that one mutation: the instance symbol gains the type (unless an
+// earlier type already holds it), and the lifted symbol becomes unknown when this
+// type was its recorded one, because a later closure type may still carry it. With
+// no cache yet there is nothing to keep: the first lookup folds the interner as it
+// then stands.
+pub fn drop_closure_ty_fn_sym_changed(thir: view<Thir>, ty_v: u32, old_sym: u32, new_sym: u32) {
+    let c: *mut DropNeedsCache = drop_peek_cache(thir);
+    if (c as usize) == 0 || old_sym == new_sym {
+        return;
+    }
+    drop_clos_extend(c, thir);
+    if old_sym != 0u32 && (unsafe { (*c).clos_cap }) > 0 {
+        let slot = drop_clos_slot(c, old_sym);
+        if drop_clos_state_at(c, slot) == 1u8 &&
+           (unsafe { *u32_at((*c).clos_vals, slot) }) == ty_v {
+            drop_clos_put(c, thir, old_sym, 0u32, 3u8);
+        }
+    }
+    if new_sym != 0u32 {
+        let mut known = false;
+        if (unsafe { (*c).clos_cap }) > 0 {
+            let slot = drop_clos_slot(c, new_sym);
+            let st = drop_clos_state_at(c, slot);
+            known = st == 3u8 || (st == 1u8 && (unsafe { *u32_at((*c).clos_vals, slot) }) <= ty_v);
+        }
+        if !known {
+            drop_clos_put(c, thir, new_sym, ty_v, 1u8);
+        }
     }
 }
 
@@ -5654,19 +5922,19 @@ fn drop_adopt_from_closure_type(
     }
 }
 
-fn drop_collect_flag_adopts(body: view<MirBody>, thir: view<Thir>, arena: mut_view<Arena>) -> DropFlagAdopts {
+fn drop_collect_flag_adopts(
+    body: view<MirBody>,
+    thir: view<Thir>,
+    cache: *mut DropNeedsCache,
+    arena: mut_view<Arena>
+) -> DropFlagAdopts {
     let mut adopts = DropFlagAdopts { items: 0 as *mut DropFlagAdopt, count: 0, cap: 0 };
-    // This body is a closure body with flag captures.
+    // This body is a closure body with flag captures. T799v: its closure type comes
+    // from the per-compile index, not a scan of every interned type per body.
     if body.sym.v != 0u32 {
-        let mut id_v: u32 = 1u32;
-        while (id_v as usize) <= thir.interner.len {
-            let t = drop_type_get(thir, TypeId { v: id_v });
-            if (t as usize) != 0 && (unsafe { (*t).kind }) == TY_CLOSURE &&
-               (unsafe { (*t).fn_sym }) == body.sym.v {
-                drop_adopt_from_closure_type(body, thir, t as *const AxType, mut_view(*arena), mut_view(adopts), true, 0 as *mut MirPlace, 0 as *mut MirPlace, 0);
-                break;
-            }
-            id_v = id_v + 1u32;
+        let t: *mut AxType = drop_closure_ty_for_sym(thir, cache, body.sym.v);
+        if (t as usize) != 0 {
+            drop_adopt_from_closure_type(body, thir, t as *const AxType, mut_view(*arena), mut_view(adopts), true, 0 as *mut MirPlace, 0 as *mut MirPlace, 0);
         }
     }
     // Closure constructions in this body: map each borrow temp to the place it borrows, then
@@ -5977,7 +6245,7 @@ pub fn mir_drop_elaborate(
     let orig_local_count = body.local_count;
     let bool_ty_v = thir.interner.t_bool.v;
     let cache = drop_get_needs_cache(view(*thir), hir, db);
-    let adopts = drop_collect_flag_adopts(view(*body), view(*thir), mut_view(*arena));
+    let adopts = drop_collect_flag_adopts(view(*body), view(*thir), cache, mut_view(*arena));
     let mut adopted_whole: usize = 0;
 
     // 1. One flag local per original local (the return slot excluded) whose type needs drop.

@@ -8,11 +8,13 @@ model: opus
 gate_model: sonnet
 depends: [T558a, T558b, T558e]
 priority: 22
-status: todo
-attempts: 0
+status: doing
+attempts: 1
 paths: [compiler/traits, compiler/types/check, tests/run/impl_bounds, tests/ui/impl_bounds]
 spec: [spec/SPEC-61-reflection-derive.md, spec/diagnostics.md]
 covers: [REQ-OWNER-014]
+started: 2027-01-02 14:59:52
+agent: T558h-impl
 ---
 # T558h — E14.2 — The bounds of a generic impl are checked where the impl is used
 
@@ -50,3 +52,4 @@ The impl requires `T: PartialEq`, and `N` has none. `T = [3]i32` fails in the sa
 
 ## Log
 - 2026-12-23 created by architect (unblock-T528a; T558b-report.md round 2, other findings)
+- 2027-01-02 14:59:52 started (attempt 1) T558h-impl
