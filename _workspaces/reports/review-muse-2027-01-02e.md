@@ -20,5 +20,9 @@ CI of `muse` was red at this commit on both systems. Everything below is fixed o
 - Windows, 5397 tests: PASS 11184 FAIL 1 SKIP 24, the one being the `f16` program of the seventh row, which passes after the fix.
 - After that fix: fixed point `4e3f6be3d1a2e3ac`, axiom0 build, `full_stage1_parity`, `reduced_compiler` (stub list recorded again: `x64_ud2` is now used), and the back-end, closure, thread and unwind groups again (PASS 995 FAIL 0 SKIP 12).
 
+## CI
+The red CI of `muse` at `940b57c2` (74 more failures on Windows than the log lists, 5 on Linux) is repaired by the merge `eebc79a6`. `--panic unwind` is tested on Windows only: a task that changes calls, cleanup blocks or `unreachable` in
+`compiler/lir` or `compiler/target/x64` has `run/closure_refill`, `run/closure_capture` and `run/catch_unwind_box` on Windows in its gate; with a Linux host only, the CI of Windows decides.
+
 ## Tóm tắt
 Nhập T558p và T599v cùng bảy bản sửa. Nặng nhất: dọn dẹp khi panic trên Windows bị dừng giữa chừng, và phép gán lại view trong closure bị mất âm thầm. `encode/naked_body` không còn trong danh sách lỗi cho phép.
