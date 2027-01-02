@@ -1,13 +1,13 @@
 ---
 id: T599t
-title: E14.6 — `Vec` works as written: `v.push(x)`, `v[i]`, `for x in v`
+title: E14.6 — `Vec` works as written: `v[i]`, `for x in v`
 phase: P14-comptime-2-0-reflection-genera
 owner: axiom-semantics
 reviewer: axiom-qa
 model: opus
 gate_model: opus
-depends: [T599s, T588a]
-priority: 161
+depends: [T588d, T588a]
+priority: 20
 status: todo
 attempts: 0
 paths: [compiler/types/check, compiler/types/typeck.ax, compiler/own, compiler/mir/builder.ax, std/alloc/vec.ax, std/core/ops.ax, tests/run/vec_surface, tests/ui/vec_surface]
@@ -22,7 +22,7 @@ A list is used today as `vec_push(mut_view(v), x)` and `unsafe { *vec_get_ptr(vi
 `for x in v` (`AX_TYPE_UNKNOWN_FIELD`) are refused. An application has to write `unsafe` to read a list. Found by T799j (section 9), left out of T599g, met again by the GUI sketches.
 
 ## Scope
-- Methods on `Vec<T>` for what the free functions do (`push`, `pop`, `len`, `is_empty`, `clear`, `reserve`, `set`); the free functions stay, the compiler uses them.
+- The methods are T588d. `v[n - 1]`, `v[v.len() - 1]` and `v[v.len() - 1] = x` work like for an array; a negative literal index is an error that says to write `v[v.len() - 1]`.
 - `v[i]` and `v[i] = x`, `v[i].field = x`, `v[a..b]`: one way for a library type to offer an index, written in the spec first (a trait or the coercion to a slice; choose, give the reason). Same bounds check and same panic as for an array. Reading a `Copy` element copies it; moving an
   element that is not `Copy` out of `v[i]` is refused as for arrays.
 - `for x in v` takes the elements out and drops the rest on `break`, `return` and unwinding; `for x in view(v)` and `for x in mut_view(v)` lend them. Changing `v` in the loop that lends it is refused.
@@ -39,3 +39,4 @@ A list is used today as `vec_push(mut_view(v), x)` and `unsafe { *vec_get_ptr(vi
 
 ## Log
 - 2027-01-01 created from the GUI sketches (ADR-0071)
+- 2027-01-02 methods moved to T588d, priority raised at the request of the owner; does not wait for T599s (a different rule)
