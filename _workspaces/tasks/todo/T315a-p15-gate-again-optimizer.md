@@ -6,7 +6,7 @@ owner: axiom-qa
 reviewer: axiom-architect
 model: sonnet
 gate_model: opus
-depends: [T315, T461d, T798a, T798b, T798c]
+depends: [T315, T461d, T798a, T798b, T798c, T798h, T798i, T798j, T798k, T798l, T798m, T798n, T798o, T798p]
 priority: 315
 status: todo
 attempts: 0

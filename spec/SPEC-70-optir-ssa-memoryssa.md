@@ -28,9 +28,9 @@ Consumers: `T601` (`compiler/opt/optir`, `tests/run/optir_ssa`), `T602` (`compil
 Axiom separates the semantic representation from the dataflow optimization representation (`REQ-OPT-059`):
 1. **`MIR` is the Semantic Execution Model (`REQ-OPT-047`, `REQ-OPT-048`):** `MIR` is place-oriented and preserves explicit ownership transfers (`Move` vs. `Copy`), capability regions (`view` / `mut_view`), `StorageLive`/`StorageDead` scopes, drop flags, and deterministic `Drop` elaboration for verification and oracle interpretation (`--interp`).
 2. **`OptIR` is the Unified Dataflow Optimization Model (`REQ-OPT-047`, `REQ-OPT-049`):** `OptIR` is a value-based Static Single Assignment (`SSA`) and `MemorySSA` representation constructed exclusively from `Verified MIR` (`SPEC-04 AXS-EXT-045`). It is designed for sparse constant propagation, global value numbering, scalar replacement of aggregates, alias/escape promotion, and loop/vector transformations.
-3. **No direct destructive semantic mutation on `MIR` (`REQ-OPT-053`, `REQ-OPT-362`):** High-level dataflow optimizations operate on `OptIR` (or through `OptIR` → `MirBody` / `LirBody` reconstruction verified by `verify_mir`), never by mutating `MIR` into an unverified ad-hoc dialect. `OptIR` may carry richer analysis metadata (`AliasInfo`, `EffectInfo`, `EscapeInfo`, `RangeInfo`, `LoopInfo`, `CostInfo`) than `MIR`, but MUST NOT define semantics that diverge from `Verified MIR` (`REQ-OPT-362`).
+3. **No direct destructive semantic mutation on `MIR` (`REQ-OPT-053`, `REQ-OPT-362`):** High-level dataflow optimizations operate on `OptIR` (or through `OptIR` → `MirBody` reconstruction verified by `verify_mir`), never by mutating `MIR` into an unverified ad-hoc dialect. `OptIR` may carry richer analysis metadata (`AliasInfo`, `EffectInfo`, `EscapeInfo`, `RangeInfo`, `LoopInfo`, `CostInfo`) than `MIR`, but MUST NOT define semantics that diverge from `Verified MIR` (`REQ-OPT-362`). Per **ADR-0072**, `Verified MIR` is the sole boundary into `compiler/lir/builder.ax` (`Verified MIR -> OptIR (single-entry per function) -> optir_reconstruct_mir -> Verified MIR -> LIR`, with no parallel `OptIR -> LIR` builder; auto-vectorization lowers to `MIR_RVALUE_SIMD`).
 4. **Freedom from surface syntax (`REQ-OPT-324`):** `OptIR` is not required to preserve surface syntactic constructs (such as structured loops, syntactic temporaries, or source local groupings) so long as observable semantics and debug provenance (`AXS-OPT-004`) are preserved.
-[tasks/0366 §2–3, §71 AOPT-48/49; tasks/0398 §1–3, §65, §81 AOPTIR-20/21; tasks/0546 §2–3]
+[tasks/0366 §2–3, §71 AOPT-48/49; tasks/0398 §1–3, §65, §81 AOPTIR-20/21; tasks/0546 §2–3; ADR-0072]
 
 ```mermaid
 flowchart TD
@@ -43,7 +43,8 @@ flowchart TD
     LOWER --> OPTIR
     OPTIR --> PM["PassManager + TransformationContract Verifier"]
     PM --> OPTIR2["Optimized OptIR (Reverified)"]
-    OPTIR2 --> LIR["LIR / ABI Lowering"]
+    OPTIR2 --> RECON["optir_reconstruct_mir -> Verified MIR (ADR-0072)"]
+    RECON --> LIR["LIR / ABI Lowering"]
 ```
 
 **AXS-OPT-003 — Compiler-Derived Ownership/Capability Facts and Zero-Cost Abstraction Erasure (`REQ-OPT-037`, `REQ-OPT-038`, `REQ-OPT-039`, `REQ-OPT-040`, `REQ-OPT-298`, `REQ-OPT-322`, `REQ-OPT-323`).**
