@@ -8,13 +8,13 @@ model: sonnet
 gate_model: sonnet
 depends: [T528b, T558b, T559a]
 priority: 19
-status: doing
+status: done
 attempts: 1
 paths: [compiler/types/check, compiler/mir/builder.ax, std/text/chars, tests/ui/str_index, tests/run/str_bytes, tests/std/text_chars, compiler/interp/exec]
 spec: [spec/SPEC-03-core-semantics.md, spec/SPEC-41-floating-point.md]
 covers: []
 started: 2027-01-01 20:40:44
-agent: T599b-impl
+finished: 2027-01-02 01:48:48
 ---
 # T599b — E14.6 — `Str` is not indexable; the coercion to `view<[u8]>` works for locals and literals
 
@@ -54,3 +54,4 @@ The replacement does not work either: the coercion `Str` to `view<[u8]>` (SPEC-0
 - 2027-01-01 20:40:44 started (attempt 1) T599b-impl
 
 - 2027-01-02 architect: paths extended per BLOCKED.
+- 2027-01-02 01:48:48 accepted by QA -> done
